@@ -138,6 +138,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         contentRefillPerSec: TransportConfig.uiContentRateBucketRefillPerSec
     )
 
+    /// Hides public spam on the mesh and geohash timelines. Under test each
+    /// view model gets its own, so parallel tests don't share sender history.
+    let spamFilter: SpamFilter = TestEnvironment.isRunningTests ? SpamFilter() : .shared
+
     // MARK: - Published Properties
 
     /// Read-only derived view of the ACTIVE public channel's conversation in

@@ -18,6 +18,8 @@ protocol GeoPresenceContext: AnyObject {
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
     func parseMentions(from content: String) -> [String]
+    /// Hides public spam; shared with the open channel's intake.
+    var spamFilter: SpamFilter { get }
 
     func recordGeoParticipant(pubkeyHex: String, geohash: String, seenAt: Date)
     func geoParticipantCount(for geohash: String) -> Int
@@ -140,6 +142,16 @@ final class GeoPresenceTracker {
         guard let rawContent = event.content.trimmedOrNilIfEmpty,
               rawContent.count <= 16_000 else { return }
         let content = rawContent
+        // Spam neither hints at a lively nearby chat nor notifies. Same
+        // event ID as the open channel's copy, so it is judged only once.
+        if context.spamFilter.check(
+            senderKey: SpamFilter.nostrSenderKey(pubkeyHex: event.pubkey),
+            messageID: event.id,
+            content: content,
+            timestamp: min(Date(timeIntervalSince1970: TimeInterval(event.created_at)), Date())
+        ).isSpam {
+            return
+        }
 
         // Non-empty content on a sampled chat event feeds the nearby-conversation hint.
         GeohashChatActivityTracker.shared.recordChatMessage(

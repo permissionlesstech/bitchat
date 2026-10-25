@@ -150,6 +150,8 @@ extension ChatViewModel {
         UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
         MeshEchoSettings.reset()
         NotificationPrivacySettings.reset()
+        // The spam filter keeps recent message text and sender keys for its repeat checks
+        SpamFilterSettings.reset(filter: spamFilter)
         ComposerDraftStore.reset()
         // A hand-added relay names an operator someone chose to route through,
         // which is the kind of trace a wipe should not leave behind.

@@ -62,6 +62,7 @@ struct AppInfoView: View {
     private let pttPreferences = PTTPreferences.shared
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
+    @State private var spamFilterEnabled = SpamFilterSettings.isEnabled
     @State private var customRelays = NostrRelaySettings.customRelays()
     @State private var relayInput = ""
     @State private var relayError: String?
@@ -182,6 +183,10 @@ struct AppInfoView: View {
             }
             static let toggleOn = String(localized: "common.toggle.on")
             static let toggleOff = String(localized: "common.toggle.off")
+
+            static let publicChatsTitle = String(localized: "app_info.settings.public_chats.title", defaultValue: "PUBLIC CHATS", comment: "Section header (uppercase) for settings about public chats, such as the spam filter")
+            static let spamFilterTitle = String(localized: "app_info.settings.spam_filter.title", defaultValue: "Spam Filter", comment: "Title of the setting that hides spam in public mesh and location channels")
+            static let spamFilterSubtitle = String(localized: "app_info.settings.spam_filter.subtitle", defaultValue: "Hides public messages from people who post too fast, repeat themselves, or flood links. Private messages are never filtered. On by default.", comment: "Subtitle explaining what the spam filter hides and that private messages are never filtered")
 
             static let hidePreviewsTitle = String(localized: "app_info.settings.hide_previews.title", defaultValue: "Hide Message Previews", comment: "Title of the setting that keeps message text, sender names, and geohashes out of lock-screen notifications")
             static let hidePreviewsSubtitle = String(localized: "app_info.settings.hide_previews.subtitle", defaultValue: "Notifications say something arrived without showing the message, sender, or place. Anyone holding your locked phone learns nothing from the lock screen. On by default.", comment: "Subtitle explaining what hiding notification message previews does")
@@ -1063,6 +1068,25 @@ struct AppInfoView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                }
+            }
+
+            // Public chats: what the mesh and location channels show.
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(verbatim: Strings.Settings.publicChatsTitle)
+
+                settingsCard {
+                    settingToggle(
+                        title: Text(verbatim: Strings.Settings.spamFilterTitle),
+                        subtitle: Text(verbatim: Strings.Settings.spamFilterSubtitle),
+                        isOn: Binding(
+                            get: { spamFilterEnabled },
+                            set: { newValue in
+                                spamFilterEnabled = newValue
+                                SpamFilterSettings.isEnabled = newValue
+                            }
+                        )
+                    )
                 }
             }
 
