@@ -85,6 +85,9 @@ struct NostrProtocol {
         case geohashPresence = 20001
         case deletion = 5 // NIP-09 event deletion request
         case reaction = 7 // NIP-25 reaction
+        /// NIP-42 relay authentication. Sent only to the challenging relay
+        /// via the `AUTH` frame, never published as an event.
+        case relayAuth = 22242
         case blossomAuth = 24242 // BUD-01/02 Blossom upload authorization
         case httpAuth = 27235 // NIP-98 HTTP authentication
         /// Sealed courier envelope parked on relays under its rotating
@@ -563,6 +566,28 @@ struct NostrProtocol {
             content: ""
         )
         let schnorrKey = try senderIdentity.schnorrSigningKey()
+        return try event.sign(with: schnorrKey)
+    }
+
+    /// Create a NIP-42 relay authentication proof (kind 22242): empty
+    /// content, the current Unix timestamp, and `relay` and `challenge` tags
+    /// bound to the connection the challenge came from. Proofs use the
+    /// operation's own identity — never a gift-wrap key — and are sent as
+    /// `["AUTH", <event>]` only to the requesting relay, never published.
+    static func createRelayAuthentication(
+        relayURL: String,
+        challenge: String,
+        identity: NostrIdentity,
+        createdAt: Date = Date()
+    ) throws -> NostrEvent {
+        let event = NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: createdAt,
+            kind: .relayAuth,
+            tags: [["relay", relayURL], ["challenge", challenge]],
+            content: ""
+        )
+        let schnorrKey = try identity.schnorrSigningKey()
         return try event.sign(with: schnorrKey)
     }
 

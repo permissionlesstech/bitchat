@@ -97,9 +97,9 @@ extension NostrRelayManager {
                                 )
                                 continue
                             }
-                        case .eose, .ok:
-                            // Flush preceding verified events before EOSE/OK so
-                            // subscription completion ordering stays exact.
+                        case .eose, .ok, .auth, .closed:
+                            // Flush preceding verified events before EOSE/OK/AUTH/CLOSED so
+                            // subscription completion and authentication ordering stay exact.
                             if !verifiedEvents.isEmpty {
                                 let batchToDeliver = verifiedEvents
                                 verifiedEvents.removeAll(keepingCapacity: true)
@@ -110,7 +110,8 @@ extension NostrRelayManager {
                             await self.handleParsedMessage(
                                 parsed,
                                 from: poolKey,
-                                expectedResetEpoch: pipelineEpoch
+                                expectedResetEpoch: pipelineEpoch,
+                                connectionID: connectionID
                             )
                         }
                     }
@@ -228,7 +229,8 @@ extension NostrRelayManager {
     func handleParsedMessage(
         _ parsed: ParsedInbound,
         from poolKey: RelayPoolKey,
-        expectedResetEpoch: UInt64
+        expectedResetEpoch: UInt64,
+        connectionID: ObjectIdentifier? = nil
     ) {
         guard inboundRouter.currentResetEpoch() == expectedResetEpoch else { return }
         switch parsed {
@@ -261,8 +263,38 @@ extension NostrRelayManager {
                 }
             }
         case .ok(let eventId, let success, let reason):
-            resolveConfirmedSend(eventID: eventId, poolKey: poolKey, accepted: success)
-            resolveFireAndForgetOK(eventID: eventId, poolKey: poolKey, accepted: success)
+            if handleAuthenticationProofOK(
+                eventId: eventId,
+                success: success,
+                poolKey: poolKey,
+                connectionID: connectionID
+            ) {
+                return
+            }
+            let confirmedRetryingAuth = handleAuthRequiredConfirmedSend(
+                eventId: eventId,
+                success: success,
+                reason: reason,
+                poolKey: poolKey,
+                connectionID: connectionID
+            )
+            if !confirmedRetryingAuth {
+                resolveConfirmedSend(eventID: eventId, poolKey: poolKey, accepted: success)
+            }
+            let queuedRetryingAuth = handleAuthRequiredQueuedDeliveries(
+                eventId: eventId,
+                success: success,
+                reason: reason,
+                poolKey: poolKey,
+                connectionID: connectionID
+            )
+            if !queuedRetryingAuth {
+                resolveFireAndForgetOK(eventID: eventId, poolKey: poolKey, accepted: success)
+                acknowledgeAuthOK(eventID: eventId, poolKey: poolKey)
+            }
+            if confirmedRetryingAuth || queuedRetryingAuth {
+                return
+            }
             if success {
                 _ = Self.removePendingGiftWrap(id: eventId)
                 SecureLogger.debug("✅ Accepted id=\(eventId.prefix(16))… relay=\(poolKey.pipelineKey)", category: .nostr)
@@ -274,6 +306,15 @@ extension NostrRelayManager {
                     SecureLogger.error("📮 Rejected id=\(eventId.prefix(16))… relay=\(poolKey.pipelineKey) reason=\(reason)", category: .nostr)
                 }
             }
+        case .auth(let challenge):
+            handleAuthenticationChallenge(challenge, poolKey: poolKey, connectionID: connectionID)
+        case .closed(let subscriptionId, let message):
+            handleAuthenticationClosed(
+                subscriptionId: subscriptionId,
+                message: message,
+                poolKey: poolKey,
+                connectionID: connectionID
+            )
         }
     }
 
@@ -406,6 +447,7 @@ extension NostrRelayManager {
         for key in quarantinedWriteKeys {
             inFlightFireAndForgetWrites.removeValue(forKey: key)
         }
+        dropAwaitingAuthOKDeliveries(for: [poolKey])
         syncActiveGeohashContexts()
         idleTeardownTokens.removeValue(forKey: poolKey)
         cancelConnectTimeoutTask(for: poolKey)

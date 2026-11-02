@@ -43,6 +43,9 @@ struct NostrProfileStoreDependencies {
     @MainActor
     static let live = NostrProfileStoreDependencies(
         subscribe: { filter, id, handler, onEOSE in
+            // Remote kind-0 profile lookups run on `.nostrFeed` and stay
+            // unauthenticated so looked-up pubkeys are never linked to the
+            // persistent account key.
             NostrRelayManager.shared.subscribe(
                 filter: filter,
                 id: id,
@@ -55,7 +58,18 @@ struct NostrProfileStoreDependencies {
             NostrRelayManager.shared.unsubscribe(id: id)
         },
         sendEvent: { event in
-            NostrRelayManager.shared.sendEvent(event)
+            NostrRelayManager.shared.sendEvent(
+                event,
+                // Own opt-in kind-0 profile publication authenticates only with
+                // the matching persistent account identity that signed it.
+                authenticationIdentity: {
+                    guard let identity = try? NostrIdentityBridge.shared.getCurrentNostrIdentity(),
+                          identity.publicKeyHex.lowercased() == event.pubkey.lowercased() else {
+                        return nil
+                    }
+                    return identity
+                }
+            )
         },
         currentIdentity: {
             try NostrIdentityBridge.shared.getCurrentNostrIdentity()

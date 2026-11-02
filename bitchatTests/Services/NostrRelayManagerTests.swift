@@ -1,3 +1,4 @@
+import BitFoundation
 import Combine
 import os
 import Tor
@@ -4948,6 +4949,508 @@ final class NostrRelayManagerTests: XCTestCase {
         }
         return condition()
     }
+
+    // MARK: - Relay authentication (NIP-42)
+    // Ports of the Android NostrRelayAuthenticationRobolectricTest,
+    // NostrRelayAuthenticatedReplayRobolectricTest, and
+    // NostrRelayAuthenticationLifecycleRobolectricTest suites
+    // (bitchat-android #987), plus iOS confirmed-send and location-revocation
+    // regressions.
+
+    func test_relayAuth_channelDmSubscriptionProvesItsChannelKeyIndependentlyOfTheAccountKey() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        let channelIdentity = try fixtureIdentity(suffix: "2")
+        let original = try await fixture.subscribe(
+            id: "channel-dm",
+            authenticationIdentity: { channelIdentity },
+            filter: NostrFilter.giftWrapsFor(pubkey: channelIdentity.publicKeyHex)
+        )
+        try fixture.send("AUTH", "channel-challenge")
+        try fixture.send("CLOSED", "channel-dm", "auth-required: authenticate")
+
+        let proof = try await fixture.nextProof(challenge: "channel-challenge", expectedIdentity: channelIdentity)
+        XCTAssertNotEqual(fixture.identity.publicKeyHex, proof.pubkey)
+        try fixture.send("OK", proof.id, true, "")
+        let retried = try await fixture.nextMessage()
+        XCTAssertTrue(AuthRelayFixture.framesMatch(original, retried))
+    }
+
+    func test_relayAuth_channelGiftWrapAuthenticatesWithItsChannelKeyRatherThanTheOuterOrAccountKey() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        try await fixture.subscribeAccount(id: "ready")
+        let channelIdentity = try fixtureIdentity(suffix: "2")
+        let recipient = try fixtureIdentity(suffix: "3")
+        let giftWrap = try NostrProtocol.createPrivateMessage(
+            content: "synthetic-channel-dm",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: channelIdentity
+        )
+        fixture.publish(giftWrap, authenticationIdentity: { channelIdentity })
+        let original = try await fixture.nextMessage()
+        XCTAssertEqual(original[0] as? String, "EVENT")
+        try fixture.send("AUTH", "channel-write-challenge")
+        try fixture.send("OK", giftWrap.id, false, "auth-required: authenticate")
+
+        let proof = try await fixture.nextProof(challenge: "channel-write-challenge", expectedIdentity: channelIdentity)
+        XCTAssertNotEqual(giftWrap.pubkey, proof.pubkey)
+        XCTAssertNotEqual(fixture.identity.publicKeyHex, proof.pubkey)
+        try fixture.send("OK", proof.id, true, "")
+        let replay = try await fixture.nextMessage()
+        XCTAssertTrue(AuthRelayFixture.framesMatch(original, replay))
+    }
+
+    func test_relayAuth_twoChannelKeysOnOneRelayReceiveIndependentProofsAndSubscriptionRetries() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        let firstIdentity = try fixtureIdentity(suffix: "2")
+        let secondIdentity = try fixtureIdentity(suffix: "3")
+        let firstRequest = try await fixture.subscribe(id: "first-channel", authenticationIdentity: { firstIdentity })
+        let secondRequest = try await fixture.subscribe(id: "second-channel", authenticationIdentity: { secondIdentity })
+        try fixture.send("AUTH", "shared-challenge")
+        try fixture.send("CLOSED", "first-channel", "auth-required: authenticate")
+        let firstProof = try await fixture.nextProof(challenge: "shared-challenge", expectedIdentity: firstIdentity)
+        try fixture.send("CLOSED", "second-channel", "auth-required: authenticate")
+        let secondProof = try await fixture.nextProof(challenge: "shared-challenge", expectedIdentity: secondIdentity)
+
+        try fixture.send("OK", firstProof.id, true, "")
+        let firstRetried = try await fixture.nextMessage()
+        XCTAssertTrue(AuthRelayFixture.framesMatch(firstRequest, firstRetried))
+        try fixture.send("OK", secondProof.id, true, "")
+        let secondRetried = try await fixture.nextMessage()
+        XCTAssertTrue(AuthRelayFixture.framesMatch(secondRequest, secondRetried))
+    }
+
+    func test_relayAuth_unavailableChannelSignerNeverFallsBackToTheAccountIdentity() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        _ = try await fixture.subscribe(id: "unavailable-channel", authenticationIdentity: { nil })
+        let allowed = try await fixture.subscribeAccount(id: "available-channel")
+        try fixture.send("AUTH", "missing-key-challenge")
+        try fixture.send("CLOSED", "unavailable-channel", "auth-required: authenticate")
+        try fixture.send("CLOSED", "available-channel", "auth-required: authenticate")
+        let proof = try await fixture.nextProof(challenge: "missing-key-challenge")
+        try fixture.send("OK", proof.id, true, "")
+        let retried = try await fixture.nextMessage()
+        XCTAssertTrue(AuthRelayFixture.framesMatch(allowed, retried))
+    }
+
+    func test_relayAuth_omittedSignerNeverAuthenticatesAnonymousSubscription() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        _ = try await fixture.subscribe(id: "anonymous-observer", authenticationIdentity: nil)
+        let allowed = try await fixture.subscribeAccount(id: "authenticated-sub")
+        try fixture.send("AUTH", "observer-challenge")
+        try fixture.send("CLOSED", "anonymous-observer", "auth-required: authenticate")
+        try fixture.send("CLOSED", "authenticated-sub", "auth-required: authenticate")
+
+        let proof = try await fixture.nextProof(challenge: "observer-challenge")
+        try fixture.send("OK", proof.id, true, "")
+        let retried = try await fixture.nextMessage()
+        XCTAssertTrue(AuthRelayFixture.framesMatch(allowed, retried))
+        XCTAssertTrue(fixture.allConsumed)
+    }
+
+    func test_relayAuth_authRequiredSubscriptionAuthenticatesWithAccountKeyAndRestoresOriginalRequest() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        let original = try await fixture.subscribeAccount(id: "synthetic-sub")
+        try fixture.send("AUTH", "synthetic-challenge")
+        try fixture.send("CLOSED", "synthetic-sub", "auth-required: authenticate")
+
+        let proof = try await fixture.nextProof(challenge: "synthetic-challenge")
+        try fixture.send("OK", proof.id, true, "")
+
+        let retried = try await fixture.nextMessage()
+        XCTAssertTrue(AuthRelayFixture.framesMatch(original, retried))
+    }
+
+    func test_relayAuth_malformedAuthenticationFramesCannotBeCoercedIntoSuccessfulResponses() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        try await fixture.subscribeAccount(id: "malformed-sub")
+        for wire in [
+            "[\"AUTH\",42]",
+            "[\"AUTH\",null]",
+            "[\"AUTH\"]",
+            "[\"CLOSED\",\"malformed-sub\",true]",
+            "[\"OK\",\"proof\",\"true\",\"\"]",
+            "[\"OK\",\"proof\",1,\"\"]"
+        ] {
+            try fixture.emitRaw(wire)
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try fixture.emitAuth(challenge: "challenge")
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(fixture.allConsumed)
+    }
+
+    func test_relayAuth_authRequiredWriteReplaysTheSameSignedEventAfterProofAcceptance() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        try await fixture.subscribeAccount(id: "ready")
+        // Gift wraps can have a different outer author; AUTH must still prove
+        // the explicit originating account key.
+        let event = try fixture.event(content: "synthetic-message", signer: try fixtureIdentity(suffix: "2"))
+        fixture.publishAccount(event)
+        let original = try await fixture.nextMessage()
+        XCTAssertEqual(original[0] as? String, "EVENT")
+        try fixture.send("OK", event.id, false, "auth-required: authenticate")
+        try fixture.send("AUTH", "synthetic-write-challenge")
+
+        let proof = try await fixture.nextProof(challenge: "synthetic-write-challenge")
+        XCTAssertNotEqual(event.pubkey, proof.pubkey)
+        try fixture.send("OK", proof.id, true, "")
+
+        let replay = try await fixture.nextMessage()
+        XCTAssertTrue(AuthRelayFixture.framesMatch(original, replay))
+        try fixture.send("OK", event.id, true, "")
+    }
+
+    func test_relayAuth_unacknowledgedWritesSurviveReconnectAndAuthenticateAgainstAFreshChallenge() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        try await fixture.subscribeAccount(id: "ready")
+        let event = try fixture.event(content: "synthetic-message")
+        fixture.publishAccount(event)
+        XCTAssertEqual(try await fixture.nextMessage()[0] as? String, "EVENT")
+        try fixture.send("AUTH", "first-challenge")
+        try fixture.send("OK", event.id, false, "auth-required: authenticate")
+        let oldProof = try await fixture.nextProof(challenge: "first-challenge")
+
+        try await fixture.reconnect()
+        var restoredTypes = Set<String>()
+        restoredTypes.insert(try await fixture.nextMessage()[0] as? String ?? "")
+        restoredTypes.insert(try await fixture.nextMessage()[0] as? String ?? "")
+        XCTAssertEqual(restoredTypes, ["REQ", "EVENT"])
+        try fixture.send("AUTH", "fresh-challenge")
+        try fixture.send("OK", event.id, false, "auth-required: authenticate")
+        let newProof = try await fixture.nextProof(challenge: "fresh-challenge")
+        XCTAssertNotEqual(oldProof.id, newProof.id)
+        try fixture.send("OK", newProof.id, true, "")
+        let replay = try await fixture.nextMessage()
+        XCTAssertEqual(replay[0] as? String, "EVENT")
+        let replayJSON = try frameJSONObject(replay[1])
+        XCTAssertEqual(replayJSON["id"] as? String, event.id)
+    }
+
+    func test_relayAuth_unsubscribedAndRevokedRequestsAreAbsentFromAuthenticationReplay() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        _ = try await fixture.subscribeAccount(id: "removed")
+        try fixture.send("AUTH", "privacy-challenge")
+        try fixture.send("CLOSED", "removed", "auth-required: authenticate")
+        let proof = try await fixture.nextProof(challenge: "privacy-challenge")
+
+        fixture.manager.unsubscribe(id: "removed")
+        let closed = try await fixture.nextMessage()
+        XCTAssertEqual(closed[0] as? String, "CLOSE")
+        let manual = try fixture.event(content: "synthetic-manual")
+        fixture.publishAccount(manual)
+        let published = try await fixture.nextMessage()
+        XCTAssertEqual(published[0] as? String, "EVENT")
+        try fixture.send("OK", manual.id, false, "auth-required: authenticate")
+        try fixture.send("OK", proof.id, true, "")
+
+        let replay = try await fixture.nextMessage()
+        XCTAssertEqual(replay[0] as? String, "EVENT")
+        let replayJSON = try frameJSONObject(replay[1])
+        XCTAssertEqual(replayJSON["id"] as? String, manual.id)
+        XCTAssertTrue(fixture.allConsumed)
+    }
+
+    func test_relayAuth_locationPermissionRevocationPurgesLocationScopedPendingAuthDeliveries() async throws {
+        let fixture = try await AuthRelayFixture.make(permission: .authorized)
+        let liveEvent = try fixture.event(content: "synthetic-live")
+        fixture.manager.sendEvent(
+            liveEvent,
+            to: [fixture.relayURL],
+            requiresLocationAuthorization: true,
+            authenticationIdentity: { fixture.identity }
+        )
+        XCTAssertEqual(try await fixture.nextMessage()[0] as? String, "EVENT")
+        try fixture.send("AUTH", "location-challenge")
+        try fixture.send("OK", liveEvent.id, false, "auth-required: authenticate")
+        let proof = try await fixture.nextProof(challenge: "location-challenge")
+
+        // Revoke location authorization before AUTH OK arrives.
+        fixture.permissionSubject.send(.denied)
+        let revoked = await waitUntil { !fixture.manager.hasLocationPermission }
+        XCTAssertTrue(revoked)
+
+        // Publish a permitted non-location event to provide a deterministic
+        // positive completion signal after AUTH OK.
+        let manual = try fixture.event(content: "synthetic-manual")
+        fixture.publishAccount(manual)
+        XCTAssertEqual(try await fixture.nextMessage()[0] as? String, "EVENT")
+        try fixture.send("OK", manual.id, false, "auth-required: authenticate")
+        try fixture.send("OK", proof.id, true, "")
+
+        let replay = try await fixture.nextMessage()
+        XCTAssertEqual(replay[0] as? String, "EVENT")
+        let replayJSON = try frameJSONObject(replay[1])
+        XCTAssertEqual(replayJSON["id"] as? String, manual.id)
+        XCTAssertTrue(fixture.allConsumed)
+    }
+
+    func test_relayAuth_ordinaryPublicationContinuesWithoutProvingIdentityToAnOptionalAuthRelay() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        try await fixture.subscribeAccount(id: "ready")
+        try fixture.send("AUTH", "optional-challenge")
+        let event = try fixture.event(content: "synthetic-message")
+        fixture.publishAccount(event)
+        let publication = try await fixture.nextMessage()
+        XCTAssertEqual(publication[0] as? String, "EVENT")
+        let publishedJSON = try frameJSONObject(publication[1])
+        XCTAssertEqual(publishedJSON["id"] as? String, event.id)
+        try fixture.send("OK", event.id, true, "")
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(fixture.allConsumed)
+    }
+
+    func test_relayAuth_confirmedSendAuthenticatesWithOriginatingSignerAndReportsOK() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        let channelIdentity = try fixtureIdentity(suffix: "2")
+        let authenticatedEvent = try fixture.event(content: "confirmed-auth", signer: try fixtureIdentity(suffix: "3"))
+        var authenticatedResult: Bool?
+        fixture.manager.sendEventImmediately(
+            authenticatedEvent,
+            to: [fixture.relayURL],
+            authenticationIdentity: { channelIdentity },
+            completion: { accepted in
+                authenticatedResult = accepted
+            }
+        )
+        let initial = try await fixture.nextMessage()
+        XCTAssertEqual(initial[0] as? String, "EVENT")
+        try fixture.send("AUTH", "confirmed-challenge")
+        try fixture.send("OK", authenticatedEvent.id, false, "auth-required: authenticate")
+
+        let proof = try await fixture.nextProof(challenge: "confirmed-challenge", expectedIdentity: channelIdentity)
+        XCTAssertNil(authenticatedResult)
+        try fixture.send("OK", proof.id, true, "")
+
+        let retried = try await fixture.nextMessage()
+        XCTAssertTrue(AuthRelayFixture.framesMatch(initial, retried))
+        try fixture.send("OK", authenticatedEvent.id, true, "")
+        let accepted = await waitUntil { authenticatedResult == true }
+        XCTAssertTrue(accepted)
+
+        // An unauthenticated confirmed send (e.g. throwaway courier drop) must
+        // fail closed immediately on auth-required without sending any proof.
+        let courierEvent = try fixture.event(content: "courier-drop", signer: try fixtureIdentity(suffix: "4"))
+        var courierResult: Bool?
+        fixture.manager.sendEventImmediately(
+            courierEvent,
+            to: [fixture.relayURL],
+            authenticationIdentity: nil,
+            completion: { accepted in
+                courierResult = accepted
+            }
+        )
+        XCTAssertEqual(try await fixture.nextMessage()[0] as? String, "EVENT")
+        try fixture.send("OK", courierEvent.id, false, "auth-required: authenticate")
+        let rejected = await waitUntil { courierResult == false }
+        XCTAssertTrue(rejected)
+        XCTAssertTrue(fixture.allConsumed)
+    }
+
+    // MARK: - Authenticated replay revalidation & lifecycle regressions
+
+    func test_relayAuth_resetDuringAuthenticatedReplayDiscardsRemainingSnapshotDeliveries() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        let first = try fixture.event(content: "synthetic-first")
+        let removed = try fixture.event(content: "synthetic-removed")
+        fixture.publishAccount(first)
+        fixture.publishAccount(removed)
+        let proofID = try await fixture.requireAuthentication(first, removed)
+
+        // The first replay triggers a panic wipe while the retry loop already
+        // holds both deliveries.
+        fixture.onPublication = { _ in
+            fixture.manager.resetForPanicWipe()
+        }
+        try fixture.emitOK(eventID: proofID, success: true, reason: "")
+
+        let replayedFirst = await waitUntil {
+            fixture.manager.debugAuthenticationSessionCount == 0 &&
+            (try? fixture.sentEventIDs()) == [first.id]
+        }
+        XCTAssertTrue(replayedFirst)
+        await drainMainQueue()
+        XCTAssertEqual(try fixture.sentEventIDs(), [first.id])
+    }
+
+    func test_relayAuth_revokedSignerCannotReplayAPublicationAfterItsEarlierProofIsAccepted() async throws {
+        try await replaySignerChangePreventsReplay(replacement: nil)
+    }
+
+    func test_relayAuth_replacementSignerCannotReplayAPublicationUnderPreviousIdentityProof() async throws {
+        try await replaySignerChangePreventsReplay(replacement: try fixtureIdentity(suffix: "2"))
+    }
+
+    func test_relayAuth_resetDuringSignerResolutionPreventsClearedPublicationFromBeingReplayed() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        let removed = try fixture.event(content: "synthetic-removed")
+        var resetOnResolution = false
+        var didResetInSigner = false
+        fixture.publish(removed, authenticationIdentity: {
+            if resetOnResolution {
+                didResetInSigner = true
+                fixture.manager.resetForPanicWipe()
+            }
+            return fixture.identity
+        })
+        let proofID = try await fixture.requireAuthentication(removed)
+
+        resetOnResolution = true
+        try fixture.emitOK(eventID: proofID, success: true, reason: "")
+
+        let ranReset = await waitUntil { didResetInSigner }
+        XCTAssertTrue(ranReset)
+        await drainMainQueue()
+        XCTAssertTrue(try fixture.sentEventIDs().isEmpty)
+    }
+
+    func test_relayAuth_unsubscribeDuringSignerResolutionPreventsStaleSubscriptionReplay() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        var unsubscribeOnResolution = false
+        var didUnsubscribe = false
+        _ = try await fixture.subscribe(
+            id: "synthetic-removed",
+            authenticationIdentity: {
+                if unsubscribeOnResolution {
+                    didUnsubscribe = true
+                    fixture.manager.unsubscribe(id: "synthetic-removed")
+                }
+                return fixture.identity
+            }
+        )
+        try fixture.send("AUTH", "synthetic-challenge")
+        try fixture.send("CLOSED", "synthetic-removed", "auth-required: authenticate")
+        let proof = try await fixture.nextProof(challenge: "synthetic-challenge")
+
+        unsubscribeOnResolution = true
+        try fixture.send("OK", proof.id, true, "")
+
+        let unsubscribed = await waitUntil { didUnsubscribe }
+        XCTAssertTrue(unsubscribed)
+        let closeFrame = try await fixture.nextMessage()
+        XCTAssertEqual(closeFrame[0] as? String, "CLOSE")
+        await drainMainQueue()
+        XCTAssertTrue(fixture.allConsumed)
+    }
+
+    func test_relayAuth_resetDuringSignerResolutionPreventsStaleSubscriptionReplay() async throws {
+        try await assertSubscriptionChangePreventsReplay { manager in
+            manager.resetForPanicWipe()
+        }
+    }
+
+    func test_relayAuth_replacementDuringSignerResolutionDoesNotReplayOldSubscriptionFilter() async throws {
+        try await assertSubscriptionChangePreventsReplay { manager in
+            var replacementFilter = NostrFilter()
+            replacementFilter.kinds = [NostrProtocol.EventKind.giftWrap.rawValue]
+            manager.subscribe(
+                filter: replacementFilter,
+                id: "synthetic-changing",
+                relayUrls: ["wss://relay-auth-fixture.example"],
+                handler: { _ in },
+                authenticationIdentity: { nil }
+            )
+        }
+    }
+
+    func test_relayAuth_droppedRelaySessionsDoNotAccumulateAfterRepeatedRelease() async throws {
+        let fixture = try await AuthRelayFixture.make()
+        let poolKey = RelayPoolKey(url: fixture.relayURL, context: .nostrDM)
+        for iteration in 0..<3 {
+            let connection = try XCTUnwrap(fixture.sessionFactory.latestConnection(for: fixture.relayURL))
+            XCTAssertEqual(fixture.manager.debugAuthenticationSessionCount, 1)
+            fixture.manager.dropRelayPools([poolKey])
+            XCTAssertEqual(
+                fixture.manager.debugAuthenticationSessionCount,
+                0,
+                "Release must discard authentication before close callbacks arrive"
+            )
+            connection.fail(error: URLError(.cancelled))
+            await drainMainQueue()
+            XCTAssertEqual(fixture.manager.debugAuthenticationSessionCount, 0)
+            if iteration < 2 {
+                fixture.manager.ensureConnections(to: [fixture.relayURL])
+                let reconnected = await waitUntil {
+                    fixture.sessionFactory.latestConnection(for: fixture.relayURL) !== connection &&
+                    fixture.manager.relays.first(where: { $0.url == fixture.relayURL })?.isConnected == true
+                }
+                XCTAssertTrue(reconnected)
+            }
+        }
+        XCTAssertEqual(fixture.manager.debugAuthenticationSessionCount, 0)
+    }
+
+    private func assertSubscriptionChangePreventsReplay(
+        change: @escaping @MainActor (NostrRelayManager) -> Void
+    ) async throws {
+        let fixture = try await AuthRelayFixture.make()
+        var changeOnResolution = false
+        var didChange = false
+        _ = try await fixture.subscribe(
+            id: "synthetic-changing",
+            authenticationIdentity: {
+                if changeOnResolution {
+                    didChange = true
+                    change(fixture.manager)
+                }
+                return fixture.identity
+            }
+        )
+        try fixture.send("AUTH", "synthetic-challenge")
+        try fixture.send("CLOSED", "synthetic-changing", "auth-required: authenticate")
+        let proof = try await fixture.nextProof(challenge: "synthetic-challenge")
+        fixture.resetSentBaseline()
+
+        changeOnResolution = true
+        try fixture.send("OK", proof.id, true, "")
+
+        let changed = await waitUntil { didChange }
+        XCTAssertTrue(changed)
+        await drainMainQueue()
+        let sentKinds = try fixture.sentREQKinds()
+        XCTAssertFalse(
+            sentKinds.contains(NostrProtocol.EventKind.textNote.rawValue),
+            "The removed or replaced subscription filter must not be replayed"
+        )
+    }
+
+    private func replaySignerChangePreventsReplay(replacement: NostrIdentity?) async throws {
+        let fixture = try await AuthRelayFixture.make()
+        let signer = MutableOptionalIdentity(fixture.identity)
+        let first = try fixture.event(content: "synthetic-first")
+        let revoked = try fixture.event(content: "synthetic-revoked")
+        fixture.publishAccount(first)
+        fixture.publish(revoked, authenticationIdentity: { signer.identity })
+        let proofID = try await fixture.requireAuthentication(first, revoked)
+
+        fixture.onPublication = { _ in
+            signer.identity = replacement
+        }
+        try fixture.emitOK(eventID: proofID, success: true, reason: "")
+
+        let replayedFirst = await waitUntil {
+            (try? fixture.sentEventIDs()) == [first.id]
+        }
+        XCTAssertTrue(replayedFirst)
+        await drainMainQueue()
+        XCTAssertEqual(try fixture.sentEventIDs(), [first.id])
+    }
+
+    /// The "…01" account identity with a different last hex digit
+    /// (Android: NostrIdentity.fromPrivateKey("0".repeat(63) + n)).
+    private func fixtureIdentity(suffix: String) throws -> NostrIdentity {
+        let keyData = Data(hexString: String(repeating: "0", count: 63) + suffix)
+        guard let keyData else {
+            throw AuthRelayFixtureError(message: "fixture key material")
+        }
+        return try NostrIdentity(privateKeyData: keyData)
+    }
+
+    private func frameJSONObject(_ value: Any) throws -> [String: Any] {
+        guard let dict = value as? [String: Any] else {
+            throw AuthRelayFixtureError(message: "expected a JSON object in the frame")
+        }
+        return dict
+    }
 }
 
 @MainActor
@@ -5177,18 +5680,39 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecke
         set { lock.withLock { _deferSendCompletions = newValue } }
     }
     private var deferredSendCompletions: [@Sendable (Error?) -> Void] = []
+    /// Fires synchronously on the main actor from `send` for every EVENT frame
+    /// (Android fixture: afterNextPublication).
+    private var _onPublication: (@MainActor @Sendable (MockRelayConnection) -> Void)?
+    var onPublication: (@MainActor @Sendable (MockRelayConnection) -> Void)? {
+        get { lock.withLock { _onPublication } }
+        set { lock.withLock { _onPublication = newValue } }
+    }
 
     func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void) {
-        let immediateError: (shouldCall: Bool, error: Error?) = lock.withLock {
+        let (immediateCall, error, publicationHook): (Bool, Error?, (@MainActor @Sendable (MockRelayConnection) -> Void)?) = lock.withLock {
             _sentMessages.append(message)
+            let hook: (@MainActor @Sendable (MockRelayConnection) -> Void)?
+            if case .string(let text) = message,
+               let data = text.data(using: .utf8),
+               let array = try? JSONSerialization.jsonObject(with: data) as? [Any],
+               array.first as? String == "EVENT" {
+                hook = _onPublication
+            } else {
+                hook = nil
+            }
             if _deferSendCompletions {
                 deferredSendCompletions.append(completionHandler)
-                return (false, nil)
+                return (false, nil, hook)
             }
-            return (true, _sendError)
+            return (true, _sendError, hook)
         }
-        if immediateError.shouldCall {
-            completionHandler(immediateError.error)
+        if let publicationHook, Thread.isMainThread {
+            MainActor.assumeIsolated {
+                publicationHook(self)
+            }
+        }
+        if immediateCall {
+            completionHandler(error)
         }
     }
 
@@ -5283,6 +5807,15 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecke
         try emit(jsonObject: ["OK", eventID, success, reason])
     }
 
+    func emitAuth(challenge: String) throws {
+        try emit(jsonObject: ["AUTH", challenge])
+    }
+
+    /// Emits an arbitrary JSON array frame (Android fixture: `receive`).
+    func emitArray(_ values: [Any]) throws {
+        try emit(jsonObject: values)
+    }
+
     func emitNotice(message: String) throws {
         try emit(jsonObject: ["NOTICE", message])
     }
@@ -5327,5 +5860,320 @@ private final class VerificationCallCounter: @unchecked Sendable {
         lock.lock()
         value += 1
         lock.unlock()
+    }
+}
+
+@MainActor
+private final class MutableOptionalIdentity {
+    var identity: NostrIdentity?
+
+    init(_ identity: NostrIdentity?) {
+        self.identity = identity
+    }
+}
+
+private struct AuthRelayFixtureError: Error, CustomStringConvertible {
+    let message: String
+    var description: String { message }
+}
+
+/// Deterministic NIP-42 relay fixture built on the production
+/// `NostrRelayManager` and `MockRelaySessionFactory`. Every emitted frame
+/// flows through the real inbound pipeline.
+@MainActor
+private final class AuthRelayFixture {
+    let relayURL = "wss://relay-auth-fixture.example"
+    /// The account identity (Android: privkey "0".repeat(63) + "1").
+    let identity: NostrIdentity
+    let permissionSubject: CurrentValueSubject<LocationChannelManager.PermissionState, Never>
+    let sessionFactory = MockRelaySessionFactory()
+    let manager: NostrRelayManager
+    /// Test hook (Android fixture: afterNextPublication). Fires synchronously
+    /// from the mock socket's `send` for every EVENT frame.
+    var onPublication: (@MainActor @Sendable (MockRelayConnection) -> Void)? {
+        get { sessionFactory.latestConnection(for: relayURL)?.onPublication }
+        set { sessionFactory.latestConnection(for: relayURL)?.onPublication = newValue }
+    }
+    private var consumedFrames = 0
+    private var sentBaseline = 0
+
+    static func make(permission: LocationChannelManager.PermissionState = .denied) async throws -> AuthRelayFixture {
+        let fixture = try AuthRelayFixture(permission: permission)
+        fixture.manager.ensureConnections(to: [fixture.relayURL])
+        let connected = await fixture.waitUntil(timeout: 10) {
+            fixture.sessionFactory.latestConnection(for: fixture.relayURL) != nil &&
+            fixture.manager.relays.first(where: { $0.url == fixture.relayURL })?.isConnected == true
+        }
+        guard connected else {
+            throw AuthRelayFixtureError(message: "fixture relay did not connect")
+        }
+        return fixture
+    }
+
+    private init(permission: LocationChannelManager.PermissionState) throws {
+        let keyData = Data(hexString: String(repeating: "0", count: 63) + "1")
+        guard let keyData else {
+            throw AuthRelayFixtureError(message: "fixture key material")
+        }
+        self.identity = try NostrIdentity(privateKeyData: keyData)
+        let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(permission)
+        self.permissionSubject = permissionSubject
+        let factory = self.sessionFactory
+        self.manager = NostrRelayManager(
+            dependencies: NostrRelayManagerDependencies(
+                activationAllowed: { true },
+                userTorEnabled: { false },
+                hasMutualFavorites: { false },
+                hasLocationPermission: { permissionSubject.value == .authorized },
+                mutualFavoritesPublisher: CurrentValueSubject<Set<Data>, Never>([]).eraseToAnyPublisher(),
+                locationPermissionPublisher: permissionSubject.eraseToAnyPublisher(),
+                torEnforced: { false },
+                torIsReady: { true },
+                torIsForeground: { true },
+                awaitTorReady: { _ in },
+                makeSession: { factory },
+                scheduleAfter: { _, _ in },
+                now: { Date(timeIntervalSince1970: 1_700_000_000) },
+                jitterUnit: { 0.5 },
+                notificationCenter: NotificationCenter(),
+                customRelays: { [] }
+            )
+        )
+    }
+
+    @discardableResult
+    func subscribeAccount(id: String, filter: NostrFilter? = nil) async throws -> [Any] {
+        try await subscribe(id: id, authenticationIdentity: { self.identity }, filter: filter)
+    }
+
+    @discardableResult
+    func subscribe(
+        id: String,
+        authenticationIdentity: (() -> NostrIdentity?)?,
+        filter: NostrFilter? = nil
+    ) async throws -> [Any] {
+        var defaultFilter = NostrFilter()
+        defaultFilter.kinds = [NostrProtocol.EventKind.textNote.rawValue]
+        manager.subscribe(
+            filter: filter ?? defaultFilter,
+            id: id,
+            relayUrls: [relayURL],
+            handler: { _ in },
+            authenticationIdentity: authenticationIdentity
+        )
+        let request = try await nextMessage()
+        guard request[0] as? String == "REQ" else {
+            throw AuthRelayFixtureError(message: "expected the subscription REQ first")
+        }
+        return request
+    }
+
+    func event(content: String, signer: NostrIdentity? = nil) throws -> NostrEvent {
+        let author = signer ?? identity
+        let event = NostrEvent(
+            pubkey: author.publicKeyHex,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            kind: .textNote,
+            tags: [],
+            content: content
+        )
+        return try event.sign(with: author.schnorrSigningKey())
+    }
+
+    func publishAccount(_ event: NostrEvent) {
+        publish(event, authenticationIdentity: { self.identity })
+    }
+
+    func publish(
+        _ event: NostrEvent,
+        authenticationIdentity: (() -> NostrIdentity?)?
+    ) {
+        manager.sendEvent(event, to: [relayURL], authenticationIdentity: authenticationIdentity)
+    }
+
+    func send(_ values: Any...) throws {
+        try latest().emitArray(values)
+    }
+
+    static func framesMatch(_ a: [Any], _ b: [Any]) -> Bool {
+        guard let aData = try? JSONSerialization.data(withJSONObject: a),
+              let bData = try? JSONSerialization.data(withJSONObject: b) else {
+            return false
+        }
+        return aData == bData
+    }
+
+    func emitAuth(challenge: String) throws {
+        try latest().emitAuth(challenge: challenge)
+    }
+
+    func emitRaw(_ string: String) throws {
+        try latest().emitRawString(string)
+    }
+
+    func emitOK(eventID: String, success: Bool, reason: String) throws {
+        try latest().emitOK(eventID: eventID, success: success, reason: reason)
+    }
+
+    func nextMessage() async throws -> [Any] {
+        let connection = try latest()
+        let arrived = await waitUntil(timeout: 10) {
+            connection.sentStrings.count > self.consumedFrames
+        }
+        guard arrived,
+              consumedFrames < connection.sentStrings.count,
+              let data = connection.sentStrings[consumedFrames].data(using: .utf8),
+              let frame = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
+            throw AuthRelayFixtureError(message: "expected a client frame from the relay")
+        }
+        consumedFrames += 1
+        return frame
+    }
+
+    func nextProof(challenge: String, expectedIdentity: NostrIdentity? = nil) async throws -> NostrEvent {
+        let expected = expectedIdentity ?? identity
+        let frame = try await nextMessage()
+        guard frame[0] as? String == "AUTH" else {
+            throw AuthRelayFixtureError(message: "expected an AUTH proof frame")
+        }
+        guard let eventJSON = frame[1] as? [String: Any],
+              let proof = try? NostrEvent(from: eventJSON) else {
+            throw AuthRelayFixtureError(message: "expected a parseable proof event")
+        }
+        guard proof.kind == NostrProtocol.EventKind.relayAuth.rawValue else {
+            throw AuthRelayFixtureError(message: "expected a kind-22242 proof")
+        }
+        guard proof.pubkey == expected.publicKeyHex else {
+            throw AuthRelayFixtureError(message: "proof must use the expected identity")
+        }
+        guard proof.content == "" else {
+            throw AuthRelayFixtureError(message: "proof must have empty content")
+        }
+        guard proof.tags == [["relay", relayURL], ["challenge", challenge]] else {
+            throw AuthRelayFixtureError(message: "proof must bind the relay and the challenge")
+        }
+        let age = Date().timeIntervalSince1970 - TimeInterval(proof.created_at)
+        guard (0...10).contains(age) else {
+            throw AuthRelayFixtureError(message: "proof must be fresh")
+        }
+        guard proof.isValidSignature() else {
+            throw AuthRelayFixtureError(message: "proof must be validly signed")
+        }
+        return proof
+    }
+
+    func requireAuthentication(_ events: NostrEvent...) async throws -> String {
+        let connection = try latest()
+        let sentAll = await waitUntil(timeout: 10) {
+            connection.sentStrings.count - self.sentBaseline >= events.count
+        }
+        guard sentAll else {
+            throw AuthRelayFixtureError(message: "expected \(events.count) publications before authentication")
+        }
+        let published = try sentEventIDs()
+        guard published == events.map(\.id) else {
+            throw AuthRelayFixtureError(
+                message: "expected publications \(events.map(\.id)), got \(published)"
+            )
+        }
+        resetSentBaseline()
+        try emitAuth(challenge: "synthetic-challenge")
+        for event in events {
+            try emitOK(eventID: event.id, success: false, reason: "auth-required: authenticate")
+        }
+        let proofArrived = await waitUntil(timeout: 10) {
+            connection.sentStrings.count - self.sentBaseline == 1
+        }
+        guard proofArrived,
+              let proofFrame = connection.sentStrings.last,
+              let proofData = proofFrame.data(using: .utf8),
+              let proofArray = try? JSONSerialization.jsonObject(with: proofData) as? [Any],
+              proofArray.first as? String == "AUTH",
+              let eventJSON = proofArray[1] as? [String: Any],
+              let proof = try? NostrEvent(from: eventJSON) else {
+            throw AuthRelayFixtureError(message: "expected exactly one AUTH proof frame")
+        }
+        resetSentBaseline()
+        return proof.id
+    }
+
+    func sentEventIDs() throws -> [String] {
+        let connection = try latest()
+        var ids: [String] = []
+        for message in connection.sentStrings.dropFirst(sentBaseline) {
+            guard let data = message.data(using: .utf8),
+                  let frame = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                  frame.first as? String == "EVENT",
+                  let eventJSON = frame[1] as? [String: Any],
+                  let id = eventJSON["id"] as? String else {
+                throw AuthRelayFixtureError(message: "expected only EVENT frames")
+            }
+            ids.append(id)
+        }
+        return ids
+    }
+
+    func sentREQKinds() throws -> [Int] {
+        let connection = try latest()
+        var kinds: [Int] = []
+        for message in connection.sentStrings.dropFirst(sentBaseline) {
+            guard let data = message.data(using: .utf8),
+                  let frame = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                  frame.first as? String == "REQ",
+                  frame.count >= 3,
+                  let filterDict = frame[2] as? [String: Any],
+                  let filterKinds = filterDict["kinds"] as? [Int] else {
+                continue
+            }
+            kinds.append(contentsOf: filterKinds)
+        }
+        return kinds
+    }
+
+    func resetSentBaseline() {
+        sentBaseline = sessionFactory.latestConnection(for: relayURL)?.sentStrings.count ?? 0
+    }
+
+    var allConsumed: Bool {
+        guard let connection = sessionFactory.latestConnection(for: relayURL) else { return false }
+        return consumedFrames == connection.sentStrings.count
+    }
+
+    func reconnect() async throws {
+        let old = try latest()
+        manager.disconnect()
+        old.fail(error: AuthRelayFixtureError(message: "synthetic reconnect"))
+        manager.connect()
+        let reconnected = await waitUntil(timeout: 10) {
+            guard let current = self.sessionFactory.latestConnection(for: self.relayURL),
+                  current !== old else {
+                return false
+            }
+            return self.manager.relays.first(where: { $0.url == self.relayURL })?.isConnected == true
+        }
+        guard reconnected else {
+            throw AuthRelayFixtureError(message: "relay did not reconnect")
+        }
+        consumedFrames = 0
+        sentBaseline = 0
+    }
+
+    private func latest() throws -> MockRelayConnection {
+        guard let connection = sessionFactory.latestConnection(for: relayURL) else {
+            throw AuthRelayFixtureError(message: "no connection to the fixture relay")
+        }
+        return connection
+    }
+
+    private func waitUntil(
+        timeout: TimeInterval = 10,
+        condition: @escaping @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return condition()
     }
 }

@@ -223,6 +223,81 @@ struct NostrTransportTests {
         #expect(probe.pendingGiftWrapIDs.isEmpty)
     }
 
+    @Test("Gift wraps carry originating account and channel signers for NIP-42 relay auth")
+    @MainActor
+    func giftWrapsCarryOriginatingSignersForRelayAuthentication() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let accountSender = try NostrIdentity.generate()
+        let channelSender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((64..<96).map(UInt8.init))
+        let shortPeerID = PeerID(hexData: noiseKey).toShort()
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "Carol"
+        )
+        let probe = NostrTransportProbe()
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [noiseKey: relationship] },
+                favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { $0 == shortPeerID ? relationship : nil },
+                currentIdentity: { accountSender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: { probe.record(event: $0) },
+                scheduleAfter: { delay, action in
+                    probe.enqueueScheduledAction(delay: delay, action: action)
+                },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore(),
+                geohashForIdentity: { identity in
+                    identity.publicKeyHex == channelSender.publicKeyHex ? "9q8yy" : nil
+                },
+                sendEventAuthenticated: { event, _, authenticationIdentity in
+                    probe.record(event: event, authenticationIdentity: authenticationIdentity)
+                },
+                sendEventImmediatelyAuthenticated: { event, _, authenticationIdentity, completion in
+                    probe.record(event: event, authenticationIdentity: authenticationIdentity)
+                    completion(true)
+                }
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+
+        // 1. Confirmed account DM (sendEventImmediatelyAuthenticated)
+        transport.sendPrivateMessage("account-dm", to: shortPeerID, recipientNickname: "Carol", messageID: "auth-dm-1")
+        // 2. Queued favorite notification (sendEventAuthenticated)
+        transport.sendFavoriteNotification(to: shortPeerID, isFavorite: true)
+        // 3. Confirmed geohash DM (sendEventImmediatelyAuthenticated on channel signer)
+        transport.sendPrivateMessageGeohashConfirmed(
+            content: "geo-dm",
+            toRecipientHex: recipient.publicKeyHex,
+            from: channelSender,
+            messageID: "auth-geo-1",
+            completion: { _ in }
+        )
+
+        let sentAll = await TestHelpers.waitUntil({ probe.sentEvents.count == 3 }, timeout: TestConstants.settleTimeout)
+        try #require(sentAll)
+
+        let events = probe.sentEvents
+        let accountAuthEvents = events.filter { probe.recordedAuthenticationPubkey(for: $0.id) == accountSender.publicKeyHex }
+        let channelAuthEvents = events.filter { probe.recordedAuthenticationPubkey(for: $0.id) == channelSender.publicKeyHex }
+        #expect(accountAuthEvents.count == 2)
+        #expect(channelAuthEvents.count == 1)
+        // Every gift wrap's NIP-42 signer must be its originating key, never
+        // the ephemeral outer kind-1059 wrap pubkey.
+        for event in events {
+            let authPubkey = try #require(probe.recordedAuthenticationPubkey(for: event.id))
+            #expect(authPubkey != event.pubkey)
+        }
+    }
+
     @Test("Additional Nostr routes make non-favorite peers reachable and report relay OK")
     @MainActor
     func additionalNostrRoutesEnableNonFavoritePrivateMessagesAndReportRelayOK() async throws {
@@ -2196,6 +2271,7 @@ private final class NostrTransportProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var sentEventsStorage: [NostrEvent] = []
     private var pendingGiftWrapIDsStorage: [String] = []
+    private var recordedAuthenticationIdentitiesStorage: [String: String] = [:]
     private var scheduledActionsStorage: [(@Sendable () -> Void)] = []
 
     var sentEvents: [NostrEvent] {
@@ -2219,6 +2295,21 @@ private final class NostrTransportProbe: @unchecked Sendable {
     func record(event: NostrEvent) {
         lock.lock()
         sentEventsStorage.append(event)
+        lock.unlock()
+    }
+
+    func recordedAuthenticationPubkey(for eventID: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedAuthenticationIdentitiesStorage[eventID]
+    }
+
+    func record(event: NostrEvent, authenticationIdentity: (() -> NostrIdentity?)?) {
+        lock.lock()
+        sentEventsStorage.append(event)
+        if let authenticationIdentity, let identity = authenticationIdentity() {
+            recordedAuthenticationIdentitiesStorage[event.id] = identity.publicKeyHex
+        }
         lock.unlock()
     }
 

@@ -521,6 +521,7 @@ extension ChatViewModelBootstrapper {
         logPrefix: String,
         queueIfDisconnected: Bool = true,
         requiresLocationAuthorization: Bool = false,
+        authenticationIdentity: (() -> NostrIdentity?)? = nil,
         closestRelays: @MainActor (String, Int) -> [String] = { GeoRelayDirectory.shared.closestRelays(toGeohash: $0, count: $1) },
         relayManager: NostrRelayManager = .shared
     ) {
@@ -534,7 +535,8 @@ extension ChatViewModelBootstrapper {
             event,
             to: relays,
             queueIfDisconnected: queueIfDisconnected,
-            requiresLocationAuthorization: requiresLocationAuthorization
+            requiresLocationAuthorization: requiresLocationAuthorization,
+            authenticationIdentity: authenticationIdentity
         )
     }
 
@@ -549,10 +551,35 @@ extension ChatViewModelBootstrapper {
         let gateway = GatewayService.shared
 
         gateway.publishToRelays = { event, geohash in
-            Self.publishToGeoRelays(event: event, geohash: geohash, logPrefix: "🌐 Gateway")
+            Self.publishToGeoRelays(
+                event: event,
+                geohash: geohash,
+                logPrefix: "🌐 Gateway",
+                // A gateway uplink authenticates with THIS device's channel
+                // identity for the event's cell, resolved lazily from the
+                // `g` tag: NIP-42 authorizes the connection, not the carried
+                // event's author.
+                authenticationIdentity: {
+                    event.tags.first(where: { $0.count >= 2 && $0[0] == "g" })?
+                        .dropFirst().first
+                        .flatMap { try? NostrIdentityBridge.shared.deriveIdentity(forGeohash: $0) }
+                }
+            )
         }
         gateway.publishToDefaultRelays = { event in
-            NostrRelayManager.shared.sendEvent(event, isolationContext: .nostrDM)
+            NostrRelayManager.shared.sendEvent(
+                event,
+                isolationContext: .nostrDM,
+                // Only authenticate with the persistent account identity when
+                // flushing this device's own held public-handle event.
+                authenticationIdentity: {
+                    guard let identity = try? NostrIdentityBridge.shared.getCurrentNostrIdentity(),
+                          identity.publicKeyHex.lowercased() == event.pubkey.lowercased() else {
+                        return nil
+                    }
+                    return identity
+                }
+            )
         }
         gateway.broadcastToMesh = { [weak bleService] payload in
             bleService?.broadcastNostrCarrier(payload)

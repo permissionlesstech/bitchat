@@ -29,6 +29,11 @@ extension ChatViewModelBootstrapper {
                 logPrefix: "🌉 Bridge",
                 queueIfDisconnected: !isPresence,
                 requiresLocationAuthorization: fromOwnLocation,
+                // Bridge rendezvous traffic authenticates with the local
+                // rendezvous identity of the cell.
+                authenticationIdentity: { [idBridge] in
+                    try? idBridge.deriveIdentity(forBridgeRendezvous: cell)
+                },
                 closestRelays: closestRelays,
                 relayManager: relayManager
             )
@@ -37,7 +42,11 @@ extension ChatViewModelBootstrapper {
             Self.subscribeBridgeRendezvous(
                 cells: cells,
                 closestRelays: closestRelays,
-                relayManager: relayManager
+                relayManager: relayManager,
+                authenticationIdentity: { [idBridge] in
+                    guard let cell = cells.first else { return nil }
+                    return try? idBridge.deriveIdentity(forBridgeRendezvous: cell)
+                }
             ) { event in
                 bridge?.handleRendezvousEvent(event, signatureAlreadyVerified: true)
             }
@@ -200,10 +209,15 @@ extension ChatViewModelBootstrapper {
             // not geo relays — sender and recipient share no cell.
             // This confirmed path never falls back to the volatile relay
             // queue; bridge dedup is committed only after NIP-20 OK.
+            // Courier drops deliberately omit `authenticationIdentity` (nil ->
+            // NIP-42 disabled, fail closed): drops are published under
+            // throwaway keys and their subscriptions read rotating recipient
+            // tags, so proving any stable key would link the traffic they protect.
             NostrRelayManager.shared.sendEventImmediately(event, completion: completion)
         }
         courier.openSubscription = { tagsHex in
             NostrRelayManager.shared.unsubscribe(id: Self.courierDropSubscriptionID)
+            // Deliberately unauthenticated (`authenticationIdentity == nil`).
             NostrRelayManager.shared.subscribe(
                 filter: .courierDrops(
                     recipientTagsHex: tagsHex,
@@ -469,6 +483,7 @@ extension ChatViewModelBootstrapper {
         cells: [String],
         closestRelays: (String, Int) -> [String] = { GeoRelayDirectory.shared.closestRelays(toGeohash: $0, count: $1) },
         relayManager: NostrRelayManager = .shared,
+        authenticationIdentity: (() -> NostrIdentity?)? = nil,
         onEvent: @escaping (NostrEvent) -> Void
     ) {
         guard let cell = cells.first else { return }
@@ -483,7 +498,8 @@ extension ChatViewModelBootstrapper {
             filter: .bridgeRendezvous(cells, since: Date().addingTimeInterval(-BridgeService.Limits.maxEventAgeSeconds)),
             id: Self.bridgeSubscriptionID,
             relayUrls: relays,
-            handler: onEvent
+            handler: onEvent,
+            authenticationIdentity: authenticationIdentity
         )
     }
 }

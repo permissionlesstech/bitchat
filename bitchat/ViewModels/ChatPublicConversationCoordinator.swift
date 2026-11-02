@@ -442,7 +442,13 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
                         SecureLogger.warning("Geo: no geohash relays available for \(channel.geohash); refusing default-relay fallback", category: .nostr)
                         return
                     }
-                    NostrRelayManager.shared.sendEvent(event, to: targetRelays)
+                    // Public geohash messages authenticate with the channel
+                    // identity that signed them (Android: NostrClient.sendGeohashMessage).
+                    NostrRelayManager.shared.sendEvent(
+                        event,
+                        to: targetRelays,
+                        authenticationIdentity: { identity }
+                    )
                 } catch {
                     SecureLogger.error("❌ Failed to send geohash raw message: \(error)", category: .session)
                 }

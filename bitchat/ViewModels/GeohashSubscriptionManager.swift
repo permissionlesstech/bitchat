@@ -385,6 +385,8 @@ final class GeohashSubscriptionManager {
         )
         let geoIsolationContext = TorURLSession.IsolationContext.nostrGeo(expectedGeohash)
         replayingGeoSubscriptionID = subID
+        // Geohash chat authenticates with the channel's derived identity.
+        let channelIdentity = try? context.deriveNostrIdentity(forGeohash: expectedGeohash)
         relayManager.subscribe(
             filter: filter,
             id: subID,
@@ -409,7 +411,8 @@ final class GeohashSubscriptionManager {
                 MainActor.assumeIsolated {
                     self?.endHistoryReplay(for: subID)
                 }
-            }
+            },
+            authenticationIdentity: { channelIdentity }
         )
     }
 
@@ -432,16 +435,24 @@ final class GeohashSubscriptionManager {
             pubkey: identity.publicKeyHex,
             since: Date().addingTimeInterval(-TransportConfig.nostrDMSubscribeLookbackSeconds)
         )
-        relayManager.subscribe(filter: dmFilter, id: dmSub, isolationContext: geoIsolationContext) { [weak self] giftWrap in
-            MainActor.assumeIsolated {
-                self?.inbound.handleGiftWrap(
-                    giftWrap,
-                    id: identity,
-                    geohash: expectedGeohash,
-                    outerSignatureAlreadyVerified: true
-                )
-            }
-        }
+        // Channel DMs authenticate with the channel identity that keys their
+        // gift-wrap mailbox.
+        relayManager.subscribe(
+            filter: dmFilter,
+            id: dmSub,
+            isolationContext: geoIsolationContext,
+            handler: { [weak self] giftWrap in
+                MainActor.assumeIsolated {
+                    self?.inbound.handleGiftWrap(
+                        giftWrap,
+                        id: identity,
+                        geohash: expectedGeohash,
+                        outerSignatureAlreadyVerified: true
+                    )
+                }
+            },
+            authenticationIdentity: { identity }
+        )
     }
 
     @MainActor
@@ -463,10 +474,13 @@ final class GeohashSubscriptionManager {
         if targetRelays.isEmpty {
             SecureLogger.warning("Geo: no geohash relays available for \(canonicalGeohash); not sending", category: .nostr)
         } else {
+            // Public geohash messages authenticate with the channel identity
+            // that signed them.
             relayManager.sendEvent(
                 event,
                 to: targetRelays,
-                isolationContext: .nostrGeo(canonicalGeohash)
+                isolationContext: .nostrGeo(canonicalGeohash),
+                authenticationIdentity: { identity }
             )
         }
 
@@ -603,17 +617,21 @@ final class GeohashSubscriptionManager {
             limit: TransportConfig.nostrGeohashSampleLimit
         )
         let subRelays = dependencies.closestRelays(normalized, TransportConfig.nostrGeoRelayCount)
+        // Sampling authenticates with the sampled cell's derived channel identity.
+        let sampleIdentity = try? context.deriveNostrIdentity(forGeohash: normalized)
         relayManager.subscribe(
             filter: filter,
             id: subID,
             relayUrls: subRelays,
-            isolationContext: .nostrGeo(normalized)
-        ) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self, Self.eventMatchesGeohash(event, geohash: normalized) else { return }
-                self.presence.subscribeNostrEvent(event, gh: normalized)
-            }
-        }
+            isolationContext: .nostrGeo(normalized),
+            handler: { [weak self] event in
+                MainActor.assumeIsolated {
+                    guard let self, Self.eventMatchesGeohash(event, geohash: normalized) else { return }
+                    self.presence.subscribeNostrEvent(event, gh: normalized)
+                }
+            },
+            authenticationIdentity: { sampleIdentity }
+        )
         // Only record locally if the relay manager actually accepted the REQ
         // (avoids permanently poisoning sampling diff when activation is closed).
         if relayManager.hasRegisteredSubscription(id: subID) {
@@ -657,11 +675,18 @@ final class GeohashSubscriptionManager {
 
         let filter = Self.accountInboxFilter(pubkey: currentIdentity.publicKeyHex)
 
-        context.nostrRelayManager?.subscribe(filter: filter, id: "chat-messages", isolationContext: .nostrDM) { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.inbound.handleNostrMessage(event, outerSignatureAlreadyVerified: true)
-            }
-        }
+        context.nostrRelayManager?.subscribe(
+            filter: filter,
+            id: "chat-messages",
+            isolationContext: .nostrDM,
+            handler: { [weak self] event in
+                Task { @MainActor [weak self] in
+                    self?.inbound.handleNostrMessage(event, outerSignatureAlreadyVerified: true)
+                }
+            },
+            // Account DMs authenticate with the persistent account identity.
+            authenticationIdentity: { currentIdentity }
+        )
         observeDMRelayListInputs()
         publishDMRelayListIfChanged()
     }
@@ -687,7 +712,13 @@ final class GeohashSubscriptionManager {
             relays: advertisedRelays,
             mode: PrivacyModeSettings.mode,
             send: { event, completion in
-                relayManager.sendEventImmediately(event, to: publishRelays, isolationContext: .nostrDM, completion: completion)
+                relayManager.sendEventImmediately(
+                    event,
+                    to: publishRelays,
+                    isolationContext: .nostrDM,
+                    authenticationIdentity: { identity },
+                    completion: completion
+                )
             },
             isStillCurrent: { [weak self] in
                 PrivacyModeSettings.mode != .stealth
@@ -784,17 +815,19 @@ final class GeohashSubscriptionManager {
             relayManager.subscribe(
                 filter: dmFilter,
                 id: dmSub,
-                isolationContext: .nostrGeo(expectedGeohash)
-            ) { [weak self] giftWrap in
-                MainActor.assumeIsolated {
-                    self?.inbound.handleGiftWrap(
-                        giftWrap,
-                        id: identity,
-                        geohash: channel.geohash,
-                        outerSignatureAlreadyVerified: true
-                    )
-                }
-            }
+                isolationContext: .nostrGeo(expectedGeohash),
+                handler: { [weak self] giftWrap in
+                    MainActor.assumeIsolated {
+                        self?.inbound.handleGiftWrap(
+                            giftWrap,
+                            id: identity,
+                            geohash: channel.geohash,
+                            outerSignatureAlreadyVerified: true
+                        )
+                    }
+                },
+                authenticationIdentity: { identity }
+            )
         }
     }
 }

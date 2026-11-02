@@ -216,14 +216,17 @@ final class NostrRelayManager {
 
     // Message queue for reliability
     struct PendingSend {
+        let queueID: UInt64
         var event: NostrEvent
         var pendingPools: Set<RelayPoolKey>
         var encodedMessage: String? = nil
         var requiresLocationAuthorization: Bool
         var enqueuedAt: Date
         var retryCountByPool: [RelayPoolKey: Int] = [:]
+        var authenticationIdentity: (() -> NostrIdentity?)?
     }
     @ObservationIgnored var messageQueue: [PendingSend] = []
+    @ObservationIgnored var pendingSendSequence: UInt64 = 0
 
     struct FireAndForgetWriteKey: Hashable {
         let eventID: String
@@ -240,6 +243,7 @@ final class NostrRelayManager {
     }
 
     struct InFlightFireAndForgetWrite {
+        let queueID: UInt64
         let token: UUID
         let connectionID: ObjectIdentifier
         let event: NostrEvent
@@ -248,22 +252,40 @@ final class NostrRelayManager {
         let requiresLocationAuthorization: Bool
         let enqueuedAt: Date
         let retryCount: Int
+        let authenticationIdentity: (() -> NostrIdentity?)?
     }
     @ObservationIgnored var inFlightFireAndForgetWrites: [FireAndForgetWriteKey: InFlightFireAndForgetWrite] = [:]
 
     /// Non-queued sends whose callers require relay durability via NIP-01 `OK`.
     struct ConfirmedSendState {
+        let queueID: UInt64
         let token: UUID
         let event: NostrEvent
+        let authenticationIdentity: (() -> NostrIdentity?)?
         var awaitingPools: Set<RelayPoolKey>
         var awaitingConnectPools: Set<RelayPoolKey>
         var pendingOKCountByPool: [RelayPoolKey: Int]
         // A replaced attempt's unfinished writes can still fail locally. Track
         // their callbacks separately from relay OKs, which only carry an event ID.
         var pendingWriteTokensByPool: [RelayPoolKey: Set<UUID>]
+        var authRetryingPools: Set<RelayPoolKey> = []
         var completion: ((Bool) -> Void)?
     }
     @ObservationIgnored var confirmedSends: [String: ConfirmedSendState] = [:]
+    // Per-socket NIP-42 authentication state, keyed by relay pool and bound to
+    // the exact connection it belongs to: replacement, release, quarantine,
+    // disconnect, and panic all discard the session.
+    @ObservationIgnored var authentication: [RelayPoolKey: RelayAuthenticationState] = [:]
+    /// Originating NIP-42 signer per active subscription id. An absent entry
+    /// disables relay authentication for that subscription (never falls back to
+    /// the persistent account identity).
+    @ObservationIgnored var subscriptionAuthentication: [String: () -> NostrIdentity?] = [:]
+    /// Monotonic per-subscription generation bumped on every registration or
+    /// replacement so authenticated replay never replays a superseded filter.
+    @ObservationIgnored var subscriptionGeneration: [String: UInt64] = [:]
+    @ObservationIgnored var nextSubscriptionGeneration: UInt64 = 0
+    /// Bounded awaiting-OK deliveries for authenticated `sendEvent` calls.
+    @ObservationIgnored var awaitingAuthOKDeliveries: [AwaitingAuthOKDelivery] = []
     @ObservationIgnored var pendingSendDropCount = 0
     @ObservationIgnored let encoder = JSONEncoder()
     var shouldUseTor: Bool { dependencies.userTorEnabled() }
@@ -376,6 +398,7 @@ final class NostrRelayManager {
                     self.inFlightFireAndForgetWrites = self.inFlightFireAndForgetWrites.filter {
                         !$0.value.requiresLocationAuthorization
                     }
+                    self.purgeLocationAuthorizedAwaitingAuthOKDeliveries()
                 }
                 if authorized == self.hasLocationPermission { return }
                 self.hasLocationPermission = authorized
@@ -492,6 +515,7 @@ final class NostrRelayManager {
 
     @discardableResult
     func removeConnection(for poolKey: RelayPoolKey) -> NostrRelayConnectionProtocol? {
+        authentication.removeValue(forKey: poolKey)
         guard let removed = connections.removeValue(forKey: poolKey) else { return nil }
         if poolKey.context.isDynamicGeohash {
             let remaining = (activeGeohashContextCounts[poolKey.context] ?? 1) - 1
@@ -506,6 +530,7 @@ final class NostrRelayManager {
 
     func removeAllConnections() {
         connections.removeAll()
+        authentication.removeAll()
         activeGeohashContextCounts.removeAll()
     }
 
@@ -722,6 +747,7 @@ final class NostrRelayManager {
         cancelAllConnectTimeoutTasks()
         cancelAllKeepaliveTasks()
         let activeContexts = Set(connections.keys.map(\.context)).union(relayStates.map(\.isolationContext))
+        requeueAwaitingAuthOKDeliveries(for: nil)
         for (_, task) in connections {
             task.cancel(with: .goingAway, reason: nil)
         }
@@ -775,6 +801,11 @@ final class NostrRelayManager {
                 inboundRouter.removeRecentInboundEvents(forSubscriptionID: id)
                 subscribeCoalesce.removeValue(forKey: id)
                 subscriptionRequestState.removeValue(forKey: id)
+                subscriptionAuthentication.removeValue(forKey: id)
+                subscriptionGeneration.removeValue(forKey: id)
+                for state in authentication.values {
+                    state.session.forgetSubscription(id)
+                }
                 if let parked = pendingEOSECallbacks.removeValue(forKey: id) {
                     unblockedCallbacks.append(parked.callback)
                 }
@@ -837,6 +868,8 @@ final class NostrRelayManager {
         pendingSubscriptions.removeAll()
         messageHandlers.removeAll()
         subscriptionRequestState.removeAll()
+        subscriptionAuthentication.removeAll()
+        subscriptionGeneration.removeAll()
         subscribeCoalesce.removeAll()
         eoseTrackers.removeAll()
         pendingEOSECallbacks.removeAll()
@@ -855,6 +888,7 @@ final class NostrRelayManager {
         Self.clearPendingGiftWraps()
         confirmedSends.removeAll()
         inFlightFireAndForgetWrites.removeAll()
+        awaitingAuthOKDeliveries.removeAll()
         invalidSignatureStrikes.removeAll()
 
         messageQueue.removeAll()

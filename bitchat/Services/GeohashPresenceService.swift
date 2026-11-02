@@ -112,7 +112,14 @@ final class GeohashPresenceService {
                 event,
                 to: relays,
                 queueIfDisconnected: false,
-                requiresLocationAuthorization: true
+                requiresLocationAuthorization: true,
+                // Presence (kind 20001) authenticates with the cell's derived
+                // identity, resolved lazily from the `g` tag.
+                authenticationIdentity: {
+                    event.tags.first(where: { $0.count >= 2 && $0[0] == "g" })?
+                        .dropFirst().first
+                        .flatMap { try? idBridge.deriveIdentity(forGeohash: $0) }
+                }
             )
         }
         self.sleeper = { nanoseconds in

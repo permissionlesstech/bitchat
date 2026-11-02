@@ -2,6 +2,9 @@ import Foundation
 
 enum NostrRequest: Encodable {
     case event(NostrEvent)
+    /// NIP-42 authentication; sent only to the challenging connection,
+    /// never published as an event.
+    case auth(NostrEvent)
     case subscribe(id: String, filters: [NostrFilter])
     case close(id: String)
 
@@ -11,6 +14,10 @@ enum NostrRequest: Encodable {
         switch self {
         case .event(let event):
             try container.encode("EVENT")
+            try container.encode(event)
+
+        case .auth(let event):
+            try container.encode("AUTH")
             try container.encode(event)
 
         case .subscribe(let id, let filters):
@@ -40,6 +47,13 @@ struct NostrFilter: Encodable {
 
     init() {
         // Default initializer
+    }
+
+    /// The first `g` tag filter value (Android: NostrFilter.getGeohash).
+    /// Used to resolve the originating channel identity for relay
+    /// authentication on geohash-scoped subscriptions.
+    func getGeohash() -> String? {
+        tagFilters?["g"]?.first
     }
 
     func encode(to encoder: Encoder) throws {
