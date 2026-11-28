@@ -626,6 +626,142 @@ struct MessageDeduplicationServiceTests {
 
         // If we reach here without crashes, the test passes
     }
+
+    // MARK: - Async Preload Ordering, Clear Isolation & Recovery Tests
+
+    @Test @MainActor func asyncPreload_preservesFreshLiveSessionIDsAtTailWhenHistoricalStoreFillsCapacity() async throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dedup-preload-order-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        try JSONEncoder().encode(["old-1", "old-2", "old-3"]).write(to: fileURL, options: [.atomic])
+
+        let readStarted = DispatchSemaphore(value: 0)
+        let allowRead = DispatchSemaphore(value: 0)
+        let store = NostrProcessedEventStore(
+            fileURL: fileURL,
+            saveEventIDs: { ids in
+                try JSONEncoder().encode(ids).write(to: fileURL, options: [.atomic])
+            },
+            readData: { url in
+                readStarted.signal()
+                allowRead.wait()
+                return try Data(contentsOf: url)
+            }
+        )
+
+        let service = MessageDeduplicationService(
+            contentCapacity: 10,
+            nostrEventCapacity: 3,
+            nostrEventStore: store,
+            persistDebounceNanoseconds: 0
+        )
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                readStarted.wait()
+                continuation.resume()
+            }
+        }
+        service.recordNostrEvent("live-new", persist: false)
+        allowRead.signal()
+        await service.waitForNostrEventPreload()
+
+        #expect(service.hasProcessedNostrEvent("live-new"))
+        #expect(service.hasProcessedNostrEvent("old-2"))
+        #expect(service.hasProcessedNostrEvent("old-3"))
+        #expect(!service.hasProcessedNostrEvent("old-1"))
+    }
+
+    @Test @MainActor func asyncPreload_retriesAfterTransientReadErrorOnceStorageRecovers() async throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dedup-preload-retry-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        try JSONEncoder().encode(["old-1", "old-2"]).write(to: fileURL, options: [.atomic])
+
+        final class LockState: @unchecked Sendable {
+            private let lock = NSLock()
+            var failRead = true
+            func shouldFail() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return failRead
+            }
+            func unlockStorage() {
+                lock.lock()
+                failRead = false
+                lock.unlock()
+            }
+        }
+
+        let lockState = LockState()
+        let store = NostrProcessedEventStore(
+            fileURL: fileURL,
+            saveEventIDs: { ids in
+                try JSONEncoder().encode(ids).write(to: fileURL, options: [.atomic])
+            },
+            readData: { url in
+                if lockState.shouldFail() {
+                    throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)
+                }
+                return try Data(contentsOf: url)
+            }
+        )
+
+        let service = MessageDeduplicationService(
+            contentCapacity: 10,
+            nostrEventCapacity: 10,
+            nostrEventStore: store,
+            persistDebounceNanoseconds: 0
+        )
+
+        await service.waitForNostrEventPreload()
+        #expect(!service.hasProcessedNostrEvent("old-1"))
+
+        lockState.unlockStorage()
+        await service.waitForNostrEventPreload()
+        #expect(service.hasProcessedNostrEvent("old-1"))
+        #expect(service.hasProcessedNostrEvent("old-2"))
+    }
+
+    @Test @MainActor func clearNostrCaches_blocksInFlightPreloadFromRepopulatingCache() async throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dedup-clear-race-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        try JSONEncoder().encode(["old-1"]).write(to: fileURL, options: [.atomic])
+
+        let readStarted = DispatchSemaphore(value: 0)
+        let allowRead = DispatchSemaphore(value: 0)
+        let store = NostrProcessedEventStore(
+            fileURL: fileURL,
+            saveEventIDs: { ids in
+                try JSONEncoder().encode(ids).write(to: fileURL, options: [.atomic])
+            },
+            readData: { url in
+                readStarted.signal()
+                allowRead.wait()
+                return try Data(contentsOf: url)
+            }
+        )
+
+        let service = MessageDeduplicationService(
+            contentCapacity: 10,
+            nostrEventCapacity: 10,
+            nostrEventStore: store,
+            persistDebounceNanoseconds: 0
+        )
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                readStarted.wait()
+                continuation.resume()
+            }
+        }
+        service.clearNostrCaches()
+        allowRead.signal()
+        await service.waitForNostrEventPreload()
+
+        #expect(!service.hasProcessedNostrEvent("old-1"))
+    }
 }
 
 // MARK: - LRU Cache Thread Safety Tests

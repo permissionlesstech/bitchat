@@ -107,9 +107,10 @@ final class BoardStore {
         )
         if self.fileStore.fileURL != nil {
             // Restore off the calling thread (cold launch on MainActor) on the
-            // serial store queue. Every read/write (`posts`, `syncCandidates`,
-            // `ingest`, `wipe`) serializes on `queue`, so callers are linearly
-            // ordered after restore without blocking init().
+            // serial store queue. Every synchronous accessor (`posts`,
+            // `syncCandidates`, `ingest`, `wipe`) serializes on `queue` after
+            // restore without blocking `init()`, while `@Published postsSnapshot`
+            // updates asynchronously once restore completes.
             queue.async { [self] in
                 loadFromDiskLocked()
             }
@@ -125,7 +126,11 @@ final class BoardStore {
         guard let rawPacket = packet.toBinaryData(padding: false) else { return .rejected }
         let nowMs = currentMs()
         return queue.sync {
+            let postIDsBefore = posts.map(\.post.postID)
             let result = ingestLocked(wire, packet: packet, rawPacket: rawPacket, nowMs: nowMs)
+            if posts.map(\.post.postID) != postIDsBefore {
+                publishSnapshotLocked()
+            }
             if result == .accepted {
                 persistLocked()
                 if case .post(let post) = wire {
@@ -144,7 +149,11 @@ final class BoardStore {
     func posts(forGeohash geohash: String) -> [BoardPostPacket] {
         let nowMs = currentMs()
         return queue.sync {
+            let countBefore = posts.count
             pruneExpiredLocked(nowMs: nowMs)
+            if posts.count != countBefore {
+                publishSnapshotLocked()
+            }
             return posts.map(\.post).filter { $0.geohash == geohash }
         }
     }
@@ -153,7 +162,11 @@ final class BoardStore {
     func syncCandidates() -> [BitchatPacket] {
         let nowMs = currentMs()
         return queue.sync {
+            let countBefore = posts.count
             pruneExpiredLocked(nowMs: nowMs)
+            if posts.count != countBefore {
+                publishSnapshotLocked()
+            }
             return posts.map(\.packet) + tombstones.map(\.packet)
         }
     }
@@ -167,9 +180,9 @@ final class BoardStore {
             tombstones.removeAll()
             fileStore.removeIgnoringErrors()
             publishSnapshotLocked()
-        }
-        DispatchQueue.main.async { [weak self] in
-            self?.didWipe.send()
+            DispatchQueue.main.async { [weak self] in
+                self?.didWipe.send()
+            }
         }
     }
 
@@ -180,18 +193,16 @@ final class BoardStore {
         packet: BitchatPacket,
         rawPacket: Data,
         nowMs: UInt64,
-        retainUntilOverride: UInt64? = nil,
-        publishSnapshot: Bool = true
+        retainUntilOverride: UInt64? = nil
     ) -> BoardIngestResult {
-        pruneExpiredLocked(nowMs: nowMs, publishSnapshot: publishSnapshot)
+        pruneExpiredLocked(nowMs: nowMs)
         switch wire {
         case .post(let post):
             return ingestPostLocked(
                 post,
                 packet: packet,
                 rawPacket: rawPacket,
-                nowMs: nowMs,
-                publishSnapshot: publishSnapshot
+                nowMs: nowMs
             )
         case .tombstone(let tombstone):
             return ingestTombstoneLocked(
@@ -199,8 +210,7 @@ final class BoardStore {
                 packet: packet,
                 rawPacket: rawPacket,
                 nowMs: nowMs,
-                retainUntilOverride: retainUntilOverride,
-                publishSnapshot: publishSnapshot
+                retainUntilOverride: retainUntilOverride
             )
         }
     }
@@ -209,8 +219,7 @@ final class BoardStore {
         _ post: BoardPostPacket,
         packet: BitchatPacket,
         rawPacket: Data,
-        nowMs: UInt64,
-        publishSnapshot: Bool = true
+        nowMs: UInt64
     ) -> BoardIngestResult {
         guard post.expiresAt > nowMs else { return .rejected }
         // Receive-time sanity (this is the single chokepoint for radio, sync,
@@ -236,9 +245,6 @@ final class BoardStore {
         if posts.count > Limits.maxPosts {
             evictOldestLocked(from: posts, keep: Limits.maxPosts)
         }
-        if publishSnapshot {
-            publishSnapshotLocked()
-        }
         // Even when the new post itself was the eviction victim it stays
         // valid mesh-wide; peers with room should still receive it.
         return .accepted
@@ -249,8 +255,7 @@ final class BoardStore {
         packet: BitchatPacket,
         rawPacket: Data,
         nowMs: UInt64,
-        retainUntilOverride: UInt64? = nil,
-        publishSnapshot: Bool = true
+        retainUntilOverride: UInt64? = nil
     ) -> BoardIngestResult {
         // Dedup by (postID, authorSigningKey) so an attacker's orphan tombstone
         // signed with a different key cannot block the genuine author's
@@ -282,9 +287,6 @@ final class BoardStore {
             tombstones.removeAll {
                 $0.tombstone.postID == tombstone.postID
                     && $0.tombstone.authorSigningKey != tombstone.authorSigningKey
-            }
-            if publishSnapshot {
-                publishSnapshotLocked()
             }
         } else if let retainUntilOverride {
             // Restored from disk: the post is long gone, so trust the
@@ -336,13 +338,9 @@ final class BoardStore {
         posts.removeAll { victimIDs.contains($0.post.postID) }
     }
 
-    private func pruneExpiredLocked(nowMs: UInt64, publishSnapshot: Bool = true) {
-        let postsBefore = posts.count
+    private func pruneExpiredLocked(nowMs: UInt64) {
         posts.removeAll { $0.post.expiresAt <= nowMs }
         tombstones.removeAll { $0.retainUntil <= nowMs }
-        if publishSnapshot && posts.count != postsBefore {
-            publishSnapshotLocked()
-        }
     }
 
     private func publishSnapshotLocked() {
@@ -383,8 +381,7 @@ final class BoardStore {
                 packet: packet,
                 rawPacket: entry.packet,
                 nowMs: nowMs,
-                retainUntilOverride: entry.retainUntil,
-                publishSnapshot: false
+                retainUntilOverride: entry.retainUntil
             )
         }
         publishSnapshotLocked()

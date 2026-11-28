@@ -130,8 +130,17 @@ private final class MockChatNostrContext: ChatNostrContext {
     private(set) var recordedNostrEventIDs: [String] = []
     private var processedNostrEventIDs: Set<String> = []
     private(set) var clearProcessedNostrEventsCount = 0
+    var onWaitForNostrEventPreload: (@MainActor () async -> Void)?
 
     func hasProcessedNostrEvent(_ eventID: String) -> Bool { processedNostrEventIDs.contains(eventID) }
+
+    func waitForNostrEventPreload() async {
+        await onWaitForNostrEventPreload?()
+    }
+
+    func markPreloadedNostrEventID(_ eventID: String) {
+        processedNostrEventIDs.insert(eventID)
+    }
 
     func recordProcessedNostrEvent(_ eventID: String) {
         processedNostrEventIDs.insert(eventID)
@@ -501,6 +510,86 @@ struct ChatNostrCoordinatorContextTests {
         await drainMainQueue()
         #expect(context.recordedNostrEventIDs == [giftWrap.id])
         #expect(context.handledPrivateMessages.count == 1)
+    }
+
+    @Test @MainActor
+    func handleGiftWrap_waitsForNostrEventPreloadBeforeDecryptingPersistedDM() async throws {
+        final class PreloadGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            private var released = false
+            private var enteredCont: CheckedContinuation<Void, Never>?
+            private var releaseCont: CheckedContinuation<Void, Never>?
+
+            func waitForPreload() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    entered = true
+                    let enteredCallback = enteredCont
+                    enteredCont = nil
+                    if released {
+                        lock.unlock()
+                        enteredCallback?.resume()
+                        cont.resume()
+                    } else {
+                        releaseCont = cont
+                        lock.unlock()
+                        enteredCallback?.resume()
+                    }
+                }
+            }
+
+            func awaitEntered() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    if entered {
+                        lock.unlock()
+                        cont.resume()
+                    } else {
+                        enteredCont = cont
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func release() {
+                lock.lock()
+                released = true
+                let cont = releaseCont
+                releaseCont = nil
+                lock.unlock()
+                cont?.resume()
+            }
+        }
+
+        let context = MockChatNostrContext()
+        let coordinator = ChatNostrCoordinator(context: context)
+        let recipient = try NostrIdentity.generate()
+        let sender = try NostrIdentity.generate()
+        let embedded = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+            content: "already processed before relaunch",
+            messageID: "gm-preloaded-1"
+        ))
+        let giftWrap = try NostrProtocol.createPrivateMessage(
+            content: embedded,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+
+        let gate = PreloadGate()
+        context.onWaitForNostrEventPreload = {
+            await gate.waitForPreload()
+            context.markPreloadedNostrEventID(giftWrap.id)
+        }
+
+        coordinator.inbound.handleGiftWrap(giftWrap, id: recipient)
+        await gate.awaitEntered()
+        gate.release()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        await drainMainQueue()
+
+        #expect(context.handledPrivateMessages.isEmpty)
+        #expect(context.recordedNostrEventIDs.isEmpty)
     }
 
     @Test @MainActor

@@ -106,6 +106,8 @@ final class NostrIdentityBridge {
 
     /// Clear all Nostr identity associations and current identity
     func clearAllAssociations() {
+        keyCreationLock.lock()
+        defer { keyCreationLock.unlock() }
         // Bump generation and drop in-memory keys before and after deleting
         // Keychain items so concurrent callers spanning the wipe cannot
         // repopulate the cache with pre-wipe private keys.

@@ -496,6 +496,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             return generation
         }
 
+        func isCurrent(_ expectedGeneration: UInt64) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return generation == expectedGeneration
+        }
+
         func commitIfCurrent(data: Data, expectedGeneration: UInt64, defaults: UserDefaults) {
             lock.lock()
             defer { lock.unlock() }
@@ -519,10 +525,19 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     private var readReceiptPersistTask: Task<Void, Never>?
     private let readReceiptPersistGate = ReadReceiptPersistGate()
+    private var suppressReadReceiptPersistScheduling = false
+
+    #if DEBUG
+    internal var debugHasPendingReadReceiptPersistTask: Bool {
+        readReceiptPersistTask != nil
+    }
+    internal var readReceiptPersistDebounceNanosecondsForTesting: UInt64?
+    internal var onReadReceiptPersistCommittedForTesting: (@Sendable () async -> Void)?
+    #endif
 
     var sentReadReceipts: Set<String> = [] {  // messageID set
         didSet {
-            guard oldValue != sentReadReceipts else { return }
+            guard oldValue != sentReadReceipts, !suppressReadReceiptPersistScheduling else { return }
             schedulePersistSentReadReceipts()
         }
     }
@@ -533,19 +548,28 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         let generation = gate.nextGeneration()
         let snapshot = Array(sentReadReceipts)
         let defaults = readReceiptsDefaults
+        #if DEBUG
+        let debounceNanoseconds = readReceiptPersistDebounceNanosecondsForTesting ?? 250_000_000
+        let onCommitted = onReadReceiptPersistCommittedForTesting
+        #else
+        let debounceNanoseconds: UInt64 = 250_000_000
+        #endif
         readReceiptPersistTask = Task.detached(priority: .utility) { [weak self] in
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            try? await Task.sleep(nanoseconds: debounceNanoseconds)
             guard !Task.isCancelled else { return }
             if let data = try? JSONEncoder().encode(snapshot) {
                 gate.commitIfCurrent(data: data, expectedGeneration: generation, defaults: defaults)
             } else {
                 SecureLogger.error("❌ Failed to encode read receipts for persistence", category: .session)
             }
+            #if DEBUG
+            if let onCommitted {
+                await onCommitted()
+            }
+            #endif
             await MainActor.run { [weak self] in
-                guard let self else { return }
-                if self.readReceiptPersistTask?.isCancelled == false {
-                    self.readReceiptPersistTask = nil
-                }
+                guard let self, gate.isCurrent(generation) else { return }
+                self.readReceiptPersistTask = nil
             }
         }
     }
@@ -2127,11 +2151,18 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         messageRouter.wipeOutbox()
         GossipMessageArchive.wipeDefault()
 
-        // Ambient-liveliness bookkeeping: sampled nearby-chat previews, the
-        // daily sightings tally, and legacy persisted activity keys
+        // Ambient-liveliness bookkeeping: sampled nearby-chat previews and
+        // legacy persisted activity keys
         GeohashChatActivityTracker.shared.clear()
-        MeshSightingsTracker.shared.clear()
-        UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
+        for legacyKey in [
+            "chat.bitchat.storeAndForwardMetrics",
+            "meshSightings.dayKey",
+            "meshSightings.salt",
+            "meshSightings.hashes",
+            "meshSightings.lastSeenAt"
+        ] {
+            UserDefaults.standard.removeObject(forKey: legacyKey)
+        }
         MeshEchoSettings.reset()
         NotificationPrivacySettings.reset()
         ComposerDraftStore.reset()
@@ -2193,8 +2224,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         // Every pubkey seen in any geohash this session, with when.
         participantTracker.clear()
 
-        // Clear read receipt tracking
+        // Clear read receipt tracking without scheduling a debounced persist
+        // task right before flushing synchronously.
+        suppressReadReceiptPersistScheduling = true
         sentReadReceipts.removeAll()
+        suppressReadReceiptPersistScheduling = false
         flushPersistedReadReceiptsSynchronously()
         privateChatManager.resetForPanic()
         deduplicationService.clearAll()

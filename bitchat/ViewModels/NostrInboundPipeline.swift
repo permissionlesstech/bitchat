@@ -12,6 +12,7 @@ protocol NostrInboundPipelineContext: AnyObject {
 
     // MARK: Event dedup
     func hasProcessedNostrEvent(_ eventID: String) -> Bool
+    func waitForNostrEventPreload() async
     func recordProcessedNostrEvent(_ eventID: String)
     func recordProcessedEphemeralNostrEvent(_ eventID: String)
 
@@ -82,6 +83,7 @@ extension NostrInboundPipelineContext {
         )
     }
 
+    func waitForNostrEventPreload() async {}
     func handleNostrGroupInvite(_ payload: Data, from senderPeerID: PeerID) {}
     func handleNostrGroupKeyUpdate(_ payload: Data, from senderPeerID: PeerID) {}
     func handleNostrGroupMessage(_ payload: Data, timestamp: Date) {}
@@ -94,6 +96,10 @@ extension ChatViewModel: NostrInboundPipelineContext {
 
     func hasProcessedNostrEvent(_ eventID: String) -> Bool {
         deduplicationService.hasProcessedNostrEvent(eventID)
+    }
+
+    func waitForNostrEventPreload() async {
+        await deduplicationService.waitForNostrEventPreload()
     }
 
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? {
@@ -325,6 +331,8 @@ final class NostrInboundPipeline {
     ) async {
         guard let context else { return }
         let isGeohashDM = geohashIdentity != nil
+
+        await context.waitForNostrEventPreload()
 
         // Single pre-decrypt main-actor hop: atomically check-and-record dedup
         // AND resolve `(recipientIdentity, wipeGeneration)` so the generation

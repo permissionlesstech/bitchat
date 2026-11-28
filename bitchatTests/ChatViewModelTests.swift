@@ -2410,6 +2410,121 @@ struct ChatViewModelPanicTests {
         #expect(storage.object(forKey: "locationChannel.teleportedSet") == nil)
         #expect(storage.object(forKey: "locationChannel.bookmarks") == nil)
     }
+
+    @Test @MainActor
+    func panicClearAllData_clearsLegacyMeshSightingsKeys() {
+        let legacyKeys = [
+            "meshSightings.dayKey",
+            "meshSightings.salt",
+            "meshSightings.hashes",
+            "meshSightings.lastSeenAt"
+        ]
+        defer {
+            legacyKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        }
+        UserDefaults.standard.set("2026-11-28", forKey: "meshSightings.dayKey")
+        UserDefaults.standard.set(Data([1, 2, 3]), forKey: "meshSightings.salt")
+        UserDefaults.standard.set(["abc"], forKey: "meshSightings.hashes")
+        UserDefaults.standard.set(1_700_000_000.0, forKey: "meshSightings.lastSeenAt")
+
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.panicClearAllData()
+
+        for key in legacyKeys {
+            #expect(UserDefaults.standard.object(forKey: key) == nil)
+        }
+    }
+
+    @Test @MainActor
+    func schedulePersistSentReadReceipts_olderTaskDoesNotClearNewerTaskHandle() async throws {
+        final class CommitPauseGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var pausedOnce = false
+            private var started = false
+            private var released = false
+            private var startCont: CheckedContinuation<Void, Never>?
+            private var releaseCont: CheckedContinuation<Void, Never>?
+
+            func pauseFirstCommit() async {
+                let shouldPause: Bool = lock.withLock {
+                    if pausedOnce { return false }
+                    pausedOnce = true
+                    return true
+                }
+                guard shouldPause else { return }
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    started = true
+                    let start = startCont
+                    startCont = nil
+                    if released {
+                        lock.unlock()
+                        start?.resume()
+                        cont.resume()
+                    } else {
+                        releaseCont = cont
+                        lock.unlock()
+                        start?.resume()
+                    }
+                }
+            }
+
+            func awaitStart() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    if started {
+                        lock.unlock()
+                        cont.resume()
+                    } else {
+                        startCont = cont
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func release() {
+                lock.lock()
+                released = true
+                let release = releaseCont
+                releaseCont = nil
+                lock.unlock()
+                release?.resume()
+            }
+        }
+
+        let (viewModel, _) = makeTestableViewModel()
+        let gate = CommitPauseGate()
+        viewModel.readReceiptPersistDebounceNanosecondsForTesting = 5_000_000
+        viewModel.onReadReceiptPersistCommittedForTesting = {
+            await gate.pauseFirstCommit()
+        }
+
+        // Start Task 1 and wait until it has committed generation 1 and is
+        // about to hop back to @MainActor to clear `readReceiptPersistTask`.
+        viewModel.sentReadReceipts.insert("receipt-1")
+        await gate.awaitStart()
+
+        // Mutate again with a long debounce so Task 2 stays pending while
+        // Task 1 finishes its cleanup hop on @MainActor.
+        viewModel.readReceiptPersistDebounceNanosecondsForTesting = 5_000_000_000
+        viewModel.sentReadReceipts.insert("receipt-2")
+        #expect(viewModel.debugHasPendingReadReceiptPersistTask)
+
+        // Release Task 1 and let its stale `MainActor.run` finish.
+        gate.release()
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        await Task.yield()
+
+        // Task 1's stale cleanup must NOT clear Task 2's handle.
+        #expect(viewModel.debugHasPendingReadReceiptPersistTask)
+
+        // Now flush synchronously and confirm Task 2 is cancelled/cleared cleanly
+        // with both receipts persisted.
+        viewModel.flushPersistedReadReceiptsSynchronously()
+        #expect(!viewModel.debugHasPendingReadReceiptPersistTask)
+        let persisted = ChatViewModelBootstrapper.loadPersistedReadReceipts(userDefaults: viewModel.readReceiptsDefaults)
+        #expect(persisted == ["receipt-1", "receipt-2"])
+    }
 }
 
 // MARK: - Service Lifecycle Tests
