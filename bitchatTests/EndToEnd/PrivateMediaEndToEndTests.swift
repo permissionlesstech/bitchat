@@ -1,3 +1,4 @@
+import AVFoundation
 import BitFoundation
 import Combine
 import CoreBluetooth
@@ -189,7 +190,7 @@ struct PrivateMediaEndToEndTests {
         let tap = PacketTap()
         let delegate = MessageCaptureDelegate()
         alice._test_onOutboundPacket = tap.record
-        bob.delegate = delegate
+        bob.eventDelegate = delegate
         let content = Data("%PDF-1.7\nprivate".utf8)
         let file = BitchatFilePacket(
             fileName: "private.pdf",
@@ -1089,9 +1090,9 @@ struct PrivateMediaEndToEndTests {
     @Test
     func privateJPEGIsOpaqueBeforeFragmentationAndDelivers() async throws {
         let marker = Data("JPEG_PRIVATE_MARKER_7f5e5eacb86f4b9a".utf8)
-        let content = Data([0xFF, 0xD8, 0xFF, 0xE0])
-            + marker
-            + Data(repeating: 0x4A, count: 6 * 1024)
+        let content = TestImageFixtures.makeJPEG(
+            comment: marker + Data(repeating: 0x4A, count: 6 * 1024)
+        )
         try await assertPrivateMediaRoundTrip(
             fileName: "img_20260725_120000_11111111-1111-1111-1111-111111111111.jpg",
             mimeType: "image/jpeg",
@@ -1104,10 +1105,7 @@ struct PrivateMediaEndToEndTests {
     @Test
     func finalizedPrivateM4AIsOpaqueBeforeFragmentationAndDelivers() async throws {
         let marker = Data("M4A_PRIVATE_MARKER_e0cd431b61fb4a6c".utf8)
-        let content = Data([0x00, 0x00, 0x00, 0x18])
-            + Data("ftypM4A ".utf8)
-            + marker
-            + Data(repeating: 0x4D, count: 6 * 1024)
+        let content = try makeValidM4APayload(embedding: marker, extraPaddingBytes: 6 * 1024)
         try await assertPrivateMediaRoundTrip(
             fileName: "voice_0011223344556677.m4a",
             mimeType: "audio/mp4",
@@ -1115,6 +1113,33 @@ struct PrivateMediaEndToEndTests {
             marker: marker,
             expectedMessagePrefix: "[voice]"
         )
+    }
+
+    /// Generates a real AAC `.m4a` container and appends a spec-compliant ISO BMFF
+    /// `free` box carrying `marker` + padding so wire-opacity and fragmentation
+    /// assertions run against an audio payload that passes ingest validation.
+    private func makeValidM4APayload(embedding marker: Data, extraPaddingBytes: Int) throws -> Data {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("e2e-voice-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let format = try #require(PTTAudioFormat.pcmFormat)
+        let frameCount: AVAudioFrameCount = 1_600
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        buffer.frameLength = frameCount
+        do {
+            // Releasing AVAudioFile finalizes the .m4a moov atom on disk.
+            let file = try AVAudioFile(forWriting: url, settings: PTTAudioFormat.voiceNoteFileSettings)
+            try file.write(from: buffer)
+        }
+
+        var data = try Data(contentsOf: url)
+        let freeBody = marker + Data(repeating: 0x4D, count: extraPaddingBytes)
+        var boxSize = UInt32(8 + freeBody.count).bigEndian
+        withUnsafeBytes(of: &boxSize) { data.append(contentsOf: $0) }
+        data.append(contentsOf: Array("free".utf8))
+        data.append(freeBody)
+        return data
     }
 
     @Test
@@ -1174,7 +1199,7 @@ struct PrivateMediaEndToEndTests {
         let alice = makeService(baseDirectory: aliceRoot)
         let bob = makeService(baseDirectory: bobRoot)
         let delegate = MessageCaptureDelegate()
-        bob.delegate = delegate
+        bob.eventDelegate = delegate
         try await establishSession(alice: alice, bob: bob)
 
         let file = BitchatFilePacket(
@@ -1296,7 +1321,7 @@ struct PrivateMediaEndToEndTests {
         let bob = makeService(baseDirectory: bobRoot)
         let tap = PacketTap()
         let delegate = MessageCaptureDelegate()
-        bob.delegate = delegate
+        bob.eventDelegate = delegate
 
         alice._test_seedConnectedPeer(
             bob.myPeerID,
@@ -1519,6 +1544,7 @@ struct PrivateMediaEndToEndTests {
             guard let url = item as? URL,
                   !url.pathComponents.contains(".private-media-receipts"),
                   url.lastPathComponent != ".private-media-receipts.json",
+                  url.lastPathComponent != BLEPrivateMediaReceiptStore.ledgerFileName,
                   (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
                 return nil
             }
@@ -1636,11 +1662,13 @@ private final class ReceiptCapabilityRecorder: @unchecked Sendable {
     }
 }
 
-private final class MessageCaptureDelegate: BitchatDelegate, @unchecked Sendable {
+private final class MessageCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var messages: [BitchatMessage] = []
 
-    func didReceiveMessage(_ message: BitchatMessage) {
+    @MainActor
+    func didReceiveTransportEvent(_ event: TransportEvent) {
+        guard case .messageReceived(let message) = event else { return }
         lock.lock()
         messages.append(message)
         lock.unlock()
@@ -1651,11 +1679,6 @@ private final class MessageCaptureDelegate: BitchatDelegate, @unchecked Sendable
         defer { lock.unlock() }
         return messages
     }
-
-    func didConnectToPeer(_ peerID: PeerID) {}
-    func didDisconnectFromPeer(_ peerID: PeerID) {}
-    func didUpdatePeerList(_ peers: [PeerID]) {}
-    func didUpdateBluetoothState(_ state: CBManagerState) {}
 }
 
 private final class TransferCancellationRecorder: @unchecked Sendable {

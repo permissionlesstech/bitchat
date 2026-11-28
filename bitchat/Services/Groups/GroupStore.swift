@@ -22,14 +22,36 @@ final class GroupStore: ObservableObject {
     @Published private(set) var groups: [BitchatGroup] = []
 
     private let keychain: KeychainManagerProtocol
-    private let fileURL: URL?
+    private let fileStore: AppSupportFileStore
+    private var keyCache: [Data: Data] = [:]
+    private var lifecycleGeneration: UInt64 = 0
+    /// True when initial disk or keychain load failed with a transient error
+    /// (such as locked background boot). Prevents `persist()` from overwriting
+    /// durable group metadata on disk with a truncated in-memory roster.
+    private var loadUnavailable = false
 
-    /// - Parameter fileURL: Overrides the on-disk location (tests). Ignored
-    ///   when `persistsToDisk` is false.
-    init(keychain: KeychainManagerProtocol, persistsToDisk: Bool = true, fileURL: URL? = nil) {
+    /// - Parameters:
+    ///   - fileURL: Overrides the on-disk location (tests). Ignored when `persistsToDisk` is false.
+    ///   - loadSynchronously: Pass `false` on production cold launch to avoid main-thread disk reads.
+    init(
+        keychain: KeychainManagerProtocol,
+        persistsToDisk: Bool = true,
+        fileURL: URL? = nil,
+        loadSynchronously: Bool = true
+    ) {
         self.keychain = keychain
-        self.fileURL = persistsToDisk ? (fileURL ?? Self.defaultFileURL()) : nil
-        loadFromDisk()
+        self.fileStore = AppSupportFileStore(
+            persistsToDisk: persistsToDisk,
+            fileURL: fileURL,
+            subdirectory: "groups",
+            fileName: "groups.json",
+            protection: .untilFirstUserAuthentication
+        )
+        if loadSynchronously {
+            loadFromDisk()
+        } else {
+            loadFromDiskAsync()
+        }
     }
 
     // MARK: - Reads
@@ -43,9 +65,16 @@ final class GroupStore: ObservableObject {
         return group(withID: groupID)
     }
 
-    /// Current-epoch symmetric key for the group, from the keychain.
+    /// Current-epoch symmetric key for the group, cached in memory after first keychain read.
     func key(forGroupID groupID: Data) -> Data? {
-        keychain.getIdentityKey(forKey: Self.keychainKey(for: groupID))
+        if let cached = keyCache[groupID] {
+            return cached
+        }
+        guard let fetched = keychain.getIdentityKey(forKey: Self.keychainKey(for: groupID)) else {
+            return nil
+        }
+        keyCache[groupID] = fetched
+        return fetched
     }
 
     // MARK: - Mutations
@@ -68,16 +97,27 @@ final class GroupStore: ObservableObject {
     }
 
     /// Inserts or replaces a group and its current key. Rejects rosters over
-    /// the hard cap, groups whose creator is missing from the roster, and any
-    /// change to the creator (fingerprint or signing key) of a group already
-    /// held, so no caller can hand a known groupID to a different creator.
+    /// the hard cap, groups whose creator is missing from the roster, new
+    /// groups beyond the store cap, and any change to the creator (fingerprint
+    /// or signing key) of a group already held, so no caller can hand a known
+    /// groupID to a different creator.
     @discardableResult
     func upsert(_ group: BitchatGroup, key: Data) -> Bool {
         guard key.count == BitchatGroup.keyLength,
               Self.isWellFormed(group) else { return false }
-        if let existing = self.group(withID: group.groupID), !existing.hasSameCreator(as: group) {
+        let existingIndex = groups.firstIndex(where: { $0.groupID == group.groupID })
+        if let existingIndex {
+            let existing = groups[existingIndex]
+            if !existing.hasSameCreator(as: group) {
+                SecureLogger.warning(
+                    "Refusing group state: creator \(group.creatorFingerprint.prefix(8))… does not match stored creator \(existing.creatorFingerprint.prefix(8))…",
+                    category: .security
+                )
+                return false
+            }
+        } else if groups.count >= BitchatGroup.maxGroups {
             SecureLogger.warning(
-                "Refusing group state: creator \(group.creatorFingerprint.prefix(8))… does not match stored creator \(existing.creatorFingerprint.prefix(8))…",
+                "Refusing new group \(group.groupID.hexEncodedString().prefix(8))…: group store at cap (\(BitchatGroup.maxGroups))",
                 category: .security
             )
             return false
@@ -86,8 +126,9 @@ final class GroupStore: ObservableObject {
             SecureLogger.error("Failed to store group key in keychain", category: .security)
             return false
         }
-        if let index = groups.firstIndex(where: { $0.groupID == group.groupID }) {
-            groups[index] = group
+        keyCache[group.groupID] = key
+        if let existingIndex {
+            groups[existingIndex] = group
         } else {
             groups.append(group)
         }
@@ -123,6 +164,7 @@ final class GroupStore: ObservableObject {
 
     func removeGroup(withID groupID: Data) {
         groups.removeAll { $0.groupID == groupID }
+        keyCache.removeValue(forKey: groupID)
         _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: groupID))
         persist()
     }
@@ -131,13 +173,14 @@ final class GroupStore: ObservableObject {
     /// (The panic flow also nukes the whole keychain; deleting per-group keys
     /// here keeps the store safe to wipe on its own.)
     func wipe() {
+        lifecycleGeneration &+= 1
+        loadUnavailable = false
         for group in groups {
             _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: group.groupID))
         }
         groups.removeAll()
-        if let fileURL {
-            try? FileManager.default.removeItem(at: fileURL)
-        }
+        keyCache.removeAll()
+        fileStore.removeIgnoringErrors()
     }
 
     // MARK: - Internals
@@ -147,9 +190,14 @@ final class GroupStore: ObservableObject {
     }
 
     /// Structural invariants every stored group satisfies: a well-sized ID,
-    /// a non-empty roster within the cap, and the creator in that roster.
+    /// a non-empty bounded name, a non-empty roster within the cap, and the
+    /// creator in that roster.
     private static func isWellFormed(_ group: BitchatGroup) -> Bool {
-        group.groupID.count == BitchatGroup.groupIDLength
+        let trimmedName = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return group.groupID.count == BitchatGroup.groupIDLength
+            && !trimmedName.isEmpty
+            && trimmedName.count <= BitchatGroup.maxNameLength
+            && group.name.utf8.count <= BitchatGroup.maxNameUTF8Bytes
             && !group.members.isEmpty
             && group.members.count <= BitchatGroup.maxMembers
             && group.creator != nil
@@ -165,53 +213,80 @@ final class GroupStore: ObservableObject {
     }
 
     private func persist() {
-        guard let fileURL else { return }
+        guard !loadUnavailable else {
+            SecureLogger.warning("⚠️ Skipping group store save while prior disk/keychain load was unavailable", category: .security)
+            return
+        }
         do {
-            if groups.isEmpty {
-                try? FileManager.default.removeItem(at: fileURL)
-                return
-            }
-            try FileManager.default.createDirectory(
-                at: fileURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            let data = try JSONEncoder().encode(groups)
-            var options: Data.WritingOptions = [.atomic]
-            #if os(iOS)
-            options.insert(.completeFileProtection)
-            #endif
-            try data.write(to: fileURL, options: options)
+            try fileStore.saveJSON(groups, isEmpty: groups.isEmpty)
         } catch {
             SecureLogger.error("Failed to persist group store: \(error)", category: .session)
         }
     }
 
     private func loadFromDisk() {
-        guard let fileURL,
-              let data = try? Data(contentsOf: fileURL),
-              let stored = try? JSONDecoder().decode([BitchatGroup].self, from: data) else {
+        let stored: [BitchatGroup]?
+        do {
+            stored = try fileStore.loadJSON([BitchatGroup].self)
+        } catch {
+            loadUnavailable = true
+            SecureLogger.warning("⚠️ Group store disk read unavailable at launch; deferring writes: \(error)", category: .security)
             return
         }
-        // Only groups whose key survived in the keychain are usable. Loading
-        // bypasses `upsert`, so re-check its invariants here too, and keep one
-        // entry per groupID so a group can never carry two creators.
-        var seenGroupIDs = Set<Data>()
-        groups = stored.filter { group in
-            Self.isWellFormed(group)
-                && seenGroupIDs.insert(group.groupID).inserted
-                && key(forGroupID: group.groupID) != nil
+        guard let stored else {
+            loadUnavailable = false
+            return
+        }
+        applyLoadedGroups(stored)
+    }
+
+    private func loadFromDiskAsync() {
+        let generation = lifecycleGeneration
+        fileStore.loadJSONAsync([BitchatGroup].self) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.lifecycleGeneration == generation else { return }
+                switch result {
+                case .success(let stored?):
+                    self.applyLoadedGroups(stored)
+                case .success(nil):
+                    self.loadUnavailable = false
+                case .failure(let error):
+                    if AppSupportFileStore.isMissingFileError(error) {
+                        self.loadUnavailable = false
+                    } else {
+                        self.loadUnavailable = true
+                        SecureLogger.warning("⚠️ Group store disk read unavailable at launch; deferring writes: \(error)", category: .security)
+                    }
+                }
+            }
         }
     }
 
-    private static func defaultFileURL() -> URL? {
-        guard let base = try? FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        ) else { return nil }
-        return base
-            .appendingPathComponent("groups", isDirectory: true)
-            .appendingPathComponent("groups.json")
+    private func applyLoadedGroups(_ stored: [BitchatGroup]) {
+        // Only groups whose key survived in the keychain are usable. Loading
+        // bypasses `upsert`, so re-check its invariants here too, and keep one
+        // entry per groupID so a group can never carry two creators. If any
+        // group's keychain read fails transiently (e.g. device locked), mark
+        // `loadUnavailable` so we never overwrite durable metadata.
+        var seenGroupIDs = Set(groups.map(\.groupID))
+        var loaded: [BitchatGroup] = []
+        for group in stored {
+            guard Self.isWellFormed(group),
+                  seenGroupIDs.insert(group.groupID).inserted else { continue }
+            switch keychain.getIdentityKeyWithResult(forKey: Self.keychainKey(for: group.groupID)) {
+            case .success(let keyData):
+                keyCache[group.groupID] = keyData
+                loaded.append(group)
+            case .itemNotFound:
+                continue
+            case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                loadUnavailable = true
+                SecureLogger.warning("⚠️ Group key keychain read unavailable at launch; deferring writes", category: .security)
+                return
+            }
+        }
+        loadUnavailable = false
+        guard !loaded.isEmpty else { return }
+        groups = loaded + groups
     }
 }

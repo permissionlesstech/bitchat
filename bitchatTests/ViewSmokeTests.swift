@@ -24,7 +24,8 @@ private func makeSmokeViewModel() -> (viewModel: ChatViewModel, transport: MockT
         keychain: keychain,
         idBridge: idBridge,
         identityManager: identityManager,
-        transport: transport
+        transport: transport,
+        locationManager: makeSmokeLocationManager()
     )
 
     return (viewModel, transport, identityManager)
@@ -39,9 +40,28 @@ private struct SmokeFeatureModels {
     let privateConversationModel: PrivateConversationModel
     let verificationModel: VerificationModel
     let conversationUIModel: ConversationUIModel
+    let composerAutocompleteModel: ComposerAutocompleteModel
+    let composerDraftModel: ComposerDraftModel
     let peerListModel: PeerListModel
     let boardAlertsModel: BoardAlertsModel
     let sharedContentImportModel: SharedContentImportModel
+
+    var environmentModels: AppEnvironmentModels {
+        AppEnvironmentModels(
+            publicChatModel: publicChatModel,
+            privateInboxModel: privateInboxModel,
+            privateConversationModel: privateConversationModel,
+            verificationModel: verificationModel,
+            conversationUIModel: conversationUIModel,
+            composerAutocompleteModel: composerAutocompleteModel,
+            composerDraftModel: composerDraftModel,
+            locationChannelsModel: locationChannelsModel,
+            peerListModel: peerListModel,
+            appChromeModel: appChromeModel,
+            boardAlertsModel: boardAlertsModel,
+            sharedContentImportModel: sharedContentImportModel
+        )
+    }
 }
 
 @MainActor
@@ -54,10 +74,9 @@ private func makeSmokeLocationManager() -> LocationChannelManager {
 
 @MainActor
 private func makeSmokeFeatureModels(for viewModel: ChatViewModel) -> SmokeFeatureModels {
-    let locationManager = makeSmokeLocationManager()
     let conversations = viewModel.conversations
     let publicChatModel = PublicChatModel(conversations: conversations)
-    let locationChannelsModel = LocationChannelsModel(manager: locationManager)
+    let locationChannelsModel = LocationChannelsModel(manager: viewModel.locationManager)
     let privateInboxModel = PrivateInboxModel(conversations: conversations)
     let appChromeModel = AppChromeModel(
         chatViewModel: viewModel,
@@ -77,6 +96,8 @@ private func makeSmokeFeatureModels(for viewModel: ChatViewModel) -> SmokeFeatur
         privateConversationModel: privateConversationModel,
         conversations: conversations
     )
+    let composerAutocompleteModel = ComposerAutocompleteModel(chatViewModel: viewModel)
+    let composerDraftModel = ComposerDraftModel()
     let peerListModel = PeerListModel(
         chatViewModel: viewModel,
         conversations: conversations,
@@ -99,6 +120,8 @@ private func makeSmokeFeatureModels(for viewModel: ChatViewModel) -> SmokeFeatur
         privateConversationModel: privateConversationModel,
         verificationModel: verificationModel,
         conversationUIModel: conversationUIModel,
+        composerAutocompleteModel: composerAutocompleteModel,
+        composerDraftModel: composerDraftModel,
         peerListModel: peerListModel,
         boardAlertsModel: boardAlertsModel,
         sharedContentImportModel: SharedContentImportModel(store: nil)
@@ -110,76 +133,37 @@ private func installSmokeEnvironment<V: View>(
     _ view: V,
     featureModels: SmokeFeatureModels
 ) -> some View {
-    view
-        .environmentObject(featureModels.publicChatModel)
-        .environmentObject(featureModels.appChromeModel)
-        .environmentObject(featureModels.locationChannelsModel)
-        .environmentObject(featureModels.privateInboxModel)
-        .environmentObject(featureModels.privateConversationModel)
-        .environmentObject(featureModels.verificationModel)
-        .environmentObject(featureModels.conversationUIModel)
-        .environmentObject(featureModels.peerListModel)
-        .environmentObject(featureModels.boardAlertsModel)
-        .environmentObject(featureModels.sharedContentImportModel)
+    view.installAppEnvironment(featureModels.environmentModels)
 }
 
 @MainActor
 private struct ContentPeopleSheetHarness: View {
+    let draftModel: ComposerDraftModel
     @State private var showSidebar = true
-    @State private var messageText = ""
     @State private var selectedMessageSender: String?
     @State private var selectedMessageSenderID: PeerID?
     @State private var imagePreviewURL: URL?
-    @State private var windowCountPublic = 300
     @State private var windowCountPrivate: [PeerID: Int] = [:]
     @State private var isAtBottomPrivate = true
-    @State private var autocompleteDebounceTimer: Timer?
     @StateObject private var voiceRecordingVM = VoiceRecordingViewModel()
     @FocusState private var isTextFieldFocused: Bool
-    #if os(iOS)
-    @State private var showImagePicker = false
-    @State private var imagePickerSourceType: UIImagePickerController.SourceType = .photoLibrary
-    #else
-    @State private var showMacImagePicker = false
-    #endif
+    @State private var mediaPickerMode: MediaPickerMode?
 
     var body: some View {
-        #if os(iOS)
         ContentPeopleSheetView(
             showSidebar: $showSidebar,
-            messageText: $messageText,
+            draftModel: draftModel,
             selectedMessageSender: $selectedMessageSender,
             selectedMessageSenderID: $selectedMessageSenderID,
             imagePreviewURL: $imagePreviewURL,
-            windowCountPublic: $windowCountPublic,
             windowCountPrivate: $windowCountPrivate,
             isAtBottomPrivate: $isAtBottomPrivate,
             isTextFieldFocused: $isTextFieldFocused,
             voiceRecordingVM: voiceRecordingVM,
-            autocompleteDebounceTimer: $autocompleteDebounceTimer,
             headerHeight: 44,
             onSendMessage: {},
-            showImagePicker: $showImagePicker,
-            imagePickerSourceType: $imagePickerSourceType
+            mediaPickerMode: $mediaPickerMode
         )
-        #else
-        ContentPeopleSheetView(
-            showSidebar: $showSidebar,
-            messageText: $messageText,
-            selectedMessageSender: $selectedMessageSender,
-            selectedMessageSenderID: $selectedMessageSenderID,
-            imagePreviewURL: $imagePreviewURL,
-            windowCountPublic: $windowCountPublic,
-            windowCountPrivate: $windowCountPrivate,
-            isAtBottomPrivate: $isAtBottomPrivate,
-            isTextFieldFocused: $isTextFieldFocused,
-            voiceRecordingVM: voiceRecordingVM,
-            autocompleteDebounceTimer: $autocompleteDebounceTimer,
-            headerHeight: 44,
-            onSendMessage: {},
-            showMacImagePicker: $showMacImagePicker
-        )
-        #endif
     }
 }
 
@@ -308,21 +292,16 @@ struct ViewSmokeTests {
 
         transport.peerFingerprints[peerID] = fingerprint
         transport.updatePeerSnapshots([makeSnapshot(peerID: peerID, nickname: "Verifier", noiseByte: 0x33)])
-        featureModels.privateConversationModel.startConversation(with: peerID)
+        featureModels.privateConversationModel.openConversation(for: peerID)
         viewModel.verifiedFingerprints.insert(fingerprint)
-
-        let image = try makeCGImage()
 
         let myQR = MyQRView(qrString: "bitchat://verify?name=alice&npub=npub1test")
         let qrCode = QRCodeImage(data: "bitchat://verify?hello=world", size: 96)
-        let imageWrapper = ImageWrapper(image: image)
 
         _ = myQR.body
         _ = qrCode.body
-        _ = imageWrapper.body
         _ = mount(myQR)
         _ = mount(qrCode)
-        _ = mount(imageWrapper)
         _ = mount(
             VerificationSheetView(
                 isPresented: Binding(
@@ -546,12 +525,12 @@ struct ViewSmokeTests {
         // set (peerList / publicChat / privateInbox included). Missing any of
         // those crashes the NavigationStack sheet on some iOS versions (#1558).
         _ = mount(installSmokeEnvironment(ContentView(), featureModels: featureModels))
-        _ = mount(installSmokeEnvironment(ContentPeopleSheetHarness(), featureModels: featureModels))
+        _ = mount(installSmokeEnvironment(ContentPeopleSheetHarness(draftModel: featureModels.composerDraftModel), featureModels: featureModels))
 
-        featureModels.privateConversationModel.startConversation(with: peerID)
+        featureModels.privateConversationModel.openConversation(for: peerID)
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        _ = mount(installSmokeEnvironment(ContentPeopleSheetHarness(), featureModels: featureModels))
+        _ = mount(installSmokeEnvironment(ContentPeopleSheetHarness(draftModel: featureModels.composerDraftModel), featureModels: featureModels))
 
         #expect(featureModels.privateConversationModel.selectedPeerID == peerID)
         #expect(featureModels.privateConversationModel.selectedHeaderState?.headerPeerID == peerID)
@@ -669,6 +648,8 @@ struct ViewSmokeTests {
             isPrivate: false,
             deliveryStatus: .sent
         )
+        // Stamped with my peer ID, as every DM I send is, so the row takes
+        // the own-DM delivery-status branch.
         let paymentMessage = BitchatMessage(
             sender: viewModel.nickname,
             content: "lightning:lnbc1test cashuA_test-token",
@@ -676,6 +657,7 @@ struct ViewSmokeTests {
             isRelay: false,
             isPrivate: true,
             recipientNickname: "Bob",
+            senderPeerID: viewModel.meshService.myPeerID,
             deliveryStatus: .partiallyDelivered(reached: 1, total: 2)
         )
 
@@ -827,5 +809,288 @@ struct ViewSmokeTests {
 
         #expect(preview.videoPreviewLayer.videoGravity == .resizeAspectFill)
         #endif
+    }
+
+    #if os(iOS)
+    @Test("Liquid Glass chat scroll view does not double-inset or offset the first message")
+    func liquidGlassMessageList_doesNotDoubleTopInsetFirstMessage() async {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let featureModels = makeSmokeFeatureModels(for: viewModel)
+
+        // Start in a populated #mesh channel (scrolled down) before switching
+        // to an initially empty #ez channel where 2 Tor system messages arrive
+        // with the keyboard up — reproducing channel switch, empty→populated
+        // transition, and keyboard safe-area changes in one test.
+        let meshHistory: [BitchatMessage] = (0..<80).map { i in
+            BitchatMessage(
+                id: "mesh-\(i)",
+                sender: "alice",
+                content: "crowded room message number \(i)",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(i)),
+                isRelay: false
+            )
+        }
+        viewModel.conversations.appendBatch(meshHistory, to: .mesh)
+
+        let rootView = installSmokeEnvironment(
+            ContentView(initialTab: .nearby).environment(\.appTheme, .liquidGlass),
+            featureModels: featureModels
+        )
+        let host = UIHostingController(rootView: rootView)
+        let windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window: UIWindow
+        if let windowScene {
+            window = UIWindow(windowScene: windowScene)
+            window.frame = windowScene.coordinateSpace.bounds
+        } else {
+            window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        // Switch to empty #ez and simulate the keyboard opening.
+        let channel = GeohashChannel(level: .region, geohash: "ez")
+        featureModels.locationChannelsModel.select(.location(channel))
+        viewModel.conversations.setActiveChannel(.location(channel))
+        host.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 330, right: 0)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        _ = await TestHelpers.waitUntil {
+            featureModels.publicChatModel.activeChannel == .location(channel)
+        }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        // Now deliver two system messages (matching the Tor restart screenshot).
+        let first = BitchatMessage(
+            id: "sys-1",
+            sender: "system",
+            content: "tor is restarting to restore connectivity...",
+            timestamp: Date(timeIntervalSince1970: 1_700_001_000),
+            isRelay: false
+        )
+        let second = BitchatMessage(
+            id: "sys-2",
+            sender: "system",
+            content: "tor restarted. network routing restored.",
+            timestamp: Date(timeIntervalSince1970: 1_700_001_001),
+            isRelay: false
+        )
+        viewModel.conversations.append(first, to: .geohash("ez"))
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        viewModel.conversations.append(second, to: .geohash("ez"))
+        // Let followToBottom + 50ms retry settle.
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        #expect(featureModels.publicChatModel.activeChannel == .location(channel))
+        #expect(featureModels.publicChatModel.messages.count == 2)
+
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView { return sv }
+            for subview in view.subviews {
+                if let found = findScrollView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        func assertSingleTopInset(for hostController: UIHostingController<some View>, label: String) {
+            let scrollView = findScrollView(in: hostController.view)
+            #expect(scrollView != nil, "\(label): expected UIScrollView")
+            guard let scrollView else { return }
+
+            let frameTopInWindow = scrollView.superview?.convert(scrollView.frame.origin, to: window).y ?? scrollView.frame.origin.y
+            let contentZeroInWindow = scrollView.convert(CGPoint.zero, to: window).y
+            let hostSafeTop = hostController.view.safeAreaInsets.top
+            let expectedMinTop = hostSafeTop + 40
+            let expectedMaxTop = hostSafeTop + 80
+
+            #expect(
+                frameTopInWindow <= hostSafeTop + 1,
+                "\(label): ScrollView frame should extend full-bleed behind the floating header (frameTop=\(frameTopInWindow), hostSafeTop=\(hostSafeTop))"
+            )
+            #expect(
+                scrollView.safeAreaInsets.top <= hostSafeTop + 1,
+                "\(label): ScrollView must not receive stacked safeAreaInsets from nested .safeAreaInset modifiers (scrollSafeTop=\(scrollView.safeAreaInsets.top), hostSafeTop=\(hostSafeTop))"
+            )
+            #expect(
+                contentZeroInWindow >= expectedMinTop && contentZeroInWindow <= expectedMaxTop,
+                "\(label): First message top (\(contentZeroInWindow)) outside single-header range [\(expectedMinTop), \(expectedMaxTop)] (adjustedContentInset=\(scrollView.adjustedContentInset), contentInset=\(scrollView.contentInset), contentOffset=\(scrollView.contentOffset), contentSize=\(scrollView.contentSize))"
+            )
+        }
+
+        assertSingleTopInset(for: host, label: "#ez with 2 system messages + keyboard")
+
+        // Also verify fresh launch -> banner dismissed -> empty #mesh -> 1 message + keyboard.
+        let (meshViewModel, _, _) = makeSmokeViewModel()
+        let meshFeatureModels = makeSmokeFeatureModels(for: meshViewModel)
+        meshViewModel.bluetoothState = .poweredOff
+        let meshHost = UIHostingController(rootView: installSmokeEnvironment(
+            ContentView(initialTab: .nearby).environment(\.appTheme, .liquidGlass),
+            featureModels: meshFeatureModels
+        ))
+        window.rootViewController = meshHost
+        meshHost.view.frame = window.bounds
+        meshHost.view.setNeedsLayout()
+        meshHost.view.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 120_000_000)
+
+        meshViewModel.bluetoothState = .poweredOn
+        meshHost.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 330, right: 0)
+        meshViewModel.conversations.append(BitchatMessage(
+            id: "yo-1",
+            sender: "anon6990",
+            content: "Yo",
+            timestamp: Date(timeIntervalSince1970: 1_700_001_000),
+            isRelay: false
+        ), to: .mesh)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        meshHost.view.setNeedsLayout()
+        meshHost.view.layoutIfNeeded()
+
+        assertSingleTopInset(for: meshHost, label: "fresh #mesh after banner dismissal + 1 message + keyboard")
+        window.isHidden = true
+    }
+
+    @Test("Liquid Glass short #mesh timeline stays anchored under header after voice note and chrome resize")
+    func liquidGlassMessageList_shortTimelineAfterVoiceNoteAndChromeChanges() async {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let featureModels = makeSmokeFeatureModels(for: viewModel)
+
+        // Reproduce the exact #mesh state from field testing:
+        // 1 system header + 6 archived echoes, then append a taller voice-note-sized message.
+        var archived: [BitchatMessage] = [
+            BitchatMessage(
+                id: "hdr-1",
+                sender: "system",
+                content: "Heard here earlier · last 6h",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+                isRelay: false
+            )
+        ]
+        for i in 0..<6 {
+            archived.append(
+                BitchatMessage(
+                    id: "echo-\(i)",
+                    sender: "anon6990",
+                    content: "echo line \(i)",
+                    timestamp: Date(timeIntervalSince1970: 1_700_000_001 + Double(i)),
+                    isRelay: false
+                )
+            )
+        }
+        viewModel.conversations.appendBatch(archived, to: .mesh)
+
+        let host = UIHostingController(rootView: installSmokeEnvironment(
+            ContentView(initialTab: .nearby).environment(\.appTheme, .liquidGlass),
+            featureModels: featureModels
+        ))
+        let windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = windowScene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        if let windowScene {
+            window.frame = windowScene.coordinateSpace.bounds
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView { return sv }
+            for subview in view.subviews {
+                if let found = findScrollView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        func assertPinnedUnderHeader(_ label: String, maxExtraTop: CGFloat = 80) {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            guard let sv = findScrollView(in: host.view) else {
+                Issue.record("\(label): expected UIScrollView")
+                return
+            }
+            let contentZeroY = sv.convert(CGPoint.zero, to: window).y
+            let safeTop = host.view.safeAreaInsets.top
+            #expect(
+                contentZeroY >= safeTop + 40 && contentZeroY <= safeTop + maxExtraTop,
+                "\(label): First message drifted to \(contentZeroY) (safeTop=\(safeTop), offset=\(sv.contentOffset), adjInset=\(sv.adjustedContentInset), size=\(sv.contentSize))"
+            )
+            #expect(
+                sv.contentOffset.y >= -sv.adjustedContentInset.top - 0.5,
+                "\(label): ScrollView overscrolled past top (offset=\(sv.contentOffset), adjInset=\(sv.adjustedContentInset))"
+            )
+        }
+
+        assertPinnedUnderHeader("initial-7-archived")
+
+        // 1. Trigger a top banner (BT off -> on) like startup/foreground transitions
+        viewModel.bluetoothState = .poweredOff
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        assertPinnedUnderHeader("bt-banner-shown", maxExtraTop: 120)
+
+        viewModel.bluetoothState = .poweredOn
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        assertPinnedUnderHeader("bt-banner-dismissed")
+
+        // 2. Append a live message (removes showsAmbientFooter and triggers followToBottom)
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "live-1",
+                sender: "bob",
+                content: "Line 1\nLine 2\nLine 3\nLine 4",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_100),
+                isRelay: false
+            ),
+            to: .mesh
+        )
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        assertPinnedUnderHeader("after-live-append")
+
+        // 3. Simulate keyboard up then down (regression: previously overscrolled contentOffset.y to -215.67)
+        host.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 330, right: 0)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        assertPinnedUnderHeader("keyboard-up")
+
+        host.additionalSafeAreaInsets = .zero
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        assertPinnedUnderHeader("keyboard-down")
+        window.isHidden = true
+    }
+    #endif
+
+    @Test("Message list external URL allowlist permits only safe schemes")
+    func messageListExternalURLAllowlist() throws {
+        let allowed = [
+            "https://bitchat.free",
+            "http://example.com",
+            "HTTPS://EXAMPLE.COM/path",
+            "cashu:cashuA_test",
+            "lightning:lnbc1test",
+            "bitchat://verify?name=alice"
+        ]
+        for raw in allowed {
+            let url = try #require(URL(string: raw))
+            #expect(MessageListExternalURLPolicy.isAllowed(url), "Expected \(raw) to be allowed")
+        }
+
+        let blocked = [
+            "tel:+15551234567",
+            "sms:+15551234567",
+            "mailto:alice@example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "itms-services://?action=download-manifest"
+        ]
+        for raw in blocked {
+            let url = try #require(URL(string: raw))
+            #expect(!MessageListExternalURLPolicy.isAllowed(url), "Expected \(raw) to be blocked")
+        }
     }
 }

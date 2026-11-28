@@ -70,13 +70,12 @@ private final class MockChatNostrContext: ChatNostrContext {
     private(set) var mentionCheckedMessageIDs: [String] = []
     private(set) var hapticMessageIDs: [String] = []
 
-    func handlePublicMessage(_ message: BitchatMessage, powBits: Int) { handledPublicMessages.append(message) }
+    func handlePublicMessage(_ message: BitchatMessage) { handledPublicMessages.append(message) }
     func checkForMentions(_ message: BitchatMessage) { mentionCheckedMessageIDs.append(message.id) }
     func sendHapticFeedback(for message: BitchatMessage) { hapticMessageIDs.append(message.id) }
     func parseMentions(from content: String) -> [String] { [] }
 
     // Inbound private (geohash DM) payloads
-    var selectedPrivateChatPeer: PeerID?
     var nostrKeyMapping: [PeerID: String] = [:]
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID) { nostrKeyMapping[peerID] = pubkey }
     private(set) var handledPrivateMessages: [(payload: NoisePayload, senderPubkey: String, convKey: PeerID, timestamp: Date)] = []
@@ -139,6 +138,10 @@ private final class MockChatNostrContext: ChatNostrContext {
         recordedNostrEventIDs.append(eventID)
     }
 
+    func recordProcessedEphemeralNostrEvent(_ eventID: String) {
+        recordProcessedNostrEvent(eventID)
+    }
+
     func clearProcessedNostrEvents() {
         processedNostrEventIDs.removeAll()
         clearProcessedNostrEventsCount += 1
@@ -152,7 +155,10 @@ private final class MockChatNostrContext: ChatNostrContext {
     private(set) var refreshTimerStopCount = 0
     private(set) var activeParticipantGeohashes: [String?] = []
     private(set) var recordedParticipants: [String] = []
+    private(set) var recordedParticipantTimes: [Date] = []
     private(set) var recordedSampledParticipants: [(pubkeyHex: String, geohash: String)] = []
+    /// "nickname:<pubkey>" / "record:<pubkey>" in call order.
+    private(set) var presenceCallLog: [String] = []
     private(set) var clearTeleportedGeoCount = 0
     private(set) var clearGeoNicknamesCount = 0
     var visiblePeople: [GeoPerson] = []
@@ -160,9 +166,15 @@ private final class MockChatNostrContext: ChatNostrContext {
     func startGeoParticipantRefreshTimer() { refreshTimerStartCount += 1 }
     func stopGeoParticipantRefreshTimer() { refreshTimerStopCount += 1 }
     func setActiveParticipantGeohash(_ geohash: String?) { activeParticipantGeohashes.append(geohash) }
-    func recordGeoParticipant(pubkeyHex: String) { recordedParticipants.append(pubkeyHex) }
+    func recordGeoParticipant(pubkeyHex: String, seenAt: Date) -> Bool {
+        recordedParticipants.append(pubkeyHex)
+        recordedParticipantTimes.append(seenAt)
+        presenceCallLog.append("record:\(pubkeyHex)")
+        // Like the tracker: activity older than the window doesn't count.
+        return seenAt >= Date().addingTimeInterval(-TransportConfig.uiRecentCutoffFiveMinutesSeconds)
+    }
 
-    func recordGeoParticipant(pubkeyHex: String, geohash: String) {
+    func recordGeoParticipant(pubkeyHex: String, geohash: String, seenAt: Date) {
         recordedSampledParticipants.append((pubkeyHex, geohash))
     }
 
@@ -170,7 +182,10 @@ private final class MockChatNostrContext: ChatNostrContext {
         recordedSampledParticipants.filter { $0.geohash == geohash }.count
     }
 
-    func setGeoNickname(_ nickname: String, forPubkey pubkeyHex: String) { geoNicknames[pubkeyHex.lowercased()] = nickname }
+    func setGeoNickname(_ nickname: String, forPubkey pubkeyHex: String) {
+        geoNicknames[pubkeyHex.lowercased()] = nickname
+        presenceCallLog.append("nickname:\(pubkeyHex)")
+    }
     func markGeoTeleported(_ pubkeyHexLowercased: String) { teleportedKeys.insert(pubkeyHexLowercased) }
     func clearGeoTeleported(_ pubkeyHexLowercased: String) { teleportedKeys.remove(pubkeyHexLowercased) }
 
@@ -196,19 +211,9 @@ private final class MockChatNostrContext: ChatNostrContext {
 
     // Routing & acknowledgements
     private(set) var routedFavoriteNotifications: [(peerID: PeerID, isFavorite: Bool)] = []
-    private(set) var geoDeliveryAcks: [(messageID: String, recipientHex: String)] = []
-    private(set) var geoReadReceipts: [(messageID: String, recipientHex: String)] = []
 
     func routeFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
         routedFavoriteNotifications.append((peerID, isFavorite))
-    }
-
-    func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
-        geoDeliveryAcks.append((messageID, recipientHex))
-    }
-
-    func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
-        geoReadReceipts.append((messageID, recipientHex))
     }
 
     // Favorites & notifications
@@ -219,8 +224,20 @@ private final class MockChatNostrContext: ChatNostrContext {
         favoriteRelationshipsByNoiseKey[noiseKey]
     }
 
-    func allFavoriteRelationships() -> [FavoritesPersistenceService.FavoriteRelationship] {
-        Array(favoriteRelationshipsByNoiseKey.values)
+    func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? {
+        for relationship in favoriteRelationshipsByNoiseKey.values {
+            if let stored = relationship.peerNostrPublicKey, stored == nostrPubkey {
+                return relationship.peerNoisePublicKey
+            }
+            if let stored = relationship.peerNostrPublicKey,
+               !nostrPubkey.hasPrefix("npub"),
+               let data = Data(hexString: nostrPubkey),
+               let npub = try? Bech32.encode(hrp: "npub", data: data),
+               stored == npub {
+                return relationship.peerNoisePublicKey
+            }
+        }
+        return nil
     }
 
     func notifyGeohashActivity(geohash: String, bodyPreview: String) {
@@ -237,6 +254,18 @@ private func drainMainQueue() async {
     for _ in 0..<5 {
         await Task.yield()
     }
+}
+
+/// A signed geohash message carrying the teleport tag, sent at `sentAt`
+/// (the `NostrProtocol` builder always stamps now).
+private func teleportedGeohashEvent(from sender: NostrIdentity, sentAt: Date) throws -> NostrEvent {
+    try NostrEvent(
+        pubkey: sender.publicKeyHex,
+        createdAt: sentAt,
+        kind: .ephemeralEvent,
+        tags: [["g", "u4pruyd"], ["t", "teleport"]],
+        content: "from earlier"
+    ).sign(with: sender.schnorrSigningKey())
 }
 
 // MARK: - Coordinator Tests Against Mock Context
@@ -332,6 +361,104 @@ struct ChatNostrCoordinatorContextTests {
         #expect(context.recordedNostrEventIDs == [event.id])
         #expect(context.recordedParticipants.isEmpty)
         #expect(context.handledPublicMessages.isEmpty)
+    }
+
+    /// A newcomer's nickname is known before they're recorded, so they enter
+    /// the roster under their name. Live events count as activity when they
+    /// arrive (keeping senders with skewed clocks visible).
+    @Test @MainActor
+    func handleNostrEvent_learnsTheNicknameBeforeRecordingTheSender() async throws {
+        let context = MockChatNostrContext()
+        let coordinator = ChatNostrCoordinator(context: context)
+
+        let sender = try NostrIdentity.generate()
+        let event = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "hello",
+            geohash: "u4pruyd",
+            senderIdentity: sender,
+            nickname: "alice"
+        )
+
+        let beforeArrival = Date()
+        coordinator.inbound.handleNostrEvent(event)
+        await drainMainQueue()
+
+        #expect(context.presenceCallLog == ["nickname:\(event.pubkey)", "record:\(event.pubkey)"])
+        #expect(context.recordedParticipantTimes.first.map { $0 >= beforeArrival } == true)
+    }
+
+    /// Stored history relays replay before EOSE counts as activity at the
+    /// time it happened, so joining doesn't mark an hour of authors present.
+    @Test @MainActor
+    func handleNostrEvent_stampsReplayedHistoryWithTheEventTime() async throws {
+        let context = MockChatNostrContext()
+        let coordinator = ChatNostrCoordinator(context: context)
+
+        let sender = try NostrIdentity.generate()
+        let event = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "from earlier",
+            geohash: "u4pruyd",
+            senderIdentity: sender
+        )
+
+        coordinator.inbound.handleNostrEvent(event, isHistoryReplay: true)
+        await drainMainQueue()
+
+        #expect(context.recordedParticipantTimes == [Date(timeIntervalSince1970: TimeInterval(event.created_at))])
+    }
+
+    /// A teleport tag on replayed history too old to count as presence must
+    /// not mark its author, on either inbound path: markers are pruned only
+    /// as the roster changes, so one set for someone absent would still be
+    /// there when they came back. Recent history still marks.
+    @Test @MainActor
+    func replayedTeleportTag_marksOnlyAuthorsWhoseActivityStillCounts() async throws {
+        let context = MockChatNostrContext()
+        let coordinator = ChatNostrCoordinator(context: context)
+
+        let longGone = try NostrIdentity.generate()
+        let alsoLongGone = try NostrIdentity.generate()
+        let stillHere = try NostrIdentity.generate()
+        // Ten minutes old: past the five-minute activity window.
+        let expired = try teleportedGeohashEvent(from: longGone, sentAt: Date().addingTimeInterval(-600))
+        let expiredOnResubscribe = try teleportedGeohashEvent(from: alsoLongGone, sentAt: Date().addingTimeInterval(-600))
+        let recent = try teleportedGeohashEvent(from: stillHere, sentAt: Date().addingTimeInterval(-60))
+
+        coordinator.inbound.handleNostrEvent(expired, isHistoryReplay: true)
+        coordinator.inbound.handleNostrEvent(expiredOnResubscribe, isHistoryReplay: true)
+        coordinator.inbound.handleNostrEvent(recent, isHistoryReplay: true)
+        await drainMainQueue()
+
+        #expect(context.teleportedKeys == [stillHere.publicKeyHex.lowercased()])
+    }
+
+    /// The open channel is usually also a sampled cell. Its own subscription
+    /// records senders, so the sampled copy must not record them again
+    /// (that ran the roster bookkeeping twice per event); other sampled
+    /// cells still count.
+    @Test @MainActor
+    func presenceSampling_skipsTheOpenChannelButCountsOtherCells() async throws {
+        let context = MockChatNostrContext()
+        let coordinator = ChatNostrCoordinator(context: context)
+        context.activeChannel = .location(GeohashChannel(level: .neighborhood, geohash: "u4pruy"))
+
+        let sender = try NostrIdentity.generate()
+        let inOpenChannel = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "here",
+            geohash: "u4pruy",
+            senderIdentity: sender
+        )
+        let elsewhere = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "there",
+            geohash: "u4pruz",
+            senderIdentity: sender
+        )
+
+        coordinator.presence.subscribeNostrEvent(inOpenChannel, gh: "u4pruy")
+        coordinator.presence.subscribeNostrEvent(elsewhere, gh: "u4pruz")
+        await drainMainQueue()
+
+        #expect(context.recordedSampledParticipants.map(\.geohash) == ["u4pruz"])
     }
 
     @Test @MainActor
@@ -469,43 +596,6 @@ struct ChatNostrCoordinatorContextTests {
         #expect(context.geoNicknames.isEmpty)
         // Mesh never starts a geohash subscription or refresh timer.
         #expect(context.refreshTimerStartCount == 0)
-    }
-
-    @Test @MainActor
-    func sendDeliveryAckViaNostrEmbedded_sendsReadReceiptOnlyWhenViewingUnread() async throws {
-        let context = MockChatNostrContext()
-        let coordinator = ChatNostrCoordinator(context: context)
-        context.nostrIdentity = try NostrIdentity.generate()
-        let senderPubkey = "feedface00112233"
-        let convKey = PeerID(nostr_: senderPubkey)
-
-        let message = BitchatMessage(
-            id: "mid-1",
-            sender: "alice#1234",
-            content: "hi",
-            timestamp: Date(),
-            isRelay: false,
-            isPrivate: true,
-            recipientNickname: "me",
-            senderPeerID: convKey
-        )
-
-        // Not viewing the chat: delivery ack only.
-        coordinator.sendDeliveryAckViaNostrEmbedded(message, wasReadBefore: false, senderPubkey: senderPubkey, key: nil)
-        #expect(context.geoDeliveryAcks.map(\.messageID) == ["mid-1"])
-        #expect(context.geoDeliveryAcks.first?.recipientHex == senderPubkey)
-        #expect(context.geoReadReceipts.isEmpty)
-
-        // Viewing the chat: delivery ack plus read receipt.
-        context.selectedPrivateChatPeer = convKey
-        coordinator.sendDeliveryAckViaNostrEmbedded(message, wasReadBefore: false, senderPubkey: senderPubkey, key: Data([0x01]))
-        #expect(context.geoDeliveryAcks.count == 2)
-        #expect(context.geoReadReceipts.map(\.messageID) == ["mid-1"])
-
-        // Already read: no further read receipt.
-        coordinator.sendDeliveryAckViaNostrEmbedded(message, wasReadBefore: true, senderPubkey: senderPubkey, key: nil)
-        #expect(context.geoDeliveryAcks.count == 3)
-        #expect(context.geoReadReceipts.count == 1)
     }
 
     @Test @MainActor

@@ -271,6 +271,7 @@ private final class DiagnosticsMockContext: CommandContextProvider {
 
     func getVisibleGeoParticipants() -> [CommandGeoParticipant] { [] }
     func nostrPubkeyForDisplayName(_ displayName: String) -> String? { nil }
+    func geohashBlockListDidChange() {}
     func startPrivateChat(with peerID: PeerID) {}
     func sendPrivateMessage(_ content: String, to peerID: PeerID) {}
     func clearCurrentPublicTimeline() {}
@@ -284,7 +285,8 @@ private final class DiagnosticsMockContext: CommandContextProvider {
     func groupList() -> CommandResult { .handled }
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {}
     func addPublicSystemMessage(_ content: String) {}
-    func toggleFavorite(peerID: PeerID) {}
+    @discardableResult
+    func toggleFavorite(peerID: PeerID) -> FavoriteToggleOutcome { .toggled }
 
     func currentCommandDestination() -> CommandOutputDestination {
         if let peerID = selectedPrivateChatPeer {
