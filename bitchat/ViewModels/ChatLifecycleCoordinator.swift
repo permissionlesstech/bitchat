@@ -91,6 +91,12 @@ extension ChatViewModel: ChatLifecycleContext {
     }
 
     var canSendGeohashReadReceipt: Bool {
+        // Require network activation AND at least one connected DM relay so
+        // offline GeoDM reads stay unmarked instead of entering
+        // NostrRelayManager's bounded in-memory send queue (cap 200), where
+        // evicted or pre-termination receipts would be permanently lost.
+        // ChatViewModelBootstrapper re-scans the open chat when
+        // `$isDMRelayConnected` or `$activationAllowed` becomes true.
         networkActivationAllowed
             && NetworkActivationService.shared.activationAllowed
             && NostrRelayManager.shared.isDMRelayConnected

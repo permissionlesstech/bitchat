@@ -2579,6 +2579,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 status: status
             )
 
+        case .readReceiptEvicted(let messageID):
+            unmarkReadReceiptsSent([messageID])
+
         case .bluetoothStateUpdated(let state):
             updateBluetoothState(state)
         }
