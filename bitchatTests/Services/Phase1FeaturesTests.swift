@@ -426,6 +426,7 @@ final class HybridGroupDeliveryTests: XCTestCase {
         var nickname = "creator"
         var myPeerID = PeerID(str: "1111111111111111")
         var selectedPrivateChatPeer: PeerID?
+        var isAppActive = true
         let groupStore: GroupStore
 
         let mySigningPrivateKey = Curve25519.Signing.PrivateKey()

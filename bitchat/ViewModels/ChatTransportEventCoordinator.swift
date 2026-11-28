@@ -52,6 +52,13 @@ protocol ChatTransportEventContext: AnyObject {
 
     // MARK: Routing & acknowledgements
     func flushRouterOutbox(for peerID: PeerID)
+    /// Immediately fails over any unacked outbox entries for `peerIDAliases`
+    /// onto an alternate prompt transport (e.g. Nostr) when a mesh link drops.
+    func failOverRouterOutboxAfterMeshDisconnect(for peerIDAliases: [PeerID])
+    /// Re-runs the read-receipt pass if the user is actively viewing a direct
+    /// chat for one of `peerIDAliases`, so receipts deferred while offline
+    /// leave as soon as the peer reconnects.
+    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID])
     /// Offer queued mail for *other* peers to this newly connected courier.
     func retryCourierDeposits(via peerID: PeerID)
     func sendMeshDeliveryAck(for messageID: String, to peerID: PeerID)
@@ -81,12 +88,18 @@ protocol ChatTransportEventContext: AnyObject {
     func handleVouchPayload(from peerID: PeerID, payload: Data)
 }
 
+extension ChatTransportEventContext {
+    func failOverRouterOutboxAfterMeshDisconnect(for peerIDAliases: [PeerID]) {}
+    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID]) {}
+}
+
 extension ChatViewModel: ChatTransportEventContext {
     // `isConnected`, `nickname`, `myPeerID`, `privateMessages(for:)`,
     // `unreadPrivateMessages`, `selectedPrivateChatPeer`, `notifyUIChanged()`,
     // the inbound message handlers, `isPeerBlocked(_:)`,
     // `parseMentions(from:)`, `resolveNickname(for:)`,
-    // `cacheStablePeerID(_:for:)`, and `cachedStablePeerID(for:)` are shared
+    // `cacheStablePeerID(_:for:)`, `cachedStablePeerID(for:)`, and
+    // `retryPendingReadReceiptsIfViewing(peerIDAliases:)` are shared
     // requirements with the other contexts or satisfied by existing
     // `ChatViewModel` members. The single-writer intent op
     // `unmarkReadReceiptsSent(_:)` lives next to its backing state in
@@ -103,6 +116,10 @@ extension ChatViewModel: ChatTransportEventContext {
 
     func flushRouterOutbox(for peerID: PeerID) {
         messageRouter.flushOutbox(for: peerID)
+    }
+
+    func failOverRouterOutboxAfterMeshDisconnect(for peerIDAliases: [PeerID]) {
+        messageRouter.failOverOutbox(for: peerIDAliases, excluding: meshService)
     }
 
     func retryCourierDeposits(via peerID: PeerID) {
@@ -209,13 +226,18 @@ final class ChatTransportEventCoordinator {
     func didConnectToPeerSynchronously(_ peerID: PeerID) {
         SecureLogger.debug("🤝 Peer connected: \(peerID)", category: .session)
 
+        var aliases = [peerID]
         if let peer = context.unifiedPeer(for: peerID) {
             let stablePeerID = PeerID(hexData: peer.noisePublicKey)
             context.cacheStablePeerID(stablePeerID, for: peerID)
+            if stablePeerID != peerID {
+                aliases.append(stablePeerID)
+            }
         }
 
         context.flushRouterOutbox(for: peerID)
         context.retryCourierDeposits(via: peerID)
+        context.retryPendingReadReceiptsIfViewing(peerIDAliases: aliases)
     }
 
     @MainActor
@@ -230,6 +252,17 @@ final class ChatTransportEventCoordinator {
             stablePeerID = derivedPeerID
         }
 
+        // Capture recent incoming message IDs BEFORE migrating the selected
+        // conversation (migration removes the short-ID chat), and bound the
+        // retry window so a disconnect never triggers a full-history receipt
+        // burst for older already-acknowledged messages on reconnect.
+        let retryCutoff = Date().addingTimeInterval(
+            -TransportConfig.bleReadReceiptDisconnectRetryWindowSeconds
+        )
+        let recentReceiptIDs = context.privateMessages(for: peerID)
+            .filter { $0.senderPeerID == peerID && $0.timestamp >= retryCutoff }
+            .map(\.id)
+
         if let currentPeerID = context.selectedPrivateChatPeer,
            currentPeerID == peerID,
            let stablePeerID {
@@ -240,10 +273,15 @@ final class ChatTransportEventCoordinator {
             )
         }
 
-        let receiptIDs = context.privateMessages(for: peerID)
-            .filter { $0.senderPeerID == peerID }
-            .map(\.id)
-        context.unmarkReadReceiptsSent(receiptIDs)
+        if !recentReceiptIDs.isEmpty {
+            context.unmarkReadReceiptsSent(recentReceiptIDs)
+        }
+
+        var aliases = [peerID]
+        if let stablePeerID, stablePeerID != peerID {
+            aliases.append(stablePeerID)
+        }
+        context.failOverRouterOutboxAfterMeshDisconnect(for: aliases)
     }
 }
 

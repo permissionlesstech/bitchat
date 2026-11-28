@@ -157,6 +157,27 @@ final class ConversationUIModel: ObservableObject {
         isSentByCurrentUser(message)
     }
 
+    /// Whether an outgoing message row should render its delivery-status glyph.
+    /// Group chats are fire-and-flood with no per-member delivery/read ACKs in
+    /// v1, so a bare `.sent` checkmark would stay permanently stuck and mislead
+    /// readers; only actionable states (sending, progress, failure) surface there.
+    func showsDeliveryStatus(for message: BitchatMessage, status: DeliveryStatus) -> Bool {
+        guard message.isPrivate,
+              isSentByCurrentUser(message),
+              status != .notSentYet else {
+            return false
+        }
+        if chatViewModel.selectedPrivateChatPeer?.isGroup == true {
+            switch status {
+            case .sending, .partiallyDelivered, .failed:
+                return true
+            case .notSentYet, .sent, .carried, .delivered, .read:
+                return false
+            }
+        }
+        return true
+    }
+
     /// My geochat sender ID in the location channel on screen (nil on #mesh),
     /// memoized in `ownGeoChatSender`.
     private func ownGeoChatPeerID() -> PeerID? {

@@ -35,9 +35,7 @@ struct MediaMessageView: View {
         let isFromMe = conversationUIModel.isMediaMessageFromCurrentUser(message)
         let state = mediaSendState(for: deliveryStatus, isFromMe: isFromMe)
         let cancelAction: (() -> Void)? = state.canCancel ? { conversationUIModel.cancelMediaSend(messageID: message.id) } : nil
-        let showsDeliveryStatus = message.isPrivate
-            && conversationUIModel.isSentByCurrentUser(message)
-            && deliveryStatus != .notSentYet
+        let showsDeliveryStatus = conversationUIModel.showsDeliveryStatus(for: message, status: deliveryStatus)
 
         // Baseline alignment (via the header text inside the VStack) keeps the
         // lock on the header line; a fixed top padding left its solid body
