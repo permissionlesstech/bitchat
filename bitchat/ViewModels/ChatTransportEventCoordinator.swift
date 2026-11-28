@@ -9,6 +9,9 @@ import Foundation
 /// to the whole `ChatViewModel`. This keeps the coordinator independently
 /// testable (see `ChatTransportEventCoordinatorContextTests`) and makes its
 /// true dependencies explicit.
+///
+/// Give no member a default body: a missing `ChatViewModel` member must
+/// fail the build, not become a silent no-op.
 @MainActor
 protocol ChatTransportEventContext: AnyObject {
     // MARK: Connection & chat state
@@ -86,11 +89,6 @@ protocol ChatTransportEventContext: AnyObject {
     func handleGroupInvitePayload(from peerID: PeerID, payload: Data)
     func handleGroupKeyUpdatePayload(from peerID: PeerID, payload: Data)
     func handleVouchPayload(from peerID: PeerID, payload: Data)
-}
-
-extension ChatTransportEventContext {
-    func failOverRouterOutboxAfterMeshDisconnect(for peerIDAliases: [PeerID]) {}
-    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID]) {}
 }
 
 extension ChatViewModel: ChatTransportEventContext {
