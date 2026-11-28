@@ -66,6 +66,13 @@ struct NetworkInterfaceSignature: Equatable {
         self.usesWired = usesWired
         self.usesOther = usesOther
     }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.usesWiFi == rhs.usesWiFi
+            && lhs.usesCellular == rhs.usesCellular
+            && lhs.usesWired == rhs.usesWired
+            && lhs.usesOther == rhs.usesOther
+    }
 }
 
 /// Pure debounce/decision logic for reachability, split out so it can be
