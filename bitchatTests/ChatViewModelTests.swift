@@ -1321,6 +1321,46 @@ struct ChatViewModelPrivateChatTests {
         #expect(!blockedViewModel.networkActivationAllowed)
         #expect(!blockedViewModel.canSendGeohashReadReceipt)
     }
+
+    @Test @MainActor
+    func groupLiveVoiceMessage_marksUnreadWhenGroupOpenInBackground() {
+        let (viewModel, _) = makeTestableViewModel()
+        let groupPeerID = PeerID(groupID: Data((0..<16).map(UInt8.init)))
+        let senderPeerID = PeerID(str: "1122334455667788")
+
+        viewModel.startPrivateChat(with: groupPeerID)
+        viewModel.setAppActive(false)
+
+        let bgVoice = BitchatMessage(
+            id: "grp-voice-bg",
+            sender: "Alice",
+            content: "[voice] burst.aac",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: viewModel.nickname,
+            senderPeerID: senderPeerID
+        )
+        viewModel.appendGroupLiveVoiceMessage(bgVoice, to: groupPeerID)
+        #expect(viewModel.unreadPrivateMessages.contains(groupPeerID))
+
+        // Becoming active clears local unread; foreground voice burst stays read.
+        viewModel.handleDidBecomeActive()
+        #expect(!viewModel.unreadPrivateMessages.contains(groupPeerID))
+
+        let fgVoice = BitchatMessage(
+            id: "grp-voice-fg",
+            sender: "Alice",
+            content: "[voice] burst2.aac",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: viewModel.nickname,
+            senderPeerID: senderPeerID
+        )
+        viewModel.appendGroupLiveVoiceMessage(fgVoice, to: groupPeerID)
+        #expect(!viewModel.unreadPrivateMessages.contains(groupPeerID))
+    }
 }
 
 // MARK: - Private Chat Selection Tests

@@ -15,6 +15,7 @@ protocol ChatGroupContext: AnyObject {
     var nickname: String { get }
     var myPeerID: PeerID { get }
     var selectedPrivateChatPeer: PeerID? { get }
+    var isAppActive: Bool { get }
     var groupStore: GroupStore { get }
 
     /// Fingerprint of our own Noise static identity key.
@@ -663,7 +664,7 @@ final class ChatGroupCoordinator {
 
         guard context.appendPrivateMessage(message, to: groupPeerID) else { return }
 
-        let isViewing = context.selectedPrivateChatPeer == groupPeerID
+        let isViewing = context.isAppActive && context.selectedPrivateChatPeer == groupPeerID
         if !isViewing {
             context.markPrivateChatUnread(groupPeerID)
             let isRecent = Date().timeIntervalSince(messageDate) < 30

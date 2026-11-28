@@ -481,21 +481,25 @@ private struct MessageListContentView: View {
                    let privateConversationModel = appEnvironmentModels?.privateConversationModel {
                     privateConversationModel.markMessagesAsRead(from: peerID)
 
-                    readReceiptRetryTask = Task { @MainActor in
-                        let shortNanos = UInt64(TransportConfig.uiReadReceiptRetryShortSeconds * 1_000_000_000)
-                        try? await Task.sleep(nanoseconds: shortNanos)
-                        guard !Task.isCancelled,
-                              privateConversationModel.selectedPeerID == peerID else { return }
-                        privateConversationModel.markMessagesAsRead(from: peerID)
+                    // Group chats have no wire read receipts; local unread was
+                    // already cleared synchronously above.
+                    if !peerID.isGroup {
+                        readReceiptRetryTask = Task { @MainActor in
+                            let shortNanos = UInt64(TransportConfig.uiReadReceiptRetryShortSeconds * 1_000_000_000)
+                            try? await Task.sleep(nanoseconds: shortNanos)
+                            guard !Task.isCancelled,
+                                  privateConversationModel.selectedPeerID == peerID else { return }
+                            privateConversationModel.markMessagesAsRead(from: peerID)
 
-                        let remainingSeconds = max(
-                            0,
-                            TransportConfig.uiReadReceiptRetryLongSeconds - TransportConfig.uiReadReceiptRetryShortSeconds
-                        )
-                        try? await Task.sleep(nanoseconds: UInt64(remainingSeconds * 1_000_000_000))
-                        guard !Task.isCancelled,
-                              privateConversationModel.selectedPeerID == peerID else { return }
-                        privateConversationModel.markMessagesAsRead(from: peerID)
+                            let remainingSeconds = max(
+                                0,
+                                TransportConfig.uiReadReceiptRetryLongSeconds - TransportConfig.uiReadReceiptRetryShortSeconds
+                            )
+                            try? await Task.sleep(nanoseconds: UInt64(remainingSeconds * 1_000_000_000))
+                            guard !Task.isCancelled,
+                                  privateConversationModel.selectedPeerID == peerID else { return }
+                            privateConversationModel.markMessagesAsRead(from: peerID)
+                        }
                     }
                 }
             }
