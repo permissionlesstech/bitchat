@@ -480,6 +480,21 @@ struct ChatLifecycleCoordinatorContextTests {
         #expect(context.ownerLevelReadPasses.isEmpty)
     }
 
+    @Test @MainActor
+    func handleDidBecomeActive_groupChatClearsUnreadWithoutSchedulingRetry() {
+        let context = MockChatLifecycleContext()
+        let coordinator = ChatLifecycleCoordinator(context: context)
+        let groupPeerID = PeerID(groupID: Data((0..<16).map(UInt8.init)))
+        context.selectedPrivateChatPeer = groupPeerID
+
+        coordinator.handleDidBecomeActive()
+
+        #expect(context.managerReadMarks == [groupPeerID])
+        #expect(context.scheduledDelays.isEmpty)
+        #expect(context.routedReadReceipts.isEmpty)
+        #expect(context.geoReadReceipts.isEmpty)
+    }
+
 }
 
 // MARK: - Screenshot Routing

@@ -117,7 +117,8 @@ extension ChatViewModel: ChatLiveVoiceContext {
 
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {
         _ = appendPrivateMessage(message, to: groupPeerID)
-        if selectedPrivateChatPeer != groupPeerID {
+        let isViewing = isAppActive && selectedPrivateChatPeer == groupPeerID
+        if !isViewing {
             markPrivateChatUnread(groupPeerID)
             notifyPrivateMessage(from: message.sender, message: message.content, peerID: groupPeerID)
         }

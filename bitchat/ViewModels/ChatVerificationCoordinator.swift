@@ -131,14 +131,8 @@ extension ChatViewModel: ChatVerificationContext {
         messageRouter.retrySecurePrivateMessagesAfterAuthentication(for: peerIDAliases)
     }
 
-    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID]) {
-        guard isAppActive, let selectedPeer = selectedPrivateChatPeer else { return }
-        let selectedShort = selectedPeer.toShort()
-        guard peerIDAliases.contains(where: { $0 == selectedPeer || $0.toShort() == selectedShort }) else {
-            return
-        }
-        markPrivateMessagesAsRead(from: selectedPeer)
-    }
+    // `retryPendingReadReceiptsIfViewing(peerIDAliases:)` is shared with
+    // `ChatTransportEventContext` and implemented in `ChatTransportEventCoordinator.swift`.
 
     /// QR verification rides the mesh's Noise sessions only.
     private var verifyTransport: MeshVerifying? { meshService as? MeshVerifying }

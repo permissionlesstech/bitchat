@@ -145,6 +145,9 @@ final class ChatLifecycleCoordinator {
 
         markPrivateMessagesAsRead(from: peerID)
 
+        // Group chats have no wire read receipts; local unread was cleared above.
+        guard !peerID.isGroup else { return }
+
         let context = self.context
         context.scheduleOnMainAfter(TransportConfig.uiAnimationMediumSeconds) { [weak context] in
             guard let context,
