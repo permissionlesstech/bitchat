@@ -395,13 +395,28 @@ final class PeerListModel: ObservableObject {
             }
             guard matchesConversation else { continue }
 
-            if let hit = conversation.messages.last(where: { $0.content.localizedCaseInsensitiveContains(query) }) {
+            if let hit = conversation.messages.last(where: { message in
+                guard message.sender != "system",
+                      MessageInteractionCodec.parseReaction(from: message.content) == nil else {
+                    return false
+                }
+                let preview = MessageInteractionCodec.formattedPreview(
+                    for: message.content,
+                    sender: row.isGroup ? message.sender : nil
+                )
+                return preview.localizedCaseInsensitiveContains(query)
+            }) {
                 if bestMessage == nil || hit.timestamp > bestMessage!.timestamp {
                     bestMessage = hit
                 }
             }
         }
-        return bestMessage?.content
+        return bestMessage.map {
+            MessageInteractionCodec.formattedPreview(
+                for: $0.content,
+                sender: row.isGroup ? $0.sender : nil
+            )
+        }
     }
 
     private func bind() {
@@ -602,10 +617,19 @@ final class PeerListModel: ObservableObject {
         let pinnedKeys = InboxPinnedChats.pinnedKeys()
         let mutedKeys = InboxMutedChats.mutedKeys()
 
+        let myPeerID = chatViewModel.meshService.myPeerID
+        let isCurrentUser: (BitchatMessage) -> Bool = { message in
+            message.isOwn(myPeerID: myPeerID, myGeoChatPeerID: nil)
+        }
+
         // 1. Groups
         for group in groupRows {
-            let lastMsg = conversations.conversationsByID[.directPeer(group.peerID)]?.messages.last
-            let preview = lastMsg.map { "\($0.sender): \($0.content)" }
+            let lastMsg = conversations.conversationsByID[.directPeer(group.peerID)].flatMap {
+                MessageInteractionCodec.latestPreviewMessage(in: $0.messages, isCurrentUser: isCurrentUser)
+            }
+            let preview = lastMsg.map {
+                MessageInteractionCodec.formattedPreview(for: $0.content, sender: $0.sender)
+            }
                 ?? String(
                     format: String(localized: "inbox.group.members", defaultValue: "%lld members · hybrid E2E", comment: "Subtitle for a group with no messages yet"),
                     locale: .current,
@@ -641,11 +665,16 @@ final class PeerListModel: ObservableObject {
 
         // Helper to resolve latest DM message across ephemeral + stable peer IDs
         func latestDirectMessage(for peerID: PeerID, fingerprint: String?) -> BitchatMessage? {
-            var latest = conversations.conversationsByID[.directPeer(peerID)]?.messages.last
+            var latest = conversations.conversationsByID[.directPeer(peerID)].flatMap {
+                MessageInteractionCodec.latestPreviewMessage(in: $0.messages, isCurrentUser: isCurrentUser)
+            }
             if let fingerprint {
                 for (id, conv) in conversations.conversationsByID {
                     guard case .direct(let handle) = id,
-                          let msg = conv.messages.last,
+                          let msg = MessageInteractionCodec.latestPreviewMessage(
+                              in: conv.messages,
+                              isCurrentUser: isCurrentUser
+                          ),
                           chatViewModel.getFingerprint(for: handle.routingPeerID) == fingerprint else { continue }
                     if latest == nil || msg.timestamp > latest!.timestamp {
                         latest = msg
@@ -685,7 +714,7 @@ final class PeerListModel: ObservableObject {
                 peerID: targetPeerID,
                 pinKey: fingerprint,
                 displayName: meshRow?.displayName ?? rel.peerNickname,
-                subtitle: lastMsg?.content ?? fallbackSubtitle,
+                subtitle: lastMsg.map { MessageInteractionCodec.formattedPreview(for: $0.content) } ?? fallbackSubtitle,
                 lastActivity: lastMsg?.timestamp ?? rel.lastUpdated,
                 hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID),
                 isPinned: pinnedKeys.contains(fingerprint),
@@ -704,7 +733,10 @@ final class PeerListModel: ObservableObject {
             guard case .direct(let handle) = id else { continue }
             let peerID = handle.routingPeerID
             guard !peerID.isGroup,
-                  let lastMsg = conversation.messages.last,
+                  let lastMsg = MessageInteractionCodec.latestPreviewMessage(
+                      in: conversation.messages,
+                      isCurrentUser: isCurrentUser
+                  ),
                   !chatViewModel.isPeerBlocked(peerID) else { continue }
             let fingerprint = chatViewModel.getFingerprint(for: peerID)
             let key = fingerprint ?? peerID.id
@@ -724,7 +756,7 @@ final class PeerListModel: ObservableObject {
                 peerID: meshRow?.peerID ?? peerID,
                 pinKey: key,
                 displayName: meshRow?.displayName ?? displayName(for: peerID),
-                subtitle: lastMsg.content,
+                subtitle: MessageInteractionCodec.formattedPreview(for: lastMsg.content),
                 lastActivity: lastMsg.timestamp,
                 hasUnread: chatViewModel.hasUnreadMessages(for: peerID),
                 isPinned: pinnedKeys.contains(key),

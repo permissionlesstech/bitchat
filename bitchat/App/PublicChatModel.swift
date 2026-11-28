@@ -106,7 +106,7 @@ final class PublicChatModel: ObservableObject {
             return
         }
 
-        let preview = Self.formattedPreview(for: message.content)
+        let preview = MessageInteractionCodec.formattedPreview(for: message.content)
         // When `activeConversation` is already `.mesh`, `ConversationStore`
         // emits a single `activeConversation.objectWillChange` per append/batch;
         // only emit explicitly here when observing a non-mesh channel.
@@ -115,19 +115,6 @@ final class PublicChatModel: ObservableObject {
         }
         unreadMeshMessageCount += 1
         latestUnreadMeshPreview = UnreadMeshPreview(sender: message.sender, text: preview)
-    }
-
-    private static func formattedPreview(for rawContent: String) -> String {
-        let body = MessageInteractionCodec.parseReply(from: rawContent)?.body ?? rawContent
-        if body.hasPrefix(MimeType.Category.audio.messagePrefix) {
-            return String(localized: "chats.nearby_banner.voice_preview", defaultValue: "Voice message", comment: "Preview text for an unread Nearby voice message")
-        }
-        if body.hasPrefix(MimeType.Category.image.messagePrefix) {
-            return String(localized: "chats.nearby_banner.photo_preview", defaultValue: "Photo", comment: "Preview text for an unread Nearby photo message")
-        }
-        return body
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func retargetActiveConversation(to channel: ChannelID) {

@@ -89,6 +89,33 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(request?.content.userInfo["senderName"] as? String, "Alice")
     }
 
+    func test_sendPrivateMessageNotification_formatsMediaAndReactions() {
+        var requests: [UNNotificationRequest] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.deliver = { requests.append($0) }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            hidePreviewsProvider: { false }
+        )
+        let peerID = PeerID(str: "deadbeefdeadbeef")
+
+        service.sendPrivateMessageNotification(
+            from: "Lulose",
+            message: "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a",
+            peerID: peerID
+        )
+        service.sendPrivateMessageNotification(
+            from: "Lulose",
+            message: "[react:7831339C:❤️]",
+            peerID: peerID
+        )
+
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests[0].content.body, "Voice message")
+        XCTAssertEqual(requests[1].content.body, "Reacted ❤️")
+    }
+
     /// Previews hidden: the default. The routing payload has to survive
     /// redaction, or tapping the alert would not open the conversation.
     func test_sendPrivateMessageNotification_withPreviewsHidden_keepsRoutingButDropsContent() {

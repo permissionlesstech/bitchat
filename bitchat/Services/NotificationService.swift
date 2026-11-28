@@ -179,7 +179,7 @@ final class NotificationService {
 
     func sendMentionNotification(from sender: String, message: String) {
         let title = hidePreviews ? Redacted.mentionTitle : "🫵 You were mentioned by \(sender)"
-        let body = hidePreviews ? Redacted.body : message
+        let body = hidePreviews ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
         let identifier = "mention-\(UUID().uuidString)"
 
         sendLocalNotification(title: title, body: body, identifier: identifier)
@@ -187,7 +187,7 @@ final class NotificationService {
 
     func sendPrivateMessageNotification(from sender: String, message: String, peerID: PeerID) {
         let title = hidePreviews ? Redacted.directMessageTitle : "🔒 DM from \(sender)"
-        let body = hidePreviews ? Redacted.body : message
+        let body = hidePreviews ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
         let identifier = "private-\(UUID().uuidString)"
         // Routing payload, not display copy: `userInfo` never reaches the lock
         // screen, and the conversation to open still has to be identifiable.
