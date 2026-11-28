@@ -486,16 +486,174 @@ final class GeoRelayDirectoryTests: XCTestCase {
         XCTAssertNil(weakDirectory)
     }
 
+    func test_prefetchIfNeeded_resolvesFetchSessionOnlyAfterTorReadyCompletes() async {
+        let orderRecorder = EventOrderRecorder()
+        let harness = makeHarness(
+            fetchCSV: """
+            relay url,lat,lon
+            ordered.example,4,5
+            """,
+            awaitTorReady: {
+                orderRecorder.record("awaitTorReady.start")
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                orderRecorder.record("awaitTorReady.done")
+                return true
+            },
+            fetchFactoryObserver: {
+                orderRecorder.record("makeFetchData")
+            },
+            fetchObserver: {
+                orderRecorder.record("fetch")
+            }
+        )
+        let directory = GeoRelayDirectory(dependencies: harness.dependencies)
+
+        directory.prefetchIfNeeded()
+
+        let refreshed = await waitUntil {
+            directory.entries == [GeoRelayDirectory.Entry(host: "ordered.example", lat: 4, lon: 5)]
+        }
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(
+            orderRecorder.recordedEvents(),
+            ["awaitTorReady.start", "awaitTorReady.done", "makeFetchData", "fetch"]
+        )
+    }
+
+    func test_prefetchIfNeeded_skipsRemoteFetchWhenNetworkActivationDisallowed() async {
+        var factoryCalls = 0
+        let harness = makeHarness(
+            fetchCSV: """
+            relay url,lat,lon
+            blocked.example,1,2
+            """,
+            fetchFactoryObserver: {
+                factoryCalls += 1
+            },
+            isNetworkActivationAllowed: { false }
+        )
+        let directory = GeoRelayDirectory(dependencies: harness.dependencies)
+
+        directory.prefetchIfNeeded(force: true)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        let requestCount = await harness.fetcher.recordedRequestCount()
+        XCTAssertEqual(factoryCalls, 0)
+        XCTAssertEqual(requestCount, 0)
+        XCTAssertFalse(directory.debugHasRetryTask)
+    }
+
+    func test_resetForPanic_clearsCachedGeohashLookups() {
+        let harness = makeHarness(
+            bundleCSV: """
+            relay url,lat,lon
+            near.example,37.77,-122.41
+            far.example,52.52,13.40
+            """
+        )
+        let directory = GeoRelayDirectory(dependencies: harness.dependencies)
+
+        let relays = directory.closestRelays(toGeohash: "9q8yyk8y", count: 2)
+        XCTAssertEqual(relays, ["wss://near.example", "wss://far.example"])
+        XCTAssertEqual(directory.debugClosestRelaysCacheCount, 1)
+
+        directory.resetForPanic()
+        XCTAssertEqual(directory.debugClosestRelaysCacheCount, 0)
+    }
+
+    func test_resetForPanic_cancelsInFlightFetchWithoutWritingCacheOrSchedulingRetry() async {
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var startedContinuation: CheckedContinuation<Void, Never>?
+            private var releaseContinuation: CheckedContinuation<Bool, Never>?
+            private var didStart = false
+            private var pendingRelease: Bool?
+
+            func awaitStart() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    if didStart {
+                        lock.unlock()
+                        cont.resume()
+                    } else {
+                        startedContinuation = cont
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func waitForTor() async -> Bool {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    didStart = true
+                    let start = startedContinuation
+                    startedContinuation = nil
+                    if let result = pendingRelease {
+                        pendingRelease = nil
+                        lock.unlock()
+                        start?.resume()
+                        cont.resume(returning: result)
+                    } else {
+                        releaseContinuation = cont
+                        lock.unlock()
+                        start?.resume()
+                    }
+                }
+            }
+
+            func release(_ result: Bool) {
+                lock.lock()
+                if let cont = releaseContinuation {
+                    releaseContinuation = nil
+                    lock.unlock()
+                    cont.resume(returning: result)
+                } else {
+                    pendingRelease = result
+                    lock.unlock()
+                }
+            }
+        }
+
+        let gate = Gate()
+        let harness = makeHarness(
+            bundleCSV: """
+            relay url,lat,lon
+            bundle.example,37.77,-122.41
+            """,
+            fetchCSV: """
+            relay url,lat,lon
+            remote.example,37.77,-122.41
+            """,
+            awaitTorReady: { await gate.waitForTor() }
+        )
+        let directory = GeoRelayDirectory(dependencies: harness.dependencies)
+
+        directory.prefetchIfNeeded(force: true)
+        await gate.awaitStart()
+
+        // Panic runs while the remote fetch is awaiting Tor readiness.
+        directory.resetForPanic()
+        gate.release(false)
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertFalse(directory.debugHasRetryTask, "Stale pre-panic fetch must not re-arm retryTask")
+        XCTAssertNil(harness.fileStore.dataByURL[harness.cacheURL])
+        XCTAssertNil(harness.dependencies.userDefaults.object(forKey: "georelay.lastFetchAt"))
+    }
+
     private func makeHarness(
         cacheCSV: String? = nil,
         bundleCSV: String? = nil,
         workingDirectoryCSV: String? = nil,
         fetchCSV: String? = nil,
         fetchResults: [Result<Data, Error>] = [],
+        awaitTorReady: @escaping @Sendable () async -> Bool = { true },
         fetchFactoryObserver: (@MainActor @Sendable () -> Void)? = nil,
         fetchObserver: (@Sendable () async -> Void)? = nil,
         autoStart: Bool = false,
         activeNotificationName: Notification.Name? = nil,
+        isNetworkActivationAllowed: @escaping @MainActor () -> Bool = { true },
         validationPolicy: GeoRelayDirectoryValidationPolicy = GeoRelayDirectoryValidationPolicy(
             maximumBytes: 64 * 1024,
             maximumRows: 1_000,
@@ -539,7 +697,7 @@ final class GeoRelayDirectoryTests: XCTestCase {
             refreshCheckInterval: 0,
             retryInitialSeconds: 5,
             retryMaxSeconds: 40,
-            awaitTorReady: { true },
+            awaitTorReady: awaitTorReady,
             makeFetchData: {
                 fetchFactoryObserver?()
                 return { request in
@@ -561,7 +719,8 @@ final class GeoRelayDirectoryTests: XCTestCase {
             },
             activeNotificationName: activeNotificationName,
             autoStart: autoStart,
-            validationPolicy: validationPolicy
+            validationPolicy: validationPolicy,
+            isNetworkActivationAllowed: isNetworkActivationAllowed
         )
 
         return GeoRelayHarness(
@@ -671,6 +830,23 @@ private actor MainThreadRecorder {
 
     func recordedValues() -> [Bool] {
         values
+    }
+}
+
+private final class EventOrderRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [String] = []
+
+    func record(_ event: String) {
+        lock.lock()
+        events.append(event)
+        lock.unlock()
+    }
+
+    func recordedEvents() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events
     }
 }
 

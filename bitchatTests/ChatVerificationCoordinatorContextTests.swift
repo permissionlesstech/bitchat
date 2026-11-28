@@ -58,7 +58,6 @@ private final class MockChatVerificationContext: ChatVerificationContext {
     private(set) var encryptionStatuses: [PeerID: EncryptionStatus?] = [:]
     private(set) var updatedEncryptionStatusPeers: [PeerID] = []
     private(set) var invalidatedEncryptionCachePeers: [PeerID?] = []
-    private(set) var notifyUIChangedCount = 0
 
     func setEncryptionStatus(_ status: EncryptionStatus?, for peerID: PeerID) {
         encryptionStatuses[peerID] = status
@@ -72,7 +71,6 @@ private final class MockChatVerificationContext: ChatVerificationContext {
         invalidatedEncryptionCachePeers.append(peerID)
     }
 
-    func notifyUIChanged() { notifyUIChangedCount += 1 }
 
     // Peers
     var unifiedPeers: [BitchatPeer] = []
@@ -99,6 +97,7 @@ private final class MockChatVerificationContext: ChatVerificationContext {
     private(set) var triggeredHandshakes: [PeerID] = []
     private(set) var privateMediaAuthenticatedPeers: [PeerID] = []
     private(set) var securePrivateMessageRetryAliases: [[PeerID]] = []
+    private(set) var readReceiptRetryAliases: [[PeerID]] = []
     private(set) var sentChallenges: [(peerID: PeerID, noiseKeyHex: String, nonceA: Data)] = []
     private(set) var sentResponses: [(peerID: PeerID, noiseKeyHex: String, nonceA: Data)] = []
 
@@ -121,6 +120,10 @@ private final class MockChatVerificationContext: ChatVerificationContext {
 
     func retrySecurePrivateMessagesAfterAuthentication(for peerIDAliases: [PeerID]) {
         securePrivateMessageRetryAliases.append(peerIDAliases)
+    }
+
+    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID]) {
+        readReceiptRetryAliases.append(peerIDAliases)
     }
 
     func sendVerifyChallenge(to peerID: PeerID, noiseKeyHex: String, nonceA: Data) {
@@ -264,7 +267,6 @@ struct ChatVerificationCoordinatorContextTests {
 
         #expect(context.verifiedFingerprints == ["fp1", "fp2"])
         #expect(context.invalidatedEncryptionCachePeers == [nil])
-        #expect(context.notifyUIChangedCount == 1)
     }
 
     @Test @MainActor
@@ -293,6 +295,7 @@ struct ChatVerificationCoordinatorContextTests {
         #expect(context.invalidatedEncryptionCachePeers.contains(peerID))
         #expect(context.privateMediaAuthenticatedPeers == [peerID])
         #expect(context.securePrivateMessageRetryAliases == [[peerID, stablePeerID]])
+        #expect(context.readReceiptRetryAliases == [[peerID, stablePeerID]])
 
         // Handshake required -> handshaking status.
         callbacks?.onHandshakeRequired(peerID)

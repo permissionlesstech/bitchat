@@ -7,22 +7,32 @@ import UIKit
 
 @MainActor
 final class ConversationUIModel: ObservableObject {
-    @Published private(set) var showAutocomplete = false
-    @Published private(set) var autocompleteSuggestions: [String] = []
-    @Published private(set) var selectedAutocompleteIndex = 0
     @Published private(set) var currentNickname: String
-    @Published private(set) var isBatchingPublic = false
     @Published private(set) var canSendMediaInCurrentContext = true
+    /// Voice push-to-talk is available in Nearby `#mesh`, 1:1 mesh DMs, and
+    /// mesh groups (images remain disabled in groups).
+    @Published private(set) var canSendVoiceInCurrentContext = true
     @Published private(set) var legacyPrivateMediaConsentRequest: LegacyPrivateMediaConsentRequest?
     /// Who is talking live in the public mesh channel right now (floor
     /// courtesy: the composer mic tints "busy" while someone holds the floor).
     @Published private(set) var activeLiveVoiceTalker: String?
+    /// Peer talking live in a direct message right now, if any.
+    @Published private(set) var activeDirectLiveVoiceTalker: LiveVoiceTalker?
 
     private let chatViewModel: ChatViewModel
     private let privateConversationModel: PrivateConversationModel
     private let conversations: ConversationStore
     private var activeChannel: ChannelID
     private var cancellables = Set<AnyCancellable>()
+    /// My geochat sender ID for the location channel on screen, kept with the
+    /// public key it was built from. `publicKeyHex` hex-encodes on every
+    /// access, too slow to repeat per row render; keying on the key itself
+    /// means a geohash switch or a panic wipe (which reseeds every identity)
+    /// can never leave a stale ID behind. A switch to #mesh, where no row
+    /// reads it, drops it: a panic wipe always lands there, and the retired
+    /// key must not stay in memory until a geochat row next renders.
+    /// (Read access is internal so tests can check that.)
+    private(set) var ownGeoChatSender: (publicKey: Data, peerID: PeerID)?
 
     init(
         chatViewModel: ChatViewModel,
@@ -34,11 +44,12 @@ final class ConversationUIModel: ObservableObject {
         self.conversations = conversations
         self.activeChannel = conversations.activeChannel
         self.currentNickname = chatViewModel.nickname
-        self.isBatchingPublic = chatViewModel.isBatchingPublic
-        self.showAutocomplete = chatViewModel.showAutocomplete
-        self.autocompleteSuggestions = chatViewModel.autocompleteSuggestions
-        self.selectedAutocompleteIndex = chatViewModel.selectedAutocompleteIndex
         self.canSendMediaInCurrentContext = chatViewModel.canSendMediaInCurrentContext
+        self.canSendVoiceInCurrentContext = chatViewModel.canSendMediaInCurrentContext
+            || (privateConversationModel.selectedPeerID?.isGroup == true)
+        self.activeLiveVoiceTalker = chatViewModel.activePublicVoiceTalker
+        self.activeDirectLiveVoiceTalker = chatViewModel.activeDirectVoiceTalker
+        self.legacyPrivateMediaConsentRequest = chatViewModel.legacyPrivateMediaConsentRequest
 
         bind()
     }
@@ -78,10 +89,11 @@ final class ConversationUIModel: ObservableObject {
     func block(peerID: PeerID?, displayName: String?) {
         guard let displayName else { return }
 
-        if let peerID, peerID.isGeoChat,
-           let full = chatViewModel.fullNostrHex(forSenderPeerID: peerID) {
+        if let peerID, peerID.isGeoDM || peerID.isGeoChat {
+            // A missing key mapping must not redirect Block to a matching nickname.
+            guard let full = chatViewModel.fullNostrHex(forSenderPeerID: peerID) else { return }
             chatViewModel.blockGeohashUser(pubkeyHexLowercased: full, displayName: displayName)
-        } else if let peerID, !peerID.isGeoDM, !peerID.isGeoChat {
+        } else if let peerID {
             // Mesh: block the peer's stable Noise identity resolved from the
             // tapped peerID rather than re-resolving a display-name string.
             chatViewModel.blockMeshPeer(peerID: peerID, displayName: displayName)
@@ -102,39 +114,6 @@ final class ConversationUIModel: ObservableObject {
         chatViewModel.getFingerprint(for: peerID)
     }
 
-    func updateAutocomplete(for text: String, cursorPosition: Int) {
-        chatViewModel.updateAutocomplete(for: text, cursorPosition: cursorPosition)
-    }
-
-    func completeNickname(_ nickname: String, in text: inout String) -> Int {
-        chatViewModel.completeNickname(nickname, in: &text)
-    }
-
-    /// Accept the currently highlighted mention suggestion, if any.
-    func completeSelectedSuggestion(in text: inout String) -> Bool {
-        guard showAutocomplete,
-              autocompleteSuggestions.indices.contains(selectedAutocompleteIndex)
-        else { return false }
-        _ = completeNickname(autocompleteSuggestions[selectedAutocompleteIndex], in: &text)
-        return true
-    }
-
-    /// Dismiss the mention suggestion panel without inserting (Escape).
-    func dismissAutocomplete() {
-        guard showAutocomplete else { return }
-        chatViewModel.showAutocomplete = false
-        chatViewModel.autocompleteSuggestions = []
-        chatViewModel.autocompleteRange = nil
-        chatViewModel.selectedAutocompleteIndex = 0
-    }
-
-    func moveAutocompleteSelection(by delta: Int) {
-        guard showAutocomplete, !autocompleteSuggestions.isEmpty else { return }
-        let count = min(4, autocompleteSuggestions.count)
-        let next = (selectedAutocompleteIndex + delta + count) % count
-        chatViewModel.selectedAutocompleteIndex = next
-    }
-
     func formatMessage(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme? = nil) -> AttributedString {
         chatViewModel.formatMessageAsText(message, colorScheme: colorScheme, theme: theme)
     }
@@ -143,20 +122,76 @@ final class ConversationUIModel: ObservableObject {
         chatViewModel.formatMessageHeader(message, colorScheme: colorScheme, theme: theme)
     }
 
+    func colorForSenderName(_ senderName: String, isDark: Bool) -> Color {
+        chatViewModel.colorForSenderName(senderName, isDark: isDark)
+    }
+
     func mediaAttachment(for message: BitchatMessage) -> BitchatMessage.Media? {
-        message.mediaAttachment(for: currentNickname)
+        // The model loads from outgoing/ exactly when the row's sender equals
+        // the name it is given. Ask with the row's own sender first: text rows,
+        // most of the timeline, stop here without an identity check per render.
+        guard let outgoing = message.mediaAttachment(for: message.sender) else { return nil }
+        if isSentByCurrentUser(message) { return outgoing }
+        // Not mine by identity: a name the sender can never equal (one
+        // character longer) loads it from incoming/, so a namesake's file
+        // resolves there while my send from before a rename stays outgoing.
+        return message.mediaAttachment(for: message.sender + "\u{0}")
     }
 
     func isSelfSender(peerID: PeerID?, displayName: String?) -> Bool {
         chatViewModel.isSelfSender(peerID: peerID, displayName: displayName)
     }
 
+    /// Whether this device wrote the row, by the sender ID it carries (see
+    /// `BitchatMessage.isOwn`), never by its display name: a namesake, an
+    /// `anon#xxxx` stranger next to a reader named "anon", and my own rows
+    /// from before a rename are all told apart correctly.
     func isSentByCurrentUser(_ message: BitchatMessage) -> Bool {
-        message.sender == currentNickname || message.sender.hasPrefix(currentNickname + "#")
+        message.isOwn(
+            myPeerID: chatViewModel.meshService.myPeerID,
+            myGeoChatPeerID: ownGeoChatPeerID()
+        )
     }
 
     func isMediaMessageFromCurrentUser(_ message: BitchatMessage) -> Bool {
-        message.sender == currentNickname || message.senderPeerID == chatViewModel.meshService.myPeerID
+        isSentByCurrentUser(message)
+    }
+
+    /// Whether an outgoing message row should render its delivery-status glyph.
+    /// Group chats are fire-and-flood with no per-member delivery/read ACKs in
+    /// v1, so a bare `.sent` checkmark would stay permanently stuck and mislead
+    /// readers; only actionable states (sending, progress, failure) surface there.
+    func showsDeliveryStatus(for message: BitchatMessage, status: DeliveryStatus) -> Bool {
+        guard message.isPrivate,
+              isSentByCurrentUser(message),
+              status != .notSentYet else {
+            return false
+        }
+        if chatViewModel.selectedPrivateChatPeer?.isGroup == true {
+            switch status {
+            case .sending, .partiallyDelivered, .failed:
+                return true
+            case .notSentYet, .sent, .carried, .delivered, .read:
+                return false
+            }
+        }
+        return true
+    }
+
+    /// My geochat sender ID in the location channel on screen (nil on #mesh),
+    /// memoized in `ownGeoChatSender`.
+    private func ownGeoChatPeerID() -> PeerID? {
+        // The store's channel, not the mirrored `activeChannel`, which trails
+        // a switch by a runloop turn.
+        guard case .location(let channel) = conversations.activeChannel,
+              let identity = chatViewModel.geohashIdentity(for: channel.geohash)
+        else { return nil }
+        if let cached = ownGeoChatSender, cached.publicKey == identity.publicKey {
+            return cached.peerID
+        }
+        let peerID = PeerID(nostr: identity.publicKeyHex)
+        ownGeoChatSender = (identity.publicKey, peerID)
+        return peerID
     }
 
     /// Whether a private-message row should show the filled verification seal
@@ -193,8 +228,8 @@ final class ConversationUIModel: ObservableObject {
         #endif
     }
 
-    func sendVoiceNote(at url: URL) {
-        chatViewModel.sendVoiceNote(at: url)
+    func sendVoiceNote(at url: URL, target: VoiceNoteTarget? = nil) {
+        chatViewModel.sendVoiceNote(at: url, target: target)
     }
 
     func resolveLegacyPrivateMediaConsent(requestID: UUID, approved: Bool) {
@@ -215,6 +250,43 @@ final class ConversationUIModel: ObservableObject {
         chatViewModel.liveVoiceCoordinator.isLiveVoiceMessage(message)
     }
 
+    /// Availability of live push-to-talk for the currently active conversation.
+    func currentLiveVoiceAvailability() -> ChatViewModel.LiveVoiceAvailability {
+        chatViewModel.currentLiveVoiceAvailability()
+    }
+
+    var canStreamLiveVoiceNow: Bool {
+        switch currentLiveVoiceAvailability() {
+        case .liveReadyPublic, .liveReadyDM, .liveReadyGroup:
+            return true
+        case .disabledByUser, .dmHandshaking, .dmOutOfRadioRange, .groupNoReachableMembers, .unsupported:
+            return false
+        }
+    }
+
+    /// Name of the active live talker in whichever conversation is currently
+    /// open (public `#mesh`, the selected DM, or the selected group), or `nil`
+    /// if nobody is talking.
+    func activeTalkerInCurrentContext(selectedPeerID: PeerID?) -> String? {
+        if let selectedPeerID {
+            guard let direct = activeDirectLiveVoiceTalker else { return nil }
+            if selectedPeerID.isGroup {
+                return direct.peerID == selectedPeerID ? direct.nickname : nil
+            }
+            guard direct.peerID.toShort() == selectedPeerID.toShort() else {
+                return nil
+            }
+            return direct.nickname
+        }
+        guard activeChannel == .mesh else { return nil }
+        return activeLiveVoiceTalker
+    }
+
+    /// Stops active live speaker playback immediately without disabling live capture.
+    func muteActiveLiveVoicePlayback() {
+        chatViewModel.liveVoiceCoordinator.muteActivePlayback()
+    }
+
     func cancelMediaSend(messageID: String) {
         chatViewModel.cancelMediaSend(messageID: messageID)
     }
@@ -224,43 +296,46 @@ final class ConversationUIModel: ObservableObject {
     }
 
     private func bind() {
+        // Every message row observes this model, so each republish re-renders
+        // all of them: forward only real changes, never a re-sent equal value.
         chatViewModel.$nickname
+            .removeDuplicates()
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .assign(to: &$currentNickname)
 
-        chatViewModel.$showAutocomplete
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$showAutocomplete)
-
-        chatViewModel.$autocompleteSuggestions
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$autocompleteSuggestions)
-
-        chatViewModel.$selectedAutocompleteIndex
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$selectedAutocompleteIndex)
-
-        chatViewModel.$isBatchingPublic
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$isBatchingPublic)
-
         chatViewModel.$activePublicVoiceTalker
+            .removeDuplicates()
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .assign(to: &$activeLiveVoiceTalker)
 
+        chatViewModel.$activeDirectVoiceTalker
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$activeDirectLiveVoiceTalker)
+
         chatViewModel.$legacyPrivateMediaConsentRequest
+            .removeDuplicates()
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .assign(to: &$legacyPrivateMediaConsentRequest)
 
         conversations.$activeChannel
+            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] channel in
                 self?.activeChannel = channel
+                if channel == .mesh {
+                    self?.ownGeoChatSender = nil
+                }
                 self?.refreshComputedState()
             }
             .store(in: &cancellables)
 
         privateConversationModel.$selectedPeerID
+            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshComputedState()
@@ -270,6 +345,8 @@ final class ConversationUIModel: ObservableObject {
         // Verify/unverify while a DM is open must repaint existing rows —
         // showsVerifiedSeal is computed per render, so forward the store change.
         chatViewModel.peerIdentityStore.$verifiedFingerprints
+            .removeDuplicates()
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
@@ -278,18 +355,30 @@ final class ConversationUIModel: ObservableObject {
     }
 
     private func refreshComputedState() {
+        let canSendMedia: Bool
+        let canSendVoice: Bool
         if let selectedPeerID = privateConversationModel.selectedPeerID {
-            // Media transfer is not wired for groups in v1; keep it off so the
-            // composer can't strand a media placeholder that never sends.
-            canSendMediaInCurrentContext = !(selectedPeerID.isGeoDM || selectedPeerID.isGeoChat || selectedPeerID.isGroup)
-            return
+            // Image transfer is not wired for groups in v1; live voice PTT is.
+            canSendMedia = !(selectedPeerID.isGeoDM || selectedPeerID.isGeoChat || selectedPeerID.isGroup)
+            canSendVoice = !(selectedPeerID.isGeoDM || selectedPeerID.isGeoChat)
+        } else {
+            switch activeChannel {
+            case .mesh:
+                canSendMedia = true
+                canSendVoice = true
+            case .location:
+                canSendMedia = false
+                canSendVoice = false
+            }
         }
-
-        switch activeChannel {
-        case .mesh:
-            canSendMediaInCurrentContext = true
-        case .location:
-            canSendMediaInCurrentContext = false
+        // Every write republishes to every message row, and most triggers
+        // (each peer, favorite or status refresh of the selection) leave the
+        // value as it was.
+        if canSendMediaInCurrentContext != canSendMedia {
+            canSendMediaInCurrentContext = canSendMedia
+        }
+        if canSendVoiceInCurrentContext != canSendVoice {
+            canSendVoiceInCurrentContext = canSendVoice
         }
     }
 }
