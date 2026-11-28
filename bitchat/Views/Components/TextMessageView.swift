@@ -60,9 +60,7 @@ struct TextMessageView: View, Equatable {
             // Heavy token scans run once per message, not once per render
             let scan = message.contentScan
             let parsedReply = MessageInteractionCodec.parseReply(from: message.content)
-            let showsDeliveryStatus = message.isPrivate
-                && conversationUIModel.isSentByCurrentUser(message)
-                && deliveryStatus != .notSentYet
+            let showsDeliveryStatus = conversationUIModel.showsDeliveryStatus(for: message, status: deliveryStatus)
 
             if let parsedReply {
                 let quoteTint = conversationUIModel.colorForSenderName(

@@ -57,8 +57,19 @@ final class ChatViewModelBootstrapper {
         self.viewModel = viewModel
     }
 
+    /// One-time migration from legacy plaintext `UserDefaults["sentReadReceipts"]`.
+    /// Read receipts are now sealed inside `EncryptedHistoryStore` alongside private
+    /// history so Stealth/RAM-only mode never leaves message IDs on disk. Any legacy
+    /// plaintext key is always scrubbed from `UserDefaults`; its IDs are only loaded
+    /// into memory when private history persistence is enabled.
     static func loadPersistedReadReceipts(userDefaults: UserDefaults = .standard) -> Set<String> {
-        guard let data = userDefaults.data(forKey: "sentReadReceipts"),
+        defer {
+            if userDefaults.object(forKey: "sentReadReceipts") != nil {
+                userDefaults.removeObject(forKey: "sentReadReceipts")
+            }
+        }
+        guard PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults),
+              let data = userDefaults.data(forKey: "sentReadReceipts"),
               let receipts = try? JSONDecoder().decode([String].self, from: data) else {
             return []
         }
@@ -87,7 +98,6 @@ final class ChatViewModelBootstrapper {
 private extension ChatViewModelBootstrapper {
     func wireServiceGraph() {
         viewModel.privateChatManager.conversationStore = viewModel.conversations
-        viewModel.privateChatManager.messageRouter = viewModel.messageRouter
         viewModel.privateChatManager.unifiedPeerService = viewModel.unifiedPeerService
         viewModel.unifiedPeerService.messageRouter = viewModel.messageRouter
         // Surface silent outbox drops (attempt cap, TTL expiry, overflow
@@ -132,6 +142,24 @@ private extension ChatViewModelBootstrapper {
                     category: .session
                 )
                 viewModel.conversations.setDeliveryStatus(.carried, forMessageID: messageID)
+            }
+        }
+        // When a queued/offline DM flushes onto a newly available transport
+        // (BLE reconnect or Nostr relay recovery), advance `.sending` → `.sent`
+        // (ConversationStore's no-downgrade rule protects `.carried`/`.delivered`/`.read`).
+        viewModel.messageRouter.onMessageSent = { [weak viewModel] messageID, _ in
+            guard let viewModel else { return }
+            _ = viewModel.conversations.setDeliveryStatus(.sent, forMessageID: messageID)
+        }
+        // Offline → online DM handoff: flush retained outbox messages, retry
+        // bridge courier drops, and emit any deferred read receipts for the
+        // currently viewed chat the moment a DM-capable Nostr relay connects.
+        viewModel.messageRouter.nostrTransport?.onRelayConnectivityChanged = { [weak viewModel] connected in
+            guard let viewModel, connected else { return }
+            viewModel.messageRouter.flushAllOutbox()
+            viewModel.messageRouter.retryBridgeCourierDeposits()
+            if let selectedPeer = viewModel.selectedPrivateChatPeer {
+                viewModel.markPrivateMessagesAsRead(from: selectedPeer)
             }
         }
         viewModel.commandProcessor.contextProvider = viewModel
@@ -383,6 +411,7 @@ private extension ChatViewModelBootstrapper {
             .sink { connected in
                 if connected {
                     GatewayService.shared.flushQueuedUplinks()
+                    BridgeService.shared.ensureSubscriptionOpen()
                     BridgeService.shared.flushQueuedUplinks()
                     BridgeService.shared.publishPresence()
                 }
@@ -423,6 +452,9 @@ private extension ChatViewModelBootstrapper {
         }
         bridge.closeSubscription = {
             NostrRelayManager.shared.unsubscribe(id: Self.bridgeSubscriptionID)
+        }
+        bridge.isSubscriptionRegistered = {
+            NostrRelayManager.shared.hasRegisteredSubscription(id: Self.bridgeSubscriptionID)
         }
         bridge.relaysConnected = { NostrRelayManager.shared.isConnected }
         bridge.locationCell = { [weak viewModel] in
@@ -606,7 +638,32 @@ private extension ChatViewModelBootstrapper {
         NostrRelayManager.shared.$isDMRelayConnected
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
-            .sink { _ in BridgeCourierService.shared.refresh() }
+            .sink { [weak viewModel] connected in
+                BridgeCourierService.shared.refresh()
+                guard connected,
+                      let viewModel,
+                      viewModel.isAppActive,
+                      let peerID = viewModel.selectedPrivateChatPeer else {
+                    return
+                }
+                viewModel.markPrivateMessagesAsRead(from: peerID)
+            }
+            .store(in: &viewModel.cancellables)
+
+        // Retry deferred GeoDM/Nostr read receipts when network activation or
+        // general relay connectivity returns while a private chat is open.
+        NetworkActivationService.shared.$activationAllowed
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak viewModel] allowed in
+                guard allowed,
+                      let viewModel,
+                      viewModel.isAppActive,
+                      let peerID = viewModel.selectedPrivateChatPeer else {
+                    return
+                }
+                viewModel.markPrivateMessagesAsRead(from: peerID)
+            }
             .store(in: &viewModel.cancellables)
         // Toggle changes re-evaluate the watch set.
         BridgeService.shared.$isEnabled

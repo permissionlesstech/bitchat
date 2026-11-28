@@ -467,4 +467,36 @@ struct ConversationUIModelTests {
         let sent = try #require(Self.privateRow("[voice] \(note.lastPathComponent)", with: Self.peerID, of: viewModel))
         #expect(uiModel.isSentByCurrentUser(sent))
     }
+
+    @Test @MainActor
+    func showsDeliveryStatus_hidesDeadEndSentGlyphInGroupChatsOnly() {
+        let (viewModel, _) = makeChatViewModel(nickname: "alice")
+        let uiModel = makeUIModel(for: viewModel)
+        let ownMessage = row("alice", Self.myPeerID, content: "hello", isPrivate: true, deliveryStatus: .sent)
+        let incomingMessage = row("bob", Self.peerID, content: "hi", isPrivate: true, deliveryStatus: .sent)
+
+        // 1:1 DM shows receipt states (sent, delivered, read) as well as progress/failure.
+        viewModel.startPrivateChat(with: Self.peerID)
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .sent))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .delivered(to: "bob", at: Date())))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .read(by: "bob", at: Date())))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .sending))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .failed(reason: "offline")))
+        #expect(!uiModel.showsDeliveryStatus(for: ownMessage, status: .notSentYet))
+        #expect(!uiModel.showsDeliveryStatus(for: incomingMessage, status: .sent))
+
+        // Group chat hides dead-end receipt glyphs (.sent/.delivered/.read) while
+        // still surfacing actionable sending/progress/failure states.
+        let groupPeerID = PeerID(groupID: Data((0..<16).map(UInt8.init)))
+        viewModel.startPrivateChat(with: groupPeerID)
+        #expect(!uiModel.showsDeliveryStatus(for: ownMessage, status: .sent))
+        #expect(!uiModel.showsDeliveryStatus(for: ownMessage, status: .delivered(to: "bob", at: Date())))
+        #expect(!uiModel.showsDeliveryStatus(for: ownMessage, status: .read(by: "bob", at: Date())))
+        #expect(!uiModel.showsDeliveryStatus(for: ownMessage, status: .carried))
+        #expect(!uiModel.showsDeliveryStatus(for: ownMessage, status: .notSentYet))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .sending))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .partiallyDelivered(reached: 1, total: 3)))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .failed(reason: "failed")))
+        #expect(!uiModel.showsDeliveryStatus(for: incomingMessage, status: .failed(reason: "failed")))
+    }
 }
