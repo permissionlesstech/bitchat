@@ -50,11 +50,12 @@ struct PrivateChatManagerTests {
     }
 
     @Test @MainActor
-    func markAsRead_sendsReadReceiptViaRouter() async {
+    func markAsRead_clearsUnreadWithoutSendingDuplicateReceipts() async {
+        // Read-receipt routing is owned solely by ChatLifecycleCoordinator;
+        // PrivateChatManager only clears the unread badge so opening a chat
+        // never emits duplicate receipts from two independent tracking sets.
         let transport = MockTransport()
-        let router = MessageRouter(transports: [transport])
         let (manager, store) = Self.makeManager(transport: transport)
-        manager.messageRouter = router
 
         let peerID = PeerID(str: "00000000000000BB")
         transport.reachablePeers.insert(peerID)
@@ -75,107 +76,9 @@ struct PrivateChatManagerTests {
         store.markUnread(.directPeer(peerID))
 
         manager.markAsRead(from: peerID)
-        try? await Task.sleep(nanoseconds: 100_000_000)
-
-        #expect(transport.sentReadReceipts.count == 1)
-        #expect(manager.sentReadReceipts.contains("pm-2"))
-        #expect(!manager.unreadMessages.contains(peerID))
-    }
-
-    @Test @MainActor
-    func markAsRead_withoutRouterFallsBackToTransport() async {
-        let transport = MockTransport()
-        let (manager, store) = Self.makeManager(transport: transport)
-        let peerID = PeerID(str: "00000000000000CC")
-
-        store.append(
-            BitchatMessage(
-                id: "pm-fallback",
-                sender: "Peer",
-                content: "Hi",
-                timestamp: Date(),
-                isRelay: false,
-                isPrivate: true,
-                recipientNickname: "Me",
-                senderPeerID: peerID
-            ),
-            to: .directPeer(peerID)
-        )
-
-        manager.markAsRead(from: peerID)
-
-        #expect(transport.sentReadReceipts.count == 1)
-        #expect(transport.sentReadReceipts.first?.receipt.originalMessageID == "pm-fallback")
-    }
-
-    @Test @MainActor
-    func markAsRead_calledTwiceSynchronously_routesOneReceiptPerMessage() async {
-        // Regression: opening a chat runs two read scans in the same
-        // synchronous MainActor stretch (beginPrivateChatSession and
-        // markPrivateMessagesAsRead). The receipt must be claimed before the
-        // routing task gets a chance to run, or both scans route a copy.
-        let transport = MockTransport()
-        let router = MessageRouter(transports: [transport])
-        let (manager, store) = Self.makeManager(transport: transport)
-        manager.messageRouter = router
-
-        let peerID = PeerID(str: "00000000000000DE")
-        transport.reachablePeers.insert(peerID)
-
-        store.append(
-            BitchatMessage(
-                id: "pm-double",
-                sender: "Peer",
-                content: "Hi",
-                timestamp: Date(),
-                isRelay: false,
-                isPrivate: true,
-                recipientNickname: "Me",
-                senderPeerID: peerID
-            ),
-            to: .directPeer(peerID)
-        )
-        store.markUnread(.directPeer(peerID))
-
-        manager.markAsRead(from: peerID)
-        manager.markAsRead(from: peerID)
-        try? await Task.sleep(nanoseconds: 100_000_000)
-
-        #expect(transport.sentReadReceipts.count == 1)
-        #expect(manager.sentReadReceipts.contains("pm-double"))
-    }
-
-    @Test @MainActor
-    func markAsRead_failedRouteReleasesClaimForRetry() async {
-        // No reachable transport: the receipt is not sent, and the eager
-        // claim must be released so a later read scan retries.
-        let transport = MockTransport()
-        let router = MessageRouter(transports: [transport])
-        let (manager, store) = Self.makeManager(transport: transport)
-        manager.messageRouter = router
-
-        let peerID = PeerID(str: "00000000000000DF")
-
-        store.append(
-            BitchatMessage(
-                id: "pm-unroutable",
-                sender: "Peer",
-                content: "Hi",
-                timestamp: Date(),
-                isRelay: false,
-                isPrivate: true,
-                recipientNickname: "Me",
-                senderPeerID: peerID
-            ),
-            to: .directPeer(peerID)
-        )
-        store.markUnread(.directPeer(peerID))
-
-        manager.markAsRead(from: peerID)
-        try? await Task.sleep(nanoseconds: 100_000_000)
 
         #expect(transport.sentReadReceipts.isEmpty)
-        #expect(!manager.sentReadReceipts.contains("pm-unroutable"))
+        #expect(!manager.unreadMessages.contains(peerID))
     }
 
     @Test @MainActor
@@ -183,8 +86,7 @@ struct PrivateChatManagerTests {
         let transport = MockTransport()
         let (manager, store) = Self.makeManager(transport: transport)
         let identityManager = MockIdentityManager(MockKeychain())
-        let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
-        let unifiedPeerService = UnifiedPeerService(meshService: transport, idBridge: idBridge, identityManager: identityManager)
+        let unifiedPeerService = UnifiedPeerService(meshService: transport, identityManager: identityManager)
         manager.unifiedPeerService = unifiedPeerService
 
         let peerID = PeerID(str: "0123456789abcdef")
@@ -217,7 +119,7 @@ struct PrivateChatManagerTests {
         )
         store.markUnread(.directPeer(stablePeerID))
 
-        let hadUnread = manager.consolidateMessages(for: peerID, peerNickname: "Alice", persistedReadReceipts: [])
+        let hadUnread = manager.consolidateMessages(for: peerID, persistedReadReceipts: [])
 
         #expect(hadUnread)
         #expect(manager.privateChats[stablePeerID] == nil)
@@ -227,16 +129,56 @@ struct PrivateChatManagerTests {
     }
 
     @Test @MainActor
-    func consolidateMessages_movesTemporaryGeoDMHistoryByNickname() async {
+    func consolidateMessages_stableKeyHistoryKeepsMyRowsMine() async throws {
+        // A row sent locally while the peer was offline sits in the stable-key
+        // chat. Folding that chat must not re-attribute it to the peer.
+        let transport = MockTransport()
+        transport.myPeerID = PeerID(str: "a1b2c3d4e5f60718")
+        let (manager, store) = Self.makeManager(transport: transport)
+        let identityManager = MockIdentityManager(MockKeychain())
+        let unifiedPeerService = UnifiedPeerService(meshService: transport, identityManager: identityManager)
+        manager.unifiedPeerService = unifiedPeerService
+
+        let peerID = PeerID(str: "0123456789abcdef")
+        let noiseKey = Data((0..<32).map(UInt8.init))
+        let stablePeerID = PeerID(hexData: noiseKey)
+        transport.updatePeerSnapshots([
+            TransportPeerSnapshot(peerID: peerID, nickname: "Alice", isConnected: true, noisePublicKey: noiseKey, lastSeen: Date())
+        ])
+        let peerResolved = await TestHelpers.waitUntil(
+            { unifiedPeerService.getPeer(by: peerID)?.noisePublicKey == noiseKey },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(peerResolved)
+
+        for (id, sender) in [("mine", transport.myPeerID), ("theirs", stablePeerID)] {
+            store.append(
+                BitchatMessage(id: id, sender: "Alice", content: id, timestamp: Date(), isRelay: false,
+                               isPrivate: true, recipientNickname: "Alice", senderPeerID: sender),
+                to: .directPeer(stablePeerID)
+            )
+        }
+
+        _ = manager.consolidateMessages(for: peerID, persistedReadReceipts: [])
+
+        let joined = manager.privateChats[peerID] ?? []
+        #expect(joined.first { $0.id == "mine" }?.senderPeerID == transport.myPeerID)
+        #expect(joined.first { $0.id == "theirs" }?.senderPeerID == peerID)
+    }
+
+    @Test @MainActor
+    func consolidateMessages_keepsGeoDMHistoryAndUnreadWithItsSender() async {
         let transport = MockTransport()
         let (manager, store) = Self.makeManager(transport: transport)
         let peerID = PeerID(str: "0011223344556677")
         let tempPeerID = PeerID(nostr_: "0000000000000000000000000000000000000000000000000000000000000042")
 
+        transport.peerNicknames[peerID] = "anon#0042"
+
         store.append(
             BitchatMessage(
                 id: "geo-msg",
-                sender: "Alice",
+                sender: "anon#0042",
                 content: "Geo hello",
                 timestamp: Date(),
                 isRelay: false,
@@ -248,14 +190,14 @@ struct PrivateChatManagerTests {
         )
         store.markUnread(.directPeer(tempPeerID))
 
-        let hadUnread = manager.consolidateMessages(for: peerID, peerNickname: "alice", persistedReadReceipts: [])
+        let hadUnread = manager.consolidateMessages(for: peerID, persistedReadReceipts: [])
 
-        #expect(hadUnread)
-        #expect(manager.privateChats[tempPeerID] == nil)
-        #expect(manager.privateChats[peerID]?.count == 1)
-        #expect(manager.privateChats[peerID]?.first?.senderPeerID == peerID)
-        #expect(manager.unreadMessages.contains(peerID))
-        #expect(!manager.unreadMessages.contains(tempPeerID))
+        #expect(!hadUnread)
+        #expect(manager.privateChats[peerID] == nil)
+        #expect(manager.privateChats[tempPeerID]?.count == 1)
+        #expect(manager.privateChats[tempPeerID]?.first?.senderPeerID == tempPeerID)
+        #expect(!manager.unreadMessages.contains(peerID))
+        #expect(manager.unreadMessages.contains(tempPeerID))
     }
 
     @Test @MainActor
@@ -286,7 +228,7 @@ struct PrivateChatManagerTests {
             to: .directPeer(tempPeerID)
         )
 
-        _ = manager.consolidateMessages(for: namesakePeerID, peerNickname: "alice", persistedReadReceipts: [])
+        _ = manager.consolidateMessages(for: namesakePeerID, persistedReadReceipts: [])
 
         // The thread stays where it is, my row still mine...
         #expect(manager.privateChats[tempPeerID]?.map(\.id) == ["my-geo-dm"])
@@ -294,20 +236,15 @@ struct PrivateChatManagerTests {
         // ...and no thread with the namesake appears.
         #expect(manager.privateChats[namesakePeerID] == nil)
 
-        // Opening the namesake's chat finds no sent rows of mine to sync
-        // receipts for, and sends none.
-        var externalReceipts = Set<String>()
-        manager.syncReadReceiptsForSentMessages(peerID: namesakePeerID, externalReceipts: &externalReceipts)
-        #expect(externalReceipts.isEmpty)
-        #expect(manager.sentReadReceipts.isEmpty)
+        // Opening the namesake's chat sends no read receipts.
         manager.markAsRead(from: namesakePeerID)
         #expect(transport.sentReadReceipts.isEmpty)
     }
 
     @Test @MainActor
-    func consolidateMessages_stillMovesThePeersOwnGeoDMThreadBesideMine() async {
-        // Skipping my thread is per thread: the peer's own thread, with the
-        // same nickname, still folds into their chat.
+    func consolidateMessages_keepsBothGeoDMThreadsWithoutIdentityProof() async {
+        // Matching display names do not identify either geohash thread as
+        // belonging to this mesh peer.
         let transport = MockTransport()
         transport.myPeerID = PeerID(str: "a1b2c3d4e5f60718")
         let (manager, store) = Self.makeManager(transport: transport)
@@ -344,13 +281,14 @@ struct PrivateChatManagerTests {
         )
         store.markUnread(.directPeer(theirThread))
 
-        let hadUnread = manager.consolidateMessages(for: peerID, peerNickname: "alice", persistedReadReceipts: [])
+        let hadUnread = manager.consolidateMessages(for: peerID, persistedReadReceipts: [])
 
-        #expect(hadUnread)
-        #expect(manager.privateChats[theirThread] == nil)
-        #expect(manager.privateChats[peerID]?.map(\.id) == ["their-geo-dm"])
-        #expect(manager.privateChats[peerID]?.first?.senderPeerID == peerID)
-        #expect(manager.unreadMessages.contains(peerID))
+        #expect(!hadUnread)
+        #expect(manager.privateChats[theirThread]?.map(\.id) == ["their-geo-dm"])
+        #expect(manager.privateChats[theirThread]?.first?.senderPeerID == theirThread)
+        #expect(manager.privateChats[peerID] == nil)
+        #expect(manager.unreadMessages.contains(theirThread))
+        #expect(!manager.unreadMessages.contains(peerID))
         #expect(manager.privateChats[myThread]?.map(\.id) == ["my-geo-dm"])
     }
 
@@ -393,62 +331,10 @@ struct PrivateChatManagerTests {
             to: .directPeer(thread)
         )
 
-        _ = manager.consolidateMessages(for: namesakePeerID, peerNickname: "alice", persistedReadReceipts: [])
+        _ = manager.consolidateMessages(for: namesakePeerID, persistedReadReceipts: [])
 
         #expect(manager.privateChats[thread]?.map(\.id) == ["their-geo-dm", "my-reply"])
         #expect(manager.privateChats[namesakePeerID] == nil)
-    }
-
-    @Test @MainActor
-    func syncReadReceiptsForSentMessages_onlyCopiesDeliveredAndRead() async {
-        let transport = MockTransport()
-        let (manager, store) = Self.makeManager(transport: transport)
-        let peerID = PeerID(str: "00000000000000DD")
-
-        let seeded = [
-            BitchatMessage(
-                id: "sent-read",
-                sender: "Me",
-                content: "One",
-                timestamp: Date(),
-                isRelay: false,
-                isPrivate: true,
-                recipientNickname: "Peer",
-                senderPeerID: transport.myPeerID,
-                deliveryStatus: .read(by: "Peer", at: Date())
-            ),
-            BitchatMessage(
-                id: "sent-delivered",
-                sender: "Me",
-                content: "Two",
-                timestamp: Date(),
-                isRelay: false,
-                isPrivate: true,
-                recipientNickname: "Peer",
-                senderPeerID: transport.myPeerID,
-                deliveryStatus: .delivered(to: "Peer", at: Date())
-            ),
-            BitchatMessage(
-                id: "sent-failed",
-                sender: "Me",
-                content: "Three",
-                timestamp: Date(),
-                isRelay: false,
-                isPrivate: true,
-                recipientNickname: "Peer",
-                senderPeerID: transport.myPeerID,
-                deliveryStatus: .failed(reason: "nope")
-            )
-        ]
-        for message in seeded {
-            store.append(message, to: .directPeer(peerID))
-        }
-
-        var externalReceipts = Set<String>()
-        manager.syncReadReceiptsForSentMessages(peerID: peerID, externalReceipts: &externalReceipts)
-
-        #expect(externalReceipts == Set(["sent-read", "sent-delivered"]))
-        #expect(manager.sentReadReceipts == Set(["sent-read", "sent-delivered"]))
     }
 
     /// The store replaces `sanitizeChat`: inserts keep chronological order,

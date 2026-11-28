@@ -24,6 +24,7 @@ private final class MockChatGroupContext: ChatGroupContext {
     let nickname = "me"
     let myPeerID: PeerID
     var selectedPrivateChatPeer: PeerID?
+    var isAppActive = true
     let groupStore = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
 
     private let identity: TestIdentity
@@ -39,6 +40,7 @@ private final class MockChatGroupContext: ChatGroupContext {
 
     // Peers: the fingerprint each Noise session authenticated.
     var fingerprintsByPeerID: [PeerID: String] = [:]
+    var blockedFingerprints: Set<String> = []
 
     func getPeerIDForNickname(_ nickname: String) -> PeerID? { nil }
     func isPeerConnected(_ peerID: PeerID) -> Bool { false }
@@ -46,7 +48,7 @@ private final class MockChatGroupContext: ChatGroupContext {
     func meshFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
     func cryptoIdentity(for peerID: PeerID) -> (fingerprint: String, signingKey: Data)? { nil }
     func connectedPeerID(forFingerprint fingerprint: String) -> PeerID? { nil }
-    func isFingerprintBlocked(_ fingerprint: String) -> Bool { false }
+    func isFingerprintBlocked(_ fingerprint: String) -> Bool { blockedFingerprints.contains(fingerprint) }
 
     // Transport (outbound state is not exercised by these tests)
     func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) {}
@@ -54,22 +56,27 @@ private final class MockChatGroupContext: ChatGroupContext {
     func broadcastGroupMessagePayload(_ payload: Data) {}
 
     // Conversation intents
+    private(set) var unreadMarkedPeers: [PeerID] = []
+    private(set) var notifiedMessages: [(from: String, message: String, peerID: PeerID)] = []
     private(set) var removedPrivateChats: [PeerID] = []
     private(set) var endPrivateChatCount = 0
     private(set) var systemMessages: [String] = []
 
     @discardableResult
     func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool { true }
-    func markPrivateChatUnread(_ peerID: PeerID) {}
+    func markPrivateChatUnread(_ peerID: PeerID) { unreadMarkedPeers.append(peerID) }
     func removePrivateChat(_ peerID: PeerID) { removedPrivateChats.append(peerID) }
     func startPrivateChat(with peerID: PeerID) {}
     func endPrivateChat() { endPrivateChatCount += 1 }
     func addSystemMessage(_ content: String) { systemMessages.append(content) }
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {}
-    func notifyUIChanged() {}
-    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {}
+    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {
+        notifiedMessages.append((senderName, message, peerID))
+    }
 
     func clearRecordedEffects() {
+        unreadMarkedPeers.removeAll()
+        notifiedMessages.removeAll()
         removedPrivateChats.removeAll()
         endPrivateChatCount = 0
         systemMessages.removeAll()
@@ -298,5 +305,85 @@ struct ChatGroupCoordinatorContextTests {
         )
         coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: staleRemoval)
         expectUnchanged(context, joined: joined)
+    }
+
+    @Test
+    func blockedCreatorInviteIsDropped() throws {
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context)
+        context.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+        context.blockedFingerprints.insert(creator.fingerprint)
+
+        let invite = try creatorState(epoch: 1, members: [creator.member, me.member], key: groupKey)
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: invite)
+
+        #expect(context.groupStore.groups.isEmpty)
+        #expect(context.systemMessages.isEmpty)
+    }
+
+    @Test
+    func oversizedOrEmptyGroupNameInviteIsDropped() throws {
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context)
+        context.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+
+        for badName in ["   ", String(repeating: "x", count: BitchatGroup.maxNameLength + 1)] {
+            let group = BitchatGroup(
+                groupID: groupID,
+                name: badName,
+                epoch: 1,
+                members: [creator.member, me.member],
+                creatorFingerprint: creator.fingerprint
+            )
+            let payload = try #require(GroupStatePayload.makeSigned(group: group, key: groupKey, sign: creator.sign))
+            let encoded = try #require(payload.encode())
+            coordinator.handleGroupInvitePayload(from: creator.peerID, payload: encoded)
+        }
+
+        #expect(context.groupStore.groups.isEmpty)
+        #expect(context.systemMessages.isEmpty)
+    }
+
+    @Test
+    func backgroundedOpenGroup_marksUnreadAndNotifies() throws {
+        let (context, coordinator, joined) = try makeJoinedGroup()
+        context.selectedPrivateChatPeer = joined.peerID
+        context.isAppActive = false
+
+        let payload = try GroupCrypto.sealMessage(
+            content: "ping while locked",
+            messageID: "grp-bg-1",
+            senderNickname: member.nickname,
+            senderSigningKey: member.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            groupID: joined.groupID,
+            epoch: joined.epoch,
+            key: groupKey,
+            sign: member.sign
+        )
+        coordinator.handleGroupMessagePayload(payload, timestamp: Date())
+
+        #expect(context.unreadMarkedPeers == [joined.peerID])
+        #expect(context.notifiedMessages.count == 1)
+        #expect(context.notifiedMessages.first?.peerID == joined.peerID)
+
+        // When active and viewing the group, no unread badge or notification fires.
+        context.clearRecordedEffects()
+        context.isAppActive = true
+        let foregroundPayload = try GroupCrypto.sealMessage(
+            content: "ping while active",
+            messageID: "grp-fg-1",
+            senderNickname: member.nickname,
+            senderSigningKey: member.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            groupID: joined.groupID,
+            epoch: joined.epoch,
+            key: groupKey,
+            sign: member.sign
+        )
+        coordinator.handleGroupMessagePayload(foregroundPayload, timestamp: Date())
+
+        #expect(context.unreadMarkedPeers.isEmpty)
+        #expect(context.notifiedMessages.isEmpty)
     }
 }

@@ -21,10 +21,11 @@ struct ContentRootModalPresentationState {
     var isLocationChannelsSheetPresented = false
     var isNoticesSheetPresented = false
     var isImagePreviewPresented = false
-    var isVerificationSheetPresented = false
     var isVoiceAlertPresented = false
     var isScreenshotPrivacyAlertPresented = false
     var isMediaPickerPresented = false
+    var isOnboardingPresented = false
+    var isWalkieTalkiePresented = false
 
     var hasPresentation: Bool {
         isPeopleSheetPresented
@@ -33,10 +34,11 @@ struct ContentRootModalPresentationState {
             || isLocationChannelsSheetPresented
             || isNoticesSheetPresented
             || isImagePreviewPresented
-            || isVerificationSheetPresented
             || isVoiceAlertPresented
             || isScreenshotPrivacyAlertPresented
             || isMediaPickerPresented
+            || isOnboardingPresented
+            || isWalkieTalkiePresented
     }
 }
 
@@ -46,9 +48,10 @@ extension ContentRootModalPresentationState {
         appChromeModel: AppChromeModel,
         isPeopleSheetPresented: Bool = false,
         isImagePreviewPresented: Bool = false,
-        isVerificationSheetPresented: Bool = false,
         isVoiceAlertPresented: Bool = false,
-        isMediaPickerPresented: Bool = false
+        isMediaPickerPresented: Bool = false,
+        isOnboardingPresented: Bool = false,
+        isWalkieTalkiePresented: Bool = false
     ) {
         self.init(
             isPeopleSheetPresented: isPeopleSheetPresented,
@@ -60,12 +63,91 @@ extension ContentRootModalPresentationState {
             isNoticesSheetPresented:
                 appChromeModel.isNoticesSheetPresented,
             isImagePreviewPresented: isImagePreviewPresented,
-            isVerificationSheetPresented: isVerificationSheetPresented,
             isVoiceAlertPresented: isVoiceAlertPresented,
             isScreenshotPrivacyAlertPresented:
                 appChromeModel.showScreenshotPrivacyWarning,
-            isMediaPickerPresented: isMediaPickerPresented
+            isMediaPickerPresented: isMediaPickerPresented,
+            isOnboardingPresented: isOnboardingPresented,
+            isWalkieTalkiePresented: isWalkieTalkiePresented
         )
+    }
+}
+
+enum MediaPickerMode: Equatable {
+    case photoLibrary
+    #if os(iOS)
+    case camera
+    #endif
+}
+
+extension View {
+    func mediaPickerPresentation(
+        mode: Binding<MediaPickerMode?>,
+        isActive: Bool,
+        conversationUIModel: ConversationUIModel?
+    ) -> some View {
+        let isPresented = Binding<Bool>(
+            get: { mode.wrappedValue != nil && isActive },
+            set: { newValue in
+                if !newValue {
+                    mode.wrappedValue = nil
+                }
+            }
+        )
+        #if os(iOS)
+        let requestedSourceType: UIImagePickerController.SourceType =
+            mode.wrappedValue == .camera ? .camera : .photoLibrary
+        let sourceType = ImagePickerView.resolvedSourceType(for: requestedSourceType)
+        return fullScreenCover(isPresented: isPresented) {
+            ImagePickerView(sourceType: sourceType) { image in
+                mode.wrappedValue = nil
+                conversationUIModel?.processSelectedImage(image)
+            }
+            .ignoresSafeArea()
+        }
+        #else
+        return sheet(isPresented: isPresented) {
+            MacImagePickerView { url in
+                mode.wrappedValue = nil
+                conversationUIModel?.processSelectedImage(from: url)
+            }
+        }
+        #endif
+    }
+
+    func voiceAndBluetoothAlerts(
+        voiceRecordingVM: VoiceRecordingViewModel,
+        appChromeModel: AppChromeModel,
+        isVoiceAlertPresented: Binding<Bool>,
+        isBluetoothAlertPresented: Binding<Bool>
+    ) -> some View {
+        self
+            .alert(
+                Text(String(localized: "voice.error.title", defaultValue: "recording error", comment: "Title of the voice recording error alert")),
+                isPresented: isVoiceAlertPresented,
+                actions: {
+                    Button(String(localized: "common.ok"), role: .cancel) {}
+                    if voiceRecordingVM.state == .permissionDenied {
+                        Button(String(localized: "location_channels.action.open_settings")) {
+                            SystemSettings.microphone.open()
+                        }
+                    }
+                },
+                message: {
+                    Text(voiceRecordingVM.state.alertMessage)
+                }
+            )
+            .alert(String(localized: "content.alert.bluetooth_required.title"), isPresented: isBluetoothAlertPresented) {
+                Button(String(localized: "content.alert.bluetooth_required.settings")) {
+                    // Powered-off needs the radio controls, not the privacy pane.
+                    (appChromeModel.bluetoothState == .poweredOff
+                        ? SystemSettings.bluetoothPower
+                        : SystemSettings.bluetooth).open()
+                }
+                Button(String(localized: "common.ok"), role: .cancel) {}
+            } message: {
+                Text(appChromeModel.bluetoothAlertMessage)
+            }
     }
 }
 
@@ -85,46 +167,72 @@ struct FocusEffectDisabledModifier: ViewModifier {
     }
 }
 
+enum AppRootTab: String, Hashable {
+    case chats
+    case nearby
+    case places
+    case settings
+
+    static let storageKey = "app.lastSelectedTab"
+
+    static func persisted(in defaults: UserDefaults = .standard) -> AppRootTab {
+        guard let raw = defaults.string(forKey: storageKey),
+              let tab = AppRootTab(rawValue: raw) else {
+            return .chats
+        }
+        return tab
+    }
+
+    static func persist(_ tab: AppRootTab, in defaults: UserDefaults = .standard) {
+        defaults.set(tab.rawValue, forKey: storageKey)
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var verificationModel: VerificationModel
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @EnvironmentObject private var sharedContentImportModel: SharedContentImportModel
-    @EnvironmentObject private var peerListModel: PeerListModel
     @EnvironmentObject private var publicChatModel: PublicChatModel
+    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
     @EnvironmentObject private var privateInboxModel: PrivateInboxModel
+    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @EnvironmentObject private var peerListModel: PeerListModel
+    @EnvironmentObject private var sharedContentImportModel: SharedContentImportModel
+    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
 
     @StateObject private var voiceRecordingVM = VoiceRecordingViewModel()
-    @State private var messageText = ""
-    /// Conversation the current `messageText` belongs to, so a channel switch
-    /// can save under the previous key before loading the next draft.
-    @State private var activeDraftKey: ComposerDraftStore.Key = .mesh
     @FocusState private var isTextFieldFocused: Bool
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.appTheme) private var appTheme
     @Environment(\.scenePhase) private var scenePhase
+    @State private var selectedTab: AppRootTab
+    @State private var activePlaceChannel: GeohashChannel? = nil
+    @State private var activePlaceTitle: String? = nil
+    @State private var showAddFriendSheet = false
+    @State private var showCreateGroupSheet = false
+    @State private var showOnboardingSheet = false
+    @State private var showWalkieTalkieSheet = false
     @State private var showSidebar = false
     @State private var selectedMessageSender: String?
     @State private var selectedMessageSenderID: PeerID?
-    @FocusState private var isNicknameFieldFocused: Bool
     @State private var isAtBottomPublic = true
     @State private var isAtBottomPrivate = true
-    @State private var autocompleteDebounceTimer: Timer?
-    @State private var showVerifySheet = false
     @State private var imagePreviewURL: URL?
-    #if os(iOS)
-    @State private var showImagePicker = false
-    @State private var imagePickerSourceType: UIImagePickerController.SourceType = .camera
-    #else
-    @State private var showMacImagePicker = false
-    #endif
+    @State private var mediaPickerMode: MediaPickerMode?
     @ScaledMetric(relativeTo: .body) private var headerHeight: CGFloat = 44
-    @ScaledMetric(relativeTo: .subheadline) private var headerPeerIconSize: CGFloat = 11
-    @ScaledMetric(relativeTo: .subheadline) private var headerPeerCountFontSize: CGFloat = 12
-    @State private var windowCountPublic: Int = 300
+    @State private var windowCountPublic: Int = TransportConfig.uiWindowInitialCountPublic
     @State private var windowCountPrivate: [PeerID: Int] = [:]
+    @State private var topChromeHeight: CGFloat = ChromeMetrics.barHeight + 4
+    @State private var bottomChromeHeight: CGFloat = 54
+    @State private var isPublicSearchPresented = false
+    @State private var publicSearchQuery = ""
+    @State private var publicSearchMatchIndex: Int? = nil
+    @State private var publicSearchJumpNonce = 0
+
+    private let shouldPersistSelection: Bool
+
+    init(initialTab: AppRootTab? = nil) {
+        self.shouldPersistSelection = (initialTab == nil)
+        _selectedTab = State(initialValue: initialTab ?? AppRootTab.persisted())
+    }
 
     @ThemedPalette private var palette
 
@@ -143,25 +251,20 @@ struct ContentView: View {
     private var usesGlassLayout: Bool { appTheme.usesGlassChrome }
 
     private var isPeopleSheetPresented: Bool {
-        showSidebar || selectedPrivatePeerID != nil
+        !showWalkieTalkieSheet && (showSidebar || selectedPrivatePeerID != nil)
     }
 
     private func rootModalPresentationState(
         includingVoiceAlert: Bool
     ) -> ContentRootModalPresentationState {
-        #if os(iOS)
-        let isMediaPickerPresented = showImagePicker
-        #else
-        let isMediaPickerPresented = showMacImagePicker
-        #endif
-
-        return ContentRootModalPresentationState(
+        ContentRootModalPresentationState(
             appChromeModel: appChromeModel,
             isPeopleSheetPresented: isPeopleSheetPresented,
             isImagePreviewPresented: imagePreviewURL != nil,
-            isVerificationSheetPresented: showVerifySheet,
             isVoiceAlertPresented: includingVoiceAlert && voiceRecordingVM.showAlert,
-            isMediaPickerPresented: isMediaPickerPresented
+            isMediaPickerPresented: mediaPickerMode != nil,
+            isOnboardingPresented: showOnboardingSheet,
+            isWalkieTalkiePresented: showWalkieTalkieSheet
         )
     }
 
@@ -227,40 +330,62 @@ struct ContentView: View {
     }
 
     var body: some View {
-        mainContent
-            .onAppear { [conversationUIModel, voiceRecordingVM] in
-                conversationUIModel.setCurrentColorScheme(colorScheme)
-                conversationUIModel.setCurrentTheme(appTheme)
-                voiceRecordingVM.sessionProvider = { [weak conversationUIModel] in
-                    conversationUIModel?.makeVoiceCaptureSession() ?? VoiceNoteCaptureSession()
+        tabRootView
+            .onAppear { [appEnvironmentModels, voiceRecordingVM] in
+                let uiModel = appEnvironmentModels?.conversationUIModel
+                let draftModel = appEnvironmentModels?.composerDraftModel
+                uiModel?.setCurrentColorScheme(colorScheme)
+                uiModel?.setCurrentTheme(appTheme)
+                voiceRecordingVM.sessionProvider = { [weak uiModel] in
+                    uiModel?.makeVoiceCaptureSession() ?? VoiceNoteCaptureSession()
                 }
-                appChromeModel.setPanicPreparation { [weak voiceRecordingVM] in
+                #if os(iOS)
+                SystemPTTChannelManager.shared.warmUpIfNeeded()
+                SystemPTTChannelManager.shared.onSystemTransmitBegan = { [weak voiceRecordingVM, weak uiModel] target in
+                    guard let voiceRecordingVM, let uiModel else { return }
+                    if case .error = voiceRecordingVM.state {
+                        voiceRecordingVM.showAlert = false
+                    }
+                    voiceRecordingVM.start(
+                        shouldShow: target != nil || uiModel.canSendVoiceInCurrentContext,
+                        target: target
+                    )
+                }
+                SystemPTTChannelManager.shared.onSystemTransmitEnded = { [weak voiceRecordingVM, weak uiModel] in
+                    guard let voiceRecordingVM, let uiModel else { return }
+                    voiceRecordingVM.finish(completion: uiModel.sendVoiceNote(at:target:))
+                }
+                #endif
+                appChromeModel.setPanicPreparation { [weak voiceRecordingVM, weak draftModel] in
+                    SystemPTTChannelManager.shared.leaveCurrentChannel()
                     voiceRecordingVM?.panicWipe()
                     // Drop in-memory composer text before ChatViewModel resets
                     // persisted drafts — otherwise the next inactive/background
                     // transition would write the pre-wipe draft back.
-                    messageText = ""
-                    activeDraftKey = .mesh
+                    draftModel?.resetForPanic()
                 }
                 #if os(macOS)
                 DispatchQueue.main.async {
-                    isNicknameFieldFocused = false
                     isTextFieldFocused = true
                 }
                 #endif
                 sharedContentImportModel.updateDestination(sharedContentDestination)
-                activeDraftKey = ComposerDraftStore.Key.from(
+                let initialKey = ComposerDraftStore.Key.from(
                     peerID: selectedPrivatePeerID,
-                    fingerprint: selectedPrivatePeerID.flatMap { conversationUIModel.getFingerprint(for: $0) },
+                    fingerprint: selectedPrivatePeerID.flatMap { uiModel?.getFingerprint(for: $0) },
                     channel: locationChannelsModel.selectedChannel
                 )
-                messageText = ComposerDraftStore.load(activeDraftKey)
+                draftModel?.loadInitialDraft(for: initialKey)
+                if OnboardingState.shouldPresent() {
+                    showOnboardingSheet = true
+                }
+                syncNearbyViewingState()
             }
             .onChange(of: colorScheme) { newValue in
-                conversationUIModel.setCurrentColorScheme(newValue)
+                appEnvironmentModels?.conversationUIModel.setCurrentColorScheme(newValue)
             }
             .onChange(of: appTheme) { newValue in
-                conversationUIModel.setCurrentTheme(newValue)
+                appEnvironmentModels?.conversationUIModel.setCurrentTheme(newValue)
             }
         .background(ThemedRootBackground())
         .foregroundColor(palette.primary)
@@ -268,26 +393,74 @@ struct ContentView: View {
         .frame(minWidth: 600, minHeight: 400)
         #endif
         .onChange(of: selectedPrivatePeerID) { newValue in
-            if newValue != nil {
-                showSidebar = true
-            }
+            syncNearbyViewingState()
             sharedContentImportModel.updateDestination(sharedContentDestination)
-            switchComposerDraft(to: ComposerDraftStore.Key.from(
+            let uiModel = appEnvironmentModels?.conversationUIModel
+            appEnvironmentModels?.composerDraftModel.switchDraft(to: ComposerDraftStore.Key.from(
                 peerID: newValue,
-                fingerprint: newValue.flatMap { conversationUIModel.getFingerprint(for: $0) },
+                fingerprint: newValue.flatMap { uiModel?.getFingerprint(for: $0) },
                 channel: locationChannelsModel.selectedChannel
             ))
         }
         .onChange(of: locationChannelsModel.selectedChannel) { newChannel in
+            isPublicSearchPresented = false
+            publicSearchQuery = ""
+            publicSearchMatchIndex = nil
             sharedContentImportModel.updateDestination(sharedContentDestination)
+            switch newChannel {
+            case .mesh:
+                if selectedTab == .places && activePlaceChannel != nil {
+                    activePlaceChannel = nil
+                    activePlaceTitle = nil
+                }
+            case .location(let channel):
+                if activePlaceChannel?.geohash != channel.geohash {
+                    activePlaceTitle = nil
+                    if !locationChannelsModel.availableChannels.contains(where: { $0.geohash == channel.geohash }) {
+                        locationChannelsModel.resolveBookmarkNameIfNeeded(for: channel.geohash)
+                    }
+                }
+                activePlaceChannel = channel
+                if selectedTab != .places {
+                    selectedTab = .places
+                }
+            }
             // Private drafts are keyed by peer; only public channel switches
             // need a draft swap while no DM is open.
             if selectedPrivatePeerID == nil {
-                switchComposerDraft(to: ComposerDraftStore.Key.from(
+                appEnvironmentModels?.composerDraftModel.switchDraft(to: ComposerDraftStore.Key.from(
                     peerID: nil,
                     fingerprint: nil,
                     channel: newChannel
                 ))
+            }
+        }
+        .onChange(of: selectedTab) { newTab in
+            syncNearbyViewingState()
+            isPublicSearchPresented = false
+            publicSearchQuery = ""
+            publicSearchMatchIndex = nil
+            if shouldPersistSelection {
+                AppRootTab.persist(newTab)
+            }
+            switch newTab {
+            case .nearby:
+                if case .location = locationChannelsModel.selectedChannel {
+                    locationChannelsModel.select(.mesh)
+                }
+            case .places:
+                if let place = activePlaceChannel {
+                    locationChannelsModel.select(.location(place))
+                }
+            case .chats, .settings:
+                break
+            }
+        }
+        .onChange(of: appChromeModel.isAppInfoPresented) { presented in
+            guard presented else { return }
+            selectedTab = .settings
+            Task { @MainActor in
+                appChromeModel.isAppInfoPresented = false
             }
         }
         .onChange(of: scenePhase) { phase in
@@ -295,7 +468,7 @@ struct ContentView: View {
                 // Always save, including empty — clearing the composer must
                 // remove the in-memory draft so it does not resurrect on the
                 // next switch back into this conversation.
-                ComposerDraftStore.save(messageText, for: activeDraftKey)
+                appEnvironmentModels?.composerDraftModel.saveCurrentDraft()
             }
         }
         .sheet(
@@ -318,109 +491,77 @@ struct ContentView: View {
                 }
             )
         ) {
-            #if os(iOS)
-            ContentPeopleSheetView(
-                showSidebar: $showSidebar,
-                messageText: $messageText,
-                selectedMessageSender: $selectedMessageSender,
-                selectedMessageSenderID: $selectedMessageSenderID,
-                imagePreviewURL: $imagePreviewURL,
-                windowCountPublic: $windowCountPublic,
-                windowCountPrivate: $windowCountPrivate,
-                isAtBottomPrivate: $isAtBottomPrivate,
-                isTextFieldFocused: $isTextFieldFocused,
-                voiceRecordingVM: voiceRecordingVM,
-                autocompleteDebounceTimer: $autocompleteDebounceTimer,
-                headerHeight: headerHeight,
-                onSendMessage: sendMessage,
-                showImagePicker: $showImagePicker,
-                imagePickerSourceType: $imagePickerSourceType
-            )
-            // Sheets + NavigationStack can drop inherited EnvironmentObjects on
-            // some iOS versions (#1558). Re-inject every model the sheet tree
-            // reads so ContentPeopleListView / MessageListView never crash.
-            .environmentObject(appChromeModel)
-            .environmentObject(privateConversationModel)
-            .environmentObject(verificationModel)
-            .environmentObject(conversationUIModel)
-            .environmentObject(locationChannelsModel)
-            .environmentObject(peerListModel)
-            .environmentObject(publicChatModel)
-            .environmentObject(privateInboxModel)
-            #else
-            ContentPeopleSheetView(
-                showSidebar: $showSidebar,
-                messageText: $messageText,
-                selectedMessageSender: $selectedMessageSender,
-                selectedMessageSenderID: $selectedMessageSenderID,
-                imagePreviewURL: $imagePreviewURL,
-                windowCountPublic: $windowCountPublic,
-                windowCountPrivate: $windowCountPrivate,
-                isAtBottomPrivate: $isAtBottomPrivate,
-                isTextFieldFocused: $isTextFieldFocused,
-                voiceRecordingVM: voiceRecordingVM,
-                autocompleteDebounceTimer: $autocompleteDebounceTimer,
-                headerHeight: headerHeight,
-                onSendMessage: sendMessage,
-                showMacImagePicker: $showMacImagePicker
-            )
-            .environmentObject(appChromeModel)
-            .environmentObject(privateConversationModel)
-            .environmentObject(verificationModel)
-            .environmentObject(conversationUIModel)
-            .environmentObject(locationChannelsModel)
-            .environmentObject(peerListModel)
-            .environmentObject(publicChatModel)
-            .environmentObject(privateInboxModel)
-            #endif
+            if let models = appEnvironmentModels {
+                ContentPeopleSheetView(
+                    showSidebar: $showSidebar,
+                    draftModel: models.composerDraftModel,
+                    selectedMessageSender: $selectedMessageSender,
+                    selectedMessageSenderID: $selectedMessageSenderID,
+                    imagePreviewURL: $imagePreviewURL,
+                    windowCountPrivate: $windowCountPrivate,
+                    isAtBottomPrivate: $isAtBottomPrivate,
+                    isTextFieldFocused: $isTextFieldFocused,
+                    voiceRecordingVM: voiceRecordingVM,
+                    headerHeight: headerHeight,
+                    onSendMessage: sendMessage,
+                    mediaPickerMode: $mediaPickerMode
+                )
+                // Sheets + NavigationStack can drop inherited EnvironmentObjects on
+                // some iOS versions (#1558). Re-inject every model the sheet tree
+                // reads so ContentPeopleListView / PrivateMessageListView never crash.
+                .installAppEnvironment(models)
+            }
         }
-        .sheet(isPresented: $appChromeModel.isAppInfoPresented) {
-            AppInfoView(
-                topologyProvider: { appChromeModel.meshTopologyDisplayModel() },
-                onPanicWipe: { appChromeModel.panicClearAllData() }
+        .sheet(isPresented: $showAddFriendSheet) {
+            AddFriendSheet { _ in
+                selectedTab = .chats
+            }
+            .environmentObject(appChromeModel)
+        }
+        .sheet(isPresented: $showOnboardingSheet, onDismiss: {
+            OnboardingState.markCompleted()
+        }) {
+            OnboardingSheetView { openAddFriend in
+                if openAddFriend {
+                    Task { @MainActor in
+                        showAddFriendSheet = true
+                    }
+                }
+            }
+            .environmentObject(appChromeModel)
+        }
+        .sheet(isPresented: $showCreateGroupSheet) {
+            CreateGroupSheet(
+                onRequestAddFriend: { showAddFriendSheet = true },
+                onGroupCreated: { selectedTab = .chats }
             )
-            .environmentObject(locationChannelsModel)
+            .environmentObject(peerListModel)
+        }
+        .sheet(isPresented: $showWalkieTalkieSheet) {
+            if let models = appEnvironmentModels {
+                WalkieTalkieSheetView(voiceRecordingVM: voiceRecordingVM)
+                    .installAppEnvironment(models)
+                    #if os(iOS)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    #endif
+            }
         }
         .sheet(isPresented: Binding(
             get: { appChromeModel.showingFingerprintFor != nil && !showSidebar && selectedPrivatePeerID == nil },
             set: { _ in appChromeModel.clearFingerprint() }
         )) {
-            if let peerID = appChromeModel.showingFingerprintFor {
+            if let peerID = appChromeModel.showingFingerprintFor,
+               let verificationModel = appEnvironmentModels?.verificationModel {
                 FingerprintView(peerID: peerID)
                     .environmentObject(verificationModel)
             }
         }
-        #if os(iOS)
-        .fullScreenCover(isPresented: Binding(
-            get: { showImagePicker && !showSidebar && selectedPrivatePeerID == nil },
-            set: { newValue in
-                if !newValue {
-                    showImagePicker = false
-                }
-            }
-        )) {
-            ImagePickerView(sourceType: imagePickerSourceType) { image in
-                showImagePicker = false
-                conversationUIModel.processSelectedImage(image)
-            }
-            .ignoresSafeArea()
-        }
-        #endif
-        #if os(macOS)
-        .sheet(isPresented: Binding(
-            get: { showMacImagePicker && !showSidebar && selectedPrivatePeerID == nil },
-            set: { newValue in
-                if !newValue {
-                    showMacImagePicker = false
-                }
-            }
-        )) {
-            MacImagePickerView { url in
-                showMacImagePicker = false
-                conversationUIModel.processSelectedImage(from: url)
-            }
-        }
-        #endif
+        .mediaPickerPresentation(
+            mode: $mediaPickerMode,
+            isActive: !showSidebar && selectedPrivatePeerID == nil,
+            conversationUIModel: appEnvironmentModels?.conversationUIModel
+        )
         .sheet(isPresented: Binding(
             get: { imagePreviewURL != nil },
             set: { presenting in
@@ -433,27 +574,12 @@ struct ContentView: View {
                 ImagePreviewView(url: url)
             }
         }
-        .alert(Text(String(localized: "voice.error.title", defaultValue: "recording error", comment: "Title of the voice recording error alert")), isPresented: rootVoiceAlertBinding, actions: {
-            Button("common.ok", role: .cancel) {}
-            if voiceRecordingVM.state == .permissionDenied {
-                Button("location_channels.action.open_settings") {
-                    SystemSettings.microphone.open()
-                }
-            }
-        }, message: {
-            Text(voiceRecordingVM.state.alertMessage)
-        })
-        .alert("content.alert.bluetooth_required.title", isPresented: rootBluetoothAlertBinding) {
-            Button("content.alert.bluetooth_required.settings") {
-                // Powered-off needs the radio controls, not the privacy pane.
-                (appChromeModel.bluetoothState == .poweredOff
-                    ? SystemSettings.bluetoothPower
-                    : SystemSettings.bluetooth).open()
-            }
-            Button("common.ok", role: .cancel) {}
-        } message: {
-            Text(appChromeModel.bluetoothAlertMessage)
-        }
+        .voiceAndBluetoothAlerts(
+            voiceRecordingVM: voiceRecordingVM,
+            appChromeModel: appChromeModel,
+            isVoiceAlertPresented: rootVoiceAlertBinding,
+            isBluetoothAlertPresented: rootBluetoothAlertBinding
+        )
         .alert(
             String(localized: "share_import.review.title", comment: "Title for reviewing content received from the share extension"),
             isPresented: Binding(
@@ -462,17 +588,28 @@ struct ContentView: View {
             ),
             presenting: sharedContentImportModel.offer
         ) { _ in
-            Button("common.cancel", role: .cancel) {
+            Button(String(localized: "common.cancel"), role: .cancel) {
                 sharedContentImportModel.cancel(destination: sharedContentDestination)
             }
-            Button("share_import.review.use_in_composer") {
+            Button(String(localized: "share_import.review.use_in_composer")) {
                 guard let importedText = sharedContentImportModel.confirm(
                     destination: sharedContentDestination
                 ) else { return }
+                // Ensure the target composer is visible when the user confirmed
+                // a share handoff from Chats or Settings with no DM open.
+                if selectedPrivatePeerID == nil {
+                    switch locationChannelsModel.selectedChannel {
+                    case .location(let channel):
+                        activePlaceChannel = channel
+                        selectedTab = .places
+                    case .mesh:
+                        selectedTab = .nearby
+                    }
+                }
                 // Replacing is deliberate and called out in the prompt. It
                 // avoids combining a stale draft from another conversation
                 // with newly shared content.
-                messageText = importedText
+                appEnvironmentModels?.composerDraftModel.replaceText(importedText)
                 isTextFieldFocused = true
             }
         } message: { offer in
@@ -483,76 +620,11 @@ struct ContentView: View {
             Text(String(format: format, offer.destination.displayName) + "\n\n" + offer.payload.preview)
         }
         .onDisappear {
-            autocompleteDebounceTimer?.invalidate()
+            appEnvironmentModels?.composerDraftModel.cancelAutocompleteDebounce()
             appChromeModel.setPanicPreparation(nil)
         }
-    }
-
-    /// Matrix: classic opaque bars with dividers. Glass: full-bleed message
-    /// list scrolling underneath floating chrome panels (safe-area insets),
-    /// so the translucency gains usable space instead of losing it.
-    @ViewBuilder
-    private var mainContent: some View {
-        if usesGlassLayout {
-            publicMessageList
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    headerView
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if selectedPrivatePeerID == nil {
-                        composerView
-                    }
-                }
-        } else {
-            VStack(spacing: 0) {
-                headerView
-
-                Divider()
-
-                GeometryReader { geometry in
-                    VStack(spacing: 0) {
-                        publicMessageList
-                            .background(palette.background)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    .frame(width: geometry.size.width, height: geometry.size.height)
-                }
-
-                Divider()
-
-                if selectedPrivatePeerID == nil {
-                    composerView
-                }
-            }
-        }
-    }
-
-    private var headerView: some View {
-        VStack(spacing: 0) {
-            ContentHeaderView(
-                showSidebar: $showSidebar,
-                showVerifySheet: $showVerifySheet,
-                isNicknameFieldFocused: $isNicknameFieldFocused,
-                headerHeight: headerHeight,
-                headerPeerIconSize: headerPeerIconSize,
-                headerPeerCountFontSize: headerPeerCountFontSize
-            )
-
-            // Failed-wipe outranks connectivity: "your data may still be
-            // here" matters more than "the radio is off".
-            if appChromeModel.panicWipeBlocked {
-                PanicWipeBlockedBanner()
-            }
-
-            if let issue = ConnectivityIssue.resolve(
-                bluetoothState: appChromeModel.bluetoothState,
-                torBlocked: appChromeModel.torBlocked
-            ) {
-                ConnectivityStatusBanner(issue: issue)
-            }
-        }
-        // Hosted here rather than on the logo Text so the pending dialog
-        // survives whatever happens to the header chrome.
+        // Hosted at the root so Stealth Mode triple-tap panic wipe works from
+        // every root tab (Chats, Nearby, Places, Settings).
         .confirmationDialog(
             Text(
                 String(localized: "app_info.settings.danger.panic_confirm_title", defaultValue: "wipe all data?", comment: "Title of the confirmation dialog before a panic wipe")
@@ -567,63 +639,326 @@ struct ContentView: View {
                     String(localized: "app_info.settings.danger.panic_confirm_action", defaultValue: "wipe everything", comment: "Destructive confirmation button that performs the panic wipe")
                 )
             }
-            Button("common.cancel", role: .cancel) {}
+            Button(String(localized: "common.cancel"), role: .cancel) {}
         }
     }
 
+    private var unreadChatsCount: Int {
+        privateInboxModel.unreadPeerIDs.count
+    }
+
+    private var rootNavItems: [SectionNavItem<AppRootTab>] {
+        [
+            SectionNavItem(
+                tab: .chats,
+                title: String(localized: "tab.chats", defaultValue: "Chats", comment: "Navigation item for Chats inbox"),
+                systemImage: "bubble.left.and.bubble.right.fill",
+                badgeCount: unreadChatsCount,
+                showsAlertDot: unreadChatsCount > 0
+            ),
+            SectionNavItem(
+                tab: .nearby,
+                title: String(localized: "tab.nearby", defaultValue: "Nearby", comment: "Navigation item for Nearby Bluetooth mesh"),
+                systemImage: "antenna.radiowaves.left.and.right",
+                badgeCount: publicChatModel.unreadMeshMessageCount > 0
+                    ? publicChatModel.unreadMeshMessageCount
+                    : peerListModel.reachableMeshPeerCount,
+                showsAlertDot: publicChatModel.unreadMeshMessageCount > 0
+            ),
+            SectionNavItem(
+                tab: .places,
+                title: String(localized: "tab.places", defaultValue: "Places", comment: "Navigation item for Places location channels"),
+                systemImage: "globe.americas.fill"
+            ),
+            SectionNavItem(
+                tab: .settings,
+                title: String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Navigation item for Settings"),
+                systemImage: "gearshape.fill"
+            )
+        ]
+    }
+
+    private func selectRootTab(_ tab: AppRootTab) {
+        isTextFieldFocused = false
+        if tab == .settings {
+            AppInfoView.setSelectedPane(.settings)
+        }
+        if selectedTab != tab {
+            selectedTab = tab
+        }
+        syncNearbyViewingState()
+    }
+
+    private func syncNearbyViewingState() {
+        publicChatModel.setViewingNearbyMesh(selectedTab == .nearby && selectedPrivatePeerID == nil)
+    }
+
+    private var tabRootView: some View {
+        Group {
+            switch selectedTab {
+            case .chats:
+                ChatsInboxView(
+                    navItems: rootNavItems,
+                    onSelectTab: selectRootTab,
+                    onOpenAddFriend: { showAddFriendSheet = true },
+                    onOpenCreateGroup: { showCreateGroupSheet = true },
+                    onSwitchToNearby: { selectRootTab(.nearby) },
+                    onSwitchToPlaces: {
+                        activePlaceChannel = nil
+                        activePlaceTitle = nil
+                        selectRootTab(.places)
+                    }
+                )
+
+            case .nearby:
+                mainContent(onBack: nil, placeTitle: nil)
+
+            case .places:
+                PlacesTabView(
+                    navItems: rootNavItems,
+                    onSelectTab: selectRootTab,
+                    activeLocationChannel: $activePlaceChannel,
+                    activeLocationTitle: $activePlaceTitle
+                ) { channel in
+                    let placeName = locationChannelsModel.displayTitle(
+                        for: channel,
+                        explicitTitle: activePlaceTitle
+                    )
+                    mainContent(
+                        onBack: {
+                            activePlaceChannel = nil
+                            activePlaceTitle = nil
+                        },
+                        placeTitle: placeName
+                    )
+                }
+
+            case .settings:
+                AppInfoView(
+                    topologyProvider: { appChromeModel.meshTopologyDisplayModel() },
+                    onPanicWipe: { appChromeModel.panicClearAllData() },
+                    onClearPersistedHistory: { appChromeModel.clearPersistedPrivateHistory() },
+                    nicknameBinding: Binding(
+                        get: { appChromeModel.nickname },
+                        set: { appChromeModel.setNickname($0) }
+                    ),
+                    onCommitNickname: { appChromeModel.validateAndSaveNickname() },
+                    isEmbeddedInTab: true,
+                    navItems: rootNavItems,
+                    onSelectTab: selectRootTab,
+                    onTripleTapPanic: { appChromeModel.requestPanicWipe() }
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Matrix: classic opaque bars with dividers. Glass on iOS 17+/macOS 14+:
+    /// full-bleed message list scrolling underneath floating chrome overlays
+    /// with explicit scroll content margins, avoiding SwiftUI `.safeAreaInset`
+    /// double top-insetting on iOS while preserving full-bleed translucency.
+    /// Older OS versions without `.contentMargins` keep single-level
+    /// `.safeAreaInset` so programmatic `scrollTo` targets still clear the bar.
+    @ViewBuilder
+    private func mainContent(onBack: (() -> Void)?, placeTitle: String?) -> some View {
+        if usesGlassLayout {
+            if #available(iOS 17.0, macOS 14.0, *) {
+                publicMessageList
+                    .overlay(alignment: .top) {
+                        headerView(onBack: onBack, placeTitle: placeTitle)
+                            .onGeometryChange(for: CGFloat.self) { proxy in
+                                proxy.size.height
+                            } action: { height in
+                                if abs(topChromeHeight - height) > 0.5 {
+                                    topChromeHeight = height
+                                }
+                            }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if selectedPrivatePeerID == nil {
+                            composerView
+                                .onGeometryChange(for: CGFloat.self) { proxy in
+                                    proxy.size.height
+                                } action: { height in
+                                    if abs(bottomChromeHeight - height) > 0.5 {
+                                        bottomChromeHeight = height
+                                    }
+                                }
+                        }
+                    }
+            } else {
+                publicMessageList
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        headerView(onBack: onBack, placeTitle: placeTitle)
+                    }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if selectedPrivatePeerID == nil {
+                            composerView
+                        }
+                    }
+            }
+        } else {
+            VStack(spacing: 0) {
+                headerView(onBack: onBack, placeTitle: placeTitle)
+
+                publicMessageList
+                    .background(palette.background)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if selectedPrivatePeerID == nil {
+                    composerView
+                }
+            }
+        }
+    }
+
+    private var publicSearchMatches: [String] {
+        guard isPublicSearchPresented,
+              let publicMessages = appEnvironmentModels?.publicChatModel.messages else {
+            return []
+        }
+        return MessageInteractionCodec.matchingMessageIDs(in: publicMessages, query: publicSearchQuery)
+    }
+
+    private var activePublicSearchMessageID: String? {
+        let matches = publicSearchMatches
+        guard let idx = publicSearchMatchIndex, matches.indices.contains(idx) else { return nil }
+        return matches[idx]
+    }
+
+    private func headerView(onBack: (() -> Void)?, placeTitle: String?) -> some View {
+        let matches = publicSearchMatches
+        return VStack(spacing: 0) {
+            ContentHeaderView(
+                showSidebar: $showSidebar,
+                navItems: rootNavItems,
+                onSelectTab: selectRootTab,
+                onBack: onBack,
+                placeTitle: placeTitle,
+                isSearchActive: isPublicSearchPresented,
+                onToggleSearch: {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isPublicSearchPresented.toggle()
+                        if !isPublicSearchPresented {
+                            publicSearchQuery = ""
+                            publicSearchMatchIndex = nil
+                        }
+                    }
+                },
+                onOpenWalkieTalkie: {
+                    isTextFieldFocused = false
+                    showWalkieTalkieSheet = true
+                }
+            )
+
+            if isPublicSearchPresented {
+                ChatSearchBar(
+                    query: $publicSearchQuery,
+                    matchCount: matches.count,
+                    activeMatchIndex: publicSearchMatchIndex,
+                    onPrevious: {
+                        guard !matches.isEmpty else { return }
+                        if let current = publicSearchMatchIndex {
+                            publicSearchMatchIndex = (current - 1 + matches.count) % matches.count
+                        } else {
+                            publicSearchMatchIndex = matches.count - 1
+                        }
+                        publicSearchJumpNonce &+= 1
+                    },
+                    onNext: {
+                        guard !matches.isEmpty else { return }
+                        if let current = publicSearchMatchIndex {
+                            publicSearchMatchIndex = (current + 1) % matches.count
+                        } else {
+                            publicSearchMatchIndex = 0
+                        }
+                        publicSearchJumpNonce &+= 1
+                    },
+                    onClose: {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isPublicSearchPresented = false
+                            publicSearchQuery = ""
+                            publicSearchMatchIndex = nil
+                        }
+                    }
+                )
+                .onChange(of: publicSearchQuery) { newQuery in
+                    let latest = appEnvironmentModels.map {
+                        MessageInteractionCodec.matchingMessageIDs(in: $0.publicChatModel.messages, query: newQuery)
+                    } ?? []
+                    publicSearchMatchIndex = latest.isEmpty ? nil : latest.count - 1
+                    publicSearchJumpNonce &+= 1
+                }
+            }
+
+            // Failed-wipe outranks connectivity: "your data may still be
+            // here" matters more than "the radio is off".
+            if appChromeModel.panicWipeBlocked {
+                ConnectivityStatusBanner(issue: .panicWipeBlocked)
+            }
+
+            if let issue = ConnectivityIssue.resolve(
+                bluetoothState: appChromeModel.bluetoothState,
+                torBlocked: appChromeModel.torBlocked
+            ) {
+                ConnectivityStatusBanner(issue: issue)
+            }
+        }
+    }
+
+    private var usesOverlayChrome: Bool {
+        guard usesGlassLayout else { return false }
+        if #available(iOS 17.0, macOS 14.0, *) {
+            return true
+        }
+        return false
+    }
+
+    private var glassTopContentInset: CGFloat {
+        guard usesOverlayChrome else { return 0 }
+        return topChromeHeight > 0 ? topChromeHeight : headerHeight + 4
+    }
+
+    private var glassBottomContentInset: CGFloat {
+        guard usesOverlayChrome, selectedPrivatePeerID == nil else { return 0 }
+        return bottomChromeHeight > 0 ? bottomChromeHeight : 58
+    }
+
     private var publicMessageList: some View {
-        MessageListView(
-            privatePeer: nil,
+        PublicMessageListView(
             isAtBottom: $isAtBottomPublic,
-            messageText: $messageText,
             selectedMessageSender: $selectedMessageSender,
             selectedMessageSenderID: $selectedMessageSenderID,
             imagePreviewURL: $imagePreviewURL,
             windowCountPublic: $windowCountPublic,
-            windowCountPrivate: $windowCountPrivate,
             showSidebar: $showSidebar,
-            isTextFieldFocused: $isTextFieldFocused
+            isTextFieldFocused: $isTextFieldFocused,
+            topContentInset: glassTopContentInset,
+            bottomContentInset: glassBottomContentInset,
+            highlightedMessageID: activePublicSearchMessageID,
+            jumpRequestID: publicSearchJumpNonce
         )
     }
 
+    @ViewBuilder
     private var composerView: some View {
-        #if os(iOS)
-        ContentComposerView(
-            messageText: $messageText,
-            isTextFieldFocused: $isTextFieldFocused,
-            voiceRecordingVM: voiceRecordingVM,
-            autocompleteDebounceTimer: $autocompleteDebounceTimer,
-            onSendMessage: sendMessage,
-            showImagePicker: $showImagePicker,
-            imagePickerSourceType: $imagePickerSourceType
-        )
-        #else
-        ContentComposerView(
-            messageText: $messageText,
-            isTextFieldFocused: $isTextFieldFocused,
-            voiceRecordingVM: voiceRecordingVM,
-            autocompleteDebounceTimer: $autocompleteDebounceTimer,
-            onSendMessage: sendMessage,
-            showMacImagePicker: $showMacImagePicker
-        )
-        #endif
-    }
-
-    private func sendMessage() {
-        guard let trimmed = messageText.trimmedOrNilIfEmpty else { return }
-
-        messageText = ""
-        ComposerDraftStore.save("", for: activeDraftKey)
-
-        DispatchQueue.main.async {
-            self.conversationUIModel.sendMessage(trimmed)
+        if let draftModel = appEnvironmentModels?.composerDraftModel {
+            ContentComposerView(
+                draftModel: draftModel,
+                isTextFieldFocused: $isTextFieldFocused,
+                voiceRecordingVM: voiceRecordingVM,
+                onSendMessage: sendMessage,
+                mediaPickerMode: $mediaPickerMode
+            )
         }
     }
 
-    private func switchComposerDraft(to newKey: ComposerDraftStore.Key) {
-        guard newKey != activeDraftKey else { return }
-        ComposerDraftStore.save(messageText, for: activeDraftKey)
-        activeDraftKey = newKey
-        messageText = ComposerDraftStore.load(newKey)
+    private func sendMessage() {
+        guard let trimmed = appEnvironmentModels?.composerDraftModel.takeMessageToSend() else { return }
+        let uiModel = appEnvironmentModels?.conversationUIModel
+
+        DispatchQueue.main.async {
+            uiModel?.sendMessage(trimmed)
+        }
     }
 }

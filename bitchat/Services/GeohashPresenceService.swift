@@ -39,6 +39,9 @@ private final class GeohashPresenceTimerAdapter: GeohashPresenceTimerProtocol {
 /// - Broadcasts Kind 20001 events to low-precision geohash channels
 /// - Uses randomized timing (40-80s loop) and decorrelated bursts
 /// - Respects privacy by NOT broadcasting to Neighborhood/Block/Building levels
+/// - Sends nothing while location access is not authorized, so revoking it
+///   mid-session stops presence; the loop keeps running and resumes once
+///   access returns
 @MainActor
 final class GeohashPresenceService: ObservableObject {
     static let shared = GeohashPresenceService()
@@ -49,6 +52,7 @@ final class GeohashPresenceService: ObservableObject {
     private var heartbeatGeneration: UInt64 = 0
     private var started = false
     private let availableChannelsProvider: () -> [GeohashChannel]
+    private let isLocationAuthorized: () -> Bool
     private let locationChanges: AnyPublisher<[GeohashChannel], Never>
     private let torReadyPublisher: AnyPublisher<Void, Never>
     private let torIsReady: () -> Bool
@@ -68,6 +72,7 @@ final class GeohashPresenceService: ObservableObject {
     // Per-broadcast decorrelation delay range in seconds
     private let burstMinDelay: TimeInterval
     private let burstMaxDelay: TimeInterval
+    private let clearIdentityCache: () -> Void
 
     // Privacy: Only broadcast to these levels
     private let allowedPrecisions: Set<Int> = [
@@ -77,15 +82,27 @@ final class GeohashPresenceService: ObservableObject {
     ]
 
     private init() {
-        let idBridge = NostrIdentityBridge()
+        let idBridge = NostrIdentityBridge.shared
         self.availableChannelsProvider = { LocationStateManager.shared.availableChannels }
+        self.isLocationAuthorized = { LocationStateManager.shared.permissionState == .authorized }
         self.locationChanges = LocationStateManager.shared.$availableChannels.eraseToAnyPublisher()
-        self.torReadyPublisher = NotificationCenter.default.publisher(for: .TorDidBecomeReady)
-            .map { _ in () }
-            .eraseToAnyPublisher()
-        self.torIsReady = { TorManager.shared.isReady }
+        self.torReadyPublisher = Publishers.Merge(
+            NotificationCenter.default.publisher(for: .TorDidBecomeReady).map { _ in () },
+            NetworkActivationService.shared.$activationAllowed
+                .removeDuplicates()
+                .filter { $0 }
+                .map { _ in () }
+        ).eraseToAnyPublisher()
+        self.torIsReady = {
+            guard NetworkActivationService.shared.activationAllowed else { return false }
+            if NetworkActivationService.shared.userTorEnabled {
+                return TorManager.shared.isReady
+            }
+            return true
+        }
         self.torIsForeground = { TorManager.shared.isForeground() }
         self.deriveIdentity = { try idBridge.deriveIdentity(forGeohash: $0) }
+        self.clearIdentityCache = { idBridge.clearInMemoryCaches() }
         self.relayLookup = { geohash, count in
             GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: count)
         }
@@ -95,15 +112,19 @@ final class GeohashPresenceService: ObservableObject {
         self.sleeper = { nanoseconds in
             try? await Task.sleep(nanoseconds: nanoseconds)
         }
+        let loopMinInterval: TimeInterval = 40.0
+        let loopMaxInterval: TimeInterval = 80.0
         self.scheduleTimer = { interval, action in
-            GeohashPresenceTimerAdapter(
-                base: Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { _ in
-                    action()
-                }
-            )
+            let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { _ in
+                action()
+            }
+            // Keep scheduled delay + tolerance within the documented [40s, 80s] range.
+            let headroom = max(0.0, loopMaxInterval - interval)
+            timer.tolerance = min(5.0, min(interval * 0.1, headroom))
+            return GeohashPresenceTimerAdapter(base: timer)
         }
-        self.loopMinInterval = 40.0
-        self.loopMaxInterval = 80.0
+        self.loopMinInterval = loopMinInterval
+        self.loopMaxInterval = loopMaxInterval
         self.burstMinDelay = 2.0
         self.burstMaxDelay = 5.0
         setupObservers()
@@ -111,11 +132,13 @@ final class GeohashPresenceService: ObservableObject {
 
     internal init(
         availableChannelsProvider: @escaping () -> [GeohashChannel],
+        isLocationAuthorized: @escaping () -> Bool,
         locationChanges: AnyPublisher<[GeohashChannel], Never>,
         torReadyPublisher: AnyPublisher<Void, Never>,
         torIsReady: @escaping () -> Bool,
         torIsForeground: @escaping () -> Bool,
         deriveIdentity: @escaping (String) throws -> NostrIdentity,
+        clearIdentityCache: @escaping () -> Void = {},
         relayLookup: @escaping (String, Int) -> [String],
         relaySender: @escaping (NostrEvent, [String]) -> Void,
         sleeper: @escaping (UInt64) async -> Void = { nanoseconds in try? await Task.sleep(nanoseconds: nanoseconds) },
@@ -132,11 +155,13 @@ final class GeohashPresenceService: ObservableObject {
         burstMaxDelay: TimeInterval = 5.0
     ) {
         self.availableChannelsProvider = availableChannelsProvider
+        self.isLocationAuthorized = isLocationAuthorized
         self.locationChanges = locationChanges
         self.torReadyPublisher = torReadyPublisher
         self.torIsReady = torIsReady
         self.torIsForeground = torIsForeground
         self.deriveIdentity = deriveIdentity
+        self.clearIdentityCache = clearIdentityCache
         self.relayLookup = relayLookup
         self.relaySender = relaySender
         self.sleeper = sleeper
@@ -167,6 +192,7 @@ final class GeohashPresenceService: ObservableObject {
         heartbeatTimer = nil
         pendingBroadcastTasks.values.forEach { $0.cancel() }
         pendingBroadcastTasks.removeAll(keepingCapacity: false)
+        clearIdentityCache()
     }
 
     private func setupObservers() {
@@ -250,7 +276,11 @@ final class GeohashPresenceService: ObservableObject {
             return
         }
 
-        // 2. Get channels
+        // 2. Get channels. They say where the device was at its last fix,
+        // so they are only announced while location is still authorized.
+        // Like geohash sampling, this checks the permission itself instead
+        // of trusting the channel list to have been cleared.
+        guard isLocationAuthorized() else { return }
         let channels = availableChannelsProvider()
         guard !channels.isEmpty else { return }
 
@@ -274,9 +304,11 @@ final class GeohashPresenceService: ObservableObject {
                 await sleeper(nanoseconds)
 
                 guard let self else { return }
+                // Access can be revoked during the decorrelation delay.
                 guard !Task.isCancelled,
                       self.started,
-                      self.heartbeatGeneration == generation else {
+                      self.heartbeatGeneration == generation,
+                      self.isLocationAuthorized() else {
                     self.pendingBroadcastTasks.removeValue(forKey: taskID)
                     return
                 }

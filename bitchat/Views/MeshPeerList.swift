@@ -15,7 +15,7 @@ struct MeshPeerList: View {
     @State private var orderedIDs: [String] = []
 
     private enum Strings {
-        static let noneNearby: LocalizedStringKey = "geohash_people.none_nearby"
+        static let noneNearby = String(localized: "geohash_people.none_nearby")
         static let blockedTooltip = String(localized: "geohash_people.tooltip.blocked", comment: "Tooltip shown next to a blocked peer indicator")
         static let newMessagesTooltip = String(localized: "mesh_peers.tooltip.new_messages", comment: "Tooltip for the unread messages indicator")
         static let connected = String(localized: "content.accessibility.connected_mesh", comment: "Accessibility label for mesh-connected peer indicator")
@@ -77,7 +77,7 @@ struct MeshPeerList: View {
                                 .font(.bitchatSystem(size: 10))
                                 .foregroundColor(baseColor)
                                 .help(Strings.reachable)
-                        } else if peer.isMutualFavorite {
+                        } else if peer.isNostrAvailable {
                             // Mutual favorite reachable via Nostr: globe icon (purple)
                             Image(systemName: "globe")
                                 .font(.bitchatSystem(size: 10))
@@ -247,7 +247,7 @@ struct MeshPeerList: View {
                 parts.append(Strings.connected)
             } else if peer.isReachable {
                 parts.append(Strings.reachable)
-            } else if peer.isMutualFavorite {
+            } else if peer.isNostrAvailable {
                 parts.append(Strings.nostr)
             } else {
                 parts.append(Strings.offline)
