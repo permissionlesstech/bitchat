@@ -91,11 +91,15 @@ extension ChatViewModel: ChatLifecycleContext {
     }
 
     var canSendGeohashReadReceipt: Bool {
-        // Mirror NostrRelayManager.sendEvent's policy gate (`NetworkActivationService`)
-        // without blocking offline queuing while relays reconnect; the bootstrapper
-        // also re-scans the open chat when activation or relay connectivity returns.
+        // Require network activation AND at least one connected DM relay so
+        // offline GeoDM reads stay unmarked instead of entering
+        // NostrRelayManager's bounded in-memory send queue (cap 200), where
+        // evicted or pre-termination receipts would be permanently lost.
+        // ChatViewModelBootstrapper re-scans the open chat when
+        // `$isDMRelayConnected` or `$activationAllowed` becomes true.
         networkActivationAllowed
-            && (TestEnvironment.isRunningTests || NetworkActivationService.shared.activationAllowed)
+            && NetworkActivationService.shared.activationAllowed
+            && NostrRelayManager.shared.isDMRelayConnected
     }
 
     func scheduleOnMainAfter(_ delay: TimeInterval, _ work: @escaping @MainActor () -> Void) {

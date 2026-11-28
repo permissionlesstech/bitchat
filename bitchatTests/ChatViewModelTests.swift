@@ -1307,12 +1307,13 @@ struct ChatViewModelPrivateChatTests {
     }
 
     @Test @MainActor
-    func canSendGeohashReadReceipt_dependsOnNetworkActivationPolicyNotRelaySocketState() {
+    func canSendGeohashReadReceipt_requiresConnectedDMRelaySoOfflineReadsStayRetryable() {
         let (viewModel, _) = makeTestableViewModel()
         #expect(viewModel.networkActivationAllowed)
-        #expect(viewModel.canSendGeohashReadReceipt)
+        #expect(!NostrRelayManager.shared.isDMRelayConnected)
+        #expect(!viewModel.canSendGeohashReadReceipt)
 
-        // Failed panic recovery blocks network activation and therefore GeoDM read receipts.
+        // Failed panic recovery also keeps GeoDM read receipts blocked.
         let blockedKeychain = MockKeychain()
         blockedKeychain.simulatedDeleteAllResult = false
         let (blockedViewModel, _) = makeTestableViewModel(keychain: blockedKeychain)
