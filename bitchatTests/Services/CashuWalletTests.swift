@@ -19,6 +19,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     var isOffline = false
     var dropNextSwapResponse = false
     var rejectSwapOnceForMintURL: String?
+    var onFetchKeysets: (@Sendable () async -> Void)?
     private let lock = NSLock()
     private var privKeysByAmount: [Int: Data] = [:]
     private var pubKeysByAmount: [Int: String] = [:]
@@ -57,6 +58,10 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     }
 
     func fetchKeysets(mintURL _: String) async throws -> [CashuKeysetInfo] {
+        let hook = lock.withLock { onFetchKeysets }
+        if let hook {
+            await hook()
+        }
         if isOffline { throw CashuMintError.torUnavailable }
         return [CashuKeysetInfo(id: keysetID, unit: unit, active: true)]
     }
@@ -559,10 +564,94 @@ struct CashuWalletTests {
         #expect(store.isTokenClaimed(v3Multi))
     }
 
+    @Test @MainActor func concurrentPayCannotDoubleSpendProofWhileOnlineSplitAwaitsKeysets() async throws {
+        let mint = try MockCashuMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-concurrent-pay-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+
+        // Fund wallet with a single 8-sat proof
+        let incoming = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 8)]
+        )
+        _ = try await store.claimToken(try CashuProtocol.encodeV4Token(incoming), attemptOnlineSwap: true)
+        #expect(store.spendableBalance(unit: "sat") == 8)
+
+        // Pause the first online split right inside fetchKeysets
+        let gate = CashuAsyncGate()
+        mint.onFetchKeysets = {
+            await gate.wait()
+        }
+
+        let firstPay = Task { @MainActor in
+            try await store.prepareSendToken(amount: 3, unit: "sat", allowOnlineSplit: true)
+        }
+        await gate.waitUntilWaiting()
+
+        // While `/pay 3` is awaiting keysets, `/pay 8` MUST NOT see or export the reserved 8-sat proof!
+        #expect(store.spendableBalance(unit: "sat") == 0)
+        await #expect(throws: CashuWalletError.insufficientBalance(available: 0, requested: 8)) {
+            _ = try await store.prepareSendToken(amount: 8, unit: "sat", allowOnlineSplit: false)
+        }
+
+        // Release fetchKeysets -> `/pay 3` completes cleanly with 5 sat change
+        await gate.open()
+        let splitToken = try await firstPay.value
+        #expect(splitToken.hasPrefix("cashuB"))
+        #expect(store.spendableBalance(unit: "sat") == 5)
+    }
+
     @Test func onionMintURLAllowedOnlyWhenTorEnabled() {
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: true) != nil)
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: false) == nil)
         #expect(CashuMintClient.validatedMintBaseURL("http://127.0.0.1:3338", allowOnion: true) == nil)
         #expect(CashuMintClient.validatedMintBaseURL("https://mint.minibits.cash", allowOnion: false) != nil)
+    }
+}
+
+private actor CashuAsyncGate {
+    private var isOpen = false
+    private var waitingCount = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var observers: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        waitingCount += 1
+        let obs = observers
+        observers.removeAll()
+        for o in obs { o.resume() }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    func waitUntilWaiting() async {
+        if waitingCount > 0 || isOpen { return }
+        await withCheckedContinuation { cont in
+            observers.append(cont)
+        }
+    }
+
+    func open() {
+        isOpen = true
+        let w = waiters
+        waiters.removeAll()
+        for cont in w { cont.resume() }
+        let obs = observers
+        observers.removeAll()
+        for o in obs { o.resume() }
     }
 }

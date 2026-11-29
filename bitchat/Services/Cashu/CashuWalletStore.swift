@@ -192,6 +192,9 @@ final class CashuWalletStore: ObservableObject {
     @Published private(set) var transactions: [CashuWalletTransaction] = []
     private(set) var pendingSwaps: [PendingSwapIntent] = []
     private var claimedInputProofIDs: [String] = []
+    /// In-flight swap input proof IDs reserved synchronously BEFORE any network
+    /// `await` so concurrent `/pay` or reclaim tasks cannot select the same proofs.
+    private var reservedProofIDs: Set<String> = []
     @Published private(set) var isSyncing: Bool = false
     @Published private(set) var lastSyncError: String?
 
@@ -224,7 +227,7 @@ final class CashuWalletStore: ObservableObject {
     // MARK: - Balances & Queries
 
     private var pendingSwapInputIDs: Set<String> {
-        var ids = Set<String>()
+        var ids = reservedProofIDs
         for intent in pendingSwaps {
             for proof in intent.inputProofs {
                 ids.insert("\(intent.mintURL)|\(proof.id)|\(proof.secret)")
@@ -802,6 +805,7 @@ final class CashuWalletStore: ObservableObject {
         transactions.removeAll(keepingCapacity: false)
         pendingSwaps.removeAll(keepingCapacity: false)
         claimedInputProofIDs.removeAll(keepingCapacity: false)
+        reservedProofIDs.removeAll(keepingCapacity: false)
         cachedKeysets.removeAll(keepingCapacity: false)
         encryptionKey = nil
         loadUnavailable = false
@@ -935,6 +939,27 @@ final class CashuWalletStore: ObservableObject {
     ) async throws -> [CashuProof] {
         guard wipeGeneration == gen, !loadUnavailable else {
             throw CashuWalletError.storageUnavailable
+        }
+        // Synchronously reserve all selected input proofs BEFORE any network `await`
+        // so concurrent `/pay` or reclaim calls cannot double-spend them while we
+        // fetch keysets/keys or wait on the mint.
+        let reservedIDs = inputProofs.map { "\(mintURL)|\($0.id)|\($0.secret)" }
+        let requestedTotal = outputAmounts.reduce(0, +)
+        guard reservedIDs.allSatisfy({ !reservedProofIDs.contains($0) }) else {
+            throw CashuWalletError.insufficientBalance(
+                available: spendableBalance(unit: unit, mintURL: mintURL),
+                requested: requestedTotal
+            )
+        }
+        for pid in reservedIDs {
+            reservedProofIDs.insert(pid)
+        }
+        defer {
+            if wipeGeneration == gen {
+                for pid in reservedIDs {
+                    reservedProofIDs.remove(pid)
+                }
+            }
         }
         // Resolve active keyset for unit & ensure we have its pubkeys
         let keysets = try await mintClient.fetchKeysets(mintURL: mintURL)
