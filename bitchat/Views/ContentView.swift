@@ -385,10 +385,10 @@ struct ContentView: View {
                 }
                 syncNearbyViewingState()
             }
-            .onChange(of: colorScheme) { newValue in
+            .onChange(of: colorScheme) { _, newValue in
                 appEnvironmentModels.require("ContentView.colorScheme")?.conversationUIModel.setCurrentColorScheme(newValue)
             }
-            .onChange(of: appTheme) { newValue in
+            .onChange(of: appTheme) { _, newValue in
                 appEnvironmentModels.require("ContentView.appTheme")?.conversationUIModel.setCurrentTheme(newValue)
             }
         .background(ThemedRootBackground())
@@ -396,7 +396,7 @@ struct ContentView: View {
         #if os(macOS)
         .frame(minWidth: 600, minHeight: 400)
         #endif
-        .onChange(of: selectedPrivatePeerID) { newValue in
+        .onChange(of: selectedPrivatePeerID) { _, newValue in
             syncNearbyViewingState()
             sharedContentImportModel.updateDestination(sharedContentDestination)
             let models = appEnvironmentModels.require("ContentView.selectedPrivatePeerID")
@@ -407,7 +407,7 @@ struct ContentView: View {
                 channel: locationChannelsModel.selectedChannel
             ))
         }
-        .onChange(of: locationChannelsModel.selectedChannel) { newChannel in
+        .onChange(of: locationChannelsModel.selectedChannel) { _, newChannel in
             isPublicSearchPresented = false
             publicSearchQuery = ""
             publicSearchMatchIndex = nil
@@ -441,7 +441,7 @@ struct ContentView: View {
                 ))
             }
         }
-        .onChange(of: selectedTab) { newTab in
+        .onChange(of: selectedTab) { _, newTab in
             syncNearbyViewingState()
             isPublicSearchPresented = false
             publicSearchQuery = ""
@@ -462,14 +462,14 @@ struct ContentView: View {
                 break
             }
         }
-        .onChange(of: appChromeModel.isAppInfoPresented) { presented in
+        .onChange(of: appChromeModel.isAppInfoPresented) { _, presented in
             guard presented else { return }
             selectedTab = .settings
             Task { @MainActor in
                 appChromeModel.isAppInfoPresented = false
             }
         }
-        .onChange(of: scenePhase) { phase in
+        .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
                 // Always save, including empty — clearing the composer must
                 // remove the in-memory draft so it does not resurrect on the
@@ -741,7 +741,7 @@ struct ContentView: View {
                         placeChannel: channel
                     )
                 }
-                .onChange(of: activePlaceChannel) { _ in
+                .onChange(of: activePlaceChannel) {
                     activePlaceMode = .chat
                 }
 
@@ -947,7 +947,7 @@ struct ContentView: View {
                         }
                     }
                 )
-                .onChange(of: publicSearchQuery) { newQuery in
+                .onChange(of: publicSearchQuery) { _, newQuery in
                     let latest = appEnvironmentModels.require("ContentView.publicSearchQuery").map {
                         MessageInteractionCodec.matchingMessageIDs(in: $0.publicChatModel.messages, query: newQuery)
                     } ?? []

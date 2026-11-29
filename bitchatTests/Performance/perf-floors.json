@@ -60,7 +60,9 @@
     "geochat.peopleListColors": 40000,
     "geochat.participantHeartbeat": 150000,
     "geochat.formatMessage": 2500,
-    "hex.encodePublicKey": 250000
+    "hex.encodePublicKey": 250000,
+    "peerList.inboxRefresh": 350,
+    "nostrRelay.offMainDedup": 200000
   },
   "_slowest_observed_ci_numbers_2026_06": {
     "nostrInbound.fresh": 918,

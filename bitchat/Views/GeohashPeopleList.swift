@@ -158,7 +158,7 @@ struct GeohashPeopleList: View, Equatable {
                     current: peerListModel.geohashPeople.map(\.id)
                 )
             }
-            .onChange(of: currentIDs) { ids in
+            .onChange(of: currentIDs) { _, ids in
                 let newOrder = PeopleListOrdering.stableOrder(previous: orderedIDs, current: ids)
                 if newOrder != orderedIDs { orderedIDs = newOrder }
             }

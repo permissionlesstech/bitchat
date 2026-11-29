@@ -114,7 +114,7 @@ struct ContactDetailSheet: View {
                 didLoadAlias = true
             }
         }
-        .onChange(of: fpState.theirFingerprint) { _ in
+        .onChange(of: fpState.theirFingerprint) {
             if !didLoadAlias {
                 let updated = verificationModel.fingerprintPresentation(for: peerID)
                 if updated.canEditLocalAlias {

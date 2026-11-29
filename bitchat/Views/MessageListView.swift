@@ -87,7 +87,7 @@ struct PublicMessageListView: View {
         )
         .onAppear { updateNotesCounterHold() }
         .onDisappear { releaseNotesCounterHold() }
-        .onChange(of: locationChannelsModel.selectedChannel) { _ in updateNotesCounterHold() }
+        .onChange(of: locationChannelsModel.selectedChannel) { updateNotesCounterHold() }
     }
 
     /// The nearby-notes counter is held whenever the mesh public timeline is
@@ -382,7 +382,7 @@ private struct MessageListContentView: View {
                                     emptyStateViewportHeight = geometry.size.height
                                 }
                             }
-                            .onChange(of: geometry.size.height) { newHeight in
+                            .onChange(of: geometry.size.height) { _, newHeight in
                                 if emptyStateViewportHeight != newHeight {
                                     emptyStateViewportHeight = newHeight
                                 }
@@ -422,15 +422,15 @@ private struct MessageListContentView: View {
             // The one change handler: a channel or DM switch changes the
             // signature too, so landing in the new timeline happens here,
             // ahead of that update's row callbacks.
-            .onChange(of: TimelineSignature(privatePeer: privatePeer, contextKey: contextKey, messages: messages)) { signature in
+            .onChange(of: TimelineSignature(privatePeer: privatePeer, contextKey: contextKey, messages: messages)) { _, signature in
                 onTimelineChange(signature, proxy: proxy)
             }
-            .onChange(of: jumpRequestID) { _ in
+            .onChange(of: jumpRequestID) {
                 if let targetID = highlightedMessageID {
                     jumpToMessage(id: targetID, proxy: proxy)
                 }
             }
-            .onChange(of: highlightedMessageID) { targetID in
+            .onChange(of: highlightedMessageID) { _, targetID in
                 if let targetID {
                     jumpToMessage(id: targetID, proxy: proxy)
                 }

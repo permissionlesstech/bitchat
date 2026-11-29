@@ -7,12 +7,31 @@ import Combine
 final class NostrRelayManager: ObservableObject {
     static let shared = NostrRelayManager()
     // Track gift-wraps (kind 1059) we initiated so we can log OK acks at info.
-    // Entries are removed only on OK acks (or panic wipe); relays that never
-    // ack leave entries behind for the process lifetime. Observability-only
-    // state, bounded in practice by outbound DM volume.
+    // Bounded FIFO so relays that never ack cannot grow this set unboundedly
+    // across long sessions.
+    private static let maxPendingGiftWrapIDs = 512
     private(set) static var pendingGiftWrapIDs = Set<String>()
+    private static var pendingGiftWrapOrder: [String] = []
     static func registerPendingGiftWrap(id: String) {
-        pendingGiftWrapIDs.insert(id)
+        guard pendingGiftWrapIDs.insert(id).inserted else { return }
+        pendingGiftWrapOrder.append(id)
+        if pendingGiftWrapIDs.count > maxPendingGiftWrapIDs {
+            while pendingGiftWrapIDs.count > maxPendingGiftWrapIDs, !pendingGiftWrapOrder.isEmpty {
+                let oldest = pendingGiftWrapOrder.removeFirst()
+                pendingGiftWrapIDs.remove(oldest)
+            }
+        }
+    }
+    private static func removePendingGiftWrap(id: String) -> Bool {
+        let removed = pendingGiftWrapIDs.remove(id) != nil
+        if pendingGiftWrapIDs.isEmpty {
+            pendingGiftWrapOrder.removeAll(keepingCapacity: false)
+        }
+        return removed
+    }
+    private static func clearPendingGiftWraps() {
+        pendingGiftWrapIDs.removeAll()
+        pendingGiftWrapOrder.removeAll()
     }
     
     struct Relay: Identifiable {
@@ -65,7 +84,38 @@ final class NostrRelayManager: ObservableObject {
     // Kept non-@Published: no UI observes `$relays`, and mutating per-relay
     // packet counters (`messagesReceived`/`messagesSent`) on every frame
     // previously triggered `objectWillChange` storms on the main actor.
-    private(set) var relays: [Relay] = []
+    // `relayIndexByURL` keeps per-URL lookups O(1); `relays` merges the
+    // off-main `messagesReceived` counters on read.
+    private var relayStates: [Relay] = []
+    private var relayIndexByURL: [String: Int] = [:]
+    var relays: [Relay] {
+        let receivedCounts = inboundRouter.receivedCountsSnapshot()
+        guard !receivedCounts.isEmpty else { return relayStates }
+        return relayStates.map { relay in
+            guard let count = receivedCounts[relay.url], count != relay.messagesReceived else {
+                return relay
+            }
+            var copy = relay
+            copy.messagesReceived = count
+            return copy
+        }
+    }
+
+    private func appendRelayIfMissing(_ url: String) {
+        guard relayIndexByURL[url] == nil else { return }
+        relayIndexByURL[url] = relayStates.count
+        relayStates.append(Relay(url: url))
+    }
+
+    private func removeRelays(in urls: Set<String>) {
+        guard !urls.isEmpty else { return }
+        relayStates.removeAll { urls.contains($0.url) }
+        relayIndexByURL.removeAll(keepingCapacity: true)
+        for (idx, relay) in relayStates.enumerated() {
+            relayIndexByURL[relay.url] = idx
+        }
+        inboundRouter.dropRelayReceivedCounts(for: urls)
+    }
     @Published private(set) var isConnected = false
     /// Whether a relay that carries private messages is connected. DMs
     /// target the default (gift-wrap-capable) relay set, so a connected
@@ -90,16 +140,6 @@ final class NostrRelayManager: ObservableObject {
     private var pendingSubscriptions: [String: [String: PendingSubscription]] = [:] // relay URL -> (subscription id -> pending REQ)
     private var pendingSubscriptionSequence: UInt64 = 0
     private var messageHandlers: [String: (NostrEvent) -> Void] = [:]
-    private struct InboundEventKey: Hashable {
-        let subscriptionID: String
-        let eventID: String
-    }
-    private let recentInboundEventKeyLimit = TransportConfig.nostrInboundEventDedupCap
-    private let recentInboundEventKeyTrimTarget = TransportConfig.nostrInboundEventDedupTrimTarget
-    private var recentInboundEventKeys = Set<InboundEventKey>()
-    private var recentInboundEventKeyOrder: [InboundEventKey] = []
-    private var duplicateInboundEventDropCount = 0
-    private var duplicateInboundEventDropCountBySubscription: [String: Int] = [:]
     private var inboundEventLogCount = 0
     // Coalesce duplicate subscribe requests for the same id within a short window.
     private let subscribeCoalesceInterval: TimeInterval = 1.0
@@ -289,16 +329,18 @@ final class NostrRelayManager: ObservableObject {
     /// the main actor when a socket is (re)armed for receiving. Idempotent.
     ///
     /// Ordering within the relay is deliberate and security/performance-critical:
-    /// 1. `precheckInboundEvent` (main hop): per-relay stats plus a cheap
-    ///    duplicate LOOKUP — duplicate fan-in from multiple relays dominates
-    ///    real traffic and must never pay for Schnorr verification.
-    /// 2. `isValidSignature()` runs here, off the main actor — the ONLY
+    /// 1. `inboundRouter.precheckInboundEvent` (off-main leaf lock): per-relay
+    ///    receive accounting plus a cheap duplicate LOOKUP — duplicate fan-in
+    ///    from multiple relays is dropped off-main with ZERO main-actor hops
+    ///    and never pays for Schnorr verification.
+    /// 2. `verifySignatureCoalesced` runs off the main actor — the ONLY
     ///    signature verification on the inbound path (JSON re-serialization +
     ///    SHA-256 + secp256k1 Schnorr per event).
-    /// 3. `deliverVerifiedInboundEvent` (main hop): authoritative
-    ///    check-and-RECORD plus handler dispatch. Recording only after
-    ///    verification means a forged-signature copy can never poison the
-    ///    dedup cache and suppress the genuine event.
+    /// 3. `inboundRouter.recordVerifiedInboundEvent` (off-main leaf lock):
+    ///    authoritative check-and-RECORD with subscription-generation fencing
+    ///    so simultaneous fan-in losers also drop off-main with ZERO main-actor
+    ///    hops, and forged-signature copies can never poison the dedup cache.
+    /// 4. `deliverVerifiedInboundEvent` (single main-actor hop): handler dispatch.
     private func ensureRelayInboundPipeline(for relayUrl: String, connectionID: ObjectIdentifier) {
         let started = inboundRouter.startPipeline(for: relayUrl, connectionID: connectionID) { [weak self] stream in
             Task.detached(priority: .userInitiated) {
@@ -307,11 +349,20 @@ final class NostrRelayManager: ObservableObject {
                     guard let self else { return }
                     switch parsed {
                     case .event(let subId, let event):
-                        guard await self.precheckInboundEvent(
+                        let subscriptionGeneration: UInt64
+                        switch self.inboundRouter.precheckInboundEvent(
                             subscriptionID: subId,
                             eventID: event.id,
                             relayUrl: relayUrl
-                        ) else {
+                        ) {
+                        case .proceed(let generation):
+                            subscriptionGeneration = generation
+                        case .duplicate(let total, let subTotal):
+                            Self.logDuplicateInboundEventDropIfSampled(
+                                total: total,
+                                subscriptionID: subId,
+                                subscriptionTotal: subTotal
+                            )
                             continue
                         }
                         guard await self.inboundRouter.verifySignatureCoalesced(event) else {
@@ -321,7 +372,23 @@ final class NostrRelayManager: ObservableObject {
                             )
                             continue
                         }
-                        await self.deliverVerifiedInboundEvent(subscriptionID: subId, event: event, from: relayUrl)
+                        switch self.inboundRouter.recordVerifiedInboundEvent(
+                            subscriptionID: subId,
+                            eventID: event.id,
+                            expectedGeneration: subscriptionGeneration
+                        ) {
+                        case .recorded:
+                            await self.deliverVerifiedInboundEvent(subscriptionID: subId, event: event, from: relayUrl)
+                        case .staleSubscription:
+                            continue
+                        case .duplicate(let total, let subTotal):
+                            Self.logDuplicateInboundEventDropIfSampled(
+                                total: total,
+                                subscriptionID: subId,
+                                subscriptionTotal: subTotal
+                            )
+                            continue
+                        }
                     case .eose, .ok:
                         await self.handleParsedMessage(parsed, from: relayUrl)
                     }
@@ -330,6 +397,19 @@ final class NostrRelayManager: ObservableObject {
         }
         if started {
             SecureLogger.debug("🧵 Started inbound verify pipeline for \(relayUrl)", category: .session)
+        }
+    }
+
+    nonisolated private static func logDuplicateInboundEventDropIfSampled(
+        total: Int,
+        subscriptionID: String,
+        subscriptionTotal: Int
+    ) {
+        if total == 1 || total.isMultiple(of: TransportConfig.nostrDuplicateEventLogInterval) {
+            SecureLogger.debug(
+                "Dropped duplicate Nostr event deliveries total=\(total) sub=\(subscriptionID) sub_total=\(subscriptionTotal)",
+                category: .session
+            )
         }
     }
 
@@ -348,7 +428,7 @@ final class NostrRelayManager: ObservableObject {
     func connect() {
         // Global network policy gate
         guard dependencies.activationAllowed() else { return }
-        connectToRelays(relays.map(\.url), shouldLog: true)
+        connectToRelays(relayStates.map(\.url), shouldLog: true)
     }
 
     /// Reconnects after an offline → online transition or gate reopening.
@@ -357,16 +437,14 @@ final class NostrRelayManager: ObservableObject {
     /// subscriptions are present, and connects immediately.
     func resetForNetworkRecovery() {
         guard dependencies.activationAllowed() else { return }
-        for index in relays.indices {
-            relays[index].reconnectAttempts = 0
-            relays[index].nextReconnectTime = nil
-            relays[index].lastError = nil
+        for index in relayStates.indices {
+            relayStates[index].reconnectAttempts = 0
+            relayStates[index].nextReconnectTime = nil
+            relayStates[index].lastError = nil
         }
-        var existing = Set(relays.map(\.url))
         let requiredSubRelays = subscriptionRequestState.values.flatMap(\.relayURLs)
-        for url in allowedRelayList(from: requiredSubRelays) where !existing.contains(url) {
-            relays.append(Relay(url: url))
-            existing.insert(url)
+        for url in allowedRelayList(from: requiredSubRelays) {
+            appendRelayIfMissing(url)
         }
         connect()
     }
@@ -377,16 +455,16 @@ final class NostrRelayManager: ObservableObject {
     func recoverFailedRelays() {
         guard dependencies.activationAllowed() else { return }
         var recoveredURLs: [String] = []
-        for index in relays.indices {
-            let url = relays[index].url
-            guard !relays[index].isConnected,
+        for index in relayStates.indices {
+            let url = relayStates[index].url
+            guard !relayStates[index].isConnected,
                   connections[url] == nil,
-                  relays[index].reconnectAttempts > 0 || relays[index].lastError != nil else {
+                  relayStates[index].reconnectAttempts > 0 || relayStates[index].lastError != nil else {
                 continue
             }
-            relays[index].reconnectAttempts = 0
-            relays[index].nextReconnectTime = nil
-            relays[index].lastError = nil
+            relayStates[index].reconnectAttempts = 0
+            relayStates[index].nextReconnectTime = nil
+            relayStates[index].lastError = nil
             recoveredURLs.append(url)
         }
         guard !recoveredURLs.isEmpty else { return }
@@ -464,12 +542,9 @@ final class NostrRelayManager: ObservableObject {
         pendingTorConnectionURLs.removeAll()
         awaitingTorForConnections = false
         torReadyWaitAttempts = 0
-        recentInboundEventKeys.removeAll()
-        recentInboundEventKeyOrder.removeAll()
-        duplicateInboundEventDropCount = 0
-        duplicateInboundEventDropCountBySubscription.removeAll()
+        inboundRouter.resetInboundTracking(clearReceivedCounts: true)
         inboundEventLogCount = 0
-        Self.pendingGiftWrapIDs.removeAll()
+        Self.clearPendingGiftWraps()
         confirmedSends.removeAll()
 
         messageQueue.removeAll()
@@ -480,17 +555,17 @@ final class NostrRelayManager: ObservableObject {
 
     private func markRelaySocketsClosed(resetState: Bool) {
         let now = dependencies.now()
-        for index in relays.indices {
-            relays[index].isConnected = false
-            relays[index].nextReconnectTime = nil
+        for index in relayStates.indices {
+            relayStates[index].isConnected = false
+            relayStates[index].nextReconnectTime = nil
             if resetState {
-                relays[index].lastError = nil
-                relays[index].lastDisconnectedAt = nil
-                relays[index].messagesSent = 0
-                relays[index].messagesReceived = 0
-                relays[index].reconnectAttempts = 0
+                relayStates[index].lastError = nil
+                relayStates[index].lastDisconnectedAt = nil
+                relayStates[index].messagesSent = 0
+                relayStates[index].messagesReceived = 0
+                relayStates[index].reconnectAttempts = 0
             } else {
-                relays[index].lastDisconnectedAt = now
+                relayStates[index].lastDisconnectedAt = now
             }
         }
     }
@@ -501,13 +576,9 @@ final class NostrRelayManager: ObservableObject {
         guard dependencies.activationAllowed() else { return }
         let targets = allowedRelayList(from: relayUrls)
         guard !targets.isEmpty else { return }
-        var existing = Set(relays.map { $0.url })
         for url in targets {
             idleTeardownTokens.removeValue(forKey: url)
-            if !existing.contains(url) {
-                relays.append(Relay(url: url))
-                existing.insert(url)
-            }
+            appendRelayIfMissing(url)
         }
         connectToRelays(targets)
     }
@@ -714,7 +785,8 @@ final class NostrRelayManager: ObservableObject {
 
     private func connectedConnection(for relayUrl: String) -> NostrRelayConnectionProtocol? {
         guard let connection = connections[relayUrl],
-              relays.first(where: { $0.url == relayUrl })?.isConnected == true else {
+              let index = relayIndexByURL[relayUrl],
+              relayStates[index].isConnected else {
             return nil
         }
         return connection
@@ -764,10 +836,8 @@ final class NostrRelayManager: ObservableObject {
             subscriptionRequestState[id] = requestState
 
             // Always queue subscriptions; sending happens when a relay reports connected
-            var existingSet = Set(relays.map { $0.url })
-            for url in urls where !existingSet.contains(url) {
-                relays.append(Relay(url: url))
-                existingSet.insert(url)
+            for url in urls {
+                appendRelayIfMissing(url)
             }
             for url in urls {
                 queuePendingSubscription(id: id, messageString: messageString, for: url)
@@ -787,7 +857,7 @@ final class NostrRelayManager: ObservableObject {
             ensureConnections(to: urls)
             // If some targets are already connected, flush immediately for them
             for url in urls {
-                if let r = relays.first(where: { $0.url == url }), r.isConnected {
+                if let index = relayIndexByURL[url], relayStates[index].isConnected {
                     flushPendingSubscriptions(for: url)
                 }
             }
@@ -801,10 +871,8 @@ final class NostrRelayManager: ObservableObject {
         if !force && shouldAllow == allowDefaultRelays { return }
         allowDefaultRelays = shouldAllow
         if shouldAllow {
-            var existing = Set(relays.map { $0.url })
-            for url in defaultRelays where !existing.contains(url) {
-                relays.append(Relay(url: url))
-                existing.insert(url)
+            for url in defaultRelays {
+                appendRelayIfMissing(url)
             }
             if dependencies.activationAllowed() {
                 ensureConnections(to: defaultRelays)
@@ -840,7 +908,7 @@ final class NostrRelayManager: ObservableObject {
         // A relay queued while Tor bootstraps would otherwise reconnect when
         // the queue drains, overriding the explicit removal.
         pendingTorConnectionURLs.subtract(urls)
-        relays.removeAll { urls.contains($0.url) }
+        removeRelays(in: urls)
         updateConnectionStatus()
     }
 
@@ -860,8 +928,7 @@ final class NostrRelayManager: ObservableObject {
     /// Unsubscribe from a subscription
     func unsubscribe(id: String) {
         messageHandlers.removeValue(forKey: id)
-        removeRecentInboundEvents(forSubscriptionID: id)
-        duplicateInboundEventDropCountBySubscription.removeValue(forKey: id)
+        inboundRouter.removeRecentInboundEvents(forSubscriptionID: id)
         // Allow immediate re-subscription by clearing coalescer timestamp
         subscribeCoalesce.removeValue(forKey: id)
         subscriptionRequestState.removeValue(forKey: id)
@@ -1132,53 +1199,6 @@ final class NostrRelayManager: ObservableObject {
         }
     }
 
-    private func shouldDeliverInboundEvent(subscriptionID: String, eventID: String) -> Bool {
-        guard !eventID.isEmpty else { return true }
-        let key = InboundEventKey(subscriptionID: subscriptionID, eventID: eventID)
-        guard recentInboundEventKeys.insert(key).inserted else {
-            recordDuplicateInboundEventDrop(subscriptionID: subscriptionID)
-            return false
-        }
-        recentInboundEventKeyOrder.append(key)
-
-        if recentInboundEventKeyOrder.count > recentInboundEventKeyLimit {
-            let removeCount = recentInboundEventKeyOrder.count - recentInboundEventKeyTrimTarget
-            for staleKey in recentInboundEventKeyOrder.prefix(removeCount) {
-                recentInboundEventKeys.remove(staleKey)
-            }
-            recentInboundEventKeyOrder.removeFirst(removeCount)
-        }
-        return true
-    }
-
-    private func recordDuplicateInboundEventDrop(subscriptionID: String) {
-        duplicateInboundEventDropCount += 1
-        let subscriptionCount = (duplicateInboundEventDropCountBySubscription[subscriptionID] ?? 0) + 1
-        duplicateInboundEventDropCountBySubscription[subscriptionID] = subscriptionCount
-
-        if duplicateInboundEventDropCount == 1 ||
-            duplicateInboundEventDropCount.isMultiple(of: TransportConfig.nostrDuplicateEventLogInterval) {
-            SecureLogger.debug(
-                "Dropped duplicate Nostr event deliveries total=\(duplicateInboundEventDropCount) sub=\(subscriptionID) sub_total=\(subscriptionCount)",
-                category: .session
-            )
-        }
-    }
-
-    private func removeRecentInboundEvents(forSubscriptionID subscriptionID: String) {
-        guard !recentInboundEventKeyOrder.isEmpty else { return }
-        var retainedKeys: [InboundEventKey] = []
-        retainedKeys.reserveCapacity(recentInboundEventKeyOrder.count)
-        for key in recentInboundEventKeyOrder {
-            if key.subscriptionID == subscriptionID {
-                recentInboundEventKeys.remove(key)
-            } else {
-                retainedKeys.append(key)
-            }
-        }
-        recentInboundEventKeyOrder = retainedKeys
-    }
-    
     private func connectToRelay(_ urlString: String) {
         // Global network policy gate
         guard dependencies.activationAllowed() else { return }
@@ -1327,33 +1347,9 @@ final class NostrRelayManager: ObservableObject {
     // Note: declared at file scope below to avoid MainActor isolation inside this class
     // and keep parsing off the main actor.
 
-    /// First main-actor hop for an inbound EVENT: per-relay stats plus a cheap
-    /// duplicate LOOKUP (no recording) so duplicate fan-in from multiple
-    /// relays never pays for Schnorr verification. Recording happens only
-    /// after the signature verifies (`deliverVerifiedInboundEvent`), so a
-    /// forged-signature copy can never poison the dedup cache and suppress
-    /// the genuine event.
-    private func precheckInboundEvent(subscriptionID: String, eventID: String, relayUrl: String) -> Bool {
-        if let index = relays.firstIndex(where: { $0.url == relayUrl }) {
-            relays[index].messagesReceived += 1
-        }
-        guard !eventID.isEmpty else { return true }
-        let key = InboundEventKey(subscriptionID: subscriptionID, eventID: eventID)
-        if recentInboundEventKeys.contains(key) {
-            recordDuplicateInboundEventDrop(subscriptionID: subscriptionID)
-            return false
-        }
-        return true
-    }
-
-    /// Second main-actor hop, after off-main signature verification:
-    /// authoritative check-and-record (the serial pipeline means the same
-    /// event is never in flight twice, but the record must stay atomic with
-    /// delivery) and handler dispatch.
+    /// Single main-actor hop, after off-main precheck, signature verification,
+    /// and authoritative dedup recording: handler dispatch only.
     private func deliverVerifiedInboundEvent(subscriptionID subId: String, event: NostrEvent, from relayUrl: String) {
-        guard shouldDeliverInboundEvent(subscriptionID: subId, eventID: event.id) else {
-            return
-        }
         if event.kind != 1059 {
             // Per-event logging floods dev builds in busy geohashes; sample it.
             inboundEventLogCount += 1
@@ -1406,10 +1402,10 @@ final class NostrRelayManager: ObservableObject {
         case .ok(let eventId, let success, let reason):
             resolveConfirmedSend(eventID: eventId, relayURL: relayUrl, accepted: success)
             if success {
-                _ = Self.pendingGiftWrapIDs.remove(eventId)
+                _ = Self.removePendingGiftWrap(id: eventId)
                 SecureLogger.debug("✅ Accepted id=\(eventId.prefix(16))… relay=\(relayUrl)", category: .session)
             } else {
-                let isGiftWrap = Self.pendingGiftWrapIDs.remove(eventId) != nil
+                let isGiftWrap = Self.removePendingGiftWrap(id: eventId)
                 if isGiftWrap {
                     SecureLogger.warning("📮 Rejected id=\(eventId.prefix(16))… relay=\(relayUrl) reason=\(reason)", category: .session)
                 } else {
@@ -1465,8 +1461,8 @@ final class NostrRelayManager: ObservableObject {
                     completion?(false)
                 } else {
                     // Update relay stats
-                    if let index = self?.relays.firstIndex(where: { $0.url == relayUrl }) {
-                        self?.relays[index].messagesSent += 1
+                    if let index = self?.relayIndexByURL[relayUrl] {
+                        self?.relayStates[index].messagesSent += 1
                     }
                     completion?(true)
                 }
@@ -1475,14 +1471,14 @@ final class NostrRelayManager: ObservableObject {
     }
     
     private func updateRelayStatus(_ url: String, isConnected: Bool, error: Error? = nil) {
-        if let index = relays.firstIndex(where: { $0.url == url }) {
-            relays[index].isConnected = isConnected
-            relays[index].lastError = error
+        if let index = relayIndexByURL[url] {
+            relayStates[index].isConnected = isConnected
+            relayStates[index].lastError = error
             if isConnected {
-                relays[index].reconnectAttempts = 0  // Reset on successful connection
-                relays[index].nextReconnectTime = nil
+                relayStates[index].reconnectAttempts = 0  // Reset on successful connection
+                relayStates[index].nextReconnectTime = nil
             } else {
-                relays[index].lastDisconnectedAt = dependencies.now()
+                relayStates[index].lastDisconnectedAt = dependencies.now()
             }
         }
         updateConnectionStatus()
@@ -1493,13 +1489,13 @@ final class NostrRelayManager: ObservableObject {
     }
     
     private func updateConnectionStatus() {
-        let nextConnected = relays.contains { $0.isConnected }
+        let nextConnected = relayStates.contains { $0.isConnected }
         if nextConnected != isConnected {
             isConnected = nextConnected
         }
         // Relay URLs are normalized before entries are created, so direct
         // set membership is sound.
-        let nextDMConnected = relays.contains { $0.isConnected && defaultRelaySet.contains($0.url) }
+        let nextDMConnected = relayStates.contains { $0.isConnected && defaultRelaySet.contains($0.url) }
         if nextDMConnected != isDMRelayConnected {
             isDMRelayConnected = nextDMConnected
         }
@@ -1526,8 +1522,12 @@ final class NostrRelayManager: ObservableObject {
     /// subscribers distinguish "loaded, empty" from "never reached a relay"
     /// when an EOSE fallback fires.
     func isAnyRelayConnected(among relayUrls: [String]) -> Bool {
-        let targets = Set(relayUrls)
-        return relays.contains { targets.contains($0.url) && $0.isConnected }
+        for url in relayUrls {
+            if let index = relayIndexByURL[url], relayStates[index].isConnected {
+                return true
+            }
+        }
+        return false
     }
 
     /// Marks the REQ as delivered to `relayUrl`: EOSE completion now waits on
@@ -1569,25 +1569,25 @@ final class NostrRelayManager: ObservableObject {
         if errorDescription.contains("hostname could not be found") || 
            errorDescription.contains("dns") ||
            (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorBadServerResponse) {
-            if relays.first(where: { $0.url == relayUrl })?.lastError == nil {
-                SecureLogger.warning("Nostr relay permanent failure for \(relayUrl) - not retrying (code=\(ns.code))", category: .session)
-            }
-            if let index = relays.firstIndex(where: { $0.url == relayUrl }) {
-                relays[index].lastError = error
-                relays[index].reconnectAttempts = maxReconnectAttempts
-                relays[index].nextReconnectTime = nil
+            if let index = relayIndexByURL[relayUrl] {
+                if relayStates[index].lastError == nil {
+                    SecureLogger.warning("Nostr relay permanent failure for \(relayUrl) - not retrying (code=\(ns.code))", category: .session)
+                }
+                relayStates[index].lastError = error
+                relayStates[index].reconnectAttempts = maxReconnectAttempts
+                relayStates[index].nextReconnectTime = nil
             }
             pendingSubscriptions[relayUrl] = nil
             return
         }
         
         // Implement exponential backoff for non-DNS errors
-        guard let index = relays.firstIndex(where: { $0.url == relayUrl }) else { return }
+        guard let index = relayIndexByURL[relayUrl] else { return }
         
-        relays[index].reconnectAttempts += 1
+        relayStates[index].reconnectAttempts += 1
         
         // Stop attempting after max attempts
-        if relays[index].reconnectAttempts >= maxReconnectAttempts {
+        if relayStates[index].reconnectAttempts >= maxReconnectAttempts {
             SecureLogger.warning("Max reconnection attempts (\(maxReconnectAttempts)) reached for \(relayUrl)", category: .session)
             return
         }
@@ -1595,7 +1595,7 @@ final class NostrRelayManager: ObservableObject {
         // Calculate backoff interval with ±jitterRatio random jitter so relays
         // that dropped together don't all reconnect at the same instant.
         let baseBackoffInterval = min(
-            initialBackoffInterval * pow(backoffMultiplier, Double(relays[index].reconnectAttempts - 1)),
+            initialBackoffInterval * pow(backoffMultiplier, Double(relayStates[index].reconnectAttempts - 1)),
             maxBackoffInterval
         )
         let jitterRatio = TransportConfig.nostrRelayBackoffJitterRatio
@@ -1603,12 +1603,12 @@ final class NostrRelayManager: ObservableObject {
         let backoffInterval = baseBackoffInterval * jitterFactor
 
         let nextReconnectTime = dependencies.now().addingTimeInterval(backoffInterval)
-        relays[index].nextReconnectTime = nextReconnectTime
+        relayStates[index].nextReconnectTime = nextReconnectTime
 
         // Reconnects are bounded by maxReconnectAttempts and exponentially
         // backed off, so this is low-frequency: plain debug, no sampling.
         SecureLogger.debug(
-            "🔄 Reconnect \(relayUrl) in \(String(format: "%.1f", backoffInterval))s (base \(String(format: "%.1f", baseBackoffInterval))s, attempt \(relays[index].reconnectAttempts)/\(maxReconnectAttempts))",
+            "🔄 Reconnect \(relayUrl) in \(String(format: "%.1f", backoffInterval))s (base \(String(format: "%.1f", baseBackoffInterval))s, attempt \(relayStates[index].reconnectAttempts)/\(maxReconnectAttempts))",
             category: .session
         )
 
@@ -1620,7 +1620,7 @@ final class NostrRelayManager: ObservableObject {
                 // Ignore stale scheduled reconnects from a previous generation
                 guard gen == self.connectionGeneration else { return }
                 // Check if we should still reconnect (relay might have been removed)
-                if self.relays.contains(where: { $0.url == relayUrl }) {
+                if self.relayIndexByURL[relayUrl] != nil {
                     self.connectToRelay(relayUrl)
                 }
             }
@@ -1632,12 +1632,12 @@ final class NostrRelayManager: ObservableObject {
     /// Manually retry connection to a specific relay
     func retryConnection(to relayUrl: String) {
         let normalizedRelayUrl = NostrRelayURL.normalized(relayUrl) ?? relayUrl
-        guard let index = relays.firstIndex(where: { $0.url == normalizedRelayUrl }) else { return }
+        guard let index = relayIndexByURL[normalizedRelayUrl] else { return }
         
         // Reset reconnection attempts
-        relays[index].reconnectAttempts = 0
-        relays[index].nextReconnectTime = nil
-        relays[index].lastError = nil
+        relayStates[index].reconnectAttempts = 0
+        relayStates[index].nextReconnectTime = nil
+        relayStates[index].lastError = nil
         
         // Disconnect if connected
         if let connection = connections[normalizedRelayUrl] {
@@ -1652,7 +1652,7 @@ final class NostrRelayManager: ObservableObject {
     
     /// Get detailed status for all relays
     func getRelayStatuses() -> [(url: String, isConnected: Bool, reconnectAttempts: Int, nextReconnectTime: Date?)] {
-        return relays.map { relay in
+        return relayStates.map { relay in
             (url: relay.url, 
              isConnected: relay.isConnected, 
              reconnectAttempts: relay.reconnectAttempts,
@@ -1687,11 +1687,11 @@ final class NostrRelayManager: ObservableObject {
     }
 
     var debugDuplicateInboundEventDropCount: Int {
-        duplicateInboundEventDropCount
+        inboundRouter.totalDuplicateInboundEventDropCount
     }
 
     func debugDuplicateInboundEventDropCount(forSubscriptionID subscriptionID: String) -> Int {
-        duplicateInboundEventDropCountBySubscription[subscriptionID] ?? 0
+        inboundRouter.duplicateInboundEventDropCount(forSubscriptionID: subscriptionID)
     }
 
     func debugFlushMessageQueue() {
@@ -1706,10 +1706,10 @@ final class NostrRelayManager: ObservableObject {
         connectionGeneration &+= 1
         
         // Reset all relay states
-        for index in relays.indices {
-            relays[index].reconnectAttempts = 0
-            relays[index].nextReconnectTime = nil
-            relays[index].lastError = nil
+        for index in relayStates.indices {
+            relayStates[index].reconnectAttempts = 0
+            relayStates[index].nextReconnectTime = nil
+            relayStates[index].lastError = nil
         }
         
         // Reconnect
@@ -1718,7 +1718,8 @@ final class NostrRelayManager: ObservableObject {
 
     // MARK: - Failure classification
     private func isPermanentlyFailed(_ url: String) -> Bool {
-        guard let r = relays.first(where: { $0.url == url }) else { return false }
+        guard let index = relayIndexByURL[url] else { return false }
+        let r = relayStates[index]
         // Failures decay: after a cooldown the relay gets another chance, so a
         // long network outage or transient relay trouble can't blacklist it
         // for the rest of the process lifetime.

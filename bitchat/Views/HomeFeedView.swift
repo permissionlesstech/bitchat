@@ -98,13 +98,13 @@ struct HomeFeedView: View {
             .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
                 blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
             }
-            .onChange(of: locationChannelsModel.bookmarks) { bookmarks in
+            .onChange(of: locationChannelsModel.bookmarks) { _, bookmarks in
                 feedManager.updateSources(
                     bookmarks: bookmarks,
                     followedPubkeys: followsStore.allFollowedPubkeys
                 )
             }
-            .onChange(of: followsStore.allFollowedPubkeys) { follows in
+            .onChange(of: followsStore.allFollowedPubkeys) { _, follows in
                 feedManager.updateSources(
                     bookmarks: locationChannelsModel.bookmarks,
                     followedPubkeys: follows

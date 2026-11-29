@@ -55,15 +55,8 @@ struct ChatsInboxView: View {
 
         Group {
             if theme.usesGlassChrome {
-                if #available(iOS 17.0, macOS 14.0, *) {
-                    content
-                        .overlay(alignment: .top) { topBar }
-                } else {
-                    VStack(spacing: 0) {
-                        topBar
-                        content
-                    }
-                }
+                content
+                    .overlay(alignment: .top) { topBar }
             } else {
                 VStack(spacing: 0) {
                     topBar

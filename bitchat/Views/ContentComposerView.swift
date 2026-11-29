@@ -138,7 +138,7 @@ struct ContentComposerView: View {
                 .themedInputBackground()
                 .modifier(FocusEffectDisabledModifier())
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .onChange(of: draftModel.messageText) { newValue in
+                .onChange(of: draftModel.messageText) { _, newValue in
                     draftModel.scheduleAutocompleteUpdate(for: newValue, in: autocompleteModel)
                 }
 

@@ -282,10 +282,10 @@ struct ContentHeaderView: View {
         .onAppear {
             locationChannelsModel.refreshMeshChannelsIfNeeded()
         }
-        .onChange(of: locationChannelsModel.selectedChannel) { _ in
+        .onChange(of: locationChannelsModel.selectedChannel) {
             locationChannelsModel.refreshMeshChannelsIfNeeded()
         }
-        .onChange(of: locationChannelsModel.permissionState) { _ in
+        .onChange(of: locationChannelsModel.permissionState) {
             locationChannelsModel.refreshMeshChannelsIfNeeded()
         }
         .alert(String(localized: "content.alert.screenshot.title"), isPresented: $appChromeModel.showScreenshotPrivacyWarning) {

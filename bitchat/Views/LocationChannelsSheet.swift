@@ -198,14 +198,14 @@ struct LocationChannelsSheet: View {
         .onDisappear {
             locationChannelsModel.endLiveRefresh()
         }
-        .onChange(of: scenePhase) { newPhase in
+        .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 locationChannelsModel.beginLiveRefresh()
             } else {
                 locationChannelsModel.endLiveRefresh()
             }
         }
-        .onChange(of: locationChannelsModel.permissionState) { newValue in
+        .onChange(of: locationChannelsModel.permissionState) { _, newValue in
             if newValue == .authorized {
                 locationChannelsModel.refreshChannels()
             }
@@ -423,7 +423,7 @@ struct LocationChannelsSheet: View {
                     .keyboardType(.asciiCapable)
                     #endif
                     .bitchatFont(size: 14)
-                    .onChange(of: customGeohash) { newValue in
+                    .onChange(of: customGeohash) { _, newValue in
                         let allowed = Set("0123456789bcdefghjkmnpqrstuvwxyz")
                         let filtered = newValue
                             .lowercased()

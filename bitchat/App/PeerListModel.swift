@@ -56,9 +56,21 @@ struct RecentChatRow: Identifiable, Equatable {
 /// Persists pinned chat keys for the Chats inbox. Cleared on panic wipe.
 enum InboxPinnedChats {
     static let storageKey = "inbox.pinnedChatKeys"
+    private static let cacheLock = NSLock()
+    private static var standardCache: Set<String>?
 
     static func pinnedKeys(in defaults: UserDefaults = .standard) -> Set<String> {
-        Set(defaults.stringArray(forKey: storageKey) ?? [])
+        guard defaults === UserDefaults.standard else {
+            return Set(defaults.stringArray(forKey: storageKey) ?? [])
+        }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached = standardCache {
+            return cached
+        }
+        let loaded = Set(defaults.stringArray(forKey: storageKey) ?? [])
+        standardCache = loaded
+        return loaded
     }
 
     static func isPinned(_ key: String, in defaults: UserDefaults = .standard) -> Bool {
@@ -76,27 +88,53 @@ enum InboxPinnedChats {
             keys.insert(key)
             nowPinned = true
         }
-        defaults.set(Array(keys).sorted(), forKey: storageKey)
+        persist(keys, in: defaults)
         return nowPinned
     }
 
     static func unpin(_ key: String, in defaults: UserDefaults = .standard) {
         var keys = pinnedKeys(in: defaults)
         guard keys.remove(key) != nil else { return }
-        defaults.set(Array(keys).sorted(), forKey: storageKey)
+        persist(keys, in: defaults)
     }
 
     static func clear(in defaults: UserDefaults = .standard) {
+        if defaults === UserDefaults.standard {
+            cacheLock.lock()
+            standardCache = []
+            cacheLock.unlock()
+        }
         defaults.removeObject(forKey: storageKey)
+    }
+
+    private static func persist(_ keys: Set<String>, in defaults: UserDefaults) {
+        if defaults === UserDefaults.standard {
+            cacheLock.lock()
+            standardCache = keys
+            cacheLock.unlock()
+        }
+        defaults.set(Array(keys).sorted(), forKey: storageKey)
     }
 }
 
 /// Persists muted chat keys for the Chats inbox. Cleared on panic wipe.
 enum InboxMutedChats {
     static let storageKey = "inbox.mutedChatKeys"
+    private static let cacheLock = NSLock()
+    private static var standardCache: Set<String>?
 
     static func mutedKeys(in defaults: UserDefaults = .standard) -> Set<String> {
-        Set(defaults.stringArray(forKey: storageKey) ?? [])
+        guard defaults === UserDefaults.standard else {
+            return Set(defaults.stringArray(forKey: storageKey) ?? [])
+        }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached = standardCache {
+            return cached
+        }
+        let loaded = Set(defaults.stringArray(forKey: storageKey) ?? [])
+        standardCache = loaded
+        return loaded
     }
 
     static func isMuted(_ key: String, in defaults: UserDefaults = .standard) -> Bool {
@@ -114,18 +152,32 @@ enum InboxMutedChats {
             keys.insert(key)
             nowMuted = true
         }
-        defaults.set(Array(keys).sorted(), forKey: storageKey)
+        persist(keys, in: defaults)
         return nowMuted
     }
 
     static func unmute(_ key: String, in defaults: UserDefaults = .standard) {
         var keys = mutedKeys(in: defaults)
         guard keys.remove(key) != nil else { return }
-        defaults.set(Array(keys).sorted(), forKey: storageKey)
+        persist(keys, in: defaults)
     }
 
     static func clear(in defaults: UserDefaults = .standard) {
+        if defaults === UserDefaults.standard {
+            cacheLock.lock()
+            standardCache = []
+            cacheLock.unlock()
+        }
         defaults.removeObject(forKey: storageKey)
+    }
+
+    private static func persist(_ keys: Set<String>, in defaults: UserDefaults) {
+        if defaults === UserDefaults.standard {
+            cacheLock.lock()
+            standardCache = keys
+            cacheLock.unlock()
+        }
+        defaults.set(Array(keys).sorted(), forKey: storageKey)
     }
 }
 
@@ -180,33 +232,60 @@ final class PeerListModel: ObservableObject {
     @Published private(set) var connectedMeshPeerCount = 0
     @Published private(set) var visibleGeohashPeerCount = 0
 
+    private struct RefreshSections: OptionSet {
+        let rawValue: UInt8
+        static let mesh = RefreshSections(rawValue: 1 << 0)
+        static let geohash = RefreshSections(rawValue: 1 << 1)
+        static let groups = RefreshSections(rawValue: 1 << 2)
+        static let recent = RefreshSections(rawValue: 1 << 3)
+        static let inbox = RefreshSections(rawValue: 1 << 4)
+        static let all: RefreshSections = [.mesh, .geohash, .groups, .recent, .inbox]
+    }
+
+    private enum InboxStrings {
+        static let nearbyBLE = String(localized: "inbox.status.nearby_ble", defaultValue: "Nearby over Bluetooth", comment: "Subtitle for a friend reachable over Bluetooth")
+        static let meshRelayed = String(localized: "inbox.status.mesh_relayed", defaultValue: "Reachable on mesh", comment: "Subtitle for a friend reachable via multi-hop mesh")
+        static let nostrReady = String(localized: "inbox.status.nostr_ready", defaultValue: "Encrypted over Nostr · tap to chat", comment: "Subtitle for a friend ready over Nostr")
+        static let offline = String(localized: "inbox.status.offline", defaultValue: "Offline · messages queue automatically", comment: "Subtitle for an offline friend")
+        static let groupMembersFormat = String(localized: "inbox.group.members", defaultValue: "%lld members · hybrid E2E", comment: "Subtitle for a group with no messages yet")
+    }
+
     private let chatViewModel: ChatViewModel
     private let conversations: ConversationStore
     private let locationChannelsModel: LocationChannelsModel
     private let peerIdentityStore: PeerIdentityStore
     private let locationPresenceStore: LocationPresenceStore
+    private let favoritesProvider: @MainActor () -> [Data: FavoritesPersistenceService.FavoriteRelationship]
+    /// Memoized SHA-256 hex fingerprints for favorite Noise keys so repeated
+    /// inbox refreshes don't re-hash the same 32-byte keys.
+    private var fingerprintByNoiseKey: [Data: String] = [:]
     /// The mesh roster `refresh()` builds rows from. Not published: no view
     /// reads it, and publishing it would re-render on every mesh snapshot.
     private var allPeers: [BitchatPeer] = []
     private var cancellables = Set<AnyCancellable>()
     private var refreshScheduled = false
+    private var dirtySections: RefreshSections = []
 
     init(
         chatViewModel: ChatViewModel,
         conversations: ConversationStore,
         locationChannelsModel: LocationChannelsModel? = nil,
         peerIdentityStore: PeerIdentityStore? = nil,
-        locationPresenceStore: LocationPresenceStore? = nil
+        locationPresenceStore: LocationPresenceStore? = nil,
+        favoritesProvider: @escaping @MainActor () -> [Data: FavoritesPersistenceService.FavoriteRelationship] = {
+            FavoritesPersistenceService.shared.favorites
+        }
     ) {
         self.chatViewModel = chatViewModel
         self.conversations = conversations
         self.locationChannelsModel = locationChannelsModel ?? LocationChannelsModel()
         self.peerIdentityStore = peerIdentityStore ?? chatViewModel.peerIdentityStore
         self.locationPresenceStore = locationPresenceStore ?? chatViewModel.locationPresenceStore
+        self.favoritesProvider = favoritesProvider
         self.allPeers = chatViewModel.allPeers
 
         bind()
-        refresh()
+        refresh(sections: .all)
     }
 
     func colorForMeshPeer(id peerID: PeerID, isDark: Bool) -> Color {
@@ -273,7 +352,7 @@ final class PeerListModel: ObservableObject {
 
         // 2. Contacts with verified Nostr routes (friend invites, legacy favorites,
         // and mutual 1:1 DM exchanges) that have pinned signing keys.
-        for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites {
+        for (noiseKey, rel) in favoritesProvider() {
             guard rel.isMutual && rel.hasValidNostrPublicKey else { continue }
             let peerID = PeerID(hexData: noiseKey)
             guard !chatViewModel.isPeerBlocked(peerID),
@@ -338,17 +417,17 @@ final class PeerListModel: ObservableObject {
 
     func togglePin(for row: InboxChatRow) {
         InboxPinnedChats.toggle(row.pinKey)
-        refresh()
+        refresh(sections: .inbox)
     }
 
     func toggleMute(for row: InboxChatRow) {
         InboxMutedChats.toggle(row.pinKey)
-        refresh()
+        refresh(sections: .inbox)
     }
 
     func toggleUnread(for row: InboxChatRow) {
         chatViewModel.setInboxConversationUnread(!row.hasUnread, for: row.peerID, pinKey: row.pinKey)
-        refresh()
+        refresh(sections: [.mesh, .groups, .recent, .inbox])
     }
 
     func deleteInboxChat(_ row: InboxChatRow) {
@@ -357,7 +436,7 @@ final class PeerListModel: ObservableObject {
             pinKey: row.pinKey,
             isGroup: row.isGroup
         )
-        refresh()
+        refresh(sections: [.mesh, .groups, .recent, .inbox])
     }
 
     /// Filters `inboxRows` by contact/group name, preview text, or any
@@ -446,122 +525,124 @@ final class PeerListModel: ObservableObject {
         // No equality guard: `BitchatPeer.==` compares only peer IDs, so a
         // rename or a connection, favorite or petname change looks unchanged,
         // and blocking someone republishes identical peers. The refresh is
-        // coalesced, and rows are compared in full before they're written.
+        // coalesced with per-section dirty flags, and rows are compared in
+        // full before they're written.
         chatViewModel.$allPeers
             .receive(on: DispatchQueue.main)
             .sink { [weak self] peers in
                 guard let self else { return }
                 self.allPeers = peers
-                self.setNeedsRefresh()
+                self.setNeedsRefresh([.mesh, .recent, .inbox])
             }
             .store(in: &cancellables)
 
         chatViewModel.$nickname
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh(.mesh)
             }
             .store(in: &cancellables)
 
         locationPresenceStore.$teleportedGeo
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh(.geohash)
             }
             .store(in: &cancellables)
 
         conversations.$unreadConversations
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh([.mesh, .groups, .recent, .inbox])
             }
             .store(in: &cancellables)
 
-        // Direct-conversation changes reorder or create recent-chat rows.
-        // Filtered to `.direct` so public-timeline traffic (every mesh or
-        // geohash message emits a change) doesn't rebuild the sheet.
+        // Direct-conversation changes reorder or create recent-chat and inbox
+        // rows. Filtered to `.direct` so public-timeline traffic never
+        // triggers a rebuild, and scoped to `.recent`/`.inbox` so mesh and
+        // geohash rosters aren't rebuilt on every DM.
         conversations.changes
             .receive(on: DispatchQueue.main)
             .sink { [weak self] change in
                 guard case .direct = Self.changedConversationID(change) else { return }
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh([.recent, .inbox])
             }
             .store(in: &cancellables)
 
         chatViewModel.groupStore.$groups
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh([.groups, .inbox])
             }
             .store(in: &cancellables)
 
         chatViewModel.encryptedHistoryStore.$timers
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh(.inbox)
             }
             .store(in: &cancellables)
 
         NotificationCenter.default.publisher(for: .favoriteStatusChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh([.mesh, .inbox])
             }
             .store(in: &cancellables)
 
         peerIdentityStore.$encryptionStatuses
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh(.mesh)
             }
             .store(in: &cancellables)
 
         peerIdentityStore.$verifiedFingerprints
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh(.mesh)
             }
             .store(in: &cancellables)
 
         NotificationCenter.default.publisher(for: Notification.Name("peerStatusUpdated"))
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh([.mesh, .recent, .inbox])
             }
             .store(in: &cancellables)
 
         chatViewModel.nostrPeerRouteStore.$routes
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh([.mesh, .inbox])
             }
             .store(in: &cancellables)
 
         chatViewModel.participantTracker.$visiblePeople
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh([.geohash, .recent])
             }
             .store(in: &cancellables)
 
         locationChannelsModel.$selectedChannel
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh([.geohash, .recent])
             }
             .store(in: &cancellables)
 
         locationChannelsModel.$teleported
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh(.geohash)
             }
             .store(in: &cancellables)
 
         locationChannelsModel.$availableChannels
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh()
+                self?.setNeedsRefresh(.geohash)
             }
             .store(in: &cancellables)
     }
@@ -570,77 +651,117 @@ final class PeerListModel: ObservableObject {
     /// membership or names change, so its recency order goes stale while the
     /// same people stay active; the people sheet calls this as it opens.
     func refreshNow() {
-        refresh()
+        dirtySections = []
+        refresh(sections: .all)
     }
 
     /// Coalesces bursts of triggers into one rebuild per main-queue turn: a
     /// participant event republishes the roster and the teleport set, and a
     /// mesh snapshot touches peers, unread and encryption state at once.
-    private func setNeedsRefresh() {
+    private func setNeedsRefresh(_ sections: RefreshSections) {
+        dirtySections.formUnion(sections)
         guard !refreshScheduled else { return }
         refreshScheduled = true
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.refreshScheduled = false
-                self.refresh()
+                let sectionsToRefresh = self.dirtySections
+                self.dirtySections = []
+                guard !sectionsToRefresh.isEmpty else { return }
+                self.refresh(sections: sectionsToRefresh)
             }
         }
     }
 
-    private func refresh() {
-        let myPeerID = chatViewModel.meshService.myPeerID
-        let meshRows = allPeers.map { peer in
-            let isMe = peer.peerID == myPeerID
-            let fingerprint = isMe ? nil : chatViewModel.getFingerprint(for: peer.peerID)
-            let isVerifiedFingerprint = fingerprint.map { peerIdentityStore.isVerified($0) } ?? false
-            let verifiedBadge = !peer.isConnected && isVerifiedFingerprint
-            // Vouched is subordinate to verified: never show both seals.
-            let vouchedBadge = !isVerifiedFingerprint
-                && (fingerprint.map { chatViewModel.isVouchedFingerprint($0) } ?? false)
+    private func refresh(sections: RefreshSections) {
+        let nextMeshRows: [MeshPeerRow]
+        if sections.contains(.mesh) {
+            let myPeerID = chatViewModel.meshService.myPeerID
+            let built = allPeers.map { peer in
+                let isMe = peer.peerID == myPeerID
+                let fingerprint = isMe ? nil : chatViewModel.getFingerprint(for: peer.peerID)
+                let isVerifiedFingerprint = fingerprint.map { peerIdentityStore.isVerified($0) } ?? false
+                let verifiedBadge = !peer.isConnected && isVerifiedFingerprint
+                // Vouched is subordinate to verified: never show both seals.
+                let vouchedBadge = !isVerifiedFingerprint
+                    && (fingerprint.map { chatViewModel.isVouchedFingerprint($0) } ?? false)
 
-            return MeshPeerRow(
-                peerID: peer.peerID,
-                displayName: isMe ? chatViewModel.nickname : peer.displayName,
-                isMe: isMe,
-                hasUnread: chatViewModel.hasUnreadMessages(for: peer.peerID),
-                isBlocked: !isMe && chatViewModel.isPeerBlocked(peer.peerID),
-                isFavorite: peer.favoriteStatus?.isFavorite ?? false,
-                isConnected: peer.isConnected,
-                isReachable: peer.isReachable,
-                isNostrAvailable: peer.connectionState == .nostrAvailable
-                    || (!isMe && chatViewModel.hasDirectNostrRoute(for: peer.peerID)),
-                encryptionStatus: chatViewModel.getEncryptionStatus(for: peer.peerID),
-                showsVerifiedBadgeWhenOffline: verifiedBadge,
-                showsVouchedBadge: vouchedBadge
-            )
-        }
-
-        let meshCounts = meshRows.reduce(into: (reachable: 0, connected: 0)) { counts, row in
-            guard !row.isMe else { return }
-            if row.isConnected {
-                counts.connected += 1
-                counts.reachable += 1
-            } else if row.isReachable {
-                counts.reachable += 1
+                return MeshPeerRow(
+                    peerID: peer.peerID,
+                    displayName: isMe ? chatViewModel.nickname : peer.displayName,
+                    isMe: isMe,
+                    hasUnread: chatViewModel.hasUnreadMessages(for: peer.peerID),
+                    isBlocked: !isMe && chatViewModel.isPeerBlocked(peer.peerID),
+                    isFavorite: peer.favoriteStatus?.isFavorite ?? false,
+                    isConnected: peer.isConnected,
+                    isReachable: peer.isReachable,
+                    isNostrAvailable: peer.connectionState == .nostrAvailable
+                        || (!isMe && chatViewModel.hasDirectNostrRoute(for: peer.peerID)),
+                    encryptionStatus: chatViewModel.getEncryptionStatus(for: peer.peerID),
+                    showsVerifiedBadgeWhenOffline: verifiedBadge,
+                    showsVouchedBadge: vouchedBadge
+                )
             }
+
+            let meshCounts = built.reduce(into: (reachable: 0, connected: 0)) { counts, row in
+                guard !row.isMe else { return }
+                if row.isConnected {
+                    counts.connected += 1
+                    counts.reachable += 1
+                } else if row.isReachable {
+                    counts.reachable += 1
+                }
+            }
+
+            if self.meshRows != built { self.meshRows = built }
+            if reachableMeshPeerCount != meshCounts.reachable { reachableMeshPeerCount = meshCounts.reachable }
+            if connectedMeshPeerCount != meshCounts.connected { connectedMeshPeerCount = meshCounts.connected }
+            nextMeshRows = built
+        } else {
+            nextMeshRows = self.meshRows
         }
 
-        let geohashPeople = buildGeohashPeople()
-        let groupRows = buildGroupRows()
-        let recentChatRows = buildRecentChatRows(meshRows: meshRows, geohashPeople: geohashPeople)
-        let inboxRows = buildInboxRows(meshRows: meshRows, groupRows: groupRows)
+        let nextGeohashPeople: [GeohashPersonRow]
+        if sections.contains(.geohash) {
+            let built = buildGeohashPeople()
+            if self.geohashPeople != built { self.geohashPeople = built }
+            if visibleGeohashPeerCount != built.count { visibleGeohashPeerCount = built.count }
+            nextGeohashPeople = built
+        } else {
+            nextGeohashPeople = self.geohashPeople
+        }
 
-        // Assign only what changed: every @Published write re-renders every
-        // view observing this model (root, header, the open sheet).
-        if self.meshRows != meshRows { self.meshRows = meshRows }
-        if reachableMeshPeerCount != meshCounts.reachable { reachableMeshPeerCount = meshCounts.reachable }
-        if connectedMeshPeerCount != meshCounts.connected { connectedMeshPeerCount = meshCounts.connected }
-        if self.geohashPeople != geohashPeople { self.geohashPeople = geohashPeople }
-        if visibleGeohashPeerCount != geohashPeople.count { visibleGeohashPeerCount = geohashPeople.count }
-        if self.groupRows != groupRows { self.groupRows = groupRows }
-        if self.recentChatRows != recentChatRows { self.recentChatRows = recentChatRows }
-        if self.inboxRows != inboxRows { self.inboxRows = inboxRows }
+        let nextGroupRows: [GroupChatRow]
+        if sections.contains(.groups) {
+            let built = buildGroupRows()
+            if self.groupRows != built { self.groupRows = built }
+            nextGroupRows = built
+        } else {
+            nextGroupRows = self.groupRows
+        }
+
+        if sections.contains(.recent) {
+            let built = buildRecentChatRows(meshRows: nextMeshRows, geohashPeople: nextGeohashPeople)
+            if self.recentChatRows != built { self.recentChatRows = built }
+        }
+
+        if sections.contains(.inbox) {
+            let built = buildInboxRows(meshRows: nextMeshRows, groupRows: nextGroupRows)
+            if self.inboxRows != built { self.inboxRows = built }
+        }
+    }
+
+    private func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
+        if let cached = fingerprintByNoiseKey[noiseKey] {
+            return cached
+        }
+        let fingerprint = noiseKey.sha256Fingerprint()
+        if fingerprintByNoiseKey.count >= 512 {
+            fingerprintByNoiseKey.removeAll(keepingCapacity: true)
+        }
+        fingerprintByNoiseKey[noiseKey] = fingerprint
+        return fingerprint
     }
 
     private func buildInboxRows(meshRows: [MeshPeerRow], groupRows: [GroupChatRow]) -> [InboxChatRow] {
@@ -662,7 +783,7 @@ final class PeerListModel: ObservableObject {
                 MessageInteractionCodec.formattedPreview(for: $0.content, sender: $0.sender)
             }
                 ?? String(
-                    format: String(localized: "inbox.group.members", defaultValue: "%lld members · hybrid E2E", comment: "Subtitle for a group with no messages yet"),
+                    format: InboxStrings.groupMembersFormat,
                     locale: .current,
                     group.memberCount
                 )
@@ -686,7 +807,9 @@ final class PeerListModel: ObservableObject {
 
         // Index mesh rows by fingerprint & peerID for status lookup.
         var meshByFingerprint: [String: MeshPeerRow] = [:]
+        meshByFingerprint.reserveCapacity(meshRows.count)
         var meshByPeerID: [PeerID: MeshPeerRow] = [:]
+        meshByPeerID.reserveCapacity(meshRows.count)
         for row in meshRows where !row.isMe {
             meshByPeerID[row.peerID] = row
             if let fp = chatViewModel.getFingerprint(for: row.peerID) {
@@ -694,35 +817,74 @@ final class PeerListModel: ObservableObject {
             }
         }
 
-        // Helper to resolve latest DM message across ephemeral + stable peer IDs
-        func latestDirectMessage(for peerID: PeerID, fingerprint: String?) -> BitchatMessage? {
-            var latest = conversations.conversationsByID[.directPeer(peerID)].flatMap {
-                MessageInteractionCodec.latestPreviewMessage(in: $0.messages, isCurrentUser: isCurrentUser)
+        // Single O(C) pass over direct (non-group) conversations to index the
+        // latest preview message by peerID and fingerprint, turning the
+        // favorites + other-DM loops below from O(F * C) into O(F + C).
+        struct DirectSummary {
+            let peerID: PeerID
+            let fingerprint: String?
+            let lastMessage: BitchatMessage
+        }
+        var directSummaries: [DirectSummary] = []
+        var latestByPeerID: [PeerID: BitchatMessage] = [:]
+        var latestByFingerprint: [String: BitchatMessage] = [:]
+
+        for (id, conversation) in conversations.conversationsByID {
+            guard case .direct(let handle) = id else { continue }
+            let peerID = handle.routingPeerID
+            guard !peerID.isGroup,
+                  let lastMsg = MessageInteractionCodec.latestPreviewMessage(
+                      in: conversation.messages,
+                      isCurrentUser: isCurrentUser
+                  ) else { continue }
+
+            let fingerprint = chatViewModel.getFingerprint(for: peerID)
+            directSummaries.append(DirectSummary(peerID: peerID, fingerprint: fingerprint, lastMessage: lastMsg))
+
+            if let existing = latestByPeerID[peerID] {
+                if lastMsg.timestamp > existing.timestamp {
+                    latestByPeerID[peerID] = lastMsg
+                }
+            } else {
+                latestByPeerID[peerID] = lastMsg
             }
+
             if let fingerprint {
-                for (id, conv) in conversations.conversationsByID {
-                    guard case .direct(let handle) = id,
-                          let msg = MessageInteractionCodec.latestPreviewMessage(
-                              in: conv.messages,
-                              isCurrentUser: isCurrentUser
-                          ),
-                          chatViewModel.getFingerprint(for: handle.routingPeerID) == fingerprint else { continue }
-                    if latest == nil || msg.timestamp > latest!.timestamp {
-                        latest = msg
+                if let existing = latestByFingerprint[fingerprint] {
+                    if lastMsg.timestamp > existing.timestamp {
+                        latestByFingerprint[fingerprint] = lastMsg
                     }
+                } else {
+                    latestByFingerprint[fingerprint] = lastMsg
                 }
             }
-            return latest
         }
 
         // 2. Mutual favorites / invited friends (always shown in Inbox even before first message)
-        for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites where rel.isFavorite {
+        var favoriteFingerprintByPeerID: [PeerID: String] = [:]
+        for (noiseKey, rel) in favoritesProvider() where rel.isFavorite {
             let peerID = PeerID(hexData: noiseKey)
             guard !chatViewModel.isPeerBlocked(peerID) else { continue }
-            let fingerprint = noiseKey.sha256Fingerprint()
+            let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
+            favoriteFingerprintByPeerID[peerID] = fingerprint
             let meshRow = meshByFingerprint[fingerprint]
             let targetPeerID = meshRow?.peerID ?? peerID
-            let lastMsg = latestDirectMessage(for: targetPeerID, fingerprint: fingerprint)
+            favoriteFingerprintByPeerID[targetPeerID] = fingerprint
+
+            let directMsg = latestByPeerID[targetPeerID]
+            let fpMsg = latestByFingerprint[fingerprint]
+            let lastMsg: BitchatMessage?
+            switch (directMsg, fpMsg) {
+            case let (a?, b?):
+                lastMsg = a.timestamp >= b.timestamp ? a : b
+            case let (a?, nil):
+                lastMsg = a
+            case let (nil, b?):
+                lastMsg = b
+            case (nil, nil):
+                lastMsg = nil
+            }
+
             let reachability: InboxChatRow.Reachability = {
                 if meshRow?.isConnected == true { return .meshConnected }
                 if meshRow?.isReachable == true { return .meshReachable }
@@ -732,13 +894,13 @@ final class PeerListModel: ObservableObject {
             let fallbackSubtitle: String = {
                 switch reachability {
                 case .meshConnected:
-                    return String(localized: "inbox.status.nearby_ble", defaultValue: "Nearby over Bluetooth", comment: "Subtitle for a friend reachable over Bluetooth")
+                    return InboxStrings.nearbyBLE
                 case .meshReachable:
-                    return String(localized: "inbox.status.mesh_relayed", defaultValue: "Reachable on mesh", comment: "Subtitle for a friend reachable via multi-hop mesh")
+                    return InboxStrings.meshRelayed
                 case .nostr:
-                    return String(localized: "inbox.status.nostr_ready", defaultValue: "Encrypted over Nostr · tap to chat", comment: "Subtitle for a friend ready over Nostr")
+                    return InboxStrings.nostrReady
                 case .offline, .group:
-                    return String(localized: "inbox.status.offline", defaultValue: "Offline · messages queue automatically", comment: "Subtitle for an offline friend")
+                    return InboxStrings.offline
                 }
             }()
             let row = InboxChatRow(
@@ -763,11 +925,27 @@ final class PeerListModel: ObservableObject {
         for (noiseKey, route) in chatViewModel.nostrPeerRouteStore.routes {
             let peerID = PeerID(hexData: noiseKey)
             guard !chatViewModel.isPeerBlocked(peerID) else { continue }
-            let fingerprint = noiseKey.sha256Fingerprint()
+            let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
+            favoriteFingerprintByPeerID[peerID] = fingerprint
             if rowsByKey[fingerprint] != nil { continue }
             let meshRow = meshByFingerprint[fingerprint]
             let targetPeerID = meshRow?.peerID ?? peerID
-            let lastMsg = latestDirectMessage(for: targetPeerID, fingerprint: fingerprint)
+            favoriteFingerprintByPeerID[targetPeerID] = fingerprint
+
+            let directMsg = latestByPeerID[targetPeerID]
+            let fpMsg = latestByFingerprint[fingerprint]
+            let lastMsg: BitchatMessage?
+            switch (directMsg, fpMsg) {
+            case let (a?, b?):
+                lastMsg = a.timestamp >= b.timestamp ? a : b
+            case let (a?, nil):
+                lastMsg = a
+            case let (nil, b?):
+                lastMsg = b
+            case (nil, nil):
+                lastMsg = nil
+            }
+
             let reachability: InboxChatRow.Reachability = {
                 if meshRow?.isConnected == true { return .meshConnected }
                 if meshRow?.isReachable == true { return .meshReachable }
@@ -776,13 +954,13 @@ final class PeerListModel: ObservableObject {
             let fallbackSubtitle: String = {
                 switch reachability {
                 case .meshConnected:
-                    return String(localized: "inbox.status.nearby_ble", defaultValue: "Nearby over Bluetooth", comment: "Subtitle for a friend reachable over Bluetooth")
+                    return InboxStrings.nearbyBLE
                 case .meshReachable:
-                    return String(localized: "inbox.status.mesh_relayed", defaultValue: "Reachable on mesh", comment: "Subtitle for a friend reachable via multi-hop mesh")
+                    return InboxStrings.meshRelayed
                 case .nostr:
-                    return String(localized: "inbox.status.nostr_ready", defaultValue: "Encrypted over Nostr · tap to chat", comment: "Subtitle for a friend ready over Nostr")
+                    return InboxStrings.nostrReady
                 case .offline, .group:
-                    return String(localized: "inbox.status.offline", defaultValue: "Offline · messages queue automatically", comment: "Subtitle for an offline friend")
+                    return InboxStrings.offline
                 }
             }()
             rowsByKey[fingerprint] = InboxChatRow(
@@ -803,16 +981,11 @@ final class PeerListModel: ObservableObject {
         }
 
         // 3. Any other direct conversations that have messages (e.g. mesh passerby or GeoDM)
-        for (id, conversation) in conversations.conversationsByID {
-            guard case .direct(let handle) = id else { continue }
-            let peerID = handle.routingPeerID
-            guard !peerID.isGroup,
-                  let lastMsg = MessageInteractionCodec.latestPreviewMessage(
-                      in: conversation.messages,
-                      isCurrentUser: isCurrentUser
-                  ),
-                  !chatViewModel.isPeerBlocked(peerID) else { continue }
-            let fingerprint = chatViewModel.getFingerprint(for: peerID)
+        for summary in directSummaries {
+            let peerID = summary.peerID
+            let lastMsg = summary.lastMessage
+            guard !chatViewModel.isPeerBlocked(peerID) else { continue }
+            let fingerprint = summary.fingerprint ?? favoriteFingerprintByPeerID[peerID]
             let key = fingerprint ?? peerID.id
             if let existing = rowsByKey[key] {
                 if let existingDate = existing.lastActivity, existingDate >= lastMsg.timestamp {
@@ -956,15 +1129,19 @@ final class PeerListModel: ObservableObject {
 
     private func buildGeohashPeople() -> [GeohashPersonRow] {
         let myHex = currentGeohashIdentityHex()
-        let teleportedSet = Set(locationPresenceStore.teleportedGeo.map { $0.lowercased() })
+        let teleportedSet: Set<String> = locationPresenceStore.teleportedGeo.isEmpty
+            ? []
+            : Set(locationPresenceStore.teleportedGeo.map { $0.lowercased() })
 
         return chatViewModel.visibleGeohashPeople().map { person in
             let isMe = person.id == myHex
+            let isTeleported = (!teleportedSet.isEmpty && teleportedSet.contains(person.id.lowercased()))
+                || (isMe && locationChannelsModel.teleported)
             return GeohashPersonRow(
                 id: person.id,
                 displayName: person.displayName,
                 isMe: isMe,
-                isTeleported: teleportedSet.contains(person.id.lowercased()) || (isMe && locationChannelsModel.teleported),
+                isTeleported: isTeleported,
                 isBlocked: !isMe && chatViewModel.isGeohashUserBlocked(pubkeyHexLowercased: person.id)
             )
         }

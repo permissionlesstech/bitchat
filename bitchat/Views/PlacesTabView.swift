@@ -64,14 +64,14 @@ struct PlacesTabView<RoomContent: View>: View {
                 NearbyNotesCounter.shared.deactivate()
             }
         }
-        .onChange(of: scenePhase) { newPhase in
+        .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 locationChannelsModel.beginLiveRefresh()
             } else {
                 locationChannelsModel.endLiveRefresh()
             }
         }
-        .onChange(of: locationChannelsModel.permissionState) { newValue in
+        .onChange(of: locationChannelsModel.permissionState) { _, newValue in
             if newValue == .authorized {
                 locationChannelsModel.refreshChannels()
             }
@@ -193,21 +193,14 @@ struct PlacesTabView<RoomContent: View>: View {
 
         return Group {
             if theme.usesGlassChrome {
-                if #available(iOS 17.0, macOS 14.0, *) {
-                    if tabMode == .feed {
-                        scrollBody
-                            .overlay(alignment: .top) { topBar }
-                    } else {
-                        scrollBody
-                            .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                            .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
-                            .overlay(alignment: .top) { topBar }
-                    }
+                if tabMode == .feed {
+                    scrollBody
+                        .overlay(alignment: .top) { topBar }
                 } else {
-                    VStack(spacing: 0) {
-                        topBar
-                        scrollBody
-                    }
+                    scrollBody
+                        .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
+                        .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                        .overlay(alignment: .top) { topBar }
                 }
             } else {
                 VStack(spacing: 0) {
@@ -532,7 +525,7 @@ struct PlacesTabView<RoomContent: View>: View {
                         .autocorrectionDisabled(true)
                         .keyboardType(.asciiCapable)
                         #endif
-                        .onChange(of: customGeohash) { newValue in
+                        .onChange(of: customGeohash) { _, newValue in
                             let allowed = Set("0123456789bcdefghjkmnpqrstuvwxyz")
                             let filtered = newValue
                                 .lowercased()

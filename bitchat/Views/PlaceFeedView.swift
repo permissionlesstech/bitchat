@@ -117,7 +117,7 @@ struct PlaceFeedView: View {
             appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [geohash])
             reconcileManager()
         }
-        .onChange(of: geohash) { newGeohash in
+        .onChange(of: geohash) { _, newGeohash in
             appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [newGeohash])
             reconcileManager()
         }

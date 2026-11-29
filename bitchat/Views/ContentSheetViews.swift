@@ -564,7 +564,7 @@ private struct ContentPrivateChatSheetView: View {
                         }
                     }
                 )
-                .onChange(of: searchQuery) { newQuery in
+                .onChange(of: searchQuery) { _, newQuery in
                     let peer = privateConversationModel.selectedPeerID
                     let latest = MessageInteractionCodec.matchingMessageIDs(
                         in: privateInboxModel.messages(for: peer),
@@ -627,7 +627,7 @@ private struct ContentPrivateChatSheetView: View {
                 #endif
             }
         }
-        .onChange(of: privateConversationModel.selectedPeerID) { _ in
+        .onChange(of: privateConversationModel.selectedPeerID) {
             isSearchPresented = false
             searchQuery = ""
             searchMatchIndex = nil
