@@ -326,6 +326,7 @@ struct CrewRadarSheetView: View {
 
     private func currentBeaconIfSharing() -> CrewLocationBeacon? {
         guard !isStealthMode,
+              radarStore.isSharingLocation(for: group.groupID),
               let coord = ownCoordinate else {
             return nil
         }

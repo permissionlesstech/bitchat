@@ -200,7 +200,7 @@ extension ChatViewModel: NostrInboundPipelineContext {
         content: String,
         senderPubkey: String,
         convKey: PeerID,
-        id: NostrIdentity,
+        id _: NostrIdentity,
         messageTimestamp: Date,
         isSelfCopy: Bool
     ) {
@@ -209,7 +209,6 @@ extension ChatViewModel: NostrInboundPipelineContext {
             content: content,
             senderPubkey: senderPubkey,
             convKey: convKey,
-            id: id,
             messageTimestamp: messageTimestamp,
             isSelfCopy: isSelfCopy
         )

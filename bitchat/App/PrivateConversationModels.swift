@@ -234,12 +234,6 @@ final class PrivateConversationModel {
         return ok
     }
 
-    func setCrewModeEnabled(_ enabled: Bool, in groupPeerID: PeerID) -> Bool {
-        let ok = chatViewModel.groupCoordinator.setCrewModeEnabled(enabled, in: groupPeerID)
-        refreshSelectedConversation()
-        return ok
-    }
-
     func sendCrewLocationBeacon(_ beacon: CrewLocationBeacon, to groupPeerID: PeerID) {
         chatViewModel.groupCoordinator.sendCrewLocationBeacon(beacon, to: groupPeerID)
     }
@@ -264,7 +258,6 @@ final class PrivateConversationModel {
               ) else {
             return nil
         }
-        CrewRadarStore.shared.registerInviteToken(invite.inviteToken, for: group.groupID)
         return invite.universalURL
     }
 
@@ -272,9 +265,13 @@ final class PrivateConversationModel {
         if let ble = chatViewModel.meshService as? BLEService {
             ble.reloadIdentityFromKeychain()
         }
-        chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
+        chatViewModel.nostrCoordinator.subscriptions.replaceNostrMessageHandlingSubscription()
         chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
             DeviceLinkingService.shared.hasLinkedDevices
+        }
+        PushWakeupService.shared.syncExtensionBridgeIfAvailable()
+        if PushWakeupSettings.isEnabled() {
+            Task { await PushWakeupService.shared.syncRegistrationWithGateway() }
         }
         refreshSelectedConversation()
     }

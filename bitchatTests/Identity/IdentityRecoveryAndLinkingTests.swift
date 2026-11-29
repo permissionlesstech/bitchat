@@ -109,16 +109,22 @@ struct IdentityRecoveryAndLinkingTests {
             sourceDeviceName: "Jack's iPhone",
             sourcePlatform: "iOS"
         )
-        #expect(offer.pin.count == 6)
+        #expect(DeviceLinkingService.normalizePairingSecret(offer.pin).count == DeviceLinkingService.pairingSecretCharacterCount)
         #expect(primaryService.hasLinkedDevices)
 
-        // Wrong PIN fails
+        // Wrong pairing code fails
         #expect(throws: DeviceLinkError.wrongPin) {
-            _ = try secondaryService.openLinkCode(offer.codeURL.absoluteString, pin: offer.pin == "000000" ? "111111" : "000000")
+            _ = try secondaryService.openLinkCode(
+                offer.codeURL.absoluteString,
+                pin: "0000-0000-0000-0000-0000-0000"
+            )
         }
 
-        // Right PIN succeeds and returns identical Noise + Ed25519 + Nostr keys
-        let (opened, source) = try secondaryService.openLinkCode(offer.codeURL.absoluteString, pin: offer.pin)
+        // Right pairing code succeeds (case- and separator-insensitive) and returns identical Noise + Ed25519 + Nostr keys
+        let (opened, source) = try secondaryService.openLinkCode(
+            offer.codeURL.absoluteString,
+            pin: offer.pin.lowercased().replacingOccurrences(of: "-", with: " ")
+        )
         #expect(opened.noiseStaticPrivateKey == payload.noiseStaticPrivateKey)
         #expect(opened.ed25519SigningPrivateKey == payload.ed25519SigningPrivateKey)
         #expect(opened.nostrPrivateKey == payload.nostrPrivateKey)

@@ -3,10 +3,10 @@
 // bitchat
 //
 // Mac ↔ iPhone linked identity & multi-device sync:
-// - Primary device generates a short-lived (5 min) 6-digit PIN + `bitchat://link?...`
-//   QR/code carrying the identity bundle sealed with HKDF-SHA256(pin || nonce).
+// - Primary device generates a short-lived (5 min) 120-bit pairing code + `bitchat://link?...`
+//   QR/code carrying the identity bundle sealed with HKDF-SHA256(secret || salt || expiry).
 // - Secondary device (Mac or iPhone) scans/pastes the link code + enters the
-//   6-digit PIN shown on the primary device to atomically adopt the exact same
+//   pairing code shown on the primary device to atomically adopt the exact same
 //   Noise X25519, Ed25519, and Nostr secp256k1 identity + contacts + groups.
 // - Tracks linked devices in Keychain (`identity_linkedDevicesV1`, wiped on panic)
 //   and activates NIP-17 multi-device self-copies so outbound Nostr DMs stay in sync.
@@ -29,10 +29,8 @@ struct LinkedDeviceRecord: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct DeviceLinkOffer: Equatable, Sendable {
-    let sessionID: String
     let pin: String
     let codeURL: URL
-    let expiresAt: Date
 }
 
 enum DeviceLinkError: Error, Equatable, LocalizedError {
@@ -48,7 +46,7 @@ enum DeviceLinkError: Error, Equatable, LocalizedError {
         case .expired:
             return "This link code has expired. Generate a fresh code on your other device."
         case .wrongPin:
-            return "Incorrect 6-digit pairing PIN."
+            return "Incorrect pairing code."
         case .identityUnavailable:
             return "Local identity is not ready for device linking."
         }
@@ -92,8 +90,9 @@ final class DeviceLinkingService: ObservableObject {
         let sourcePlatform = providedPlatform ?? Self.currentPlatformName
         try IdentityRecoveryKit.validateKeyMaterial(payload)
 
-        // Generate 6-digit pairing PIN + 16-byte random salt
-        let pin = try Self.generateSixDigitPIN()
+        // Generate a high-entropy (120-bit) pairing secret + 16-byte random salt
+        // so captured link URLs cannot be brute-forced offline.
+        let pin = try Self.generatePairingSecret()
         var salt = Data(count: 16)
         guard salt.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }) == errSecSuccess else {
             throw DeviceLinkError.identityUnavailable
@@ -119,7 +118,8 @@ final class DeviceLinkingService: ObservableObject {
             payload: payload
         )
         let plaintext = try JSONEncoder().encode(envelope)
-        let key = Self.deriveLinkKey(pin: pin, salt: salt, expiresAtEpoch: expiresEpoch)
+        let normalizedSecret = Self.normalizePairingSecret(pin)
+        let key = Self.deriveLinkKey(secret: normalizedSecret, salt: salt, expiresAtEpoch: expiresEpoch)
         let aad = Self.linkAAD(salt: salt, expiresAtEpoch: expiresEpoch)
         let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: aad)
 
@@ -127,7 +127,7 @@ final class DeviceLinkingService: ObservableObject {
         components.scheme = Self.linkScheme
         components.host = Self.linkHost
         components.queryItems = [
-            URLQueryItem(name: "v", value: "1"),
+            URLQueryItem(name: "v", value: "2"),
             URLQueryItem(name: "e", value: String(expiresEpoch)),
             URLQueryItem(name: "s", value: Base64URLCoding.encode(salt)),
             URLQueryItem(name: "d", value: Base64URLCoding.encode(sealed.combined))
@@ -145,10 +145,8 @@ final class DeviceLinkingService: ObservableObject {
         ))
 
         return DeviceLinkOffer(
-            sessionID: sessionID,
             pin: pin,
-            codeURL: url,
-            expiresAt: expiresAt
+            codeURL: url
         )
     }
 
@@ -172,7 +170,7 @@ final class DeviceLinkingService: ObservableObject {
             return (item.name, v)
         }, uniquingKeysWith: { first, _ in first })
 
-        guard map["v"] == "1",
+        guard map["v"] == "2",
               let expStr = map["e"], let expiresEpoch = Int64(expStr),
               let sRaw = map["s"], let salt = Base64URLCoding.decode(sRaw), salt.count == 16,
               let dRaw = map["d"], let combined = Base64URLCoding.decode(dRaw) else {
@@ -184,8 +182,11 @@ final class DeviceLinkingService: ObservableObject {
             throw DeviceLinkError.expired
         }
 
-        let pin = rawPin.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = Self.deriveLinkKey(pin: pin, salt: salt, expiresAtEpoch: expiresEpoch)
+        let normalizedSecret = Self.normalizePairingSecret(rawPin)
+        guard normalizedSecret.count == Self.pairingSecretCharacterCount else {
+            throw DeviceLinkError.wrongPin
+        }
+        let key = Self.deriveLinkKey(secret: normalizedSecret, salt: salt, expiresAtEpoch: expiresEpoch)
         let aad = Self.linkAAD(salt: salt, expiresAtEpoch: expiresEpoch)
 
         struct LinkEnvelope: Codable {
@@ -254,22 +255,39 @@ final class DeviceLinkingService: ObservableObject {
         #endif
     }
 
-    private static func generateSixDigitPIN() throws -> String {
-        var raw: UInt32 = 0
-        let status = withUnsafeMutableBytes(of: &raw) { ptr in
-            SecRandomCopyBytes(kSecRandomDefault, 4, ptr.baseAddress!)
+    /// Crockford Base32 alphabet (32 unambiguous symbols = 5 bits/char).
+    private static let crockfordAlphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+    /// 24 Crockford Base32 characters = 120 bits of cryptographic entropy.
+    static let pairingSecretCharacterCount = 24
+
+    private static func generatePairingSecret() throws -> String {
+        var bytes = [UInt8](repeating: 0, count: pairingSecretCharacterCount)
+        let status = bytes.withUnsafeMutableBytes { ptr in
+            SecRandomCopyBytes(kSecRandomDefault, ptr.count, ptr.baseAddress!)
         }
         guard status == errSecSuccess else {
             throw DeviceLinkError.identityUnavailable
         }
-        return String(format: "%06u", raw % 1_000_000)
+        var chars: [Character] = []
+        chars.reserveCapacity(pairingSecretCharacterCount + 5)
+        for (idx, byte) in bytes.enumerated() {
+            if idx > 0 && idx % 4 == 0 {
+                chars.append("-")
+            }
+            chars.append(crockfordAlphabet[Int(byte & 0x1F)])
+        }
+        return String(chars)
     }
 
-    private static func deriveLinkKey(pin: String, salt: Data, expiresAtEpoch: Int64) -> SymmetricKey {
-        var info = Data("bitchat-device-link-v1:".utf8)
+    static func normalizePairingSecret(_ raw: String) -> String {
+        raw.uppercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    private static func deriveLinkKey(secret: String, salt: Data, expiresAtEpoch: Int64) -> SymmetricKey {
+        var info = Data("bitchat-device-link-v2:".utf8)
         info.append(Data(String(expiresAtEpoch).utf8))
         return HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: Data(pin.utf8)),
+            inputKeyMaterial: SymmetricKey(data: Data(secret.utf8)),
             salt: salt,
             info: info,
             outputByteCount: 32
@@ -277,7 +295,7 @@ final class DeviceLinkingService: ObservableObject {
     }
 
     private static func linkAAD(salt: Data, expiresAtEpoch: Int64) -> Data {
-        var aad = Data("bitchat-device-link-v1".utf8)
+        var aad = Data("bitchat-device-link-v2".utf8)
         aad.append(salt)
         var expBE = expiresAtEpoch.bigEndian
         withUnsafeBytes(of: &expBE) { aad.append(contentsOf: $0) }

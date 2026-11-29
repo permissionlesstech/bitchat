@@ -428,24 +428,6 @@ final class ChatGroupCoordinator {
         return true
     }
 
-    /// Toggles Offline Crew Mode on a group (admin-only) and broadcasts updated state.
-    func setCrewModeEnabled(_ enabled: Bool, in groupPeerID: PeerID) -> Bool {
-        guard let group = context.groupStore.group(for: groupPeerID),
-              group.isAdmin(fingerprint: context.myNoiseFingerprint()),
-              group.crewModeEnabled != enabled else {
-            return false
-        }
-        guard let (rotated, newKey) = context.groupStore.rotateKey(
-            groupID: group.groupID,
-            members: enrichedRoutingMembers(group.members, preserving: group.members),
-            crewModeEnabled: enabled
-        ), let payload = signedStatePayload(for: rotated, key: newKey) else {
-            return false
-        }
-        distributeState(payload, group: rotated, excluding: [], type: .keyUpdate)
-        return true
-    }
-
     /// Broadcasts a silent, sender-signed, end-to-end encrypted Crew Radar location pin
     /// over BLE mesh + Nostr to all members of `groupPeerID`.
     func sendCrewLocationBeacon(_ beacon: CrewLocationBeacon, to groupPeerID: PeerID) {
@@ -678,6 +660,7 @@ final class ChatGroupCoordinator {
         context.removePrivateChat(group.peerID)
         context.groupOutboxStore?.removeGroup(withID: group.groupID)
         context.groupStore.removeGroup(withID: group.groupID)
+        CrewRadarStore.shared.removeGroup(group.groupID)
         return .success(message: String(
             format: String(localized: "system.group.left", comment: "System message after leaving a group; placeholder is the group name"),
             locale: .current,
@@ -1040,6 +1023,7 @@ private extension ChatGroupCoordinator {
                 context.removePrivateChat(existing.peerID)
                 context.groupOutboxStore?.removeGroup(withID: existing.groupID)
                 context.groupStore.removeGroup(withID: existing.groupID)
+                CrewRadarStore.shared.removeGroup(existing.groupID)
                 context.addSystemMessage(String(
                     format: String(localized: "system.group.removed_from", comment: "System message when removed from a group; placeholder is the group name"),
                     locale: .current,

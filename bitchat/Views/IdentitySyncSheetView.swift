@@ -92,9 +92,11 @@ struct IdentitySyncSheetView: View {
 
                 if let offer = activeOffer {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(verbatim: "PIN: \(offer.pin)")
-                            .bitchatFont(size: 18, weight: .bold)
+                        Text(verbatim: offer.pin)
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
                             .foregroundColor(palette.accent)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                         Button {
                             ClipboardHelper.copy(offer.codeURL.absoluteString)
                             statusBanner = String(localized: "identity.link.copied", defaultValue: "Link code copied — expires in 5 minutes", comment: "Confirmation after copying a device link code")
@@ -123,7 +125,7 @@ struct IdentitySyncSheetView: View {
                 .textFieldStyle(.roundedBorder)
 
                 TextField(
-                    String(localized: "identity.link.pin_placeholder", defaultValue: "6-digit pairing PIN", comment: "Placeholder for entering the 6-digit device linking PIN"),
+                    String(localized: "identity.link.pin_placeholder", defaultValue: "Pairing code from primary device", comment: "Placeholder for entering the device linking pairing code"),
                     text: $incomingLinkPin
                 )
                 .textFieldStyle(.roundedBorder)
@@ -140,7 +142,10 @@ struct IdentitySyncSheetView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
-                .disabled(incomingLinkCode.isEmpty || incomingLinkPin.count < 6)
+                .disabled(
+                    incomingLinkCode.isEmpty
+                        || DeviceLinkingService.normalizePairingSecret(incomingLinkPin).count < DeviceLinkingService.pairingSecretCharacterCount
+                )
             }
         }
     }

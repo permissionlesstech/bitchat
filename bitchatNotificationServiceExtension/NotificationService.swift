@@ -226,7 +226,8 @@ final class NotificationService: UNNotificationServiceExtension {
         return try? NIP44v2.decrypt(payload: ciphertext, conversationKey: convKey)
     }
 
-    /// Supports BitChat's legacy `v2:<base64url(ChaChaPoly.SealedBox)>` envelope.
+    /// Supports BitChat's legacy `v2:<base64url(nonce24 || ciphertext || tag)>`
+    /// XChaCha20-Poly1305 envelope (matching `NostrProtocol.decrypt` byte-for-byte).
     private static func decryptBitChatLegacyV2(
         ciphertext: String,
         recipientPrivateKey: Data,
@@ -236,18 +237,37 @@ final class NotificationService: UNNotificationServiceExtension {
         var b64 = encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         let rem = b64.count % 4
         if rem != 0 { b64 += String(repeating: "=", count: 4 - rem) }
-        guard let combined = Data(base64Encoded: b64) else { return nil }
+        guard let data = Data(base64Encoded: b64), data.count > (24 + 16) else { return nil }
 
-        let compressed = Data([0x02]) + senderPubkeyData
-        guard let shared = try? BitSecp256k1.ecdhCompressed(
-            privateKey: recipientPrivateKey,
-            compressedPublicKey: compressed
-        ) else {
-            return nil
+        let nonce24 = Data(data.prefix(24))
+        let rest = data.dropFirst(24)
+        let tag = Data(rest.suffix(16))
+        let ct = Data(rest.dropLast(16))
+
+        func attempt(prefixByte: UInt8) -> Data? {
+            let compressed = Data([prefixByte]) + senderPubkeyData
+            guard let shared = try? BitSecp256k1.ecdhCompressed(
+                privateKey: recipientPrivateKey,
+                compressedPublicKey: compressed
+            ) else {
+                return nil
+            }
+            let derived = HKDF<CryptoKit.SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: shared),
+                salt: Data(),
+                info: Data("nip44-v2".utf8),
+                outputByteCount: 32
+            )
+            let keyData = derived.withUnsafeBytes { Data($0) }
+            return try? XChaCha20Poly1305Compat.open(
+                ciphertext: ct,
+                tag: tag,
+                key: keyData,
+                nonce24: nonce24
+            )
         }
-        let key = SymmetricKey(data: SHA256.hash(data: shared))
-        guard let box = try? ChaChaPoly.SealedBox(combined: combined),
-              let plaintext = try? ChaChaPoly.open(box, using: key) else {
+
+        guard let plaintext = attempt(prefixByte: 0x02) ?? attempt(prefixByte: 0x03) else {
             return nil
         }
         return String(data: plaintext, encoding: .utf8)

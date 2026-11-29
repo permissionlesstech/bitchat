@@ -49,7 +49,9 @@ enum PushWakeupSettings {
     static let enabledKey = "bitchat.pushWakeup.enabled"
     static let gatewayURLKey = "bitchat.pushWakeup.gatewayURL"
     static let defaultGatewayURL = "https://bitchat-push.fly.dev"
+    #if os(iOS)
     static let bgRefreshTaskIdentifier = "chat.bitchat.refresh"
+    #endif
 
     static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
         guard PrivacyModeSettings.currentMode(in: defaults) != .stealth else { return false }
@@ -89,15 +91,16 @@ enum PushWakeupSettings {
 /// immediately when push is disabled, Stealth Mode activates, or Panic Wipe runs.
 enum PushNotificationExtensionBridge {
     static let appGroupSuiteName = "group.\(BitchatApp.bundleID)"
+    #if os(iOS)
     static let keychainService = "\(BitchatApp.bundleID).pushExt"
     static let keychainAccount = "nostrPrivateKey"
     static let keychainAccessGroupSuffix = "\(BitchatApp.bundleID).push"
+    #endif
 
     static let hidePreviewsKey = "pushExt.hideMessagePreviews"
     static let peerNamesKey = "pushExt.peerNames"
     static let peerIDsKey = "pushExt.peerIDs"
     static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
-    static let maxDeliveredEventIDs = 64
 
     private static var sharedDefaults: UserDefaults? {
         #if DEBUG
@@ -106,17 +109,15 @@ enum PushNotificationExtensionBridge {
         return UserDefaults(suiteName: appGroupSuiteName)
     }
 
+    #if os(iOS)
     private static var resolvedKeychainAccessGroup: String? {
-        #if os(iOS)
         // Use Team ID prefix when available (matches $(AppIdentifierPrefix)chat.bitchat.push).
         if let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String, !prefix.isEmpty {
             return "\(prefix)\(keychainAccessGroupSuffix)"
         }
         return nil
-        #else
-        return nil
-        #endif
     }
+    #endif
 
     static func sync(
         nostrPrivateKey: Data,
@@ -358,9 +359,11 @@ final class PushWakeupService: ObservableObject {
         }
     }
 
+    #if os(iOS)
     func handleRegistrationFailure(_ error: Error) {
         state = .failed(error.localizedDescription)
     }
+    #endif
 
     func configure(enabled: Bool, gatewayURL: String) async {
         let trimmed = gatewayURL.trimmingCharacters(in: .whitespacesAndNewlines)

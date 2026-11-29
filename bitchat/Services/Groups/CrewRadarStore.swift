@@ -20,7 +20,6 @@ import Foundation
 struct CrewMemberPin: Equatable, Identifiable, Sendable {
     var id: String { memberFingerprint }
 
-    let groupID: Data
     let memberFingerprint: String
     let nickname: String
     let location: CrewLocationBeacon?
@@ -56,8 +55,6 @@ final class CrewRadarStore: ObservableObject {
     @Published private(set) var pinsByGroupID: [Data: [String: CrewMemberPin]] = [:]
     /// Groups for which THIS device is actively sharing opt-in encrypted location pins.
     @Published private(set) var sharingGroupIDs: Set<Data> = []
-    /// Active open Crew Invite tokens issued by this device (for instant QR auto-approval).
-    private var activeInviteTokensByGroupID: [Data: (token: Data, expiresAt: Date)] = [:]
 
     private let now: () -> Date
 
@@ -83,7 +80,6 @@ final class CrewRadarStore: ObservableObject {
             return
         }
         let merged = CrewMemberPin(
-            groupID: groupID,
             memberFingerprint: memberFingerprint,
             nickname: nickname,
             location: location ?? existing?.location,
@@ -95,8 +91,9 @@ final class CrewRadarStore: ObservableObject {
     }
 
     func activePins(for groupID: Data) -> [CrewMemberPin] {
+        guard let groupPins = pinsByGroupID[groupID] else { return [] }
         let current = now()
-        return (pinsByGroupID[groupID]?.values ?? Dictionary<String, CrewMemberPin>().values)
+        return groupPins.values
             .filter { !$0.isExpired(at: current) }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
@@ -109,7 +106,6 @@ final class CrewRadarStore: ObservableObject {
                 pinsByGroupID.removeValue(forKey: groupID)
             }
         }
-        activeInviteTokensByGroupID = activeInviteTokensByGroupID.filter { $0.value.expiresAt > current }
     }
 
     func setLocationSharing(_ enabled: Bool, for groupID: Data) {
@@ -125,25 +121,14 @@ final class CrewRadarStore: ObservableObject {
         sharingGroupIDs.contains(groupID)
     }
 
-    func registerInviteToken(_ token: Data, for groupID: Data, ttl: TimeInterval = 30 * 60) {
-        activeInviteTokensByGroupID[groupID] = (token, now().addingTimeInterval(ttl))
-    }
-
-    func isValidInviteToken(_ token: Data, for groupID: Data) -> Bool {
-        guard let entry = activeInviteTokensByGroupID[groupID] else { return false }
-        return entry.token == token && entry.expiresAt > now()
-    }
-
     func removeGroup(_ groupID: Data) {
         pinsByGroupID.removeValue(forKey: groupID)
         sharingGroupIDs.remove(groupID)
-        activeInviteTokensByGroupID.removeValue(forKey: groupID)
     }
 
     func wipe() {
         pinsByGroupID.removeAll(keepingCapacity: false)
         sharingGroupIDs.removeAll(keepingCapacity: false)
-        activeInviteTokensByGroupID.removeAll(keepingCapacity: false)
     }
 
     // MARK: - Offline Haversine Distance & Bearing Math

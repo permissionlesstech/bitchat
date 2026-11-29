@@ -225,10 +225,6 @@ struct GroupInfoSheet: View {
         privateConversationModel.group(for: groupPeerID)
     }
 
-    private var isCreator: Bool {
-        group?.creatorFingerprint == privateConversationModel.myNoiseFingerprint
-    }
-
     private var isAdmin: Bool {
         group?.isAdmin(fingerprint: privateConversationModel.myNoiseFingerprint) == true
     }

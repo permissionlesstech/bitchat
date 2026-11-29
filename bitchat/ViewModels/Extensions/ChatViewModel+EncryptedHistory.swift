@@ -232,13 +232,11 @@ extension ChatViewModel {
         let normalizedPubkey = senderPubkeyHex.lowercased()
         registerNostrKeyMapping(normalizedPubkey, for: peerID)
         NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: normalizedPubkey)
-        guard let identity = try? NostrIdentityBridge.shared.getCurrentNostrIdentity() else { return }
         privateConversationCoordinator.handleStandardNIP17Message(
             messageID: messageID,
             content: content,
             senderPubkey: normalizedPubkey,
             convKey: peerID,
-            id: identity,
             messageTimestamp: timestamp,
             isSelfCopy: false
         )

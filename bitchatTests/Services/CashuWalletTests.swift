@@ -16,10 +16,12 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     let keysetID = "00ad268c4d1f5826"
     let unit = "sat"
     var isOffline = false
+    var dropNextSwapResponse = false
     private let lock = NSLock()
     private var privKeysByAmount: [Int: Data] = [:]
     private var pubKeysByAmount: [Int: String] = [:]
     private var spentSecrets: Set<String> = []
+    private var issuedSignaturesByB: [String: (CashuBlindedMessage, CashuBlindSignature)] = [:]
 
     init(amounts: [Int] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]) throws {
         for amount in amounts {
@@ -50,10 +52,6 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
             ? try CashuProtocol.createDLEQProof(B_: bPrime, C_: cPrime, mintPrivateKey: mintPriv, blindingFactor: draft.blindingFactor)
             : nil
         return CashuProof(id: keysetID, amount: amount, secret: secret, C: cPoint.hexEncodedString(), dleq: dleq)
-    }
-
-    func markSpent(secret: String) {
-        lock.withLock { _ = spentSecrets.insert(secret) }
     }
 
     func fetchKeysets(mintURL _: String) async throws -> [CashuKeysetInfo] {
@@ -88,13 +86,26 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
                 spentSecrets.insert(input.secret)
             }
         }
-        return try outputs.map { out in
+        let sigs: [CashuBlindSignature] = try outputs.map { out in
             let priv = try #require(privKeysByAmount[out.amount])
             let bPrime = try #require(Data(hexString: out.B_))
             let cPrime = try CashuProtocol.signBlindedMessage(B_: bPrime, mintPrivateKey: priv)
             let dleq = try CashuProtocol.createDLEQProof(B_: bPrime, C_: cPrime, mintPrivateKey: priv)
-            return CashuBlindSignature(amount: out.amount, id: keysetID, C_: cPrime.hexEncodedString(), dleq: dleq)
+            let sig = CashuBlindSignature(amount: out.amount, id: keysetID, C_: cPrime.hexEncodedString(), dleq: dleq)
+            lock.withLock {
+                issuedSignaturesByB[out.B_.lowercased()] = (out, sig)
+            }
+            return sig
         }
+        let shouldDrop = lock.withLock { () -> Bool in
+            let drop = dropNextSwapResponse
+            dropNextSwapResponse = false
+            return drop
+        }
+        if shouldDrop {
+            throw CashuMintError.httpError(502)
+        }
+        return sigs
     }
 
     func checkStates(mintURL _: String, ys: [String]) async throws -> [String: CashuProofState] {
@@ -111,6 +122,16 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
             result[y.lowercased()] = spentYs.contains(y.lowercased()) ? .spent : .unspent
         }
         return result
+    }
+
+    func restore(
+        mintURL _: String,
+        outputs: [CashuBlindedMessage]
+    ) async throws -> [(CashuBlindedMessage, CashuBlindSignature)] {
+        if isOffline { throw CashuMintError.torUnavailable }
+        return lock.withLock {
+            outputs.compactMap { issuedSignaturesByB[$0.B_.lowercased()] }
+        }
     }
 }
 
@@ -219,6 +240,46 @@ struct CashuWalletTests {
         #expect(store.spendableBalance(unit: "sat") == 0)
         #expect(store.transactions.isEmpty)
         #expect(store.proofs.isEmpty)
+    }
+
+    @Test @MainActor func swapResponseDropRecoversFundsViaNUT09Restore() async throws {
+        let mint = try MockCashuMint()
+        let mintURL = "https://mint.example.com"
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-restore-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keychain = PreviewKeychainManager()
+        let fileStore = AppSupportFileStore(
+            fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+
+        let incoming = CashuToken(
+            mintURL: mintURL,
+            unit: "sat",
+            memo: "crash test",
+            proofs: [try mint.mintProof(amount: 64), try mint.mintProof(amount: 32)]
+        )
+        let encoded = try CashuProtocol.encodeV4Token(incoming)
+
+        // Simulate mint executing swap (spending inputs) and response getting lost (502 / disconnect)
+        mint.dropNextSwapResponse = true
+        let result = try await store.claimToken(encoded, fromPeer: "Alice", attemptOnlineSwap: true)
+        #expect(result == .savedOfflinePendingSwap(amount: 96, unit: "sat", mintHost: "mint.example.com", dleqVerified: false))
+        #expect(store.pendingSwaps.count == 1)
+        #expect(store.spendableBalance(unit: "sat") == 0)
+
+        // Simulate app restart by loading a brand-new store from the persisted encrypted wallet file
+        let restartedStore = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+        #expect(restartedStore.pendingSwaps.count == 1)
+
+        // Sync recovers the full 96 sat via NUT-09 /v1/restore without losing funds
+        await restartedStore.syncPendingWithMints()
+        #expect(restartedStore.pendingSwaps.isEmpty)
+        #expect(restartedStore.spendableBalance(unit: "sat") == 96)
     }
 
     @Test func onionMintURLAllowedOnlyWhenTorEnabled() {

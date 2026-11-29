@@ -14,7 +14,6 @@ struct AppInfoView: View {
     @ObservedObject private var bridgeService = BridgeService.shared
     @ObservedObject private var pushWakeupService = PushWakeupService.shared
     @ObservedObject private var cashuWallet = CashuWalletStore.shared
-    @ObservedObject private var deviceLinking = DeviceLinkingService.shared
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
     /// hides the topology row entirely.

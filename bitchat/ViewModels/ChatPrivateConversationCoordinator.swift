@@ -410,7 +410,6 @@ final class ChatPrivateConversationCoordinator {
         content: String,
         senderPubkey: String,
         convKey: PeerID,
-        id: NostrIdentity,
         messageTimestamp: Date,
         isSelfCopy: Bool
     ) {

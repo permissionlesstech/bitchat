@@ -123,6 +123,7 @@
 			membershipExceptions = (
 				Nostr/Bech32.swift,
 				Nostr/NIP44v2.swift,
+				Nostr/XChaCha20Poly1305Compat.swift,
 			);
 			target = F1A2B3C40000000000000001 /* bitchatNotificationServiceExtension */;
 		};

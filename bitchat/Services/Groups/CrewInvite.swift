@@ -39,18 +39,6 @@ struct CrewInvite: Equatable, Sendable {
     /// 64-byte BIP-340 Schnorr signature by `inviterNostrNpub` over the binding digest.
     let bindingSignature: Data
 
-    var inviterFingerprint: String {
-        inviterNoisePublicKey.sha256Fingerprint()
-    }
-
-    var inviterFriendInvite: FriendInvite? {
-        // Reuses the verified key bundle as a contact record for the inviter.
-        // Note: FriendInvite has its own binding domain, so callers that want a
-        // contact directly should use the verified `inviterNoisePublicKey`,
-        // `inviterSigningPublicKey`, and `inviterNostrNpub` fields.
-        nil
-    }
-
     static func bindingDigest(
         groupID: Data,
         groupName: String,

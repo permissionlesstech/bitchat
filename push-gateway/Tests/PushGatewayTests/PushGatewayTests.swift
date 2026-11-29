@@ -111,6 +111,28 @@ struct PushGatewayTests {
                 expectedPath: "/v1/register"
             )
         }
+
+        // Extreme Int.min / Int.max timestamps reject cleanly without integer overflow trap
+        for extreme in [Int.min, Int.max] {
+            let extremeEvent: [String: Any] = [
+                "id": String(repeating: "0", count: 64),
+                "pubkey": expectedPubkey,
+                "created_at": extreme,
+                "kind": 27235,
+                "tags": [["u", "https://push.bitchat.free/v1/register"], ["method", "POST"]],
+                "content": "",
+                "sig": String(repeating: "0", count: 128)
+            ]
+            let raw = try JSONSerialization.data(withJSONObject: extremeEvent)
+            let extremeHeader = "Nostr " + raw.base64EncodedString()
+            #expect(throws: NIP98Error.expiredTimestamp) {
+                _ = try NIP98Verifier.verify(
+                    authorizationHeader: extremeHeader,
+                    expectedMethod: "POST",
+                    expectedPath: "/v1/register"
+                )
+            }
+        }
     }
 
     @Test func routerRegisterTestPushAndRelayDispatch() async throws {

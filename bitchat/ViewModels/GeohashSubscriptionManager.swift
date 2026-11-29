@@ -431,4 +431,14 @@ final class GeohashSubscriptionManager {
         guard !relayManager.hasRegisteredSubscription(id: "chat-messages") else { return }
         setupNostrMessageHandling()
     }
+
+    /// Replaces the account DM / group gift-wrap subscription against the current
+    /// Nostr identity (e.g. after restoring a backup or completing device linking).
+    @MainActor
+    func replaceNostrMessageHandlingSubscription() {
+        guard let context else { return }
+        let relayManager = context.nostrRelayManager ?? NostrRelayManager.shared
+        relayManager.unsubscribe(id: "chat-messages")
+        setupNostrMessageHandling()
+    }
 }

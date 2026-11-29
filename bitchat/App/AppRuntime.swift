@@ -328,6 +328,7 @@ final class AppRuntime: ObservableObject {
     }
     #endif
 
+    #if os(iOS)
     /// Executes a privacy-preserving silent push wake-up fetch: briefly wakes
     /// Nostr DM relays, lets inbound kind-1059 envelopes decrypt & post local
     /// notifications, flushes encrypted history, and disconnects cleanly.
@@ -347,7 +348,6 @@ final class AppRuntime: ObservableObject {
         }
     }
 
-    #if os(iOS)
     func handleBackgroundRefreshTask(_ task: BGAppRefreshTask) async {
         scheduleBackgroundRefreshIfNeeded()
         let outcome = await handleSilentPushWakeup(userInfo: [:])

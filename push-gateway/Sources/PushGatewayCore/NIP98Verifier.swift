@@ -77,7 +77,8 @@ public enum NIP98Verifier {
         }
 
         let nowSec = Int(now.timeIntervalSince1970)
-        guard abs(nowSec - createdAt) <= maxClockSkewSeconds else {
+        guard createdAt >= nowSec - maxClockSkewSeconds,
+              createdAt <= nowSec + maxClockSkewSeconds else {
             throw NIP98Error.expiredTimestamp
         }
 

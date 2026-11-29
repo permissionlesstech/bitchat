@@ -57,6 +57,13 @@ protocol CashuMintClientProtocol: Sendable {
     func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String]
     func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature]
     func checkStates(mintURL: String, ys: [String]) async throws -> [String: CashuProofState]
+    func restore(mintURL: String, outputs: [CashuBlindedMessage]) async throws -> [(CashuBlindedMessage, CashuBlindSignature)]
+}
+
+extension CashuMintClientProtocol {
+    func restore(mintURL: String, outputs: [CashuBlindedMessage]) async throws -> [(CashuBlindedMessage, CashuBlindSignature)] {
+        []
+    }
 }
 
 final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
@@ -198,6 +205,28 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
             result[entry.Y.lowercased()] = entry.state
         }
         return result
+    }
+
+    /// NUT-09 (`POST /v1/restore`): recovers blinded signatures for previously submitted
+    /// swap outputs after a lost response or mid-swap crash.
+    func restore(
+        mintURL: String,
+        outputs: [CashuBlindedMessage]
+    ) async throws -> [(CashuBlindedMessage, CashuBlindSignature)] {
+        struct RestoreRequest: Encodable {
+            let outputs: [CashuBlindedMessage]
+        }
+        struct RestoreResponse: Decodable {
+            let outputs: [CashuBlindedMessage]
+            let signatures: [CashuBlindSignature]
+        }
+        let body = try JSONEncoder().encode(RestoreRequest(outputs: outputs))
+        let data = try await send(mintURL: mintURL, path: "/v1/restore", method: "POST", body: body)
+        guard let decoded = try? JSONDecoder().decode(RestoreResponse.self, from: data),
+              decoded.outputs.count == decoded.signatures.count else {
+            throw CashuMintError.invalidResponse
+        }
+        return Array(zip(decoded.outputs, decoded.signatures))
     }
 
     // MARK: - Private HTTP Pipeline
