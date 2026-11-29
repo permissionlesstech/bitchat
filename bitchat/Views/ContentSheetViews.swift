@@ -39,7 +39,7 @@ struct ContentPeopleSheetView: View {
     @Binding var windowCountPrivate: [PeerID: Int]
     @Binding var isAtBottomPrivate: Bool
     var isTextFieldFocused: FocusState<Bool>.Binding
-    @ObservedObject var voiceRecordingVM: VoiceRecordingViewModel
+    var voiceRecordingVM: VoiceRecordingViewModel
     @State private var showVerifySheet = false
     @State private var showWalkieTalkieSheet = false
     @ThemedPalette private var palette
@@ -415,7 +415,7 @@ private struct ContentPrivateChatSheetView: View {
     @Binding var windowCountPrivate: [PeerID: Int]
     @Binding var isAtBottomPrivate: Bool
     var isTextFieldFocused: FocusState<Bool>.Binding
-    @ObservedObject var voiceRecordingVM: VoiceRecordingViewModel
+    var voiceRecordingVM: VoiceRecordingViewModel
     @Binding var showWalkieTalkieSheet: Bool
     @ThemedPalette private var palette
     @State private var showGroupInfoSheet = false

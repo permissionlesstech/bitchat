@@ -9,6 +9,7 @@
 import BitFoundation
 import BitLogger
 import Foundation
+import Observation
 
 /// Destination captured when a voice-note hold begins so leaving or switching
 /// chats while the recording finalizes can never re-route a private voice note
@@ -18,8 +19,9 @@ enum VoiceNoteTarget: Equatable {
     case privateChat(PeerID)
 }
 
+@Observable
 @MainActor
-final class VoiceRecordingViewModel: ObservableObject {
+final class VoiceRecordingViewModel {
     enum State: Equatable {
         case idle
         case requestingPermission
@@ -64,29 +66,29 @@ final class VoiceRecordingViewModel: ObservableObject {
         }
     }
 
-    @Published private(set) var state = State.idle
+    private(set) var state = State.idle
     /// True while the active session streams audio live (push-to-talk); the
     /// composer switches its recording HUD to the LIVE treatment.
-    @Published private(set) var isLiveStreaming = false
+    private(set) var isLiveStreaming = false
     /// Live normalized microphone level (`0...1`) while transmitting, used by
     /// the walkie-talkie deck's pulsing halo ring.
-    @Published private(set) var audioLevel: Float = 0
+    private(set) var audioLevel: Float = 0
     /// True when the user slid up in the walkie-talkie deck to latch hands-free.
-    @Published private(set) var isLockedRecording = false
+    private(set) var isLockedRecording = false
     /// Brief non-modal hint shown above the composer on a quick tap (e.g., "Hold to talk").
-    @Published private(set) var briefHint: String? = nil
+    private(set) var briefHint: String? = nil
 
     /// Supplies the capture backend per press. `ChatViewModel` swaps in a
     /// live push-to-talk session when the current DM peer can hear it now.
-    var sessionProvider: () -> VoiceCaptureSession = { VoiceNoteCaptureSession() }
-    private var activeSession: VoiceCaptureSession?
+    @ObservationIgnored var sessionProvider: () -> VoiceCaptureSession = { VoiceNoteCaptureSession() }
+    @ObservationIgnored private var activeSession: VoiceCaptureSession?
     /// Conversation captured at hold-start for the active recording.
-    private var capturedTarget: VoiceNoteTarget?
+    @ObservationIgnored private var capturedTarget: VoiceNoteTarget?
     /// Monotonic press identity. A slow permission/start/finalize task from an
     /// older hold may still deliver its file, but it must never mutate the UI
     /// state of a newer hold.
-    private var holdGeneration: UInt64 = 0
-    private var hintDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var holdGeneration: UInt64 = 0
+    @ObservationIgnored private var hintDismissTask: Task<Void, Never>?
 
     func formattedDuration(for date: Date) -> String {
         let clamped = max(0, state.duration(for: date))

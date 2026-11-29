@@ -102,26 +102,16 @@ private extension GeoRelayDirectoryDependencies {
             },
             readData: { try? Data(contentsOf: $0) },
             writeData: { data, url in
-                try data.write(to: url, options: .atomic)
+                DispatchQueue.global(qos: .utility).async {
+                    do {
+                        try data.write(to: url, options: .atomic)
+                    } catch {
+                        SecureLogger.warning("GeoRelayDirectory: background cache write failed: \(error)", category: .session)
+                    }
+                }
             },
             cacheURL: {
-                do {
-                    let base = try FileManager.default.url(
-                        for: .applicationSupportDirectory,
-                        in: .userDomainMask,
-                        appropriateFor: nil,
-                        create: true
-                    )
-                    let dir = base.appendingPathComponent("bitchat", isDirectory: true)
-                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    // v2 ignores caches populated from the old direct-upstream
-                    // trust path and subjects every load to strict validation.
-                    let legacyCache = dir.appendingPathComponent("georelays_cache.csv")
-                    try? FileManager.default.removeItem(at: legacyCache)
-                    return dir.appendingPathComponent("georelays_cache_v2.csv")
-                } catch {
-                    return nil
-                }
+                GeoRelayDirectory.resolvedLiveCacheURL
             },
             bundledCSVURLs: {
                 [
@@ -166,10 +156,57 @@ final class GeoRelayDirectory {
         }
     }
 
+    /// Lazily resolves the live cache directory once per process instead of
+    /// calling `FileManager.createDirectory` + legacy removal on `@MainActor`
+    /// every time `cacheURL()` is invoked.
+    fileprivate static let resolvedLiveCacheURL: URL? = {
+        do {
+            let base = try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            )
+            let dir = base.appendingPathComponent("bitchat", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            // v2 ignores caches populated from the old direct-upstream
+            // trust path and subjects every load to strict validation.
+            let legacyCache = dir.appendingPathComponent("georelays_cache.csv")
+            try? FileManager.default.removeItem(at: legacyCache)
+            return dir.appendingPathComponent("georelays_cache_v2.csv")
+        } catch {
+            return nil
+        }
+    }()
+
     struct Entry: Hashable, Sendable {
         let host: String
         let lat: Double
         let lon: Double
+        let latRad: Double
+        let cosLat: Double
+        let lonRad: Double
+
+        init(host: String, lat: Double, lon: Double) {
+            let rad = Double.pi / 180.0
+            self.host = host
+            self.lat = lat
+            self.lon = lon
+            let lr = lat * rad
+            self.latRad = lr
+            self.cosLat = cos(lr)
+            self.lonRad = lon * rad
+        }
+
+        static func == (lhs: Entry, rhs: Entry) -> Bool {
+            lhs.host == rhs.host && lhs.lat == rhs.lat && lhs.lon == rhs.lon
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(host)
+            hasher.combine(lat)
+            hasher.combine(lon)
+        }
     }
 
     private enum DetachedFetchOutcome: Sendable {
@@ -302,22 +339,46 @@ final class GeoRelayDirectory {
 
         let rad = Double.pi / 180.0
         let lat1Rad = lat * rad
+        let lon1Rad = lon * rad
         let cosLat1 = cos(lat1Rad)
+        let targetCount = min(count, entries.count)
 
-        // Haversine distance is strictly monotonic in `a`, so ranking by `a`
-        // preserves exact order while avoiding `sqrt` + `atan2` for every relay.
-        return entries
-            .map { entry -> (entry: Entry, score: Double) in
-                let dLat = (entry.lat - lat) * rad * 0.5
-                let dLon = (entry.lon - lon) * rad * 0.5
-                let sinDLat = sin(dLat)
-                let sinDLon = sin(dLon)
-                let score = sinDLat * sinDLat + cosLat1 * cos(entry.lat * rad) * sinDLon * sinDLon
-                return (entry: entry, score: score)
+        // O(N * K) top-K selection using precomputed trig terms on each Entry
+        // avoids allocating an N-element tuple array and O(N log N) full sort.
+        // Ties break by host so publishers and subscribers always agree.
+        var top: [(host: String, score: Double)] = []
+        top.reserveCapacity(targetCount + 1)
+
+        for entry in entries {
+            let dLat = (entry.latRad - lat1Rad) * 0.5
+            let dLon = (entry.lonRad - lon1Rad) * 0.5
+            let sinDLat = sin(dLat)
+            let sinDLon = sin(dLon)
+            let score = sinDLat * sinDLat + cosLat1 * entry.cosLat * sinDLon * sinDLon
+
+            if top.count == targetCount {
+                let worst = top[targetCount - 1]
+                if score > worst.score || (score == worst.score && entry.host >= worst.host) {
+                    continue
+                }
             }
-            .sorted { ($0.score, $0.entry.host) < ($1.score, $1.entry.host) }
-            .prefix(count)
-            .map { "wss://\($0.entry.host)" }
+
+            var insertAt = top.count
+            while insertAt > 0 {
+                let prev = top[insertAt - 1]
+                if score < prev.score || (score == prev.score && entry.host < prev.host) {
+                    insertAt -= 1
+                } else {
+                    break
+                }
+            }
+            top.insert((host: entry.host, score: score), at: insertAt)
+            if top.count > targetCount {
+                top.removeLast()
+            }
+        }
+
+        return top.map { "wss://\($0.host)" }
     }
 
     // MARK: - Remote Fetch

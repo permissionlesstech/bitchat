@@ -228,9 +228,8 @@ struct ContentView: View {
     @Environment(SharedContentImportModel.self) private var sharedContentImportModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
 
-    @StateObject private var voiceRecordingVM = VoiceRecordingViewModel()
-    @StateObject private var draftHost = ComposerDraftHost()
-    private var draftModel: ComposerDraftModel { draftHost.model }
+    @State private var voiceRecordingVM = VoiceRecordingViewModel()
+    @State private var draftModel = ComposerDraftModel()
     @FocusState private var isTextFieldFocused: Bool
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.appTheme) private var appTheme
@@ -366,9 +365,8 @@ struct ContentView: View {
         @Bindable var chrome = appChromeModel
         tabRootView
             .environment(\.composerDraftModel, draftModel)
-            .onAppear { [appEnvironmentModels, voiceRecordingVM, draftHost] in
+            .onAppear { [appEnvironmentModels, voiceRecordingVM, draftModel] in
                 let uiModel = appEnvironmentModels.require("ContentView.onAppear")?.conversationUIModel
-                let draftModel = draftHost.model
                 uiModel?.setCurrentColorScheme(colorScheme)
                 uiModel?.setCurrentTheme(appTheme)
                 voiceRecordingVM.sessionProvider = { [weak uiModel] in
@@ -398,7 +396,7 @@ struct ContentView: View {
                     // persisted drafts — otherwise the next inactive/background
                     // transition would write the pre-wipe draft back.
                     draftModel?.resetForPanic()
-                }, id: draftHost.id)
+                }, id: draftModel.id)
                 #if os(macOS)
                 DispatchQueue.main.async {
                     isTextFieldFocused = true
@@ -668,7 +666,7 @@ struct ContentView: View {
         .onDisappear {
             draftModel.cancelAutocompleteDebounce()
             appEnvironmentModels?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
-            appChromeModel.setPanicPreparation(nil, id: draftHost.id)
+            appChromeModel.setPanicPreparation(nil, id: draftModel.id)
         }
         // Hosted at the root so Stealth Mode triple-tap panic wipe works from
         // every root tab (Chats, Nearby, Places, Settings).

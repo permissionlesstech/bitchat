@@ -229,13 +229,54 @@ private struct MessageListContentView: View {
     @State private var quoteHighlightTask: Task<Void, Never>?
     @State private var readReceiptRetryTask: Task<Void, Never>?
 
+    /// Memoizes O(M) reaction aggregation across renders that only change
+    /// unrelated UI state (scroll position, keyboard insets, action menus).
+    private final class ReactionSummaryCache {
+        private struct Key: Equatable {
+            let contextKey: String
+            let count: Int
+            let firstID: String?
+            let lastID: String?
+            let lastContentCount: Int
+        }
+
+        private var lastKey: Key?
+        private var cached: MessageInteractionCodec.ReactionSummary?
+
+        func summary(
+            contextKey: String,
+            messages: [BitchatMessage],
+            isCurrentUser: (BitchatMessage) -> Bool
+        ) -> MessageInteractionCodec.ReactionSummary {
+            let key = Key(
+                contextKey: contextKey,
+                count: messages.count,
+                firstID: messages.first?.id,
+                lastID: messages.last?.id,
+                lastContentCount: messages.last?.content.utf8.count ?? 0
+            )
+            if lastKey == key, let cached {
+                return cached
+            }
+            let computed = MessageInteractionCodec.aggregateReactions(
+                in: messages,
+                isCurrentUser: isCurrentUser
+            )
+            lastKey = key
+            cached = computed
+            return computed
+        }
+    }
+
+    @State private var reactionCache = ReactionSummaryCache()
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
     var body: some View {
         let currentWindowCount = liveWindowCount(privatePeer)
-        let reactionSummary = MessageInteractionCodec.aggregateReactions(
-            in: messages,
+        let reactionSummary = reactionCache.summary(
+            contextKey: contextKey,
+            messages: messages,
             isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
         )
         let activeHighlightID = highlightedMessageID ?? quoteHighlightMessageID

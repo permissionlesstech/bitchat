@@ -86,8 +86,9 @@ struct ContactDetailSheet: View {
                         activeTimer: activeTimer
                     )
 
-                    if !sharedImageURLs.isEmpty {
-                        sharedMediaCard(urls: sharedImageURLs)
+                    let sharedURLs = sharedImageURLs
+                    if !sharedURLs.isEmpty {
+                        sharedMediaCard(urls: sharedURLs)
                     }
 
                     if !sharedGroups.isEmpty {

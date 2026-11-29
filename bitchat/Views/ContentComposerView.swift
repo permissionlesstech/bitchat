@@ -17,9 +17,9 @@ struct ContentComposerView: View {
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
-    @ObservedObject var draftModel: ComposerDraftModel
+    @Bindable var draftModel: ComposerDraftModel
     var isTextFieldFocused: FocusState<Bool>.Binding
-    @ObservedObject var voiceRecordingVM: VoiceRecordingViewModel
+    var voiceRecordingVM: VoiceRecordingViewModel
 
     let onSendMessage: () -> Void
     @Binding var mediaPickerMode: MediaPickerMode?

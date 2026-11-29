@@ -375,24 +375,33 @@ private struct PlaceFeedContent: View {
     }
 
     private var scrollList: some View {
-        ScrollView {
+        let items = visibleItems
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 filterBar
                 statusRows
 
-                if visibleItems.isEmpty {
+                if items.isEmpty {
                     if showEmptyState {
                         emptyStateCard
                     }
                 } else {
-                    ForEach(visibleItems) { item in
+                    ForEach(items) { item in
                         let own = isOwn(item)
                         let authorHex = item.nostrNote?.pubkey
+                        let resolvedAuthor = item.nostrNote.map {
+                            profileStore.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
+                        } ?? item.author
+                        let resolvedNip05 = authorHex.flatMap { profileStore.profile(for: $0)?.nip05 }
+                        let resolvedTrust = authorHex.map { LocalWebOfTrustService.shared.trust(forNostrPubkey: $0) } ?? .none
                         PlaceFeedPostCard(
                             item: item,
                             isOwn: own,
                             replyCount: item.nostrNote.map { manager.replyCount(forRootID: $0.id) } ?? 0,
                             reactions: item.nostrNote.map { manager.reactions(forNoteID: $0.id) } ?? [],
+                            authorDisplayName: resolvedAuthor,
+                            authorNip05: resolvedNip05,
+                            authorTrust: resolvedTrust,
                             isFollowingAuthor: authorHex.map { followsStore.isFollowing($0) } ?? false,
                             onToggleFollow: (!own && authorHex != nil) ? {
                                 guard let hex = authorHex else { return }
@@ -894,6 +903,9 @@ struct PlaceFeedPostCard: View {
     let isOwn: Bool
     let replyCount: Int
     let reactions: [AggregatedReaction]
+    var authorDisplayName: String? = nil
+    var authorNip05: String? = nil
+    var authorTrust: FeedAuthorTrust? = nil
     var placeBadgeLabel: String? = nil
     var isFollowingAuthor: Bool = false
     var onTapPlace: (() -> Void)? = nil
@@ -903,20 +915,25 @@ struct PlaceFeedPostCard: View {
     let onToggleReaction: (String) -> Void
     let onDelete: () -> Void
 
-    @ObservedObject private var profileStore = NostrProfileStore.shared
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
 
     private var resolvedAuthorName: String {
+        if let authorDisplayName {
+            return authorDisplayName
+        }
         if let note = item.nostrNote {
-            return profileStore.displayName(for: note.pubkey, fallbackNickname: note.nickname)
+            return NostrProfileStore.shared.displayName(for: note.pubkey, fallbackNickname: note.nickname)
         }
         return item.author
     }
 
     private var resolvedNip05: String? {
+        if let authorNip05 {
+            return authorNip05
+        }
         guard let note = item.nostrNote else { return nil }
-        return profileStore.profile(for: note.pubkey)?.nip05
+        return NostrProfileStore.shared.profile(for: note.pubkey)?.nip05
     }
 
     private var authorColor: Color {
@@ -1083,14 +1100,17 @@ struct PlaceFeedPostCard: View {
         }
     }
 
-    private var authorTrust: FeedAuthorTrust {
+    private var resolvedAuthorTrust: FeedAuthorTrust {
+        if let authorTrust {
+            return authorTrust
+        }
         guard let pubkey = item.nostrNote?.pubkey else { return .none }
         return LocalWebOfTrustService.shared.trust(forNostrPubkey: pubkey)
     }
 
     @ViewBuilder
     private var metadataBadges: some View {
-        let trust = authorTrust
+        let trust = resolvedAuthorTrust
         let hasExpiry = item.expiresAt.map { $0 > Date() } ?? false
         let showBadges = item.isUrgent || trust.isTrusted || item.isTeleported || item.powDifficulty >= NostrProtocol.verifiedPoWThresholdBits || item.isBoardPost || hasExpiry
         if showBadges {

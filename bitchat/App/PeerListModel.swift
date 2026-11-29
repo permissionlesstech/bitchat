@@ -458,14 +458,40 @@ final class PeerListModel {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return inboxRows }
 
+        var directByPeerID: [PeerID: [Conversation]]?
+        var directByFingerprint: [String: [Conversation]]?
+
+        func ensureDirectIndexes() {
+            guard directByPeerID == nil else { return }
+            var byPeer: [PeerID: [Conversation]] = [:]
+            var byFP: [String: [Conversation]] = [:]
+            for (id, conversation) in conversations.conversationsByID {
+                guard case .direct(let handle) = id, !conversation.messages.isEmpty else { continue }
+                let peerID = handle.routingPeerID
+                byPeer[peerID, default: []].append(conversation)
+                if !peerID.isGroup, let fp = chatViewModel.getFingerprint(for: peerID) {
+                    byFP[fp, default: []].append(conversation)
+                }
+            }
+            directByPeerID = byPeer
+            directByFingerprint = byFP
+        }
+
         var results: [InboxChatRow] = []
+        results.reserveCapacity(inboxRows.count)
         for row in inboxRows {
             if row.displayName.localizedCaseInsensitiveContains(trimmed)
                 || row.subtitle.localizedCaseInsensitiveContains(trimmed) {
                 results.append(row)
                 continue
             }
-            if let snippet = latestMatchingMessageSnippet(for: row, query: trimmed) {
+            ensureDirectIndexes()
+            if let snippet = latestMatchingMessageSnippet(
+                for: row,
+                query: trimmed,
+                directByPeerID: directByPeerID ?? [:],
+                directByFingerprint: directByFingerprint ?? [:]
+            ) {
                 results.append(
                     InboxChatRow(
                         peerID: row.peerID,
@@ -488,28 +514,31 @@ final class PeerListModel {
         return results
     }
 
-    private func latestMatchingMessageSnippet(for row: InboxChatRow, query: String) -> String? {
-        var bestMessage: BitchatMessage?
-        let targetFingerprint = row.isGroup
-            ? nil
-            : (chatViewModel.getFingerprint(for: row.peerID) ?? (row.pinKey != row.peerID.id ? row.pinKey : nil))
-
-        for (id, conversation) in conversations.conversationsByID {
-            guard case .direct(let handle) = id else { continue }
-            let candidate = handle.routingPeerID
-            let matchesConversation: Bool
-            if row.isGroup {
-                matchesConversation = (candidate == row.peerID)
-            } else if candidate == row.peerID {
-                matchesConversation = true
-            } else if let targetFingerprint,
-                      chatViewModel.getFingerprint(for: candidate) == targetFingerprint {
-                matchesConversation = true
-            } else {
-                matchesConversation = false
+    private func latestMatchingMessageSnippet(
+        for row: InboxChatRow,
+        query: String,
+        directByPeerID: [PeerID: [Conversation]],
+        directByFingerprint: [String: [Conversation]]
+    ) -> String? {
+        var candidates: [Conversation] = []
+        if row.isGroup {
+            candidates = directByPeerID[row.peerID] ?? []
+        } else {
+            if let direct = directByPeerID[row.peerID] {
+                candidates.append(contentsOf: direct)
             }
-            guard matchesConversation else { continue }
+            let targetFingerprint = chatViewModel.getFingerprint(for: row.peerID)
+                ?? (row.pinKey != row.peerID.id ? row.pinKey : nil)
+            if let targetFingerprint, let byFP = directByFingerprint[targetFingerprint] {
+                for conversation in byFP where !candidates.contains(where: { $0 === conversation }) {
+                    candidates.append(conversation)
+                }
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
 
+        var bestMessage: BitchatMessage?
+        for conversation in candidates {
             if let hit = conversation.messages.last(where: { message in
                 guard message.sender != "system",
                       MessageInteractionCodec.parseReaction(from: message.content) == nil else {
@@ -688,6 +717,11 @@ final class PeerListModel {
     }
 
     private func refresh(sections: RefreshSections) {
+        let unreadPeerIDs = conversations.unreadDirectRoutingPeerIDs()
+        let groupNostrShortIDs: Set<String> = (sections.contains(.mesh) || sections.contains(.inbox))
+            ? chatViewModel.groupNostrShortPeerIDs()
+            : []
+
         let nextMeshRows: [MeshPeerRow]
         if sections.contains(.mesh) {
             let myPeerID = chatViewModel.meshService.myPeerID
@@ -704,13 +738,13 @@ final class PeerListModel {
                     peerID: peer.peerID,
                     displayName: isMe ? chatViewModel.nickname : peer.displayName,
                     isMe: isMe,
-                    hasUnread: chatViewModel.hasUnreadMessages(for: peer.peerID),
+                    hasUnread: chatViewModel.hasUnreadMessages(for: peer.peerID, unreadPeerIDs: unreadPeerIDs),
                     isBlocked: !isMe && chatViewModel.isPeerBlocked(peer.peerID),
                     isFavorite: peer.favoriteStatus?.isFavorite ?? false,
                     isConnected: peer.isConnected,
                     isReachable: peer.isReachable,
                     isNostrAvailable: peer.connectionState == .nostrAvailable
-                        || (!isMe && chatViewModel.hasDirectNostrRoute(for: peer.peerID)),
+                        || (!isMe && chatViewModel.hasDirectNostrRoute(for: peer.peerID, precomputedGroupShortIDs: groupNostrShortIDs)),
                     encryptionStatus: chatViewModel.getEncryptionStatus(for: peer.peerID),
                     showsVerifiedBadgeWhenOffline: verifiedBadge,
                     showsVouchedBadge: vouchedBadge
@@ -749,7 +783,7 @@ final class PeerListModel {
 
         let nextGroupRows: [GroupChatRow]
         if sections.contains(.groups) {
-            let built = buildGroupRows()
+            let built = buildGroupRows(unreadPeerIDs: unreadPeerIDs)
             if self.groupRows != built { self.groupRows = built }
             nextGroupRows = built
         } else {
@@ -757,12 +791,21 @@ final class PeerListModel {
         }
 
         if sections.contains(.recent) {
-            let built = buildRecentChatRows(meshRows: nextMeshRows, geohashPeople: nextGeohashPeople)
+            let built = buildRecentChatRows(
+                meshRows: nextMeshRows,
+                geohashPeople: nextGeohashPeople,
+                unreadPeerIDs: unreadPeerIDs
+            )
             if self.recentChatRows != built { self.recentChatRows = built }
         }
 
         if sections.contains(.inbox) {
-            let built = buildInboxRows(meshRows: nextMeshRows, groupRows: nextGroupRows)
+            let built = buildInboxRows(
+                meshRows: nextMeshRows,
+                groupRows: nextGroupRows,
+                unreadPeerIDs: unreadPeerIDs,
+                groupNostrShortIDs: groupNostrShortIDs
+            )
             if self.inboxRows != built { self.inboxRows = built }
         }
     }
@@ -779,7 +822,12 @@ final class PeerListModel {
         return fingerprint
     }
 
-    private func buildInboxRows(meshRows: [MeshPeerRow], groupRows: [GroupChatRow]) -> [InboxChatRow] {
+    private func buildInboxRows(
+        meshRows: [MeshPeerRow],
+        groupRows: [GroupChatRow],
+        unreadPeerIDs: Set<PeerID>,
+        groupNostrShortIDs: Set<String>
+    ) -> [InboxChatRow] {
         var rowsByKey: [String: InboxChatRow] = [:]
         let pinnedKeys = InboxPinnedChats.pinnedKeys()
         let mutedKeys = InboxMutedChats.mutedKeys()
@@ -924,7 +972,7 @@ final class PeerListModel {
                 displayName: meshRow?.displayName ?? rel.peerNickname,
                 subtitle: lastMsg.map { MessageInteractionCodec.formattedPreview(for: $0.content) } ?? fallbackSubtitle,
                 lastActivity: lastMsg?.timestamp ?? rel.lastUpdated,
-                hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID),
+                hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID, unreadPeerIDs: unreadPeerIDs),
                 isPinned: pinnedKeys.contains(fingerprint),
                 isMuted: mutedKeys.contains(fingerprint),
                 isGroup: false,
@@ -984,7 +1032,7 @@ final class PeerListModel {
                 displayName: meshRow?.displayName ?? route.peerNickname,
                 subtitle: lastMsg.map { MessageInteractionCodec.formattedPreview(for: $0.content) } ?? fallbackSubtitle,
                 lastActivity: lastMsg?.timestamp ?? route.updatedAt,
-                hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID),
+                hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID, unreadPeerIDs: unreadPeerIDs),
                 isPinned: pinnedKeys.contains(fingerprint),
                 isMuted: mutedKeys.contains(fingerprint),
                 isGroup: false,
@@ -1011,7 +1059,7 @@ final class PeerListModel {
             let reachability: InboxChatRow.Reachability = {
                 if meshRow?.isConnected == true { return .meshConnected }
                 if meshRow?.isReachable == true { return .meshReachable }
-                if peerID.isGeoDM || chatViewModel.hasDirectNostrRoute(for: peerID) { return .nostr }
+                if peerID.isGeoDM || chatViewModel.hasDirectNostrRoute(for: peerID, precomputedGroupShortIDs: groupNostrShortIDs) { return .nostr }
                 return .offline
             }()
             rowsByKey[key] = InboxChatRow(
@@ -1020,7 +1068,7 @@ final class PeerListModel {
                 displayName: meshRow?.displayName ?? displayName(for: peerID),
                 subtitle: MessageInteractionCodec.formattedPreview(for: lastMsg.content),
                 lastActivity: lastMsg.timestamp,
-                hasUnread: chatViewModel.hasUnreadMessages(for: peerID),
+                hasUnread: chatViewModel.hasUnreadMessages(for: peerID, unreadPeerIDs: unreadPeerIDs),
                 isPinned: pinnedKeys.contains(key),
                 isMuted: mutedKeys.contains(key),
                 isGroup: false,
@@ -1048,7 +1096,8 @@ final class PeerListModel {
     /// private-chat coordinators consolidate on open.
     private func buildRecentChatRows(
         meshRows: [MeshPeerRow],
-        geohashPeople: [GeohashPersonRow]
+        geohashPeople: [GeohashPersonRow],
+        unreadPeerIDs: Set<PeerID>
     ) -> [RecentChatRow] {
         // A conversation can be keyed by the stable Noise peer ID while the
         // roster lists the ephemeral one — compare fingerprints too.
@@ -1098,7 +1147,7 @@ final class PeerListModel {
                 RecentChatRow(
                     peerID: candidate.peerID,
                     displayName: displayName(for: candidate.peerID),
-                    hasUnread: chatViewModel.hasUnreadMessages(for: candidate.peerID),
+                    hasUnread: chatViewModel.hasUnreadMessages(for: candidate.peerID, unreadPeerIDs: unreadPeerIDs),
                     lastActivity: candidate.lastActivity
                 )
             }
@@ -1129,7 +1178,7 @@ final class PeerListModel {
         }
     }
 
-    private func buildGroupRows() -> [GroupChatRow] {
+    private func buildGroupRows(unreadPeerIDs: Set<PeerID>) -> [GroupChatRow] {
         let myFingerprint = chatViewModel.meshService.noiseIdentityFingerprint()
         return chatViewModel.groupStore.groups.map { group in
             GroupChatRow(
@@ -1137,7 +1186,7 @@ final class PeerListModel {
                 name: group.name,
                 memberCount: group.members.count,
                 isCreator: group.creatorFingerprint == myFingerprint,
-                hasUnread: chatViewModel.hasUnreadMessages(for: group.peerID)
+                hasUnread: chatViewModel.hasUnreadMessages(for: group.peerID, unreadPeerIDs: unreadPeerIDs)
             )
         }
     }
@@ -1164,7 +1213,7 @@ final class PeerListModel {
 
     private func currentGeohashIdentityHex() -> String? {
         guard case .location(let channel) = locationChannelsModel.selectedChannel,
-              let identity = try? chatViewModel.idBridge.deriveIdentity(forGeohash: channel.geohash) else {
+              let identity = chatViewModel.geohashIdentity(for: channel.geohash) else {
             return nil
         }
 

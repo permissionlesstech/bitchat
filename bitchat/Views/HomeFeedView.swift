@@ -163,11 +163,12 @@ struct HomeFeedView: View {
     }
 
     private var scrollList: some View {
-        ScrollView {
+        let items = visibleItems
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 scopeAndFilterBar
 
-                if feedManager.isLoadingFollowing && visibleItems.isEmpty {
+                if feedManager.isLoadingFollowing && items.isEmpty {
                     HStack(spacing: 10) {
                         ProgressView()
                         Text(String(localized: "location_notes.loading_notes"))
@@ -197,10 +198,10 @@ struct HomeFeedView: View {
                     }
                 }
 
-                if visibleItems.isEmpty {
+                if items.isEmpty {
                     emptyStateCard
                 } else {
-                    ForEach(visibleItems) { item in
+                    ForEach(items) { item in
                         let placeLabel = item.savedPlaceGeohash.map { gh -> String in
                             if let name = locationChannelsModel.bookmarkNames[gh]?.trimmedOrNilIfEmpty {
                                 return "\(name) · #\(gh)"
@@ -209,11 +210,17 @@ struct HomeFeedView: View {
                         }
                         let isOwn = feedManager.isOwn(item)
                         let authorHex = item.note.pubkey
+                        let resolvedAuthor = profileStore.displayName(for: authorHex, fallbackNickname: item.note.nickname)
+                        let resolvedNip05 = profileStore.profile(for: authorHex)?.nip05
+                        let resolvedTrust = LocalWebOfTrustService.shared.trust(forNostrPubkey: authorHex)
                         PlaceFeedPostCard(
                             item: item.noticeItem,
                             isOwn: isOwn,
                             replyCount: feedManager.replyCount(for: item),
                             reactions: feedManager.reactions(for: item),
+                            authorDisplayName: resolvedAuthor,
+                            authorNip05: resolvedNip05,
+                            authorTrust: resolvedTrust,
                             placeBadgeLabel: placeLabel,
                             isFollowingAuthor: followsStore.isFollowing(authorHex),
                             onTapPlace: item.savedPlaceGeohash.map { gh in

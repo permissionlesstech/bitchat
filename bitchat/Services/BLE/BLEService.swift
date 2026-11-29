@@ -2109,16 +2109,15 @@ final class BLEService: NSObject {
         // reassembler can advertise its own ceiling instead of relying on the
         // capability/type proxy above.
         if let transferId,
-           let recipientPeerID = PeerID(hexData: packetToSend.recipientID),
+           PeerID(hexData: packetToSend.recipientID) != nil,
            packetToSend.type == MessageType.fileTransfer.rawValue {
-            guard let plan = BLEOutboundFragmentPlanner.makePlan(
+            guard BLEOutboundFragmentPlanner.isPrivateMediaV1Compatible(
                 packet: packetToSend,
                 pad: padForBLE,
                 maxChunk: nil,
-                directedPeer: recipientPeerID,
                 defaultChunkSize: defaultFragmentSize,
                 bleMaxMTU: bleMaxMTU
-            ), BLEOutboundFragmentPlanner.isPrivateMediaV1Compatible(plan) else {
+            ) else {
                 SecureLogger.warning(
                     "Private media rejected: exceeds cross-platform 256-fragment limit",
                     category: .security
@@ -2477,21 +2476,21 @@ final class BLEService: NSObject {
             return false
         }
 
+        let resolvedMessageID: String?
         let ingressRecord: BLEIngressLinkRecord?
         let allIngressLinks: Set<BLEIngressLinkID>
         let allIngressPeers: Set<PeerID>
         if ingressLinks.isEmpty {
+            resolvedMessageID = precomputedMessageID
             ingressRecord = nil
             allIngressLinks = []
             allIngressPeers = []
-        } else if let precomputedMessageID {
-            ingressRecord = ingressLinks.record(forMessageID: precomputedMessageID)
-            allIngressLinks = ingressLinks.allLinks(forMessageID: precomputedMessageID)
-            allIngressPeers = ingressLinks.allPeerIDs(forMessageID: precomputedMessageID)
         } else {
-            ingressRecord = ingressLinks.record(for: packet)
-            allIngressLinks = ingressLinks.allLinks(for: packet)
-            allIngressPeers = ingressLinks.allPeerIDs(for: packet)
+            let messageID = precomputedMessageID ?? BLEIngressLinkRegistry.messageID(for: packet)
+            resolvedMessageID = messageID
+            ingressRecord = ingressLinks.record(forMessageID: messageID)
+            allIngressLinks = ingressLinks.allLinks(forMessageID: messageID)
+            allIngressPeers = ingressLinks.allPeerIDs(forMessageID: messageID)
         }
         var excludedPeerLinks = allIngressLinks
         for ingressPeer in allIngressPeers {
@@ -2530,7 +2529,7 @@ final class BLEService: NSObject {
             directAnnounceTTL: messageTTL,
             directedOnlyPeer: directedOnlyPeer,
             requireDirectPeerLink: requireDirectPeerLink || requireNoiseAuthenticatedPeerLink,
-            precomputedMessageID: precomputedMessageID
+            precomputedMessageID: resolvedMessageID
         )
 
         if let chunk = plan.fragmentChunkSize {
@@ -2553,7 +2552,7 @@ final class BLEService: NSObject {
             spoolDirectedPacket(
                 packet,
                 recipientPeerID: only,
-                precomputedMessageID: precomputedMessageID,
+                precomputedMessageID: resolvedMessageID,
                 enqueuedAt: spoolEnqueuedAt ?? Date(),
                 ingressPeerID: extraExcludedPeerID ?? ingressRecord?.peerID
             )

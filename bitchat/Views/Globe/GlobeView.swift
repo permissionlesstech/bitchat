@@ -35,6 +35,8 @@ struct GlobeActivityBeacon: Equatable, Sendable, Identifiable {
     let geohash: String
     let lat: Double
     let lon: Double
+    /// Precomputed sin/cos projection terms so 60fps Canvas draws skip trig per beacon.
+    let terms: GlobeMath.Terms
     /// Recent chat messages + feed notes observed in this cell.
     let activityCount: Int
     let isBookmarked: Bool
@@ -47,8 +49,17 @@ struct GlobeActivityBeacon: Equatable, Sendable, Identifiable {
         self.geohash = norm
         self.lat = center.lat
         self.lon = center.lon
+        self.terms = GlobeMath.Terms(lat: center.lat, lon: center.lon)
         self.activityCount = max(0, activityCount)
         self.isBookmarked = isBookmarked
+    }
+
+    static func == (lhs: GlobeActivityBeacon, rhs: GlobeActivityBeacon) -> Bool {
+        lhs.geohash == rhs.geohash
+            && lhs.lat == rhs.lat
+            && lhs.lon == rhs.lon
+            && lhs.activityCount == rhs.activityCount
+            && lhs.isBookmarked == rhs.isBookmarked
     }
 
     static func buildBeacons(
@@ -449,7 +460,7 @@ private struct GlobeRenderer {
     ) {
         guard !activityBeacons.isEmpty else { return }
         for beacon in activityBeacons {
-            let projected = projector.project(GlobeMath.Terms(lat: beacon.lat, lon: beacon.lon))
+            let projected = projector.project(beacon.terms)
             guard projected.cosC > 0.05 else { continue }
             let sx = cx + projected.x * r
             let sy = cy + projected.y * r

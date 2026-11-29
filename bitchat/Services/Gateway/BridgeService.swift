@@ -217,6 +217,7 @@ final class BridgeService: ObservableObject {
     /// dedup; this bounded reverse index is used only to replace bridge rows
     /// after the genuine radio packet has authenticated successfully.
     private var injectedRadioAliases: [String: String] = [:]
+    private var injectedEventIDsByRadioID: [String: Set<String>] = [:]
     private var injectedRadioAliasOrder: [String] = []
 
     /// Cells the rendezvous subscription covers (own + neighbor ring).
@@ -356,6 +357,7 @@ final class BridgeService: ObservableObject {
         receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         injectedRadioAliases.removeAll(keepingCapacity: false)
+        injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
         injectedRadioAliasOrder.removeAll(keepingCapacity: false)
         onEnabledChanged?(false)
     }
@@ -600,10 +602,9 @@ final class BridgeService: ObservableObject {
         guard !messageID.isEmpty else { return }
         observedRadioMessageIDs.insert(messageID)
 
-        let matching = injectedRadioAliases.filter { $0.value == messageID }
-        guard !matching.isEmpty else { return }
-        let eventIDs = Set(matching.keys)
-        for eventID in matching.keys {
+        guard let eventIDs = injectedEventIDsByRadioID.removeValue(forKey: messageID),
+              !eventIDs.isEmpty else { return }
+        for eventID in eventIDs {
             removeInjectedInbound?(eventID)
             injectedRadioAliases.removeValue(forKey: eventID)
         }
@@ -641,7 +642,7 @@ final class BridgeService: ObservableObject {
     private func handleUplinkDeposit(_ carrier: NostrCarrierPacket, from depositor: PeerID) {
         guard isEnabled else { return }
         // Cheap structural gates before any crypto, mirroring GatewayService.
-        guard let event = structurallyValidEvent(from: carrier) else {
+        guard let (event, _) = structurallyValidEvent(from: carrier) else {
             SecureLogger.debug("🌉 Bridge: rejected deposit from \(depositor.id.prefix(8))… (failed validation)", category: .security)
             return
         }
@@ -763,7 +764,7 @@ final class BridgeService: ObservableObject {
         // Reception is deliberately NOT gated on the toggle: it is passive
         // radio, and two phones side by side should not disagree about what
         // the channel said. Publishing/subscribing remain opt-in.
-        guard let event = structurallyValidEvent(from: carrier),
+        guard let (event, kind) = structurallyValidEvent(from: carrier),
               !relayEngine.publishedEventIDs.contains(event.id),
               !isOwnRendezvousEvent(event, cell: carrier.geohash),
               allowSignatureVerificationAttempt(),
@@ -777,7 +778,7 @@ final class BridgeService: ObservableObject {
         guard firstMeshArrival,
               receivedEventIDs.insert(event.id),
               allowInboundEvent(from: event.pubkey) else { return }
-        guard case .message(let message)? = classify(event, cell: carrier.geohash) else {
+        guard case .message(let message) = kind else {
             return
         }
         if inject(message) {
@@ -814,6 +815,7 @@ final class BridgeService: ObservableObject {
     ) {
         guard injectedRadioAliases[eventID] == nil else { return }
         injectedRadioAliases[eventID] = radioMessageID
+        injectedEventIDsByRadioID[radioMessageID, default: []].insert(eventID)
         injectedRadioAliasOrder.append(eventID)
         guard injectedRadioAliasOrder.count > Limits.maxTrackedRadioAliases,
               let isInjectedInboundPresent else { return }
@@ -829,7 +831,12 @@ final class BridgeService: ObservableObject {
         retained.reserveCapacity(injectedRadioAliasOrder.count)
         for candidate in injectedRadioAliasOrder {
             if overflow > 0, !isInjectedInboundPresent(candidate) {
-                injectedRadioAliases.removeValue(forKey: candidate)
+                if let removedRadioID = injectedRadioAliases.removeValue(forKey: candidate) {
+                    injectedEventIDsByRadioID[removedRadioID]?.remove(candidate)
+                    if injectedEventIDsByRadioID[removedRadioID]?.isEmpty == true {
+                        injectedEventIDsByRadioID.removeValue(forKey: removedRadioID)
+                    }
+                }
                 overflow -= 1
             } else {
                 retained.append(candidate)
@@ -931,14 +938,14 @@ final class BridgeService: ObservableObject {
 
     /// Parse + size + cell + kind + `r` tag + freshness, with NO signature
     /// verification — callers dedup/rate-limit first, Schnorr-verify last.
-    private func structurallyValidEvent(from carrier: NostrCarrierPacket) -> NostrEvent? {
+    private func structurallyValidEvent(from carrier: NostrCarrierPacket) -> (event: NostrEvent, kind: RendezvousKind)? {
         guard carrier.eventJSON.count <= NostrCarrierPacket.maxEventJSONBytes,
               GatewayService.isValidGeohash(carrier.geohash),
               let event = carrier.event(),
-              classify(event, cell: carrier.geohash) != nil else {
+              let kind = classify(event, cell: carrier.geohash) else {
             return nil
         }
-        return event
+        return (event, kind)
     }
 
     /// True when the event was signed by this device's own derived

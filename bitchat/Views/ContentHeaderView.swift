@@ -215,10 +215,11 @@ struct ContentHeaderView: View {
             }
 
             if placeMode == nil {
+                let hasNotices = scopeHasNotices || unseenNoticesCount > 0
                 TopBarIconButton(
-                    systemImage: scopeHasNotices || unseenNoticesCount > 0 ? "pin.fill" : "pin",
+                    systemImage: hasNotices ? "pin.fill" : "pin",
                     accessibilityLabel: String(localized: "content.accessibility.notices", defaultValue: "Notices", comment: "Accessibility label for the notices button"),
-                    color: scopeHasNotices || unseenNoticesCount > 0 ? Color.orange : palette.secondary,
+                    color: hasNotices ? Color.orange : palette.secondary,
                     badgeCount: unseenNoticesCount,
                     action: {
                         if case .location(let channel) = locationChannelsModel.selectedChannel {

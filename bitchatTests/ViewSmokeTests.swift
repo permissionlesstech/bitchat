@@ -141,7 +141,7 @@ private struct ContentPeopleSheetHarness: View {
     @State private var imagePreviewURL: URL?
     @State private var windowCountPrivate: [PeerID: Int] = [:]
     @State private var isAtBottomPrivate = true
-    @StateObject private var voiceRecordingVM = VoiceRecordingViewModel()
+    @State private var voiceRecordingVM = VoiceRecordingViewModel()
     @FocusState private var isTextFieldFocused: Bool
     @State private var mediaPickerMode: MediaPickerMode?
 
