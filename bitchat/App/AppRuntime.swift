@@ -264,17 +264,15 @@ final class AppRuntime: ObservableObject {
                 if !TorManager.shared.isReady {
                     TorManager.shared.ensureRunningOnForeground()
                 }
-                Task.detached { [weak self] in
+                Task { @MainActor [weak self] in
                     let ready = await TorManager.shared.awaitReady(timeout: 60)
-                    guard ready else { return }
-                    await MainActor.run {
-                        guard let self,
-                              self.chatViewModel.networkActivationAllowed,
-                              NetworkActivationService.shared.activationAllowed,
-                              NetworkActivationService.shared.userTorEnabled else { return }
-                        TorURLSession.shared.rebuild()
-                        NostrRelayManager.shared.resetAllConnections()
-                    }
+                    guard ready,
+                          let self,
+                          self.chatViewModel.networkActivationAllowed,
+                          NetworkActivationService.shared.activationAllowed,
+                          NetworkActivationService.shared.userTorEnabled else { return }
+                    TorURLSession.shared.rebuild()
+                    NostrRelayManager.shared.resetAllConnections()
                 }
             }
 

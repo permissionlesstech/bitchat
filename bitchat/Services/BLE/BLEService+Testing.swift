@@ -254,7 +254,7 @@ extension BLEService {
     ) {
         guard privateMediaTransferAdmissions.begin(transferId) == .admitted else { return }
         onEngine {
-            pendingNoiseSessionQueues.appendTypedPayload(
+            _ = pendingNoiseSessionQueues.appendTypedPayload(
                 payload,
                 transferId: transferId,
                 for: peerID
