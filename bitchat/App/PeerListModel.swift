@@ -229,10 +229,6 @@ final class PeerListModel: ObservableObject {
         chatViewModel.startPrivateChat(with: peerID)
     }
 
-    func toggleFavorite(peerID: PeerID) {
-        chatViewModel.toggleFavorite(peerID: peerID)
-    }
-
     func openGeohashDirectMessage(with pubkeyHex: String) {
         chatViewModel.startGeohashDM(withPubkeyHex: pubkeyHex)
     }

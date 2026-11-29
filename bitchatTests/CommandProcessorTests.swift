@@ -641,8 +641,6 @@ private final class MockCommandContextProvider: CommandContextProvider {
     private(set) var publicSystemMessages: [String] = []
     private(set) var commandOutputs: [String] = []
     private(set) var commandOutputDestinations: [CommandOutputDestination] = []
-    private(set) var toggledFavorites: [PeerID] = []
-    private(set) var favoriteNotifications: [(peerID: PeerID, isFavorite: Bool)] = []
     private(set) var geohashBlockListChangeCount = 0
 
     init(nickname: String = "tester", idBridge: NostrIdentityBridge = NostrIdentityBridge(keychain: MockKeychain())) {
@@ -711,14 +709,6 @@ private final class MockCommandContextProvider: CommandContextProvider {
     func addCommandOutput(_ content: String, to destination: CommandOutputDestination) {
         commandOutputs.append(content)
         commandOutputDestinations.append(destination)
-    }
-
-    var toggleFavoriteOutcome: FavoriteToggleOutcome = .toggled
-
-    @discardableResult
-    func toggleFavorite(peerID: PeerID) -> FavoriteToggleOutcome {
-        toggledFavorites.append(peerID)
-        return toggleFavoriteOutcome
     }
 
     // Groups: record the parsed subcommand + argument the processor forwarded.

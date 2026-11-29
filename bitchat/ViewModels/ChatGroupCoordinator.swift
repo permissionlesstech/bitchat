@@ -295,14 +295,8 @@ extension ChatViewModel: ChatGroupContext {
 /// and durable Nostr outbox delivery with automatic Nostr routing discovery.
 @MainActor
 final class ChatGroupCoordinator {
-    private struct DeliveryKey: Hashable {
-        let groupID: Data
-        let messageID: String
-        let memberFingerprint: String
-    }
-
     private unowned let context: any ChatGroupContext
-    private var inFlightDeliveries: Set<DeliveryKey> = []
+    private var inFlightDeliveries: Set<String> = []
     private var retryTask: Task<Void, Never>?
     private var wipeGeneration: UInt64 = 0
 
@@ -639,11 +633,7 @@ final class ChatGroupCoordinator {
                       let pubkeyHex = resolvedNostrPubkeyHex(for: member) else {
                     continue
                 }
-                let deliveryKey = DeliveryKey(
-                    groupID: entry.groupID,
-                    messageID: entry.messageID,
-                    memberFingerprint: memberFingerprint
-                )
+                let deliveryKey = "\(entry.groupID.hexEncodedString()):\(entry.messageID):\(memberFingerprint)"
                 guard inFlightDeliveries.insert(deliveryKey).inserted else { continue }
 
                 context.sendGroupMessageViaNostrConfirmed(entry.payload, toPubkeyHex: pubkeyHex) { [weak self] succeeded in

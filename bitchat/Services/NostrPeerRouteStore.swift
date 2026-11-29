@@ -128,12 +128,6 @@ final class NostrPeerRouteStore: ObservableObject {
         return true
     }
 
-    func removeRoute(forNoiseKey noiseKey: Data) {
-        if routes.removeValue(forKey: noiseKey) != nil {
-            persist()
-        }
-    }
-
     func removeRoute(forFingerprint fingerprint: String) {
         let matching = routes.keys.filter { $0.sha256Fingerprint() == fingerprint }
         guard !matching.isEmpty else { return }

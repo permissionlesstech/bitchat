@@ -105,16 +105,11 @@ struct PrivateConversationHeaderState: Equatable {
     let headerPeerID: PeerID
     let displayName: String
     let availability: PrivateConversationAvailability
-    let isFavorite: Bool
     let encryptionStatus: EncryptionStatus?
     var groupMeshReachableCount: Int = 0
     var groupNostrReachableCount: Int = 0
     var groupNostrQueuedCount: Int = 0
     var groupOtherMemberCount: Int = 0
-
-    var supportsFavoriteToggle: Bool {
-        !conversationPeerID.isGeoDM && !conversationPeerID.isGroup
-    }
 
     /// Group chats have no single peer identity behind the header: no
     /// fingerprint screen, no per-peer encryption badge.
@@ -167,16 +162,6 @@ final class PrivateConversationModel: ObservableObject {
     func endConversation() {
         chatViewModel.endPrivateChat()
         refreshSelectedConversation()
-    }
-
-    func toggleFavorite(peerID: PeerID) {
-        chatViewModel.toggleFavorite(peerID: peerID)
-        refreshSelectedConversation()
-    }
-
-    func toggleFavoriteForSelectedConversation() {
-        guard let headerPeerID = selectedHeaderState?.headerPeerID else { return }
-        toggleFavorite(peerID: headerPeerID)
     }
 
     func markMessagesAsRead(from peerID: PeerID) {
@@ -418,7 +403,6 @@ final class PrivateConversationModel: ObservableObject {
                 headerPeerID: conversationPeerID,
                 displayName: displayName,
                 availability: groupAvailability,
-                isFavorite: false,
                 encryptionStatus: nil,
                 groupMeshReachableCount: meshCount,
                 groupNostrReachableCount: nostrCount,
@@ -445,7 +429,6 @@ final class PrivateConversationModel: ObservableObject {
             headerPeerID: headerPeerID,
             displayName: displayName,
             availability: availability,
-            isFavorite: chatViewModel.isFavorite(peerID: headerPeerID),
             encryptionStatus: encryptionStatus
         )
     }

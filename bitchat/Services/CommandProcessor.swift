@@ -73,12 +73,6 @@ protocol CommandContextProvider: AnyObject {
     /// conversation captured when the command was issued.
     func addCommandOutput(_ content: String, to destination: CommandOutputDestination)
 
-    // MARK: - Favorites
-    /// Toggles the favorite via the unified peer flow, which persists by the
-    /// real noise key and notifies the peer over mesh or Nostr.
-    @discardableResult
-    func toggleFavorite(peerID: PeerID) -> FavoriteToggleOutcome
-
     // MARK: - Groups
     // Group logic lives in `ChatGroupCoordinator`; these forward the parsed
     // /group subcommands.

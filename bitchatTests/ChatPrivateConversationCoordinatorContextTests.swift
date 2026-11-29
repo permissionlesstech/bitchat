@@ -269,12 +269,6 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     }
 
     // System messages
-    private(set) var meshOnlySystemMessages: [String] = []
-
-    func addMeshOnlySystemMessage(_ content: String) {
-        meshOnlySystemMessages.append(content)
-    }
-
     private(set) var privateSystemMessages: [(content: String, peerID: PeerID)] = []
 
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {
@@ -1517,7 +1511,6 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == aliceIdentity.npub)
         #expect(context.storedNostrPeerRoutes.count == 1)
         #expect(context.storedNostrPeerRoutes.first?.nostrPubkey == aliceIdentity.npub)
-        #expect(context.meshOnlySystemMessages.isEmpty)
 
         // Repeat state and [UNFAVORITED] update silently without system message spam.
         context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
@@ -1526,11 +1519,9 @@ struct ChatPrivateConversationCoordinatorContextTests {
         )
         coordinator.handleFavoriteNotification(signedPayload, from: peerID, senderNickname: "alice")
         #expect(context.peerFavoritedUsUpdates.count == 2)
-        #expect(context.meshOnlySystemMessages.isEmpty)
 
         coordinator.handleFavoriteNotification("[UNFAVORITED]", from: peerID, senderNickname: "alice")
         #expect(context.peerFavoritedUsUpdates.last?.favorited == false)
-        #expect(context.meshOnlySystemMessages.isEmpty)
     }
 
     @Test @MainActor
@@ -1629,7 +1620,6 @@ struct ChatPrivateConversationCoordinatorContextTests {
 
         #expect(context.registeredFriendInvites.isEmpty)
         #expect(context.peerFavoritedUsUpdates.isEmpty)
-        #expect(context.meshOnlySystemMessages.isEmpty)
     }
 
     @Test @MainActor
@@ -1717,7 +1707,6 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == aliceIdentity.npub)
         #expect(context.storedNostrPeerRoutes.count == 1)
         #expect(context.privateChats[convKey, default: []].isEmpty)
-        #expect(context.meshOnlySystemMessages.isEmpty)
     }
 
     @Test @MainActor

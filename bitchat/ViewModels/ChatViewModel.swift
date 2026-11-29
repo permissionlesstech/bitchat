@@ -1625,17 +1625,6 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         peerIdentityCoordinator.hasUnreadMessages(for: peerID)
     }
 
-    @MainActor
-    @discardableResult
-    func toggleFavorite(peerID: PeerID) -> FavoriteToggleOutcome {
-        peerIdentityCoordinator.toggleFavorite(peerID: peerID)
-    }
-
-    @MainActor
-    func isFavorite(peerID: PeerID) -> Bool {
-        peerIdentityCoordinator.isFavorite(peerID: peerID)
-    }
-
     // MARK: - Friend Invites
 
     @MainActor

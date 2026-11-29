@@ -119,7 +119,6 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func hasDirectNostrRoute(for peerID: PeerID) -> Bool
 
     // MARK: System messages
-    func addMeshOnlySystemMessage(_ content: String)
     /// Appends a local-only system line into a specific private thread —
     /// errors about a DM belong in that DM, not on the active timeline.
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID)
