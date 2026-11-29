@@ -159,42 +159,7 @@ final class NostrRelayManager: ObservableObject {
     // done. Completion is scoped to relays the REQ actually reached: targets
     // still mid-connect must not hold the callback hostage until the fallback
     // timer (a dead relay of five used to pin "loading" for the full 10s).
-    private struct EOSETracker {
-        /// Targets the REQ has not been delivered to yet (still connecting).
-        var awaitingSend: Set<String>
-        /// Relays that received the REQ and have not sent EOSE yet.
-        var awaitingEOSE: Set<String>
-        /// True once any relay received the REQ (or answered with EOSE) —
-        /// completion with zero sends would mean "done" without ever asking.
-        var didSend = false
-        /// True once at least one relay has answered with EOSE.
-        var receivedEOSE = false
-        /// True once the post-first-EOSE grace timer has been scheduled for stragglers.
-        var graceScheduled = false
-        var callback: () -> Void
-        let epoch: Int
-
-        /// Done when every relay that got the REQ has resolved, provided at
-        /// least one did — or when every target dropped out entirely.
-        var isComplete: Bool {
-            (didSend && awaitingEOSE.isEmpty) || (awaitingSend.isEmpty && awaitingEOSE.isEmpty)
-        }
-
-        mutating func consumeGraceSchedule() -> Bool {
-            guard receivedEOSE, !isComplete, !graceScheduled else { return false }
-            graceScheduled = true
-            return true
-        }
-
-        mutating func markSendFailed(relayURL: String) {
-            awaitingSend.remove(relayURL)
-            awaitingEOSE.remove(relayURL)
-            if awaitingEOSE.isEmpty && !receivedEOSE {
-                didSend = false
-            }
-        }
-    }
-    private var eoseTrackers: [String: EOSETracker] = [:]
+    private var eoseTrackers: [String: NostrRelayEOSETracker] = [:]
     private var eoseTrackerEpoch = 0
     private var pendingEOSECallbacks: [String: () -> Void] = [:]
     
@@ -220,11 +185,9 @@ final class NostrRelayManager: ObservableObject {
     private let encoder = JSONEncoder()
     private var shouldUseTor: Bool { dependencies.userTorEnabled() }
     
-    // Exponential backoff configuration
-    private let initialBackoffInterval: TimeInterval = TransportConfig.nostrRelayInitialBackoffSeconds
-    private let maxBackoffInterval: TimeInterval = TransportConfig.nostrRelayMaxBackoffSeconds
-    private let backoffMultiplier: Double = TransportConfig.nostrRelayBackoffMultiplier
-    private let maxReconnectAttempts = TransportConfig.nostrRelayMaxReconnectAttempts
+    // Exponential backoff & failure classification policy
+    private let backoffPolicy: NostrRelayBackoffPolicy = .default
+    private var maxReconnectAttempts: Int { backoffPolicy.maxReconnectAttempts }
     
     // Bump generation to invalidate scheduled reconnects when we reset/disconnect
     private var connectionGeneration: Int = 0
@@ -1172,7 +1135,7 @@ final class NostrRelayManager: ObservableObject {
     private func startEOSETracking(id: String, relayURLs: Set<String>, callback: @escaping () -> Void) {
         eoseTrackerEpoch += 1
         let epoch = eoseTrackerEpoch
-        eoseTrackers[id] = EOSETracker(awaitingSend: relayURLs, awaitingEOSE: [], callback: callback, epoch: epoch)
+        eoseTrackers[id] = NostrRelayEOSETracker(relayURLs: relayURLs, epoch: epoch, callback: callback)
         // Fallback timeout to avoid hanging if a relay never sends EOSE.
         dependencies.scheduleAfter(TransportConfig.nostrSubscriptionEOSEFallbackSeconds) { [weak self] in
             Task { @MainActor [weak self] in
@@ -1374,12 +1337,7 @@ final class NostrRelayManager: ObservableObject {
             assertionFailure("inbound EVENT bypassed the verified pipeline")
         case .eose(let subId):
             if var tracker = eoseTrackers[subId] {
-                // An EOSE proves the relay received the REQ even if the local
-                // send completion hasn't run yet.
-                tracker.awaitingSend.remove(relayUrl)
-                tracker.awaitingEOSE.remove(relayUrl)
-                tracker.didSend = true
-                tracker.receivedEOSE = true
+                tracker.recordEOSE(from: relayUrl)
                 if tracker.isComplete {
                     eoseTrackers.removeValue(forKey: subId)
                     tracker.callback()
@@ -1505,10 +1463,8 @@ final class NostrRelayManager: ObservableObject {
     /// callbacks; treat it as done and let the remaining relays (or the
     /// fallback timeout) drive completion.
     private func settleEOSETrackers(droppingRelay relayUrl: String) {
-        for (id, var tracker) in eoseTrackers
-        where tracker.awaitingSend.contains(relayUrl) || tracker.awaitingEOSE.contains(relayUrl) {
-            tracker.awaitingSend.remove(relayUrl)
-            tracker.awaitingEOSE.remove(relayUrl)
+        for (id, var tracker) in eoseTrackers where tracker.tracks(relayURL: relayUrl) {
+            tracker.dropRelay(relayUrl)
             if tracker.isComplete {
                 eoseTrackers.removeValue(forKey: id)
                 tracker.callback()
@@ -1534,9 +1490,7 @@ final class NostrRelayManager: ObservableObject {
     /// this relay instead of the never-connected remainder.
     private func markEOSESubscribed(id: String, relayUrl: String) {
         guard var tracker = eoseTrackers[id],
-              tracker.awaitingSend.remove(relayUrl) != nil else { return }
-        tracker.awaitingEOSE.insert(relayUrl)
-        tracker.didSend = true
+              tracker.markSubscribed(relayURL: relayUrl) else { return }
         eoseTrackers[id] = tracker
     }
 
@@ -1564,11 +1518,8 @@ final class NostrRelayManager: ObservableObject {
         }
         
         // Check if this is a DNS or handshake error; treat as permanent
-        let errorDescription = error.localizedDescription.lowercased()
         let ns = error as NSError
-        if errorDescription.contains("hostname could not be found") || 
-           errorDescription.contains("dns") ||
-           (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorBadServerResponse) {
+        if backoffPolicy.isPermanentDisconnectError(error) {
             if let index = relayIndexByURL[relayUrl] {
                 if relayStates[index].lastError == nil {
                     SecureLogger.warning("Nostr relay permanent failure for \(relayUrl) - not retrying (code=\(ns.code))", category: .session)
@@ -1594,13 +1545,10 @@ final class NostrRelayManager: ObservableObject {
         
         // Calculate backoff interval with ±jitterRatio random jitter so relays
         // that dropped together don't all reconnect at the same instant.
-        let baseBackoffInterval = min(
-            initialBackoffInterval * pow(backoffMultiplier, Double(relayStates[index].reconnectAttempts - 1)),
-            maxBackoffInterval
+        let (baseBackoffInterval, backoffInterval) = backoffPolicy.backoffInterval(
+            forAttempt: relayStates[index].reconnectAttempts,
+            jitterUnit: dependencies.jitterUnit()
         )
-        let jitterRatio = TransportConfig.nostrRelayBackoffJitterRatio
-        let jitterFactor = 1.0 + (dependencies.jitterUnit() * 2.0 - 1.0) * jitterRatio
-        let backoffInterval = baseBackoffInterval * jitterFactor
 
         let nextReconnectTime = dependencies.now().addingTimeInterval(backoffInterval)
         relayStates[index].nextReconnectTime = nextReconnectTime
@@ -1720,19 +1668,11 @@ final class NostrRelayManager: ObservableObject {
     private func isPermanentlyFailed(_ url: String) -> Bool {
         guard let index = relayIndexByURL[url] else { return false }
         let r = relayStates[index]
-        // Failures decay: after a cooldown the relay gets another chance, so a
-        // long network outage or transient relay trouble can't blacklist it
-        // for the rest of the process lifetime.
-        if let lastDisconnect = r.lastDisconnectedAt,
-           dependencies.now().timeIntervalSince(lastDisconnect) >= TransportConfig.nostrRelayFailureCooldownSeconds {
-            return false
-        }
-        if r.reconnectAttempts >= maxReconnectAttempts { return true }
-        if let ns = r.lastError as NSError?, ns.domain == NSURLErrorDomain {
-            if ns.code == NSURLErrorBadServerResponse || ns.code == NSURLErrorCannotFindHost {
-                return true
-            }
-        }
-        return false
+        return backoffPolicy.isPermanentlyFailed(
+            reconnectAttempts: r.reconnectAttempts,
+            lastError: r.lastError,
+            lastDisconnectedAt: r.lastDisconnectedAt,
+            now: dependencies.now()
+        )
     }
 }
