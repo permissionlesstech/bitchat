@@ -203,7 +203,14 @@ final class EncryptedHistoryStore: ObservableObject {
     /// True when a transient Keychain or disk failure prevented reading durable
     /// data at launch. Refuses to overwrite durable history until healthy.
     private var loadUnavailable = false
+    /// True while a cold-launch `loadAsync` is in flight so early saves never
+    /// overwrite unread durable history before restoration completes.
+    private var isLoadInFlight = false
+    /// Lifecycle gate bumped on wipe/clear to cancel in-flight loads & writes.
     private let generationGate = GenerationGate()
+    /// Write-only coalescing gate bumped on each save so newer off-main
+    /// encodes supersede stale queued writes without cancelling an active load.
+    private let writeGate = GenerationGate()
 
     init(
         keychain: KeychainManagerProtocol,
@@ -359,11 +366,13 @@ final class EncryptedHistoryStore: ObservableObject {
         let gate = generationGate
         let existingCachedKey = cachedKey
         let keychainRef = keychain
+        isLoadInFlight = true
         fileStore.readRawAsync { [weak self] result in
             enum OffMainOutcome {
                 case empty
                 case loaded(Snapshot, SymmetricKey)
                 case unavailable(Error)
+                case keyUnavailable
                 case failed
             }
 
@@ -380,8 +389,10 @@ final class EncryptedHistoryStore: ObservableObject {
                         switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
                         case .success(let keyData) where keyData.count == 32:
                             resolvedKey = SymmetricKey(data: keyData)
-                        default:
+                        case .success, .itemNotFound:
                             resolvedKey = nil
+                        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                            return .keyUnavailable
                         }
                     }
                     guard let key = resolvedKey else { return .failed }
@@ -408,6 +419,7 @@ final class EncryptedHistoryStore: ObservableObject {
                     completion(nil)
                     return
                 }
+                self.isLoadInFlight = false
                 guard self.persistenceEnabledProvider() else {
                     completion(nil)
                     return
@@ -420,10 +432,15 @@ final class EncryptedHistoryStore: ObservableObject {
                     self.cachedKey = key
                     self.loadUnavailable = false
                     self.applyLoadedTimers(pruned.timersByPeerID)
+                    self.applyLoadedTombstones(messageIDs: pruned.deletedMessageIDs, beforeByKey: pruned.deletedBeforeByKey)
                     completion(pruned)
                 case .unavailable(let error):
                     self.loadUnavailable = true
                     SecureLogger.warning("Private history unreadable; deferring writes: \(error)", category: .security)
+                    completion(nil)
+                case .keyUnavailable:
+                    self.loadUnavailable = true
+                    SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
                     completion(nil)
                 case .failed:
                     completion(nil)
@@ -465,8 +482,8 @@ final class EncryptedHistoryStore: ObservableObject {
             clearDiskFileOnly()
             return
         }
-        guard !loadUnavailable else {
-            SecureLogger.warning("Skipping private history save while prior load was unavailable", category: .security)
+        guard !loadUnavailable, !isLoadInFlight else {
+            SecureLogger.warning("Skipping private history save while initial load is pending or unavailable", category: .security)
             return
         }
         guard fileStore.fileURL != nil else { return }
@@ -537,6 +554,8 @@ final class EncryptedHistoryStore: ObservableObject {
     /// Removes persisted history from disk while leaving the encryption key
     /// untouched (e.g., when switching to Stealth Mode).
     func clearPersistedHistory() {
+        generationGate.bump()
+        isLoadInFlight = false
         deletedMessageIDs.removeAll()
         deletedMessageIDSet.removeAll()
         deletedBeforeByKey.removeAll()
@@ -546,6 +565,7 @@ final class EncryptedHistoryStore: ObservableObject {
     /// Panic wipe: destroys disk file, Keychain encryption key, and timer state.
     func wipe() {
         generationGate.bump()
+        isLoadInFlight = false
         loadUnavailable = false
         cachedKey = nil
         timers.removeAll()
@@ -661,13 +681,14 @@ final class EncryptedHistoryStore: ObservableObject {
 
     private func persistSnapshot(_ snapshot: Snapshot, synchronous: Bool) {
         guard fileStore.fileURL != nil else { return }
-        // Advance generation so any older still-queued off-main encode/seal
-        // becomes a no-op (latest-wins coalescing).
-        generationGate.bump()
-        let expectedGeneration = generationGate.current()
-        let gate = generationGate
+        // Advance writeGate so any older still-queued off-main encode/seal
+        // becomes a no-op (latest-wins coalescing) without cancelling loads.
+        let expectedLifecycle = generationGate.current()
+        let expectedWrite = writeGate.bump()
+        let lifecycleGate = generationGate
+        let coalescingGate = writeGate
         let shouldExecute: @Sendable () -> Bool = {
-            gate.matches(expectedGeneration)
+            lifecycleGate.matches(expectedLifecycle) && coalescingGate.matches(expectedWrite)
         }
         if snapshot.isEmpty {
             fileStore.removeOffMain(shouldExecute: shouldExecute)

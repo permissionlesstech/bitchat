@@ -41,6 +41,10 @@ final class NostrPeerRouteStore: ObservableObject {
     private let fileStore: AppSupportFileStore
     private var cachedKey: SymmetricKey?
     private var loadUnavailable = false
+    private var isInitialLoadPending = false
+    private var needsPersistAfterLoad = false
+    private var removedFingerprintsDuringLoad: Set<String> = []
+    private var lifecycleGeneration: UInt64 = 0
 
     init(
         keychain: KeychainManagerProtocol,
@@ -136,6 +140,10 @@ final class NostrPeerRouteStore: ObservableObject {
     }
 
     func removeRoute(forFingerprint fingerprint: String) {
+        if isInitialLoadPending {
+            removedFingerprintsDuringLoad.insert(fingerprint)
+            needsPersistAfterLoad = true
+        }
         let matching = routes.keys.filter { $0.sha256Fingerprint() == fingerprint }
         guard !matching.isEmpty else { return }
         for key in matching {
@@ -145,6 +153,10 @@ final class NostrPeerRouteStore: ObservableObject {
     }
 
     func wipe() {
+        lifecycleGeneration &+= 1
+        isInitialLoadPending = false
+        needsPersistAfterLoad = false
+        removedFingerprintsDuringLoad.removeAll()
         loadUnavailable = false
         routes.removeAll()
         cachedKey = nil
@@ -239,6 +251,8 @@ final class NostrPeerRouteStore: ObservableObject {
     }
 
     private func loadFromDiskAsync() {
+        let generation = lifecycleGeneration
+        isInitialLoadPending = true
         let keychainRef = keychain
         let store = fileStore
         fileStore.readRawAsync { [weak self] result in
@@ -275,13 +289,22 @@ final class NostrPeerRouteStore: ObservableObject {
             }()
 
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.lifecycleGeneration == generation else { return }
+                self.isInitialLoadPending = false
+                let removedFingerprints = self.removedFingerprintsDuringLoad
+                self.removedFingerprintsDuringLoad.removeAll()
+                let shouldFlush = self.needsPersistAfterLoad
+                self.needsPersistAfterLoad = false
                 switch outcome {
                 case .loaded(let decoded, let key):
                     self.cachedKey = key
                     self.loadUnavailable = false
                     var loaded = self.routes
                     for route in decoded where route.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                        if !removedFingerprints.isEmpty,
+                           removedFingerprints.contains(route.peerNoisePublicKey.sha256Fingerprint()) {
+                            continue
+                        }
                         if loaded[route.peerNoisePublicKey] == nil {
                             loaded[route.peerNoisePublicKey] = route
                         }
@@ -291,9 +314,14 @@ final class NostrPeerRouteStore: ObservableObject {
                     self.loadUnavailable = false
                 case .corrupt:
                     self.loadUnavailable = false
-                    store.removeOffMain()
+                    if self.routes.isEmpty {
+                        store.removeOffMain()
+                    }
                 case .unavailable:
                     self.loadUnavailable = true
+                }
+                if shouldFlush && !self.loadUnavailable {
+                    self.persist()
                 }
             }
         }
@@ -301,6 +329,10 @@ final class NostrPeerRouteStore: ObservableObject {
 
     private func persist() {
         guard fileStore.fileURL != nil, !loadUnavailable else { return }
+        if isInitialLoadPending {
+            needsPersistAfterLoad = true
+            return
+        }
         if routes.isEmpty {
             fileStore.removeOffMain()
             return

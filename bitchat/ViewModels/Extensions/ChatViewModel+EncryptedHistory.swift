@@ -315,10 +315,17 @@ extension ChatViewModel {
     }
 
     private func applyRestoredPrivateHistory(_ snapshot: EncryptedHistoryStore.Snapshot) {
+        let hadPreexistingDirectMessages = conversations.conversationsByID.contains { id, conv in
+            if case .direct = id { return !conv.messages.isEmpty }
+            return false
+        }
         isRestoringPersistedHistory = true
         defer {
             isRestoringPersistedHistory = false
             scheduleNextExpirationSweep()
+            if hadPreexistingDirectMessages {
+                schedulePersistPrivateHistory()
+            }
         }
         // Restore wire modes and geohash tags BEFORE key mappings so external
         // standard NIP-17 account conversations immediately register direct Nostr routes.

@@ -111,9 +111,11 @@ final class GroupOutboxStore {
     private let fileStore: AppSupportFileStore
     private var cachedKey: SymmetricKey?
     private var loadUnavailable = false
+    private var isInitialLoadPending = false
+    private var needsPersistAfterLoad = false
+    private var removedGroupIDsDuringLoad: Set<Data> = []
+    private var lifecycleGeneration: UInt64 = 0
     private(set) var entries: [Entry] = []
-
-    private var persistGeneration: UInt64 = 0
 
     init(
         keychain: KeychainManagerProtocol,
@@ -272,6 +274,10 @@ final class GroupOutboxStore {
     }
 
     func removeGroup(withID groupID: Data) {
+        if isInitialLoadPending {
+            removedGroupIDsDuringLoad.insert(groupID)
+            needsPersistAfterLoad = true
+        }
         let countBefore = entries.count
         entries.removeAll { $0.groupID == groupID }
         if entries.count != countBefore {
@@ -280,6 +286,10 @@ final class GroupOutboxStore {
     }
 
     func wipe() {
+        lifecycleGeneration &+= 1
+        isInitialLoadPending = false
+        needsPersistAfterLoad = false
+        removedGroupIDsDuringLoad.removeAll()
         loadUnavailable = false
         entries.removeAll()
         cachedKey = nil
@@ -364,6 +374,8 @@ final class GroupOutboxStore {
     }
 
     private func loadFromDiskAsync() {
+        let generation = lifecycleGeneration
+        isInitialLoadPending = true
         let keychainRef = keychain
         let store = fileStore
         fileStore.readRawAsync { [weak self] result in
@@ -400,25 +412,36 @@ final class GroupOutboxStore {
             }()
 
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.lifecycleGeneration == generation else { return }
+                self.isInitialLoadPending = false
+                let removedGroups = self.removedGroupIDsDuringLoad
+                self.removedGroupIDsDuringLoad.removeAll()
+                let shouldFlush = self.needsPersistAfterLoad
+                self.needsPersistAfterLoad = false
                 switch outcome {
                 case .loaded(let decoded, let key):
                     self.cachedKey = key
                     self.loadUnavailable = false
+                    let filtered = removedGroups.isEmpty ? decoded : decoded.filter { !removedGroups.contains($0.groupID) }
                     if self.entries.isEmpty {
-                        self.entries = decoded
+                        self.entries = filtered
                     } else {
                         let existingKeys = Set(self.entries.map { "\($0.groupID.hexEncodedString()):\($0.messageID)" })
-                        let merged = decoded.filter { !existingKeys.contains("\($0.groupID.hexEncodedString()):\($0.messageID)") } + self.entries
+                        let merged = filtered.filter { !existingKeys.contains("\($0.groupID.hexEncodedString()):\($0.messageID)") } + self.entries
                         self.entries = Array(merged.suffix(Self.maxTotalMessages))
                     }
                 case .empty:
                     self.loadUnavailable = false
                 case .corrupt:
                     self.loadUnavailable = false
-                    store.removeOffMain()
+                    if self.entries.isEmpty {
+                        store.removeOffMain()
+                    }
                 case .unavailable:
                     self.loadUnavailable = true
+                }
+                if shouldFlush && !self.loadUnavailable {
+                    self.persist()
                 }
             }
         }
@@ -427,7 +450,10 @@ final class GroupOutboxStore {
     private func persist() {
         guard fileStore.fileURL != nil else { return }
         guard !loadUnavailable else { return }
-        persistGeneration &+= 1
+        if isInitialLoadPending {
+            needsPersistAfterLoad = true
+            return
+        }
         if entries.isEmpty {
             fileStore.removeOffMain()
             return
