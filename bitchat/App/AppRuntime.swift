@@ -24,22 +24,26 @@ struct AppRuntimeDependencies {
     var buildMyQRString: (_ nickname: String, _ npub: String?) -> String?
     var startNetworkActivation: () -> Void
     var startGeohashPresence: () -> Void
-    var activationAllowed: () -> Bool
-    var userTorEnabled: () -> Bool
     var activationAllowedPublisher: () -> AnyPublisher<Bool, Never>
     var nostrIsConnectedPublisher: () -> AnyPublisher<Bool, Never>
-    var disconnectNostrRelays: () -> Void
-    var resetAllNostrConnections: () -> Void
-    var rebuildTorURLSession: () -> Void
     var torEnforced: () -> Bool
     var torIsAutoStartAllowed: () -> Bool
-    var torIsReady: () -> Bool
-    var setTorAppForeground: (Bool) -> Void
-    var torGoDormantOnBackground: () -> Void
-    var torEnsureRunningOnForeground: () -> Void
-    var torAwaitReady: (_ timeout: TimeInterval) async -> Bool
-    var endLocationLiveRefresh: () -> Void
     var performMediaMaintenance: () -> Void
+    #if os(iOS)
+    var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
+    var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
+    var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
+    var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
+    var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
+    var torIsReady: () -> Bool = { TorManager.shared.isReady }
+    var setTorAppForeground: (Bool) -> Void = { TorManager.shared.setAppForeground($0) }
+    var torGoDormantOnBackground: () -> Void = { TorManager.shared.goDormantOnBackground() }
+    var torEnsureRunningOnForeground: () -> Void = { TorManager.shared.ensureRunningOnForeground() }
+    var torAwaitReady: (_ timeout: TimeInterval) async -> Bool = { timeout in
+        await TorManager.shared.awaitReady(timeout: timeout)
+    }
+    var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh() }
+    #endif
 
     static func live() -> AppRuntimeDependencies {
         AppRuntimeDependencies(
@@ -58,25 +62,14 @@ struct AppRuntimeDependencies {
             },
             startNetworkActivation: { NetworkActivationService.shared.start() },
             startGeohashPresence: { GeohashPresenceService.shared.start() },
-            activationAllowed: { NetworkActivationService.shared.activationAllowed },
-            userTorEnabled: { NetworkActivationService.shared.userTorEnabled },
             activationAllowedPublisher: {
                 NetworkActivationService.shared.$activationAllowed.eraseToAnyPublisher()
             },
             nostrIsConnectedPublisher: {
                 NostrRelayManager.shared.$isConnected.eraseToAnyPublisher()
             },
-            disconnectNostrRelays: { NostrRelayManager.shared.disconnect() },
-            resetAllNostrConnections: { NostrRelayManager.shared.resetAllConnections() },
-            rebuildTorURLSession: { TorURLSession.shared.rebuild() },
             torEnforced: { TorManager.shared.torEnforced },
             torIsAutoStartAllowed: { TorManager.shared.isAutoStartAllowed() },
-            torIsReady: { TorManager.shared.isReady },
-            setTorAppForeground: { TorManager.shared.setAppForeground($0) },
-            torGoDormantOnBackground: { TorManager.shared.goDormantOnBackground() },
-            torEnsureRunningOnForeground: { TorManager.shared.ensureRunningOnForeground() },
-            torAwaitReady: { timeout in await TorManager.shared.awaitReady(timeout: timeout) },
-            endLocationLiveRefresh: { LocationStateManager.shared.endLiveRefresh() },
             performMediaMaintenance: {
                 Task.detached(priority: .utility) {
                     let store = BLEIncomingFileStore.shared

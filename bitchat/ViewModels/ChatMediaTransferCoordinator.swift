@@ -929,4 +929,3 @@ final class ChatMediaTransferCoordinator {
         }
     }
 }
-

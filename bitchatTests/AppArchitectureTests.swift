@@ -1507,21 +1507,10 @@ struct AppArchitectureTests {
             buildMyQRString: { _, _ in nil },
             startNetworkActivation: { startNetworkCount += 1 },
             startGeohashPresence: { startPresenceCount += 1 },
-            activationAllowed: { false },
-            userTorEnabled: { false },
             activationAllowedPublisher: { activationSubject.eraseToAnyPublisher() },
             nostrIsConnectedPublisher: { nostrConnectedSubject.eraseToAnyPublisher() },
-            disconnectNostrRelays: {},
-            resetAllNostrConnections: {},
-            rebuildTorURLSession: {},
             torEnforced: { false },
             torIsAutoStartAllowed: { false },
-            torIsReady: { false },
-            setTorAppForeground: { _ in },
-            torGoDormantOnBackground: {},
-            torEnsureRunningOnForeground: {},
-            torAwaitReady: { _ in false },
-            endLocationLiveRefresh: {},
             performMediaMaintenance: { mediaMaintenanceCount += 1 }
         )
 
@@ -1546,6 +1535,28 @@ struct AppArchitectureTests {
         #expect(mediaMaintenanceCount == 1)
     }
 
+    @Test("PeerListModel invalidates groupInviteCandidates observation when peer state changes")
+    @MainActor
+    func peerListModelGroupInviteCandidatesInvalidatesObservation() async {
+        let viewModel = makeArchitectureViewModel()
+        let peerListModel = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations
+        )
+
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = peerListModel.groupInviteCandidates()
+        } onChange: {
+            invalidations.increment()
+        }
+
+        NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
+        await waitUntil { invalidations.value > 0 }
+
+        #expect(invalidations.value == 1)
+    }
+
     #if os(iOS)
     @Test("AppRuntime cancels stale foreground Tor reconnect task across background/lock cycles")
     @MainActor
@@ -1565,15 +1576,16 @@ struct AppArchitectureTests {
             buildMyQRString: { _, _ in nil },
             startNetworkActivation: {},
             startGeohashPresence: {},
-            activationAllowed: { true },
-            userTorEnabled: { true },
             activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
             nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { true },
+            torIsAutoStartAllowed: { true },
+            performMediaMaintenance: {},
+            activationAllowed: { true },
+            userTorEnabled: { true },
             disconnectNostrRelays: {},
             resetAllNostrConnections: { resetCount += 1 },
             rebuildTorURLSession: { rebuildCount += 1 },
-            torEnforced: { true },
-            torIsAutoStartAllowed: { true },
             torIsReady: { false },
             setTorAppForeground: { _ in },
             torGoDormantOnBackground: {},
@@ -1583,8 +1595,7 @@ struct AppArchitectureTests {
                     pendingContinuations.append(continuation)
                 }
             },
-            endLocationLiveRefresh: {},
-            performMediaMaintenance: {}
+            endLocationLiveRefresh: {}
         )
 
         let runtime = AppRuntime(

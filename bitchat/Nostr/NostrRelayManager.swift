@@ -11,21 +11,23 @@ final class NostrRelayManager: ObservableObject {
     // across long sessions.
     private static let maxPendingGiftWrapIDs = 512
     private(set) static var pendingGiftWrapIDs = Set<String>()
-    private static var pendingGiftWrapOrder: [String] = []
+    private(set) static var pendingGiftWrapOrder: [String] = []
     static func registerPendingGiftWrap(id: String) {
         guard pendingGiftWrapIDs.insert(id).inserted else { return }
         pendingGiftWrapOrder.append(id)
-        if pendingGiftWrapIDs.count > maxPendingGiftWrapIDs {
-            while pendingGiftWrapIDs.count > maxPendingGiftWrapIDs, !pendingGiftWrapOrder.isEmpty {
-                let oldest = pendingGiftWrapOrder.removeFirst()
-                pendingGiftWrapIDs.remove(oldest)
-            }
+        while pendingGiftWrapOrder.count > maxPendingGiftWrapIDs {
+            let oldest = pendingGiftWrapOrder.removeFirst()
+            pendingGiftWrapIDs.remove(oldest)
         }
     }
     private static func removePendingGiftWrap(id: String) -> Bool {
         let removed = pendingGiftWrapIDs.remove(id) != nil
-        if pendingGiftWrapIDs.isEmpty {
-            pendingGiftWrapOrder.removeAll(keepingCapacity: false)
+        if removed {
+            if pendingGiftWrapIDs.isEmpty {
+                pendingGiftWrapOrder.removeAll(keepingCapacity: false)
+            } else if let idx = pendingGiftWrapOrder.firstIndex(of: id) {
+                pendingGiftWrapOrder.remove(at: idx)
+            }
         }
         return removed
     }

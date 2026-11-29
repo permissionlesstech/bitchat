@@ -228,6 +228,10 @@ final class PeerListModel {
     private(set) var reachableMeshPeerCount = 0
     private(set) var connectedMeshPeerCount = 0
     private(set) var visibleGeohashPeerCount = 0
+    /// Tracked revision read by `groupInviteCandidates(excludingFingerprints:)`
+    /// so open group sheets invalidate under `@Observable` whenever mesh peers,
+    /// favorites, Nostr routes, or signing-key state change.
+    private var groupInviteCandidateRevision: UInt64 = 0
 
     private struct RefreshSections: OptionSet {
         let rawValue: UInt8
@@ -326,6 +330,7 @@ final class PeerListModel {
     /// Contacts that have a cryptographic signing key and are reachable over
     /// BLE mesh or Nostr, excluding any fingerprints already in `excludingFingerprints`.
     func groupInviteCandidates(excludingFingerprints: Set<String> = []) -> [GroupInviteCandidate] {
+        _ = groupInviteCandidateRevision
         let myFingerprint = chatViewModel.myNoiseFingerprint()
         var byFingerprint: [String: GroupInviteCandidate] = [:]
 
@@ -714,6 +719,7 @@ final class PeerListModel {
             if self.meshRows != built { self.meshRows = built }
             if reachableMeshPeerCount != meshCounts.reachable { reachableMeshPeerCount = meshCounts.reachable }
             if connectedMeshPeerCount != meshCounts.connected { connectedMeshPeerCount = meshCounts.connected }
+            groupInviteCandidateRevision &+= 1
             nextMeshRows = built
         } else {
             nextMeshRows = self.meshRows

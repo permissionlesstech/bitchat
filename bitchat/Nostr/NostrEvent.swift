@@ -140,4 +140,3 @@ enum NostrError: Error {
     case invalidCiphertext
     case cryptographicFailure
 }
-
