@@ -232,6 +232,9 @@ final class PeerListModel {
     /// so open group sheets invalidate under `@Observable` whenever mesh peers,
     /// favorites, Nostr routes, or signing-key state change.
     private var groupInviteCandidateRevision: UInt64 = 0
+    /// Tracked revision read by `participantCount(for:)` so channel-picker rows
+    /// invalidate under `@Observable` whenever geohash participant state updates.
+    private var geohashParticipantRevision: UInt64 = 0
 
     private struct RefreshSections: OptionSet {
         let rawValue: UInt8
@@ -302,7 +305,8 @@ final class PeerListModel {
     }
 
     func participantCount(for geohash: String) -> Int {
-        chatViewModel.geohashParticipantCount(for: geohash)
+        _ = geohashParticipantRevision
+        return chatViewModel.geohashParticipantCount(for: geohash)
     }
 
     func startConversation(with peerID: PeerID) {
@@ -730,6 +734,7 @@ final class PeerListModel {
             let built = buildGeohashPeople()
             if self.geohashPeople != built { self.geohashPeople = built }
             if visibleGeohashPeerCount != built.count { visibleGeohashPeerCount = built.count }
+            geohashParticipantRevision &+= 1
             nextGeohashPeople = built
         } else {
             nextGeohashPeople = self.geohashPeople

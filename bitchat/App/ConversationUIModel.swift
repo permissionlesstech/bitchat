@@ -248,7 +248,10 @@ final class ConversationUIModel {
 
     /// Availability of live push-to-talk for the currently active conversation.
     func currentLiveVoiceAvailability() -> ChatViewModel.LiveVoiceAvailability {
-        chatViewModel.currentLiveVoiceAvailability()
+        _ = activeChannel
+        _ = privateConversationModel.selectedPeerID
+        _ = privateConversationModel.selectedHeaderState
+        return chatViewModel.currentLiveVoiceAvailability()
     }
 
     var canStreamLiveVoiceNow: Bool {

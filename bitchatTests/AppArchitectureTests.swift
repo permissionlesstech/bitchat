@@ -1557,6 +1557,47 @@ struct AppArchitectureTests {
         #expect(invalidations.value == 1)
     }
 
+    @Test("PrivateConversationModel invalidates group detail and shared group observation on groupStore updates")
+    @MainActor
+    func privateConversationModelGroupDetailHelpersInvalidateObservation() async {
+        let viewModel = makeArchitectureViewModel()
+        let model = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations
+        )
+
+        let peerID = PeerID(str: "peer-group-member")
+        let groupPeerID = PeerID(str: "group-0123456789abcdef")
+
+        let groupInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = model.group(for: groupPeerID)
+        } onChange: {
+            groupInvalidations.increment()
+        }
+
+        let sharedInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = model.sharedGroups(for: peerID)
+        } onChange: {
+            sharedInvalidations.increment()
+        }
+
+        let creator = GroupMember(
+            fingerprint: String(repeating: "a", count: 64),
+            signingKey: Data(repeating: 0x01, count: 32),
+            nickname: "alice",
+            nostrPubkeyHex: nil
+        )
+        let created = viewModel.groupStore.createGroup(named: "test-group", creator: creator)
+        #expect(created != nil)
+
+        await waitUntil { groupInvalidations.value > 0 && sharedInvalidations.value > 0 }
+
+        #expect(groupInvalidations.value == 1)
+        #expect(sharedInvalidations.value == 1)
+    }
+
     #if os(iOS)
     @Test("AppRuntime cancels stale foreground Tor reconnect task across background/lock cycles")
     @MainActor

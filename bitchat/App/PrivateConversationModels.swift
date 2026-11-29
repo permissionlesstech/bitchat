@@ -131,6 +131,10 @@ final class PrivateConversationModel {
     private(set) var selectedPeerID: PeerID?
     private(set) var selectedHeaderState: PrivateConversationHeaderState?
     private(set) var settingsRevision: UInt64 = 0
+    /// Tracked revision read by `group(for:)` and `sharedGroups(for:)` so open
+    /// `GroupInfoSheet` and `ContactDetailSheet` views invalidate under
+    /// `@Observable` whenever `groupStore.groups` updates.
+    private var groupRevision: UInt64 = 0
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let conversations: ConversationStore
@@ -194,7 +198,8 @@ final class PrivateConversationModel {
     // MARK: - Group Management
 
     func group(for peerID: PeerID) -> BitchatGroup? {
-        chatViewModel.groupStore.group(for: peerID)
+        _ = groupRevision
+        return chatViewModel.groupStore.group(for: peerID)
     }
 
     var myNoiseFingerprint: String {
@@ -222,6 +227,7 @@ final class PrivateConversationModel {
     // MARK: - Contact Detail Helpers
 
     func sharedGroups(for peerID: PeerID) -> [BitchatGroup] {
+        _ = groupRevision
         guard let fingerprint = chatViewModel.getFingerprint(for: peerID) else { return [] }
         return chatViewModel.groupStore.groups.filter { group in
             group.members.contains(where: { $0.fingerprint == fingerprint })
@@ -321,9 +327,12 @@ final class PrivateConversationModel {
             .store(in: &cancellables)
 
         chatViewModel.groupStore.$groups
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.refreshSelectedConversation()
+                guard let self else { return }
+                self.groupRevision &+= 1
+                self.refreshSelectedConversation()
             }
             .store(in: &cancellables)
 
