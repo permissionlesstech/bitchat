@@ -155,6 +155,72 @@ struct CrewModeTests {
         #expect(silentEnvelope.isSilentTelemetry)
     }
 
+    @Test func oversizedCrewCheckInDoesNotTrapAndIsRejected() throws {
+        let alice = makeTestMember("Alice")
+        let groupID = Data(repeating: 0xAB, count: 16)
+        let key = Data(repeating: 0xCD, count: 32)
+        let epoch: UInt32 = 1
+        let messageID = "oversized-checkin-1"
+        let timestampMs: UInt64 = 1_700_000_000_000
+
+        // Direct signing-content helper rejects >255B payloads without trapping
+        #expect(GroupCrypto.crewTelemetrySigningContent(
+            groupID: groupID,
+            epoch: epoch,
+            messageID: messageID,
+            timestampMs: timestampMs,
+            locationBytes: nil,
+            checkInBytes: Data(count: 256)
+        ) == nil)
+        #expect(CrewCheckInPayload.decode(Data(count: 256)) == nil)
+
+        // End-to-end encrypted group envelope with a crafted 256-byte crewCheckIn TLV (0x0B)
+        // and 64-byte crewTelemetrySig (0x0C) must open safely without trapping and ignore the malformed check-in
+        let content = "hello"
+        let msgSigContent = GroupCrypto.messageSigningContent(
+            groupID: groupID,
+            epoch: epoch,
+            messageID: messageID,
+            timestampMs: timestampMs,
+            content: content
+        )
+        let sig = try alice.signingKey.signature(for: msgSigContent)
+        func putTLV(_ type: UInt8, _ value: Data, into out: inout Data) {
+            out.append(type)
+            let len = UInt16(value.count)
+            out.append(UInt8((len >> 8) & 0xFF))
+            out.append(UInt8(len & 0xFF))
+            out.append(value)
+        }
+        var inner = Data()
+        putTLV(0x01, Data(messageID.utf8), into: &inner)
+        putTLV(0x02, alice.member.signingKey, into: &inner)
+        putTLV(0x03, Data("Alice".utf8), into: &inner)
+        var tsBE = timestampMs.bigEndian
+        putTLV(0x04, withUnsafeBytes(of: &tsBE) { Data($0) }, into: &inner)
+        putTLV(0x05, Data(content.utf8), into: &inner)
+        putTLV(0x06, sig, into: &inner)
+        putTLV(0x0B, Data(count: 256), into: &inner)
+        putTLV(0x0C, Data(repeating: 0xAA, count: 64), into: &inner)
+
+        var aad = groupID
+        var epochBE = epoch.bigEndian
+        aad.append(withUnsafeBytes(of: &epochBE) { Data($0) })
+        let sealed = try ChaChaPoly.seal(inner, using: SymmetricKey(data: key), authenticating: aad)
+        var ciphertext = sealed.ciphertext
+        ciphertext.append(sealed.tag)
+        let envelope = GroupMessageEnvelope(
+            groupID: groupID,
+            epoch: epoch,
+            nonce: Data(sealed.nonce),
+            ciphertext: ciphertext
+        )
+
+        let opened = try GroupCrypto.openMessage(envelope, key: key)
+        #expect(opened.content == "hello")
+        #expect(opened.crewCheckIn == nil)
+    }
+
     @Test @MainActor func crewRadarDistanceBearingAndExpiry() {
         let now = Date()
         let store = CrewRadarStore(now: { now })

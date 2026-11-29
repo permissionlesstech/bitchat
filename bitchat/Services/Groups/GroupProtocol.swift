@@ -850,6 +850,8 @@ enum CrewCheckInStatus: UInt8, Codable, CaseIterable, Identifiable, Equatable, S
 }
 
 struct CrewCheckInPayload: Codable, Equatable, Sendable {
+    static let wireByteCount = 2
+
     let status: CrewCheckInStatus
     let batteryPercent: UInt8?
 
@@ -858,8 +860,11 @@ struct CrewCheckInPayload: Codable, Equatable, Sendable {
     }
 
     static func decode(_ data: Data) -> CrewCheckInPayload? {
-        guard data.count >= 2, let status = CrewCheckInStatus(rawValue: data[0]) else { return nil }
-        let battery: UInt8? = data[1] == 0xFF ? nil : min(data[1], 100)
+        guard data.count == Self.wireByteCount else { return nil }
+        let idx0 = data.startIndex
+        let idx1 = data.index(after: idx0)
+        guard let status = CrewCheckInStatus(rawValue: data[idx0]) else { return nil }
+        let battery: UInt8? = data[idx1] == 0xFF ? nil : min(data[idx1], 100)
         return CrewCheckInPayload(status: status, batteryPercent: battery)
     }
 }
@@ -962,15 +967,19 @@ enum GroupCrypto {
         timestampMs: UInt64,
         locationBytes: Data?,
         checkInBytes: Data?
-    ) -> Data {
+    ) -> Data? {
+        guard let locLen = UInt8(exactly: locationBytes?.count ?? 0),
+              let checkLen = UInt8(exactly: checkInBytes?.count ?? 0) else {
+            return nil
+        }
         var data = crewTelemetryDomain
         data.append(groupID)
         data.append(GroupTLV.epochData(epoch))
         data.append(Data(messageID.utf8))
         data.append(GroupTLV.timestampData(timestampMs))
-        data.append(UInt8(locationBytes?.count ?? 0))
+        data.append(locLen)
         if let locationBytes { data.append(locationBytes) }
-        data.append(UInt8(checkInBytes?.count ?? 0))
+        data.append(checkLen)
         if let checkInBytes { data.append(checkInBytes) }
         return data
     }
@@ -1112,15 +1121,14 @@ enum GroupCrypto {
         if crewLocation != nil || crewCheckIn != nil {
             let locBytes = crewLocation?.encode()
             let checkBytes = crewCheckIn?.encode()
-            let telemetryContent = crewTelemetrySigningContent(
+            guard let telemetryContent = crewTelemetrySigningContent(
                 groupID: groupID,
                 epoch: epoch,
                 messageID: messageID,
                 timestampMs: timestampMs,
                 locationBytes: locBytes,
                 checkInBytes: checkBytes
-            )
-            guard let telemetrySig = sign(telemetryContent), telemetrySig.count == 64 else {
+            ), let telemetrySig = sign(telemetryContent), telemetrySig.count == 64 else {
                 throw GroupCryptoError.signingFailed
             }
             if let locBytes {
@@ -1210,7 +1218,7 @@ enum GroupCrypto {
                 senderNostrSchnorrSig = value
             case .crewLocation where value.count == CrewLocationBeacon.wireByteCount:
                 rawCrewLocation = value
-            case .crewCheckIn where value.count >= 2:
+            case .crewCheckIn where value.count == CrewCheckInPayload.wireByteCount:
                 rawCrewCheckIn = value
             case .crewTelemetrySig where value.count == 64:
                 crewTelemetrySig = value
@@ -1239,15 +1247,16 @@ enum GroupCrypto {
         // Verify sender's Ed25519 telemetry signature before trusting location or check-in pins.
         var verifiedLocation: CrewLocationBeacon?
         var verifiedCheckIn: CrewCheckInPayload?
-        if let telemetrySig = crewTelemetrySig, (rawCrewLocation != nil || rawCrewCheckIn != nil) {
-            let telemetryContent = crewTelemetrySigningContent(
-                groupID: envelope.groupID,
-                epoch: envelope.epoch,
-                messageID: messageID,
-                timestampMs: timestampMs,
-                locationBytes: rawCrewLocation,
-                checkInBytes: rawCrewCheckIn
-            )
+        if let telemetrySig = crewTelemetrySig,
+           (rawCrewLocation != nil || rawCrewCheckIn != nil),
+           let telemetryContent = crewTelemetrySigningContent(
+               groupID: envelope.groupID,
+               epoch: envelope.epoch,
+               messageID: messageID,
+               timestampMs: timestampMs,
+               locationBytes: rawCrewLocation,
+               checkInBytes: rawCrewCheckIn
+           ) {
             if verify(signature: telemetrySig, for: telemetryContent, publicKey: senderSigningKey) {
                 verifiedLocation = rawCrewLocation.flatMap(CrewLocationBeacon.decode)
                 verifiedCheckIn = rawCrewCheckIn.flatMap(CrewCheckInPayload.decode)
