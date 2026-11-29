@@ -120,7 +120,14 @@ extension ChatViewModel: ChatLiveVoiceContext {
         let isViewing = isAppActive && selectedPrivateChatPeer == groupPeerID
         if !isViewing {
             markPrivateChatUnread(groupPeerID)
-            notifyPrivateMessage(from: message.sender, message: message.content, peerID: groupPeerID)
+            let groupName = groupStore.group(for: groupPeerID)?.name ?? groupPeerID.id
+            notifyGroupMessage(
+                from: message.sender,
+                groupName: groupName,
+                message: message.content,
+                groupPeerID: groupPeerID,
+                isCatchUp: false
+            )
         }
     }
 

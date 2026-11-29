@@ -68,6 +68,7 @@ protocol ChatGroupContext: AnyObject {
     )
 
     // MARK: Conversation intents (group chats are direct-keyed)
+    func privateMessages(for peerID: PeerID) -> [BitchatMessage]
     @discardableResult
     func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String)
@@ -78,9 +79,18 @@ protocol ChatGroupContext: AnyObject {
     func addSystemMessage(_ content: String)
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID)
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID)
+    func notifyGroupMessage(from senderName: String, groupName: String, message: String, groupPeerID: PeerID, isCatchUp: Bool)
+    func notifyGroupInvite(from inviterName: String, groupName: String, notice: String, groupPeerID: PeerID)
 }
 
 extension ChatGroupContext {
+    func privateMessages(for peerID: PeerID) -> [BitchatMessage] { [] }
+    func notifyGroupMessage(from senderName: String, groupName: String, message: String, groupPeerID: PeerID, isCatchUp: Bool) {
+        notifyPrivateMessage(from: "\(senderName) @ \(groupName)", message: message, peerID: groupPeerID)
+    }
+    func notifyGroupInvite(from inviterName: String, groupName: String, notice: String, groupPeerID: PeerID) {
+        notifyPrivateMessage(from: inviterName, message: notice, peerID: groupPeerID)
+    }
     var groupOutboxStore: GroupOutboxStore? { nil }
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? { nil }
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? { nil }
@@ -118,6 +128,37 @@ extension ChatViewModel: ChatGroupContext {
 
     func myNoiseFingerprint() -> String {
         meshService.noiseIdentityFingerprint()
+    }
+
+    func notifyGroupMessage(
+        from senderName: String,
+        groupName: String,
+        message: String,
+        groupPeerID: PeerID,
+        isCatchUp: Bool
+    ) {
+        guard !isConversationMuted(for: groupPeerID) else { return }
+        NotificationService.shared.sendGroupMessageNotification(
+            from: senderName,
+            groupName: groupName,
+            message: message,
+            groupPeerID: groupPeerID,
+            isCatchUp: isCatchUp
+        )
+    }
+
+    func notifyGroupInvite(
+        from _: String,
+        groupName: String,
+        notice: String,
+        groupPeerID: PeerID
+    ) {
+        guard !isConversationMuted(for: groupPeerID) else { return }
+        NotificationService.shared.sendGroupInviteNotification(
+            groupName: groupName,
+            notice: notice,
+            groupPeerID: groupPeerID
+        )
     }
 
     func mySigningPublicKey() -> Data {

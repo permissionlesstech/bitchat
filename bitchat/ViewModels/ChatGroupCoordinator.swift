@@ -634,12 +634,26 @@ final class ChatGroupCoordinator {
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == groupPeerID
         if !isViewing {
             context.markPrivateChatUnread(groupPeerID)
-            let isRecent = Date().timeIntervalSince(messageDate) < 30
-            if isRecent {
-                context.notifyPrivateMessage(
-                    from: "\(senderName) @ \(group.name)",
+            let age = Date().timeIntervalSince(messageDate)
+            let isWithinNotifyWindow = age <= TransportConfig.nostrDMSubscribeLookbackSeconds
+            let isReactionOff = MessageInteractionCodec.isReactionToggleOff(
+                content: plaintext.content,
+                matchingActor: { candidate in
+                    if let candidatePeer = candidate.senderPeerID {
+                        return candidatePeer == senderPeerID
+                    }
+                    return candidate.sender == senderName
+                },
+                in: context.privateMessages(for: groupPeerID)
+            )
+            if isWithinNotifyWindow && !isReactionOff {
+                let isCatchUp = age > TransportConfig.notificationCatchUpThresholdSeconds
+                context.notifyGroupMessage(
+                    from: senderName,
+                    groupName: group.name,
                     message: plaintext.content,
-                    peerID: groupPeerID
+                    groupPeerID: groupPeerID,
+                    isCatchUp: isCatchUp
                 )
             }
         }
@@ -899,7 +913,12 @@ private extension ChatGroupCoordinator {
             )
             context.addSystemMessage(notice)
             context.markPrivateChatUnread(sanitizedGroup.peerID)
-            context.notifyPrivateMessage(from: inviter, message: notice, peerID: sanitizedGroup.peerID)
+            context.notifyGroupInvite(
+                from: inviter,
+                groupName: trimmedName,
+                notice: notice,
+                groupPeerID: sanitizedGroup.peerID
+            )
         } else if isInvite == false, let existing, state.epoch > existing.epoch {
             SecureLogger.info("Group '\(trimmedName)' rotated to epoch \(state.epoch)", category: .session)
         }

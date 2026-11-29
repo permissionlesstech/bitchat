@@ -51,13 +51,15 @@ final class NotificationService {
         var setCategories: (Set<UNNotificationCategory>) -> Void
         var removeAllDelivered: () -> Void
         var removeAllPending: () -> Void
+        var removeDeliveredForThreads: (Set<String>) -> Void
 
         static let noop = Dependencies(
             requestAuthorization: { _, completion in completion(false, nil) },
             deliver: { _ in },
             setCategories: { _ in },
             removeAllDelivered: {},
-            removeAllPending: {}
+            removeAllPending: {},
+            removeDeliveredForThreads: { _ in }
         )
 
         static func system(
@@ -87,6 +89,18 @@ final class NotificationService {
                 },
                 removeAllPending: {
                     center.removeAllPendingNotificationRequests()
+                },
+                removeDeliveredForThreads: { threadIdentifiers in
+                    guard !threadIdentifiers.isEmpty else { return }
+                    Task {
+                        let delivered = await center.deliveredNotifications()
+                        let matchingIDs = delivered
+                            .filter { threadIdentifiers.contains($0.request.content.threadIdentifier) }
+                            .map(\.request.identifier)
+                        if !matchingIDs.isEmpty {
+                            center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+                        }
+                    }
                 }
             )
         }
@@ -113,6 +127,21 @@ final class NotificationService {
     /// Category for the "bitchatters nearby" notification, carrying the wave quick action.
     static let nearbyCategoryID = "chat.bitchat.category.nearby"
     static let waveActionID = "chat.bitchat.action.wave"
+    static let nearbyTargetValue = "nearby"
+
+    /// Canonical thread identifiers so iOS/macOS groups notifications per
+    /// conversation and opening a chat/channel can clear its delivered alerts.
+    static func directThreadID(for key: String) -> String { "dm-\(key)" }
+    static func groupThreadID(for peerID: PeerID) -> String { "group-\(peerID.id)" }
+    static func geohashThreadID(for geohash: String) -> String { "geo-\(geohash.lowercased())" }
+    static func verificationThreadID(for peerID: PeerID) -> String { "verify-\(peerID.id)" }
+    static let meshMentionsThreadID = "mesh-mentions"
+    static let nearbyThreadID = "mesh-nearby"
+
+    /// Minimum interval between alert chimes on the same notification thread,
+    /// preventing rapid-fire bursts (multi-message typing or Nostr catch-up)
+    /// from playing repeated notification sounds back-to-back.
+    static let defaultSoundThrottleSeconds: TimeInterval = 2.5
 
     /// Copy used when `NotificationPrivacySettings.hideMessagePreviews` is on.
     /// These say that something arrived without naming who sent it, quoting it,
@@ -120,6 +149,12 @@ final class NotificationService {
     private enum Redacted {
         static var directMessageTitle: String {
             String(localized: "notification.redacted.dm.title", defaultValue: "🔒 New DM", comment: "Lock-screen notification title for a received direct message when message previews are hidden; deliberately names neither the sender nor the content")
+        }
+        static var groupMessageTitle: String {
+            String(localized: "notification.redacted.group.title", defaultValue: "🔒 New group message", comment: "Lock-screen notification title for a received group message when message previews are hidden; deliberately names neither the sender nor the group")
+        }
+        static var groupInviteTitle: String {
+            String(localized: "notification.redacted.group_invite.title", defaultValue: "🔒 New group invite", comment: "Lock-screen notification title when added to a private group and message previews are hidden; deliberately omits the group name and inviter")
         }
         static var mentionTitle: String {
             String(localized: "notification.redacted.mention.title", defaultValue: "🫵 You were mentioned", comment: "Lock-screen notification title telling someone they were mentioned when message previews are hidden; deliberately omits who mentioned them")
@@ -149,6 +184,10 @@ final class NotificationService {
     private let isRunningTestsProvider: () -> Bool
     private let dependencies: Dependencies
     private let postGeneration: NotificationPostGeneration
+    private let nowProvider: () -> Date
+    private let soundThrottleSeconds: TimeInterval
+    private let soundLock = NSLock()
+    private var lastSoundAtByThread: [String: Date] = [:]
 
     /// Returns true if running in test environment (XCTest, Swift Testing, or CI)
     private var isRunningTests: Bool {
@@ -163,18 +202,24 @@ final class NotificationService {
         self.dependencies = TestEnvironment.isRunningTests
             ? .noop
             : .system(generation: postGeneration)
+        self.nowProvider = Date.init
+        self.soundThrottleSeconds = Self.defaultSoundThrottleSeconds
     }
 
     internal init(
         isRunningTestsProvider: @escaping () -> Bool = { TestEnvironment.isRunningTests },
         dependencies: Dependencies = .noop,
         postGeneration: NotificationPostGeneration = NotificationPostGeneration(),
-        hidePreviewsProvider: @escaping () -> Bool = { NotificationPrivacySettings.hideMessagePreviews }
+        hidePreviewsProvider: @escaping () -> Bool = { NotificationPrivacySettings.hideMessagePreviews },
+        nowProvider: @escaping () -> Date = Date.init,
+        soundThrottleSeconds: TimeInterval = NotificationService.defaultSoundThrottleSeconds
     ) {
         self.isRunningTestsProvider = isRunningTestsProvider
         self.dependencies = dependencies
         self.postGeneration = postGeneration
         self.hidePreviewsProvider = hidePreviewsProvider
+        self.nowProvider = nowProvider
+        self.soundThrottleSeconds = soundThrottleSeconds
     }
 
     /// Panic-wipe hook: invalidates any in-flight posts and removes all delivered
@@ -185,21 +230,30 @@ final class NotificationService {
         guard !isRunningTests else { return }
         // Invalidate first so a post finishing concurrently takes itself back out.
         postGeneration.invalidate()
+        soundLock.withLock { lastSoundAtByThread.removeAll(keepingCapacity: false) }
         dependencies.removeAllPending()
         dependencies.removeAllDelivered()
+    }
+
+    func removeDeliveredNotifications(forThreadIdentifiers threadIdentifiers: Set<String>) {
+        guard !isRunningTests, !threadIdentifiers.isEmpty else { return }
+        dependencies.removeDeliveredForThreads(threadIdentifiers)
     }
 
     func requestAuthorization() {
         guard !isRunningTests else { return }
         registerCategories()
-        dependencies.requestAuthorization([.alert, .sound, .badge]) { _, _ in }
+        dependencies.requestAuthorization([.alert, .sound]) { _, _ in }
     }
 
-    private func registerCategories() {
+    func registerCategories() {
+        guard !isRunningTests else { return }
+        // Require device authentication so a locked device cannot transmit
+        // onto the local mesh when someone taps Wave from the lock screen.
         let wave = UNNotificationAction(
             identifier: Self.waveActionID,
             title: String(localized: "notification.action.wave", comment: "Title of the notification action button that sends a friendly wave back to a nearby person"),
-            options: []
+            options: [.authenticationRequired]
         )
         let nearby = UNNotificationCategory(
             identifier: Self.nearbyCategoryID,
@@ -216,16 +270,21 @@ final class NotificationService {
         identifier: String,
         userInfo: [String: Any]? = nil,
         interruptionLevel: UNNotificationInterruptionLevel = .active,
-        categoryIdentifier: String? = nil
+        categoryIdentifier: String? = nil,
+        threadIdentifier: String? = nil,
+        silent: Bool = false
     ) {
         guard !isRunningTests else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = .default
+        content.sound = shouldPlaySound(forThreadIdentifier: threadIdentifier, silent: silent) ? .default : nil
         content.interruptionLevel = interruptionLevel
         if let categoryIdentifier = categoryIdentifier {
             content.categoryIdentifier = categoryIdentifier
+        }
+        if let threadIdentifier = threadIdentifier {
+            content.threadIdentifier = threadIdentifier
         }
 
         if let userInfo = userInfo {
@@ -241,23 +300,151 @@ final class NotificationService {
         dependencies.deliver(request)
     }
 
-    func sendMentionNotification(from sender: String, message: String) {
-        let title = hidePreviews ? Redacted.mentionTitle : "🫵 You were mentioned by \(sender)"
+    func sendMentionNotification(
+        from sender: String,
+        message: String,
+        channel: ChannelID = .mesh
+    ) {
+        let title = hidePreviews
+            ? Redacted.mentionTitle
+            : String(
+                format: String(
+                    localized: "notification.mention.title",
+                    defaultValue: "🫵 You were mentioned by %@",
+                    comment: "Notification title when mentioned in a public chat; placeholder is the sender nickname"
+                ),
+                locale: .current,
+                sender
+            )
         let body = hidePreviews ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
         let identifier = "mention-\(UUID().uuidString)"
 
-        sendLocalNotification(title: title, body: body, identifier: identifier)
+        let userInfo: [String: Any]
+        let threadIdentifier: String
+        switch channel {
+        case .mesh:
+            userInfo = ["target": Self.nearbyTargetValue]
+            threadIdentifier = Self.meshMentionsThreadID
+        case .location(let geohashChannel):
+            let geohash = geohashChannel.geohash
+            userInfo = ["deeplink": "bitchat://geohash/\(geohash)"]
+            threadIdentifier = Self.geohashThreadID(for: geohash)
+        }
+
+        sendLocalNotification(
+            title: title,
+            body: body,
+            identifier: identifier,
+            userInfo: userInfo,
+            interruptionLevel: .timeSensitive,
+            threadIdentifier: threadIdentifier
+        )
     }
 
-    func sendPrivateMessageNotification(from sender: String, message: String, peerID: PeerID) {
-        let title = hidePreviews ? Redacted.directMessageTitle : "🔒 DM from \(sender)"
+    func sendPrivateMessageNotification(
+        from sender: String,
+        message: String,
+        peerID: PeerID,
+        threadKey: String? = nil,
+        isCatchUp: Bool = false
+    ) {
+        let title = hidePreviews
+            ? Redacted.directMessageTitle
+            : String(
+                format: String(
+                    localized: "notification.dm.title",
+                    defaultValue: "🔒 DM from %@",
+                    comment: "Notification title for a received direct message; placeholder is the sender nickname"
+                ),
+                locale: .current,
+                sender
+            )
         let body = hidePreviews ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
-        let identifier = "private-\(UUID().uuidString)"
+        let threadIdentifier = Self.directThreadID(for: threadKey ?? peerID.id)
+        // Coalesce offline catch-up bursts (e.g. Nostr reconnect replay) into
+        // one updatable notification per thread instead of stacking N banners.
+        let identifier = isCatchUp
+            ? "private-catchup-\(threadIdentifier)"
+            : "private-\(UUID().uuidString)"
         // Routing payload, not display copy: `userInfo` never reaches the lock
         // screen, and the conversation to open still has to be identifiable.
         let userInfo = ["peerID": peerID.id]
 
-        sendLocalNotification(title: title, body: body, identifier: identifier, userInfo: userInfo)
+        sendLocalNotification(
+            title: title,
+            body: body,
+            identifier: identifier,
+            userInfo: userInfo,
+            interruptionLevel: .timeSensitive,
+            threadIdentifier: threadIdentifier
+        )
+    }
+
+    func sendGroupMessageNotification(
+        from sender: String,
+        groupName: String,
+        message: String,
+        groupPeerID: PeerID,
+        isCatchUp: Bool = false
+    ) {
+        let title = hidePreviews
+            ? Redacted.groupMessageTitle
+            : String(
+                format: String(
+                    localized: "notification.group.title",
+                    defaultValue: "💬 %@ in %@",
+                    comment: "Notification title for a received group message; placeholders are the sender nickname and group name"
+                ),
+                locale: .current,
+                sender,
+                groupName
+            )
+        let body = hidePreviews ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
+        let threadIdentifier = Self.groupThreadID(for: groupPeerID)
+        let identifier = isCatchUp
+            ? "private-catchup-\(threadIdentifier)"
+            : "private-\(UUID().uuidString)"
+        let userInfo = ["peerID": groupPeerID.id]
+
+        sendLocalNotification(
+            title: title,
+            body: body,
+            identifier: identifier,
+            userInfo: userInfo,
+            interruptionLevel: .timeSensitive,
+            threadIdentifier: threadIdentifier
+        )
+    }
+
+    func sendGroupInviteNotification(
+        groupName: String,
+        notice: String,
+        groupPeerID: PeerID
+    ) {
+        let title = hidePreviews
+            ? Redacted.groupInviteTitle
+            : String(
+                format: String(
+                    localized: "notification.group_invite.title",
+                    defaultValue: "👥 Added to %@",
+                    comment: "Notification title when added to a private group; placeholder is the group name"
+                ),
+                locale: .current,
+                groupName
+            )
+        let body = hidePreviews ? Redacted.body : notice
+        let threadIdentifier = Self.groupThreadID(for: groupPeerID)
+        let identifier = "private-group-invite-\(groupPeerID.id)"
+        let userInfo = ["peerID": groupPeerID.id]
+
+        sendLocalNotification(
+            title: title,
+            body: body,
+            identifier: identifier,
+            userInfo: userInfo,
+            interruptionLevel: .timeSensitive,
+            threadIdentifier: threadIdentifier
+        )
     }
 
     // Geohash public chat notification with deep link to a specific geohash
@@ -269,13 +456,34 @@ final class NotificationService {
         let identifier = "geo-activity-\(geohash)-\(Date().timeIntervalSince1970)"
         let deeplink = "bitchat://geohash/\(geohash)"
         let userInfo: [String: Any] = ["deeplink": deeplink]
-        sendLocalNotification(title: title, body: body, identifier: identifier, userInfo: userInfo)
+        sendLocalNotification(
+            title: title,
+            body: body,
+            identifier: identifier,
+            userInfo: userInfo,
+            interruptionLevel: .active,
+            threadIdentifier: Self.geohashThreadID(for: geohash)
+        )
     }
 
-    func sendVerificationNotification(title: String, body: String, identifier: String) {
+    func sendVerificationNotification(
+        title: String,
+        body: String,
+        identifier: String,
+        peerID: PeerID? = nil
+    ) {
         let resolvedTitle = hidePreviews ? Redacted.verificationTitle : title
         let resolvedBody = hidePreviews ? Redacted.body : body
-        sendLocalNotification(title: resolvedTitle, body: resolvedBody, identifier: identifier)
+        let userInfo: [String: Any]? = peerID.map { ["peerID": $0.id] }
+        let threadIdentifier = peerID.map { Self.verificationThreadID(for: $0) }
+        sendLocalNotification(
+            title: resolvedTitle,
+            body: resolvedBody,
+            identifier: identifier,
+            userInfo: userInfo,
+            interruptionLevel: .active,
+            threadIdentifier: threadIdentifier
+        )
     }
 
     func sendNetworkAvailableNotification(peerCount: Int) {
@@ -290,8 +498,24 @@ final class NotificationService {
             title: title,
             body: body,
             identifier: identifier,
-            interruptionLevel: .timeSensitive,
-            categoryIdentifier: Self.nearbyCategoryID
+            userInfo: ["target": Self.nearbyTargetValue],
+            interruptionLevel: .active,
+            categoryIdentifier: Self.nearbyCategoryID,
+            threadIdentifier: Self.nearbyThreadID
         )
+    }
+
+    private func shouldPlaySound(forThreadIdentifier threadIdentifier: String?, silent: Bool) -> Bool {
+        guard !silent else { return false }
+        guard let threadIdentifier, soundThrottleSeconds > 0 else { return true }
+        let now = nowProvider()
+        return soundLock.withLock {
+            if let last = lastSoundAtByThread[threadIdentifier],
+               now.timeIntervalSince(last) < soundThrottleSeconds {
+                return false
+            }
+            lastSoundAtByThread[threadIdentifier] = now
+            return true
+        }
     }
 }

@@ -91,12 +91,18 @@ protocol ChatPublicConversationContext: ChatIdentityContext {
     // MARK: Notifications
     /// Posts the you-were-mentioned local notification.
     func notifyMention(from sender: String, message: String)
+    /// Channel-aware mention notification carrying routing metadata (mesh vs geohash).
+    func notifyMention(from sender: String, message: String, channel: ChannelID)
 }
 
 extension ChatPublicConversationContext {
     @discardableResult
     func appendPublicMessages(_ messages: [BitchatMessage], to conversationID: ConversationID) -> [BitchatMessage] {
         messages.filter { appendPublicMessage($0, to: conversationID) }
+    }
+
+    func notifyMention(from sender: String, message: String, channel: ChannelID) {
+        notifyMention(from: sender, message: message)
     }
 }
 
@@ -163,6 +169,10 @@ extension ChatViewModel: ChatPublicConversationContext {
 
     func notifyMention(from sender: String, message: String) {
         NotificationService.shared.sendMentionNotification(from: sender, message: message)
+    }
+
+    func notifyMention(from sender: String, message: String, channel: ChannelID) {
+        NotificationService.shared.sendMentionNotification(from: sender, message: message, channel: channel)
     }
 }
 
@@ -441,9 +451,10 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         return "\(senderPeerID?.id ?? "")|\(msKey)|\(content)"
     }
 
-    func handlePublicMessage(_ message: BitchatMessage) {
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool {
         let finalMessage = context.processActionMessage(message)
-        if context.isMessageBlocked(finalMessage) { return }
+        if context.isMessageBlocked(finalMessage) { return false }
 
         let isGeo = finalMessage.senderPeerID?.isGeoChat == true
         let isSystem = finalMessage.sender == "system"
@@ -452,15 +463,15 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             let senderKey = normalizedSenderKey(for: finalMessage)
             let contentKey = context.normalizedContentKey(finalMessage.content)
             if !context.allowPublicMessage(senderKey: senderKey, contentKey: contentKey) {
-                return
+                return false
             }
         }
 
-        if !isSystem && finalMessage.content.count > 16000 { return }
+        if !isSystem && finalMessage.content.count > 16000 { return false }
         // Empty content never rendered before (the old visible-array enqueue
         // filtered it); with the store as the sole timeline it is dropped
         // outright instead of lingering invisibly in a backing buffer.
-        guard finalMessage.content.hasNonWhitespaceContent else { return }
+        guard finalMessage.content.hasNonWhitespaceContent else { return false }
 
         // Resolve the destination conversation. System messages surface on
         // the active channel (matching their old visible-only routing); geo
@@ -474,7 +485,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         } else {
             destination = .mesh
         }
-        guard let destination else { return }
+        guard let destination else { return false }
 
         // A live copy of a message already rendered as an archived echo
         // (e.g. re-served by a peer's gossip sync) would duplicate the row.
@@ -484,7 +495,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
                 timestamp: finalMessage.timestamp,
                 content: finalMessage.content
             )
-            if archivedEchoKeys.contains(key) { return }
+            if archivedEchoKeys.contains(key) { return false }
         }
 
         let channelMatches: Bool = {
@@ -498,30 +509,67 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             // Visible-channel arrivals are batched: the pipeline's ~80 ms
             // flush commits them to the store (which dedups by ID), keeping
             // the deliberate UI flush cadence.
-            guard !context.publicConversationContainsMessage(withID: finalMessage.id, in: destination) else { return }
+            guard !context.publicConversationContainsMessage(withID: finalMessage.id, in: destination) else {
+                return false
+            }
             context.enqueuePublicMessage(finalMessage, to: destination)
+            return true
         } else {
             // Background-channel arrivals have no rendering observers to
             // batch for; they land in the store immediately.
-            context.appendPublicMessage(finalMessage, to: destination)
+            return context.appendPublicMessage(finalMessage, to: destination)
         }
     }
 
     func checkForMentions(_ message: BitchatMessage) {
+        guard !message.isPrivate else { return }
         guard let mentions = message.mentions, !mentions.isEmpty else { return }
-        let myNickname = context.nickname.normalizedNickname
+        let myNickname = context.nickname.normalizedNickname.lowercased()
+        let isGeoMessage = message.senderPeerID?.isGeoChat == true
         var myTokens: Set<String> = [myNickname]
-        let meshPeers = context.meshPeerNicknames()
-        let collisions = meshPeers.values.filter { $0.normalizedNickname.hasPrefix(myNickname + "#") }
-        if !collisions.isEmpty {
-            let suffix = "#" + String(context.myPeerID.id.prefix(4))
-            myTokens = [myNickname + suffix]
+
+        if isGeoMessage {
+            let targetGeohash: String? = {
+                if case .location(let channel) = context.activeChannel {
+                    return channel.geohash
+                }
+                return context.currentGeohash
+            }()
+            if let geohash = targetGeohash,
+               let identity = try? context.deriveNostrIdentity(forGeohash: geohash) {
+                let suffix = "#" + String(identity.publicKeyHex.suffix(4)).lowercased()
+                myTokens.insert(myNickname + suffix)
+            }
+        } else {
+            let meshPeers = context.meshPeerNicknames()
+            let collisions = meshPeers.values.filter {
+                $0.normalizedNickname.lowercased().hasPrefix(myNickname + "#")
+            }
+            let suffix = "#" + String(context.myPeerID.id.prefix(4)).lowercased()
+            if !collisions.isEmpty {
+                myTokens = [myNickname + suffix]
+            } else {
+                myTokens.insert(myNickname + suffix)
+            }
         }
-        let isMentioned = mentions.contains { myTokens.contains($0.normalizedNickname) }
+
+        let isMentioned = mentions.contains { myTokens.contains($0.normalizedNickname.lowercased()) }
 
         if isMentioned && !isOwnMessage(message) {
+            let mentionChannel: ChannelID = {
+                if isGeoMessage {
+                    if case .location(let channel) = context.activeChannel {
+                        return .location(channel)
+                    }
+                    if let geohash = context.currentGeohash {
+                        let level = GeohashChannelLevel.allCases.first { $0.precision == geohash.count } ?? .city
+                        return .location(GeohashChannel(level: level, geohash: geohash))
+                    }
+                }
+                return .mesh
+            }()
             SecureLogger.info("🔔 Mention from \(message.sender)", category: .session)
-            context.notifyMention(from: message.sender, message: message.content)
+            context.notifyMention(from: message.sender, message: message.content, channel: mentionChannel)
         }
     }
 

@@ -481,7 +481,20 @@ final class ChatPrivateConversationCoordinator {
         }
 
         if !isViewing && shouldMarkUnread {
-            context.notifyPrivateMessage(from: senderName, message: pm.content, peerID: conversationPeerID)
+            let isReactionOff = MessageInteractionCodec.isReactionToggleOff(
+                content: pm.content,
+                matchingActor: { $0.senderPeerID != context.myPeerID && $0.sender != context.nickname },
+                in: context.privateMessages(for: conversationPeerID)
+            )
+            if !isReactionOff {
+                let isCatchUp = Date().timeIntervalSince(messageTimestamp) > TransportConfig.notificationCatchUpThresholdSeconds
+                context.notifyPrivateMessage(
+                    from: senderName,
+                    message: pm.content,
+                    peerID: conversationPeerID,
+                    isCatchUp: isCatchUp
+                )
+            }
         }
 
     }
@@ -637,7 +650,20 @@ final class ChatPrivateConversationCoordinator {
             }
         } else {
             context.markPrivateChatUnread(peerID)
-            context.notifyPrivateMessage(from: message.sender, message: message.content, peerID: peerID)
+            let isReactionOff = MessageInteractionCodec.isReactionToggleOff(
+                content: message.content,
+                matchingActor: { $0.senderPeerID != context.myPeerID && $0.sender != context.nickname },
+                in: context.privateMessages(for: peerID)
+            )
+            if !isReactionOff {
+                let isCatchUp = Date().timeIntervalSince(message.timestamp) > TransportConfig.notificationCatchUpThresholdSeconds
+                context.notifyPrivateMessage(
+                    from: message.sender,
+                    message: message.content,
+                    peerID: peerID,
+                    isCatchUp: isCatchUp
+                )
+            }
         }
 
         // Once both sides have sent a 1:1 DM over BLE, exchange signed Nostr

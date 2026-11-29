@@ -70,18 +70,55 @@ extension ChatViewModel {
         }
     }
 
-    func isConversationMuted(for peerID: PeerID) -> Bool {
-        let muted = InboxMutedChats.mutedKeys()
+    func canonicalMuteKey(for peerID: PeerID) -> String {
+        if peerID.isGroup {
+            return peerID.id
+        }
+        return getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint() ?? peerID.id
+    }
+
+    func isConversationMuted(for peerID: PeerID, in defaults: UserDefaults = .standard) -> Bool {
+        let muted = InboxMutedChats.mutedKeys(in: defaults)
         guard !muted.isEmpty else { return false }
         if muted.contains(peerID.id) {
             return true
         }
         if !peerID.isGroup,
-           let fingerprint = getFingerprint(for: peerID),
+           let fingerprint = getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint(),
            muted.contains(fingerprint) {
             return true
         }
         return false
+    }
+
+    /// Toggles notification/audio mute using `canonicalMuteKey(for:)` while
+    /// migrating/clearing any legacy raw-ID mute entry so existing users can
+    /// always unmute offline non-favorite conversations.
+    @discardableResult
+    func toggleConversationMute(for peerID: PeerID, in defaults: UserDefaults = .standard) -> Bool {
+        let canonicalKey = canonicalMuteKey(for: peerID)
+        var aliasKeys: Set<String> = [peerID.id]
+        if !peerID.isGroup {
+            if let fp = getFingerprint(for: peerID) {
+                aliasKeys.insert(fp)
+            }
+            if let noiseFP = peerID.noiseKey?.sha256Fingerprint() {
+                aliasKeys.insert(noiseFP)
+            }
+        }
+        aliasKeys.remove(canonicalKey)
+
+        let muted = InboxMutedChats.mutedKeys(in: defaults)
+        let wasMuted = muted.contains(canonicalKey) || !muted.isDisjoint(with: aliasKeys)
+        if wasMuted {
+            InboxMutedChats.unmute(canonicalKey, in: defaults)
+            for alias in aliasKeys {
+                InboxMutedChats.unmute(alias, in: defaults)
+            }
+            return false
+        }
+        InboxMutedChats.toggle(canonicalKey, in: defaults)
+        return true
     }
 
     func setInboxConversationUnread(_ unread: Bool, for peerID: PeerID, pinKey: String) {

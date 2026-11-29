@@ -240,8 +240,7 @@ final class PrivateConversationModel {
     }
 
     func toggleMute(for peerID: PeerID) {
-        let key = autoListenPolicyKey(for: peerID)
-        InboxMutedChats.toggle(key)
+        chatViewModel.toggleConversationMute(for: peerID)
         settingsRevision &+= 1
     }
 

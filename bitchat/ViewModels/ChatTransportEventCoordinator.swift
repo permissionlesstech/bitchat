@@ -38,7 +38,8 @@ protocol ChatTransportEventContext: AnyObject {
     // MARK: Inbound message handling
     func isMessageBlocked(_ message: BitchatMessage) -> Bool
     func handlePrivateMessage(_ message: BitchatMessage)
-    func handlePublicMessage(_ message: BitchatMessage)
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool
     func checkForMentions(_ message: BitchatMessage)
     func sendHapticFeedback(for message: BitchatMessage)
     func parseMentions(from content: String) -> [String]
@@ -321,9 +322,10 @@ private extension ChatTransportEventCoordinator {
             mentions: mentions.isEmpty ? nil : mentions
         )
 
-        context.handlePublicMessage(message)
-        context.checkForMentions(message)
-        context.sendHapticFeedback(for: message)
+        if context.handlePublicMessage(message) {
+            context.checkForMentions(message)
+            context.sendHapticFeedback(for: message)
+        }
     }
 
     @MainActor
@@ -337,12 +339,11 @@ private extension ChatTransportEventCoordinator {
 
         if message.isPrivate {
             context.handlePrivateMessage(message)
-        } else {
-            context.handlePublicMessage(message)
+            context.sendHapticFeedback(for: message)
+        } else if context.handlePublicMessage(message) {
+            context.checkForMentions(message)
+            context.sendHapticFeedback(for: message)
         }
-
-        context.checkForMentions(message)
-        context.sendHapticFeedback(for: message)
         return true
     }
 

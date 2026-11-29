@@ -90,7 +90,6 @@ final class ChatViewModelBootstrapper {
         configureBridge()
         configureBridgeCourier()
         bindTeleportState()
-        requestNotifications()
         registerObservers()
     }
 }
@@ -771,10 +770,6 @@ private extension ChatViewModelBootstrapper {
                 }
             }
             .store(in: &viewModel.cancellables)
-    }
-
-    func requestNotifications() {
-        NotificationService.shared.requestAuthorization()
     }
 
     func registerObservers() {

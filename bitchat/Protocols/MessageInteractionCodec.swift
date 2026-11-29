@@ -284,6 +284,28 @@ enum MessageInteractionCodec {
         return ParsedReaction(targetShortID: targetShortID, emoji: emoji)
     }
 
+    /// Returns `true` when `content` is a reaction control payload whose arrival
+    /// toggled an existing reaction OFF (resulting in an even non-zero count
+    /// for that actor, target message, and emoji in `messages`).
+    static func isReactionToggleOff(
+        content: String,
+        matchingActor: (BitchatMessage) -> Bool,
+        in messages: [BitchatMessage]
+    ) -> Bool {
+        guard let parsed = parseReaction(from: content) else { return false }
+        var count = 0
+        for message in messages where message.sender != "system" {
+            guard matchingActor(message),
+                  let candidate = parseReaction(from: message.content),
+                  candidate.targetShortID == parsed.targetShortID,
+                  candidate.emoji == parsed.emoji else {
+                continue
+            }
+            count += 1
+        }
+        return count > 0 && count % 2 == 0
+    }
+
     struct ReactionSummary {
         let reactionsByMessageID: [String: [AggregatedReaction]]
         let consumedControlMessageIDs: Set<String>

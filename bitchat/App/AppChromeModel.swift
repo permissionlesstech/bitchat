@@ -29,6 +29,15 @@ final class AppChromeModel {
     /// that did not commit must be visible, not just logged — the person who
     /// triggered it needs to know data may remain on the device.
     private(set) var panicWipeBlocked = false
+    /// One-shot tab switch requested by notification tap routing (consumed by ContentView).
+    var requestedRootTab: AppRootTab?
+    /// Monotonic token incremented when notification routing needs to dismiss
+    /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
+    private(set) var dismissWalkieTalkieToken: UInt = 0
+    /// Lowercased geohash of the Places Chat currently visible on screen
+    /// (`selectedTab == .places`, chat mode, and no DM sheet covering it); `nil`
+    /// whenever another root tab, Place Feed, Places list, or DM is visible.
+    var visibleGeohashChat: String?
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let onPanicWipe: () -> Void
@@ -101,6 +110,19 @@ final class AppChromeModel {
     func presentNotices(geoTab: Bool = false) {
         noticesSheetPrefersGeoTab = geoTab
         isNoticesSheetPresented = true
+    }
+
+    func requestRootTab(_ tab: AppRootTab) {
+        requestedRootTab = tab
+    }
+
+    func consumeRequestedRootTab() -> AppRootTab? {
+        defer { requestedRootTab = nil }
+        return requestedRootTab
+    }
+
+    func dismissWalkieTalkie() {
+        dismissWalkieTalkieToken &+= 1
     }
 
     /// Builds the mesh topology map model from the transport's gossiped

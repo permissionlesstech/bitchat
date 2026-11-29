@@ -38,7 +38,7 @@ final class PublicChatModel {
     @ObservationIgnored private var activeConversation: Conversation
     @ObservationIgnored private var activeConversationCancellable: AnyCancellable?
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
-    @ObservationIgnored private var isViewingNearbyMesh: Bool
+    @ObservationIgnored private(set) var isViewingNearbyMesh: Bool
 
     init(
         conversations: ConversationStore,
@@ -61,6 +61,10 @@ final class PublicChatModel {
         isViewingNearbyMesh = viewing
         if viewing {
             clearUnreadMesh()
+            NotificationService.shared.removeDeliveredNotifications(forThreadIdentifiers: [
+                NotificationService.nearbyThreadID,
+                NotificationService.meshMentionsThreadID
+            ])
         }
     }
 

@@ -95,6 +95,10 @@ private final class MockChatGroupContext: ChatGroupContext {
     private(set) var endPrivateChatCount = 0
     private(set) var systemMessages: [String] = []
 
+    func privateMessages(for peerID: PeerID) -> [BitchatMessage] {
+        appendedMessages.filter { $0.peerID == peerID }.map(\.message)
+    }
+
     @discardableResult
     func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool {
         appendedMessages.append((message, peerID))
@@ -424,6 +428,59 @@ struct ChatGroupCoordinatorContextTests {
 
         #expect(context.unreadMarkedPeers.isEmpty)
         #expect(context.notifiedMessages.isEmpty)
+    }
+
+    @Test
+    func delayedGroupMessage_notifiesAsCatchUpAndReactionToggleOffSuppressesNotification() throws {
+        let (context, coordinator, joined) = try makeJoinedGroup()
+        context.selectedPrivateChatPeer = nil
+        context.isAppActive = false
+
+        // Message delayed by 5 minutes (e.g. Tor bootstrap / courier) must still notify.
+        let fiveMinutesAgoMs = UInt64((Date().timeIntervalSince1970 - 300) * 1000)
+        let delayed = try GroupCrypto.sealMessage(
+            content: "delayed ping",
+            messageID: "grp-delay-1",
+            senderNickname: member.nickname,
+            senderSigningKey: member.member.signingKey,
+            timestampMs: fiveMinutesAgoMs,
+            groupID: joined.groupID,
+            epoch: joined.epoch,
+            key: groupKey,
+            sign: member.sign
+        )
+        coordinator.handleGroupMessagePayload(delayed, timestamp: Date())
+        #expect(context.notifiedMessages.count == 1)
+
+        // First reaction notifies; second reaction (toggle-off) does not notify.
+        context.clearRecordedEffects()
+        let reactOn = try GroupCrypto.sealMessage(
+            content: "[react:grp-dela:❤️]",
+            messageID: "grp-react-1",
+            senderNickname: member.nickname,
+            senderSigningKey: member.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            groupID: joined.groupID,
+            epoch: joined.epoch,
+            key: groupKey,
+            sign: member.sign
+        )
+        coordinator.handleGroupMessagePayload(reactOn, timestamp: Date())
+        #expect(context.notifiedMessages.count == 1)
+
+        let reactOff = try GroupCrypto.sealMessage(
+            content: "[react:grp-dela:❤️]",
+            messageID: "grp-react-2",
+            senderNickname: member.nickname,
+            senderSigningKey: member.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            groupID: joined.groupID,
+            epoch: joined.epoch,
+            key: groupKey,
+            sign: member.sign
+        )
+        coordinator.handleGroupMessagePayload(reactOff, timestamp: Date())
+        #expect(context.notifiedMessages.count == 1)
     }
 
     // MARK: Hybrid Nostr outbox & routing discovery
