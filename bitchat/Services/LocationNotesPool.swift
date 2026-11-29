@@ -71,6 +71,18 @@ final class LocationNotesPool {
         }
     }
 
+    /// Retracts a locally deleted event ID (e.g. a bridged board post's Nostr
+    /// copy) from any active pooled manager whose 9-cell grid covers `geohash`.
+    func retractEvent(id eventID: String, geohash: String) {
+        let target = geohash.lowercased()
+        for entry in entries.values {
+            let manager = entry.manager
+            if manager.geohash == target || Geohash.neighbors(of: manager.geohash).contains(target) {
+                manager.retractLocalEvent(id: eventID)
+            }
+        }
+    }
+
     /// Snapshot of currently loaded note counts per pooled geohash (used by
     /// the 3D globe activity layer).
     func activeNoteCounts() -> [String: Int] {

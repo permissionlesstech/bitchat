@@ -55,6 +55,11 @@ final class BoardStore {
         let rawPacket: Data
     }
 
+    private struct TombstoneKey: Hashable {
+        let postID: Data
+        let authorSigningKey: Data
+    }
+
     private struct StoredTombstone {
         let tombstone: BoardTombstonePacket
         let packet: BitchatPacket
@@ -128,7 +133,8 @@ final class BoardStore {
             let result = ingestLocked(wire, packet: packet, rawPacket: rawPacket, nowMs: nowMs)
             if result == .accepted {
                 persistLocked()
-                if case .post(let post) = wire {
+                if case .post(let post) = wire,
+                   posts.contains(where: { $0.post.postID == post.postID }) {
                     DispatchQueue.main.async { [weak self] in
                         self?.postArrivals.send(post)
                     }
@@ -159,6 +165,20 @@ final class BoardStore {
     }
 
     // MARK: - Maintenance
+
+    /// Drops expired posts and tombstones, updating `postsSnapshot` and disk
+    /// storage if anything changed.
+    func pruneExpired() {
+        let nowMs = currentMs()
+        queue.sync {
+            let postsBefore = posts.count
+            let tombstonesBefore = tombstones.count
+            pruneExpiredLocked(nowMs: nowMs)
+            if posts.count != postsBefore || tombstones.count != tombstonesBefore {
+                persistLocked()
+            }
+        }
+    }
 
     /// Panic wipe: drop all board data from memory and disk.
     func wipe() {
@@ -264,8 +284,11 @@ final class BoardStore {
         // cannot pin a tombstone past any legal expiry) and the receive time:
         // deletedAt is sender-chosen, so a far-future value must not retain
         // the tombstone longer than any post still able to arrive could live.
+        let (deletedPlusLifetime, deletedOverflow) = tombstone.deletedAt
+            .addingReportingOverflow(Limits.orphanTombstoneLifetimeMs)
+        let claimedRetain = deletedOverflow ? UInt64.max : deletedPlusLifetime
         let maxRetain = min(
-            tombstone.deletedAt &+ Limits.orphanTombstoneLifetimeMs,
+            claimedRetain,
             nowMs &+ Limits.orphanTombstoneLifetimeMs &+ Limits.clockSkewMs
         )
         let retainUntil: UInt64
@@ -323,8 +346,14 @@ final class BoardStore {
 
     private func removeTombstonesLocked(_ victims: ArraySlice<StoredTombstone>) {
         guard !victims.isEmpty else { return }
-        let victimIDs = Set(victims.map { $0.tombstone.postID })
-        tombstones.removeAll { victimIDs.contains($0.tombstone.postID) }
+        let victimKeys = Set(victims.map {
+            TombstoneKey(postID: $0.tombstone.postID, authorSigningKey: $0.tombstone.authorSigningKey)
+        })
+        tombstones.removeAll {
+            $0.isOrphan && victimKeys.contains(
+                TombstoneKey(postID: $0.tombstone.postID, authorSigningKey: $0.tombstone.authorSigningKey)
+            )
+        }
     }
 
     private func evictOldestLocked(from candidates: [StoredPost], keep: Int) {
