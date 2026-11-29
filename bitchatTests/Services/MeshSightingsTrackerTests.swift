@@ -80,13 +80,12 @@ struct MeshSightingsTrackerTests {
     }
 
     @Test
-    func newDayRemovesLegacyLastSeenAt() {
+    func removeLegacyKeysDeletesLastSeenAtWithoutATracker() {
         let defaults = makeDefaults()
-        _ = MeshSightingsTracker(defaults: defaults, now: { self.noon })
         // Builds up to 1.8.0 stored the last sighting time under this key.
         defaults.set(noon, forKey: "meshSightings.lastSeenAt")
 
-        _ = MeshSightingsTracker(defaults: defaults, now: { self.noon.addingTimeInterval(2 * 24 * 60 * 60) })
+        MeshSightingsTracker.removeLegacyKeys(from: defaults)
 
         #expect(defaults.object(forKey: "meshSightings.lastSeenAt") == nil)
     }
