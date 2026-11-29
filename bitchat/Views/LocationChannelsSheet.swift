@@ -306,7 +306,9 @@ struct LocationChannelsSheet: View {
 
     private var channelListContent: some View {
         ScrollView {
-            LazyVStack(spacing: 0) {
+            // Not lazy: a LazyVStack drops the focused geohash field's row
+            // when the keyboard opens (#1797).
+            VStack(spacing: 0) {
                 channelRow(title: Strings.meshTitle(peerListModel.reachableMeshPeerCount), subtitlePrefix: Strings.subtitlePrefix(geohash: "bluetooth", coverage: bluetoothRangeString()), isSelected: isMeshSelected, titleColor: palette.accentBlue, titleBold: peerListModel.reachableMeshPeerCount > 0) {
                     locationChannelsModel.select(ChannelID.mesh)
                     isPresented = false
@@ -413,7 +415,10 @@ struct LocationChannelsSheet: View {
                 Text(verbatim: "#")
                     .bitchatFont(size: 14)
                     .foregroundColor(palette.secondary)
-                TextField("geohash", text: $customGeohash)
+                TextField(
+                    String(localized: "location_channels.custom_geohash_placeholder", defaultValue: "geohash", comment: "Placeholder in the field where a user types a geohash to join"),
+                    text: $customGeohash
+                )
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
