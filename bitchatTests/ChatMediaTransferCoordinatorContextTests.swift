@@ -1728,7 +1728,11 @@ struct ChatMediaTransferCoordinatorContextTests {
     @Test @MainActor
     func cleanupLocalFile_andCleanupOutgoingLocalFile_purgeImageDownsamplerCache() throws {
         let context = MockChatMediaTransferContext()
-        let coordinator = ChatMediaTransferCoordinator(context: context)
+        let cache = ImageDownsampler.DownsampledCache()
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            purgeImageCache: { cache.purge(url: $0) }
+        )
         let filesRoot = try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
@@ -1750,8 +1754,8 @@ struct ChatMediaTransferCoordinatorContextTests {
         defer {
             try? FileManager.default.removeItem(at: outgoingURL)
             try? FileManager.default.removeItem(at: incomingURL)
-            ImageDownsampler.purge(url: outgoingURL)
-            ImageDownsampler.purge(url: incomingURL)
+            cache.purge(url: outgoingURL)
+            cache.purge(url: incomingURL)
         }
 
         try imageBytes.write(to: outgoingURL, options: .atomic)
@@ -1759,9 +1763,9 @@ struct ChatMediaTransferCoordinatorContextTests {
         try imageBytes.write(to: incomingURL, options: .atomic)
         try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: incomingURL.path)
 
-        _ = try #require(ImageDownsampler.loadDownsampledImage(from: outgoingURL, maxPixelSize: 64))
-        _ = try #require(ImageDownsampler.loadDownsampledImage(from: outgoingURL, maxPixelSize: 256))
-        _ = try #require(ImageDownsampler.loadDownsampledImage(from: incomingURL, maxPixelSize: 64))
+        _ = try #require(cache.loadDownsampledImage(from: outgoingURL, maxPixelSize: 64))
+        _ = try #require(cache.loadDownsampledImage(from: outgoingURL, maxPixelSize: 256))
+        _ = try #require(cache.loadDownsampledImage(from: incomingURL, maxPixelSize: 64))
 
         let outgoingMessage = BitchatMessage(
             id: UUID().uuidString,
@@ -1779,9 +1783,9 @@ struct ChatMediaTransferCoordinatorContextTests {
         // unless cleanupOutgoingLocalFile explicitly purged ImageDownsampler.
         try imageBytes.write(to: outgoingURL, options: .atomic)
         try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: outgoingURL.path)
-        #expect(ImageDownsampler.cachedImage(for: outgoingURL, maxPixelSize: 64) == nil)
-        #expect(ImageDownsampler.cachedImage(for: outgoingURL, maxPixelSize: 256) == nil)
-        #expect(ImageDownsampler.cachedImage(for: incomingURL, maxPixelSize: 64) != nil)
+        #expect(cache.cachedImage(for: outgoingURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: outgoingURL, maxPixelSize: 256) == nil)
+        #expect(cache.cachedImage(for: incomingURL, maxPixelSize: 64) != nil)
 
         let incomingMessage = BitchatMessage(
             id: UUID().uuidString,
@@ -1797,7 +1801,7 @@ struct ChatMediaTransferCoordinatorContextTests {
 
         try imageBytes.write(to: incomingURL, options: .atomic)
         try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: incomingURL.path)
-        #expect(ImageDownsampler.cachedImage(for: incomingURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: incomingURL, maxPixelSize: 64) == nil)
     }
 
     @Test @MainActor
@@ -1844,6 +1848,7 @@ struct ChatMediaTransferCoordinatorContextTests {
             .appendingPathComponent("panic-purge-\(UUID().uuidString).jpg")
         let imageBytes = TestImageFixtures.makeJPEG(width: 64, height: 64)
         let pinnedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let cache = ImageDownsampler.DownsampledCache()
 
         let preparer = PausedImagePreparer(
             outputURL: outputURL,
@@ -1853,17 +1858,18 @@ struct ChatMediaTransferCoordinatorContextTests {
                 [.modificationDate: pinnedDate],
                 ofItemAtPath: url.path
             )
-            _ = ImageDownsampler.loadDownsampledImage(from: url, maxPixelSize: 64)
+            #expect(cache.loadDownsampledImage(from: url, maxPixelSize: 64) != nil)
         }
         let coordinator = ChatMediaTransferCoordinator(
             context: context,
-            prepareImagePacket: { url in try preparer.prepare(url) }
+            prepareImagePacket: { url in try preparer.prepare(url) },
+            purgeImageCache: { cache.purge(url: $0) }
         )
         defer {
             preparer.release()
             try? FileManager.default.removeItem(at: sourceURL)
             try? FileManager.default.removeItem(at: outputURL)
-            ImageDownsampler.purge(url: outputURL)
+            cache.purge(url: outputURL)
         }
 
         coordinator.sendImage(from: sourceURL)
@@ -1891,7 +1897,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         // Rewriting the exact same bytes and mtime must still miss ImageDownsampler.
         try imageBytes.write(to: outputURL, options: .atomic)
         try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: outputURL.path)
-        #expect(ImageDownsampler.cachedImage(for: outputURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: outputURL, maxPixelSize: 64) == nil)
     }
 }
 

@@ -67,6 +67,13 @@ enum ImageDownsampler {
             cache.delegate = self
         }
 
+        deinit {
+            // NSCache holds an unowned(unsafe) delegate reference; detach before
+            // ivar teardown so -[NSCache dealloc] cannot invoke willEvictObject
+            // while properties such as `keysLock` are being destroyed.
+            storage.delegate = nil
+        }
+
         var _test_trackedPathCount: Int {
             keysLock.lock()
             defer { keysLock.unlock() }

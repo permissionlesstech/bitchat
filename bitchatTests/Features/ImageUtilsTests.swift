@@ -130,13 +130,20 @@ struct ImageUtilsTests {
             try? FileManager.default.removeItem(at: dir)
         }
 
+        let cache = ImageDownsampler.DownsampledCache()
         let sourceURL = try writeSourcePNG(size: CGSize(width: 128, height: 128), to: sourceDir)
         let fileURL = try ImageUtils.processImage(at: sourceURL, maxDimension: 128, outputDirectory: dir)
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
-        let decoded = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
-        let cached = try #require(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64))
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        let decoded = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        let cached = try #require(cache.cachedImage(for: fileURL, maxPixelSize: 64))
         #expect(decoded === cached)
 
+        cache.reset()
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+
+        // Exercise the static facade monotonically without positive cache-hit assertions
+        // that could race against parallel panic-wipe suites.
+        _ = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
         ImageDownsampler.resetForPanic()
         #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
     }
@@ -146,26 +153,31 @@ struct ImageUtilsTests {
         let dir = makeTemporaryDirectoryURL("image-purge-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
 
+        let cache = ImageDownsampler.DownsampledCache()
         let firstURL = try writeSourcePNG(size: CGSize(width: 256, height: 256), to: dir)
         let secondURL = try writeSourcePNG(size: CGSize(width: 256, height: 256), to: dir)
 
-        let firstSmall = try #require(ImageDownsampler.loadDownsampledImage(from: firstURL, maxPixelSize: 64))
-        let firstLarge = try #require(ImageDownsampler.loadDownsampledImage(from: firstURL, maxPixelSize: 256))
-        let secondSmall = try #require(ImageDownsampler.loadDownsampledImage(from: secondURL, maxPixelSize: 64))
+        let firstSmall = try #require(cache.loadDownsampledImage(from: firstURL, maxPixelSize: 64))
+        let firstLarge = try #require(cache.loadDownsampledImage(from: firstURL, maxPixelSize: 256))
+        let secondSmall = try #require(cache.loadDownsampledImage(from: secondURL, maxPixelSize: 64))
 
-        #expect(ImageDownsampler.cachedImage(for: firstURL, maxPixelSize: 64) === firstSmall)
-        #expect(ImageDownsampler.cachedImage(for: firstURL, maxPixelSize: 256) === firstLarge)
-        #expect(ImageDownsampler.cachedImage(for: secondURL, maxPixelSize: 64) === secondSmall)
+        #expect(cache.cachedImage(for: firstURL, maxPixelSize: 64) === firstSmall)
+        #expect(cache.cachedImage(for: firstURL, maxPixelSize: 256) === firstLarge)
+        #expect(cache.cachedImage(for: secondURL, maxPixelSize: 64) === secondSmall)
 
         let nonStandardFirstURL = dir
             .appendingPathComponent("nested", isDirectory: true)
             .appendingPathComponent("..")
             .appendingPathComponent(firstURL.lastPathComponent)
-        ImageDownsampler.purge(url: nonStandardFirstURL)
+        cache.purge(url: nonStandardFirstURL)
 
+        #expect(cache.cachedImage(for: firstURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: firstURL, maxPixelSize: 256) == nil)
+        #expect(cache.cachedImage(for: secondURL, maxPixelSize: 64) === secondSmall)
+
+        _ = try #require(ImageDownsampler.loadDownsampledImage(from: firstURL, maxPixelSize: 64))
+        ImageDownsampler.purge(url: nonStandardFirstURL)
         #expect(ImageDownsampler.cachedImage(for: firstURL, maxPixelSize: 64) == nil)
-        #expect(ImageDownsampler.cachedImage(for: firstURL, maxPixelSize: 256) == nil)
-        #expect(ImageDownsampler.cachedImage(for: secondURL, maxPixelSize: 64) === secondSmall)
     }
 
     @Test
@@ -174,39 +186,40 @@ struct ImageUtilsTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
+        let cache = ImageDownsampler.DownsampledCache()
         let fileURL = dir.appendingPathComponent("mutable.png")
         let initialData = TestImageFixtures.makePNG(width: 120, height: 60)
         try initialData.write(to: fileURL, options: .atomic)
         let initialDate = Date(timeIntervalSince1970: 1_700_000_000)
         try FileManager.default.setAttributes([.modificationDate: initialDate], ofItemAtPath: fileURL.path)
 
-        let firstLarge = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 256))
-        let firstSmall = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        let firstLarge = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 256))
+        let firstSmall = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
         #expect(firstLarge.size.width > firstLarge.size.height)
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 256) === firstLarge)
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) === firstSmall)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 256) === firstLarge)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) === firstSmall)
 
         // Same byte length but newer modification date must also invalidate.
         let sameSizeDate = Date(timeIntervalSince1970: 1_700_000_010)
         try FileManager.default.setAttributes([.modificationDate: sameSizeDate], ofItemAtPath: fileURL.path)
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 256) == nil)
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 256) == nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
 
         // Re-warm then overwrite with different dimensions.
-        _ = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 256))
-        _ = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        _ = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 256))
+        _ = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
         let updatedData = TestImageFixtures.makePNG(width: 60, height: 120)
         try updatedData.write(to: fileURL, options: .atomic)
         let updatedDate = Date(timeIntervalSince1970: 1_700_000_020)
         try FileManager.default.setAttributes([.modificationDate: updatedDate], ofItemAtPath: fileURL.path)
 
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 256) == nil)
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 256) == nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
 
-        let reloaded = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 256))
+        let reloaded = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 256))
         #expect(reloaded.size.height > reloaded.size.width)
         #expect(reloaded !== firstLarge)
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 256) === reloaded)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 256) === reloaded)
     }
 
     @Test
@@ -214,17 +227,18 @@ struct ImageUtilsTests {
         let dir = makeTemporaryDirectoryURL("image-delete-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
 
+        let cache = ImageDownsampler.DownsampledCache()
         let fileURL = try writeSourcePNG(size: CGSize(width: 128, height: 128), to: dir)
-        let small = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
-        let large = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 256))
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) === small)
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 256) === large)
+        let small = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        let large = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 256))
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) === small)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 256) === large)
 
         try FileManager.default.removeItem(at: fileURL)
 
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 256) == nil)
-        #expect(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 256) == nil)
+        #expect(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64) == nil)
     }
 
     @Test
