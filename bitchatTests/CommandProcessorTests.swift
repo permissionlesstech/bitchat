@@ -353,6 +353,83 @@ struct CommandProcessorTests {
     }
 
     @MainActor
+    @Test func favoriteCommandSurfacesNotFoundAndAmbiguousOutcomes() async {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let context = MockCommandContextProvider()
+        let processor = CommandProcessor(
+            contextProvider: context,
+            meshService: MockTransport(),
+            identityManager: identityManager
+        )
+        let peerID = PeerID(str: "00aa00bb00cc00ee")
+        context.nicknameToPeerID["ghost"] = peerID
+
+        context.toggleFavoriteOutcome = .notFound
+        let notFoundResult = await withSelectedChannel(.mesh, context: context) {
+            processor.process("/fav ghost")
+        }
+        switch notFoundResult {
+        case .error(let msg):
+            #expect(msg.contains("can't find peer"))
+        default:
+            Issue.record("Expected error result when toggleFavorite returns .notFound")
+        }
+
+        context.toggleFavoriteOutcome = .ambiguous
+        let ambiguousResult = await withSelectedChannel(.mesh, context: context) {
+            processor.process("/fav ghost")
+        }
+        switch ambiguousResult {
+        case .error(let msg):
+            #expect(msg.contains("ambiguous"))
+        default:
+            Issue.record("Expected error result when toggleFavorite returns .ambiguous")
+        }
+    }
+
+    @MainActor
+    @Test func blockAndUnblockCommandClearsAssociatedNostrBlockForOneSidedFavorite() async throws {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let transport = MockTransport()
+        let context = MockCommandContextProvider()
+        let processor = CommandProcessor(
+            contextProvider: context,
+            meshService: transport,
+            identityManager: identityManager
+        )
+
+        let noiseKey = Data(repeating: 0x6D, count: 32)
+        let peerID = PeerID(publicKey: noiseKey)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let nostrIdentity = try NostrIdentity.generate()
+        let nostrHex = nostrIdentity.publicKeyHex.lowercased()
+
+        context.nicknameToPeerID["oneSided"] = peerID
+        transport.peerFingerprints[peerID] = fingerprint
+        FavoritesPersistenceService.shared.addFavorite(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: nostrIdentity.npub,
+            peerNickname: "oneSided"
+        )
+        defer {
+            FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+        }
+
+        _ = await withSelectedChannel(.mesh, context: context) {
+            processor.process("/block oneSided")
+        }
+        #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+        #expect(identityManager.isBlocked(fingerprint: fingerprint))
+        #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+
+        _ = await withSelectedChannel(.mesh, context: context) {
+            processor.process("/unblock oneSided")
+        }
+        #expect(!identityManager.isBlocked(fingerprint: fingerprint))
+        #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+    }
+
+    @MainActor
     @Test func favoriteCommandIsRejectedOutsideMesh() async {
         let identityManager = MockIdentityManager(MockKeychain())
         let context = MockCommandContextProvider()
@@ -704,8 +781,12 @@ private final class MockCommandContextProvider: CommandContextProvider {
         commandOutputDestinations.append(destination)
     }
 
-    func toggleFavorite(peerID: PeerID) {
+    var toggleFavoriteOutcome: FavoriteToggleOutcome = .toggled
+
+    @discardableResult
+    func toggleFavorite(peerID: PeerID) -> FavoriteToggleOutcome {
         toggledFavorites.append(peerID)
+        return toggleFavoriteOutcome
     }
 
     // Groups: record the parsed subcommand + argument the processor forwarded.

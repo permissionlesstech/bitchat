@@ -81,6 +81,130 @@ struct PeerListModelTests {
         #expect(renamed)
     }
 
+    @Test func inboxPreviewsFormatMediaAndReactionsCleanly() async throws {
+        let viewModel = makeViewModel()
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+        )
+
+        let peerID = PeerID(str: "00000000000000a1")
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // DM with a voice note should display "Voice message", never the raw filename.
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "dm-voice-1",
+                sender: "Lulose",
+                content: "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a",
+                timestamp: baseDate,
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: .directPeer(peerID)
+        )
+        let hasVoiceRow = await TestHelpers.waitUntil({
+            model.inboxRows.first(where: { $0.peerID == peerID })?.subtitle == "Voice message"
+        }, timeout: TestConstants.settleTimeout)
+        #expect(hasVoiceRow)
+
+        // Searching by raw UUID must not match; searching by "voice" must match cleanly.
+        #expect(model.filteredInboxRows(matching: "0D84B302").isEmpty)
+        let voiceSearch = model.filteredInboxRows(matching: "voice")
+        #expect(voiceSearch.first(where: { $0.peerID == peerID })?.subtitle == "Voice message")
+
+        // DM ending with a reaction shows "Reacted ❤️"; toggling it off falls back to "Voice message".
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "dm-react-1",
+                sender: "Lulose",
+                content: "[react:dm-voice:❤️]",
+                timestamp: baseDate.addingTimeInterval(5),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: .directPeer(peerID)
+        )
+        let hasReactRow = await TestHelpers.waitUntil({
+            model.inboxRows.first(where: { $0.peerID == peerID })?.subtitle == "Reacted ❤️"
+        }, timeout: TestConstants.settleTimeout)
+        #expect(hasReactRow)
+        #expect(model.filteredInboxRows(matching: "react:").isEmpty)
+
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "dm-react-2",
+                sender: "Lulose",
+                content: "[react:dm-voice:❤️]",
+                timestamp: baseDate.addingTimeInterval(6),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: .directPeer(peerID)
+        )
+        let fellBackToVoice = await TestHelpers.waitUntil({
+            model.inboxRows.first(where: { $0.peerID == peerID })?.subtitle == "Voice message"
+        }, timeout: TestConstants.settleTimeout)
+        #expect(fellBackToVoice)
+    }
+
+    @Test func groupInboxPreviewFormatsSenderReactionAndMedia() async throws {
+        let viewModel = makeViewModel()
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+        )
+
+        let creator = GroupMember(
+            fingerprint: String(repeating: "a", count: 64),
+            signingKey: Data(repeating: 0x22, count: 32),
+            nickname: "jack"
+        )
+        let group = try #require(viewModel.groupStore.createGroup(named: "kooks", creator: creator))
+        let groupPeerID = group.peerID
+        let senderPeerID = PeerID(str: "00000000000000b2")
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_100)
+
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "7831339C-group-msg",
+                sender: "jack",
+                content: "[image] ABCDEF12-3456.jpg",
+                timestamp: baseDate,
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: senderPeerID
+            ),
+            to: .directPeer(groupPeerID)
+        )
+        let hasPhotoPreview = await TestHelpers.waitUntil({
+            model.inboxRows.first(where: { $0.peerID == groupPeerID })?.subtitle == "jack: Photo"
+        }, timeout: TestConstants.settleTimeout)
+        #expect(hasPhotoPreview)
+
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "group-react-1",
+                sender: "jack",
+                content: "[react:7831339C:❤️]",
+                timestamp: baseDate.addingTimeInterval(5),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: senderPeerID
+            ),
+            to: .directPeer(groupPeerID)
+        )
+        let hasReactionPreview = await TestHelpers.waitUntil({
+            model.inboxRows.first(where: { $0.peerID == groupPeerID })?.subtitle == "jack reacted ❤️"
+        }, timeout: TestConstants.settleTimeout)
+        #expect(hasReactionPreview)
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {
