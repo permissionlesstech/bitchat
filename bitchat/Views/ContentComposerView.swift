@@ -9,7 +9,7 @@ struct ContentComposerView: View {
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @ObservedObject private var bridgeService = BridgeService.shared
-    private var pttPreferences = PTTPreferences.shared
+    private let pttPreferences = PTTPreferences.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette

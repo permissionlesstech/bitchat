@@ -102,7 +102,7 @@ private extension GeoRelayDirectoryDependencies {
             },
             readData: { try? Data(contentsOf: $0) },
             writeData: { data, url in
-                DispatchQueue.global(qos: .utility).async {
+                GeoRelayDirectory.cacheIOQueue.async {
                     do {
                         try data.write(to: url, options: .atomic)
                     } catch {
@@ -155,6 +155,13 @@ final class GeoRelayDirectory {
             localLoadTask?.cancel()
         }
     }
+
+    /// Serializes background cache writes with synchronous panic-wipe removal
+    /// so an in-flight write can never recreate the CSV after `resetForPanic()`.
+    nonisolated fileprivate static let cacheIOQueue = DispatchQueue(
+        label: "chat.bitchat.georelay.cache-io",
+        qos: .utility
+    )
 
     /// Lazily resolves the live cache directory once per process instead of
     /// calling `FileManager.createDirectory` + legacy removal on `@MainActor`
@@ -865,7 +872,9 @@ final class GeoRelayDirectory {
         closestRelaysCache.removeAll(keepingCapacity: false)
         dependencies.userDefaults.removeObject(forKey: lastFetchKey)
         if let cacheURL = dependencies.cacheURL() {
-            try? FileManager.default.removeItem(at: cacheURL)
+            Self.cacheIOQueue.sync {
+                try? FileManager.default.removeItem(at: cacheURL)
+            }
         }
     }
 
@@ -874,4 +883,3 @@ final class GeoRelayDirectory {
     var debugObserverCount: Int { cleanupState.observers.count }
     var debugClosestRelaysCacheCount: Int { closestRelaysCache.count }
 }
-

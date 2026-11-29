@@ -398,4 +398,3 @@ private extension ContentPeopleListView {
         return nil
     }
 }
-

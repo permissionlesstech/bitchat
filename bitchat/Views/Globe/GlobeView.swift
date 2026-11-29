@@ -286,4 +286,3 @@ private struct GlobeCrosshair: View {
         }
     }
 }
-

@@ -56,4 +56,3 @@ enum EncryptionStatus: Equatable {
         }
     }
 }
-

@@ -527,4 +527,3 @@ struct GlobeRenderer {
         context.draw(resolved, at: point, anchor: anchor)
     }
 }
-

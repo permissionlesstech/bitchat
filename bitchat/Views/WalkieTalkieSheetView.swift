@@ -22,7 +22,7 @@ struct WalkieTalkieSheetView: View {
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(PeerListModel.self) private var peerListModel
     var voiceRecordingVM: VoiceRecordingViewModel
-    private var pttPreferences = PTTPreferences.shared
+    private let pttPreferences = PTTPreferences.shared
     #if os(iOS)
     @ObservedObject private var systemPTT = SystemPTTChannelManager.shared
     #endif

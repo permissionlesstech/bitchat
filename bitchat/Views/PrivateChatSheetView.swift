@@ -7,7 +7,7 @@ struct ContentPrivateChatSheetView: View {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
-    private var pttPreferences = PTTPreferences.shared
+    private let pttPreferences = PTTPreferences.shared
 
     @Binding var showSidebar: Bool
     let draftModel: ComposerDraftModel

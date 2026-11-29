@@ -424,4 +424,3 @@ enum PlaceFeedTimestamp {
         return f
     }()
 }
-

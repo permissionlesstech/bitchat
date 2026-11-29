@@ -183,4 +183,3 @@ struct MessageRowView: View, Equatable {
         return true
     }
 }
-

@@ -653,7 +653,8 @@ struct ContentView: View {
                 localized: "share_import.review.message",
                 comment: "Explains that shared content will replace the named destination's composer and will not be sent automatically"
             )
-            Text(String(format: format, offer.destination.displayName) + "\n\n" + offer.payload.preview)
+            let header = String(format: format, offer.destination.displayName)
+            Text("\(header)\n\n\(offer.payload.preview)")
         }
         .onDisappear {
             draftModel.cancelAutocompleteDebounce()
