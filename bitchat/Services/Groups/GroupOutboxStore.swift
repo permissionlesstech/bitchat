@@ -30,8 +30,21 @@ final class GroupOutboxStore {
         /// True once at least one Nostr relay confirmed `OK` for any member.
         var hadAnyNostrConfirmation: Bool
         let createdAt: Date
-        /// Delivery attempts made while a DM relay was connected.
-        var sendAttempts: Int
+        /// Delivery attempts made per pending member while a DM relay was connected.
+        var attemptsByMember: [String: Int]
+
+        private enum CodingKeys: String, CodingKey {
+            case groupID
+            case messageID
+            case payload
+            case pendingMemberFingerprints
+            case hadMeshDeliveryAtSend
+            case hadAnyNostrConfirmation
+            case createdAt
+            case attemptsByMember
+            /// Legacy entry-wide attempt counter decoded for backwards compatibility.
+            case sendAttempts
+        }
 
         init(
             groupID: Data,
@@ -41,7 +54,7 @@ final class GroupOutboxStore {
             hadMeshDeliveryAtSend: Bool,
             hadAnyNostrConfirmation: Bool = false,
             createdAt: Date,
-            sendAttempts: Int = 0
+            attemptsByMember: [String: Int] = [:]
         ) {
             self.groupID = groupID
             self.messageID = messageID
@@ -50,7 +63,40 @@ final class GroupOutboxStore {
             self.hadMeshDeliveryAtSend = hadMeshDeliveryAtSend
             self.hadAnyNostrConfirmation = hadAnyNostrConfirmation
             self.createdAt = createdAt
-            self.sendAttempts = sendAttempts
+            self.attemptsByMember = attemptsByMember
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            groupID = try container.decode(Data.self, forKey: .groupID)
+            messageID = try container.decode(String.self, forKey: .messageID)
+            payload = try container.decode(Data.self, forKey: .payload)
+            pendingMemberFingerprints = try container.decode(Set<String>.self, forKey: .pendingMemberFingerprints)
+            hadMeshDeliveryAtSend = try container.decode(Bool.self, forKey: .hadMeshDeliveryAtSend)
+            hadAnyNostrConfirmation = try container.decode(Bool.self, forKey: .hadAnyNostrConfirmation)
+            createdAt = try container.decode(Date.self, forKey: .createdAt)
+            if let perMember = try container.decodeIfPresent([String: Int].self, forKey: .attemptsByMember) {
+                attemptsByMember = perMember
+            } else if let legacyAttempts = try container.decodeIfPresent(Int.self, forKey: .sendAttempts),
+                      legacyAttempts > 0 {
+                attemptsByMember = Dictionary(
+                    uniqueKeysWithValues: pendingMemberFingerprints.map { ($0, legacyAttempts) }
+                )
+            } else {
+                attemptsByMember = [:]
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(groupID, forKey: .groupID)
+            try container.encode(messageID, forKey: .messageID)
+            try container.encode(payload, forKey: .payload)
+            try container.encode(pendingMemberFingerprints, forKey: .pendingMemberFingerprints)
+            try container.encode(hadMeshDeliveryAtSend, forKey: .hadMeshDeliveryAtSend)
+            try container.encode(hadAnyNostrConfirmation, forKey: .hadAnyNostrConfirmation)
+            try container.encode(createdAt, forKey: .createdAt)
+            try container.encode(attemptsByMember, forKey: .attemptsByMember)
         }
     }
 
@@ -131,6 +177,7 @@ final class GroupOutboxStore {
         guard entry.pendingMemberFingerprints.remove(memberFingerprint) != nil else {
             return (entry, false)
         }
+        entry.attemptsByMember.removeValue(forKey: memberFingerprint)
         let wasFirstNostrConfirm = !entry.hadAnyNostrConfirmation
         entry.hadAnyNostrConfirmation = true
         let remaining: Entry?
@@ -145,18 +192,32 @@ final class GroupOutboxStore {
         return (remaining, wasFirstNostrConfirm)
     }
 
-    /// Increments `sendAttempts` for a confirmed-relay attempt. Drops and
-    /// returns the entry if it reached `maxSendAttempts`.
+    /// Increments the confirmed-relay failure count for `memberFingerprint`.
+    /// Removes that member from `pendingMemberFingerprints` once they reach
+    /// `maxSendAttempts`, and drops/returns the whole entry only when no
+    /// pending recipients remain so a single transient relay failure never
+    /// exhausts the retry budget for a large group.
     @discardableResult
-    func recordRelayAttemptFailure(messageID: String, groupID: Data) -> Entry? {
-        guard let idx = entries.firstIndex(where: { $0.groupID == groupID && $0.messageID == messageID }) else {
+    func recordRelayAttemptFailure(
+        messageID: String,
+        groupID: Data,
+        memberFingerprint: String
+    ) -> Entry? {
+        guard let idx = entries.firstIndex(where: { $0.groupID == groupID && $0.messageID == messageID }),
+              entries[idx].pendingMemberFingerprints.contains(memberFingerprint) else {
             return nil
         }
-        entries[idx].sendAttempts += 1
-        if entries[idx].sendAttempts >= Self.maxSendAttempts {
-            let dropped = entries.remove(at: idx)
-            persist()
-            return dropped
+        let nextAttempts = (entries[idx].attemptsByMember[memberFingerprint] ?? 0) + 1
+        if nextAttempts >= Self.maxSendAttempts {
+            entries[idx].pendingMemberFingerprints.remove(memberFingerprint)
+            entries[idx].attemptsByMember.removeValue(forKey: memberFingerprint)
+            if entries[idx].pendingMemberFingerprints.isEmpty {
+                let dropped = entries.remove(at: idx)
+                persist()
+                return dropped
+            }
+        } else {
+            entries[idx].attemptsByMember[memberFingerprint] = nextAttempts
         }
         persist()
         return nil
@@ -187,6 +248,7 @@ final class GroupOutboxStore {
             if filteredMembers.count != entry.pendingMemberFingerprints.count {
                 changed = true
                 entry.pendingMemberFingerprints = filteredMembers
+                entry.attemptsByMember = entry.attemptsByMember.filter { filteredMembers.contains($0.key) }
             }
             if entry.pendingMemberFingerprints.isEmpty {
                 changed = true

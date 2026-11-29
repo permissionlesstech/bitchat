@@ -43,6 +43,8 @@ protocol ChatGroupContext: AnyObject {
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID?
     /// Our own 64-hex x-only Nostr public key, if initialized.
     func myNostrPubkeyHex() -> String?
+    /// Our own Nostr identity (used to sign bidirectional group Nostr route proofs).
+    func currentNostrIdentity() -> NostrIdentity?
     /// Known 64-hex x-only Nostr public key for a peer fingerprint, if any.
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String?
     /// Whether the user has blocked the identity with this Noise fingerprint.
@@ -83,6 +85,7 @@ extension ChatGroupContext {
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? { nil }
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? { nil }
     func myNostrPubkeyHex() -> String? { nil }
+    func currentNostrIdentity() -> NostrIdentity? { nil }
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nil }
     func isNostrDMRelayConnected() -> Bool { true }
     func sendGroupInviteViaNostr(_ payload: Data, to peerID: PeerID) {}
@@ -162,6 +165,11 @@ extension ChatViewModel: ChatGroupContext {
                   noiseKey.sha256Fingerprint() == fingerprint else { continue }
             return PeerID(hexData: noiseKey)
         }
+        for (noiseKey, route) in nostrPeerRouteStore.routes where noiseKey.sha256Fingerprint() == fingerprint {
+            guard !identityManager.isBlocked(fingerprint: fingerprint),
+                  !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
+            return PeerID(hexData: noiseKey)
+        }
         return nil
     }
 
@@ -173,8 +181,8 @@ extension ChatViewModel: ChatGroupContext {
         if fingerprint == myNoiseFingerprint() {
             return myNostrPubkeyHex()
         }
-        // Prefer mutual favorites, then fall back to any stored favorite with
-        // a validated Nostr pubkey (e.g. one-sided favorite / friend invite).
+        // Prefer mutual favorites, then verified mutual-DM contact routes, then
+        // any stored favorite with a validated Nostr pubkey (e.g. friend invite).
         var fallbackHex: String?
         for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites {
             guard noiseKey.sha256Fingerprint() == fingerprint,
@@ -183,6 +191,11 @@ extension ChatViewModel: ChatGroupContext {
                 return hex
             }
             fallbackHex = fallbackHex ?? hex
+        }
+        for (noiseKey, route) in nostrPeerRouteStore.routes where noiseKey.sha256Fingerprint() == fingerprint {
+            guard !identityManager.isBlocked(fingerprint: fingerprint),
+                  !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
+            return route.nostrPubkeyHex
         }
         return fallbackHex
     }
@@ -299,6 +312,9 @@ final class ChatGroupCoordinator {
     private var inFlightDeliveries: Set<String> = []
     private var retryTask: Task<Void, Never>?
     private var wipeGeneration: UInt64 = 0
+    /// Cached bidirectional Ed25519 + BIP-340 Schnorr proof binding our current
+    /// signing key and Nostr identity, regenerated whenever either key changes.
+    private var cachedSignedNostrBinding: (signingKey: Data, nostrPubkeyHex: String, binding: GroupCrypto.SignedNostrBinding)?
 
     init(context: any ChatGroupContext) {
         self.context = context
@@ -313,6 +329,7 @@ final class ChatGroupCoordinator {
         retryTask?.cancel()
         retryTask = nil
         inFlightDeliveries.removeAll()
+        cachedSignedNostrBinding = nil
         context.groupOutboxStore?.wipe()
     }
 
@@ -379,7 +396,8 @@ final class ChatGroupCoordinator {
         }
         let meshReachable = context.isPeerConnected(peerID)
         let nostrPeerID = context.nostrReachablePeerID(forFingerprint: identity.fingerprint)
-        guard meshReachable || nostrPeerID != nil else {
+        let nostrPubkeyHex = context.nostrPubkeyHex(forFingerprint: identity.fingerprint)
+        guard meshReachable || nostrPeerID != nil || nostrPubkeyHex != nil else {
             return .error(message: String(
                 format: String(localized: "system.group.peer_not_connected", comment: "Error when the invitee is not connected over mesh; placeholder is the nickname"),
                 locale: .current,
@@ -405,7 +423,7 @@ final class ChatGroupCoordinator {
             fingerprint: identity.fingerprint,
             signingKey: identity.signingKey,
             nickname: context.peerNickname(for: peerID) ?? nickname,
-            nostrPubkeyHex: context.nostrPubkeyHex(forFingerprint: identity.fingerprint)
+            nostrPubkeyHex: nostrPubkeyHex
         )
         // Rotate the key (epoch + 1) on every roster change, not just removals.
         // A monotonically increasing epoch per roster gives the receiver a
@@ -422,6 +440,8 @@ final class ChatGroupCoordinator {
         }
         if let nostrPeerID {
             context.sendGroupInviteViaNostr(payload, to: nostrPeerID)
+        } else if let nostrPubkeyHex {
+            context.sendGroupInviteViaNostr(payload, toPubkeyHex: nostrPubkeyHex)
         }
         distributeState(payload, group: updated, excluding: [identity.fingerprint], type: .keyUpdate)
 
@@ -530,7 +550,7 @@ final class ChatGroupCoordinator {
                 messageID: messageID,
                 senderNickname: context.nickname,
                 senderSigningKey: context.mySigningPublicKey(),
-                senderNostrPubkeyHex: context.myNostrPubkeyHex(),
+                senderNostrBinding: currentSignedNostrBinding(),
                 timestampMs: UInt64(timestamp.timeIntervalSince1970 * 1000),
                 groupID: group.groupID,
                 epoch: group.epoch,
@@ -655,7 +675,8 @@ final class ChatGroupCoordinator {
                         // the entry intact for reconnect.
                         if let dropped = outboxStore.recordRelayAttemptFailure(
                             messageID: entry.messageID,
-                            groupID: entry.groupID
+                            groupID: entry.groupID,
+                            memberFingerprint: memberFingerprint
                         ) {
                             if !dropped.hadMeshDeliveryAtSend && !dropped.hadAnyNostrConfirmation {
                                 self.markGroupMessageFailed(dropped.messageID)
@@ -738,7 +759,8 @@ final class ChatGroupCoordinator {
         }
         let meshPeerID = context.connectedPeerID(forFingerprint: identity.fingerprint)
         let nostrPeerID = context.nostrReachablePeerID(forFingerprint: identity.fingerprint)
-        guard meshPeerID != nil || nostrPeerID != nil else {
+        let nostrPubkeyHex = context.nostrPubkeyHex(forFingerprint: identity.fingerprint)
+        guard meshPeerID != nil || nostrPeerID != nil || nostrPubkeyHex != nil else {
             return .error(message: String(
                 format: String(localized: "system.group.peer_not_connected", comment: "Error when the invitee is not connected over mesh; placeholder is the nickname"),
                 locale: .current,
@@ -764,7 +786,7 @@ final class ChatGroupCoordinator {
             fingerprint: identity.fingerprint,
             signingKey: identity.signingKey,
             nickname: displayName,
-            nostrPubkeyHex: context.nostrPubkeyHex(forFingerprint: identity.fingerprint)
+            nostrPubkeyHex: nostrPubkeyHex
         )
         let members = enrichedRoutingMembers(group.members + [newMember])
         guard let (updated, key) = context.groupStore.rotateKey(groupID: group.groupID, members: members),
@@ -777,6 +799,8 @@ final class ChatGroupCoordinator {
         }
         if let nostrPeerID {
             context.sendGroupInviteViaNostr(payload, to: nostrPeerID)
+        } else if let nostrPubkeyHex {
+            context.sendGroupInviteViaNostr(payload, toPubkeyHex: nostrPubkeyHex)
         }
         distributeState(payload, group: updated, excluding: [identity.fingerprint], type: .keyUpdate)
         return .success(message: String(
@@ -868,16 +892,23 @@ final class ChatGroupCoordinator {
             return
         }
 
-        // Learn the sender's Nostr pubkey from inside the encrypted group
-        // envelope so BLE-formed groups seamlessly gain Nostr delivery without
-        // requiring manual 1:1 mutual favoriting.
-        if let learnedNostrHex = plaintext.senderNostrPubkeyHex,
-           context.groupStore.updateMemberNostrPubkeys(
-               groupID: group.groupID,
-               updates: [member.fingerprint: learnedNostrHex],
-               overwriteExisting: false
-           ) {
-            flushPendingNostrDeliveries()
+        // Learn the sender's cryptographically bound Nostr pubkey from inside
+        // the encrypted group envelope so BLE-formed groups seamlessly gain
+        // Nostr delivery without allowing another group member to substitute
+        // or hijack routes.
+        if let learnedNostrHex = plaintext.senderNostrPubkeyHex {
+            let claimedByAnotherMember = group.members.contains {
+                $0.fingerprint != member.fingerprint
+                    && FavoritesPersistenceService.nostrPubkeyHex(from: $0.nostrPubkeyHex) == learnedNostrHex
+            }
+            if !claimedByAnotherMember,
+               context.groupStore.updateMemberNostrPubkeys(
+                   groupID: group.groupID,
+                   updates: [member.fingerprint: learnedNostrHex],
+                   overwriteExisting: false
+               ) {
+                flushPendingNostrDeliveries()
+            }
         }
 
         let groupPeerID = group.peerID
@@ -947,6 +978,26 @@ private extension ChatGroupCoordinator {
             return known
         }
         return FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex)
+    }
+
+    func currentSignedNostrBinding() -> GroupCrypto.SignedNostrBinding? {
+        guard let identity = context.currentNostrIdentity() else { return nil }
+        let signingKey = context.mySigningPublicKey()
+        let normalizedHex = identity.publicKeyHex.lowercased()
+        if let cached = cachedSignedNostrBinding,
+           cached.signingKey == signingKey,
+           cached.nostrPubkeyHex == normalizedHex {
+            return cached.binding
+        }
+        guard let binding = GroupCrypto.makeSignedNostrBinding(
+            senderSigningKey: signingKey,
+            nostrIdentity: identity,
+            signWithEd25519: { [weak context] data in context?.signWithNoiseKey(data) }
+        ) else {
+            return nil
+        }
+        cachedSignedNostrBinding = (signingKey, normalizedHex, binding)
+        return binding
     }
 
     func markGroupMessageFailed(_ messageID: String) {
