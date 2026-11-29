@@ -235,6 +235,7 @@ enum IdentityRecoveryKit {
         )
     }
 
+    @discardableResult
     @MainActor
     static func restore(
         payload: IdentityBackupPayload,
@@ -242,9 +243,8 @@ enum IdentityRecoveryKit {
         idBridge: NostrIdentityBridge = .shared,
         favorites providedFavorites: FavoritesPersistenceService? = nil,
         groupStore: GroupStore? = nil,
-        onNicknameRestored: ((String) -> Void)? = nil,
-        onReloadBLEIdentity: (() -> Void)? = nil
-    ) throws {
+        onNicknameRestored: ((String) -> Void)? = nil
+    ) throws -> NostrIdentity? {
         let favorites = providedFavorites ?? .shared
         try validateKeyMaterial(payload)
         let nostrIdentity = try NostrIdentity(privateKeyData: payload.nostrPrivateKey)
@@ -321,7 +321,7 @@ enum IdentityRecoveryKit {
         if !payload.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             onNicknameRestored?(payload.nickname)
         }
-        onReloadBLEIdentity?()
+        return previousNostrIdentity
     }
 
     // MARK: - Validation & KDF

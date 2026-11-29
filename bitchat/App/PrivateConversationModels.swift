@@ -261,7 +261,7 @@ final class PrivateConversationModel {
         return invite.universalURL
     }
 
-    func reloadIdentityAfterRestore() {
+    func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
         if let ble = chatViewModel.meshService as? BLEService {
             ble.reloadIdentityFromKeychain()
         }
@@ -270,8 +270,8 @@ final class PrivateConversationModel {
             DeviceLinkingService.shared.hasLinkedDevices
         }
         PushWakeupService.shared.syncExtensionBridgeIfAvailable()
-        if PushWakeupSettings.isEnabled() {
-            Task { await PushWakeupService.shared.syncRegistrationWithGateway() }
+        Task {
+            await PushWakeupService.shared.handleIdentityReplaced(previousIdentity: previousNostrIdentity)
         }
         refreshSelectedConversation()
     }

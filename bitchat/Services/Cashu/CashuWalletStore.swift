@@ -195,6 +195,9 @@ final class CashuWalletStore: ObservableObject {
     /// In-flight swap input proof IDs reserved synchronously BEFORE any network
     /// `await` so concurrent `/pay` or reclaim tasks cannot select the same proofs.
     private var reservedProofIDs: Set<String> = []
+    /// IDs of `PendingSwapIntent` entries currently owned by a live `swapProofsWithMint`
+    /// task so `recoverPendingSwaps` never races with an in-flight online swap.
+    private var activeSwapIntentIDs: Set<String> = []
     @Published private(set) var isSyncing: Bool = false
     @Published private(set) var lastSyncError: String?
 
@@ -318,13 +321,24 @@ final class CashuWalletStore: ObservableObject {
             throw CashuWalletError.invalidToken
         }
 
-        // Deduplicate per entry (against stored proofs AND previously swapped inputs)
-        // and validate aggregate sum with checked arithmetic
-        let knownIDs = Set(proofs.map(\.id)).union(claimedInputProofIDs)
+        // Deduplicate per entry (against stored proofs, previously swapped inputs,
+        // and earlier proofs within the same incoming token) and validate aggregate
+        // sum with checked arithmetic.
+        var knownIDs = Set(proofs.map(\.id)).union(claimedInputProofIDs)
+        var seenSecrets = Set(proofs.map { "\($0.mintURL)|\($0.proof.secret)" })
         var entriesToClaim: [(token: CashuToken, newProofs: [CashuProof], amount: Int)] = []
         var totalClaimAmount = 0
         for token in decodedTokens {
-            let newProofs = token.proofs.filter { !knownIDs.contains("\(token.mintURL)|\($0.id)|\($0.secret)") }
+            var newProofs: [CashuProof] = []
+            for proof in token.proofs {
+                let proofID = "\(token.mintURL)|\(proof.id)|\(proof.secret)"
+                let secretKey = "\(token.mintURL)|\(proof.secret)"
+                guard knownIDs.insert(proofID).inserted,
+                      seenSecrets.insert(secretKey).inserted else {
+                    continue
+                }
+                newProofs.append(proof)
+            }
             guard !newProofs.isEmpty else { continue }
             var entryAmount = 0
             for proof in newProofs {
@@ -672,7 +686,8 @@ final class CashuWalletStore: ObservableObject {
         guard wipeGeneration == gen else { return }
 
         // 1. Swap pending offline claims per (mintURL, unit)
-        let pendingClaims = proofs.filter { $0.status == .pendingClaim }
+        let lockedIDs = pendingSwapInputIDs
+        let pendingClaims = proofs.filter { $0.status == .pendingClaim && !lockedIDs.contains($0.id) }
         let groupedClaims = Dictionary(grouping: pendingClaims) { "\($0.mintURL)|\($0.unit)" }
         for (_, entries) in groupedClaims {
             guard wipeGeneration == gen, let first = entries.first else { return }
@@ -806,6 +821,7 @@ final class CashuWalletStore: ObservableObject {
         pendingSwaps.removeAll(keepingCapacity: false)
         claimedInputProofIDs.removeAll(keepingCapacity: false)
         reservedProofIDs.removeAll(keepingCapacity: false)
+        activeSwapIntentIDs.removeAll(keepingCapacity: false)
         cachedKeysets.removeAll(keepingCapacity: false)
         encryptionKey = nil
         loadUnavailable = false
@@ -816,10 +832,20 @@ final class CashuWalletStore: ObservableObject {
 
     // MARK: - Internal Swap Pipeline & Recovery
 
+    private func isIntentActive(_ intent: PendingSwapIntent) -> Bool {
+        if activeSwapIntentIDs.contains(intent.id) {
+            return true
+        }
+        return intent.inputProofs.contains {
+            reservedProofIDs.contains("\(intent.mintURL)|\($0.id)|\($0.secret)")
+        }
+    }
+
     private func recoverPendingSwaps(generation gen: UInt64) async {
         let intents = pendingSwaps
         for intent in intents {
             guard wipeGeneration == gen else { return }
+            guard !isIntentActive(intent) else { continue }
             do {
                 let keys: [Int: String]
                 if let cached = cachedKeysets[intent.mintURL]?[intent.keysetID], !cached.isEmpty {
@@ -829,11 +855,17 @@ final class CashuWalletStore: ObservableObject {
                     guard wipeGeneration == gen else { return }
                     cachedKeysets[intent.mintURL, default: [:]][intent.keysetID] = keys
                 }
+                guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
+                    continue
+                }
 
                 // 1. Try NUT-09 /v1/restore to recover signatures if the mint already executed the swap.
                 let outputs = intent.drafts.map(\.blindedMessage)
                 let restoredPairs = (try? await mintClient.restore(mintURL: intent.mintURL, outputs: outputs)) ?? []
                 guard wipeGeneration == gen else { return }
+                guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
+                    continue
+                }
 
                 if !restoredPairs.isEmpty {
                     let sigByB = Dictionary(
@@ -902,6 +934,9 @@ final class CashuWalletStore: ObservableObject {
                 guard !ys.isEmpty else { continue }
                 let states = try await mintClient.checkStates(mintURL: intent.mintURL, ys: ys)
                 guard wipeGeneration == gen else { return }
+                guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
+                    continue
+                }
 
                 let allUnspent = ys.allSatisfy { states[$0.lowercased()] == .unspent }
                 if allUnspent {
@@ -986,6 +1021,12 @@ final class CashuWalletStore: ObservableObject {
 
         guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
         let intentID = UUID().uuidString
+        activeSwapIntentIDs.insert(intentID)
+        defer {
+            if wipeGeneration == gen {
+                activeSwapIntentIDs.remove(intentID)
+            }
+        }
         let intent = PendingSwapIntent(
             id: intentID,
             mintURL: mintURL,

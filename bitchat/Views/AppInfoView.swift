@@ -891,8 +891,8 @@ struct AppInfoView: View {
                         nicknameBinding?.wrappedValue = newNick
                         onCommitNickname?()
                     },
-                    onIdentityReloaded: {
-                        privateConversationModel?.reloadIdentityAfterRestore()
+                    onIdentityReloaded: { previousNostrIdentity in
+                        privateConversationModel?.reloadIdentityAfterRestore(previousNostrIdentity: previousNostrIdentity)
                     }
                 )
             }

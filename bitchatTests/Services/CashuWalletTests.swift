@@ -20,6 +20,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     var dropNextSwapResponse = false
     var rejectSwapOnceForMintURL: String?
     var onFetchKeysets: (@Sendable () async -> Void)?
+    var onSwapAfterSigning: (@Sendable () async -> Void)?
     private let lock = NSLock()
     private var privKeysByAmount: [Int: Data] = [:]
     private var pubKeysByAmount: [Int: String] = [:]
@@ -113,6 +114,10 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
                 issuedSignaturesByB[out.B_.lowercased()] = (out, sig)
             }
             return sig
+        }
+        let afterSignHook = lock.withLock { onSwapAfterSigning }
+        if let afterSignHook {
+            await afterSignHook()
         }
         let shouldDrop = lock.withLock { () -> Bool in
             let drop = dropNextSwapResponse
@@ -611,6 +616,104 @@ struct CashuWalletTests {
         let splitToken = try await firstPay.value
         #expect(splitToken.hasPrefix("cashuB"))
         #expect(store.spendableBalance(unit: "sat") == 5)
+    }
+
+    @Test @MainActor func syncPendingWithMintsSkipsLiveOnlineSendSwap() async throws {
+        let mint = try MockCashuMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-live-recovery-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+
+        // Fund wallet with a single 8-sat proof
+        let incoming = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 8)]
+        )
+        _ = try await store.claimToken(try CashuProtocol.encodeV4Token(incoming), attemptOnlineSwap: true)
+        #expect(store.spendableBalance(unit: "sat") == 8)
+
+        // Pause the online split right AFTER the mint has signed outputs (so /v1/restore would find them)
+        let gate = CashuAsyncGate()
+        mint.onSwapAfterSigning = {
+            await gate.wait()
+        }
+
+        let sendTask = Task { @MainActor in
+            try await store.prepareSendToken(amount: 3, unit: "sat", allowOnlineSplit: true)
+        }
+        await gate.waitUntilWaiting()
+
+        // Concurrent wallet sync (e.g. app foregrounding) MUST skip the live intent!
+        await store.syncPendingWithMints()
+
+        await gate.open()
+        let exported = try await sendTask.value
+        let exportedToken = try #require(try CashuProtocol.decodeTokens(from: exported).first)
+        let exportedSecrets = Set(exportedToken.proofs.map(\.secret))
+
+        // Only the 5-sat change may be unspent; none of the exported 3-sat proofs may exist as `.unspent`
+        #expect(store.spendableBalance(unit: "sat") == 5)
+        let unspentSecrets = Set(store.proofs.filter { $0.status == .unspent }.map(\.proof.secret))
+        #expect(unspentSecrets.isDisjoint(with: exportedSecrets))
+        let pendingSendSum = store.proofs.filter { $0.status == .pendingSend }.reduce(0) { $0 + $1.proof.amount }
+        #expect(pendingSendSum == 3)
+    }
+
+    @Test @MainActor func claimTokenDeduplicatesRepeatedProofWithinSameToken() async throws {
+        let mint = try MockCashuMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-dup-proof-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+        store.cacheKeyset(mintURL: "https://mint.example.com", keysetID: mint.keysetID, keys: mint.keysetPublicKeys())
+
+        // Token repeats the same 8-sat proof twice
+        let repeatedProof = try mint.mintProof(amount: 8, secret: "dup-secret-8", withDLEQ: true)
+        let duplicatedToken = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [repeatedProof, repeatedProof]
+        )
+        let encodedDup = try CashuProtocol.encodeV4Token(duplicatedToken)
+
+        let offlineOutcome = try await store.claimToken(encodedDup, attemptOnlineSwap: false)
+        #expect(offlineOutcome == .savedOfflinePendingSwap(amount: 8, unit: "sat", mintHost: "mint.example.com", dleqVerified: true))
+        #expect(store.pendingClaimBalancesByUnit["sat"] == 8)
+
+        // Claim another legitimate 4-sat proof offline, then sync online — batch swap MUST succeed!
+        let legitToken = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 4, secret: "legit-secret-4", withDLEQ: true)]
+        )
+        _ = try await store.claimToken(try CashuProtocol.encodeV4Token(legitToken), attemptOnlineSwap: false)
+        #expect(store.pendingClaimBalancesByUnit["sat"] == 12)
+
+        await store.syncPendingWithMints()
+        #expect(store.lastSyncError == nil)
+        #expect(store.spendableBalance(unit: "sat") == 12)
+        #expect(store.pendingClaimBalancesByUnit["sat"] == nil)
     }
 
     @Test func onionMintURLAllowedOnlyWhenTorEnabled() {

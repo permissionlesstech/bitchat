@@ -74,26 +74,33 @@ struct IdentityRecoveryAndLinkingTests {
         let groupStore = GroupStore(keychain: keychain, persistsToDisk: false)
         let favorites = FavoritesPersistenceService(keychain: keychain)
         var restoredNick: String?
-        var bleReloaded = false
-
-        try IdentityRecoveryKit.restore(
+        _ = try IdentityRecoveryKit.restore(
             payload: payload,
             keychain: keychain,
             idBridge: bridge,
             favorites: favorites,
             groupStore: groupStore,
-            onNicknameRestored: { restoredNick = $0 },
-            onReloadBLEIdentity: { bleReloaded = true }
+            onNicknameRestored: { restoredNick = $0 }
         )
 
         #expect(restoredNick == "jack")
-        #expect(bleReloaded == true)
         #expect(keychain.getIdentityKey(forKey: "noiseStaticKey") == payload.noiseStaticPrivateKey)
         #expect(keychain.getIdentityKey(forKey: "ed25519SigningKey") == payload.ed25519SigningPrivateKey)
         #expect(try bridge.getCurrentNostrIdentity()?.privateKey == payload.nostrPrivateKey)
         #expect(bridge.exportDeviceSeedIfPresent() == payload.nostrDeviceSeed)
         #expect(groupStore.groups.count == 1)
         #expect(groupStore.groups.first?.crewModeEnabled == true)
+
+        // Restoring a replacement identity returns the replaced Nostr identity so callers can unregister push.
+        let replacement = try makeTestPayload()
+        let replaced = try IdentityRecoveryKit.restore(
+            payload: replacement,
+            keychain: keychain,
+            idBridge: bridge,
+            favorites: favorites,
+            groupStore: groupStore
+        )
+        #expect(replaced?.privateKey == payload.nostrPrivateKey)
     }
 
     @Test @MainActor func deviceLinkingPinOfferExpiryAndPanicWipe() throws {

@@ -21,7 +21,7 @@ struct IdentitySyncSheetView: View {
     let currentNickname: String
     let groupStore: GroupStore
     let onNicknameRestored: (String) -> Void
-    let onIdentityReloaded: () -> Void
+    let onIdentityReloaded: (NostrIdentity?) -> Void
 
     @State private var backupPassphrase = ""
     @State private var generatedBackup: String?
@@ -286,13 +286,13 @@ struct IdentitySyncSheetView: View {
         statusBanner = nil
         do {
             let (payload, source) = try linkingService.openLinkCode(incomingLinkCode, pin: incomingLinkPin)
-            try IdentityRecoveryKit.restore(
+            let previousNostrIdentity = try IdentityRecoveryKit.restore(
                 payload: payload,
                 groupStore: groupStore,
-                onNicknameRestored: onNicknameRestored,
-                onReloadBLEIdentity: onIdentityReloaded
+                onNicknameRestored: onNicknameRestored
             )
             linkingService.addLinkedDevice(source)
+            onIdentityReloaded(previousNostrIdentity)
             incomingLinkCode = ""
             incomingLinkPin = ""
             statusBanner = String(localized: "identity.link.success", defaultValue: "Device linked! Shared keys and groups restored.", comment: "Confirmation after linking a secondary device")
@@ -324,12 +324,12 @@ struct IdentitySyncSheetView: View {
         statusBanner = nil
         do {
             let payload = try IdentityRecoveryKit.open(encoded: restoreBackupInput, passphrase: restorePassphrase)
-            try IdentityRecoveryKit.restore(
+            let previousNostrIdentity = try IdentityRecoveryKit.restore(
                 payload: payload,
                 groupStore: groupStore,
-                onNicknameRestored: onNicknameRestored,
-                onReloadBLEIdentity: onIdentityReloaded
+                onNicknameRestored: onNicknameRestored
             )
+            onIdentityReloaded(previousNostrIdentity)
             restoreBackupInput = ""
             restorePassphrase = ""
             statusBanner = String(localized: "identity.backup.restored", defaultValue: "Identity, contacts, and groups restored!", comment: "Confirmation after restoring an encrypted identity backup")

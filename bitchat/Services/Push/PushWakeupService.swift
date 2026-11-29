@@ -483,6 +483,36 @@ final class PushWakeupService: ObservableObject {
         state = .disabled
     }
 
+    func handleIdentityReplaced(previousIdentity: NostrIdentity?) async {
+        wipeGeneration &+= 1
+        let gen = wipeGeneration
+        let currentIdentity = dependencies.currentNostrIdentity()
+        let previousRegistered = PushWakeupSettings.registeredGatewayURL(in: defaults)
+        let hadPushRegistration = !previousRegistered.isEmpty || PushWakeupSettings.isEnabled(in: defaults)
+        let unregisterTarget = !previousRegistered.isEmpty
+            ? previousRegistered
+            : PushWakeupSettings.effectiveGatewayURL(in: defaults)
+
+        if let previousIdentity,
+           previousIdentity.publicKeyHex != currentIdentity?.publicKeyHex,
+           hadPushRegistration,
+           !unregisterTarget.isEmpty {
+            await unregisterFromGateway(
+                gatewayURL: unregisterTarget,
+                identity: previousIdentity
+            )
+            if wipeGeneration == gen {
+                PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
+            }
+        }
+
+        guard wipeGeneration == gen else { return }
+        syncExtensionBridgeIfAvailable()
+        if PushWakeupSettings.isEnabled(in: defaults) {
+            await syncRegistrationWithGateway()
+        }
+    }
+
     func resetForPanic() {
         wipeGeneration &+= 1
         PushWakeupSettings.reset(in: defaults)
@@ -709,9 +739,12 @@ final class PushWakeupService: ObservableObject {
         state = .failed(lastErrorDescription)
     }
 
-    func unregisterFromGateway(gatewayURL explicitGatewayURL: String? = nil) async {
+    func unregisterFromGateway(
+        gatewayURL explicitGatewayURL: String? = nil,
+        identity explicitIdentity: NostrIdentity? = nil
+    ) async {
         guard let tokenHex = loadStoredDeviceTokenHex(),
-              let identity = dependencies.currentNostrIdentity() else {
+              let identity = explicitIdentity ?? dependencies.currentNostrIdentity() else {
             return
         }
         let candidate = explicitGatewayURL ?? {

@@ -351,6 +351,70 @@ struct PushWakeupServiceTests {
             "https://new-gw.example.com/v1/unregister"
         ])
     }
+
+    @Test @MainActor func replacingIdentityUnregistersPreviousIdentityBeforeRegisteringNew() async throws {
+        let oldIdentity = try NostrIdentity.generate()
+        let newIdentity = try NostrIdentity.generate()
+        let suiteName = "push-replace-id-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let activeIdentity = MutableBox<NostrIdentity?>(oldIdentity)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { activeIdentity.value },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+
+        // Replace identity (backup restore / device link)
+        activeIdentity.value = newIdentity
+        await service.handleIdentityReplaced(previousIdentity: oldIdentity)
+
+        let requests = requestBox.all
+        #expect(requests.count == 3)
+        #expect(requests.map { $0.url?.absoluteString } == [
+            "https://push.bitchat.free/v1/register",
+            "https://push.bitchat.free/v1/unregister",
+            "https://push.bitchat.free/v1/register"
+        ])
+
+        // Verify NIP-98 auth + body pubkey on unregister used oldIdentity, and re-register used newIdentity
+        func authPubkey(for req: URLRequest) throws -> String {
+            let header = try #require(req.value(forHTTPHeaderField: "Authorization"))
+            let data = try #require(Data(base64Encoded: String(header.dropFirst(6))))
+            return try JSONDecoder().decode(NostrEvent.self, from: data).pubkey
+        }
+        func bodyPubkey(for req: URLRequest) throws -> String {
+            let data = try #require(req.httpBody)
+            let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            return try #require(json["pubkey"] as? String)
+        }
+
+        #expect(try authPubkey(for: requests[0]) == oldIdentity.publicKeyHex)
+        #expect(try authPubkey(for: requests[1]) == oldIdentity.publicKeyHex)
+        #expect(try bodyPubkey(for: requests[1]) == oldIdentity.publicKeyHex)
+        #expect(try authPubkey(for: requests[2]) == newIdentity.publicKeyHex)
+        #expect(try bodyPubkey(for: requests[2]) == newIdentity.publicKeyHex)
+    }
 }
 
 private actor AsyncGate {
@@ -403,5 +467,15 @@ private final class MutableFlag: @unchecked Sendable {
     var value: Bool {
         get { lock.withLock { raw } }
         set { lock.withLock { raw = newValue } }
+    }
+}
+
+private final class MutableBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: T
+    init(_ initial: T) { self.storage = initial }
+    var value: T {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
     }
 }
