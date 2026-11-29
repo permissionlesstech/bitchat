@@ -401,11 +401,11 @@ extension ChatViewModel {
     @discardableResult
     func removePrivateMessage(withID messageID: String) -> BitchatMessage? {
         var removed: BitchatMessage?
-        for (id, conversation) in conversations.conversationsByID {
-            guard case .direct = id, conversation.containsMessage(withID: messageID) else { continue }
+        for id in Array(conversations.conversationIDs(forMessageID: messageID)) {
+            guard case .direct = id else { continue }
             let message = conversations.removeMessage(withID: messageID, from: id)
             removed = removed ?? message
-            if conversation.messages.isEmpty {
+            if conversations.conversationsByID[id]?.messages.isEmpty == true {
                 conversations.removeConversation(id)
             }
         }

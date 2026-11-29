@@ -128,15 +128,7 @@ extension BLEService {
     /// Verified reachable peers with known Noise keys — the set a bridge
     /// gateway watches courier drops for.
     func verifiedPeersWithNoiseKeys() -> [(peerID: PeerID, noiseKey: Data)] {
-        let now = Date()
-        return onEngine {
-            peerRegistry.snapshotByID.values.compactMap { info in
-                guard info.isVerifiedNickname,
-                      let key = info.noisePublicKey,
-                      peerRegistry.isReachable(info.peerID, now: now) else { return nil }
-                return (info.peerID, key)
-            }
-        }
+        peerRegistry.verifiedReachablePeersWithNoiseKeys(now: Date())
     }
 
     /// The prekey to seal a courier message with, or nil to fall back to

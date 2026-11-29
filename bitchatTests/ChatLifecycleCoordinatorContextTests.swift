@@ -505,29 +505,19 @@ struct ChatLifecycleCoordinatorContextTests {
 /// location + screenshot → local privacy alert, and nothing sent anywhere.
 struct ScreenshotCaptureRoutingTests {
 
-    @Test("Location channels warn locally; the sheet warns everywhere")
+    @Test("Location channels warn locally")
     func locationScreenshotsWarnLocally() {
         // Geohash timeline, no DM open: warn the person, tell no one.
         #expect(AppRuntime.resolveScreenshotResponse(
-            isLocationChannelsSheetPresented: false,
             isAppInfoPresented: false,
             hasPrivateChatOpen: false,
             isLocationChannelActive: true
-        ) == .warnLocally)
-
-        // The channel sheet reveals location regardless of active channel.
-        #expect(AppRuntime.resolveScreenshotResponse(
-            isLocationChannelsSheetPresented: true,
-            isAppInfoPresented: false,
-            hasPrivateChatOpen: true,
-            isLocationChannelActive: false
         ) == .warnLocally)
     }
 
     @Test("App Info is exempt; mesh and DMs forward to the chat layer")
     func nonLocationScreenshotsForwardOrIgnore() {
         #expect(AppRuntime.resolveScreenshotResponse(
-            isLocationChannelsSheetPresented: false,
             isAppInfoPresented: true,
             hasPrivateChatOpen: false,
             isLocationChannelActive: true
@@ -537,7 +527,6 @@ struct ScreenshotCaptureRoutingTests {
         // public channels — no local alert either (nothing is sent and no
         // place is revealed; see ScreenshotCaptureResponse docs).
         #expect(AppRuntime.resolveScreenshotResponse(
-            isLocationChannelsSheetPresented: false,
             isAppInfoPresented: false,
             hasPrivateChatOpen: false,
             isLocationChannelActive: false
@@ -545,7 +534,6 @@ struct ScreenshotCaptureRoutingTests {
 
         // An open DM keeps its peer notice even from a location channel.
         #expect(AppRuntime.resolveScreenshotResponse(
-            isLocationChannelsSheetPresented: false,
             isAppInfoPresented: false,
             hasPrivateChatOpen: true,
             isLocationChannelActive: true

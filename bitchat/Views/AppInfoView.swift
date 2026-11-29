@@ -35,7 +35,7 @@ struct AppInfoView: View {
     @State private var privacyMode = PrivacyModeSettings.mode
     @State private var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
     @State private var sendReadReceipts = PrivacyModeSettings.sendReadReceipts
-    @ObservedObject private var pttPreferences = PTTPreferences.shared
+    private let pttPreferences = PTTPreferences.shared
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
     @State private var customRelays = NostrRelaySettings.customRelays()

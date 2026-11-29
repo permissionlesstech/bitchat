@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import Observation
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -214,18 +215,19 @@ enum PTTSettings {
 
 /// Observable SwiftUI bridge over `PTTSettings` so Settings, headers, composer,
 /// and the Walkie-Talkie deck stay instantly synchronized.
+@Observable
 @MainActor
-final class PTTPreferences: ObservableObject {
+final class PTTPreferences {
     static let shared = PTTPreferences()
 
-    @Published private(set) var liveVoiceEnabled: Bool
-    @Published private(set) var toneCuesEnabled: Bool
-    @Published private(set) var publicAutoPlayEnabled: Bool
-    @Published private(set) var isAutoListenMuted: Bool
-    @Published private(set) var policyRevision: UInt64 = 0
+    private(set) var liveVoiceEnabled: Bool
+    private(set) var toneCuesEnabled: Bool
+    private(set) var publicAutoPlayEnabled: Bool
+    private(set) var isAutoListenMuted: Bool
+    private(set) var policyRevision: UInt64 = 0
 
-    private var observer: NSObjectProtocol?
-    private var privacyModeObserver: NSObjectProtocol?
+    @ObservationIgnored private var observer: NSObjectProtocol?
+    @ObservationIgnored private var privacyModeObserver: NSObjectProtocol?
 
     private init() {
         self.liveVoiceEnabled = PTTSettings.liveVoiceEnabled

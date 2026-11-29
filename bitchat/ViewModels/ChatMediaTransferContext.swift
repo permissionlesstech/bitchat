@@ -198,9 +198,7 @@ extension ChatViewModel: ChatMediaTransferContext {
     }
 
     func removeUntombstonedMediaMessage(withID messageID: String) {
-        let message = conversations.conversationsByID.values.lazy
-            .flatMap(\.messages)
-            .first { $0.id == messageID }
+        let message = conversations.message(withID: messageID)
         if let message, !isIncomingPrivateMessage(message) {
             mediaTransferCoordinator.cleanupOutgoingLocalFile(
                 forMessage: message
@@ -249,9 +247,7 @@ extension ChatViewModel: ChatMediaTransferContext {
     }
 
     func removeOutgoingMediaMessage(withID messageID: String) {
-        let message = conversations.conversationsByID.values.lazy
-            .flatMap(\.messages)
-            .first { $0.id == messageID }
+        let message = conversations.message(withID: messageID)
         if let message {
             mediaTransferCoordinator.cleanupOutgoingLocalFile(
                 forMessage: message
@@ -273,14 +269,14 @@ extension ChatViewModel: ChatMediaTransferContext {
             completion(false)
             return
         }
-        let requestedIDs = Set(messageIDs)
         var payloadRelativePaths: [String: String] = [:]
-        for message in conversations.conversationsByID.values.lazy.flatMap(\.messages)
-        where requestedIDs.contains(message.id)
-            && isIncomingPrivateMessage(message) {
-            if let path = incomingMediaRelativePath(for: message) {
-                payloadRelativePaths[message.id] = path
+        for messageID in messageIDs {
+            guard let message = conversations.message(withID: messageID),
+                  isIncomingPrivateMessage(message),
+                  let path = incomingMediaRelativePath(for: message) else {
+                continue
             }
+            payloadRelativePaths[messageID] = path
         }
         persistence.persistDeletedPrivateMedia(
             messageIDs: messageIDs,
@@ -293,15 +289,19 @@ extension ChatViewModel: ChatMediaTransferContext {
         guard PrivateMediaMessageIdentity.isStableID(messageID) else {
             return false
         }
-        return privateChats.values.lazy.flatMap { $0 }.contains { message in
-            message.id == messageID && isIncomingPrivateMessage(message)
+        for convID in conversations.conversationIDs(forMessageID: messageID) {
+            guard case .direct = convID,
+                  let message = conversations.conversationsByID[convID]?.message(withID: messageID),
+                  isIncomingPrivateMessage(message) else {
+                continue
+            }
+            return true
         }
+        return false
     }
 
     func notifyMediaDeletionRefused(messageID: String) {
-        let owningPeerID = privateChats.first { _, messages in
-            messages.contains { $0.id == messageID }
-        }?.key
+        let owningPeerID = conversations.directPeerID(forMessageID: messageID)
         notifyPrivateMediaDeletionRefused(peerID: owningPeerID)
     }
 

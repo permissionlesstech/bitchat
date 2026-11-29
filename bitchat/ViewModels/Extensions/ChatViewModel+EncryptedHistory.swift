@@ -233,16 +233,17 @@ extension ChatViewModel {
 
         var earliestExpiration: Date?
         for (id, conversation) in conversations.conversationsByID {
-            guard case .direct(let handle) = id else { continue }
+            guard case .direct(let handle) = id,
+                  let oldestMessage = conversation.messages.first else { continue }
             let timer = encryptedHistoryStore.timer(for: handle.routingPeerID)
             guard let duration = timer.duration, duration > 0 else { continue }
-            for message in conversation.messages {
-                let expiresAt = message.timestamp.addingTimeInterval(duration)
-                if let current = earliestExpiration {
-                    if expiresAt < current { earliestExpiration = expiresAt }
-                } else {
-                    earliestExpiration = expiresAt
-                }
+            // Conversation messages are maintained in non-decreasing timestamp
+            // order, so the first message always has the earliest expiration.
+            let expiresAt = oldestMessage.timestamp.addingTimeInterval(duration)
+            if let current = earliestExpiration {
+                if expiresAt < current { earliestExpiration = expiresAt }
+            } else {
+                earliestExpiration = expiresAt
             }
         }
 

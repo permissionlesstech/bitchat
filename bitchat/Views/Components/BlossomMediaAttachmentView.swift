@@ -33,7 +33,7 @@ struct BlossomMediaAttachmentView: View {
     var body: some View {
         Group {
             if let image = loadedImage {
-                platformSwiftUIImage(image)
+                Image(platformImage: image)
                     .resizable()
                     .scaledToFill()
                     .frame(maxWidth: .infinity)
@@ -117,12 +117,14 @@ struct BlossomMediaAttachmentView: View {
             }
         }
     }
+}
 
-    private func platformSwiftUIImage(_ image: ImageDownsampler.PlatformImage) -> Image {
+extension Image {
+    init(platformImage: ImageDownsampler.PlatformImage) {
         #if os(iOS)
-        Image(uiImage: image)
+        self.init(uiImage: platformImage)
         #else
-        Image(nsImage: image)
+        self.init(nsImage: platformImage)
         #endif
     }
 }

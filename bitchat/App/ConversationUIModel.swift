@@ -28,7 +28,7 @@ final class ConversationUIModel {
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let privateConversationModel: PrivateConversationModel
     @ObservationIgnored private let conversations: ConversationStore
-    @ObservationIgnored private var activeChannel: ChannelID
+    private var activeChannel: ChannelID
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     /// My geochat sender ID for the location channel on screen, kept with the
     /// public key it was built from. `publicKeyHex` hex-encodes on every

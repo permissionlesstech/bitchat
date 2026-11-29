@@ -61,11 +61,6 @@ final class LocationChannelsModel {
         availableChannels.first(where: { $0.level == .building })?.geohash
     }
 
-    func isSelected(_ channel: GeohashChannel) -> Bool {
-        guard case .location(let selected) = selectedChannel else { return false }
-        return selected == channel
-    }
-
     func isBookmarked(_ geohash: String) -> Bool {
         manager.isBookmarked(geohash)
     }

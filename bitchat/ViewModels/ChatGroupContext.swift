@@ -201,15 +201,14 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? {
-        for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites {
-            guard rel.isMutual && rel.hasValidNostrPublicKey,
-                  noiseKey.sha256Fingerprint() == fingerprint else { continue }
-            return PeerID(hexData: noiseKey)
+        if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
+           entry.relationship.isMutual && entry.relationship.hasValidNostrPublicKey {
+            return PeerID(hexData: entry.noiseKey)
         }
-        for (noiseKey, route) in nostrPeerRouteStore.routes where noiseKey.sha256Fingerprint() == fingerprint {
-            guard !identityManager.isBlocked(fingerprint: fingerprint),
-                  !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
-            return PeerID(hexData: noiseKey)
+        if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
+           !identityManager.isBlocked(fingerprint: fingerprint),
+           !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) {
+            return PeerID(hexData: route.peerNoisePublicKey)
         }
         return nil
     }
@@ -225,17 +224,16 @@ extension ChatViewModel: ChatGroupContext {
         // Prefer mutual favorites, then verified mutual-DM contact routes, then
         // any stored favorite with a validated Nostr pubkey (e.g. friend invite).
         var fallbackHex: String?
-        for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites {
-            guard noiseKey.sha256Fingerprint() == fingerprint,
-                  let hex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) else { continue }
-            if rel.isMutual {
+        if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
+           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: entry.relationship.peerNostrPublicKey) {
+            if entry.relationship.isMutual {
                 return hex
             }
-            fallbackHex = fallbackHex ?? hex
+            fallbackHex = hex
         }
-        for (noiseKey, route) in nostrPeerRouteStore.routes where noiseKey.sha256Fingerprint() == fingerprint {
-            guard !identityManager.isBlocked(fingerprint: fingerprint),
-                  !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
+        if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
+           !identityManager.isBlocked(fingerprint: fingerprint),
+           !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) {
             return route.nostrPubkeyHex
         }
         return fallbackHex

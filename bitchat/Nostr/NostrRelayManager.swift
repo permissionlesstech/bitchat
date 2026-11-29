@@ -712,40 +712,47 @@ final class NostrRelayManager: ObservableObject {
         }
     }
 
-    /// Try to flush any queued messages for relays that are now connected.
+    /// Try to flush any queued messages for relays that are now connected,
+    /// preserving FIFO delivery order and encoding each event at most once.
     private func flushMessageQueue(for relayUrl: String? = nil) {
         guard !messageQueue.isEmpty else { return }
+        var remaining: [PendingSend] = []
+        remaining.reserveCapacity(messageQueue.count)
+
         if let target = relayUrl {
-            // Flush only for a specific relay
-            for i in (0..<messageQueue.count).reversed() {
-                var item = messageQueue[i]
-                if item.pendingRelays.contains(target), let conn = connectedConnection(for: target) {
+            guard let conn = connectedConnection(for: target) else { return }
+            for var item in messageQueue {
+                if item.pendingRelays.contains(target) {
                     sendToRelay(event: item.event, connection: conn, relayUrl: target)
                     item.pendingRelays.remove(target)
-                    if item.pendingRelays.isEmpty {
-                        messageQueue.remove(at: i)
-                    } else {
-                        messageQueue[i] = item
-                    }
+                }
+                if !item.pendingRelays.isEmpty {
+                    remaining.append(item)
                 }
             }
         } else {
-            // Flush for any relays that now have connections
-            for i in (0..<messageQueue.count).reversed() {
-                var item = messageQueue[i]
+            for var item in messageQueue {
+                var encodedMessage: String?
                 for url in item.pendingRelays {
-                    if let conn = connectedConnection(for: url) {
-                        sendToRelay(event: item.event, connection: conn, relayUrl: url)
-                        item.pendingRelays.remove(url)
+                    guard let conn = connectedConnection(for: url) else { continue }
+                    if encodedMessage == nil {
+                        encodedMessage = encodeEventMessage(item.event)
                     }
+                    guard let message = encodedMessage else { break }
+                    sendEncodedToRelay(
+                        event: item.event,
+                        encodedMessage: message,
+                        connection: conn,
+                        relayUrl: url
+                    )
+                    item.pendingRelays.remove(url)
                 }
-                if item.pendingRelays.isEmpty {
-                    messageQueue.remove(at: i)
-                } else {
-                    messageQueue[i] = item
+                if !item.pendingRelays.isEmpty {
+                    remaining.append(item)
                 }
             }
         }
+        messageQueue = remaining
     }
 
     private func connectedConnection(for relayUrl: String) -> NostrRelayConnectionProtocol? {
@@ -1488,7 +1495,8 @@ final class NostrRelayManager: ObservableObject {
     /// subscribers distinguish "loaded, empty" from "never reached a relay"
     /// when an EOSE fallback fires.
     func isAnyRelayConnected(among relayUrls: [String]) -> Bool {
-        for url in relayUrls {
+        for rawURL in relayUrls {
+            let url = NostrRelayURL.normalized(rawURL) ?? rawURL
             if let index = relayIndexByURL[url], relayStates[index].isConnected {
                 return true
             }
@@ -1520,6 +1528,7 @@ final class NostrRelayManager: ObservableObject {
         for eventID in awaitingConfirmation {
             resolveConfirmedSend(eventID: eventID, relayURL: relayUrl, accepted: false)
         }
+        let hadErrorBefore = relayIndexByURL[relayUrl].map { relayStates[$0].lastError != nil } ?? false
         updateRelayStatus(relayUrl, isConnected: false, error: error)
         settleEOSETrackers(droppingRelay: relayUrl)
         // If networking is disallowed, do not schedule reconnection
@@ -1531,7 +1540,7 @@ final class NostrRelayManager: ObservableObject {
         let ns = error as NSError
         if backoffPolicy.isPermanentDisconnectError(error, viaTor: shouldUseTor) {
             if let index = relayIndexByURL[relayUrl] {
-                if relayStates[index].lastError == nil {
+                if !hadErrorBefore {
                     SecureLogger.warning("Nostr relay permanent failure for \(relayUrl) - not retrying (code=\(ns.code))", category: .session)
                 }
                 relayStates[index].lastError = error

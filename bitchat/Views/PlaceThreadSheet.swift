@@ -62,13 +62,14 @@ struct PlaceThreadSheet: View {
                 onClose: { dismiss() }
             )
 
+            let currentReplies = replies
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     // Root post card
                     PlaceFeedPostCard(
                         item: NoticeItem(note: rootNote),
                         isOwn: manager.isOwnNote(rootNote),
-                        replyCount: replies.count,
+                        replyCount: currentReplies.count,
                         reactions: manager.reactions(forNoteID: rootNote.id),
                         onBlockAuthor: manager.isOwnNote(rootNote) ? nil : {
                             let hex = rootNote.pubkey
@@ -89,12 +90,12 @@ struct PlaceThreadSheet: View {
                     )
 
                     // Section divider / reply count
-                    if !replies.isEmpty {
+                    if !currentReplies.isEmpty {
                         ThemedSectionLabel(text: replyCountHeader.uppercased())
                             .padding(.horizontal, 4)
                             .padding(.top, 2)
 
-                        ForEach(replies) { reply in
+                        ForEach(currentReplies) { reply in
                             replyRow(reply)
                         }
                     } else {

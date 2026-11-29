@@ -35,6 +35,8 @@ final class NostrPeerRouteStore: ObservableObject {
     }
 
     private var noiseKeyByNostrHex: [String: Data] = [:]
+    private var routeByFingerprint: [String: Route] = [:]
+    private var routeByShortPeerID: [PeerID: Route] = [:]
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
     private var cachedKey: SymmetricKey?
@@ -66,11 +68,11 @@ final class NostrPeerRouteStore: ObservableObject {
         if let noiseKey = peerID.noiseKey {
             return routes[noiseKey]?.nostrPubkeyHex
         }
-        let short = peerID.toShort()
-        for (noiseKey, route) in routes where PeerID(publicKey: noiseKey) == short {
-            return route.nostrPubkeyHex
-        }
-        return nil
+        return routeByShortPeerID[peerID.toShort()]?.nostrPubkeyHex
+    }
+
+    func route(forFingerprint fingerprint: String) -> Route? {
+        routeByFingerprint[fingerprint]
     }
 
     func noisePublicKey(forNostrPubkey nostrPubkey: String) -> Data? {
@@ -147,11 +149,20 @@ final class NostrPeerRouteStore: ObservableObject {
 
     private func rebuildReverseIndex() {
         var index: [String: Data] = [:]
+        var byFingerprint: [String: Route] = [:]
+        var byShortPeerID: [PeerID: Route] = [:]
         index.reserveCapacity(routes.count)
+        byFingerprint.reserveCapacity(routes.count)
+        byShortPeerID.reserveCapacity(routes.count)
         for (noiseKey, route) in routes {
             index[route.nostrPubkeyHex] = noiseKey
+            let fingerprint = noiseKey.sha256Fingerprint()
+            byFingerprint[fingerprint] = route
+            byShortPeerID[PeerID(str: String(fingerprint.prefix(16)))] = route
         }
         noiseKeyByNostrHex = index
+        routeByFingerprint = byFingerprint
+        routeByShortPeerID = byShortPeerID
     }
 
     private func loadOrCreateEncryptionKey() -> SymmetricKey? {

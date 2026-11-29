@@ -20,15 +20,16 @@ final class ComposerDraftHost: ObservableObject {
 /// parent shells and timelines access it per window through `ComposerDraftHost`
 /// and `@Environment(\.composerDraftModel)` so typing never triggers
 /// full-tree or message-list diffs and macOS windows keep independent drafts.
+@Observable
 @MainActor
-final class ComposerDraftModel: ObservableObject {
-    @Published var messageText = ""
-    @Published var replyTarget: MessageReplyTarget?
+final class ComposerDraftModel {
+    var messageText = ""
+    var replyTarget: MessageReplyTarget?
 
     let id: UUID
-    private(set) var activeDraftKey: ComposerDraftStore.Key = .mesh
-    private var autocompleteDebounceTask: Task<Void, Never>?
-    private let autocompleteDebounceDuration: Duration
+    @ObservationIgnored private(set) var activeDraftKey: ComposerDraftStore.Key = .mesh
+    @ObservationIgnored private var autocompleteDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private let autocompleteDebounceDuration: Duration
 
     init(
         id: UUID = UUID(),

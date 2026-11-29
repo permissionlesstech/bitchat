@@ -45,7 +45,7 @@ final class MessageRouter {
 
     private let transports: [Transport]
     var nostrTransport: NostrTransport? {
-        transports.compactMap { $0 as? NostrTransport }.first
+        transports.first(where: { $0 is NostrTransport }) as? NostrTransport
     }
     private let now: () -> Date
     private let courierDirectory: CourierDirectory
@@ -111,6 +111,7 @@ final class MessageRouter {
         bridgeSweepTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                guard !Task.isCancelled else { break }
                 // Expire stale outbox entries in-session too — otherwise a DM
                 // to a peer that never reconnects sits on "sending" until the
                 // next relaunch instead of surfacing as failed.
@@ -758,61 +759,44 @@ final class MessageRouter {
     /// undecryptable remotely. Normal pre-handshake sends are intentionally
     /// absent from `secureTransmissions` because BLE already queues
     /// and drains them when authentication completes.
-    func retrySecurePrivateMessagesAfterAuthentication(for peerIDAliases: [PeerID]) {
-        typealias Candidate = (
-            peerID: PeerID,
-            message: QueuedMessage,
-            aliasOrder: Int,
-            queueOrder: Int
-        )
+    private struct MergedOutboxEntry {
+        let peerID: PeerID
+        let message: QueuedMessage
+        let aliasOrder: Int
+        let queueOrder: Int
+    }
 
-        var visitedPeerIDs = Set<PeerID>()
-        var retriedMessageIDs = Set<String>()
-        var outboxChanged = false
-        let currentDate = now()
-        var candidates: [Candidate] = []
-
-        // Expand caller-supplied aliases with any outbox keys sharing the same
-        // short routing ID (e.g. offline DMs retained under the 64-hex stable
-        // noise key when authentication reports the 16-hex short ID).
-        var expandedAliases: [PeerID] = []
-        var seenAlias = Set<PeerID>()
+    private func expandedOutboxAliases(for peerIDAliases: [PeerID]) -> [PeerID] {
+        var expanded: [PeerID] = []
+        var seen = Set<PeerID>()
         for alias in peerIDAliases {
-            for candidateAlias in outboxAliases(for: alias) where seenAlias.insert(candidateAlias).inserted {
-                expandedAliases.append(candidateAlias)
+            for candidateAlias in outboxAliases(for: alias) where seen.insert(candidateAlias).inserted {
+                expanded.append(candidateAlias)
             }
         }
+        return expanded
+    }
 
-        for (aliasOrder, peerID) in expandedAliases.enumerated() {
-            guard visitedPeerIDs.insert(peerID).inserted else { continue }
-            guard let queued = outbox[peerID], !queued.isEmpty,
-                  let route = secureDeliveryRoute(for: peerID, fallbackAliases: peerIDAliases) else {
-                continue
-            }
-            _ = route
-
-            for (queueOrder, message) in queued.enumerated() {
-                let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
-                // Retry messages sent over a now-replaced secure session, plus
-                // offline-queued messages (sendAttempts == 0) that BLE never
-                // received before authentication. Connected pre-handshake sends
-                // have sendAttempts == 1 and are not in secureTransmissions;
-                // BLE drains those itself.
-                guard secureTransmissions.contains(key) || message.sendAttempts == 0 else { continue }
-                candidates.append((
-                    peerID: peerID,
+    /// Merges queued messages across all `aliases` into a single chronological
+    /// stream so reconnect, failover, and auth-retry never reorder DMs split
+    /// across ephemeral 16-hex and stable 64-hex keys.
+    private func mergedOutboxEntries(
+        for aliases: [PeerID],
+        where predicate: (PeerID, QueuedMessage) -> Bool = { _, _ in true }
+    ) -> [MergedOutboxEntry] {
+        var entries: [MergedOutboxEntry] = []
+        for (aliasOrder, alias) in aliases.enumerated() {
+            guard let queued = outbox[alias], !queued.isEmpty else { continue }
+            for (queueOrder, message) in queued.enumerated() where predicate(alias, message) {
+                entries.append(MergedOutboxEntry(
+                    peerID: alias,
                     message: message,
                     aliasOrder: aliasOrder,
                     queueOrder: queueOrder
                 ))
             }
         }
-
-        // Conversation migration can leave retained messages split across the
-        // ephemeral and stable outbox keys. Merge both queues into one
-        // chronological stream so callback alias order cannot send newer mail
-        // ahead of older mail.
-        candidates.sort { lhs, rhs in
+        entries.sort { lhs, rhs in
             if lhs.message.timestamp != rhs.message.timestamp {
                 return lhs.message.timestamp < rhs.message.timestamp
             }
@@ -823,6 +807,24 @@ final class MessageRouter {
                 return lhs.queueOrder < rhs.queueOrder
             }
             return lhs.message.messageID < rhs.message.messageID
+        }
+        return entries
+    }
+
+    func retrySecurePrivateMessagesAfterAuthentication(for peerIDAliases: [PeerID]) {
+        var retriedMessageIDs = Set<String>()
+        var outboxChanged = false
+        let currentDate = now()
+
+        let expandedAliases = expandedOutboxAliases(for: peerIDAliases)
+        let candidates = mergedOutboxEntries(for: expandedAliases) { peerID, message in
+            let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+            // Retry messages sent over a now-replaced secure session, plus
+            // offline-queued messages (sendAttempts == 0) that BLE never
+            // received before authentication. Connected pre-handshake sends
+            // have sendAttempts == 1 and are not in secureTransmissions;
+            // BLE drains those itself.
+            return secureTransmissions.contains(key) || message.sendAttempts == 0
         }
 
         for candidate in candidates {
@@ -907,29 +909,7 @@ final class MessageRouter {
             return
         }
 
-        // Messages split across ephemeral 16-hex and stable 64-hex keys must
-        // flush in one chronological stream so reconnect never reorders DMs.
-        typealias Entry = (peerID: PeerID, message: QueuedMessage, aliasOrder: Int, queueOrder: Int)
-        var entries: [Entry] = []
-        for (aliasOrder, alias) in aliases.enumerated() {
-            guard let queued = outbox[alias] else { continue }
-            for (queueOrder, message) in queued.enumerated() {
-                entries.append((alias, message, aliasOrder, queueOrder))
-            }
-        }
-        entries.sort { lhs, rhs in
-            if lhs.message.timestamp != rhs.message.timestamp {
-                return lhs.message.timestamp < rhs.message.timestamp
-            }
-            if lhs.aliasOrder != rhs.aliasOrder {
-                return lhs.aliasOrder < rhs.aliasOrder
-            }
-            if lhs.queueOrder != rhs.queueOrder {
-                return lhs.queueOrder < rhs.queueOrder
-            }
-            return lhs.message.messageID < rhs.message.messageID
-        }
-
+        let entries = mergedOutboxEntries(for: aliases)
         let currentDate = now()
         var outboxChanged = false
         for entry in entries {
@@ -1029,37 +1009,11 @@ final class MessageRouter {
     /// transport just disconnected (e.g. BLE peer walked out of range) to any
     /// alternate transport that can deliver promptly (e.g. live Nostr relays).
     func failOverOutbox(for peerIDAliases: [PeerID], excluding disconnectedTransport: Transport) {
-        typealias Entry = (peerID: PeerID, message: QueuedMessage, aliasOrder: Int, queueOrder: Int)
-        var expandedAliases: [PeerID] = []
-        var seenAlias = Set<PeerID>()
-        for alias in peerIDAliases {
-            for candidateAlias in outboxAliases(for: alias) where seenAlias.insert(candidateAlias).inserted {
-                expandedAliases.append(candidateAlias)
-            }
-        }
+        let expandedAliases = expandedOutboxAliases(for: peerIDAliases)
         guard !expandedAliases.isEmpty else { return }
 
-        var entries: [Entry] = []
-        for (aliasOrder, alias) in expandedAliases.enumerated() {
-            guard let queued = outbox[alias] else { continue }
-            for (queueOrder, message) in queued.enumerated() {
-                entries.append((alias, message, aliasOrder, queueOrder))
-            }
-        }
+        let entries = mergedOutboxEntries(for: expandedAliases)
         guard !entries.isEmpty else { return }
-
-        entries.sort { lhs, rhs in
-            if lhs.message.timestamp != rhs.message.timestamp {
-                return lhs.message.timestamp < rhs.message.timestamp
-            }
-            if lhs.aliasOrder != rhs.aliasOrder {
-                return lhs.aliasOrder < rhs.aliasOrder
-            }
-            if lhs.queueOrder != rhs.queueOrder {
-                return lhs.queueOrder < rhs.queueOrder
-            }
-            return lhs.message.messageID < rhs.message.messageID
-        }
 
         let currentDate = now()
         var sentMessageIDs = Set<String>()

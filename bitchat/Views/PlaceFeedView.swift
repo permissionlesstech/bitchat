@@ -281,8 +281,8 @@ private struct PlaceFeedContent: View {
     @Binding var mediaUploadError: String?
     let maxDraftLines: Int
 
-    @ObservedObject private var profileStore = NostrProfileStore.shared
-    @ObservedObject private var followsStore = NostrFollowsStore.shared
+    private let profileStore = NostrProfileStore.shared
+    private let followsStore = NostrFollowsStore.shared
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
@@ -341,31 +341,24 @@ private struct PlaceFeedContent: View {
 
     var body: some View {
         if usesOverlayChrome {
-            if #available(iOS 17.0, macOS 14.0, *) {
-                scrollList
-                    .contentMargins(.top, topContentInset, for: .scrollContent)
-                    .contentMargins(.top, topContentInset, for: .scrollIndicators)
-                    .contentMargins(.bottom, max(bottomComposerHeight, 96), for: .scrollContent)
-                    .contentMargins(.bottom, max(bottomComposerHeight, 96), for: .scrollIndicators)
-                    .overlay(alignment: .bottom) {
-                        composer
-                            .background(
-                                GeometryReader { proxy in
-                                    Color.clear.preference(key: FeedComposerHeightKey.self, value: proxy.size.height)
-                                }
-                            )
+            scrollList
+                .contentMargins(.top, topContentInset, for: .scrollContent)
+                .contentMargins(.top, topContentInset, for: .scrollIndicators)
+                .contentMargins(.bottom, max(bottomComposerHeight, 96), for: .scrollContent)
+                .contentMargins(.bottom, max(bottomComposerHeight, 96), for: .scrollIndicators)
+                .overlay(alignment: .bottom) {
+                    composer
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: FeedComposerHeightKey.self, value: proxy.size.height)
+                            }
+                        )
+                }
+                .onPreferenceChange(FeedComposerHeightKey.self) { height in
+                    if abs(bottomComposerHeight - height) > 0.5 {
+                        bottomComposerHeight = height
                     }
-                    .onPreferenceChange(FeedComposerHeightKey.self) { height in
-                        if abs(bottomComposerHeight - height) > 0.5 {
-                            bottomComposerHeight = height
-                        }
-                    }
-            } else {
-                scrollList
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        composer
-                    }
-            }
+                }
         } else {
             VStack(spacing: 0) {
                 scrollList
@@ -375,24 +368,33 @@ private struct PlaceFeedContent: View {
     }
 
     private var scrollList: some View {
-        ScrollView {
+        let items = visibleItems
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 filterBar
                 statusRows
 
-                if visibleItems.isEmpty {
+                if items.isEmpty {
                     if showEmptyState {
                         emptyStateCard
                     }
                 } else {
-                    ForEach(visibleItems) { item in
+                    ForEach(items) { item in
                         let own = isOwn(item)
                         let authorHex = item.nostrNote?.pubkey
+                        let resolvedAuthor = item.nostrNote.map {
+                            profileStore.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
+                        } ?? item.author
+                        let resolvedNip05 = authorHex.flatMap { profileStore.profile(for: $0)?.nip05 }
+                        let resolvedTrust = authorHex.map { LocalWebOfTrustService.shared.trust(forNostrPubkey: $0) } ?? .none
                         PlaceFeedPostCard(
                             item: item,
                             isOwn: own,
                             replyCount: item.nostrNote.map { manager.replyCount(forRootID: $0.id) } ?? 0,
                             reactions: item.nostrNote.map { manager.reactions(forNoteID: $0.id) } ?? [],
+                            authorDisplayName: resolvedAuthor,
+                            authorNip05: resolvedNip05,
+                            authorTrust: resolvedTrust,
                             isFollowingAuthor: authorHex.map { followsStore.isFollowing($0) } ?? false,
                             onToggleFollow: (!own && authorHex != nil) ? {
                                 guard let hex = authorHex else { return }
@@ -885,419 +887,6 @@ private struct PlaceFeedContent: View {
             return String(localized: "place_feed.filter.vouched", defaultValue: "Vouched", comment: "Filter option showing posts from in-person verified or vouched authors")
         }
     }
-}
-
-// MARK: - Feed Post Card
-
-struct PlaceFeedPostCard: View {
-    let item: NoticeItem
-    let isOwn: Bool
-    let replyCount: Int
-    let reactions: [AggregatedReaction]
-    var placeBadgeLabel: String? = nil
-    var isFollowingAuthor: Bool = false
-    var onTapPlace: (() -> Void)? = nil
-    var onToggleFollow: (() -> Void)? = nil
-    var onBlockAuthor: (() -> Void)? = nil
-    let onOpenThread: () -> Void
-    let onToggleReaction: (String) -> Void
-    let onDelete: () -> Void
-
-    @ObservedObject private var profileStore = NostrProfileStore.shared
-    @Environment(\.colorScheme) private var colorScheme
-    @ThemedPalette private var palette
-
-    private var resolvedAuthorName: String {
-        if let note = item.nostrNote {
-            return profileStore.displayName(for: note.pubkey, fallbackNickname: note.nickname)
-        }
-        return item.author
-    }
-
-    private var resolvedNip05: String? {
-        guard let note = item.nostrNote else { return nil }
-        return profileStore.profile(for: note.pubkey)?.nip05
-    }
-
-    private var authorColor: Color {
-        isOwn
-            ? PeerColorContrast.selfColor(isDark: colorScheme == .dark)
-            : Color(peerSeed: item.authorColorSeed, isDark: colorScheme == .dark)
-    }
-
-    private var avatarInitial: String {
-        String(resolvedAuthorName.prefix(1)).uppercased()
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Header row: avatar + author + timestamp + badges + follow/delete
-            HStack(alignment: .top, spacing: 10) {
-                Text(verbatim: avatarInitial)
-                    .bitchatFont(size: 13, weight: .bold)
-                    .foregroundColor(authorColor)
-                    .frame(width: 32, height: 32)
-                    .background(authorColor.opacity(0.15))
-                    .clipShape(Circle())
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(verbatim: "@\(resolvedAuthorName)")
-                            .bitchatFont(size: 14, weight: .semibold)
-                            .foregroundColor(authorColor)
-                            .lineLimit(1)
-
-                        if let suffix = item.authorSuffix {
-                            Text(verbatim: "#\(suffix)")
-                                .bitchatFont(size: 11)
-                                .foregroundColor(palette.secondary)
-                                .lineLimit(1)
-                        }
-
-                        Text(verbatim: "·")
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.secondary)
-
-                        Text(PlaceFeedTimestamp.text(for: item.createdAt))
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.secondary)
-                            .lineLimit(1)
-                    }
-
-                    if let nip05 = resolvedNip05, !nip05.isEmpty {
-                        Text(verbatim: nip05)
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.locationAccent)
-                            .lineLimit(1)
-                    }
-
-                    metadataBadges
-                }
-
-                Spacer(minLength: 4)
-
-                if let onToggleFollow, !isOwn {
-                    Button(action: onToggleFollow) {
-                        Text(
-                            isFollowingAuthor
-                                ? String(localized: "public_profile.status.following", defaultValue: "Following", comment: "Badge button indicating author is currently followed")
-                                : String(localized: "public_profile.action.follow", defaultValue: "Follow", comment: "Button to follow an author")
-                        )
-                        .bitchatFont(size: 11, weight: .semibold)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(isFollowingAuthor ? palette.accent.opacity(0.14) : palette.secondary.opacity(0.10))
-                        .foregroundColor(isFollowingAuthor ? palette.accent : palette.secondary)
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if let onBlockAuthor, !isOwn {
-                    Menu {
-                        Button(role: .destructive, action: onBlockAuthor) {
-                            Label(
-                                String(localized: "content.actions.block"),
-                                systemImage: "hand.raised.slash"
-                            )
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(palette.secondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .accessibilityLabel(String(localized: "content.actions.title"))
-                }
-
-                if isOwn {
-                    Button(action: onDelete) {
-                        Image(systemName: "trash")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(palette.secondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(String(localized: "board.action.delete", defaultValue: "delete", comment: "Delete action for own posts"))
-                }
-            }
-
-            if let placeBadgeLabel {
-                Button {
-                    onTapPlace?()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "mappin.and.ellipse")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(verbatim: placeBadgeLabel)
-                            .bitchatFont(size: 11, weight: .medium)
-                            .lineLimit(1)
-                    }
-                    .foregroundColor(palette.locationAccent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(palette.locationAccent.opacity(0.12))
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-
-            // Post content
-            Text(item.content)
-                .bitchatFont(size: 15)
-                .foregroundColor(palette.primary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            // Validated Blossom media attachments (Stealth/Tor tap-to-load)
-            if let attachments = item.nostrNote?.attachments, !attachments.isEmpty {
-                VStack(spacing: 8) {
-                    ForEach(attachments) { attachment in
-                        BlossomMediaAttachmentView(attachment: attachment)
-                    }
-                }
-            }
-
-            // Action & reaction bar (Nostr posts support NIP-10 replies and NIP-25 reactions)
-            if item.nostrNote != nil {
-                actionBar
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.cardBackground)
-        .overlay(
-            RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
-                .stroke(item.isUrgent ? palette.alertRed.opacity(0.4) : palette.cardBorder, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if item.nostrNote != nil {
-                onOpenThread()
-            }
-        }
-    }
-
-    private var authorTrust: FeedAuthorTrust {
-        guard let pubkey = item.nostrNote?.pubkey else { return .none }
-        return LocalWebOfTrustService.shared.trust(forNostrPubkey: pubkey)
-    }
-
-    @ViewBuilder
-    private var metadataBadges: some View {
-        let trust = authorTrust
-        let hasExpiry = item.expiresAt.map { $0 > Date() } ?? false
-        let showBadges = item.isUrgent || trust.isTrusted || item.isTeleported || item.powDifficulty >= NostrProtocol.verifiedPoWThresholdBits || item.isBoardPost || hasExpiry
-        if showBadges {
-            HStack(spacing: 6) {
-                if case .verified = trust {
-                    HStack(spacing: 3) {
-                        Image(systemName: "checkmark.seal.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(String(localized: "place_feed.badge.verified", defaultValue: "verified", comment: "Badge for an author directly verified in person"))
-                            .bitchatFont(size: 10, weight: .semibold)
-                    }
-                    .foregroundColor(.green)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.green.opacity(0.14))
-                    .clipShape(Capsule())
-                } else if case .vouched = trust {
-                    HStack(spacing: 3) {
-                        Image(systemName: "person.badge.shield.checkmark.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(String(localized: "place_feed.badge.vouched", defaultValue: "vouched", comment: "Badge for an author transitively vouched by verified peers"))
-                            .bitchatFont(size: 10, weight: .semibold)
-                    }
-                    .foregroundColor(palette.locationAccent)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.locationAccent.opacity(0.14))
-                    .clipShape(Capsule())
-                }
-                if item.isUrgent {
-                    HStack(spacing: 3) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(String(localized: "board.urgent_badge", defaultValue: "urgent", comment: "Badge shown on urgent board posts"))
-                            .bitchatFont(size: 10, weight: .semibold)
-                    }
-                    .foregroundColor(palette.alertRed)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.alertRed.opacity(0.14))
-                    .clipShape(Capsule())
-                }
-
-                if item.isBoardPost {
-                    HStack(spacing: 3) {
-                        Image(systemName: "antenna.radiowaves.left.and.right")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(String(localized: "notices.source.mesh", defaultValue: "mesh", comment: "Source badge for notices carried by the mesh"))
-                            .bitchatFont(size: 10, weight: .medium)
-                    }
-                    .foregroundColor(palette.locationAccent)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.locationAccent.opacity(0.12))
-                    .clipShape(Capsule())
-                }
-
-                if item.isTeleported {
-                    HStack(spacing: 3) {
-                        Image(systemName: "globe")
-                            .font(.system(size: 9, weight: .medium))
-                        Text(String(localized: "place_feed.badge.teleported", defaultValue: "teleported", comment: "Badge indicating a post was published remotely while teleported"))
-                            .bitchatFont(size: 10, weight: .medium)
-                    }
-                    .foregroundColor(palette.accentBlue)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.accentBlue.opacity(0.12))
-                    .clipShape(Capsule())
-                }
-
-                if item.powDifficulty >= NostrProtocol.verifiedPoWThresholdBits {
-                    HStack(spacing: 2) {
-                        Image(systemName: "bolt.shield.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(verbatim: "\(String(localized: "place_feed.badge.pow", defaultValue: "PoW", comment: "Proof of work badge label")) \(item.powDifficulty)")
-                            .bitchatFont(size: 10, weight: .medium)
-                    }
-                    .foregroundColor(palette.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.secondary.opacity(0.10))
-                    .clipShape(Capsule())
-                }
-
-                if let expiresAt = item.expiresAt, expiresAt > Date() {
-                    Text(
-                        String(
-                            format: String(localized: "notices.fades", defaultValue: "fades %@", comment: "Shown on notices with an expiry"),
-                            locale: .current,
-                            PlaceFeedTimestamp.relativeFormatter.localizedString(for: expiresAt, relativeTo: Date())
-                        )
-                    )
-                    .bitchatFont(size: 10)
-                    .foregroundColor(palette.secondary.opacity(0.85))
-                    .lineLimit(1)
-                }
-            }
-        }
-    }
-
-    private var actionBar: some View {
-        HStack(spacing: 8) {
-            Button(action: onOpenThread) {
-                HStack(spacing: 4) {
-                    Image(systemName: replyCount > 0 ? "bubble.right.fill" : "bubble.right")
-                        .font(.system(size: 12, weight: .medium))
-                    if replyCount > 0 {
-                        Text(verbatim: "\(replyCount)")
-                            .bitchatFont(size: 12, weight: .semibold)
-                    } else {
-                        Text(String(localized: "place_feed.action.reply", defaultValue: "Reply", comment: "Button to open thread and reply to a post"))
-                            .bitchatFont(size: 12, weight: .medium)
-                    }
-                }
-                .foregroundColor(replyCount > 0 ? palette.accent : palette.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(palette.secondary.opacity(0.08))
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-
-            // Existing NIP-25 reaction chips
-            ForEach(reactions) { reaction in
-                Button {
-                    onToggleReaction(reaction.emoji)
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(verbatim: reaction.emoji)
-                            .font(.system(size: 12))
-                        Text(verbatim: "\(reaction.count)")
-                            .bitchatFont(size: 11, weight: .semibold)
-                    }
-                    .foregroundColor(reaction.includesCurrentUser ? palette.accent : palette.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        reaction.includesCurrentUser
-                            ? palette.accent.opacity(0.16)
-                            : palette.secondary.opacity(0.08)
-                    )
-                    .overlay(
-                        Capsule().stroke(
-                            reaction.includesCurrentUser ? palette.accent.opacity(0.4) : Color.clear,
-                            lineWidth: 1
-                        )
-                    )
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-
-            // Quick NIP-25 reaction picker menu
-            Menu {
-                ForEach(MessageInteractionCodec.quickReactionPalette, id: \.self) { emoji in
-                    Button {
-                        onToggleReaction(emoji)
-                    } label: {
-                        Text(verbatim: emoji)
-                    }
-                }
-            } label: {
-                Image(systemName: "face.smiling")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(palette.secondary)
-                    .frame(width: 28, height: 24)
-                    .background(palette.secondary.opacity(0.08))
-                    .clipShape(Capsule())
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .accessibilityLabel(String(localized: "place_feed.action.react", defaultValue: "React", comment: "Accessibility label for adding an emoji reaction to a post"))
-
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-// MARK: - Timestamp Helpers
-
-enum PlaceFeedTimestamp {
-    static let relativeFormatter: RelativeDateTimeFormatter = {
-        let f = RelativeDateTimeFormatter()
-        f.unitsStyle = .abbreviated
-        return f
-    }()
-
-    static func text(for date: Date, now: Date = Date()) -> String {
-        if let days = Calendar.current.dateComponents([.day], from: date, to: now).day, days < 7 {
-            return relativeFormatter.localizedString(for: date, relativeTo: now)
-        }
-        let sameYear = Calendar.current.isDate(date, equalTo: now, toGranularity: .year)
-        return (sameYear ? absDateFormatter : absDateYearFormatter).string(from: date)
-    }
-
-    private static let absDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d")
-        return f
-    }()
-
-    private static let absDateYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d, y")
-        return f
-    }()
 }
 
 private struct FeedComposerHeightKey: PreferenceKey {

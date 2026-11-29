@@ -672,7 +672,6 @@ private extension AppRuntime {
         }()
 
         switch Self.resolveScreenshotResponse(
-            isLocationChannelsSheetPresented: appChromeModel.isLocationChannelsSheetPresented,
             isAppInfoPresented: appChromeModel.isAppInfoPresented,
             hasPrivateChatOpen: chatViewModel.selectedPrivateChatPeer != nil,
             isLocationChannelActive: isLocationChannelActive
@@ -717,16 +716,13 @@ extension AppRuntime {
     /// Pure decision table so the screenshot routing is testable without a
     /// runtime.
     nonisolated static func resolveScreenshotResponse(
-        isLocationChannelsSheetPresented: Bool,
         isAppInfoPresented: Bool,
         hasPrivateChatOpen: Bool,
         isLocationChannelActive: Bool
     ) -> ScreenshotCaptureResponse {
-        if isLocationChannelsSheetPresented { return .warnLocally }
         if isAppInfoPresented { return .ignore }
         // A geohash timeline screenshot still reveals a place — warn the
-        // person taking it, locally, with the same alert the channel sheet
-        // uses.
+        // person taking it, locally.
         if !hasPrivateChatOpen, isLocationChannelActive { return .warnLocally }
         return .forwardToChat
     }

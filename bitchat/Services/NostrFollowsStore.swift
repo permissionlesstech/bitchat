@@ -14,12 +14,14 @@ import BitFoundation
 import BitLogger
 import Combine
 import Foundation
+import Observation
 #if os(iOS)
 import UIKit
 #endif
 
+@Observable
 @MainActor
-final class NostrFollowsStore: ObservableObject {
+final class NostrFollowsStore {
     struct FollowedAuthor: Codable, Equatable, Identifiable {
         let pubkeyHex: String
         var alias: String?
@@ -39,25 +41,25 @@ final class NostrFollowsStore: ObservableObject {
     private static let keychainService = "chat.bitchat.nostr.follows"
     private static let storageKey = "followed-authors"
 
-    @Published private(set) var explicitFollows: [FollowedAuthor] = []
-    @Published private(set) var favoriteFollowPubkeys: Set<String> = []
-    @Published private(set) var allFollowedPubkeys: [String] = []
+    private(set) var explicitFollows: [FollowedAuthor] = []
+    private(set) var favoriteFollowPubkeys: Set<String> = []
+    private(set) var allFollowedPubkeys: [String] = []
 
-    private let keychain: KeychainManagerProtocol
-    private let favoritesProvider: () -> [FavoritesPersistenceService.FavoriteRelationship]
-    private var contactRoutesProvider: () -> [NostrPeerRouteStore.Route] = { [] }
-    private var favoritesCancellable: AnyCancellable?
-    private var contactRoutesCancellable: AnyCancellable?
+    @ObservationIgnored private let keychain: KeychainManagerProtocol
+    @ObservationIgnored private let favoritesProvider: () -> [FavoritesPersistenceService.FavoriteRelationship]
+    @ObservationIgnored private var contactRoutesProvider: () -> [NostrPeerRouteStore.Route] = { [] }
+    @ObservationIgnored private var favoritesCancellable: AnyCancellable?
+    @ObservationIgnored private var contactRoutesCancellable: AnyCancellable?
     #if os(iOS)
-    private var unlockObserver: NSObjectProtocol?
+    @ObservationIgnored private var unlockObserver: NSObjectProtocol?
     #endif
     /// True when the initial keychain read failed due to a transient error
     /// (e.g. locked boot) rather than `.itemNotFound`. While true, writes are
     /// deferred and replayed once the Keychain becomes readable so existing
     /// follows are never clobbered.
-    private var loadUnavailable = false
-    private var pendingFollows: [String: FollowedAuthor] = [:]
-    private var pendingUnfollows: Set<String> = []
+    @ObservationIgnored private var loadUnavailable = false
+    @ObservationIgnored private var pendingFollows: [String: FollowedAuthor] = [:]
+    @ObservationIgnored private var pendingUnfollows: Set<String> = []
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),

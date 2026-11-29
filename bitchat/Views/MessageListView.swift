@@ -6,7 +6,6 @@
 //
 
 import BitFoundation
-import CoreBluetooth
 import SwiftUI
 
 private struct MessageDisplayItem: Identifiable {
@@ -229,13 +228,62 @@ private struct MessageListContentView: View {
     @State private var quoteHighlightTask: Task<Void, Never>?
     @State private var readReceiptRetryTask: Task<Void, Never>?
 
+    /// Memoizes O(M) reaction aggregation across renders that only change
+    /// unrelated UI state (scroll position, keyboard insets, action menus).
+    private final class ReactionSummaryCache {
+        private struct Key: Equatable {
+            let contextKey: String
+            let count: Int
+            let firstID: String?
+            let lastID: String?
+            let lastContentCount: Int
+
+            static func == (lhs: Key, rhs: Key) -> Bool {
+                lhs.contextKey == rhs.contextKey
+                    && lhs.count == rhs.count
+                    && lhs.firstID == rhs.firstID
+                    && lhs.lastID == rhs.lastID
+                    && lhs.lastContentCount == rhs.lastContentCount
+            }
+        }
+
+        private var lastKey: Key?
+        private var cached: MessageInteractionCodec.ReactionSummary?
+
+        func summary(
+            contextKey: String,
+            messages: [BitchatMessage],
+            isCurrentUser: (BitchatMessage) -> Bool
+        ) -> MessageInteractionCodec.ReactionSummary {
+            let key = Key(
+                contextKey: contextKey,
+                count: messages.count,
+                firstID: messages.first?.id,
+                lastID: messages.last?.id,
+                lastContentCount: messages.last?.content.utf8.count ?? 0
+            )
+            if lastKey == key, let cached {
+                return cached
+            }
+            let computed = MessageInteractionCodec.aggregateReactions(
+                in: messages,
+                isCurrentUser: isCurrentUser
+            )
+            lastKey = key
+            cached = computed
+            return computed
+        }
+    }
+
+    @State private var reactionCache = ReactionSummaryCache()
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
     var body: some View {
         let currentWindowCount = liveWindowCount(privatePeer)
-        let reactionSummary = MessageInteractionCodec.aggregateReactions(
-            in: messages,
+        let reactionSummary = reactionCache.summary(
+            contextKey: contextKey,
+            messages: messages,
             isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
         )
         let activeHighlightID = highlightedMessageID ?? quoteHighlightMessageID
@@ -924,323 +972,6 @@ private extension MessageListContentView {
             if quoteHighlightMessageID == match.id {
                 quoteHighlightMessageID = nil
             }
-        }
-    }
-}
-
-private struct MessageRowView: View, Equatable {
-    @Environment(ConversationUIModel.self) private var conversationUIModel
-    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.appTheme) private var theme
-    @ThemedPalette private var palette
-
-    let message: BitchatMessage
-    private let messageIdentity: ObjectIdentifier
-    let deliveryStatus: DeliveryStatus
-    let privatePeer: PeerID?
-    let reactions: [AggregatedReaction]
-    let isHighlighted: Bool
-    @Binding var imagePreviewURL: URL?
-    @Binding var showSidebar: Bool
-    let onInsertMention: (String) -> Void
-    let onReply: (MessageReplyTarget) -> Void
-    let onReact: (String) -> Void
-    let onTapQuote: (String, String) -> Void
-
-    init(
-        message: BitchatMessage,
-        deliveryStatus: DeliveryStatus,
-        privatePeer: PeerID?,
-        reactions: [AggregatedReaction],
-        isHighlighted: Bool,
-        imagePreviewURL: Binding<URL?>,
-        showSidebar: Binding<Bool>,
-        onInsertMention: @escaping (String) -> Void,
-        onReply: @escaping (MessageReplyTarget) -> Void,
-        onReact: @escaping (String) -> Void,
-        onTapQuote: @escaping (String, String) -> Void
-    ) {
-        self.message = message
-        self.messageIdentity = ObjectIdentifier(message)
-        self.deliveryStatus = deliveryStatus
-        self.privatePeer = privatePeer
-        self.reactions = reactions
-        self.isHighlighted = isHighlighted
-        self._imagePreviewURL = imagePreviewURL
-        self._showSidebar = showSidebar
-        self.onInsertMention = onInsertMention
-        self.onReply = onReply
-        self.onReact = onReact
-        self.onTapQuote = onTapQuote
-    }
-
-    nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
-        lhs.messageIdentity == rhs.messageIdentity
-            && lhs.deliveryStatus == rhs.deliveryStatus
-            && lhs.privatePeer == rhs.privatePeer
-            && lhs.reactions == rhs.reactions
-            && lhs.isHighlighted == rhs.isHighlighted
-    }
-
-    var body: some View {
-        rowContent
-            // Archived echoes ("heard here earlier") render dimmed: real
-            // history, visually distinct from the live conversation.
-            .opacity(message.isArchivedEcho ? 0.55 : 1)
-            .contentShape(Rectangle())
-            .contextMenu {
-                let isRegularMessage = message.sender != "system"
-                let showsUserActions = isRegularMessage && !conversationUIModel.isSentByCurrentUser(message)
-                if isRegularMessage {
-                    Button {
-                        onReply(
-                            MessageReplyTarget(
-                                messageID: message.id,
-                                sender: message.sender,
-                                content: message.content
-                            )
-                        )
-                    } label: {
-                        Label(
-                            String(localized: "content.actions.reply", defaultValue: "Reply", comment: "Context menu action to quote-reply to a message"),
-                            systemImage: "arrowshape.turn.up.left"
-                        )
-                    }
-
-                    Menu {
-                        ForEach(MessageInteractionCodec.quickReactionPalette, id: \.self) { emoji in
-                            Button(emoji) {
-                                onReact(emoji)
-                            }
-                        }
-                    } label: {
-                        Label(
-                            String(localized: "content.actions.react", defaultValue: "React", comment: "Context menu submenu to add an emoji reaction to a message"),
-                            systemImage: "face.smiling"
-                        )
-                    }
-                }
-                if showsUserActions {
-                    // Mention and DM are redundant inside a 1:1 conversation:
-                    // mentioning the only other participant is noise, and "DM"
-                    // would just reopen the conversation that is already open.
-                    if privatePeer == nil {
-                        Button(String(localized: "content.actions.mention")) {
-                            onInsertMention(message.sender)
-                        }
-                        if let peerID = message.senderPeerID {
-                            Button(String(localized: "content.actions.direct_message")) {
-                                appEnvironmentModels.require("MessageRowView.directMessage")?.privateConversationModel.openConversation(for: peerID)
-                                withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                                    showSidebar = true
-                                }
-                            }
-                        }
-                    }
-                    Button(String(localized: "content.actions.hug")) {
-                        conversationUIModel.sendHug(to: message.sender)
-                    }
-                    Button(String(localized: "content.actions.slap")) {
-                        conversationUIModel.sendSlap(to: message.sender)
-                    }
-                }
-                Button(String(localized: "content.message.copy")) {
-                    let copyText = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
-                    ClipboardHelper.copy(copyText)
-                }
-                if isResendableFailedMessage(message) {
-                    Button(String(localized: "content.actions.resend")) {
-                        conversationUIModel.resendFailedPrivateMessage(message)
-                    }
-                }
-                if showsUserActions {
-                    Button(String(localized: "content.actions.block"), role: .destructive) {
-                        conversationUIModel.block(peerID: message.senderPeerID, displayName: message.sender)
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 2)
-    }
-
-    @ViewBuilder
-    private var rowContent: some View {
-        if message.sender == "system" {
-            Text(conversationUIModel.formatMessage(message, colorScheme: colorScheme, theme: theme))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        } else if let media = conversationUIModel.mediaAttachment(for: message) {
-            VStack(alignment: .leading, spacing: 4) {
-                MediaMessageView(message: message, media: media, imagePreviewURL: $imagePreviewURL)
-                if !reactions.isEmpty {
-                    MessageReactionChipsView(reactions: reactions, onToggleReaction: onReact)
-                }
-            }
-            .padding(.vertical, isHighlighted ? 4 : 0)
-            .padding(.horizontal, isHighlighted ? 6 : 0)
-            .background(
-                isHighlighted
-                    ? RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(palette.accent.opacity(0.16))
-                    : nil
-            )
-        } else {
-            TextMessageView(
-                message: message,
-                reactions: reactions,
-                isHighlighted: isHighlighted,
-                onToggleReaction: onReact,
-                onTapQuote: onTapQuote
-            )
-            .equatable()
-        }
-    }
-
-    /// A failed private text message of our own can be resent through the
-    /// normal send path (the context menu removes the failed original and
-    /// re-submits its content).
-    private func isResendableFailedMessage(_ message: BitchatMessage) -> Bool {
-        guard message.isPrivate,
-              conversationUIModel.isSentByCurrentUser(message),
-              conversationUIModel.mediaAttachment(for: message) == nil,
-              case .failed = deliveryStatus
-        else { return false }
-        return true
-    }
-}
-
-private struct ScrollChromeInsetsModifier: ViewModifier {
-    let top: CGFloat
-    let bottom: CGFloat
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 17.0, macOS 14.0, *) {
-            content
-                .contentMargins(.top, top, for: .scrollContent)
-                .contentMargins(.bottom, bottom, for: .scrollContent)
-                .contentMargins(.top, top, for: .scrollIndicators)
-                .contentMargins(.bottom, bottom, for: .scrollIndicators)
-        } else {
-            content
-        }
-    }
-}
-
-#if os(iOS)
-/// Guards the SwiftUI-backed `UIScrollView` against programmatic overscroll
-/// past `-adjustedContentInset.top` or beyond the bottom bound when
-/// `.contentMargins` or keyboard safe-area insets change on a short timeline.
-/// Never touches `scrollView.delegate` and never interferes while the user is
-/// tracking, dragging, or decelerating.
-private struct ScrollViewOffsetClamper: UIViewRepresentable {
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIView(context: Context) -> ClamperAnchorView {
-        let view = ClamperAnchorView()
-        view.backgroundColor = .clear
-        view.isUserInteractionEnabled = false
-        view.onMoveToWindow = { [weak coordinator = context.coordinator] anchor in
-            coordinator?.attachIfNeeded(from: anchor)
-        }
-        return view
-    }
-
-    func updateUIView(_ uiView: ClamperAnchorView, context: Context) {
-        context.coordinator.attachIfNeeded(from: uiView)
-        context.coordinator.clampIfNeeded()
-    }
-
-    final class ClamperAnchorView: UIView {
-        var onMoveToWindow: ((UIView) -> Void)?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            onMoveToWindow?(self)
-        }
-    }
-
-    @MainActor
-    final class Coordinator {
-        private weak var scrollView: UIScrollView?
-        private var observations: [NSKeyValueObservation] = []
-        private var isClamping = false
-
-        deinit {
-            observations.removeAll()
-        }
-
-        func attachIfNeeded(from anchor: UIView) {
-            var current = anchor.superview
-            var found: UIScrollView?
-            while let view = current {
-                if let sv = view as? UIScrollView {
-                    found = sv
-                    break
-                }
-                current = view.superview
-            }
-            guard let found, found !== scrollView else { return }
-            observations.removeAll()
-            scrollView = found
-
-            observations.append(found.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
-                MainActor.assumeIsolated {
-                    self?.clampIfNeeded()
-                }
-            })
-            observations.append(found.observe(\.adjustedContentInset, options: [.new]) { [weak self] _, _ in
-                MainActor.assumeIsolated {
-                    self?.clampIfNeeded()
-                    self?.scheduleDeferredClamp()
-                }
-            })
-            observations.append(found.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
-                MainActor.assumeIsolated {
-                    self?.clampIfNeeded()
-                    self?.scheduleDeferredClamp()
-                }
-            })
-            clampIfNeeded()
-        }
-
-        func clampIfNeeded() {
-            guard !isClamping,
-                  let sv = scrollView,
-                  sv.window != nil,
-                  sv.bounds.height > 0,
-                  !sv.isTracking,
-                  !sv.isDragging,
-                  !sv.isDecelerating else { return }
-
-            let minY = -sv.adjustedContentInset.top
-            let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-            let currentY = sv.contentOffset.y
-            let clampedY = min(max(currentY, minY), maxY)
-            guard abs(currentY - clampedY) > 0.5 else { return }
-
-            isClamping = true
-            sv.contentOffset.y = clampedY
-            isClamping = false
-        }
-
-        private func scheduleDeferredClamp() {
-            DispatchQueue.main.async { [weak self] in
-                self?.clampIfNeeded()
-            }
-        }
-    }
-}
-#endif
-
-private extension ChannelID {
-    var contextKey: String {
-        switch self {
-        case .mesh:             "mesh"
-        case .location(let ch): "geo:\(ch.geohash)"
         }
     }
 }

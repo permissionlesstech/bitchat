@@ -18,7 +18,6 @@ struct ContentRootModalPresentationState {
     var isPeopleSheetPresented = false
     var isAppInfoPresented = false
     var isFingerprintPresented = false
-    var isLocationChannelsSheetPresented = false
     var isNoticesSheetPresented = false
     var isImagePreviewPresented = false
     var isVoiceAlertPresented = false
@@ -31,7 +30,6 @@ struct ContentRootModalPresentationState {
         isPeopleSheetPresented
             || isAppInfoPresented
             || isFingerprintPresented
-            || isLocationChannelsSheetPresented
             || isNoticesSheetPresented
             || isImagePreviewPresented
             || isVoiceAlertPresented
@@ -58,8 +56,6 @@ extension ContentRootModalPresentationState {
             isAppInfoPresented: appChromeModel.isAppInfoPresented,
             isFingerprintPresented:
                 appChromeModel.showingFingerprintFor != nil,
-            isLocationChannelsSheetPresented:
-                appChromeModel.isLocationChannelsSheetPresented,
             isNoticesSheetPresented:
                 appChromeModel.isNoticesSheetPresented,
             isImagePreviewPresented: isImagePreviewPresented,
@@ -151,16 +147,12 @@ extension View {
     }
 }
 
-/// On macOS 14+, disables the default system focus ring on TextFields.
-/// On earlier macOS versions and on iOS this is a no-op.
+/// On macOS, disables the default system focus ring on TextFields.
+/// On iOS this is a no-op.
 struct FocusEffectDisabledModifier: ViewModifier {
     func body(content: Content) -> some View {
         #if os(macOS)
-        if #available(macOS 14.0, *) {
-            content.focusEffectDisabled()
-        } else {
-            content
-        }
+        content.focusEffectDisabled()
         #else
         content
         #endif
@@ -228,9 +220,8 @@ struct ContentView: View {
     @Environment(SharedContentImportModel.self) private var sharedContentImportModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
 
-    @StateObject private var voiceRecordingVM = VoiceRecordingViewModel()
-    @StateObject private var draftHost = ComposerDraftHost()
-    private var draftModel: ComposerDraftModel { draftHost.model }
+    @State private var voiceRecordingVM = VoiceRecordingViewModel()
+    @State private var draftModel = ComposerDraftModel()
     @FocusState private var isTextFieldFocused: Bool
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.appTheme) private var appTheme
@@ -366,9 +357,8 @@ struct ContentView: View {
         @Bindable var chrome = appChromeModel
         tabRootView
             .environment(\.composerDraftModel, draftModel)
-            .onAppear { [appEnvironmentModels, voiceRecordingVM, draftHost] in
+            .onAppear { [appEnvironmentModels, voiceRecordingVM, draftModel] in
                 let uiModel = appEnvironmentModels.require("ContentView.onAppear")?.conversationUIModel
-                let draftModel = draftHost.model
                 uiModel?.setCurrentColorScheme(colorScheme)
                 uiModel?.setCurrentTheme(appTheme)
                 voiceRecordingVM.sessionProvider = { [weak uiModel] in
@@ -398,7 +388,7 @@ struct ContentView: View {
                     // persisted drafts — otherwise the next inactive/background
                     // transition would write the pre-wipe draft back.
                     draftModel?.resetForPanic()
-                }, id: draftHost.id)
+                }, id: draftModel.id)
                 #if os(macOS)
                 DispatchQueue.main.async {
                     isTextFieldFocused = true
@@ -663,12 +653,13 @@ struct ContentView: View {
                 localized: "share_import.review.message",
                 comment: "Explains that shared content will replace the named destination's composer and will not be sent automatically"
             )
-            Text(String(format: format, offer.destination.displayName) + "\n\n" + offer.payload.preview)
+            let header = String(format: format, offer.destination.displayName)
+            Text(verbatim: "\(header)\n\n\(offer.payload.preview)")
         }
         .onDisappear {
             draftModel.cancelAutocompleteDebounce()
             appEnvironmentModels?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
-            appChromeModel.setPanicPreparation(nil, id: draftHost.id)
+            appChromeModel.setPanicPreparation(nil, id: draftModel.id)
         }
         // Hosted at the root so Stealth Mode triple-tap panic wipe works from
         // every root tab (Chats, Nearby, Places, Settings).
@@ -824,67 +815,41 @@ struct ContentView: View {
         let modeBinding: Binding<PlaceRoomMode>? = placeChannel != nil ? $activePlaceMode : nil
 
         if usesGlassLayout {
-            if #available(iOS 17.0, macOS 14.0, *) {
-                Group {
-                    if let placeChannel, isShowingPlaceFeed {
-                        PlaceFeedView(
-                            channel: placeChannel,
-                            senderNickname: appChromeModel.nickname,
-                            board: appChromeModel.boardManager,
-                            isTeleported: locationChannelsModel.teleported,
-                            searchQuery: isPublicSearchPresented ? publicSearchQuery : "",
-                            topContentInset: glassTopContentInset,
-                            usesOverlayChrome: true
-                        )
-                    } else {
-                        publicMessageList
-                    }
+            Group {
+                if let placeChannel, isShowingPlaceFeed {
+                    PlaceFeedView(
+                        channel: placeChannel,
+                        senderNickname: appChromeModel.nickname,
+                        board: appChromeModel.boardManager,
+                        isTeleported: locationChannelsModel.teleported,
+                        searchQuery: isPublicSearchPresented ? publicSearchQuery : "",
+                        topContentInset: glassTopContentInset,
+                        usesOverlayChrome: true
+                    )
+                } else {
+                    publicMessageList
                 }
-                .overlay(alignment: .top) {
-                    headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding)
+            }
+            .overlay(alignment: .top) {
+                headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { height in
+                        if abs(topChromeHeight - height) > 0.5 {
+                            topChromeHeight = height
+                        }
+                    }
+            }
+            .overlay(alignment: .bottom) {
+                if selectedPrivatePeerID == nil && !isShowingPlaceFeed {
+                    composerView
                         .onGeometryChange(for: CGFloat.self) { proxy in
                             proxy.size.height
                         } action: { height in
-                            if abs(topChromeHeight - height) > 0.5 {
-                                topChromeHeight = height
+                            if abs(bottomChromeHeight - height) > 0.5 {
+                                bottomChromeHeight = height
                             }
                         }
-                }
-                .overlay(alignment: .bottom) {
-                    if selectedPrivatePeerID == nil && !isShowingPlaceFeed {
-                        composerView
-                            .onGeometryChange(for: CGFloat.self) { proxy in
-                                proxy.size.height
-                            } action: { height in
-                                if abs(bottomChromeHeight - height) > 0.5 {
-                                    bottomChromeHeight = height
-                                }
-                            }
-                    }
-                }
-            } else {
-                Group {
-                    if let placeChannel, isShowingPlaceFeed {
-                        PlaceFeedView(
-                            channel: placeChannel,
-                            senderNickname: appChromeModel.nickname,
-                            board: appChromeModel.boardManager,
-                            isTeleported: locationChannelsModel.teleported,
-                            searchQuery: isPublicSearchPresented ? publicSearchQuery : "",
-                            topContentInset: 0,
-                            usesOverlayChrome: false
-                        )
-                    } else {
-                        publicMessageList
-                    }
-                }
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding)
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if selectedPrivatePeerID == nil && !isShowingPlaceFeed {
-                        composerView
-                    }
                 }
             }
         } else {
@@ -1015,11 +980,7 @@ struct ContentView: View {
     }
 
     private var usesOverlayChrome: Bool {
-        guard usesGlassLayout else { return false }
-        if #available(iOS 17.0, macOS 14.0, *) {
-            return true
-        }
-        return false
+        usesGlassLayout
     }
 
     private var glassTopContentInset: CGFloat {

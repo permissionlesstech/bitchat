@@ -889,8 +889,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     /// Check if a peer has unread messages, including messages stored under stable Noise keys and temporary Nostr peer IDs
     @MainActor
-    func hasUnreadMessages(for peerID: PeerID) -> Bool {
-        peerIdentityCoordinator.hasUnreadMessages(for: peerID)
+    func hasUnreadMessages(for peerID: PeerID, unreadPeerIDs: Set<PeerID>? = nil) -> Bool {
+        peerIdentityCoordinator.hasUnreadMessages(for: peerID, unreadPrivateMessages: unreadPeerIDs)
     }
 
     // MARK: - Public Key and Identity Management
@@ -930,19 +930,20 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         guard let peerID else { return false }
         if peerID == meshService.myPeerID { return true }
         guard peerID.isGeoDM || peerID.isGeoChat else { return false }
+        guard let gh = currentGeohash,
+              let myIdentity = geohashIdentity(for: gh) else { return false }
 
-        if let mapped = nostrKeyMapping[peerID]?.lowercased(),
-           let gh = currentGeohash,
-           let myIdentity = try? idBridge.deriveIdentity(forGeohash: gh) {
-            if mapped == myIdentity.publicKeyHex.lowercased() { return true }
+        let myPubkeyHex = myIdentity.publicKeyHex.lowercased()
+        if let mapped = nostrKeyMapping[peerID]?.lowercased(), mapped == myPubkeyHex {
+            return true
         }
-
-        if let gh = currentGeohash,
-           let myIdentity = try? idBridge.deriveIdentity(forGeohash: gh) {
-            if peerID == PeerID(nostr: myIdentity.publicKeyHex) { return true }
-            let suffix = myIdentity.publicKeyHex.suffix(4)
-            let expected = (nickname + "#" + suffix).lowercased()
-            if let display = displayName?.lowercased(), display == expected { return true }
+        if peerID == PeerID(nostr: myIdentity.publicKeyHex) {
+            return true
+        }
+        let suffix = myIdentity.publicKeyHex.suffix(4)
+        let expected = (nickname + "#" + suffix).lowercased()
+        if let display = displayName?.lowercased(), display == expected {
+            return true
         }
 
         return false
@@ -1173,9 +1174,26 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         }
     }
 
+    /// Precomputes the set of 16-hex short peer IDs reachable via shared
+    /// encrypted groups so list rebuilds don't scan every group on every row.
+    func groupNostrShortPeerIDs() -> Set<String> {
+        let myFingerprint = myNoiseFingerprint()
+        var shortIDs: Set<String> = []
+        for group in groupStore.groups {
+            for member in group.members {
+                guard member.fingerprint != myFingerprint,
+                      FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex) != nil else {
+                    continue
+                }
+                shortIDs.insert(String(member.fingerprint.prefix(16)))
+            }
+        }
+        return shortIDs
+    }
+
     /// True when `peerID` has a known 1:1 Nostr route via mutual favorite,
     /// mutual-DM Noise exchange, or shared encrypted group membership.
-    func hasDirectNostrRoute(for peerID: PeerID) -> Bool {
+    func hasDirectNostrRoute(for peerID: PeerID, precomputedGroupShortIDs: Set<String>? = nil) -> Bool {
         if let nostr = messageRouter.nostrTransport, nostr.isPeerReachable(peerID) {
             return true
         }
@@ -1183,6 +1201,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             return true
         }
         let short = peerID.toShort()
+        if let precomputedGroupShortIDs {
+            return precomputedGroupShortIDs.contains(short.id)
+        }
         let myFingerprint = myNoiseFingerprint()
         for group in groupStore.groups {
             if group.members.contains(where: {

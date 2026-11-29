@@ -514,6 +514,14 @@ final class ChatPrivateConversationCoordinator {
     }
 
     func handleDelivered(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID) {
+        handleDeliveryReceipt(payload, senderPubkey: senderPubkey, convKey: convKey, isRead: false)
+    }
+
+    func handleReadReceipt(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID) {
+        handleDeliveryReceipt(payload, senderPubkey: senderPubkey, convKey: convKey, isRead: true)
+    }
+
+    private func handleDeliveryReceipt(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID, isRead: Bool) {
         if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
             || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
             return
@@ -525,59 +533,32 @@ final class ChatPrivateConversationCoordinator {
             ? context.markMessageDelivered(messageID, for: aliases)
             : false
         let isOutgoingMessage = context.isOutgoingPrivateMessage(messageID, toAny: Set(aliases))
+        let label = isRead ? "READ" : "DELIVERED"
         if isOutgoingMessage {
             let conversationPeerID = consolidateAccountConversationAliases(for: convKey)
             let displayName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
+            let status: DeliveryStatus = isRead
+                ? .read(by: displayName, at: Date())
+                : .delivered(to: displayName, at: Date())
             _ = context.setPrivateDeliveryStatus(
-                .delivered(to: displayName, at: Date()),
+                status,
                 forMessageID: messageID,
                 peerID: conversationPeerID
             )
             SecureLogger.info(
-                "GeoDM: recv DELIVERED for mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
+                "GeoDM: recv \(label) for mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
                 category: .session
             )
         } else if clearedRetainedMessage {
             SecureLogger.debug(
-                "GeoDM: recv DELIVERED for cleared mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
+                "GeoDM: recv \(label) for cleared mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
                 category: .session
             )
         } else {
             // A stale ack for a message this device no longer tracks (dropped
             // outbox entry, cleared chat, or a peer re-acking after losing our
             // receipt) — expected occasionally, not actionable.
-            SecureLogger.debug("GeoDM: delivered ack for unknown mid=\(messageID.prefix(8))… conv=\(convKey)", category: .session)
-        }
-    }
-
-    func handleReadReceipt(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID) {
-        if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
-            || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
-            return
-        }
-        guard let messageID = String(data: payload.data, encoding: .utf8) else { return }
-
-        let aliases = accountConversationAliases(for: convKey)
-        let clearedRetainedMessage = !convKey.isGeoDM
-            ? context.markMessageDelivered(messageID, for: aliases)
-            : false
-        let isOutgoingMessage = context.isOutgoingPrivateMessage(messageID, toAny: Set(aliases))
-        if isOutgoingMessage {
-            let conversationPeerID = consolidateAccountConversationAliases(for: convKey)
-            let displayName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
-            _ = context.setPrivateDeliveryStatus(
-                .read(by: displayName, at: Date()),
-                forMessageID: messageID,
-                peerID: conversationPeerID
-            )
-            SecureLogger.info("GeoDM: recv READ for mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…", category: .session)
-        } else if clearedRetainedMessage {
-            SecureLogger.debug(
-                "GeoDM: recv READ for cleared mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
-                category: .session
-            )
-        } else {
-            SecureLogger.debug("GeoDM: read ack for unknown mid=\(messageID.prefix(8))… conv=\(convKey)", category: .session)
+            SecureLogger.debug("GeoDM: \(isRead ? "read" : "delivered") ack for unknown mid=\(messageID.prefix(8))… conv=\(convKey)", category: .session)
         }
     }
 

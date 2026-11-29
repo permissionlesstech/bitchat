@@ -86,70 +86,13 @@ final class ChatGroupCoordinator {
                 nickname
             ))
         }
-        guard let identity = context.cryptoIdentity(for: peerID) else {
-            return .error(message: String(
-                format: String(localized: "system.group.peer_identity_unknown", comment: "Error when the invitee's verified identity is unavailable; placeholder is the nickname"),
-                locale: .current,
-                nickname
-            ))
-        }
-        let meshReachable = context.isPeerConnected(peerID)
-        let nostrPeerID = context.nostrReachablePeerID(forFingerprint: identity.fingerprint)
-        let nostrPubkeyHex = context.nostrPubkeyHex(forFingerprint: identity.fingerprint)
-        guard meshReachable || nostrPeerID != nil || nostrPubkeyHex != nil else {
-            return .error(message: String(
-                format: String(localized: "system.group.peer_not_connected", comment: "Error when the invitee is not connected over mesh; placeholder is the nickname"),
-                locale: .current,
-                nickname
-            ))
-        }
-        guard !group.isMember(fingerprint: identity.fingerprint) else {
-            return .error(message: String(
-                format: String(localized: "system.group.already_member", comment: "Error when the invitee is already a member; placeholder is the nickname"),
-                locale: .current,
-                nickname
-            ))
-        }
-        guard group.members.count < BitchatGroup.maxMembers else {
-            return .error(message: String(
-                format: String(localized: "system.group.full", comment: "Error when the group is at the member cap; placeholder is the cap"),
-                locale: .current,
-                "\(BitchatGroup.maxMembers)"
-            ))
-        }
-
-        let newMember = GroupMember(
-            fingerprint: identity.fingerprint,
-            signingKey: identity.signingKey,
-            nickname: context.peerNickname(for: peerID) ?? nickname,
-            nostrPubkeyHex: nostrPubkeyHex
+        return inviteResolvedPeer(
+            peerID,
+            into: group,
+            displayName: nickname,
+            memberNickname: context.peerNickname(for: peerID) ?? nickname,
+            meshPeerResolver: { _ in self.context.isPeerConnected(peerID) ? peerID : nil }
         )
-        // Rotate the key (epoch + 1) on every roster change, not just removals.
-        // A monotonically increasing epoch per roster gives the receiver a
-        // strict ordering: two out-of-order invite states can no longer share
-        // an epoch and last-writer-wins a just-added member back out.
-        let members = enrichedRoutingMembers(group.members + [newMember])
-        guard let (updated, key) = context.groupStore.rotateKey(groupID: group.groupID, members: members),
-              let payload = signedStatePayload(for: updated, key: key) else {
-            return .error(message: String(localized: "system.group.invite_failed", comment: "Error when building or signing a group invite fails"))
-        }
-
-        if meshReachable {
-            context.sendGroupInvitePayload(payload, to: peerID)
-        }
-        if let nostrPeerID {
-            context.sendGroupInviteViaNostr(payload, to: nostrPeerID)
-        } else if let nostrPubkeyHex {
-            context.sendGroupInviteViaNostr(payload, toPubkeyHex: nostrPubkeyHex)
-        }
-        distributeState(payload, group: updated, excluding: [identity.fingerprint], type: .keyUpdate)
-
-        return .success(message: String(
-            format: String(localized: "system.group.invited", comment: "System message after inviting someone; placeholders are the nickname and the group name"),
-            locale: .current,
-            nickname,
-            updated.name
-        ))
     }
 
     /// Creator-side removal: rotates the group key (epoch + 1) and sends the
@@ -173,41 +116,14 @@ final class ChatGroupCoordinator {
                 nickname
             ))
         }
-        guard member.fingerprint != group.creatorFingerprint else {
-            return .error(message: String(localized: "system.group.cannot_remove_creator", comment: "Error when the creator tries to remove themselves"))
-        }
-
-        let remaining = enrichedRoutingMembers(group.members.filter { $0.fingerprint != member.fingerprint })
-        guard let (rotated, newKey) = context.groupStore.rotateKey(groupID: group.groupID, members: remaining),
-              let payload = signedStatePayload(for: rotated, key: newKey) else {
-            return .error(message: String(localized: "system.group.rotate_failed", comment: "Error when rotating the group key fails"))
-        }
-
-        distributeState(payload, group: rotated, excluding: [], type: .keyUpdate)
-        notifyRemovedMember(member, rotated: rotated)
-
-        return .success(message: String(
-            format: String(localized: "system.group.removed_member", comment: "System message after removing a member and rotating the key; placeholder is the nickname"),
-            locale: .current,
-            member.nickname
-        ))
+        return removeResolvedMember(member, from: group)
     }
 
     func leaveGroup() -> CommandResult {
         guard let group = selectedGroup() else {
             return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
         }
-        // Close the chat window first so the confirmation message doesn't
-        // resurrect the conversation we're about to remove.
-        context.endPrivateChat()
-        context.removePrivateChat(group.peerID)
-        context.groupOutboxStore?.removeGroup(withID: group.groupID)
-        context.groupStore.removeGroup(withID: group.groupID)
-        return .success(message: String(
-            format: String(localized: "system.group.left", comment: "System message after leaving a group; placeholder is the group name"),
-            locale: .current,
-            group.name
-        ))
+        return performLeaveGroup(group, closeChatAlways: true)
     }
 
     func listGroups() -> CommandResult {
@@ -449,6 +365,42 @@ final class ChatGroupCoordinator {
             return .error(message: String(localized: "system.group.creator_only", comment: "Error when a non-creator attempts a creator-only group action"))
         }
         let displayName = context.peerNickname(for: peerID) ?? peerID.id
+        return inviteResolvedPeer(
+            peerID,
+            into: group,
+            displayName: displayName,
+            memberNickname: displayName,
+            meshPeerResolver: { fingerprint in self.context.connectedPeerID(forFingerprint: fingerprint) }
+        )
+    }
+
+    func removeMember(fingerprint: String, from groupPeerID: PeerID) -> CommandResult {
+        guard let group = context.groupStore.group(for: groupPeerID) else {
+            return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
+        }
+        guard group.creatorFingerprint == context.myNoiseFingerprint() else {
+            return .error(message: String(localized: "system.group.creator_only", comment: "Error when a non-creator attempts a creator-only group action"))
+        }
+        guard let member = group.members.first(where: { $0.fingerprint == fingerprint }) else {
+            return .error(message: String(localized: "system.group.member_not_found", comment: "Error when the member to remove is not in the roster"))
+        }
+        return removeResolvedMember(member, from: group)
+    }
+
+    func leaveGroup(peerID groupPeerID: PeerID) -> CommandResult {
+        guard let group = context.groupStore.group(for: groupPeerID) else {
+            return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
+        }
+        return performLeaveGroup(group, closeChatAlways: false)
+    }
+
+    private func inviteResolvedPeer(
+        _ peerID: PeerID,
+        into group: BitchatGroup,
+        displayName: String,
+        memberNickname: String,
+        meshPeerResolver: (String) -> PeerID?
+    ) -> CommandResult {
         guard let identity = context.cryptoIdentity(for: peerID) else {
             return .error(message: String(
                 format: String(localized: "system.group.peer_identity_unknown", comment: "Error when the invitee's verified identity is unavailable; placeholder is the nickname"),
@@ -456,7 +408,7 @@ final class ChatGroupCoordinator {
                 displayName
             ))
         }
-        let meshPeerID = context.connectedPeerID(forFingerprint: identity.fingerprint)
+        let meshPeerID = meshPeerResolver(identity.fingerprint)
         let nostrPeerID = context.nostrReachablePeerID(forFingerprint: identity.fingerprint)
         let nostrPubkeyHex = context.nostrPubkeyHex(forFingerprint: identity.fingerprint)
         guard meshPeerID != nil || nostrPeerID != nil || nostrPubkeyHex != nil else {
@@ -484,9 +436,13 @@ final class ChatGroupCoordinator {
         let newMember = GroupMember(
             fingerprint: identity.fingerprint,
             signingKey: identity.signingKey,
-            nickname: displayName,
+            nickname: memberNickname,
             nostrPubkeyHex: nostrPubkeyHex
         )
+        // Rotate the key (epoch + 1) on every roster change, not just removals.
+        // A monotonically increasing epoch per roster gives the receiver a
+        // strict ordering: two out-of-order invite states can no longer share
+        // an epoch and last-writer-wins a just-added member back out.
         let members = enrichedRoutingMembers(group.members + [newMember])
         guard let (updated, key) = context.groupStore.rotateKey(groupID: group.groupID, members: members),
               let payload = signedStatePayload(for: updated, key: key) else {
@@ -510,16 +466,7 @@ final class ChatGroupCoordinator {
         ))
     }
 
-    func removeMember(fingerprint: String, from groupPeerID: PeerID) -> CommandResult {
-        guard let group = context.groupStore.group(for: groupPeerID) else {
-            return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
-        }
-        guard group.creatorFingerprint == context.myNoiseFingerprint() else {
-            return .error(message: String(localized: "system.group.creator_only", comment: "Error when a non-creator attempts a creator-only group action"))
-        }
-        guard let member = group.members.first(where: { $0.fingerprint == fingerprint }) else {
-            return .error(message: String(localized: "system.group.member_not_found", comment: "Error when the member to remove is not in the roster"))
-        }
+    private func removeResolvedMember(_ member: GroupMember, from group: BitchatGroup) -> CommandResult {
         guard member.fingerprint != group.creatorFingerprint else {
             return .error(message: String(localized: "system.group.cannot_remove_creator", comment: "Error when the creator tries to remove themselves"))
         }
@@ -537,11 +484,10 @@ final class ChatGroupCoordinator {
         ))
     }
 
-    func leaveGroup(peerID groupPeerID: PeerID) -> CommandResult {
-        guard let group = context.groupStore.group(for: groupPeerID) else {
-            return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
-        }
-        if context.selectedPrivateChatPeer == group.peerID {
+    private func performLeaveGroup(_ group: BitchatGroup, closeChatAlways: Bool) -> CommandResult {
+        // Close the chat window first so any confirmation message doesn't
+        // resurrect the conversation we're about to remove.
+        if closeChatAlways || context.selectedPrivateChatPeer == group.peerID {
             context.endPrivateChat()
         }
         context.removePrivateChat(group.peerID)

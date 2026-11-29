@@ -414,13 +414,9 @@ struct ChatsInboxView: View {
         #endif
 
         if theme.usesGlassChrome {
-            if #available(iOS 17.0, macOS 14.0, *) {
-                list
-                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
-            } else {
-                list
-            }
+            list
+                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
+                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
         } else {
             list
         }

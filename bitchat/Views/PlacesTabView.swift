@@ -10,7 +10,6 @@
 // For more information, see <https://unlicense.org>
 //
 
-import CoreLocation
 import SwiftUI
 
 struct PlacesTabView<RoomContent: View>: View {
@@ -40,7 +39,7 @@ struct PlacesTabView<RoomContent: View>: View {
     @State private var showPublicProfileSheet = false
     @State private var holdsNotesCounter = false
     @ObservedObject private var nearbyNotes = NearbyNotesCounter.shared
-    @ObservedObject private var profileStore = NostrProfileStore.shared
+    private let profileStore = NostrProfileStore.shared
 
     var body: some View {
         Group {

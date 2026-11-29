@@ -8,7 +8,6 @@
 // This is free and unencumbered software released into the public domain.
 //
 
-import Combine
 import SwiftUI
 
 struct MeshEmptyStateView: View {
@@ -29,9 +28,8 @@ struct MeshEmptyStateView: View {
     /// The activity window is evaluated at render time; without new events
     /// nothing would trigger a re-render, so a stale "people are talking"
     /// hint could linger. A slow tick keeps the hints and relative times
-    /// honest.
+    /// honest without creating a Combine timer on every view re-evaluation.
     @State private var refreshTick = 0
-    private let refreshTimer = Timer.publish(every: 60, tolerance: 10, on: .main, in: .common).autoconnect()
 
     private static let relativeTimeFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
@@ -68,6 +66,7 @@ struct MeshEmptyStateView: View {
     }
 
     var body: some View {
+        let _ = refreshTick
         VStack(alignment: .leading, spacing: 6) {
             if !compact && !hasNearbyPeers {
                 narrationLine(Strings.noPeersNearby)
@@ -77,9 +76,13 @@ struct MeshEmptyStateView: View {
             }
         }
         .frame(minHeight: compact ? 0 : fillHeight, alignment: .top)
-        .onReceive(refreshTimer) { _ in
+        .task(id: scenePhase) {
             guard scenePhase == .active else { return }
-            refreshTick += 1
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60), tolerance: .seconds(10))
+                guard !Task.isCancelled else { break }
+                refreshTick &+= 1
+            }
         }
     }
 }

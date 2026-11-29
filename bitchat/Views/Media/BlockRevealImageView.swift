@@ -352,13 +352,3 @@ private struct BlockRevealMask: Shape {
         return path
     }
 }
-
-private extension Image {
-    init(platformImage: PlatformImage) {
-        #if os(iOS)
-        self.init(uiImage: platformImage)
-        #else
-        self.init(nsImage: platformImage)
-        #endif
-    }
-}

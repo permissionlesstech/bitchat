@@ -18,7 +18,7 @@ struct ContentHeaderView: View {
     @Environment(BoardAlertsModel.self) private var boardAlertsModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @ObservedObject private var bridgeService = BridgeService.shared
-    @ObservedObject private var pttPreferences = PTTPreferences.shared
+    private let pttPreferences = PTTPreferences.shared
     @ThemedPalette private var palette
 
     @Binding var showSidebar: Bool
@@ -215,10 +215,11 @@ struct ContentHeaderView: View {
             }
 
             if placeMode == nil {
+                let hasNotices = scopeHasNotices || unseenNoticesCount > 0
                 TopBarIconButton(
-                    systemImage: scopeHasNotices || unseenNoticesCount > 0 ? "pin.fill" : "pin",
+                    systemImage: hasNotices ? "pin.fill" : "pin",
                     accessibilityLabel: String(localized: "content.accessibility.notices", defaultValue: "Notices", comment: "Accessibility label for the notices button"),
-                    color: scopeHasNotices || unseenNoticesCount > 0 ? Color.orange : palette.secondary,
+                    color: hasNotices ? Color.orange : palette.secondary,
                     badgeCount: unseenNoticesCount,
                     action: {
                         if case .location(let channel) = locationChannelsModel.selectedChannel {
@@ -262,11 +263,6 @@ struct ContentHeaderView: View {
         }
         .onReceive(BoardStore.shared.$postsSnapshot) { posts in
             boardPosts = posts
-        }
-        .sheet(isPresented: $chrome.isLocationChannelsSheetPresented) {
-            LocationChannelsSheet(isPresented: $chrome.isLocationChannelsSheetPresented)
-                .environment(locationChannelsModel)
-                .environment(peerListModel)
         }
         .sheet(
             isPresented: $chrome.isNoticesSheetPresented,

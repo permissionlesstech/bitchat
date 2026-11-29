@@ -141,7 +141,7 @@ private struct ContentPeopleSheetHarness: View {
     @State private var imagePreviewURL: URL?
     @State private var windowCountPrivate: [PeerID: Int] = [:]
     @State private var isAtBottomPrivate = true
-    @StateObject private var voiceRecordingVM = VoiceRecordingViewModel()
+    @State private var voiceRecordingVM = VoiceRecordingViewModel()
     @FocusState private var isTextFieldFocused: Bool
     @State private var mediaPickerMode: MediaPickerMode?
 
@@ -370,12 +370,6 @@ struct ViewSmokeTests {
             .environment(featureModels.locationChannelsModel)
         )
 
-        _ = mount(
-            LocationChannelsSheet(isPresented: .constant(true))
-                .environment(featureModels.locationChannelsModel)
-                .environment(featureModels.peerListModel)
-        )
-
         #expect(messageText == "/f")
         featureModels.locationChannelsModel.select(.mesh)
         featureModels.locationChannelsModel.endLiveRefresh()
@@ -529,14 +523,9 @@ struct ViewSmokeTests {
         #expect(featureModels.privateConversationModel.selectedHeaderState?.headerPeerID == peerID)
     }
 
-    @Test("Root Bluetooth alert waits for location and notices sheets")
+    @Test("Root Bluetooth alert waits for notices sheet")
     func rootBluetoothAlertGuard_includesHeaderSheets() {
         #expect(!ContentRootModalPresentationState().hasPresentation)
-        #expect(
-            ContentRootModalPresentationState(
-                isLocationChannelsSheetPresented: true
-            ).hasPresentation
-        )
         #expect(
             ContentRootModalPresentationState(
                 isNoticesSheetPresented: true

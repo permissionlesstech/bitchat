@@ -73,8 +73,9 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     // `cache` so they persist across app restarts; see IdentityCache.
     private var cache: IdentityCache = IdentityCache()
     
-    // Thread safety
-    private let queue = DispatchQueue(label: "bitchat.identity.state", attributes: .concurrent)
+    // Thread safety (serial queue ensures `queueSpecificKey` always guarantees
+    // exclusive mutable access — eliminating concurrent-reader mutation races).
+    private let queue = DispatchQueue(label: "bitchat.identity.state")
     private let queueSpecificKey = DispatchSpecificKey<UInt8>()
     
     // Pending-save coalescing flag. Reads/writes are serialized on `queue`.
@@ -450,6 +451,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     
     func updateSocialIdentity(_ identity: SocialIdentity) {
         queue.sync(flags: .barrier) {
+            guard self.cache.socialIdentities[identity.fingerprint] != identity else { return }
             self.cache.socialIdentities[identity.fingerprint] = identity
             self.saveIdentityCache()
         }
@@ -604,9 +606,14 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     // MARK: - Verification
     
     func setVerified(fingerprint: String, verified: Bool) {
-        SecureLogger.info("Fingerprint \(verified ? "verified" : "unverified"): \(fingerprint)", category: .security)
-        
         queue.sync(flags: .barrier) {
+            let wasVerified = self.cache.verifiedFingerprints.contains(fingerprint)
+            let desiredTrust: TrustLevel = verified ? .verified : .casual
+            let socialNeedsUpdate = self.cache.socialIdentities[fingerprint].map { $0.trustLevel != desiredTrust } ?? false
+            guard wasVerified != verified || socialNeedsUpdate else { return }
+
+            SecureLogger.info("Fingerprint \(verified ? "verified" : "unverified"): \(fingerprint)", category: .security)
+
             if verified {
                 self.cache.verifiedFingerprints.insert(fingerprint)
                 var verifiedAt = self.cache.verifiedAt ?? [:]
@@ -619,7 +626,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
 
             // Update trust level if social identity exists
             if var identity = self.cache.socialIdentities[fingerprint] {
-                identity.trustLevel = verified ? .verified : .casual
+                identity.trustLevel = desiredTrust
                 self.cache.socialIdentities[fingerprint] = identity
             }
 
@@ -677,7 +684,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                 return false
             }
 
-            var records = self.cache.vouchesByVouchee?[voucheeFingerprint] ?? []
+            let previousRecords = self.cache.vouchesByVouchee?[voucheeFingerprint] ?? []
+            var records = previousRecords
             if let index = records.firstIndex(where: { $0.voucherFingerprint == voucherFingerprint }) {
                 let newest = max(records[index].timestamp, timestamp)
                 records[index] = VouchRecord(voucherFingerprint: voucherFingerprint, timestamp: newest)
@@ -691,10 +699,12 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                 return false // Full of fresher vouches; nothing changed.
             }
 
-            var vouches = self.cache.vouchesByVouchee ?? [:]
-            vouches[voucheeFingerprint] = capped
-            self.cache.vouchesByVouchee = vouches
-            self.saveIdentityCache()
+            if capped != previousRecords {
+                var vouches = self.cache.vouchesByVouchee ?? [:]
+                vouches[voucheeFingerprint] = capped
+                self.cache.vouchesByVouchee = vouches
+                self.saveIdentityCache()
+            }
             return true
         }
     }
@@ -741,8 +751,9 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     }
 
     func markVouchBatchSent(to fingerprint: String, at date: Date) {
-        queue.async(flags: .barrier) {
+        queue.sync(flags: .barrier) {
             var sentAt = self.cache.vouchBatchSentAt ?? [:]
+            guard sentAt[fingerprint] != date else { return }
             sentAt[fingerprint] = date
             self.cache.vouchBatchSentAt = sentAt
             self.saveIdentityCache()

@@ -273,7 +273,10 @@ final class ChatPeerIdentityCoordinator {
     }
 
     @MainActor
-    func hasUnreadMessages(for peerID: PeerID) -> Bool {
+    func hasUnreadMessages(for peerID: PeerID, unreadPrivateMessages: Set<PeerID>? = nil) -> Bool {
+        let unreadSet = unreadPrivateMessages ?? context.unreadPrivateMessages
+        guard !unreadSet.isEmpty else { return false }
+
         var noiseKeyPeerID: PeerID?
         var nostrPeerID: PeerID?
 
@@ -292,7 +295,7 @@ final class ChatPeerIdentityCoordinator {
 
         return ChatUnreadStateResolver.hasUnreadMessages(
             for: unreadContext,
-            unreadPrivateMessages: context.unreadPrivateMessages
+            unreadPrivateMessages: unreadSet
         )
     }
 

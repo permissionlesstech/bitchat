@@ -1,7 +1,4 @@
 import SwiftUI
-#if os(iOS)
-import UIKit
-#endif
 #if os(macOS)
 import AppKit
 #endif
@@ -12,14 +9,14 @@ struct ContentComposerView: View {
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @ObservedObject private var bridgeService = BridgeService.shared
-    @ObservedObject private var pttPreferences = PTTPreferences.shared
+    private let pttPreferences = PTTPreferences.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
-    @ObservedObject var draftModel: ComposerDraftModel
+    @Bindable var draftModel: ComposerDraftModel
     var isTextFieldFocused: FocusState<Bool>.Binding
-    @ObservedObject var voiceRecordingVM: VoiceRecordingViewModel
+    var voiceRecordingVM: VoiceRecordingViewModel
 
     let onSendMessage: () -> Void
     @Binding var mediaPickerMode: MediaPickerMode?
@@ -156,8 +153,7 @@ struct ContentComposerView: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.top, theme.usesGlassChrome ? 6 : 6)
-        .padding(.bottom, 6)
+        .padding(.vertical, 6)
         .themedChromePanel(edge: .bottom)
         .onDisappear {
             draftModel.cancelAutocompleteDebounce()
@@ -668,30 +664,26 @@ private struct AutocompleteKeyboardNavigationModifier: ViewModifier {
             .onAppear { installKeyMonitor() }
             .onDisappear { removeKeyMonitor() }
         #else
-        if #available(iOS 17.0, *) {
-            content
-                .onKeyPress(.upArrow) {
-                    guard isActive() else { return .ignored }
-                    onMove(-1)
-                    return .handled
-                }
-                .onKeyPress(.downArrow) {
-                    guard isActive() else { return .ignored }
-                    onMove(1)
-                    return .handled
-                }
-                .onKeyPress(.tab) {
-                    guard isActive() else { return .ignored }
-                    return onAccept() ? .handled : .ignored
-                }
-                .onKeyPress(.escape) {
-                    guard isActive() else { return .ignored }
-                    onDismiss()
-                    return .handled
-                }
-        } else {
-            content
-        }
+        content
+            .onKeyPress(.upArrow) {
+                guard isActive() else { return .ignored }
+                onMove(-1)
+                return .handled
+            }
+            .onKeyPress(.downArrow) {
+                guard isActive() else { return .ignored }
+                onMove(1)
+                return .handled
+            }
+            .onKeyPress(.tab) {
+                guard isActive() else { return .ignored }
+                return onAccept() ? .handled : .ignored
+            }
+            .onKeyPress(.escape) {
+                guard isActive() else { return .ignored }
+                onDismiss()
+                return .handled
+            }
         #endif
     }
 

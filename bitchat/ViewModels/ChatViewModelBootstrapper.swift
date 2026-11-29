@@ -172,16 +172,7 @@ private extension ChatViewModelBootstrapper {
         // viewed chat the moment a DM-capable Nostr relay connects.
         viewModel.messageRouter.nostrTransport?.onRelayConnectivityChanged = { [weak viewModel] connected in
             guard let viewModel, connected else { return }
-            if viewModel.networkActivationAllowed {
-                viewModel.ensureNostrMessageHandlingSubscribed()
-            }
-            viewModel.messageRouter.flushAllOutbox()
-            viewModel.messageRouter.retryBridgeCourierDeposits()
-            viewModel.groupCoordinator.flushPendingNostrDeliveries()
-            viewModel.privateConversationCoordinator.flushPendingGeohashDMs()
-            if viewModel.isAppActive, let selectedPeer = viewModel.selectedPrivateChatPeer {
-                viewModel.markPrivateMessagesAsRead(from: selectedPeer)
-            }
+            Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: true)
         }
         viewModel.commandProcessor.contextProvider = viewModel
         viewModel.commandProcessor.meshService = viewModel.meshService
@@ -693,19 +684,8 @@ private extension ChatViewModelBootstrapper {
             .receive(on: DispatchQueue.main)
             .sink { [weak viewModel] connected in
                 BridgeCourierService.shared.refresh()
-                guard connected, let viewModel else {
-                    return
-                }
-                if viewModel.networkActivationAllowed {
-                    viewModel.ensureNostrMessageHandlingSubscribed()
-                }
-                viewModel.groupCoordinator.flushPendingNostrDeliveries()
-                viewModel.privateConversationCoordinator.flushPendingGeohashDMs()
-                guard viewModel.isAppActive,
-                      let peerID = viewModel.selectedPrivateChatPeer else {
-                    return
-                }
-                viewModel.markPrivateMessagesAsRead(from: peerID)
+                guard connected, let viewModel else { return }
+                Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: false)
             }
             .store(in: &viewModel.cancellables)
 
@@ -715,19 +695,8 @@ private extension ChatViewModelBootstrapper {
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak viewModel] allowed in
-                guard allowed, let viewModel else {
-                    return
-                }
-                if viewModel.networkActivationAllowed {
-                    viewModel.ensureNostrMessageHandlingSubscribed()
-                }
-                viewModel.groupCoordinator.flushPendingNostrDeliveries()
-                viewModel.privateConversationCoordinator.flushPendingGeohashDMs()
-                guard viewModel.isAppActive,
-                      let peerID = viewModel.selectedPrivateChatPeer else {
-                    return
-                }
-                viewModel.markPrivateMessagesAsRead(from: peerID)
+                guard allowed, let viewModel else { return }
+                Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: false)
             }
             .store(in: &viewModel.cancellables)
         // Toggle changes re-evaluate the watch set.
@@ -738,6 +707,25 @@ private extension ChatViewModelBootstrapper {
             .store(in: &viewModel.cancellables)
 
         courier.refresh()
+    }
+
+    @MainActor
+    private static func flushNostrConnectivityRecovery(
+        for viewModel: ChatViewModel,
+        includeRouterOutbox: Bool
+    ) {
+        if viewModel.networkActivationAllowed {
+            viewModel.ensureNostrMessageHandlingSubscribed()
+        }
+        if includeRouterOutbox {
+            viewModel.messageRouter.flushAllOutbox()
+            viewModel.messageRouter.retryBridgeCourierDeposits()
+        }
+        viewModel.groupCoordinator.flushPendingNostrDeliveries()
+        viewModel.privateConversationCoordinator.flushPendingGeohashDMs()
+        if viewModel.isAppActive, let selectedPeer = viewModel.selectedPrivateChatPeer {
+            viewModel.markPrivateMessagesAsRead(from: selectedPeer)
+        }
     }
 
     private static let bridgeSubscriptionID = "bridge-rendezvous"
