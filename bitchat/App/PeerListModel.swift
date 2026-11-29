@@ -54,24 +54,58 @@ struct RecentChatRow: Identifiable, Equatable {
     var id: String { peerID.id }
 }
 
-/// Persists pinned chat keys for the Chats inbox. Cleared on panic wipe.
-enum InboxPinnedChats {
-    static let storageKey = "inbox.pinnedChatKeys"
-    private static let cacheLock = NSLock()
-    private static var standardCache: Set<String>?
+/// Thread-safe in-memory cache for a `UserDefaults.standard` string-set key so
+/// hot inbox rebuilds avoid repeated defaults decoding. Custom `UserDefaults`
+/// instances (used by isolated tests) bypass the cache.
+private final class LockedDefaultsKeySetCache: @unchecked Sendable {
+    private let storageKey: String
+    private let lock = NSLock()
+    private var standardCache: Set<String>?
 
-    static func pinnedKeys(in defaults: UserDefaults = .standard) -> Set<String> {
+    init(storageKey: String) {
+        self.storageKey = storageKey
+    }
+
+    func keys(in defaults: UserDefaults) -> Set<String> {
         guard defaults === UserDefaults.standard else {
             return Set(defaults.stringArray(forKey: storageKey) ?? [])
         }
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         if let cached = standardCache {
             return cached
         }
         let loaded = Set(defaults.stringArray(forKey: storageKey) ?? [])
         standardCache = loaded
         return loaded
+    }
+
+    func persist(_ keys: Set<String>, in defaults: UserDefaults) {
+        if defaults === UserDefaults.standard {
+            lock.lock()
+            standardCache = keys
+            lock.unlock()
+        }
+        defaults.set(Array(keys).sorted(), forKey: storageKey)
+    }
+
+    func clear(in defaults: UserDefaults) {
+        if defaults === UserDefaults.standard {
+            lock.lock()
+            standardCache = []
+            lock.unlock()
+        }
+        defaults.removeObject(forKey: storageKey)
+    }
+}
+
+/// Persists pinned chat keys for the Chats inbox. Cleared on panic wipe.
+enum InboxPinnedChats {
+    static let storageKey = "inbox.pinnedChatKeys"
+    private static let cache = LockedDefaultsKeySetCache(storageKey: storageKey)
+
+    static func pinnedKeys(in defaults: UserDefaults = .standard) -> Set<String> {
+        cache.keys(in: defaults)
     }
 
     static func isPinned(_ key: String, in defaults: UserDefaults = .standard) -> Bool {
@@ -89,53 +123,28 @@ enum InboxPinnedChats {
             keys.insert(key)
             nowPinned = true
         }
-        persist(keys, in: defaults)
+        cache.persist(keys, in: defaults)
         return nowPinned
     }
 
     static func unpin(_ key: String, in defaults: UserDefaults = .standard) {
         var keys = pinnedKeys(in: defaults)
         guard keys.remove(key) != nil else { return }
-        persist(keys, in: defaults)
+        cache.persist(keys, in: defaults)
     }
 
     static func clear(in defaults: UserDefaults = .standard) {
-        if defaults === UserDefaults.standard {
-            cacheLock.lock()
-            standardCache = []
-            cacheLock.unlock()
-        }
-        defaults.removeObject(forKey: storageKey)
-    }
-
-    private static func persist(_ keys: Set<String>, in defaults: UserDefaults) {
-        if defaults === UserDefaults.standard {
-            cacheLock.lock()
-            standardCache = keys
-            cacheLock.unlock()
-        }
-        defaults.set(Array(keys).sorted(), forKey: storageKey)
+        cache.clear(in: defaults)
     }
 }
 
 /// Persists muted chat keys for the Chats inbox. Cleared on panic wipe.
 enum InboxMutedChats {
     static let storageKey = "inbox.mutedChatKeys"
-    private static let cacheLock = NSLock()
-    private static var standardCache: Set<String>?
+    private static let cache = LockedDefaultsKeySetCache(storageKey: storageKey)
 
     static func mutedKeys(in defaults: UserDefaults = .standard) -> Set<String> {
-        guard defaults === UserDefaults.standard else {
-            return Set(defaults.stringArray(forKey: storageKey) ?? [])
-        }
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        if let cached = standardCache {
-            return cached
-        }
-        let loaded = Set(defaults.stringArray(forKey: storageKey) ?? [])
-        standardCache = loaded
-        return loaded
+        cache.keys(in: defaults)
     }
 
     static func isMuted(_ key: String, in defaults: UserDefaults = .standard) -> Bool {
@@ -153,32 +162,18 @@ enum InboxMutedChats {
             keys.insert(key)
             nowMuted = true
         }
-        persist(keys, in: defaults)
+        cache.persist(keys, in: defaults)
         return nowMuted
     }
 
     static func unmute(_ key: String, in defaults: UserDefaults = .standard) {
         var keys = mutedKeys(in: defaults)
         guard keys.remove(key) != nil else { return }
-        persist(keys, in: defaults)
+        cache.persist(keys, in: defaults)
     }
 
     static func clear(in defaults: UserDefaults = .standard) {
-        if defaults === UserDefaults.standard {
-            cacheLock.lock()
-            standardCache = []
-            cacheLock.unlock()
-        }
-        defaults.removeObject(forKey: storageKey)
-    }
-
-    private static func persist(_ keys: Set<String>, in defaults: UserDefaults) {
-        if defaults === UserDefaults.standard {
-            cacheLock.lock()
-            standardCache = keys
-            cacheLock.unlock()
-        }
-        defaults.set(Array(keys).sorted(), forKey: storageKey)
+        cache.clear(in: defaults)
     }
 }
 

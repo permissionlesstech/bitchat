@@ -109,6 +109,15 @@ final class InboundFrameRouter: @unchecked Sendable {
     struct InboundEventKey: Hashable {
         let subscriptionID: String
         let eventID: String
+
+        static func == (lhs: InboundEventKey, rhs: InboundEventKey) -> Bool {
+            lhs.subscriptionID == rhs.subscriptionID && lhs.eventID == rhs.eventID
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(subscriptionID)
+            hasher.combine(eventID)
+        }
     }
 
     enum PrecheckOutcome {
@@ -349,6 +358,7 @@ final class InboundFrameRouter: @unchecked Sendable {
         return messagesReceivedByRelay
     }
 
+    #if DEBUG
     var totalDuplicateInboundEventDropCount: Int {
         lock.lock()
         defer { lock.unlock() }
@@ -360,6 +370,7 @@ final class InboundFrameRouter: @unchecked Sendable {
         defer { lock.unlock() }
         return duplicateInboundEventDropCountBySubscription[subscriptionID] ?? 0
     }
+    #endif
 
     private func incrementDuplicateCountsLocked(for subscriptionID: String) -> (total: Int, subscription: Int) {
         duplicateInboundEventDropCount += 1

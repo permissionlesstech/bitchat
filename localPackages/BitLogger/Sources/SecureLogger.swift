@@ -101,9 +101,8 @@ public final class SecureLogger {
 
     // MARK: - Global Threshold
 
-    /// Minimum level that will be logged. Defaults to .info. Override via env BITCHAT_LOG_LEVEL.
-    /// Internal-settable so tests can verify level filtering; app code should not mutate it.
-    internal static var minimumLevel: LogLevel = {
+    private static let minimumLevelLock = NSLock()
+    private nonisolated(unsafe) static var minimumLevelStorage: LogLevel = {
         let env = ProcessInfo.processInfo.environment["BITCHAT_LOG_LEVEL"]?.lowercased()
         switch env {
         case "debug": return .debug
@@ -113,6 +112,21 @@ public final class SecureLogger {
         default: return .info
         }
     }()
+
+    /// Minimum level that will be logged. Defaults to .info. Override via env BITCHAT_LOG_LEVEL.
+    /// Internal-settable so tests can verify level filtering; app code should not mutate it.
+    internal static var minimumLevel: LogLevel {
+        get {
+            minimumLevelLock.lock()
+            defer { minimumLevelLock.unlock() }
+            return minimumLevelStorage
+        }
+        set {
+            minimumLevelLock.lock()
+            minimumLevelStorage = newValue
+            minimumLevelLock.unlock()
+        }
+    }
 
     private static func shouldLog(_ level: LogLevel) -> Bool {
         return level.order >= minimumLevel.order
