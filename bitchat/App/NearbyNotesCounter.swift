@@ -85,9 +85,9 @@ final class NearbyNotesCounter: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.retarget() }
         // CoreLocation can revoke authorization while the view remains
-        // mounted. `availableChannels` deliberately retains its last value,
-        // so permission must be an independent invalidation signal or the
-        // building REQ survives on stale coordinates.
+        // mounted. Revocation also clears `availableChannels`, but
+        // permission stays an independent invalidation signal so the
+        // building REQ never depends on that list being current.
         permissionCancellable = locationManager.$permissionState
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.retarget() }
@@ -105,6 +105,16 @@ final class NearbyNotesCounter: ObservableObject {
         channelsCancellable = nil
         permissionCancellable = nil
         settingCancellable = nil
+        managerCancellable = nil
+        releaseManager(manager)
+        manager = nil
+        noteCount = 0
+    }
+
+    /// Panic-wipe hook: reset sticky reveal state and drop the active
+    /// building-level notes subscription and count.
+    func resetForPanic() {
+        revealed = false
         managerCancellable = nil
         releaseManager(manager)
         manager = nil

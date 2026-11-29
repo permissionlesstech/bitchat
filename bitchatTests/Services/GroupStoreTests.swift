@@ -170,6 +170,18 @@ struct GroupStoreTests {
         #expect(reloaded.key(forGroupID: group.groupID) != nil)
     }
 
+    @Test func cachedKeyReadsDoNotRequeryKeychain() throws {
+        let keychain = MockKeychain()
+        let store = GroupStore(keychain: keychain, persistsToDisk: false)
+        let group = try #require(store.createGroup(named: "cached", creator: makeMember(seed: 0xC1)))
+        let readsAfterCreate = keychain.getIdentityKeyCallCount
+
+        for _ in 0..<10 {
+            #expect(store.key(forGroupID: group.groupID) != nil)
+        }
+        #expect(keychain.getIdentityKeyCallCount == readsAfterCreate)
+    }
+
     @Test func groupsWithoutKeysAreDroppedOnLoad() throws {
         let keychain = MockKeychain()
         let fileURL = tempFileURL()
@@ -202,6 +214,7 @@ struct GroupStoreTests {
             kept = try #require(store.createGroup(named: "kept", creator: creator))
             orphaned = try #require(store.createGroup(named: "orphaned", creator: creator))
         }
+        AppSupportFileStore.drainPendingWrites()
         // Loading bypasses `upsert`: a second entry handing `kept` to another
         // creator, and an entry whose creator is missing from its roster.
         let rehomed = BitchatGroup(
@@ -233,6 +246,7 @@ struct GroupStoreTests {
 
         let store = GroupStore(keychain: keychain, fileURL: fileURL)
         let group = try #require(store.createGroup(named: "gone", creator: makeMember(seed: 0xC1)))
+        AppSupportFileStore.drainPendingWrites()
         #expect(FileManager.default.fileExists(atPath: fileURL.path))
 
         store.wipe()
@@ -254,5 +268,110 @@ struct GroupStoreTests {
         store.removeGroup(withID: group.groupID)
         #expect(store.groups.isEmpty)
         #expect(store.key(forGroupID: group.groupID) == nil)
+    }
+
+    @Test func upsertRejectsEmptyAndOversizedGroupNames() {
+        let keychain = MockKeychain()
+        let store = GroupStore(keychain: keychain, persistsToDisk: false)
+        let creator = makeMember(seed: 0xD1)
+        let key = Data(repeating: 0x77, count: BitchatGroup.keyLength)
+
+        let emptyName = BitchatGroup(
+            groupID: Data(repeating: 0x01, count: BitchatGroup.groupIDLength),
+            name: "   ",
+            epoch: 1,
+            members: [creator],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(!store.upsert(emptyName, key: key))
+
+        let hugeName = BitchatGroup(
+            groupID: Data(repeating: 0x02, count: BitchatGroup.groupIDLength),
+            name: String(repeating: "a", count: BitchatGroup.maxNameLength + 1),
+            epoch: 1,
+            members: [creator],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(!store.upsert(hugeName, key: key))
+
+        // Whitespace-padded or combining-mark-bloated names pass `.count` but
+        // must still be rejected by the UTF-8 byte ceiling.
+        let paddedName = BitchatGroup(
+            groupID: Data(repeating: 0x03, count: BitchatGroup.groupIDLength),
+            name: "x" + String(repeating: " ", count: BitchatGroup.maxNameUTF8Bytes + 1),
+            epoch: 1,
+            members: [creator],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(!store.upsert(paddedName, key: key))
+
+        let combiningMarkName = BitchatGroup(
+            groupID: Data(repeating: 0x04, count: BitchatGroup.groupIDLength),
+            name: "e" + String(repeating: "\u{0301}", count: BitchatGroup.maxNameUTF8Bytes),
+            epoch: 1,
+            members: [creator],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(!store.upsert(combiningMarkName, key: key))
+        #expect(store.groups.isEmpty)
+    }
+
+    @Test func upsertEnforcesMaxGroupsCapWithoutLeakingKeychainEntry() throws {
+        let keychain = MockKeychain()
+        let store = GroupStore(keychain: keychain, persistsToDisk: false)
+        let creator = makeMember(seed: 0xD2)
+        let key = Data(repeating: 0x88, count: BitchatGroup.keyLength)
+
+        for i in 0..<BitchatGroup.maxGroups {
+            var id = Data(repeating: 0x00, count: BitchatGroup.groupIDLength)
+            id[0] = UInt8(i & 0xFF)
+            id[1] = UInt8((i >> 8) & 0xFF)
+            let group = BitchatGroup(
+                groupID: id,
+                name: "group-\(i)",
+                epoch: 1,
+                members: [creator],
+                creatorFingerprint: creator.fingerprint
+            )
+            #expect(store.upsert(group, key: key))
+        }
+        #expect(store.groups.count == BitchatGroup.maxGroups)
+
+        let overflowID = Data(repeating: 0xFF, count: BitchatGroup.groupIDLength)
+        let overflowGroup = BitchatGroup(
+            groupID: overflowID,
+            name: "overflow",
+            epoch: 1,
+            members: [creator],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(!store.upsert(overflowGroup, key: key))
+        #expect(store.groups.count == BitchatGroup.maxGroups)
+        #expect(store.key(forGroupID: overflowID) == nil)
+    }
+
+    @Test func retriesUnavailableLoadOnMutationAfterKeychainUnlocks() throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        // Persist an existing group while unlocked.
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL)
+        let existing = try #require(initial.createGroup(named: "original", creator: makeMember(seed: 0xE1)))
+        AppSupportFileStore.drainPendingWrites()
+
+        // Relaunch while Keychain is locked: startup read becomes unavailable.
+        keychain.simulatedReadError = .deviceLocked
+        let relaunched = GroupStore(keychain: keychain, fileURL: fileURL)
+        #expect(relaunched.groups.isEmpty)
+
+        // Once unlocked, creating a new group retries loading the original group
+        // and durably persists both instead of silently discarding writes forever.
+        keychain.simulatedReadError = nil
+        let added = try #require(relaunched.createGroup(named: "after-unlock", creator: makeMember(seed: 0xE2)))
+        AppSupportFileStore.drainPendingWrites()
+
+        let verified = GroupStore(keychain: keychain, fileURL: fileURL)
+        #expect(Set(verified.groups.map(\.groupID)) == Set([existing.groupID, added.groupID]))
     }
 }

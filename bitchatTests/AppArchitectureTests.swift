@@ -113,7 +113,7 @@ struct AppArchitectureTests {
         #expect(store.fingerprint(for: shortPeerID) == nil)
         #expect(store.fingerprint(for: canonicalPeerID) == "fp-1")
         #expect(store.selectedPrivateChatFingerprint == "fp-1")
-        #expect(store.encryptionStatus(for: shortPeerID) == .noiseSecured)
+        #expect(store.encryptionStatuses[shortPeerID] == .noiseSecured)
         #expect(store.cachedEncryptionStatus(for: shortPeerID) == nil)
         #expect(store.isVerified("fp-1"))
 
@@ -181,9 +181,6 @@ struct AppArchitectureTests {
         store.setNickname("carol", for: "CCCCCC")
 
         #expect(store.geoNicknames == ["bbbbbb": "bob", "cccccc": "carol"])
-
-        store.retainGeoNicknames(keeping: Set(["CCCCCC"]))
-        #expect(store.geoNicknames == ["cccccc": "carol"])
 
         store.setCurrentGeohash("u4pruz")
         #expect(store.geoNicknames.isEmpty)
@@ -455,11 +452,53 @@ struct AppArchitectureTests {
 
         #expect(chromeModel.showingFingerprintFor == peerID)
         #expect(chromeModel.isAppInfoPresented)
-        #expect(chromeModel.shouldSuppressScreenshotNotification)
         #expect(chromeModel.showScreenshotPrivacyWarning)
 
         chromeModel.clearFingerprint()
         #expect(chromeModel.showingFingerprintFor == nil)
+    }
+
+    @Test("App Info pane routing: a promised pane overrides the sticky memory, a plain present never touches it")
+    @MainActor
+    func presentAppInfoPaneRouting() {
+        let viewModel = makeArchitectureViewModel()
+        let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
+        let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
+
+        // The sticky pane lives in standard defaults (@AppStorage's store);
+        // restore whatever was there so this test can't leak state.
+        let key = "appInfo.selectedPane"
+        let defaults = UserDefaults.standard
+        let original = defaults.string(forKey: key)
+        defer {
+            if let original {
+                defaults.set(original, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+        }
+
+        // First-ever open: the logo tap passes no pane, and the absent key is
+        // what lands new users on the gentler Info default — a plain present
+        // must not create it.
+        defaults.removeObject(forKey: key)
+        chromeModel.presentAppInfo()
+        #expect(defaults.string(forKey: key) == nil)
+        #expect(chromeModel.isAppInfoPresented)
+
+        // Later opens: the logo tap keeps whatever pane the sheet was left on.
+        chromeModel.isAppInfoPresented = false
+        defaults.set(AppInfoView.Pane.info.rawValue, forKey: key)
+        chromeModel.presentAppInfo()
+        #expect(defaults.string(forKey: key) == AppInfoView.Pane.info.rawValue)
+        #expect(chromeModel.isAppInfoPresented)
+
+        // Controls that promise a pane (such as the gateway globe opening
+        // settings) must land there even against sticky memory.
+        chromeModel.isAppInfoPresented = false
+        chromeModel.presentAppInfo(pane: .settings)
+        #expect(defaults.string(forKey: key) == AppInfoView.Pane.settings.rawValue)
+        #expect(chromeModel.isAppInfoPresented)
     }
 
     @Test("Triple-tap panic entry point only raises the confirmation dialog")
@@ -632,7 +671,7 @@ struct AppArchitectureTests {
             )
         ]
 
-        conversationModel.startConversation(with: fullPeerID)
+        conversationModel.openConversation(for: fullPeerID)
         await waitUntil {
             conversationModel.selectedPeerID == fullPeerID
         }
@@ -651,7 +690,7 @@ struct AppArchitectureTests {
         #expect(conversationModel.selectedHeaderState == nil)
     }
 
-    @Test("ConversationUIModel mirrors composer state and forwards sends")
+    @Test("ConversationUIModel and ComposerAutocompleteModel mirror composer state and forward sends")
     @MainActor
     func conversationUIModelMirrorsComposerStateAndForwardsSends() async {
         let locationManager = makeArchitectureLocationManager()
@@ -673,6 +712,7 @@ struct AppArchitectureTests {
             privateConversationModel: privateConversationModel,
             conversations: viewModel.conversations
         )
+        let autocompleteModel = ComposerAutocompleteModel(chatViewModel: viewModel)
         let geohashChannel = ChannelID.location(GeohashChannel(level: .city, geohash: "9q8yy"))
         defer {
             locationManager.select(.mesh)
@@ -685,15 +725,15 @@ struct AppArchitectureTests {
         await waitUntil {
             viewModel.activeChannel == geohashChannel &&
             uiModel.currentNickname == "builder" &&
-            uiModel.showAutocomplete &&
-            uiModel.autocompleteSuggestions == ["alice"] &&
+            autocompleteModel.showAutocomplete &&
+            autocompleteModel.autocompleteSuggestions == ["alice"] &&
             !uiModel.canSendMediaInCurrentContext
         }
 
         #expect(viewModel.activeChannel == geohashChannel)
         #expect(uiModel.currentNickname == "builder")
-        #expect(uiModel.showAutocomplete)
-        #expect(uiModel.autocompleteSuggestions == ["alice"])
+        #expect(autocompleteModel.showAutocomplete)
+        #expect(autocompleteModel.autocompleteSuggestions == ["alice"])
         #expect(!uiModel.canSendMediaInCurrentContext)
 
         locationChannelsModel.select(ChannelID.mesh)
@@ -712,6 +752,376 @@ struct AppArchitectureTests {
         }
 
         #expect(transport.sentMessages.last?.content == "hello mesh")
+    }
+
+    @Test("Autocomplete changes do not invalidate ConversationUIModel and ComposerAutocompleteModel skips duplicates")
+    @MainActor
+    func conversationUIModelSkipsUnchangedComposerState() async {
+        let viewModel = makeArchitectureViewModel()
+        let locationChannelsModel = LocationChannelsModel(manager: makeArchitectureLocationManager())
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationChannelsModel
+        )
+        let uiModel = ConversationUIModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel,
+            conversations: viewModel.conversations
+        )
+        let autocompleteModel = ComposerAutocompleteModel(chatViewModel: viewModel)
+
+        // Bindings deliver on the main queue in FIFO order: once this change
+        // lands, every initial value delivered before it has landed too.
+        viewModel.selectedAutocompleteIndex = 1
+        await waitUntil { autocompleteModel.selectedAutocompleteIndex == 1 }
+
+        var uiPublishCount = 0
+        let uiCancellable = uiModel.objectWillChange.sink { uiPublishCount += 1 }
+        defer { uiCancellable.cancel() }
+
+        var autocompletePublishCount = 0
+        let autocompleteCancellable = autocompleteModel.objectWillChange.sink { autocompletePublishCount += 1 }
+        defer { autocompleteCancellable.cancel() }
+
+        // Re-sent equal values (what every typing pause used to produce) ...
+        viewModel.showAutocomplete = viewModel.showAutocomplete
+        viewModel.autocompleteSuggestions = viewModel.autocompleteSuggestions
+        viewModel.selectedAutocompleteIndex = 1
+        viewModel.activePublicVoiceTalker = viewModel.activePublicVoiceTalker
+        // ... are dropped, and real autocomplete updates only publish on
+        // ComposerAutocompleteModel — never on ConversationUIModel.
+        viewModel.autocompleteSuggestions = ["alice", "bob"]
+        viewModel.showAutocomplete = true
+        viewModel.selectedAutocompleteIndex = 2
+        await waitUntil { autocompleteModel.selectedAutocompleteIndex == 2 }
+
+        #expect(autocompleteModel.selectedAutocompleteIndex == 2)
+        #expect(autocompletePublishCount == 3)
+        #expect(uiPublishCount == 0)
+    }
+
+    @Test("PrivateConversationModel skips redundant publishes when selection and header are unchanged")
+    @MainActor
+    func privateConversationModelSkipsUnchangedRefreshes() async {
+        let viewModel = makeArchitectureViewModel()
+        let locationChannelsModel = LocationChannelsModel(manager: makeArchitectureLocationManager())
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationChannelsModel
+        )
+
+        // Drain initial main-queue Combine deliveries before counting.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        var publishCount = 0
+        let cancellable = privateConversationModel.objectWillChange.sink { publishCount += 1 }
+        defer { cancellable.cancel() }
+
+        let peerID = PeerID(str: "0011223344556677")
+        viewModel.allPeers = [
+            BitchatPeer(
+                peerID: peerID,
+                noisePublicKey: Data(repeating: 0x11, count: 32),
+                nickname: "alice",
+                isConnected: true,
+                isReachable: true
+            )
+        ]
+        viewModel.peerIdentityStore.setEncryptionStatus(.noiseSecured, for: peerID)
+        NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // No DM is open, so unrelated peer/status refreshes must not publish.
+        #expect(publishCount == 0)
+    }
+
+    @Test("PeerIdentityStore skips redundant publishes for unchanged encryption and verification state")
+    @MainActor
+    func peerIdentityStoreSkipsNoOpPublishes() {
+        let store = PeerIdentityStore()
+        let peerID = PeerID(str: "0011223344556677")
+
+        store.setEncryptionStatus(.noiseSecured, for: peerID)
+        store.setVerified("fp-1", verified: true)
+
+        var publishCount = 0
+        let cancellable = store.objectWillChange.sink { publishCount += 1 }
+        defer { cancellable.cancel() }
+
+        store.setEncryptionStatus(.noiseSecured, for: peerID)
+        store.setVerified("fp-1", verified: true)
+        store.setVerifiedFingerprints(["fp-1"])
+
+        #expect(publishCount == 0)
+
+        store.setEncryptionStatus(.noiseVerified, for: peerID)
+        #expect(publishCount == 1)
+    }
+
+    @Test("ComposerDraftModel manages mentions, sends, and panic reset")
+    @MainActor
+    func composerDraftModelBehavior() {
+        ComposerDraftStore.replaceAllForTesting([:])
+        defer { ComposerDraftStore.replaceAllForTesting([:]) }
+
+        let draftModel = ComposerDraftModel()
+        draftModel.insertMention("alice")
+        #expect(draftModel.messageText == "@alice ")
+
+        draftModel.insertMention("bob")
+        #expect(draftModel.messageText == "@alice @bob ")
+
+        draftModel.replaceText("hello")
+        draftModel.insertMention("carol")
+        #expect(draftModel.messageText == "hello @carol ")
+
+        let sent = draftModel.takeMessageToSend()
+        #expect(sent == "hello @carol")
+        #expect(draftModel.messageText.isEmpty)
+
+        draftModel.replaceText("secret")
+        draftModel.resetForPanic()
+        #expect(draftModel.messageText.isEmpty)
+        #expect(draftModel.activeDraftKey == .mesh)
+    }
+
+    @Test("AppChromeModel runs all per-window panic preparations and survives sibling window close")
+    @MainActor
+    func panicWipeRunsAllWindowPreparationsAndSurvivesSiblingClose() {
+        let viewModel = makeArchitectureViewModel()
+        let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
+        let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
+
+        let hostA = ComposerDraftHost()
+        let hostB = ComposerDraftHost()
+        hostA.model.replaceText("window A sensitive draft")
+        hostB.model.replaceText("window B sensitive draft")
+
+        chromeModel.setPanicPreparation({ [weak draft = hostA.model] in
+            draft?.resetForPanic()
+        }, id: hostA.id)
+        chromeModel.setPanicPreparation({ [weak draft = hostB.model] in
+            draft?.resetForPanic()
+        }, id: hostB.id)
+
+        // Closing window B clears only window B's hook; window A must still wipe.
+        chromeModel.setPanicPreparation(nil, id: hostB.id)
+        chromeModel.panicClearAllData()
+
+        #expect(hostA.model.messageText.isEmpty)
+        #expect(hostA.model.activeDraftKey == .mesh)
+        #expect(hostB.model.messageText == "window B sensitive draft")
+
+        // When both windows remain open, one panic wipe clears both drafts.
+        hostA.model.replaceText("draft A2")
+        hostB.model.replaceText("draft B2")
+        chromeModel.setPanicPreparation({ [weak draft = hostB.model] in
+            draft?.resetForPanic()
+        }, id: hostB.id)
+
+        chromeModel.panicClearAllData()
+
+        #expect(hostA.model.messageText.isEmpty)
+        #expect(hostB.model.messageText.isEmpty)
+    }
+
+    @Test("ComposerDraftHost isolates live drafts per window without observing keystrokes")
+    @MainActor
+    func composerDraftHostIsolatesPerWindowDraftsWithoutObservingKeystrokes() {
+        ComposerDraftStore.replaceAllForTesting([:])
+        defer { ComposerDraftStore.replaceAllForTesting([:]) }
+
+        let hostA = ComposerDraftHost()
+        let hostB = ComposerDraftHost()
+
+        var hostAPublishCount = 0
+        let cancellable = hostA.objectWillChange.sink { hostAPublishCount += 1 }
+        defer { cancellable.cancel() }
+
+        hostA.model.messageText = "unsaved in window A"
+        hostB.model.loadInitialDraft(for: .mesh)
+
+        #expect(hostA.model.messageText == "unsaved in window A")
+        #expect(hostB.model.messageText.isEmpty)
+        #expect(hostAPublishCount == 0)
+
+        // Switching channels in both windows saves each window's draft under its
+        // own scope instead of overwriting the shared `.mesh` key.
+        hostB.model.messageText = "unsaved in window B"
+        hostA.model.switchDraft(to: .location(geohash: "9q8yy"))
+        hostB.model.switchDraft(to: .location(geohash: "9q8yy"))
+
+        hostA.model.replaceText("window A geo")
+        hostA.model.switchDraft(to: .mesh)
+        hostB.model.switchDraft(to: .mesh)
+
+        #expect(hostA.model.messageText == "unsaved in window A")
+        #expect(hostB.model.messageText == "unsaved in window B")
+
+        ComposerDraftStore.reset()
+        hostA.model.loadInitialDraft(for: .mesh)
+        #expect(hostA.model.messageText.isEmpty)
+
+        // Deallocating a scoped draft model purges its window-scoped entries.
+        let orphanedKey = ComposerDraftStore.Key.location(geohash: "u4pruy")
+        var scopedModel: ComposerDraftModel? = ComposerDraftModel()
+        let orphanedID = scopedModel!.id
+        scopedModel?.replaceText("temp window draft")
+        scopedModel?.switchDraft(to: orphanedKey)
+        #expect(ComposerDraftStore.load(.mesh, scope: orphanedID) == "temp window draft")
+        scopedModel = nil
+        #expect(ComposerDraftStore.load(.mesh, scope: orphanedID).isEmpty)
+    }
+
+    @Test("ComposerAutocompleteModel isolates open mention suggestions and completion to the owning window")
+    @MainActor
+    func composerAutocompleteModelIsolatesSuggestionsPerWindow() async {
+        let viewModel = makeArchitectureViewModel()
+        guard let transport = viewModel.meshService as? MockTransport else {
+            Issue.record("Expected ChatViewModel meshService to be a MockTransport in architecture tests")
+            return
+        }
+        let peerID = PeerID(str: "0011223344556689")
+        transport.peerNicknames[peerID] = "alice"
+        transport.updatePeerSnapshots([
+            makeArchitectureSnapshot(
+                peerID: peerID,
+                nickname: "alice",
+                connected: true,
+                noisePublicKey: Data(repeating: 0x23, count: 32)
+            )
+        ])
+
+        let autocompleteModel = ComposerAutocompleteModel(chatViewModel: viewModel)
+        let hostA = ComposerDraftHost()
+        let hostB = ComposerDraftHost()
+
+        hostA.model.replaceText("hi @a")
+        hostB.model.replaceText("unrelated message")
+
+        autocompleteModel.updateAutocomplete(for: hostA.model.messageText, cursorPosition: hostA.model.messageText.count, ownerID: hostA.id)
+        await waitUntil { autocompleteModel.isShowingAutocomplete(for: hostA.id) }
+
+        #expect(autocompleteModel.isShowingAutocomplete(for: hostA.id))
+        #expect(!autocompleteModel.isShowingAutocomplete(for: hostB.id))
+
+        // Unrelated typing or dismissal from window B must not clobber window A.
+        autocompleteModel.updateAutocomplete(for: hostB.model.messageText, cursorPosition: hostB.model.messageText.count, ownerID: hostB.id)
+        autocompleteModel.dismissAutocomplete(ownerID: hostB.id)
+        #expect(autocompleteModel.isShowingAutocomplete(for: hostA.id))
+
+        // Return in window B must not complete window A's range into window B's draft.
+        let completedInB = autocompleteModel.completeSelectedSuggestion(in: &hostB.model.messageText, ownerID: hostB.id)
+        #expect(!completedInB)
+        #expect(hostB.model.messageText == "unrelated message")
+
+        // Accepting in the owning window completes into A and clears ownership.
+        let completedInA = autocompleteModel.completeSelectedSuggestion(in: &hostA.model.messageText, ownerID: hostA.id)
+        #expect(completedInA)
+        #expect(hostA.model.messageText == "hi @alice")
+        #expect(autocompleteModel.activeOwnerID == nil)
+    }
+
+    @Test("AppChromeModel re-presents Bluetooth alert across consecutive alertable states after local dismissal")
+    @MainActor
+    func bluetoothAlertRePresentsAfterLocalDismissal() async {
+        let viewModel = makeArchitectureViewModel()
+        let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
+        let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
+
+        viewModel.updateBluetoothState(.poweredOff)
+        await waitUntil { chromeModel.showBluetoothAlert }
+        #expect(chromeModel.showBluetoothAlert)
+
+        chromeModel.dismissBluetoothAlert()
+        #expect(!chromeModel.showBluetoothAlert)
+        #expect(!viewModel.showBluetoothAlert)
+
+        viewModel.updateBluetoothState(.unauthorized)
+        await waitUntil { chromeModel.showBluetoothAlert }
+        #expect(chromeModel.showBluetoothAlert)
+
+        // Even if the chrome property was cleared locally without touching
+        // ChatViewModel, consecutive alertable transitions must re-present.
+        chromeModel.showBluetoothAlert = false
+        viewModel.updateBluetoothState(.unsupported)
+        await waitUntil { chromeModel.showBluetoothAlert }
+        #expect(chromeModel.showBluetoothAlert)
+    }
+
+    @Test("ComposerDraftModel cancels pending autocomplete debounce across draft lifecycle transitions")
+    @MainActor
+    func composerDraftModelCancelsPendingAutocompleteDebounceOnLifecycleTransitions() async {
+        ComposerDraftStore.replaceAllForTesting([:])
+        defer { ComposerDraftStore.replaceAllForTesting([:]) }
+
+        let viewModel = makeArchitectureViewModel()
+        guard let transport = viewModel.meshService as? MockTransport else {
+            Issue.record("Expected ChatViewModel meshService to be a MockTransport in architecture tests")
+            return
+        }
+        let peerID = PeerID(str: "0011223344556688")
+        transport.peerNicknames[peerID] = "alice"
+        transport.updatePeerSnapshots([
+            makeArchitectureSnapshot(
+                peerID: peerID,
+                nickname: "alice",
+                connected: true,
+                noisePublicKey: Data(repeating: 0x22, count: 32)
+            )
+        ])
+        let autocompleteModel = ComposerAutocompleteModel(chatViewModel: viewModel)
+        let draftModel = ComposerDraftModel(autocompleteDebounceDuration: .milliseconds(30))
+
+        // Baseline sanity check: without cancellation, the 30ms debounce fires.
+        draftModel.replaceText("@a")
+        draftModel.scheduleAutocompleteUpdate(for: "@a", in: autocompleteModel)
+        await waitUntil { autocompleteModel.showAutocomplete }
+        #expect(autocompleteModel.autocompleteSuggestions == ["@alice"])
+        autocompleteModel.dismissAutocomplete()
+        await waitUntil { !autocompleteModel.showAutocomplete }
+
+        func assertDebounceCancelled(after transition: () -> Void) async {
+            draftModel.scheduleAutocompleteUpdate(for: "@a", in: autocompleteModel)
+            transition()
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            #expect(!autocompleteModel.showAutocomplete)
+        }
+
+        draftModel.replaceText("@a")
+        await assertDebounceCancelled {
+            _ = draftModel.takeMessageToSend()
+        }
+
+        draftModel.replaceText("@a")
+        await assertDebounceCancelled {
+            draftModel.switchDraft(to: .location(geohash: "9q8yy"))
+        }
+
+        draftModel.replaceText("@a")
+        await assertDebounceCancelled {
+            draftModel.loadInitialDraft(for: .mesh)
+        }
+
+        draftModel.replaceText("@a")
+        await assertDebounceCancelled {
+            draftModel.replaceText("replaced")
+        }
+    }
+
+    @Test("AppRuntime stores a single identity-equatable AppEnvironmentModels instance")
+    @MainActor
+    func appRuntimeEnvironmentModelsIsStoredAndIdentityEquatable() {
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            sharedContentStore: nil
+        )
+        let first = runtime.environmentModels
+        let second = runtime.environmentModels
+        #expect(first == second)
     }
 
     @Test("VerificationModel bridges selected conversation and fingerprint actions")
@@ -748,7 +1158,7 @@ struct AppArchitectureTests {
             )
         ]
 
-        privateConversationModel.startConversation(with: peerID)
+        privateConversationModel.openConversation(for: peerID)
         await waitUntil {
             verificationModel.selectedPeerID == peerID
         }
@@ -900,5 +1310,106 @@ struct AppArchitectureTests {
             }
             return false
         }
+    }
+
+    @Test("ConversationStore.appendBatch commits crowded-room bursts in one publish and preserves invariants")
+    @MainActor
+    func conversationStoreAppendBatchEmitsOnceAndPreservesInvariants() {
+        let store = ConversationStore()
+        store.setActiveChannel(.mesh)
+        let publicChat = PublicChatModel(conversations: store)
+
+        var emissions = 0
+        let cancellable = publicChat.objectWillChange.sink { _ in emissions += 1 }
+        defer { cancellable.cancel() }
+
+        let cap = TransportConfig.meshTimelineCap
+        let total = cap + 25
+        let batch: [BitchatMessage] = (0..<total).map { idx in
+            // Mix out-of-order timestamps and a duplicate ID to exercise every branch.
+            let ts = idx % 10 == 9 ? Double(idx) - 3.5 : Double(idx)
+            return makeArchitectureMessage(id: "burst-\(idx)", timestamp: ts)
+        }
+        let duplicate = makeArchitectureMessage(id: "burst-10", timestamp: 9999)
+
+        let inserted = store.appendBatch(batch + [duplicate], to: .mesh)
+
+        #expect(emissions == 1)
+        #expect(inserted.count == total)
+        #expect(publicChat.messages.count == cap)
+        #expect(store.auditInvariants().isEmpty)
+        // Verify non-decreasing timestamp ordering.
+        for idx in 1..<publicChat.messages.count {
+            #expect(publicChat.messages[idx - 1].timestamp <= publicChat.messages[idx].timestamp)
+        }
+    }
+
+    @Test("Message contentScan and hasNonWhitespaceContent fast paths match full parsing")
+    func contentScanAndWhitespaceFastPathsPreserveSemantics() {
+        #expect(!"".hasNonWhitespaceContent)
+        #expect(!"   \t\n  ".hasNonWhitespaceContent)
+        #expect("hi".hasNonWhitespaceContent)
+        #expect("  hi  ".hasNonWhitespaceContent)
+
+        let plain = BitchatMessage(
+            id: "scan-plain",
+            sender: "alice",
+            content: "hello crowded room",
+            timestamp: Date(),
+            isRelay: false
+        )
+        #expect(plain.contentScan == BitchatMessage.ContentScan(cashuLinks: [], lightningLinks: [], isLongForDisplay: false))
+
+        let cashuToken = "cashuA" + String(repeating: "a", count: 48)
+        let payment = BitchatMessage(
+            id: "scan-pay",
+            sender: "alice",
+            content: "pay \(cashuToken) or lightning:lnbc1test",
+            timestamp: Date(),
+            isRelay: false
+        )
+        #expect(payment.contentScan.cashuLinks == [cashuToken])
+        #expect(payment.contentScan.lightningLinks == ["lightning:lnbc1test"])
+        #expect(!payment.contentScan.isLongForDisplay)
+    }
+
+    @Test("AppRuntime foreground reconnect covers both Everyday direct mode and Tor mode")
+    func foregroundNostrReconnectActionCoversEverydayAndTorModes() {
+        // Everyday Mode (Tor off): returning from background MUST reconnect directly.
+        #expect(
+            AppRuntime.resolveForegroundNostrReconnectAction(
+                didEnterBackground: true,
+                activationAllowed: true,
+                userTorEnabled: false,
+                torAutoStartAllowed: false
+            ) == .reconnectDirect
+        )
+        // Tor Mode (Tor on): returning from background awaits Tor readiness.
+        #expect(
+            AppRuntime.resolveForegroundNostrReconnectAction(
+                didEnterBackground: true,
+                activationAllowed: true,
+                userTorEnabled: true,
+                torAutoStartAllowed: true
+            ) == .awaitTorAndReconnect
+        )
+        // Offline / activation disallowed: never reconnect on foreground.
+        #expect(
+            AppRuntime.resolveForegroundNostrReconnectAction(
+                didEnterBackground: true,
+                activationAllowed: false,
+                userTorEnabled: false,
+                torAutoStartAllowed: false
+            ) == .none
+        )
+        // Fresh foreground (never backgrounded): no redundant reset.
+        #expect(
+            AppRuntime.resolveForegroundNostrReconnectAction(
+                didEnterBackground: false,
+                activationAllowed: true,
+                userTorEnabled: false,
+                torAutoStartAllowed: false
+            ) == .none
+        )
     }
 }

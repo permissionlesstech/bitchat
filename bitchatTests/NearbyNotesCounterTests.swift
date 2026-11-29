@@ -77,7 +77,7 @@ final class NearbyNotesCounterTests: XCTestCase {
         XCTAssertEqual(counter.noteCount, 0)
     }
 
-    func test_permissionRevocation_releasesBuildingSubscriptionDespiteCachedChannels() async throws {
+    func test_permissionRevocation_releasesBuildingSubscription() async throws {
         let relays = SubscriptionRecorder()
         let settings = LocationNotesSettingsStub()
         let locationManager = try await makeAuthorizedLocationManager()
@@ -99,10 +99,9 @@ final class NearbyNotesCounterTests: XCTestCase {
         XCTAssertTrue(denied)
         let released = await waitUntil { relays.unsubscribeCount == 1 }
         XCTAssertTrue(released)
-        XCTAssertTrue(
-            locationManager.availableChannels.contains { $0.level == .building },
-            "the privacy boundary must not depend on cached channels being cleared"
-        )
+        // Revocation also clears the cached channels, so the counter's own
+        // permission check and the empty list both release the REQ.
+        XCTAssertTrue(locationManager.availableChannels.isEmpty)
         XCTAssertEqual(counter.noteCount, 0)
 
         counter.deactivate()
@@ -276,6 +275,53 @@ final class NearbyNotesCounterTests: XCTestCase {
 
         XCTAssertTrue(remote.manager === remoteManager)
         XCTAssertFalse(remote.ownsLiveRefresh)
+        XCTAssertEqual(endCount, 1)
+    }
+
+    func test_noticesGeoSession_backgroundPausesAndForegroundResumesLiveRefresh() {
+        let relays = SubscriptionRecorder()
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: relays.dependencies)
+        var beginCount = 0
+        var endCount = 0
+
+        let backgrounded = NoticesView.reconcileGeoSession(
+            tab: .geo,
+            needsDeviceLocation: true,
+            permissionState: .authorized,
+            notesEnabled: true,
+            geohash: "u4pruydq",
+            manager: manager,
+            ownsLiveRefresh: true,
+            isAppActive: false,
+            beginLiveRefresh: { beginCount += 1 },
+            endLiveRefresh: { endCount += 1 },
+            acquire: { _ in XCTFail("active manager should be reused"); return manager },
+            release: { _ in XCTFail("backgrounding must not release active notes manager") }
+        )
+
+        XCTAssertTrue(backgrounded.manager === manager)
+        XCTAssertFalse(backgrounded.ownsLiveRefresh)
+        XCTAssertEqual(beginCount, 0)
+        XCTAssertEqual(endCount, 1)
+
+        let foregrounded = NoticesView.reconcileGeoSession(
+            tab: .geo,
+            needsDeviceLocation: true,
+            permissionState: .authorized,
+            notesEnabled: true,
+            geohash: "u4pruydq",
+            manager: backgrounded.manager,
+            ownsLiveRefresh: backgrounded.ownsLiveRefresh,
+            isAppActive: true,
+            beginLiveRefresh: { beginCount += 1 },
+            endLiveRefresh: { endCount += 1 },
+            acquire: { _ in XCTFail("active manager should be reused"); return manager },
+            release: { _ in XCTFail("foregrounding must not release active notes manager") }
+        )
+
+        XCTAssertTrue(foregrounded.manager === manager)
+        XCTAssertTrue(foregrounded.ownsLiveRefresh)
+        XCTAssertEqual(beginCount, 1)
         XCTAssertEqual(endCount, 1)
     }
 

@@ -12,25 +12,20 @@ import Foundation
 /// documents the coordinator's real coupling to private-chat state, peer
 /// identity, and the routing/ack transports.
 @MainActor
-protocol ChatPrivateConversationContext: AnyObject {
+protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageStoreContext {
     // MARK: Conversation state
     var privateChats: [PeerID: [BitchatMessage]] { get }
-    /// A single private chat's timeline. Witnessed by the store-direct
-    /// lookup on `ChatViewModel` (no `privateChats` dictionary build).
-    func privateMessages(for peerID: PeerID) -> [BitchatMessage]
     var sentReadReceipts: Set<String> { get }
     var selectedPrivateChatPeer: PeerID? { get }
-    var nickname: String { get }
-    var activeChannel: ChannelID { get }
+    /// Whether the app is currently active in the foreground. A DM left open
+    /// while the app is backgrounded or the phone is locked must not emit
+    /// instant read receipts or suppress notifications.
+    var isAppActive: Bool { get }
+    /// Whether the user's current privacy posture allows emitting read receipts.
+    var sendReadReceiptsEnabled: Bool { get }
     var nostrKeyMapping: [PeerID: String] { get }
 
     // MARK: Conversation store intents
-    // The sole mutation paths for private message state (single-writer
-    // `ConversationStore` ops; see docs/CONVERSATION-STORE-DESIGN.md).
-    /// Appends a private message in timestamp order; returns `false` on
-    /// duplicate message ID.
-    @discardableResult
-    func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool
     /// Replace-or-append a private message by ID, keeping its position.
     func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID)
     /// Applies a delivery status by message ID; returns `false` when the
@@ -38,14 +33,20 @@ protocol ChatPrivateConversationContext: AnyObject {
     @discardableResult
     func setPrivateDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String, peerID: PeerID) -> Bool
     func markPrivateChatUnread(_ peerID: PeerID)
-    func markPrivateChatRead(_ peerID: PeerID)
     /// Moves all messages from `oldPeerID`'s chat into `newPeerID`'s chat
     /// (dedup by ID, order preserved, unread carried, old chat removed).
     func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID)
+    /// Reconciles the destination peer ID's disappearing timer with the source
+    /// without removing the source (partial migrations).
+    func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID)
+    /// Stores a cryptographically verified identity bundle received in a remote
+    /// `[FAVORITED]` invite acceptance notification.
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite)
     /// `true` when any private chat contains a message with `messageID`.
     func privateChatsContainMessage(withID messageID: String) -> Bool
-    /// `true` when `peerID`'s chat contains a message with `messageID`.
-    func privateChat(_ peerID: PeerID, containsMessageWithID messageID: String) -> Bool
+    /// `true` only when `messageID` is one of our outgoing messages in at least
+    /// one of the authenticated peer's conversation aliases.
+    func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool
 
     /// Records that a read receipt is being sent for `messageID`.
     /// Returns `false` when one was already recorded — the caller must skip sending.
@@ -58,11 +59,8 @@ protocol ChatPrivateConversationContext: AnyObject {
     /// Moves the open private chat to `newPeerID` when the current selection is
     /// one of the peer IDs being migrated away.
     func handOffSelectedPrivateChat(from oldPeerIDs: [PeerID], to newPeerID: PeerID)
-    /// Signals that message state changed so observers refresh (e.g. `objectWillChange.send()`).
-    func notifyUIChanged()
 
     // MARK: Peers & identity
-    var myPeerID: PeerID { get }
     func peerNickname(for peerID: PeerID) -> String?
     func isPeerConnected(_ peerID: PeerID) -> Bool
     func isPeerReachable(_ peerID: PeerID) -> Bool
@@ -79,17 +77,20 @@ protocol ChatPrivateConversationContext: AnyObject {
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
     func displayNameForNostrPubkey(_ pubkeyHex: String) -> String
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
-    func currentNostrIdentity() -> NostrIdentity?
+    /// Whether at least one default (DM-capable) Nostr relay is connected right
+    /// now. Prevents offline mutual-favorite DMs from falsely showing `.sent`
+    /// while they are actually queued in the outbox waiting for internet.
+    var isNostrRelayConnected: Bool { get }
 
     // MARK: Routing & acknowledgements
     func routePrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String)
-    @discardableResult
-    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
     /// Confirms an authenticated delivery/read acknowledgement so the router
     /// stops retaining the original private message for resend. The peer
     /// aliases scope the removal to the authenticated sender.
     @discardableResult
     func markMessageDelivered(_ messageID: String, for peerIDs: [PeerID]) -> Bool
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
     func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID)
     func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String)
     func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
@@ -107,10 +108,36 @@ protocol ChatPrivateConversationContext: AnyObject {
     /// The persisted favorite relationship resolved from a short 16-hex mesh
     /// peer ID (matched against the IDs derived from stored noise keys).
     func favoriteRelationship(forPeerID peerID: PeerID) -> FavoritesPersistenceService.FavoriteRelationship?
+    /// Fast reverse lookup from a Nostr pubkey (hex or npub) to an existing
+    /// favorite's Noise static key (prevents cross-peer `npub` hijacking).
+    func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data?
+    /// Our own 32-byte Noise static public key (used to reject self-favorites).
+    func myNoisePublicKey() -> Data
     /// Persists that the peer favorited/unfavorited us (favorites store write).
     func updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String, nostrPublicKey: String?)
     /// Posts the incoming-private-message local notification.
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID)
+}
+
+extension ChatPrivateConversationContext {
+    var sendReadReceiptsEnabled: Bool { true }
+    var isNostrRelayConnected: Bool { true }
+    func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID) {}
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {}
+    func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? { nil }
+    func myNoisePublicKey() -> Data { Data() }
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
+        sendMeshReadReceipt(receipt, to: peerID)
+        return true
+    }
+    func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
+        peerIDs.contains { peerID in
+            privateMessages(for: peerID).contains { message in
+                message.id == messageID && message.senderPeerID == myPeerID
+            }
+        }
+    }
 }
 
 extension ChatViewModel: ChatPrivateConversationContext {
@@ -139,7 +166,13 @@ extension ChatViewModel: ChatPrivateConversationContext {
     }
 
     func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID? {
-        unifiedPeerService.peers.first(where: { $0.noisePublicKey == noiseKey })?.peerID
+        unifiedPeerService.peers.first(where: {
+            $0.noisePublicKey == noiseKey && $0.peerID.isShort && ($0.isConnected || $0.isReachable)
+        })?.peerID
+    }
+
+    func myNoisePublicKey() -> Data {
+        meshService.noiseStaticPublicKeyData()
     }
 
     func storedFingerprint(for peerID: PeerID) -> String? {
@@ -155,11 +188,20 @@ extension ChatViewModel: ChatPrivateConversationContext {
     }
 
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity {
-        try idBridge.deriveIdentity(forGeohash: geohash)
+        if let cached = cachedGeohashIdentity, cached.geohash == geohash {
+            return cached.identity
+        }
+        let identity = try idBridge.deriveIdentity(forGeohash: geohash)
+        cachedGeohashIdentity = (geohash, identity)
+        return identity
     }
 
     func currentNostrIdentity() -> NostrIdentity? {
         try? idBridge.getCurrentNostrIdentity()
+    }
+
+    var isNostrRelayConnected: Bool {
+        NostrRelayManager.shared.isDMRelayConnected
     }
 
     func routePrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String) {
@@ -223,6 +265,7 @@ extension ChatViewModel: ChatPrivateConversationContext {
     }
 
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {
+        guard !isConversationMuted(for: peerID) else { return }
         NotificationService.shared.sendPrivateMessageNotification(from: senderName, message: message, peerID: peerID)
     }
 
@@ -230,7 +273,12 @@ extension ChatViewModel: ChatPrivateConversationContext {
     /// inbound account DMs sent through here) must never carry the mesh
     /// peer ID. The recipient-less encoders fill that field with random bytes.
     private func makeGeohashNostrTransport() -> NostrTransport {
-        NostrTransport(keychain: keychain, idBridge: idBridge)
+        if let existing = geohashNostrTransportStorage {
+            return existing
+        }
+        let transport = NostrTransport(keychain: keychain, idBridge: idBridge)
+        geohashNostrTransportStorage = transport
+        return transport
     }
 }
 
@@ -274,8 +322,13 @@ final class ChatPrivateConversationCoordinator {
 
     /// Keeps a connected account DM on its short routing ID and an offline DM
     /// on its stable Noise-key ID, folding the other authenticated alias into
-    /// it and handing an open sheet across without closing it.
-    private func consolidateAccountConversationAliases(for peerID: PeerID) -> PeerID {
+    /// it and handing an open sheet across without closing it. The mesh caller
+    /// keeps sender IDs because a short ID can resolve a fingerprint for
+    /// block and verification when its Noise-key ID does not.
+    private func consolidateAccountConversationAliases(
+        for peerID: PeerID,
+        rewritingSenderPeerIDs: Bool = true
+    ) -> PeerID {
         let aliases = accountConversationAliases(for: peerID)
         guard aliases.count > 1 else { return peerID }
 
@@ -285,6 +338,7 @@ final class ChatPrivateConversationCoordinator {
 
         for sourcePeerID in sourcePeerIDs where !context.privateMessages(for: sourcePeerID).isEmpty {
             context.migratePrivateChat(from: sourcePeerID, to: targetPeerID)
+            guard rewritingSenderPeerIDs else { continue }
             // ConversationStore deliberately preserves message values during a
             // generic migration, including its destination-wins rule for
             // duplicate IDs. Rewrite the resulting canonical copies so later
@@ -355,6 +409,7 @@ final class ChatPrivateConversationCoordinator {
             ?? "anon"
 
         let messageID = UUID().uuidString
+        let status = initialDeliveryStatus(for: content)
         let message = BitchatMessage(
             id: messageID,
             sender: context.nickname,
@@ -366,11 +421,11 @@ final class ChatPrivateConversationCoordinator {
             recipientNickname: recipientNickname,
             senderPeerID: context.myPeerID,
             mentions: nil,
-            deliveryStatus: .sending
+            deliveryStatus: status
         )
 
         context.appendPrivateMessage(message, to: peerID)
-        context.notifyUIChanged()
+        guard status == .sending else { return }
 
         // Always hand the message to the router — it owns delivery. A live
         // link sends now; an unreachable peer gets the retained-outbox path
@@ -385,12 +440,25 @@ final class ChatPrivateConversationCoordinator {
             recipientNickname: recipientNickname,
             messageID: messageID
         )
-        if isConnected || isReachable || (isMutualFavorite && hasNostrKey) {
+        if isConnected || isReachable || (isMutualFavorite && hasNostrKey && context.isNostrRelayConnected) {
             context.setPrivateDeliveryStatus(.sent, forMessageID: messageID, peerID: peerID)
         }
         // Otherwise the message stays "sending"; router callbacks move it to
         // carried (📦) when a courier/bridge copy ships, delivered/read on
         // acks, or failed when the outbox TTL expires.
+    }
+
+    private func initialDeliveryStatus(for content: String) -> DeliveryStatus {
+        guard PrivateMessagePacket.contentFitsOnWire(content) else {
+            return .failed(
+                reason: String(
+                    localized: "content.delivery.reason.too_long",
+                    defaultValue: "message too long",
+                    comment: "Failure reason when a private message exceeds the wire size limit"
+                )
+            )
+        }
+        return .sending
     }
 
     func sendGeohashDM(_ content: String, to peerID: PeerID) {
@@ -406,6 +474,7 @@ final class ChatPrivateConversationCoordinator {
         }
 
         let messageID = UUID().uuidString
+        let status = initialDeliveryStatus(for: content)
         let message = BitchatMessage(
             id: messageID,
             sender: context.nickname,
@@ -415,11 +484,11 @@ final class ChatPrivateConversationCoordinator {
             isPrivate: true,
             recipientNickname: context.nickname,
             senderPeerID: context.myPeerID,
-            deliveryStatus: .sending
+            deliveryStatus: status
         )
 
         context.appendPrivateMessage(message, to: peerID)
-        context.notifyUIChanged()
+        guard status == .sending else { return }
 
         guard let recipientHex = context.nostrKeyMapping[peerID] else {
             context.setPrivateDeliveryStatus(
@@ -487,15 +556,18 @@ final class ChatPrivateConversationCoordinator {
         senderPubkey: String,
         convKey: PeerID,
         id: NostrIdentity,
-        messageTimestamp: Date
+        messageTimestamp: Date,
+        isGeohashDM: Bool = false
     ) {
         guard let pm = PrivateMessagePacket.decode(from: payload.data) else { return }
         let messageId = pm.messageID
 
         // Block check before anything that answers the sender: a blocked
         // sender gets no DELIVERED or READ ack back (not even a liveness
-        // signal) and doesn't consume a dedup slot.
-        if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey) {
+        // signal) and doesn't consume a dedup slot. Check both the Nostr
+        // blocklist and the Noise-identity blocklist (for known favorites).
+        if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
+            || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
             return
         }
 
@@ -512,22 +584,18 @@ final class ChatPrivateConversationCoordinator {
         // known noise key; the Nostr display name is a geohash-scoped
         // fallback (e.g. "anon#678e") that would mislabel favorite-transport
         // DMs. Geohash conversations (nostr_ keys) keep the geo name.
-        let senderName: String = {
-            if let noiseKey = convKey.noiseKey,
-               let favoriteNickname = context.favoriteRelationship(forNoiseKey: noiseKey)?.peerNickname,
-               !favoriteNickname.isEmpty {
-                return favoriteNickname
-            }
-            return context.displayNameForNostrPubkey(senderPubkey)
-        }()
+        let senderName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
 
-        // Favorite notifications ride the PM channel over Nostr too; intercept
-        // them so they update the relationship instead of rendering as text.
-        if pm.content.hasPrefix("[FAVORITED]") || pm.content.hasPrefix("[UNFAVORITED]") {
+        // Favorite notifications ride the PM channel over account Nostr DMs;
+        // never let geohash DMs mutate favorite or identity state.
+        if !isGeohashDM,
+           pm.content.hasPrefix("[FAVORITED]") || pm.content.hasPrefix("[UNFAVORITED]") {
             handleFavoriteNotification(
                 pm.content,
                 from: convKey,
-                senderNickname: senderName
+                senderNickname: senderName,
+                senderNostrPubkeyHex: senderPubkey,
+                isGeohashDM: false
             )
             return
         }
@@ -550,15 +618,14 @@ final class ChatPrivateConversationCoordinator {
 
         context.appendPrivateMessage(message, to: conversationPeerID)
 
-        let isViewing = context.selectedPrivateChatPeer == conversationPeerID
+        let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
         let wasReadBefore = context.sentReadReceipts.contains(messageId)
-        let isRecentMessage = Date().timeIntervalSince(messageTimestamp) < 30
-        let shouldMarkUnread = !wasReadBefore && !isViewing && isRecentMessage
+        let shouldMarkUnread = !wasReadBefore && !isViewing
         if shouldMarkUnread {
             context.markPrivateChatUnread(conversationPeerID)
         }
 
-        if isViewing {
+        if isViewing && context.sendReadReceiptsEnabled {
             sendReadReceiptIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
         }
 
@@ -566,29 +633,37 @@ final class ChatPrivateConversationCoordinator {
             context.notifyPrivateMessage(from: senderName, message: pm.content, peerID: conversationPeerID)
         }
 
-        context.notifyUIChanged()
+    }
+
+    private func resolvedNostrSenderName(senderPubkey: String, convKey: PeerID) -> String {
+        if let noiseKey = convKey.noiseKey,
+           let favoriteNickname = context.favoriteRelationship(forNoiseKey: noiseKey)?.peerNickname,
+           !favoriteNickname.isEmpty {
+            return favoriteNickname
+        }
+        return context.displayNameForNostrPubkey(senderPubkey)
     }
 
     func handleDelivered(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID) {
+        if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
+            || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
+            return
+        }
         guard let messageID = String(data: payload.data, encoding: .utf8) else { return }
 
         let aliases = accountConversationAliases(for: convKey)
         let clearedRetainedMessage = convKey.noiseKey != nil
             ? context.markMessageDelivered(messageID, for: aliases)
             : false
-        let hasConversationMessage = aliases.contains {
-            context.privateChat($0, containsMessageWithID: messageID)
-        }
-        if hasConversationMessage {
+        let isOutgoingMessage = context.isOutgoingPrivateMessage(messageID, toAny: Set(aliases))
+        if isOutgoingMessage {
             let conversationPeerID = consolidateAccountConversationAliases(for: convKey)
-            let didChange = context.setPrivateDeliveryStatus(
-                .delivered(to: context.displayNameForNostrPubkey(senderPubkey), at: Date()),
+            let displayName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
+            _ = context.setPrivateDeliveryStatus(
+                .delivered(to: displayName, at: Date()),
                 forMessageID: messageID,
                 peerID: conversationPeerID
             )
-            if didChange {
-                context.notifyUIChanged()
-            }
             SecureLogger.info(
                 "GeoDM: recv DELIVERED for mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
                 category: .session
@@ -607,25 +682,25 @@ final class ChatPrivateConversationCoordinator {
     }
 
     func handleReadReceipt(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID) {
+        if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
+            || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
+            return
+        }
         guard let messageID = String(data: payload.data, encoding: .utf8) else { return }
 
         let aliases = accountConversationAliases(for: convKey)
         let clearedRetainedMessage = convKey.noiseKey != nil
             ? context.markMessageDelivered(messageID, for: aliases)
             : false
-        let hasConversationMessage = aliases.contains {
-            context.privateChat($0, containsMessageWithID: messageID)
-        }
-        if hasConversationMessage {
+        let isOutgoingMessage = context.isOutgoingPrivateMessage(messageID, toAny: Set(aliases))
+        if isOutgoingMessage {
             let conversationPeerID = consolidateAccountConversationAliases(for: convKey)
-            let didChange = context.setPrivateDeliveryStatus(
-                .read(by: context.displayNameForNostrPubkey(senderPubkey), at: Date()),
+            let displayName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
+            _ = context.setPrivateDeliveryStatus(
+                .read(by: displayName, at: Date()),
                 forMessageID: messageID,
                 peerID: conversationPeerID
             )
-            if didChange {
-                context.notifyUIChanged()
-            }
             SecureLogger.info("GeoDM: recv READ for mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…", category: .session)
         } else if clearedRetainedMessage {
             SecureLogger.debug(
@@ -633,7 +708,7 @@ final class ChatPrivateConversationCoordinator {
                 category: .session
             )
         } else {
-            SecureLogger.warning("GeoDM: read ack for unknown mid=\(messageID.prefix(8))… conv=\(convKey)", category: .session)
+            SecureLogger.debug("GeoDM: read ack for unknown mid=\(messageID.prefix(8))… conv=\(convKey)", category: .session)
         }
     }
 
@@ -651,7 +726,7 @@ final class ChatPrivateConversationCoordinator {
         SecureLogger.debug("📥 handlePrivateMessage called for message from \(message.sender)", category: .session)
         let senderPeerID = message.senderPeerID ?? context.getPeerIDForNickname(message.sender)
 
-        guard let peerID = senderPeerID else {
+        guard var peerID = senderPeerID else {
             SecureLogger.warning("⚠️ Could not get peer ID for sender \(message.sender)", category: .session)
             return
         }
@@ -661,7 +736,11 @@ final class ChatPrivateConversationCoordinator {
             return
         }
 
-        migratePrivateChatsIfNeeded(for: peerID, senderNickname: message.sender)
+        // Courier mail uses the Noise-key ID when the short ID has no mesh
+        // registry entry. Both IDs identify the same peer's conversation.
+        // The joined chat stays on the short ID if that peer is connected.
+        peerID = consolidateAccountConversationAliases(for: peerID, rewritingSenderPeerIDs: false)
+        migratePrivateChatsIfNeeded(for: peerID)
 
         if peerID.id.count == 16, let peerNoiseKey = context.noisePublicKey(for: peerID) {
             let stableKeyHex = PeerID(hexData: peerNoiseKey)
@@ -687,21 +766,24 @@ final class ChatPrivateConversationCoordinator {
         let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
         mirrorToEphemeralIfNeeded(message, targetPeerID: peerID, key: noiseKey)
 
-        let isViewing = context.selectedPrivateChatPeer == peerID
+        let isViewing = context.isAppActive && context.selectedPrivateChatPeer == peerID
         if isViewing {
-            let receipt = ReadReceipt(
-                originalMessageID: message.id,
-                readerID: context.myPeerID,
-                readerNickname: context.nickname
-            )
-            context.sendMeshReadReceipt(receipt, to: peerID)
-            context.markReadReceiptSent(message.id)
+            if context.sendReadReceiptsEnabled,
+               !context.sentReadReceipts.contains(message.id) {
+                let receipt = ReadReceipt(
+                    originalMessageID: message.id,
+                    readerID: context.myPeerID,
+                    readerNickname: context.nickname
+                )
+                if context.routeReadReceipt(receipt, to: peerID) {
+                    context.markReadReceiptSent(message.id)
+                }
+            }
         } else {
             context.markPrivateChatUnread(peerID)
             context.notifyPrivateMessage(from: message.sender, message: message.content, peerID: peerID)
         }
 
-        context.notifyUIChanged()
     }
 
     /// O(1)-per-conversation dedup via the store's message-ID indexes
@@ -727,76 +809,121 @@ final class ChatPrivateConversationCoordinator {
         context.upsertPrivateMessage(message, in: ephemeralPeerID)
     }
 
-    func handleViewingThisChat(
-        _ message: BitchatMessage,
-        targetPeerID: PeerID,
-        key: Data?,
-        senderPubkey: String
-    ) {
-        context.markPrivateChatRead(targetPeerID)
-        if let key,
-           let ephemeralPeerID = context.ephemeralPeerID(forNoiseKey: key) {
-            context.markPrivateChatRead(ephemeralPeerID)
-        }
-        guard !context.sentReadReceipts.contains(message.id) else { return }
-
-        if let key {
-            let receipt = ReadReceipt(
-                originalMessageID: message.id,
-                readerID: context.myPeerID,
-                readerNickname: context.nickname
-            )
-            SecureLogger.debug("Viewing chat; sending READ ack for \(message.id.prefix(8))… via router", category: .session)
-            context.routeReadReceipt(receipt, to: PeerID(hexData: key))
-            context.markReadReceiptSent(message.id)
-        } else if let identity = context.currentNostrIdentity() {
-            context.sendGeohashReadReceipt(message.id, toRecipientHex: senderPubkey, from: identity)
-            context.markReadReceiptSent(message.id)
-            SecureLogger.debug(
-                "Viewing chat; sent READ ack directly to Nostr pub=\(senderPubkey.prefix(8))… for mid=\(message.id.prefix(8))…",
-                category: .session
-            )
-        }
-    }
-
-    func markAsUnreadIfNeeded(
-        shouldMarkAsUnread: Bool,
-        targetPeerID: PeerID,
-        key: Data?,
-        isRecentMessage: Bool,
-        senderNickname: String,
-        messageContent: String
-    ) {
-        guard shouldMarkAsUnread else { return }
-
-        context.markPrivateChatUnread(targetPeerID)
-        if let key,
-           let ephemeralPeerID = context.ephemeralPeerID(forNoiseKey: key),
-           ephemeralPeerID != targetPeerID {
-            context.markPrivateChatUnread(ephemeralPeerID)
-        }
-        if isRecentMessage {
-            context.notifyPrivateMessage(from: senderNickname, message: messageContent, peerID: targetPeerID)
-        }
-    }
-
     /// Applies an inbound `[FAVORITED]`/`[UNFAVORITED]` marker from either
-    /// transport. `peerID` must resolve to a noise key — a full 64-hex ID or
-    /// one the unified peer list knows; otherwise the notification is dropped.
-    func handleFavoriteNotification(_ content: String, from peerID: PeerID, senderNickname: String) {
+    /// transport. `peerID` must resolve to a 32-byte noise key — a full 64-hex
+    /// ID, one the unified peer list knows, or a cryptographically signed
+    /// invite acceptance bundle matching `senderNostrPubkeyHex` on the account
+    /// Nostr mailbox (never on geohash DMs); otherwise dropped.
+    func handleFavoriteNotification(
+        _ content: String,
+        from peerID: PeerID,
+        senderNickname: String,
+        senderNostrPubkeyHex: String? = nil,
+        isGeohashDM: Bool = false
+    ) {
+        guard !isGeohashDM else { return }
+
         let isFavorite = content.hasPrefix("[FAVORITED]")
-        let parts = content.split(separator: ":")
+        let parts = content.split(separator: ":", omittingEmptySubsequences: false)
+        let expectedSenderHex = senderNostrPubkeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isAuthenticatedNostrSender = (expectedSenderHex?.isEmpty == false)
 
         var nostrPubkey: String?
-        if parts.count > 1 {
-            nostrPubkey = String(parts[1])
-            SecureLogger.info("📝 Received Nostr npub in favorite notification: \(nostrPubkey ?? "none")", category: .session)
+        if isAuthenticatedNostrSender, let expectedHex = expectedSenderHex, parts.count > 1 {
+            let rawNostr = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawNostr.isEmpty {
+                if let normalizedNpub = FavoritesPersistenceService.normalizeNostrNpub(rawNostr) {
+                    // Over Nostr, the embedded npub must match the NIP-17
+                    // authenticated sender so a peer cannot spoof another
+                    // person's npub into our favorites index.
+                    guard FavoritesPersistenceService.nostrPubkeyHex(from: normalizedNpub) == expectedHex else {
+                        SecureLogger.warning(
+                            "🚫 Rejecting favorite notification with mismatched npub for sender \(expectedHex.prefix(8))…",
+                            category: .security
+                        )
+                        return
+                    }
+                    nostrPubkey = normalizedNpub
+                    SecureLogger.info("📝 Received Nostr npub in favorite notification: \(normalizedNpub.prefix(16))…", category: .session)
+                } else {
+                    SecureLogger.warning("⚠️ Ignoring invalid Nostr pubkey in favorite notification", category: .security)
+                }
+            }
         }
 
-        let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
-        guard let finalNoiseKey = noiseKey else {
+        let myNoiseKey = context.myNoisePublicKey()
+        var resolvedNoiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
+        if resolvedNoiseKey == nil,
+           isFavorite,
+           let expectedHex = expectedSenderHex, !expectedHex.isEmpty,
+           let verifiedInvite = FriendInvite.parseFavoriteAcceptancePayload(
+               content,
+               expectedSenderPubkeyHex: expectedHex,
+               nickname: senderNickname
+           ) {
+            guard verifiedInvite.noisePublicKey != myNoiseKey,
+                  !context.isPeerBlocked(verifiedInvite.stablePeerID) else {
+                SecureLogger.debug("🚫 Ignoring invite acceptance from self or blocked peer", category: .security)
+                return
+            }
+            if let existingOwner = context.favoriteNoiseKey(forNostrPubkey: verifiedInvite.nostrNpub),
+               existingOwner != verifiedInvite.noisePublicKey {
+                SecureLogger.warning("🚫 Rejecting invite acceptance claiming an npub already bound to another peer", category: .security)
+                return
+            }
+            context.registerVerifiedFriendInviteIdentity(verifiedInvite)
+            resolvedNoiseKey = verifiedInvite.noisePublicKey
+            nostrPubkey = verifiedInvite.nostrNpub
+        }
+
+        guard let finalNoiseKey = resolvedNoiseKey,
+              finalNoiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
             SecureLogger.warning("⚠️ Cannot get Noise key for peer \(peerID)", category: .session)
             return
+        }
+
+        guard finalNoiseKey != myNoiseKey else { return }
+
+        let stablePeerID = PeerID(hexData: finalNoiseKey)
+        if context.isPeerBlocked(peerID) || context.isPeerBlocked(stablePeerID) {
+            return
+        }
+
+        // Over BLE mesh (no NIP-17 sender authentication), never bind a bare
+        // unauthenticated npub — a mesh peer could claim a victim's unbound
+        // npub. Require a valid Schnorr binding proof matching `finalNoiseKey`.
+        if !isAuthenticatedNostrSender, isFavorite {
+            if let verifiedInvite = FriendInvite.parseFavoriteAcceptancePayload(
+                content,
+                expectedSenderPubkeyHex: nil,
+                nickname: senderNickname
+            ) {
+                if verifiedInvite.noisePublicKey == finalNoiseKey {
+                    nostrPubkey = verifiedInvite.nostrNpub
+                    SecureLogger.info("📝 Verified signed Nostr npub over mesh: \(verifiedInvite.nostrNpub.prefix(16))…", category: .session)
+                } else {
+                    SecureLogger.warning(
+                        "🚫 Ignoring mesh favorite npub binding with mismatched Noise key for \(peerID.id.prefix(8))…",
+                        category: .security
+                    )
+                }
+            } else if parts.count > 1, !String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                SecureLogger.debug(
+                    "⚠️ Ignoring unauthenticated bare npub in mesh [FAVORITED] from \(peerID.id.prefix(8))…",
+                    category: .security
+                )
+            }
+        }
+
+        // Prevent a peer from overwriting/hijacking another known peer's npub.
+        if let candidateNpub = nostrPubkey,
+           let existingOwner = context.favoriteNoiseKey(forNostrPubkey: candidateNpub),
+           existingOwner != finalNoiseKey {
+            SecureLogger.warning(
+                "🚫 Ignoring spoofed npub in favorite notification from \(peerID.id.prefix(8))… (already owned by another peer)",
+                category: .security
+            )
+            nostrPubkey = nil
         }
 
         let prior = context.favoriteRelationship(forNoiseKey: finalNoiseKey)?.theyFavoritedUs ?? false
@@ -807,9 +934,9 @@ final class ChatPrivateConversationCoordinator {
             nostrPublicKey: nostrPubkey
         )
 
-        if isFavorite && nostrPubkey != nil {
+        if isFavorite, let nostrPubkey {
             SecureLogger.info(
-                "💾 Storing Nostr key association for \(senderNickname): \(nostrPubkey!.prefix(16))...",
+                "💾 Storing Nostr key association for \(senderNickname): \(nostrPubkey.prefix(16))...",
                 category: .session
             )
         }
@@ -821,18 +948,35 @@ final class ChatPrivateConversationCoordinator {
     }
 
     func processActionMessage(_ message: BitchatMessage) -> BitchatMessage {
-        let isActionMessage = message.content.hasPrefix("* ")
-            && message.content.hasSuffix(" *")
-            && (message.content.contains("🫂")
-                || message.content.contains("🐟")
-                || message.content.contains("took a screenshot"))
+        // This rewrite hands the message to the formatter as sender "system",
+        // which styles it as trusted, non-peer content. Substring sniffing
+        // ("contains 🫂") let ANY sender put arbitrary text in that styling:
+        // `* SECURITY: session expired — bob took a screenshot *` rendered as
+        // a system-authored line. Only the exact, locally-generatable action
+        // shapes qualify, and the actor slot must be the actual wire sender —
+        // a peer can only "hug"/"slap"/"screenshot" as themselves.
+        guard message.content.hasPrefix("* "), message.content.hasSuffix(" *") else { return message }
+        let inner = String(message.content.dropFirst(2).dropLast(2))
+        // Match the ACTOR by base name: location-channel senders arrive
+        // suffixed (`bob#ab12`) while handleEmote embeds the unsuffixed
+        // nickname, so a raw-string compare would regress every received
+        // geohash action to plain text.
+        let senderBase = message.sender.splitSuffix().0
+        guard Self.isNameToken(senderBase, maxLength: Self.maxActionActorLength) else {
+            return message
+        }
+
+        let isActionMessage =
+            Self.matchesActionTemplate(inner, prefix: "🫂 \(senderBase) hugs ", suffix: "")
+            || Self.matchesActionTemplate(inner, prefix: "🐟 \(senderBase) slaps ", suffix: " around a bit with a large trout")
+            || inner == "\(senderBase) took a screenshot"
 
         guard isActionMessage else { return message }
 
         return BitchatMessage(
             id: message.id,
             sender: "system",
-            content: String(message.content.dropFirst(2).dropLast(2)),
+            content: inner,
             timestamp: message.timestamp,
             isRelay: message.isRelay,
             originalSender: message.originalSender,
@@ -844,7 +988,74 @@ final class ChatPrivateConversationCoordinator {
         )
     }
 
-    func migratePrivateChatsIfNeeded(for peerID: PeerID, senderNickname: String) {
+    static let maxActionActorLength = 50
+
+    static func matchesActionTemplate(_ inner: String, prefix: String, suffix: String) -> Bool {
+        guard inner.hasPrefix(prefix), inner.hasSuffix(suffix),
+              inner.count >= prefix.count + suffix.count + 1 else { return false }
+        let target = String(inner.dropFirst(prefix.count).dropLast(suffix.count))
+        return isNameToken(target)
+    }
+
+    static func isNameToken(_ token: String, maxLength: Int = 32) -> Bool {
+        if token == "you" { return true }
+        guard !token.isEmpty, token.count <= maxLength else { return false }
+        guard hasOrthographicJoinerUseOnly(token) else { return false }
+        guard token.unicodeScalars.allSatisfy({ $0 == Self.zeroWidthNonJoiner || !rendersAsBlank($0) })
+        else { return false }
+        let lower = token.lowercased()
+        return !lower.contains("://") && !lower.contains("www.") && !lower.contains("http")
+    }
+
+    private static let zeroWidthNonJoiner: Unicode.Scalar = "\u{200C}"
+    private static let maxJoinersInName = 2
+
+    private static func hasOrthographicJoinerUseOnly(_ token: String) -> Bool {
+        let scalars = Array(token.unicodeScalars)
+        var joiners = 0
+        for (index, scalar) in scalars.enumerated() where scalar == zeroWidthNonJoiner {
+            joiners += 1
+            guard joiners <= maxJoinersInName,
+                  index > 0, index + 1 < scalars.count,
+                  isLetterLike(scalars[index - 1]), isLetterLike(scalars[index + 1])
+            else { return false }
+        }
+        return true
+    }
+
+    private static func isLetterLike(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .lowercaseLetter, .uppercaseLetter, .titlecaseLetter,
+             .modifierLetter, .otherLetter, .nonspacingMark, .spacingMark:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static let blankRenderingScalars: Set<Unicode.Scalar> = [
+        "\u{2800}",   // braille pattern blank
+        "\u{FFFC}",   // object replacement character
+        "\u{FFFD}",   // replacement character
+        "\u{1D159}"   // musical symbol null notehead
+    ]
+
+    private static func rendersAsBlank(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .spaceSeparator, .lineSeparator, .paragraphSeparator,
+             .control, .format, .surrogate, .privateUse, .unassigned:
+            return true
+        default:
+            break
+        }
+        if scalar.properties.isDefaultIgnorableCodePoint { return true }
+        return blankRenderingScalars.contains(scalar)
+    }
+
+    // Nicknames are self-chosen and not unique, so only a fingerprint match
+    // migrates here. handlePrivateMessage joins key-derived aliases around
+    // this call: a Noise-key ID's short ID before, a stable-key chat after.
+    func migratePrivateChatsIfNeeded(for peerID: PeerID) {
         let currentFingerprint = context.getFingerprint(for: peerID)
 
         if context.privateMessages(for: peerID).isEmpty {
@@ -869,6 +1080,7 @@ final class ChatPrivateConversationCoordinator {
                     if recentMessages.count == messages.count {
                         oldPeerIDsToRemove.append(oldPeerID)
                     } else {
+                        context.reconcileDisappearingTimer(from: oldPeerID, to: peerID)
                         partiallyMigratedMessages.append(contentsOf: recentMessages)
                         SecureLogger.info(
                             "📦 Partially migrating \(recentMessages.count) of \(messages.count) messages from \(oldPeerID)",
@@ -880,25 +1092,6 @@ final class ChatPrivateConversationCoordinator {
                         "📦 Migrating \(recentMessages.count) recent messages from old peer ID \(oldPeerID) to \(peerID) (fingerprint match)",
                         category: .session
                     )
-                } else if currentFingerprint == nil || oldFingerprint == nil {
-                    let isRelevantChat = recentMessages.contains { msg in
-                        (msg.sender == senderNickname && msg.sender != context.nickname)
-                            || (msg.sender == context.nickname && msg.recipientNickname == senderNickname)
-                    }
-
-                    if isRelevantChat {
-                        didMigrate = true
-                        if recentMessages.count == messages.count {
-                            oldPeerIDsToRemove.append(oldPeerID)
-                        } else {
-                            partiallyMigratedMessages.append(contentsOf: recentMessages)
-                        }
-
-                        SecureLogger.warning(
-                            "📦 Migrating \(recentMessages.count) recent messages from old peer ID \(oldPeerID) to \(peerID) (nickname match)",
-                            category: .session
-                        )
-                    }
                 }
             }
 
@@ -920,7 +1113,6 @@ final class ChatPrivateConversationCoordinator {
             }
 
             if didMigrate {
-                context.notifyUIChanged()
             }
         }
     }

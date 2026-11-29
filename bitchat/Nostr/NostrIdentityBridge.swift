@@ -1,17 +1,29 @@
 import BitFoundation
+import BitLogger
 import Foundation
 import CryptoKit
 
 /// Bridge between Noise and Nostr identities
 final class NostrIdentityBridge {
+    static let shared = NostrIdentityBridge()
+
     private let keychainService = "chat.bitchat.nostr"
     private let currentIdentityKey = "nostr-current-identity"
     private let deviceSeedKey = "nostr-device-seed"
     // In-memory cache to avoid transient keychain access issues
+    private var currentIdentityCache: NostrIdentity?
     private var deviceSeedCache: Data?
     // Cache derived identities to avoid repeated crypto during view rendering
     private var derivedIdentityCache: [String: NostrIdentity] = [:]
+    // Incremented on every cache clear/panic wipe so a concurrent cold-start
+    // Keychain load or HMAC derivation that started before a wipe can never
+    // repopulate the shared cache with pre-wipe private keys.
+    private var cacheGeneration: UInt64 = 0
     private let cacheLock = NSLock()
+    // Serializes cold-start Keychain read/create so two concurrent callers
+    // hitting `.itemNotFound` cannot generate and persist divergent identities
+    // or seeds. Lock ordering: always acquire `keyCreationLock` before `cacheLock`.
+    private let keyCreationLock = NSLock()
 
     private let keychain: KeychainManagerProtocol
 
@@ -21,68 +33,161 @@ final class NostrIdentityBridge {
     
     /// Get or create the current Nostr identity
     func getCurrentNostrIdentity() throws -> NostrIdentity? {
-        // Check if we already have a Nostr identity
-        if let existingData = keychain.load(key: currentIdentityKey, service: keychainService),
-           let identity = try? JSONDecoder().decode(NostrIdentity.self, from: existingData) {
-            return identity
+        cacheLock.lock()
+        if let cached = currentIdentityCache {
+            cacheLock.unlock()
+            return cached
         }
-        
+        cacheLock.unlock()
+
+        keyCreationLock.lock()
+        defer { keyCreationLock.unlock() }
+
+        cacheLock.lock()
+        if let cached = currentIdentityCache {
+            cacheLock.unlock()
+            return cached
+        }
+        let generation = cacheGeneration
+        cacheLock.unlock()
+
+        // Distinguish missing vs transiently unavailable Keychain so a locked-device
+        // read neither overwrites an existing identity nor caches a throwaway key.
+        switch keychain.loadWithResult(key: currentIdentityKey, service: keychainService) {
+        case .success(let existingData):
+            if let identity = try? JSONDecoder().decode(NostrIdentity.self, from: existingData) {
+                cacheLock.lock()
+                if cacheGeneration == generation {
+                    currentIdentityCache = identity
+                }
+                cacheLock.unlock()
+                return identity
+            }
+        case .itemNotFound:
+            break
+        case .deviceLocked, .accessDenied, .authenticationFailed, .otherError:
+            SecureLogger.warning(
+                "Nostr identity unavailable from keychain; refusing to overwrite",
+                category: .security
+            )
+            return nil
+        }
+
         // Generate new Nostr identity
         let nostrIdentity = try NostrIdentity.generate()
-        
-        // Store it
+
+        // Store it and confirm retention before caching, since save is void-returning
         let data = try JSONEncoder().encode(nostrIdentity)
         keychain.save(key: currentIdentityKey, data: data, service: keychainService, accessible: nil)
-        
+
+        if case .success(let stored) = keychain.loadWithResult(key: currentIdentityKey, service: keychainService),
+           stored == data {
+            cacheLock.lock()
+            if cacheGeneration == generation {
+                currentIdentityCache = nostrIdentity
+            }
+            cacheLock.unlock()
+        }
+
         return nostrIdentity
     }
     
-    /// Get Nostr public key associated with a Noise public key
-    func getNostrPublicKey(for noisePublicKey: Data) -> String? {
-        let key = "nostr-noise-\(noisePublicKey.base64EncodedString())"
-        guard let data = keychain.load(key: key, service: keychainService),
-              let pubkey = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        return pubkey
-    }
-    
-    /// Clear all Nostr identity associations and current identity
-    func clearAllAssociations() {
-        // Must go through the injected keychain, not raw SecItem calls:
-        // under test that keychain is in-memory, and a direct delete here
-        // would wipe the developer's real Nostr identity on every test run.
-        keychain.deleteAll(service: keychainService)
-
-        deviceSeedCache = nil
-        // Also drop the in-memory derived per-geohash identities. These hold the
-        // actual secp256k1 private keys; if left cached, post-panic geohash
-        // messages would still be signed with pre-panic keys (linkable across the
-        // wipe) until the app is force-quit.
+    /// Drop in-memory private key caches without touching Keychain.
+    /// Used by shadow service bridges during panic wipe so post-panic events
+    /// cannot keep signing with pre-panic keys cached in memory.
+    func clearInMemoryCaches() {
         cacheLock.lock()
+        cacheGeneration &+= 1
+        currentIdentityCache = nil
+        deviceSeedCache = nil
         derivedIdentityCache.removeAll()
         cacheLock.unlock()
     }
 
+    /// Clear all Nostr identity associations and current identity
+    func clearAllAssociations() {
+        // Bump generation and drop in-memory keys before and after deleting
+        // Keychain items so concurrent callers spanning the wipe cannot
+        // repopulate the cache with pre-wipe private keys.
+        clearInMemoryCaches()
+        // Must go through the injected keychain, not raw SecItem calls:
+        // under test that keychain is in-memory, and a direct delete here
+        // would wipe the developer's real Nostr identity on every test run.
+        keychain.deleteAll(service: keychainService)
+        clearInMemoryCaches()
+    }
+
     // MARK: - Per-Geohash Identities (Location Channels)
 
-    /// Returns a stable device seed used to derive unlinkable per-geohash identities.
-    /// Stored only on device keychain.
-    private func getOrCreateDeviceSeed() -> Data {
-        if let cached = deviceSeedCache { return cached }
-        if let existing = keychain.load(key: deviceSeedKey, service: keychainService) {
-            // Migrate to AfterFirstUnlockThisDeviceOnly for stability during lock
-            keychain.save(key: deviceSeedKey, data: existing, service: keychainService, accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
-            deviceSeedCache = existing
-            return existing
+    /// Returns a stable device seed used to derive unlinkable per-geohash identities,
+    /// along with whether the seed is durably backed by Keychain and safe to cache.
+    private func getOrCreateDeviceSeed() throws -> (seed: Data, durable: Bool, generation: UInt64) {
+        cacheLock.lock()
+        if let cached = deviceSeedCache {
+            let generation = cacheGeneration
+            cacheLock.unlock()
+            return (cached, true, generation)
         }
+        cacheLock.unlock()
+
+        keyCreationLock.lock()
+        defer { keyCreationLock.unlock() }
+
+        cacheLock.lock()
+        if let cached = deviceSeedCache {
+            let generation = cacheGeneration
+            cacheLock.unlock()
+            return (cached, true, generation)
+        }
+        let generation = cacheGeneration
+        cacheLock.unlock()
+
+        switch keychain.loadWithResult(key: deviceSeedKey, service: keychainService) {
+        case .success(let existing):
+            cacheLock.lock()
+            let currentGen = cacheGeneration
+            if currentGen == generation {
+                deviceSeedCache = existing
+            }
+            cacheLock.unlock()
+            return (existing, currentGen == generation, generation)
+        case .itemNotFound:
+            break
+        case .deviceLocked, .accessDenied, .authenticationFailed, .otherError:
+            // Fail closed rather than overwriting the stored seed or deriving
+            // a throwaway geohash identity while Keychain is transiently locked.
+            SecureLogger.warning(
+                "Nostr device seed unavailable from keychain; refusing to overwrite",
+                category: .security
+            )
+            throw NSError(
+                domain: "NostrIdentity",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "Keychain unavailable for device seed"]
+            )
+        }
+
         // CryptoKit key generation cannot fail, unlike SecRandomCopyBytes —
         // a discarded failure here would persist an all-zero identity seed.
         let seed = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
         // Ensure availability after first unlock to prevent unintended rotation when locked
         keychain.save(key: deviceSeedKey, data: seed, service: keychainService, accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
-        deviceSeedCache = seed
-        return seed
+        let persisted: Bool
+        if case .success(let stored) = keychain.loadWithResult(key: deviceSeedKey, service: keychainService),
+           stored == seed {
+            cacheLock.lock()
+            let currentGen = cacheGeneration
+            if currentGen == generation {
+                deviceSeedCache = seed
+                persisted = true
+            } else {
+                persisted = false
+            }
+            cacheLock.unlock()
+        } else {
+            persisted = false
+        }
+        return (seed, persisted, generation)
     }
 
     /// Derive a deterministic, unlinkable Nostr identity for a mesh-bridge
@@ -104,7 +209,7 @@ final class NostrIdentityBridge {
         }
         cacheLock.unlock()
 
-        let seed = getOrCreateDeviceSeed()
+        let (seed, durable, generation) = try getOrCreateDeviceSeed()
         guard let msg = geohash.data(using: .utf8) else {
             throw NSError(domain: "NostrIdentity", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid geohash string"])
         }
@@ -123,10 +228,13 @@ final class NostrIdentityBridge {
         for i in 0..<10 {
             let keyData = candidateKey(iteration: UInt32(i))
             if let identity = try? NostrIdentity(privateKeyData: keyData) {
-                // Cache the result
-                cacheLock.lock()
-                derivedIdentityCache[geohash] = identity
-                cacheLock.unlock()
+                if durable {
+                    cacheLock.lock()
+                    if cacheGeneration == generation {
+                        derivedIdentityCache[geohash] = identity
+                    }
+                    cacheLock.unlock()
+                }
                 return identity
             }
         }
@@ -134,10 +242,13 @@ final class NostrIdentityBridge {
         let fallback = (seed + msg).sha256Hash()
         let identity = try NostrIdentity(privateKeyData: fallback)
 
-        // Cache the result
-        cacheLock.lock()
-        derivedIdentityCache[geohash] = identity
-        cacheLock.unlock()
+        if durable {
+            cacheLock.lock()
+            if cacheGeneration == generation {
+                derivedIdentityCache[geohash] = identity
+            }
+            cacheLock.unlock()
+        }
 
         return identity
     }

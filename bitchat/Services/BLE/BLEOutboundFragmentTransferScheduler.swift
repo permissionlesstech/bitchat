@@ -9,6 +9,11 @@ struct BLEOutboundFragmentTransferRequest {
     let transferId: String?
     let requireDirectPeerLink: Bool
     let requireNoiseAuthenticatedPeerLink: Bool
+    let resolvedTransferId: String?
+    /// Content identity independent of the caller-chosen transfer ID: the
+    /// same file resent through another path (gossip-sync replay, retry)
+    /// arrives with a different explicit transferId but identical payload.
+    let contentKey: String?
 
     init(
         packet: BitchatPacket,
@@ -26,35 +31,11 @@ struct BLEOutboundFragmentTransferRequest {
         self.transferId = transferId
         self.requireDirectPeerLink = requireDirectPeerLink
         self.requireNoiseAuthenticatedPeerLink = requireNoiseAuthenticatedPeerLink
-    }
-
-    var resolvedTransferId: String? {
-        if let transferId { return transferId }
-        guard packet.type == MessageType.fileTransfer.rawValue else { return nil }
-        return packet.payload.sha256Hex()
-    }
-
-    /// Content identity independent of the caller-chosen transfer ID: the
-    /// same file resent through another path (gossip-sync replay, retry)
-    /// arrives with a different explicit transferId but identical payload.
-    var contentKey: String? {
-        guard packet.type == MessageType.fileTransfer.rawValue else { return nil }
-        return packet.payload.sha256Hex()
-    }
-}
-
-/// Transactional admission for strict fragment trains. Durable callers may
-/// commit only when every fragment was accepted; the first rejection stops
-/// the train and reports failure so the original remains retryable.
-enum BLEStrictFragmentAdmission {
-    static func admitAll<Fragment>(
-        _ fragments: [Fragment],
-        accepting: (Fragment) -> Bool
-    ) -> Bool {
-        for fragment in fragments where !accepting(fragment) {
-            return false
-        }
-        return true
+        let payloadHash: String? = packet.type == MessageType.fileTransfer.rawValue
+            ? packet.payload.sha256Hex()
+            : nil
+        self.contentKey = payloadHash
+        self.resolvedTransferId = transferId ?? payloadHash
     }
 }
 
@@ -97,6 +78,7 @@ struct BLEOutboundFragmentTransferScheduler {
         var workItems: [DispatchWorkItem]
         var contentKey: String?
         var directedPeer: PeerID?
+        var scanPauseToken: UUID? = nil
     }
 
     private var activeTransfers: [String: ActiveTransferState] = [:]
@@ -182,14 +164,20 @@ struct BLEOutboundFragmentTransferScheduler {
     mutating func activateReservedTransfer(
         id transferId: String,
         totalFragments: Int,
-        workItems: [DispatchWorkItem]
+        workItems: [DispatchWorkItem],
+        scanPauseToken: UUID? = nil
     ) -> Bool {
         guard var state = activeTransfers[transferId] else { return false }
         state.totalFragments = totalFragments
         state.sentFragments = 0
         state.workItems = workItems
+        state.scanPauseToken = scanPauseToken
         activeTransfers[transferId] = state
         return true
+    }
+
+    func scanPauseToken(for transferId: String) -> UUID? {
+        activeTransfers[transferId]?.scanPauseToken
     }
 
     mutating func updateWorkItems(_ workItems: [DispatchWorkItem], for transferId: String) -> Bool {

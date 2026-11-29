@@ -131,6 +131,47 @@ struct NostrTransportTests {
         #expect(undeliverable)
     }
 
+    @Test("Relay connectivity transition updates prompt delivery synchronously before callback")
+    @MainActor
+    func relayConnectivityChangeUpdatesPromptDeliveryBeforeCallback() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((1..<33).map(UInt8.init))
+        let peerID = PeerID(hexData: noiseKey)
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "Alice"
+        )
+        let connectivity = CurrentValueSubject<Bool, Never>(false)
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: makeDependencies(
+                loadFavorites: { [noiseKey: relationship] },
+                relayConnectivity: { connectivity.eraseToAnyPublisher() }
+            )
+        )
+
+        var observedPromptStateInCallback: [Bool] = []
+        transport.onRelayConnectivityChanged = { connected in
+            // By the time the callback runs, canDeliverPromptly must already
+            // match the new relay state (no async barrier race).
+            observedPromptStateInCallback.append(transport.canDeliverPromptly(to: peerID) == connected)
+        }
+
+        connectivity.send(true)
+        #expect(transport.canDeliverPromptly(to: peerID) == true)
+        let callbackFired = await TestHelpers.waitUntil(
+            { observedPromptStateInCallback.count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(callbackFired)
+        #expect(observedPromptStateInCallback == [true])
+    }
+
     @Test("Private message resolves short peer ID and emits decryptable packet")
     @MainActor
     func sendPrivateMessageResolvesShortPeerID() async throws {
@@ -218,6 +259,62 @@ struct NostrTransportTests {
         let privateMessage = try decodePrivateMessage(from: result.payload)
 
         #expect(privateMessage.content == "[FAVORITED]:\(sender.npub)")
+    }
+
+    @Test("Non-mutual favorite is not DM-reachable but can send favorite notifications")
+    @MainActor
+    func nonMutualFavoriteReachabilityAndUnfavoriteSnapshot() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((100..<132).map(UInt8.init))
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let notificationCenter = NotificationCenter()
+        var favorites: [Data: FavoriteRelationship] = [
+            noiseKey: FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: recipient.npub,
+                peerNickname: "OneSided",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(timeIntervalSince1970: 1),
+                lastUpdated: Date(timeIntervalSince1970: 2)
+            )
+        ]
+        let probe = NostrTransportProbe()
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: makeDependencies(
+                notificationCenter: notificationCenter,
+                loadFavorites: { favorites },
+                favoriteStatusForNoiseKey: { favorites[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                sendEvent: probe.record(event:)
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+
+        // One-sided favorite is NOT DM-reachable, but CAN receive [UNFAVORITED].
+        #expect(!transport.isPeerReachable(fullPeerID))
+        #expect(transport.canSendFavoriteNotification(to: fullPeerID))
+
+        // Send [UNFAVORITED] and immediately delete the favorite entry on the
+        // very next line: the captured npub snapshot must still deliver it.
+        transport.sendFavoriteNotification(to: fullPeerID, isFavorite: false)
+        favorites.removeAll()
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+
+        // Reachability & notification cache updated synchronously on MainActor.
+        #expect(!transport.canSendFavoriteNotification(to: fullPeerID))
+
+        let didSend = await TestHelpers.waitUntil({ probe.sentEvents.count == 1 }, timeout: TestConstants.settleTimeout)
+        #expect(didSend)
+        let result = try decodeEmbeddedPayload(from: probe.sentEvents[0], recipient: recipient)
+        let privateMessage = try decodePrivateMessage(from: result.payload)
+        #expect(privateMessage.content == "[UNFAVORITED]:\(sender.npub)")
     }
 
     @Test("Delivery ACK encodes delivered payload type")
@@ -401,7 +498,7 @@ struct NostrTransportTests {
         transport.sendReadReceipt(first, to: fullPeerID)
         transport.sendReadReceipt(second, to: fullPeerID)
 
-        let readReceiptTimeout: TimeInterval = 5.0
+        let readReceiptTimeout = TestConstants.settleTimeout
         let sentFirst = await TestHelpers.waitUntil({ probe.sentEvents.count >= 1 }, timeout: readReceiptTimeout)
         try #require(sentFirst, "Expected first queued read receipt event")
         let scheduledThrottle = await TestHelpers.waitUntil({ probe.scheduledActionCount == 1 }, timeout: readReceiptTimeout)

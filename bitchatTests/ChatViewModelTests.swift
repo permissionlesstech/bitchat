@@ -19,7 +19,8 @@ private func makeTestableViewModel(
     keychain injectedKeychain: MockKeychain? = nil,
     panicMediaWipe: (() throws -> Void)? = nil,
     panicRecoveryOperations: PanicRecoveryOperations? = nil,
-    panicNetworkLifecycle: PanicNetworkLifecycle = .noop
+    panicNetworkLifecycle: PanicNetworkLifecycle = .noop,
+    locationManager: LocationChannelManager = .shared
 ) -> (viewModel: ChatViewModel, transport: MockTransport) {
     let keychain = injectedKeychain ?? MockKeychain()
     let keychainHelper = MockKeychainHelper()
@@ -32,6 +33,7 @@ private func makeTestableViewModel(
         idBridge: idBridge,
         identityManager: identityManager,
         transport: transport,
+        locationManager: locationManager,
         panicMediaWipe: panicMediaWipe,
         panicRecoveryOperations: panicRecoveryOperations,
         panicNetworkLifecycle: panicNetworkLifecycle
@@ -48,8 +50,7 @@ struct ChatViewModelInitializationTests {
     func initialization_setsDelegate() async {
         let (viewModel, transport) = makeTestableViewModel()
 
-        // The viewModel should set itself as the transport delegate
-        #expect(transport.delegate === viewModel)
+        // The viewModel should set itself as the transport event delegate
         #expect(transport.eventDelegate === viewModel)
     }
 
@@ -490,7 +491,6 @@ struct ChatViewModelReceivingTests {
 
         // Message may or may not appear due to rate limiting/pipeline batching
         // The important thing is no crash and delegate was called
-        #expect(transport.delegate === viewModel)
         #expect(transport.eventDelegate === viewModel)
     }
 
@@ -528,12 +528,12 @@ struct ChatViewModelNoisePayloadTests {
         #expect(payload != nil)
         guard let payload else { return }
 
-        viewModel.didReceiveNoisePayload(
-            from: peerID,
+        viewModel.didReceiveTransportEvent(.noisePayloadReceived(
+            peerID: peerID,
             type: .privateMessage,
             payload: payload,
             timestamp: Date()
-        )
+        ))
 
         let stored = await TestHelpers.waitUntil({
             viewModel.privateChats[peerID]?.contains(where: { $0.id == "pm-noise-1" && $0.content == "Secret hello" }) == true
@@ -568,12 +568,12 @@ struct ChatViewModelNoisePayloadTests {
         )
         viewModel.seedPrivateChat([message], for: peerID)
 
-        viewModel.didReceiveNoisePayload(
-            from: peerID,
+        viewModel.didReceiveTransportEvent(.noisePayloadReceived(
+            peerID: peerID,
             type: .delivered,
             payload: Data("pm-delivered-1".utf8),
             timestamp: Date()
-        )
+        ))
 
         let delivered = await TestHelpers.waitUntil({
             guard let status = viewModel.privateChats[peerID]?.first?.deliveryStatus else { return false }
@@ -606,12 +606,12 @@ struct ChatViewModelNoisePayloadTests {
         )
         viewModel.seedPrivateChat([message], for: peerID)
 
-        viewModel.didReceiveNoisePayload(
-            from: peerID,
+        viewModel.didReceiveTransportEvent(.noisePayloadReceived(
+            peerID: peerID,
             type: .readReceipt,
             payload: Data("pm-read-before-name".utf8),
             timestamp: Date()
-        )
+        ))
 
         let privateChatUpdated = await TestHelpers.waitUntil({
             guard let status = viewModel.privateChats[peerID]?.first?.deliveryStatus else { return false }
@@ -690,6 +690,38 @@ struct ChatViewModelFormattingTests {
         let header = viewModel.formatMessageHeader(message, colorScheme: .dark)
 
         #expect(String(header.characters) == "<@Alice#a1b2> ")
+    }
+
+    @Test @MainActor
+    func formatMessageHeader_isCachedApartFromTheFullText() async {
+        let (viewModel, _) = makeTestableViewModel()
+        let message = BitchatMessage(
+            id: "fmt-3",
+            sender: "Alice#a1b2",
+            content: "hello",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "00000000000000b3")
+        )
+
+        // The full text is cached first under the same scheme, theme and
+        // sender flags; the header lookup must not pick it up.
+        let fullText = viewModel.formatMessageAsText(message, colorScheme: .dark, theme: .matrix)
+        let header = viewModel.formatMessageHeader(message, colorScheme: .dark, theme: .matrix)
+
+        #expect(String(header.characters) == "<@Alice#a1b2> ")
+        #expect(String(fullText.characters).hasPrefix("<@Alice#a1b2> hello"))
+        let senderColor = viewModel.colorForPeer(id: PeerID(str: "00000000000000b3"), isDark: true)
+        #expect(
+            message.getCachedFormattedText(
+                isDark: true,
+                isSelf: false,
+                variant: ChatMessageFormatter.headerCacheNamespace + "|\(senderColor.hashValue)"
+            ) == header
+        )
+        // Later lookups are answered from each one's own cache entry.
+        #expect(viewModel.formatMessageHeader(message, colorScheme: .dark, theme: .matrix) == header)
+        #expect(viewModel.formatMessageAsText(message, colorScheme: .dark, theme: .matrix) == fullText)
     }
 }
 
@@ -885,8 +917,6 @@ struct ChatViewModelPeerTests {
 
         viewModel.didReceiveTransportEvent(.peerConnected(peerID))
 
-        #expect(viewModel.isConnected)
-
         viewModel.didReceiveTransportEvent(.peerDisconnected(peerID))
 
         #expect(!viewModel.sentReadReceipts.contains(incoming.id))
@@ -933,11 +963,6 @@ struct ChatViewModelPeerTests {
         viewModel.didReceiveTransportEvent(.bluetoothStateUpdated(.poweredOff))
         #expect(viewModel.bluetoothState == .poweredOff)
         #expect(viewModel.showBluetoothAlert)
-
-        // Snapshot events belong to TransportPeerEventsDelegate and are
-        // intentionally ignored at this typed sink.
-        viewModel.didReceiveTransportEvent(.peerSnapshotsUpdated([]))
-        #expect(viewModel.bluetoothState == .poweredOff)
     }
 
     @Test @MainActor
@@ -980,7 +1005,7 @@ struct ChatViewModelPeerTests {
         let stalePeer = PeerID(str: "00000000000000a2")
         viewModel.markPrivateChatUnread(stalePeer)
 
-        viewModel.didUpdatePeerList([])
+        viewModel.didReceiveTransportEvent(.peerListUpdated([]))
 
         let cleaned = await TestHelpers.waitUntil({
             !viewModel.unreadPrivateMessages.contains(stalePeer)
@@ -1008,7 +1033,7 @@ struct ChatViewModelPeerTests {
         viewModel.seedPrivateChat([message], for: stablePeer)
         viewModel.markPrivateChatUnread(stablePeer)
 
-        viewModel.didUpdatePeerList([])
+        viewModel.didReceiveTransportEvent(.peerListUpdated([]))
         try? await Task.sleep(nanoseconds: 100_000_000)
 
         #expect(viewModel.unreadPrivateMessages.contains(stablePeer))
@@ -1067,6 +1092,275 @@ struct ChatViewModelPrivateChatTests {
         // The message routing depends on connection state and other factors
         // At minimum, it should not crash
         #expect(Bool(true)) // If we get here without crash, the test passes
+    }
+
+    @Test @MainActor
+    func startPrivateChat_sendsSingleReadReceiptForNamesakeAndNeverDuplicatesAcrossRestarts() async throws {
+        // Integration regression:
+        // 1. Opening a chat must emit exactly ONE read receipt (no duplicate from PrivateChatManager).
+        // 2. A namesake's delivered incoming message still gets a READ receipt; own messages do not.
+        // 3. Sent read receipts are sealed in EncryptedHistoryStore, never written in plaintext
+        //    to UserDefaults, and reopening a restored chat sends ZERO duplicate receipts.
+        let suiteName = "read-receipt-integration-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Seed legacy plaintext key to verify one-time scrub on startup.
+        defaults.set(try JSONEncoder().encode(["legacy-msg"]), forKey: "sentReadReceipts")
+
+        let historyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rr-history-\(UUID().uuidString).sealed")
+        defer { try? FileManager.default.removeItem(at: historyURL) }
+
+        let keychain = MockKeychain()
+        let historyStore = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: historyURL,
+            persistenceEnabledProvider: { true }
+        )
+        let transport = MockTransport()
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: transport,
+            readReceiptsDefaults: defaults,
+            encryptedHistoryStore: historyStore
+        )
+
+        // Legacy plaintext key must be scrubbed on startup.
+        #expect(defaults.object(forKey: "sentReadReceipts") == nil)
+        #expect(viewModel.hasSentReadReceipt("legacy-msg"))
+
+        viewModel.nickname = "alice"
+        let peerID = PeerID(str: "0011223344556677")
+        transport.connectedPeers.insert(peerID)
+        transport.reachablePeers.insert(peerID)
+
+        viewModel.seedPrivateChat([
+            BitchatMessage(
+                id: "namesake-delivered",
+                sender: "alice",
+                content: "[image] theirs.jpg",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "alice",
+                senderPeerID: peerID,
+                deliveryStatus: .delivered(to: "alice", at: Date())
+            ),
+            BitchatMessage(
+                id: "mine-before-rename",
+                sender: "al",
+                content: "hi",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "bob",
+                senderPeerID: transport.myPeerID,
+                deliveryStatus: .read(by: "bob", at: Date())
+            )
+        ], for: peerID)
+
+        viewModel.startPrivateChat(with: peerID)
+        await Task.yield()
+
+        // Single owner: exactly one READ receipt for the namesake's incoming message,
+        // none for our own message, and own message ID never pollutes sentReadReceipts.
+        #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["namesake-delivered"])
+        #expect(viewModel.hasSentReadReceipt("namesake-delivered"))
+        #expect(!viewModel.hasSentReadReceipt("mine-before-rename"))
+
+        // Flush encrypted history and confirm UserDefaults remains completely free of plaintext IDs.
+        viewModel.flushPersistedPrivateHistorySynchronously()
+        #expect(defaults.object(forKey: "sentReadReceipts") == nil)
+
+        // Simulate app relaunch with the same encrypted history file: restored chat
+        // must remember sentReadReceipts and send ZERO duplicate receipts when reopened.
+        let transport2 = MockTransport()
+        transport2.connectedPeers.insert(peerID)
+        transport2.reachablePeers.insert(peerID)
+        let historyStore2 = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: historyURL,
+            persistenceEnabledProvider: { true }
+        )
+        let viewModel2 = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: transport2,
+            readReceiptsDefaults: defaults,
+            encryptedHistoryStore: historyStore2
+        )
+        #expect(viewModel2.hasSentReadReceipt("namesake-delivered"))
+        viewModel2.startPrivateChat(with: peerID)
+        await Task.yield()
+        #expect(transport2.sentReadReceipts.isEmpty)
+    }
+
+    @Test @MainActor
+    func stealthMode_disablesReadReceiptsAndNeverPersistsToDisk() async throws {
+        let suiteName = "read-receipt-stealth-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+        defaults.set(try JSONEncoder().encode(["stale-plaintext"]), forKey: "sentReadReceipts")
+
+        let transport = MockTransport()
+        let peerID = PeerID(str: "0011223344556688")
+        transport.connectedPeers.insert(peerID)
+        transport.reachablePeers.insert(peerID)
+
+        let keychain = MockKeychain()
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: transport,
+            readReceiptsDefaults: defaults
+        )
+
+        // Stealth mode scrubs legacy plaintext key and does NOT load it.
+        #expect(defaults.object(forKey: "sentReadReceipts") == nil)
+        #expect(!viewModel.hasSentReadReceipt("stale-plaintext"))
+        #expect(!viewModel.sendReadReceiptsEnabled)
+
+        viewModel.seedPrivateChat([
+            BitchatMessage(
+                id: "stealth-in-1",
+                sender: "Alice",
+                content: "secret",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "me",
+                senderPeerID: peerID
+            )
+        ], for: peerID)
+        viewModel.markPrivateChatUnread(peerID)
+
+        viewModel.startPrivateChat(with: peerID)
+        await Task.yield()
+
+        // Unread clears locally, but no wire read receipt is emitted and nothing hits UserDefaults.
+        #expect(!viewModel.unreadPrivateMessages.contains(peerID))
+        #expect(transport.sentReadReceipts.isEmpty)
+        #expect(defaults.object(forKey: "sentReadReceipts") == nil)
+    }
+
+    @Test @MainActor
+    func evictedReadReceipt_unmarksAndRetriesWhenPeerAuthenticatesWhileViewing() async {
+        let (viewModel, transport) = makeTestableViewModel()
+        let noiseKey = Data(repeating: 0xAA, count: 32)
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = fullPeerID.toShort()
+        let otherPeerID = PeerID(str: "bbbbbbbbbbbbbbbb")
+
+        transport.connectedPeers.insert(shortPeerID)
+        transport.reachablePeers.insert(shortPeerID)
+
+        viewModel.seedPrivateChat([
+            BitchatMessage(
+                id: "evicted-rr-1",
+                sender: "Alice",
+                content: "hello",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: viewModel.nickname,
+                senderPeerID: shortPeerID
+            )
+        ], for: shortPeerID)
+
+        viewModel.startPrivateChat(with: shortPeerID)
+        await Task.yield()
+        #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["evicted-rr-1"])
+        #expect(viewModel.hasSentReadReceipt("evicted-rr-1"))
+
+        // Queue eviction unmarks the receipt so it becomes eligible for retry.
+        viewModel.didReceiveTransportEvent(.readReceiptEvicted(messageID: "evicted-rr-1"))
+        #expect(!viewModel.hasSentReadReceipt("evicted-rr-1"))
+
+        // Unrelated peer authentication does not trigger retry.
+        viewModel.retryPendingReadReceiptsIfViewing(peerIDAliases: [otherPeerID])
+        await Task.yield()
+        #expect(transport.sentReadReceipts.count == 1)
+
+        // Backgrounded app does not emit retry receipts even for the open peer.
+        viewModel.setAppActive(false)
+        viewModel.retryPendingReadReceiptsIfViewing(peerIDAliases: [shortPeerID, fullPeerID])
+        await Task.yield()
+        #expect(transport.sentReadReceipts.count == 1)
+        #expect(!viewModel.hasSentReadReceipt("evicted-rr-1"))
+
+        // Foreground authentication matching via full-key alias retries and re-marks.
+        viewModel.setAppActive(true)
+        viewModel.retryPendingReadReceiptsIfViewing(peerIDAliases: [fullPeerID])
+        await Task.yield()
+        #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["evicted-rr-1", "evicted-rr-1"])
+        #expect(viewModel.hasSentReadReceipt("evicted-rr-1"))
+    }
+
+    @Test @MainActor
+    func canSendGeohashReadReceipt_requiresConnectedDMRelaySoOfflineReadsStayRetryable() {
+        let (viewModel, _) = makeTestableViewModel()
+        #expect(viewModel.networkActivationAllowed)
+        #expect(!NostrRelayManager.shared.isDMRelayConnected)
+        #expect(!viewModel.canSendGeohashReadReceipt)
+
+        // Failed panic recovery also keeps GeoDM read receipts blocked.
+        let blockedKeychain = MockKeychain()
+        blockedKeychain.simulatedDeleteAllResult = false
+        let (blockedViewModel, _) = makeTestableViewModel(keychain: blockedKeychain)
+        _ = blockedViewModel.panicClearAllData()
+        #expect(!blockedViewModel.networkActivationAllowed)
+        #expect(!blockedViewModel.canSendGeohashReadReceipt)
+    }
+
+    @Test @MainActor
+    func groupLiveVoiceMessage_marksUnreadWhenGroupOpenInBackground() {
+        let (viewModel, _) = makeTestableViewModel()
+        let groupPeerID = PeerID(groupID: Data((0..<16).map(UInt8.init)))
+        let senderPeerID = PeerID(str: "1122334455667788")
+
+        viewModel.startPrivateChat(with: groupPeerID)
+        viewModel.setAppActive(false)
+
+        let bgVoice = BitchatMessage(
+            id: "grp-voice-bg",
+            sender: "Alice",
+            content: "[voice] burst.aac",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: viewModel.nickname,
+            senderPeerID: senderPeerID
+        )
+        viewModel.appendGroupLiveVoiceMessage(bgVoice, to: groupPeerID)
+        #expect(viewModel.unreadPrivateMessages.contains(groupPeerID))
+
+        // Becoming active clears local unread; foreground voice burst stays read.
+        viewModel.handleDidBecomeActive()
+        #expect(!viewModel.unreadPrivateMessages.contains(groupPeerID))
+
+        let fgVoice = BitchatMessage(
+            id: "grp-voice-fg",
+            sender: "Alice",
+            content: "[voice] burst2.aac",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: viewModel.nickname,
+            senderPeerID: senderPeerID
+        )
+        viewModel.appendGroupLiveVoiceMessage(fgVoice, to: groupPeerID)
+        #expect(!viewModel.unreadPrivateMessages.contains(groupPeerID))
     }
 }
 
@@ -1239,7 +1533,7 @@ struct ChatViewModelPrivateMediaDeletionTests {
     }
 
     @Test @MainActor
-    func stableDeleteProtectsPathSharedWithLegacyBubble() {
+    func stableDeleteRefusalKeepsBubblesAndSurfacesSystemMessage() {
         let (viewModel, transport) = makeTestableViewModel()
         transport.persistDeletedPrivateMediaResult = false
         let peerID = PeerID(str: String(repeating: "6", count: 64))
@@ -1268,11 +1562,9 @@ struct ChatViewModelPrivateMediaDeletionTests {
         #expect(
             transport.deletedPrivateMediaMessageIDBatches == [[stableID]]
         )
-        #expect(transport.deletedPrivateMediaRelativePaths == [[:]])
         #expect(
-            transport.protectedPrivateMediaRelativePaths == [[
-                "images/incoming/\(filename)"
-            ]]
+            transport.deletedPrivateMediaRelativePaths
+                == [[stableID: "images/incoming/\(filename)"]]
         )
         let messages = viewModel.privateChats[peerID] ?? []
         #expect(messages.prefix(2).map(\.id) == [stableID, legacyID])
@@ -1535,6 +1827,8 @@ struct ChatViewModelPrivateMediaDeletionTests {
             kind: .canceled
         ))
         let coordinator = viewModel.liveVoiceCoordinator
+        // Live voice defaults off; this fixture exercises the opted-in path.
+        coordinator.liveVoiceEnabled = { true }
         defer {
             coordinator.handleVoiceFramePayload(
                 from: peerID,
@@ -2078,6 +2372,27 @@ struct ChatViewModelPrivateMediaDeletionTests {
 struct ChatViewModelPanicTests {
 
     @Test @MainActor
+    func panicClearAllData_turnsLiveVoiceBackOff() {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: PTTSettings.liveVoiceEnabledKey)
+        defer {
+            if let previous {
+                defaults.set(previous, forKey: PTTSettings.liveVoiceEnabledKey)
+            } else {
+                defaults.removeObject(forKey: PTTSettings.liveVoiceEnabledKey)
+            }
+        }
+        PTTSettings.liveVoiceEnabled = true
+        let (viewModel, _) = makeTestableViewModel()
+
+        viewModel.panicClearAllData()
+
+        // A wiped device comes back like a fresh install: not streaming holds
+        // and not auto-playing strangers.
+        #expect(!PTTSettings.liveVoiceEnabled)
+    }
+
+    @Test @MainActor
     func panicClearAllData_finishesMediaWipeBeforeReturning() {
         var wipeFinished = false
         let (viewModel, _) = makeTestableViewModel(panicMediaWipe: {
@@ -2302,6 +2617,29 @@ struct ChatViewModelPanicTests {
         #expect(viewModel.geoNicknames.isEmpty)
         #expect(viewModel.teleportedGeo.isEmpty)
     }
+
+    @Test @MainActor
+    func panicClearAllData_wipesTheLocationStateOfItsOwnManager() throws {
+        // Where the device has been, persisted the way the location manager
+        // writes it: a teleport and a bookmark.
+        let suiteName = "ChatViewModelPanicTests.\(UUID().uuidString)"
+        let storage = try #require(UserDefaults(suiteName: suiteName))
+        defer { storage.removePersistentDomain(forName: suiteName) }
+        storage.set(try JSONEncoder().encode(["u4pruy"]), forKey: "locationChannel.teleportedSet")
+        storage.set(try JSONEncoder().encode(["u4pruy"]), forKey: "locationChannel.bookmarks")
+        let locationManager = LocationChannelManager(storage: storage)
+        #expect(locationManager.bookmarks == ["u4pruy"])
+        let (viewModel, _) = makeTestableViewModel(locationManager: locationManager)
+
+        viewModel.panicClearAllData()
+
+        // The wipe lands on the manager the view model runs on: `.shared` in
+        // the app, this test's own here, which leaves the process-wide one to
+        // the tests that select channels on it.
+        #expect(locationManager.bookmarks.isEmpty)
+        #expect(storage.object(forKey: "locationChannel.teleportedSet") == nil)
+        #expect(storage.object(forKey: "locationChannel.bookmarks") == nil)
+    }
 }
 
 // MARK: - Service Lifecycle Tests
@@ -2313,5 +2651,32 @@ struct ChatViewModelLifecycleTests {
         let (_, transport) = makeTestableViewModel()
 
         #expect(transport.startServicesCallCount == 1)
+    }
+}
+
+// MARK: - Live Voice Gate Tests
+
+struct ChatViewModelLiveVoiceGateTests {
+
+    @Test @MainActor
+    func holdOnPublicMesh_recordsAClassicNoteWhileLiveVoiceIsOff() {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.activeChannel = .mesh
+        viewModel.liveVoiceCoordinator.liveVoiceEnabled = { false }
+
+        // Off means nothing leaves the device before release: the hold records
+        // a classic voice note that sends only once it is finished.
+        #expect(!viewModel.makeVoiceCaptureSession().isLive)
+    }
+
+    @Test @MainActor
+    func holdOnPublicMesh_streamsLiveOnlyAfterOptingIn() {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.activeChannel = .mesh
+        viewModel.liveVoiceCoordinator.liveVoiceEnabled = { true }
+
+        // The same hold goes live once the switch is on, so the test above
+        // fails if the gate is removed instead of passing vacuously.
+        #expect(viewModel.makeVoiceCaptureSession().isLive)
     }
 }

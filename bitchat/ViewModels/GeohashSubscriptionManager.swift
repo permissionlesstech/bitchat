@@ -37,7 +37,7 @@ protocol GeohashSubscriptionContext: AnyObject {
     // MARK: Nostr identity & dedup
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
     func currentNostrIdentity() -> NostrIdentity?
-    func recordProcessedNostrEvent(_ eventID: String)
+    func recordProcessedEphemeralNostrEvent(_ eventID: String)
     func clearProcessedNostrEvents()
     /// Records the Nostr pubkey behind a (possibly virtual) peer ID.
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID)
@@ -47,7 +47,8 @@ protocol GeohashSubscriptionContext: AnyObject {
     func startGeoParticipantRefreshTimer()
     func stopGeoParticipantRefreshTimer()
     func setActiveParticipantGeohash(_ geohash: String?)
-    func recordGeoParticipant(pubkeyHex: String)
+    @discardableResult
+    func recordGeoParticipant(pubkeyHex: String, seenAt: Date) -> Bool
     func markGeoTeleported(_ pubkeyHexLowercased: String)
     func clearGeoTeleported(_ pubkeyHexLowercased: String)
     func clearTeleportedGeo()
@@ -118,6 +119,12 @@ final class GeohashSubscriptionManager {
     /// Geohashes already told "sent via mesh gateway" this session, so the
     /// notice appears once per channel instead of once per message.
     private var gatewayNoticeGeohashes = Set<String>()
+    /// The geochat subscription whose stored history relays may still be
+    /// replaying; cleared when its EOSE callback runs. Best effort: the relay
+    /// manager also runs that callback on its fallback timeout (e.g. while
+    /// Tor is still bootstrapping), and history arriving after it counts as
+    /// live activity. See `NostrInboundPipeline`'s `isHistoryReplay`.
+    private var replayingGeoSubscriptionID: String?
 
     init(context: any GeohashSubscriptionContext, inbound: NostrInboundPipeline, presence: GeoPresenceTracker) {
         self.context = context
@@ -134,44 +141,32 @@ final class GeohashSubscriptionManager {
             return
         }
 
-        context.startGeoParticipantRefreshTimer()
         NostrRelayManager.shared.unsubscribe(id: subID)
-        let filter = NostrFilter.geohashEphemeral(
-            channel.geohash,
-            since: Date().addingTimeInterval(-TransportConfig.nostrGeohashInitialLookbackSeconds),
-            limit: TransportConfig.nostrGeohashInitialLimit
-        )
-        let subRelays = GeoRelayDirectory.shared.closestRelays(
-            toGeohash: channel.geohash,
-            count: TransportConfig.nostrGeoRelayCount
-        )
-        NostrRelayManager.shared.subscribe(filter: filter, id: subID, relayUrls: subRelays) { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.inbound.subscribeNostrEvent(event)
-                // Gateway downlink: rebroadcast relay events for the viewed
-                // channel onto the mesh (no-op unless gateway mode is on).
-                GatewayService.shared.rebroadcastRelayEvent(event, geohash: channel.geohash)
-            }
-        }
-
         if let dmSub = context.geoDmSubscriptionID {
             NostrRelayManager.shared.unsubscribe(id: dmSub)
             context.setGeoDmSubscriptionID(nil)
         }
 
-        if let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) {
-            let dmSub = "geo-dm-\(channel.geohash)"
-            context.setGeoDmSubscriptionID(dmSub)
-            let dmFilter = NostrFilter.giftWrapsFor(
-                pubkey: identity.publicKeyHex,
-                since: Date().addingTimeInterval(-TransportConfig.nostrDMSubscribeLookbackSeconds)
-            )
-            NostrRelayManager.shared.subscribe(filter: dmFilter, id: dmSub) { [weak self] giftWrap in
-                Task { @MainActor [weak self] in
-                    self?.inbound.subscribeGiftWrap(giftWrap, id: identity)
-                }
-            }
+        subscribeToActiveGeohash(channel, subscriptionID: subID)
+    }
+
+    /// Re-establishes the active geohash chat + DM subscriptions only when at
+    /// least one of them is not registered on the relay manager (e.g. the user
+    /// opened or teleported into a location channel while offline or before
+    /// `NetworkActivationService` opened the gate). Safe to call on initial
+    /// connection without tearing down an already-live subscription.
+    @MainActor
+    func ensureCurrentGeohashSubscribed() {
+        guard let context,
+              case .location(let channel) = context.activeChannel else { return }
+        let relayManager = context.nostrRelayManager ?? NostrRelayManager.shared
+        let subID = context.geoSubscriptionID ?? "geo-\(channel.geohash)"
+        let dmSubID = context.geoDmSubscriptionID ?? "geo-dm-\(channel.geohash)"
+        guard !relayManager.hasRegisteredSubscription(id: subID)
+            || !relayManager.hasRegisteredSubscription(id: dmSubID) else {
+            return
         }
+        resubscribeCurrentGeohash()
     }
 
     @MainActor
@@ -219,7 +214,7 @@ final class GeohashSubscriptionManager {
         context.setActiveParticipantGeohash(channel.geohash)
 
         if let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) {
-            context.recordGeoParticipant(pubkeyHex: identity.publicKeyHex)
+            context.recordGeoParticipant(pubkeyHex: identity.publicKeyHex, seenAt: Date())
             let key = identity.publicKeyHex.lowercased()
             if context.isTeleported && context.isGeohashOutsideRegionalChannels(channel.geohash) {
                 context.markGeoTeleported(key)
@@ -234,27 +229,42 @@ final class GeohashSubscriptionManager {
 
         let subID = "geo-\(channel.geohash)"
         context.setGeoChatSubscriptionID(subID)
-        context.startGeoParticipantRefreshTimer()
-        let ts = Date().addingTimeInterval(-TransportConfig.nostrGeohashInitialLookbackSeconds)
-        let filter = NostrFilter.geohashEphemeral(channel.geohash, since: ts, limit: TransportConfig.nostrGeohashInitialLimit)
-        let subRelays = GeoRelayDirectory.shared.closestRelays(toGeohash: channel.geohash, count: 5)
-        NostrRelayManager.shared.subscribe(filter: filter, id: subID, relayUrls: subRelays) { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.inbound.handleNostrEvent(event)
-                // Gateway downlink: rebroadcast relay events for the viewed
-                // channel onto the mesh (no-op unless gateway mode is on).
-                GatewayService.shared.rebroadcastRelayEvent(event, geohash: channel.geohash)
-            }
-        }
-
-        subscribeToGeoChat(channel)
+        subscribeToActiveGeohash(channel, subscriptionID: subID)
     }
 
     @MainActor
-    func subscribeToGeoChat(_ channel: GeohashChannel) {
+    private func subscribeToActiveGeohash(_ channel: GeohashChannel, subscriptionID subID: String) {
         guard let context else { return }
-        guard let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) else { return }
+        context.startGeoParticipantRefreshTimer()
+        let filter = NostrFilter.geohashEphemeral(
+            channel.geohash,
+            since: Date().addingTimeInterval(-TransportConfig.nostrGeohashInitialLookbackSeconds),
+            limit: TransportConfig.nostrGeohashInitialLimit
+        )
+        let subRelays = GeoRelayDirectory.shared.closestRelays(
+            toGeohash: channel.geohash,
+            count: TransportConfig.nostrGeoRelayCount
+        )
+        replayingGeoSubscriptionID = subID
+        NostrRelayManager.shared.subscribe(filter: filter, id: subID, relayUrls: subRelays, handler: { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.inbound.handleNostrEvent(event, isHistoryReplay: self.replayingGeoSubscriptionID == subID)
+                // Gateway downlink: rebroadcast relay events for the viewed
+                // channel onto the mesh (no-op unless gateway mode is on).
+                GatewayService.shared.rebroadcastRelayEvent(
+                    event,
+                    geohash: channel.geohash,
+                    signatureAlreadyVerified: true
+                )
+            }
+        }, onEOSE: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endHistoryReplay(for: subID)
+            }
+        })
 
+        guard let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) else { return }
         let dmSub = "geo-dm-\(channel.geohash)"
         context.setGeoDmSubscriptionID(dmSub)
         if TorManager.shared.isReady {
@@ -266,7 +276,12 @@ final class GeohashSubscriptionManager {
         )
         NostrRelayManager.shared.subscribe(filter: dmFilter, id: dmSub) { [weak self] giftWrap in
             Task { @MainActor [weak self] in
-                self?.inbound.handleGiftWrap(giftWrap, id: identity)
+                self?.inbound.handleGiftWrap(
+                    giftWrap,
+                    id: identity,
+                    geohash: channel.geohash,
+                    outerSignatureAlreadyVerified: true
+                )
             }
         }
     }
@@ -306,7 +321,7 @@ final class GeohashSubscriptionManager {
             )
         }
 
-        context.recordGeoParticipant(pubkeyHex: identity.publicKeyHex)
+        context.recordGeoParticipant(pubkeyHex: identity.publicKeyHex, seenAt: Date())
         context.registerNostrKeyMapping(identity.publicKeyHex, for: PeerID(nostr: identity.publicKeyHex))
         SecureLogger.debug(
             "GeoTeleport: sent geo message pub=\(identity.publicKeyHex.prefix(8))… teleported=\(geoContext.teleported)",
@@ -322,7 +337,13 @@ final class GeohashSubscriptionManager {
             )
         }
 
-        context.recordProcessedNostrEvent(event.id)
+        context.recordProcessedEphemeralNostrEvent(event.id)
+    }
+
+    @MainActor
+    private func endHistoryReplay(for subscriptionID: String) {
+        guard replayingGeoSubscriptionID == subscriptionID else { return }
+        replayingGeoSubscriptionID = nil
     }
 
     @MainActor
@@ -358,7 +379,7 @@ final class GeohashSubscriptionManager {
             since: Date().addingTimeInterval(-TransportConfig.nostrGeohashSampleLookbackSeconds),
             limit: TransportConfig.nostrGeohashSampleLimit
         )
-        let subRelays = GeoRelayDirectory.shared.closestRelays(toGeohash: gh, count: 5)
+        let subRelays = GeoRelayDirectory.shared.closestRelays(toGeohash: gh, count: TransportConfig.nostrGeoRelayCount)
         NostrRelayManager.shared.subscribe(filter: filter, id: subID, relayUrls: subRelays) { [weak self] event in
             Task { @MainActor [weak self] in
                 self?.presence.subscribeNostrEvent(event, gh: gh)
@@ -395,7 +416,7 @@ final class GeohashSubscriptionManager {
 
         context.nostrRelayManager?.subscribe(filter: filter, id: "chat-messages") { [weak self] event in
             Task { @MainActor [weak self] in
-                self?.inbound.handleNostrMessage(event)
+                self?.inbound.handleNostrMessage(event, outerSignatureAlreadyVerified: true)
             }
         }
     }
