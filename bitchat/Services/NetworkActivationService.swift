@@ -49,7 +49,7 @@ final class NetworkActivationService: ObservableObject {
     static let shared = NetworkActivationService()
 
     @Published private(set) var activationAllowed: Bool = false
-    @Published private(set) var userTorEnabled: Bool = false
+    @Published private(set) var userTorEnabled: Bool = true
     /// Coarse, debounced network reachability. `false` only when the OS reports
     /// no usable interface at all. Surfaced for UI ("offline" vs "connecting").
     @Published private(set) var isNetworkReachable: Bool = true
@@ -135,12 +135,16 @@ final class NetworkActivationService: ObservableObject {
     nonisolated static func persistedTorPreference(
         in defaults: UserDefaults = .standard
     ) -> Bool {
+        // Stealth Mode always enforces Tor routing fail-closed.
+        if PrivacyModeSettings.currentMode(in: defaults) == .stealth {
+            return true
+        }
         if let stored = defaults.object(forKey: torPreferenceKey) as? Bool {
             return stored
         }
-        // Everyday Mode defaults to direct connections for instant startup;
-        // Stealth Mode enables Tor routing.
-        return PrivacyModeSettings.currentMode(in: defaults) == .stealth
+        // Tor defaults ON everywhere so Nostr relays cannot correlate IPs to
+        // rough locations; disabling Tor requires an explicit opt-out.
+        return true
     }
 
     func start() {
@@ -238,21 +242,23 @@ final class NetworkActivationService: ObservableObject {
     }
 
     func setUserTorEnabled(_ enabled: Bool) {
-        let changed = enabled != userTorEnabled
+        // Stealth Mode enforces Tor fail-closed; turning Tor off requires Everyday Mode.
+        let effectiveEnabled = PrivacyModeSettings.currentMode(in: storage) == .stealth ? true : enabled
+        let changed = effectiveEnabled != userTorEnabled
         let hasStoredPreference = storage.object(forKey: Self.torPreferenceKey) != nil
         guard changed || !hasStoredPreference else { return }
-        userTorEnabled = enabled
-        storage.set(enabled, forKey: Self.torPreferenceKey)
+        userTorEnabled = effectiveEnabled
+        storage.set(effectiveEnabled, forKey: Self.torPreferenceKey)
         guard changed else { return }
         notificationCenter.post(
             name: .TorUserPreferenceChanged,
             object: nil,
-            userInfo: ["enabled": enabled]
+            userInfo: ["enabled": effectiveEnabled]
         )
         if started {
             reevaluate(proxyPreferenceChanged: true)
         } else {
-            proxyController.setProxyMode(useTor: enabled)
+            proxyController.setProxyMode(useTor: effectiveEnabled)
         }
     }
 

@@ -234,21 +234,30 @@ final class BridgeService: ObservableObject {
     private let defaults: UserDefaults
     private let now: () -> Date
     private let verifyEventSignature: (NostrEvent) -> Bool
+    private var privacyModeCancellable: AnyCancellable?
     private static let enabledKey = "bridge.userEnabled"
 
     var queuedUplinks: [CarrierRelayEngine.QueuedUplink] {
         relayEngine.queuedUplinks
     }
 
+    private static func effectiveEnabled(in defaults: UserDefaults) -> Bool {
+        if PrivacyModeSettings.currentMode(in: defaults) == .stealth {
+            return false
+        }
+        return defaults.bool(forKey: enabledKey)
+    }
+
     init(
         defaults: UserDefaults = .standard,
         now: @escaping () -> Date = Date.init,
-        verifyEventSignature: @escaping (NostrEvent) -> Bool = { $0.isValidSignature() }
+        verifyEventSignature: @escaping (NostrEvent) -> Bool = { $0.isValidSignature() },
+        notificationCenter: NotificationCenter = .default
     ) {
         self.defaults = defaults
         self.now = now
         self.verifyEventSignature = verifyEventSignature
-        self.isEnabled = defaults.bool(forKey: Self.enabledKey)
+        self.isEnabled = Self.effectiveEnabled(in: defaults)
         self.relayEngine = CarrierRelayEngine(
             config: .init(
                 maxQueuedUplinks: Limits.maxQueuedUplinks,
@@ -264,14 +273,40 @@ final class BridgeService: ObservableObject {
         self.injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+        self.privacyModeCancellable = notificationCenter
+            .publisher(for: PrivacyModeSettings.didChangeNotification)
+            .sink { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.syncWithPrivacyMode()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.syncWithPrivacyMode()
+                    }
+                }
+            }
     }
 
     // MARK: - Toggle & lifecycle
 
     func setEnabled(_ enabled: Bool) {
+        // Stealth Mode disables Mesh Bridge so the device does not advertise
+        // rendezvous geohash cells or carry internet traffic for nearby peers.
+        if enabled && PrivacyModeSettings.currentMode(in: defaults) == .stealth {
+            return
+        }
+        defaults.set(enabled, forKey: Self.enabledKey)
+        applyEnabledState(enabled)
+    }
+
+    private func syncWithPrivacyMode() {
+        applyEnabledState(Self.effectiveEnabled(in: defaults))
+    }
+
+    private func applyEnabledState(_ enabled: Bool) {
         guard enabled != isEnabled else { return }
         isEnabled = enabled
-        defaults.set(enabled, forKey: Self.enabledKey)
         if !enabled {
             relayEngine.clearQueuesOnDisable()
             inboundEventTimes.removeAll()

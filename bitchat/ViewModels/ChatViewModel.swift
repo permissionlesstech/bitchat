@@ -1989,8 +1989,6 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         isPanicResetting = true
         defer { isPanicResetting = false }
 
-        let wasTorEnabledBeforePanic = NetworkActivationService.persistedTorPreference(in: userDefaults)
-
         // Stop internet and location-presence work before clearing identity or
         // state. These services cancel their subscriptions and delayed tasks,
         // so old callbacks cannot reconnect during the transaction.
@@ -2087,7 +2085,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         expirationSweepTask?.cancel()
         expirationSweepTask = nil
         encryptedHistoryStore.wipe()
-        PrivacyModeSettings.resetForPanic(in: userDefaults, wasTorEnabled: wasTorEnabledBeforePanic)
+        PrivacyModeSettings.resetForPanic(in: userDefaults)
         CourierStore.shared.wipe()
         BridgeCourierService.shared.wipe()
         BridgeService.shared.resetForPanic()

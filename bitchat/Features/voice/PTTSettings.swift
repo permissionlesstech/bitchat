@@ -101,7 +101,10 @@ enum PTTSettings {
     }
 
     static func publicAutoPlayEnabled(in defaults: UserDefaults) -> Bool {
-        defaults.object(forKey: publicAutoPlayEnabledKey) as? Bool ?? false
+        if PrivacyModeSettings.currentMode(in: defaults) == .stealth {
+            return false
+        }
+        return defaults.object(forKey: publicAutoPlayEnabledKey) as? Bool ?? false
     }
 
     static func setPublicAutoPlayEnabled(_ enabled: Bool, in defaults: UserDefaults) {
@@ -222,6 +225,7 @@ final class PTTPreferences: ObservableObject {
     @Published private(set) var policyRevision: UInt64 = 0
 
     private var observer: NSObjectProtocol?
+    private var privacyModeObserver: NSObjectProtocol?
 
     private init() {
         self.liveVoiceEnabled = PTTSettings.liveVoiceEnabled
@@ -237,11 +241,23 @@ final class PTTPreferences: ObservableObject {
                 self?.syncFromSettings()
             }
         }
+        privacyModeObserver = NotificationCenter.default.addObserver(
+            forName: PrivacyModeSettings.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncFromSettings()
+            }
+        }
     }
 
     deinit {
         if let observer {
             NotificationCenter.default.removeObserver(observer)
+        }
+        if let privacyModeObserver {
+            NotificationCenter.default.removeObserver(privacyModeObserver)
         }
     }
 
