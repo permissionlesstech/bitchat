@@ -61,7 +61,13 @@ struct CashuToken: Codable, Equatable, Sendable {
     let proofs: [CashuProof]
 
     var totalAmount: Int {
-        proofs.reduce(0) { $0 + $1.amount }
+        var total = 0
+        for proof in proofs {
+            guard proof.amount > 0 else { continue }
+            let (next, overflow) = total.addingReportingOverflow(proof.amount)
+            total = overflow ? Int.max : next
+        }
+        return total
     }
 
     var mintHost: String? {
@@ -451,6 +457,8 @@ enum CashuProtocol {
 
     // MARK: - V3 & V4 Decoders
 
+    private static let maxAggregateTokenAmount: Int = 2_100_000_000_000_000
+
     private static func decodeV3JSON(_ data: Data) throws -> [CashuToken] {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let entries = root["token"] as? [[String: Any]], !entries.isEmpty else {
@@ -460,6 +468,7 @@ enum CashuProtocol {
         let memo = (root["memo"] as? String)?.trimmedOrNilIfEmpty
         var tokens: [CashuToken] = []
         var totalProofs = 0
+        var aggregateAmount = 0
 
         for entry in entries {
             guard let mintURL = (entry["mint"] as? String)?.trimmedOrNilIfEmpty,
@@ -478,6 +487,11 @@ enum CashuProtocol {
                       let cHex = raw["C"] as? String, Data(hexString: cHex)?.count == 33 else {
                     throw CashuProtocolError.invalidProofData
                 }
+                let (nextTotal, overflow) = aggregateAmount.addingReportingOverflow(amount)
+                guard !overflow, nextTotal <= maxAggregateTokenAmount else {
+                    throw CashuProtocolError.invalidToken
+                }
+                aggregateAmount = nextTotal
                 var dleq: CashuDLEQ?
                 if let dleqDict = raw["dleq"] as? [String: Any],
                    let e = dleqDict["e"] as? String,
@@ -501,6 +515,7 @@ enum CashuProtocol {
         var unit = "sat"
         var memo: String?
         var proofs: [CashuProof] = []
+        var aggregateAmount = 0
 
         for (k, v) in pairs {
             guard case .text(let key) = k else { continue }
@@ -538,7 +553,7 @@ enum CashuProtocol {
                             guard case .text(let pKey) = pk else { continue }
                             switch pKey {
                             case "a":
-                                if case .uint(let u) = pv, u > 0, u <= UInt64(Int.max) { amount = Int(u) }
+                                if case .uint(let u) = pv, u > 0, u <= UInt64(maxAggregateTokenAmount) { amount = Int(u) }
                             case "s":
                                 if case .text(let s) = pv { secret = s }
                             case "c":
@@ -572,6 +587,11 @@ enum CashuProtocol {
                         guard let amount, let secret, !secret.isEmpty, let cHex else {
                             throw CashuProtocolError.invalidProofData
                         }
+                        let (nextTotal, overflow) = aggregateAmount.addingReportingOverflow(amount)
+                        guard !overflow, nextTotal <= maxAggregateTokenAmount else {
+                            throw CashuProtocolError.invalidToken
+                        }
+                        aggregateAmount = nextTotal
                         proofs.append(CashuProof(id: keysetID, amount: amount, secret: secret, C: cHex, dleq: dleq))
                     }
                 }

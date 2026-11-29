@@ -671,12 +671,30 @@ struct GroupMessageEnvelope: Equatable {
     let nonce: Data
     /// ChaChaPoly ciphertext || 16-byte tag.
     let ciphertext: Data
+    /// Set to `true` for silent Crew Radar telemetry beacons (no user-visible text)
+    /// so on-device notification extensions avoid turning silent pings into alerts.
+    let isSilentTelemetry: Bool
+
+    init(
+        groupID: Data,
+        epoch: UInt32,
+        nonce: Data,
+        ciphertext: Data,
+        isSilentTelemetry: Bool = false
+    ) {
+        self.groupID = groupID
+        self.epoch = epoch
+        self.nonce = nonce
+        self.ciphertext = ciphertext
+        self.isSilentTelemetry = isSilentTelemetry
+    }
 
     private enum FieldType: UInt8 {
         case groupID = 0x01
         case epoch = 0x02
         case nonce = 0x03
         case ciphertext = 0x04
+        case silentTelemetry = 0x05
     }
 
     func encode() throws -> Data {
@@ -685,6 +703,9 @@ struct GroupMessageEnvelope: Equatable {
         try GroupTLV.put(FieldType.epoch.rawValue, GroupTLV.epochData(epoch), into: &out)
         try GroupTLV.put(FieldType.nonce.rawValue, nonce, into: &out)
         try GroupTLV.put(FieldType.ciphertext.rawValue, ciphertext, into: &out)
+        if isSilentTelemetry {
+            try GroupTLV.put(FieldType.silentTelemetry.rawValue, Data([0x01]), into: &out)
+        }
         return out
     }
 
@@ -694,6 +715,7 @@ struct GroupMessageEnvelope: Equatable {
         var epoch: UInt32?
         var nonce: Data?
         var ciphertext: Data?
+        var isSilentTelemetry = false
         for (type, value) in fields {
             switch FieldType(rawValue: type) {
             case .groupID where value.count == BitchatGroup.groupIDLength:
@@ -704,12 +726,20 @@ struct GroupMessageEnvelope: Equatable {
                 nonce = value
             case .ciphertext where !value.isEmpty:
                 ciphertext = value
+            case .silentTelemetry where value == Data([0x01]):
+                isSilentTelemetry = true
             default:
                 break
             }
         }
         guard let groupID, let epoch, let nonce, let ciphertext else { return nil }
-        return GroupMessageEnvelope(groupID: groupID, epoch: epoch, nonce: nonce, ciphertext: ciphertext)
+        return GroupMessageEnvelope(
+            groupID: groupID,
+            epoch: epoch,
+            nonce: nonce,
+            ciphertext: ciphertext,
+            isSilentTelemetry: isSilentTelemetry
+        )
     }
 }
 
@@ -1109,11 +1139,15 @@ enum GroupCrypto {
             let sealed = try ChaChaPoly.seal(inner, using: symmetricKey, authenticating: aad)
             var ciphertext = sealed.ciphertext
             ciphertext.append(sealed.tag)
+            let isSilentTelemetry = content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && crewLocation != nil
+                && crewCheckIn == nil
             let envelope = GroupMessageEnvelope(
                 groupID: groupID,
                 epoch: epoch,
                 nonce: Data(sealed.nonce),
-                ciphertext: ciphertext
+                ciphertext: ciphertext,
+                isSilentTelemetry: isSilentTelemetry
             )
             return try envelope.encode()
         } catch {

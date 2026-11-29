@@ -126,6 +126,7 @@ struct CrewModeTests {
         )
 
         let envelope = try #require(GroupMessageEnvelope.decode(sealed))
+        #expect(!envelope.isSilentTelemetry)
         let opened = try GroupCrypto.openMessage(envelope, key: key)
         #expect(opened.content == "✅ Safe · 83%")
         #expect(opened.crewCheckIn == checkIn)
@@ -135,6 +136,23 @@ struct CrewModeTests {
         #expect(decodedBeacon.accuracyMeters == 12)
         #expect(decodedBeacon.headingDegrees == 145)
         #expect(decodedBeacon.batteryPercent == 83)
+
+        // Silent Crew location-only beacon sets isSilentTelemetry = true
+        let silentSealed = try GroupCrypto.sealMessage(
+            content: "",
+            messageID: "crew-pin-1",
+            senderNickname: "Alice",
+            senderSigningKey: alice.member.signingKey,
+            crewLocation: beacon,
+            crewCheckIn: nil,
+            timestampMs: 1_700_000_000_001,
+            groupID: groupID,
+            epoch: 1,
+            key: key,
+            sign: { try? alice.signingKey.signature(for: $0) }
+        )
+        let silentEnvelope = try #require(GroupMessageEnvelope.decode(silentSealed))
+        #expect(silentEnvelope.isSilentTelemetry)
     }
 
     @Test @MainActor func crewRadarDistanceBearingAndExpiry() {

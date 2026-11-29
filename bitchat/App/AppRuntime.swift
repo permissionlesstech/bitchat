@@ -532,6 +532,9 @@ final class AppRuntime: ObservableObject {
         // Suppress generic remote wake-up alerts while the app is already open
         // in the foreground (the live Nostr connection delivers the real message),
         // while still displaying explicit /v1/test-push probes.
+        if (userInfo["bitchat_silent_control"] as? Bool) == true {
+            return []
+        }
         if (userInfo["bitchat_wakeup"] as? Bool) == true,
            (userInfo["event_id"] as? String) != "test-push" {
             return []

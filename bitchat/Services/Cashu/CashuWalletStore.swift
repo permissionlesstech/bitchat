@@ -259,16 +259,19 @@ final class CashuWalletStore: ObservableObject {
         return ordered
     }
 
-    /// Checks whether a given bearer token string has already been claimed into this wallet.
+    /// Checks whether every proof in a given bearer token string has already been claimed into this wallet.
     func isTokenClaimed(_ rawToken: String) -> Bool {
-        guard let decoded = try? CashuProtocol.decodeTokens(from: rawToken),
-              let first = decoded.first,
-              let firstProof = first.proofs.first else {
+        guard let decoded = try? CashuProtocol.decodeTokens(from: rawToken), !decoded.isEmpty else {
             return false
         }
-        let targetID = "\(first.mintURL)|\(firstProof.id)|\(firstProof.secret)"
-        return proofs.contains { $0.id == targetID }
-            || transactions.contains { $0.tokenString == rawToken && $0.direction == .received }
+        let existingIDs = Set(proofs.map(\.id))
+        let allProofsStored = decoded.allSatisfy { token in
+            !token.proofs.isEmpty && token.proofs.allSatisfy { proof in
+                existingIDs.contains("\(token.mintURL)|\(proof.id)|\(proof.secret)")
+            }
+        }
+        if allProofsStored { return true }
+        return transactions.contains { $0.tokenString == rawToken && $0.direction == .received }
     }
 
     /// Pre-caches a mint's keyset public keys for offline NUT-12 DLEQ verification and NUT-03 swaps.
@@ -279,7 +282,7 @@ final class CashuWalletStore: ObservableObject {
 
     // MARK: - Claim / Receive (Offline-First)
 
-    /// Claims a V3/V4 Cashu bearer token into the pocket wallet.
+    /// Claims a V3/V4 Cashu bearer token (including multi-mint V3 tokens) into the pocket wallet.
     /// - When offline (or when `attemptOnlineSwap` is false / mint unreachable),
     ///   saves proofs immediately as `.pendingClaim` and verifies NUT-12 DLEQ offline
     ///   against cached mint keys if available.
@@ -299,78 +302,81 @@ final class CashuWalletStore: ObservableObject {
         } catch {
             throw CashuWalletError.invalidToken
         }
-        guard let token = decodedTokens.first, !token.proofs.isEmpty else {
+        guard let firstToken = decodedTokens.first,
+              decodedTokens.allSatisfy({ !$0.proofs.isEmpty && $0.unit == firstToken.unit }) else {
             throw CashuWalletError.invalidToken
         }
 
-        // Deduplicate against already stored proofs
+        // Deduplicate per entry and validate aggregate sum with checked arithmetic
         let existingIDs = Set(proofs.map(\.id))
-        let newProofs = token.proofs.filter { !existingIDs.contains("\(token.mintURL)|\($0.id)|\($0.secret)") }
-        if newProofs.isEmpty {
+        var entriesToClaim: [(token: CashuToken, newProofs: [CashuProof], amount: Int)] = []
+        var totalClaimAmount = 0
+        for token in decodedTokens {
+            let newProofs = token.proofs.filter { !existingIDs.contains("\(token.mintURL)|\($0.id)|\($0.secret)") }
+            guard !newProofs.isEmpty else { continue }
+            var entryAmount = 0
+            for proof in newProofs {
+                guard proof.amount > 0 else { throw CashuWalletError.invalidToken }
+                let (nextEntry, entryOverflow) = entryAmount.addingReportingOverflow(proof.amount)
+                let (nextTotal, totalOverflow) = totalClaimAmount.addingReportingOverflow(proof.amount)
+                guard !entryOverflow, !totalOverflow else { throw CashuWalletError.invalidToken }
+                entryAmount = nextEntry
+                totalClaimAmount = nextTotal
+            }
+            entriesToClaim.append((token, newProofs, entryAmount))
+        }
+        if entriesToClaim.isEmpty {
             return .alreadyClaimed
         }
 
-        let amount = newProofs.reduce(0) { $0 + $1.amount }
-        let mintHost = token.mintHost ?? token.mintURL
+        var allClaimedOnline = true
+        var allDLEQVerified = true
+        var uniqueHosts: [String] = []
+        var seenHosts = Set<String>()
 
-        // Check offline NUT-12 DLEQ verification against cached keysets
-        let allDLEQVerified = newProofs.allSatisfy { proof in
-            guard let pubHex = cachedKeysets[token.mintURL]?[proof.id]?[proof.amount],
-                  let pubData = Data(hexString: pubHex) else {
-                return false
+        for (index, item) in entriesToClaim.enumerated() {
+            guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+            let token = item.token
+            let newProofs = item.newProofs
+            let amount = item.amount
+            let host = token.mintHost ?? token.mintURL
+            if seenHosts.insert(host).inserted {
+                uniqueHosts.append(host)
             }
-            return CashuProtocol.verifyDLEQ(proof: proof, mintPublicKey: pubData)
-        }
+            let entryDLEQVerified = newProofs.allSatisfy { proof in
+                guard let pubHex = cachedKeysets[token.mintURL]?[proof.id]?[proof.amount],
+                      let pubData = Data(hexString: pubHex) else {
+                    return false
+                }
+                return CashuProtocol.verifyDLEQ(proof: proof, mintPublicKey: pubData)
+            }
+            allDLEQVerified = allDLEQVerified && entryDLEQVerified
+            let isLastEntry = index == entriesToClaim.count - 1
+            let txTokenString: String? = isLastEntry ? rawToken : nil
 
-        if attemptOnlineSwap {
-            do {
-                let swapped = try await swapProofsWithMint(
-                    mintURL: token.mintURL,
-                    unit: token.unit,
-                    inputProofs: newProofs,
-                    outputAmounts: CashuProtocol.splitAmountToDenominations(amount)
-                )
-                guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
-                let stamped = swapped.map {
-                    StoredCashuProof(
+            var handledEntry = false
+            if attemptOnlineSwap {
+                do {
+                    let swapped = try await swapProofsWithMint(
                         mintURL: token.mintURL,
                         unit: token.unit,
-                        proof: $0,
-                        status: .unspent,
-                        dleqVerifiedOffline: true,
-                        addedAt: now(),
-                        sentTokenID: nil
+                        inputProofs: newProofs,
+                        outputAmounts: CashuProtocol.splitAmountToDenominations(amount),
+                        generation: gen
                     )
-                }
-                proofs.append(contentsOf: stamped)
-                recordTransaction(
-                    CashuWalletTransaction(
-                        id: UUID().uuidString,
-                        direction: .received,
-                        amount: amount,
-                        unit: token.unit,
-                        mintURL: token.mintURL,
-                        memo: token.memo,
-                        peerNickname: peerNickname,
-                        tokenString: rawToken,
-                        timestamp: now(),
-                        state: .confirmed
-                    )
-                )
-                persistToDisk()
-                return .claimedOnline(amount: amount, unit: token.unit, mintHost: mintHost)
-            } catch let error as CashuMintError where isDefinitiveRejection(error) {
-                throw CashuWalletError.mintSwapFailed(error.localizedDescription)
-            } catch {
-                // If a PendingSwapIntent was already persisted before the swap request failed
-                // ambiguously (e.g. dropped response after mint may have spent inputs), keep
-                // the recovery intent rather than saving potentially spent inputs as pendingClaim.
-                let inputSecrets = Set(newProofs.map(\.secret))
-                let hasAmbiguousSwap = pendingSwaps.contains { intent in
-                    intent.mintURL == token.mintURL
-                        && !Set(intent.inputProofs.map(\.secret)).isDisjoint(with: inputSecrets)
-                }
-                if hasAmbiguousSwap {
+                    guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+                    let stamped = swapped.map {
+                        StoredCashuProof(
+                            mintURL: token.mintURL,
+                            unit: token.unit,
+                            proof: $0,
+                            status: .unspent,
+                            dleqVerifiedOffline: true,
+                            addedAt: now(),
+                            sentTokenID: nil
+                        )
+                    }
+                    proofs.append(contentsOf: stamped)
                     recordTransaction(
                         CashuWalletTransaction(
                             id: UUID().uuidString,
@@ -380,56 +386,96 @@ final class CashuWalletStore: ObservableObject {
                             mintURL: token.mintURL,
                             memo: token.memo,
                             peerNickname: peerNickname,
-                            tokenString: rawToken,
+                            tokenString: txTokenString,
                             timestamp: now(),
-                            state: .pendingOffline
+                            state: .confirmed
                         )
                     )
                     persistToDisk()
-                    return .savedOfflinePendingSwap(
-                        amount: amount,
+                    handledEntry = true
+                } catch let error as CashuWalletError {
+                    throw error
+                } catch let error as CashuMintError where isDefinitiveRejection(error) {
+                    throw CashuWalletError.mintSwapFailed(error.localizedDescription)
+                } catch {
+                    guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+                    allClaimedOnline = false
+                    // If a PendingSwapIntent was already persisted before the swap request failed
+                    // ambiguously (e.g. dropped response after mint may have spent inputs), keep
+                    // the recovery intent rather than saving potentially spent inputs as pendingClaim.
+                    let inputSecrets = Set(newProofs.map(\.secret))
+                    let hasAmbiguousSwap = pendingSwaps.contains { intent in
+                        intent.mintURL == token.mintURL
+                            && !Set(intent.inputProofs.map(\.secret)).isDisjoint(with: inputSecrets)
+                    }
+                    if hasAmbiguousSwap {
+                        recordTransaction(
+                            CashuWalletTransaction(
+                                id: UUID().uuidString,
+                                direction: .received,
+                                amount: amount,
+                                unit: token.unit,
+                                mintURL: token.mintURL,
+                                memo: token.memo,
+                                peerNickname: peerNickname,
+                                tokenString: txTokenString,
+                                timestamp: now(),
+                                state: .pendingOffline
+                            )
+                        )
+                        persistToDisk()
+                        handledEntry = true
+                    } else {
+                        // Offline / Tor warming up / unreachable mint before swap submission: save offline pending swap!
+                        SecureLogger.info("CashuWallet: mint unreachable, saving \(amount) \(token.unit) offline pending swap", category: .session)
+                    }
+                }
+            } else {
+                allClaimedOnline = false
+            }
+
+            if !handledEntry {
+                guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+                let pendingEntries = newProofs.map {
+                    StoredCashuProof(
+                        mintURL: token.mintURL,
                         unit: token.unit,
-                        mintHost: mintHost,
-                        dleqVerified: allDLEQVerified
+                        proof: $0,
+                        status: .pendingClaim,
+                        dleqVerifiedOffline: entryDLEQVerified,
+                        addedAt: now(),
+                        sentTokenID: nil
                     )
                 }
-                // Offline / Tor warming up / unreachable mint before swap submission: save offline pending swap!
-                SecureLogger.info("CashuWallet: mint unreachable, saving \(amount) \(token.unit) offline pending swap", category: .session)
+                proofs.append(contentsOf: pendingEntries)
+                recordTransaction(
+                    CashuWalletTransaction(
+                        id: UUID().uuidString,
+                        direction: .received,
+                        amount: amount,
+                        unit: token.unit,
+                        mintURL: token.mintURL,
+                        memo: token.memo,
+                        peerNickname: peerNickname,
+                        tokenString: txTokenString,
+                        timestamp: now(),
+                        state: .pendingOffline
+                    )
+                )
+                persistToDisk()
             }
         }
 
-        guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
-        let pendingEntries = newProofs.map {
-            StoredCashuProof(
-                mintURL: token.mintURL,
-                unit: token.unit,
-                proof: $0,
-                status: .pendingClaim,
-                dleqVerifiedOffline: allDLEQVerified,
-                addedAt: now(),
-                sentTokenID: nil
-            )
+        let mintHostLabel = uniqueHosts.count > 1
+            ? "\(uniqueHosts[0]) +\(uniqueHosts.count - 1)"
+            : (uniqueHosts.first ?? firstToken.mintURL)
+        if allClaimedOnline {
+            return .claimedOnline(amount: totalClaimAmount, unit: firstToken.unit, mintHost: mintHostLabel)
         }
-        proofs.append(contentsOf: pendingEntries)
-        recordTransaction(
-            CashuWalletTransaction(
-                id: UUID().uuidString,
-                direction: .received,
-                amount: amount,
-                unit: token.unit,
-                mintURL: token.mintURL,
-                memo: token.memo,
-                peerNickname: peerNickname,
-                tokenString: rawToken,
-                timestamp: now(),
-                state: .pendingOffline
-            )
-        )
-        persistToDisk()
         return .savedOfflinePendingSwap(
-            amount: amount,
-            unit: token.unit,
-            mintHost: mintHost,
+            amount: totalClaimAmount,
+            unit: firstToken.unit,
+            mintHost: mintHostLabel,
             dleqVerified: allDLEQVerified
         )
     }
@@ -476,12 +522,16 @@ final class CashuWalletStore: ObservableObject {
 
         let txID = UUID().uuidString
         let sendProofs: [CashuProof]
+        let isOfflineExactSend: Bool
+        let savedProofs = proofs
+        let savedTransactions = transactions
 
         if let exactIndices = Self.selectExactSubset(
             indices: mintProofIndices,
             amounts: { proofs[$0].proof.amount },
             target: amount
         ) {
+            isOfflineExactSend = true
             // Pure offline send — zero network traffic!
             for idx in exactIndices {
                 proofs[idx].status = .pendingSend
@@ -489,6 +539,7 @@ final class CashuWalletStore: ObservableObject {
             }
             sendProofs = exactIndices.map { proofs[$0].proof }
         } else {
+            isOfflineExactSend = false
             // Need mint swap to split change
             guard allowOnlineSplit else {
                 let singleAmounts = Array(Set(mintProofIndices.map { proofs[$0].proof.amount })).sorted()
@@ -512,8 +563,11 @@ final class CashuWalletStore: ObservableObject {
                     mintURL: targetMint,
                     unit: unit,
                     inputProofs: inputs,
-                    outputAmounts: allOutDenoms
+                    outputAmounts: allOutDenoms,
+                    generation: gen
                 )
+            } catch let error as CashuWalletError {
+                throw error
             } catch {
                 let singleAmounts = Array(Set(mintProofIndices.map { proofs[$0].proof.amount })).sorted()
                 if let mintError = error as? CashuMintError, !isDefinitiveRejection(mintError) {
@@ -573,7 +627,19 @@ final class CashuWalletStore: ObservableObject {
                 state: .pendingRecipient
             )
         )
-        persistToDisk()
+        guard persistToDisk() else {
+            if isOfflineExactSend {
+                proofs = savedProofs
+                transactions = savedTransactions
+            } else {
+                for i in proofs.indices where proofs[i].sentTokenID == txID {
+                    proofs[i].status = .unspent
+                    proofs[i].sentTokenID = nil
+                }
+                transactions.removeAll { $0.id == txID }
+            }
+            throw CashuWalletError.storageUnavailable
+        }
         return encoded
     }
 
@@ -604,7 +670,8 @@ final class CashuWalletStore: ObservableObject {
                     mintURL: first.mintURL,
                     unit: first.unit,
                     inputProofs: inputProofs,
-                    outputAmounts: CashuProtocol.splitAmountToDenominations(total)
+                    outputAmounts: CashuProtocol.splitAmountToDenominations(total),
+                    generation: gen
                 )
                 guard wipeGeneration == gen else { return }
                 let consumedIDs = Set(entries.map(\.id))
@@ -677,7 +744,8 @@ final class CashuWalletStore: ObservableObject {
             mintURL: first.mintURL,
             unit: first.unit,
             inputProofs: inputs,
-            outputAmounts: CashuProtocol.splitAmountToDenominations(amount)
+            outputAmounts: CashuProtocol.splitAmountToDenominations(amount),
+            generation: gen
         )
         guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
 
@@ -742,6 +810,7 @@ final class CashuWalletStore: ObservableObject {
                     keys = cached
                 } else {
                     keys = try await mintClient.fetchKeys(mintURL: intent.mintURL, keysetID: intent.keysetID)
+                    guard wipeGeneration == gen else { return }
                     cachedKeysets[intent.mintURL, default: [:]][intent.keysetID] = keys
                 }
 
@@ -848,10 +917,15 @@ final class CashuWalletStore: ObservableObject {
         mintURL: String,
         unit: String,
         inputProofs: [CashuProof],
-        outputAmounts: [Int]
+        outputAmounts: [Int],
+        generation gen: UInt64
     ) async throws -> [CashuProof] {
+        guard wipeGeneration == gen, !loadUnavailable else {
+            throw CashuWalletError.storageUnavailable
+        }
         // Resolve active keyset for unit & ensure we have its pubkeys
         let keysets = try await mintClient.fetchKeysets(mintURL: mintURL)
+        guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
         guard let activeKeyset = keysets.first(where: { $0.active && $0.unit == unit }) ?? keysets.first(where: { $0.active }) else {
             throw CashuMintError.invalidResponse
         }
@@ -860,10 +934,11 @@ final class CashuWalletStore: ObservableObject {
             keys = cached
         } else {
             keys = try await mintClient.fetchKeys(mintURL: mintURL, keysetID: activeKeyset.id)
+            guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
             cachedKeysets[mintURL, default: [:]][activeKeyset.id] = keys
         }
 
-        // Blind outputs and persist the swap intent BEFORE submitting to the mint
+        // Blind outputs and durably persist the swap intent BEFORE submitting to the mint
         // so lost responses or mid-swap crashes remain recoverable via NUT-09/NUT-07.
         var drafts: [CashuBlindedDraft] = []
         drafts.reserveCapacity(outputAmounts.count)
@@ -871,6 +946,7 @@ final class CashuWalletStore: ObservableObject {
             drafts.append(try CashuProtocol.blindMessage(amount: amount, keysetID: activeKeyset.id))
         }
 
+        guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
         let intentID = UUID().uuidString
         let intent = PendingSwapIntent(
             id: intentID,
@@ -890,7 +966,10 @@ final class CashuWalletStore: ObservableObject {
             createdAt: now()
         )
         pendingSwaps.append(intent)
-        persistToDisk()
+        guard persistToDisk() else {
+            pendingSwaps.removeAll { $0.id == intentID }
+            throw CashuWalletError.storageUnavailable
+        }
 
         let signatures: [CashuBlindSignature]
         do {
@@ -900,10 +979,12 @@ final class CashuWalletStore: ObservableObject {
                 outputs: drafts.map(\.message)
             )
         } catch let error as CashuMintError where isDefinitiveRejection(error) {
+            guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
             pendingSwaps.removeAll { $0.id == intentID }
             persistToDisk()
             throw error
         }
+        guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
         guard signatures.count == drafts.count else {
             throw CashuMintError.invalidResponse
         }
@@ -1082,8 +1163,9 @@ final class CashuWalletStore: ObservableObject {
         return key
     }
 
-    private func persistToDisk() {
-        guard !loadUnavailable, let key = ensureEncryptionKey() else { return }
+    @discardableResult
+    private func persistToDisk() -> Bool {
+        guard !loadUnavailable, let key = ensureEncryptionKey() else { return false }
         let snapshot = Snapshot(
             proofs: proofs,
             cachedKeysets: cachedKeysets,
@@ -1094,8 +1176,10 @@ final class CashuWalletStore: ObservableObject {
             let plaintext = try JSONEncoder().encode(snapshot)
             let sealed = try ChaChaPoly.seal(plaintext, using: key)
             try fileStore.writeRaw(sealed.combined)
+            return true
         } catch {
             SecureLogger.error("CashuWalletStore: failed to persist encrypted wallet: \(error)", category: .session)
+            return false
         }
     }
 }

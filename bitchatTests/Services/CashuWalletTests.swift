@@ -282,6 +282,114 @@ struct CashuWalletTests {
         #expect(restartedStore.spendableBalance(unit: "sat") == 96)
     }
 
+    @Test @MainActor func overflowingV3TokenAmountIsRejectedWithoutTrapping() async throws {
+        let mint = try MockCashuMint()
+        let p = try mint.mintProof(amount: 1)
+        let root: [String: Any] = [
+            "token": [[
+                "mint": "https://mint.example.com",
+                "proofs": [
+                    ["id": p.id, "amount": Int.max, "secret": "s1", "C": p.C],
+                    ["id": p.id, "amount": 1, "secret": "s2", "C": p.C]
+                ]
+            ]],
+            "unit": "sat"
+        ]
+        let jsonData = try JSONSerialization.data(withJSONObject: root)
+        let b64 = jsonData.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let crafted = "cashuA" + b64
+
+        #expect(throws: CashuProtocolError.invalidToken) {
+            _ = try CashuProtocol.decodeTokens(from: crafted)
+        }
+    }
+
+    @Test @MainActor func multiMintV3TokenClaimsAllEntries() async throws {
+        let mint = try MockCashuMint()
+        let p1 = try mint.mintProof(amount: 16, secret: "mint-a-secret")
+        let p2 = try mint.mintProof(amount: 32, secret: "mint-b-secret")
+        let root: [String: Any] = [
+            "token": [
+                [
+                    "mint": "https://mint-a.example.com",
+                    "proofs": [["id": p1.id, "amount": p1.amount, "secret": p1.secret, "C": p1.C]]
+                ],
+                [
+                    "mint": "https://mint-b.example.com",
+                    "proofs": [["id": p2.id, "amount": p2.amount, "secret": p2.secret, "C": p2.C]]
+                ]
+            ],
+            "unit": "sat"
+        ]
+        let jsonData = try JSONSerialization.data(withJSONObject: root)
+        let b64 = jsonData.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let v3Multi = "cashuA" + b64
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-multi-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+
+        let outcome = try await store.claimToken(v3Multi, fromPeer: "Bob", attemptOnlineSwap: true)
+        #expect(outcome == .claimedOnline(amount: 48, unit: "sat", mintHost: "mint-a.example.com +1"))
+        #expect(store.spendableBalance(unit: "sat") == 48)
+        #expect(store.spendableBalance(unit: "sat", mintURL: "https://mint-a.example.com") == 16)
+        #expect(store.spendableBalance(unit: "sat", mintURL: "https://mint-b.example.com") == 32)
+        #expect(store.isTokenClaimed(v3Multi))
+    }
+
+    @Test @MainActor func prepareSendTokenRollsBackWhenPersistenceFails() async throws {
+        let mint = try MockCashuMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-unwritable-\(UUID().uuidString)")
+        let blockedFileURL = tempDir.appendingPathComponent("wallet.sealed")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: blockedFileURL,
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+
+        let incoming = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 32)]
+        )
+        let encodedIn = try CashuProtocol.encodeV4Token(incoming)
+        _ = try await store.claimToken(encodedIn, attemptOnlineSwap: true)
+        #expect(store.spendableBalance(unit: "sat") == 32)
+
+        // Replace the wallet file with a directory so atomic writeRaw fails
+        try FileManager.default.removeItem(at: blockedFileURL)
+        try FileManager.default.createDirectory(at: blockedFileURL, withIntermediateDirectories: true)
+
+        await #expect(throws: CashuWalletError.storageUnavailable) {
+            _ = try await store.prepareSendToken(amount: 32, unit: "sat", allowOnlineSplit: false)
+        }
+        // Proof must stay unspent after rollback (never exposed as a duplicate bearer token)
+        #expect(store.spendableBalance(unit: "sat") == 32)
+    }
+
     @Test func onionMintURLAllowedOnlyWhenTorEnabled() {
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: true) != nil)
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: false) == nil)
