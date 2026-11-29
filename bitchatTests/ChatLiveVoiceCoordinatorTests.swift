@@ -920,6 +920,50 @@ struct ChatLiveVoiceCoordinatorTests {
         #expect(try Data(contentsOf: fallbackURL) == ADTSFramer.frame(frame))
     }
 
+    @Test func rescheduleIdleTimeoutExtendsMonotonicDeadlineAndFinalizesAllFrames() async throws {
+        let (store, incoming, cleanup) = try makeTempStore()
+        defer { cleanup() }
+
+        let context = MockChatLiveVoiceContext()
+        let coordinator = ChatLiveVoiceCoordinator(
+            context: context,
+            fileStore: store,
+            sweepsOnInit: false,
+            idleTimeoutSeconds: 0.05
+        )
+        coordinator.liveVoiceEnabled = { true }
+
+        let burstID = makeBurstID(0x94)
+        let frame1 = Data(repeating: 0x05, count: 40)
+        let frame2 = Data(repeating: 0x06, count: 44)
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([frame1]))), to: coordinator, from: peer)
+        let bubble = try #require(context.handledPrivateMessages.first)
+        let firstDeadline = try #require(coordinator._test_idleDeadline(forBurstID: burstID, peerID: peer))
+
+        // Ensure at least one monotonic tick elapses without yielding off MainActor
+        // so the test cannot flake even if the runner stalls before packet 2.
+        let mark = ContinuousClock.now
+        while ContinuousClock.now == mark {
+            continue
+        }
+
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 2, kind: .frames([frame2]))), to: coordinator, from: peer)
+        let extendedDeadline = try #require(coordinator._test_idleDeadline(forBurstID: burstID, peerID: peer))
+        #expect(extendedDeadline > firstDeadline)
+        #expect(coordinator.isLiveVoiceMessage(bubble))
+
+        let finalized = await TestHelpers.waitUntil(
+            { !coordinator.isLiveVoiceMessage(bubble) },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(finalized)
+        #expect(ContinuousClock.now >= extendedDeadline)
+        #expect(coordinator._test_idleDeadline(forBurstID: burstID, peerID: peer) == nil)
+
+        let fallbackURL = incoming.appendingPathComponent(fallbackName(burstID: burstID, peerID: peer))
+        #expect(try Data(contentsOf: fallbackURL) == ADTSFramer.frame(frame1) + ADTSFramer.frame(frame2))
+    }
+
     @Test func canceledAssemblyIdleTaskDoesNotFinalizeReplacementWithSameBurstID() async throws {
         let (store, incoming, cleanup) = try makeTempStore()
         defer { cleanup() }

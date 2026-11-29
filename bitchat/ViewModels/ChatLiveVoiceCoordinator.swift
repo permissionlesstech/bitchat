@@ -236,7 +236,7 @@ final class ChatLiveVoiceCoordinator {
         /// `ChatLiveVoiceCoordinator.gapSkipSeconds` the gap is skipped.
         var gapSince: Date?
         var player: PTTBurstPlayer?
-        var idleDeadline = Date.distantFuture
+        var idleDeadline: ContinuousClock.Instant = .now
         var idleTask: Task<Void, Never>?
         var gapRedrain: Task<Void, Never>?
 
@@ -1055,28 +1055,27 @@ final class ChatLiveVoiceCoordinator {
     // MARK: - Timers
 
     private func rescheduleIdleTimeout(for assembly: Assembly) {
-        assembly.idleDeadline = Date().addingTimeInterval(idleTimeoutSeconds)
+        assembly.idleDeadline = ContinuousClock.now.advanced(by: .seconds(idleTimeoutSeconds))
         guard assembly.idleTask == nil else { return }
         let key = assembly.key
         assembly.idleTask = Task { @MainActor [weak self, weak assembly] in
             while !Task.isCancelled {
-                // Compute the next sleep or finalize synchronously so strong
+                // Compute the next deadline or finalize synchronously so strong
                 // references to `self` and `assembly` are never held across
                 // `Task.sleep` (which would outlive the `unowned` context).
-                let sleepNanoseconds: UInt64? = {
+                let nextDeadline: ContinuousClock.Instant? = {
                     guard let self,
                           let assembly,
                           self.assemblies[key] === assembly else { return nil }
-                    let remaining = assembly.idleDeadline.timeIntervalSinceNow
-                    if remaining <= 0 {
+                    if ContinuousClock.now >= assembly.idleDeadline {
                         // Talker went silent/out of range without an END.
                         self.finalize(assembly)
                         return nil
                     }
-                    return max(UInt64(remaining * 1_000_000_000), 1_000_000)
+                    return assembly.idleDeadline
                 }()
-                guard let sleepNanoseconds else { return }
-                try? await Task.sleep(nanoseconds: sleepNanoseconds)
+                guard let nextDeadline else { return }
+                try? await Task.sleep(until: nextDeadline, clock: .continuous)
             }
         }
     }
@@ -1176,6 +1175,10 @@ final class ChatLiveVoiceCoordinator {
                 continuation.resume()
             }
         }
+    }
+
+    func _test_idleDeadline(forBurstID burstID: Data, peerID: PeerID) -> ContinuousClock.Instant? {
+        assemblies[AssemblyKey(peerID: peerID, scope: .directMessage, burstID: burstID)]?.idleDeadline
     }
     #endif
 }
