@@ -723,7 +723,8 @@ struct MessageDeduplicationServiceTests {
         #expect(service.hasProcessedNostrEvent("old-2"))
     }
 
-    @Test @MainActor func clearNostrCaches_blocksInFlightPreloadFromRepopulatingCache() async throws {
+    /// A channel switch runs at startup while the disk read is still pending.
+    @Test @MainActor func clearNostrCaches_keepsInFlightPreloadAndDropsEarlierLiveIDs() async throws {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("dedup-clear-race-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: fileURL) }
@@ -756,11 +757,48 @@ struct MessageDeduplicationServiceTests {
                 continuation.resume()
             }
         }
+        service.recordNostrEvent("geo-live", persist: false)
         service.clearNostrCaches()
         allowRead.signal()
         await service.waitForNostrEventPreload()
 
-        #expect(!service.hasProcessedNostrEvent("old-1"))
+        #expect(service.hasProcessedNostrEvent("old-1"))
+        #expect(!service.hasProcessedNostrEvent("geo-live"))
+    }
+
+    @Test @MainActor func clearNostrCaches_keepsPendingRetryAfterTransientReadError() async throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dedup-clear-retry-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        try JSONEncoder().encode(["old-1"]).write(to: fileURL, options: [.atomic])
+
+        final class LockState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var locked = true
+            var isLocked: Bool { lock.withLock { locked } }
+            func unlockStorage() { lock.withLock { locked = false } }
+        }
+
+        let lockState = LockState()
+        let store = NostrProcessedEventStore(fileURL: fileURL, readData: { url in
+            if lockState.isLocked {
+                throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)
+            }
+            return try Data(contentsOf: url)
+        })
+        let service = MessageDeduplicationService(
+            contentCapacity: 10,
+            nostrEventCapacity: 10,
+            nostrEventStore: store,
+            persistDebounceNanoseconds: 0
+        )
+
+        await service.waitForNostrEventPreload()
+        service.clearNostrCaches()
+        lockState.unlockStorage()
+        await service.waitForNostrEventPreload()
+
+        #expect(service.hasProcessedNostrEvent("old-1"))
     }
 }
 

@@ -172,7 +172,6 @@ final class MessageDeduplicationService {
     private var persistTask: Task<Void, Never>?
     private var pendingPersistIDs: [String] = []
     private var clearAllGeneration: UInt64 = 0
-    private var nostrCacheGeneration: UInt64 = 0
     private var preloadTask: Task<Void, Never>?
     private var isNostrPreloadSettled = false
     private var needsNostrPreloadRetry = false
@@ -221,7 +220,6 @@ final class MessageDeduplicationService {
 
     private func startNostrPreloadTask(from store: NostrProcessedEventStore) -> Task<Void, Never> {
         let expectedClearGeneration = clearAllGeneration
-        let expectedCacheGeneration = nostrCacheGeneration
         return Task { @MainActor [weak self] in
             let outcome = await withCheckedContinuation { continuation in
                 store.loadAsyncOutcome { outcome in
@@ -231,24 +229,17 @@ final class MessageDeduplicationService {
             guard let self else { return }
             self.completeNostrPreload(
                 outcome: outcome,
-                expectedClearGeneration: expectedClearGeneration,
-                expectedCacheGeneration: expectedCacheGeneration
+                expectedClearGeneration: expectedClearGeneration
             )
         }
     }
 
     private func completeNostrPreload(
         outcome: NostrProcessedEventStore.AsyncLoadResult,
-        expectedClearGeneration: UInt64,
-        expectedCacheGeneration: UInt64
+        expectedClearGeneration: UInt64
     ) {
-        if expectedCacheGeneration == nostrCacheGeneration {
-            preloadTask = nil
-        }
-        guard expectedClearGeneration == clearAllGeneration,
-              expectedCacheGeneration == nostrCacheGeneration else {
-            return
-        }
+        guard expectedClearGeneration == clearAllGeneration else { return }
+        preloadTask = nil
 
         if outcome.didFailTransiently {
             isNostrPreloadSettled = false
@@ -392,7 +383,6 @@ final class MessageDeduplicationService {
     /// private-envelope record goes with everything else.
     func clearAll() {
         clearAllGeneration &+= 1
-        nostrCacheGeneration &+= 1
         preloadTask?.cancel()
         preloadTask = nil
         isNostrPreloadSettled = true
@@ -412,12 +402,9 @@ final class MessageDeduplicationService {
     /// channel switch, so the disk record deliberately survives — wiping it
     /// here would forfeit cross-launch private-envelope dedup each time the
     /// user changes channels (flagged by Codex on #1398).
+    /// A pending preload or retry also survives: the first switch runs at
+    /// startup, while the disk read is still pending.
     func clearNostrCaches() {
-        nostrCacheGeneration &+= 1
-        preloadTask?.cancel()
-        preloadTask = nil
-        isNostrPreloadSettled = true
-        needsNostrPreloadRetry = false
         prePreloadSessionEventIDs.removeAll()
         nostrEventCache.clear()
     }
