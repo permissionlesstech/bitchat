@@ -87,6 +87,12 @@ struct IdentityCache: Codable {
     // cleanly. Local-only; never transmitted.
     var nearbyNotificationMutedFingerprints: Set<String>? = nil
 
+    // Fingerprint -> lowercased Nostr pubkey hex that was linked-blocked when
+    // blocking that Noise identity. Kept outside FavoritesPersistenceService so
+    // unblocking a previously one-sided favorite (whose favorites record was
+    // deleted on block) can still clear both blocklists, even across restarts.
+    var blockedNostrPubkeysByFingerprint: [String: String]? = nil
+
     // Vouching (transitive verification). All three fields are Optional so
     // caches persisted before this feature decode cleanly — decodeIfPresent
     // is used below, and a missing key must not trip the "unreadable cache"
@@ -136,6 +142,7 @@ struct IdentityCache: Codable {
         verifiedFingerprints = try container.decodeIfPresent(Set<String>.self, forKey: .verifiedFingerprints) ?? []
         blockedNostrPubkeys = try container.decodeIfPresent(Set<String>.self, forKey: .blockedNostrPubkeys) ?? []
         nearbyNotificationMutedFingerprints = try container.decodeIfPresent(Set<String>.self, forKey: .nearbyNotificationMutedFingerprints)
+        blockedNostrPubkeysByFingerprint = try container.decodeIfPresent([String: String].self, forKey: .blockedNostrPubkeysByFingerprint)
         vouchesByVouchee = try container.decodeIfPresent([String: [VouchRecord]].self, forKey: .vouchesByVouchee)
         vouchBatchSentAt = try container.decodeIfPresent([String: Date].self, forKey: .vouchBatchSentAt)
         verifiedAt = try container.decodeIfPresent([String: Date].self, forKey: .verifiedAt)

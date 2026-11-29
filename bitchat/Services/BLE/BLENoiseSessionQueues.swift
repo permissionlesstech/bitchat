@@ -14,6 +14,10 @@ struct BLEPendingTypedPayload: Equatable {
 }
 
 struct BLENoiseSessionQueues {
+    /// Bounds queued pre-handshake control/media payloads per peer so a peer
+    /// that never finishes a handshake cannot grow RAM without bound.
+    static let maxTypedPayloadsPerPeer = 128
+
     private var privateMessagesByPeerID: [PeerID: [BLEPendingPrivateMessage]] = [:]
     private var typedPayloadsByPeerID: [PeerID: [BLEPendingTypedPayload]] = [:]
 
@@ -41,10 +45,32 @@ struct BLENoiseSessionQueues {
         privateMessagesByPeerID[peerID, default: []].insert(contentsOf: messages, at: 0)
     }
 
-    mutating func appendTypedPayload(_ payload: Data, transferId: String? = nil, for peerID: PeerID) {
-        typedPayloadsByPeerID[peerID, default: []].append(
-            BLEPendingTypedPayload(payload: payload, transferId: transferId)
-        )
+    @discardableResult
+    mutating func appendTypedPayload(
+        _ payload: Data,
+        transferId: String? = nil,
+        for peerID: PeerID
+    ) -> BLEPendingTypedPayload? {
+        let entry = BLEPendingTypedPayload(payload: payload, transferId: transferId)
+        var queue = typedPayloadsByPeerID[peerID] ?? []
+        // Deduplicate identical control payloads (e.g. repeated read/delivery
+        // receipts queued before handshake completion).
+        if transferId == nil, queue.contains(entry) {
+            return nil
+        }
+        queue.append(entry)
+        var evicted: BLEPendingTypedPayload?
+        if queue.count > Self.maxTypedPayloadsPerPeer {
+            // Prefer evicting the oldest non-media control payload over an
+            // in-flight media transfer tracked by TransferProgressManager.
+            if let controlIndex = queue.firstIndex(where: { $0.transferId == nil }) {
+                evicted = queue.remove(at: controlIndex)
+            } else {
+                evicted = queue.removeFirst()
+            }
+        }
+        typedPayloadsByPeerID[peerID] = queue
+        return evicted
     }
 
     mutating func takeTypedPayloads(for peerID: PeerID) -> [BLEPendingTypedPayload] {
@@ -58,6 +84,12 @@ struct BLENoiseSessionQueues {
             payloads.contains { $0.transferId == transferId }
         }
     }
+
+    #if DEBUG
+    func typedPayloadCount(for peerID: PeerID) -> Int {
+        typedPayloadsByPeerID[peerID]?.count ?? 0
+    }
+    #endif
 
     @discardableResult
     mutating func removeTypedPayload(transferId: String) -> Bool {

@@ -15,6 +15,35 @@ import UIKit
 import AppKit
 #endif
 
+/// The part of `UNUserNotificationCenter` that posting uses, so ordering
+/// against a panic wipe can be tested without the live system center.
+protocol NotificationCenterPosting: Sendable {
+    func add(_ request: UNNotificationRequest) async throws
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String])
+    func removePendingNotificationRequests(withIdentifiers identifiers: [String])
+}
+
+extension UNUserNotificationCenter: NotificationCenterPosting {}
+
+/// Counts panic wipes so a notification post still on its way to the center
+/// can detect when a wipe overtook it.
+final class NotificationPostGeneration: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt = 0
+
+    var current: UInt {
+        lock.withLock { value }
+    }
+
+    func invalidate() {
+        lock.withLock { value &+= 1 }
+    }
+
+    func isCurrent(_ generation: UInt) -> Bool {
+        lock.withLock { value == generation }
+    }
+}
+
 final class NotificationService {
     struct Dependencies {
         var requestAuthorization: (UNAuthorizationOptions, @escaping (Bool, Error?) -> Void) -> Void
@@ -31,14 +60,23 @@ final class NotificationService {
             removeAllPending: {}
         )
 
-        static func system(center: UNUserNotificationCenter = .current()) -> Dependencies {
+        static func system(
+            center: UNUserNotificationCenter = .current(),
+            generation: NotificationPostGeneration = NotificationPostGeneration()
+        ) -> Dependencies {
             Dependencies(
                 requestAuthorization: { options, completion in
                     center.requestAuthorization(options: options, completionHandler: completion)
                 },
                 deliver: { request in
+                    let postedIn = generation.current
                     Task {
-                        try? await center.add(request)
+                        await NotificationService.deliver(
+                            request,
+                            postedIn: postedIn,
+                            to: center,
+                            generation: generation
+                        )
                     }
                 },
                 setCategories: { categories in
@@ -54,6 +92,22 @@ final class NotificationService {
         }
     }
 
+    /// Delivers a notification request while fencing against concurrent panic wipes:
+    /// drops the post if a wipe occurred before `add`, and immediately removes it
+    /// from delivered/pending queues if a wipe occurred while `add` was in flight.
+    static func deliver(
+        _ request: UNNotificationRequest,
+        postedIn: UInt,
+        to center: NotificationCenterPosting,
+        generation: NotificationPostGeneration
+    ) async {
+        guard generation.isCurrent(postedIn) else { return }
+        try? await center.add(request)
+        guard !generation.isCurrent(postedIn) else { return }
+        center.removeDeliveredNotifications(withIdentifiers: [request.identifier])
+        center.removePendingNotificationRequests(withIdentifiers: [request.identifier])
+    }
+
     static let shared = NotificationService()
 
     /// Category for the "bitchatters nearby" notification, carrying the wave quick action.
@@ -65,19 +119,19 @@ final class NotificationService {
     /// or disclosing which geohash it came from.
     private enum Redacted {
         static var directMessageTitle: String {
-            String(localized: "notification.redacted.dm.title", defaultValue: "🔒 new dm", comment: "Lock-screen notification title for a received direct message when message previews are hidden; deliberately names neither the sender nor the content")
+            String(localized: "notification.redacted.dm.title", defaultValue: "🔒 New DM", comment: "Lock-screen notification title for a received direct message when message previews are hidden; deliberately names neither the sender nor the content")
         }
         static var mentionTitle: String {
-            String(localized: "notification.redacted.mention.title", defaultValue: "🫵 you were mentioned", comment: "Lock-screen notification title telling someone they were mentioned when message previews are hidden; deliberately omits who mentioned them")
+            String(localized: "notification.redacted.mention.title", defaultValue: "🫵 You were mentioned", comment: "Lock-screen notification title telling someone they were mentioned when message previews are hidden; deliberately omits who mentioned them")
         }
         static var geohashActivityTitle: String {
-            String(localized: "notification.redacted.geohash.title", defaultValue: "📍 new activity nearby", comment: "Lock-screen notification title for activity in a location channel when message previews are hidden; deliberately omits the geohash")
+            String(localized: "notification.redacted.geohash.title", defaultValue: "📍 New activity nearby", comment: "Lock-screen notification title for activity in a location channel when message previews are hidden; deliberately omits the geohash")
         }
         static var verificationTitle: String {
-            String(localized: "notification.redacted.verification.title", defaultValue: "✅ peer verified", comment: "Lock-screen notification title for peer verification when message previews are hidden; deliberately omits the peer nickname")
+            String(localized: "notification.redacted.verification.title", defaultValue: "✅ Peer verified", comment: "Lock-screen notification title for peer verification when message previews are hidden; deliberately omits the peer nickname")
         }
         static var body: String {
-            String(localized: "notification.redacted.body", defaultValue: "open bitchat to read", comment: "Lock-screen notification body shown in place of the message text when message previews are hidden")
+            String(localized: "notification.redacted.body", defaultValue: "Open bitchat to read", comment: "Lock-screen notification body shown in place of the message text when message previews are hidden")
         }
     }
 
@@ -94,6 +148,7 @@ final class NotificationService {
 
     private let isRunningTestsProvider: () -> Bool
     private let dependencies: Dependencies
+    private let postGeneration: NotificationPostGeneration
 
     /// Returns true if running in test environment (XCTest, Swift Testing, or CI)
     private var isRunningTests: Bool {
@@ -101,26 +156,35 @@ final class NotificationService {
     }
 
     private init() {
+        let postGeneration = NotificationPostGeneration()
+        self.postGeneration = postGeneration
         self.hidePreviewsProvider = { NotificationPrivacySettings.hideMessagePreviews }
         self.isRunningTestsProvider = { TestEnvironment.isRunningTests }
-        self.dependencies = TestEnvironment.isRunningTests ? .noop : .system()
+        self.dependencies = TestEnvironment.isRunningTests
+            ? .noop
+            : .system(generation: postGeneration)
     }
 
     internal init(
         isRunningTestsProvider: @escaping () -> Bool = { TestEnvironment.isRunningTests },
         dependencies: Dependencies = .noop,
+        postGeneration: NotificationPostGeneration = NotificationPostGeneration(),
         hidePreviewsProvider: @escaping () -> Bool = { NotificationPrivacySettings.hideMessagePreviews }
     ) {
         self.isRunningTestsProvider = isRunningTestsProvider
         self.dependencies = dependencies
+        self.postGeneration = postGeneration
         self.hidePreviewsProvider = hidePreviewsProvider
     }
 
-    /// Panic-wipe hook: removes all delivered and pending local notifications
-    /// from Notification Center so sender names, previews, and routing metadata
-    /// cannot linger on a seized device after a wipe.
+    /// Panic-wipe hook: invalidates any in-flight posts and removes all delivered
+    /// and pending local notifications from Notification Center so sender names,
+    /// previews, and routing metadata cannot linger after a wipe. Removal, not
+    /// erasure — the system's own record of shown alerts is outside the app's reach.
     func clearAllNotificationsForPanic() {
         guard !isRunningTests else { return }
+        // Invalidate first so a post finishing concurrently takes itself back out.
+        postGeneration.invalidate()
         dependencies.removeAllPending()
         dependencies.removeAllDelivered()
     }
@@ -178,8 +242,8 @@ final class NotificationService {
     }
 
     func sendMentionNotification(from sender: String, message: String) {
-        let title = hidePreviews ? Redacted.mentionTitle : "🫵 you were mentioned by \(sender)"
-        let body = hidePreviews ? Redacted.body : message
+        let title = hidePreviews ? Redacted.mentionTitle : "🫵 You were mentioned by \(sender)"
+        let body = hidePreviews ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
         let identifier = "mention-\(UUID().uuidString)"
 
         sendLocalNotification(title: title, body: body, identifier: identifier)
@@ -187,11 +251,11 @@ final class NotificationService {
 
     func sendPrivateMessageNotification(from sender: String, message: String, peerID: PeerID) {
         let title = hidePreviews ? Redacted.directMessageTitle : "🔒 DM from \(sender)"
-        let body = hidePreviews ? Redacted.body : message
+        let body = hidePreviews ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
         let identifier = "private-\(UUID().uuidString)"
         // Routing payload, not display copy: `userInfo` never reaches the lock
         // screen, and the conversation to open still has to be identifiable.
-        let userInfo = ["peerID": peerID.id, "senderName": sender]
+        let userInfo = ["peerID": peerID.id]
 
         sendLocalNotification(title: title, body: body, identifier: identifier, userInfo: userInfo)
     }
