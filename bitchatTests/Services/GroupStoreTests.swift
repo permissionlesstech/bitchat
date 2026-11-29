@@ -214,6 +214,7 @@ struct GroupStoreTests {
             kept = try #require(store.createGroup(named: "kept", creator: creator))
             orphaned = try #require(store.createGroup(named: "orphaned", creator: creator))
         }
+        AppSupportFileStore.drainPendingWrites()
         // Loading bypasses `upsert`: a second entry handing `kept` to another
         // creator, and an entry whose creator is missing from its roster.
         let rehomed = BitchatGroup(
@@ -245,6 +246,7 @@ struct GroupStoreTests {
 
         let store = GroupStore(keychain: keychain, fileURL: fileURL)
         let group = try #require(store.createGroup(named: "gone", creator: makeMember(seed: 0xC1)))
+        AppSupportFileStore.drainPendingWrites()
         #expect(FileManager.default.fileExists(atPath: fileURL.path))
 
         store.wipe()
@@ -346,5 +348,30 @@ struct GroupStoreTests {
         #expect(!store.upsert(overflowGroup, key: key))
         #expect(store.groups.count == BitchatGroup.maxGroups)
         #expect(store.key(forGroupID: overflowID) == nil)
+    }
+
+    @Test func retriesUnavailableLoadOnMutationAfterKeychainUnlocks() throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        // Persist an existing group while unlocked.
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL)
+        let existing = try #require(initial.createGroup(named: "original", creator: makeMember(seed: 0xE1)))
+        AppSupportFileStore.drainPendingWrites()
+
+        // Relaunch while Keychain is locked: startup read becomes unavailable.
+        keychain.simulatedReadError = .deviceLocked
+        let relaunched = GroupStore(keychain: keychain, fileURL: fileURL)
+        #expect(relaunched.groups.isEmpty)
+
+        // Once unlocked, creating a new group retries loading the original group
+        // and durably persists both instead of silently discarding writes forever.
+        keychain.simulatedReadError = nil
+        let added = try #require(relaunched.createGroup(named: "after-unlock", creator: makeMember(seed: 0xE2)))
+        AppSupportFileStore.drainPendingWrites()
+
+        let verified = GroupStore(keychain: keychain, fileURL: fileURL)
+        #expect(Set(verified.groups.map(\.groupID)) == Set([existing.groupID, added.groupID]))
     }
 }
