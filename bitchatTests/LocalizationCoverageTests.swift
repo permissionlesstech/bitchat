@@ -440,6 +440,16 @@ struct LocalizationCoverageTests {
         }
     }
 
+    @Test func languageEndonymsUseNormalCaseForMenuDisplay() {
+        #expect(AppLanguageSettings.endonym(for: "en") == "English")
+        #expect(AppLanguageSettings.endonym(for: "de") == "Deutsch")
+        #expect(AppLanguageSettings.endonym(for: "es") == "Español")
+        #expect(AppLanguageSettings.endonym(for: "fr") == "Français")
+        #expect(AppLanguageSettings.endonym(for: "pt-BR") == "Português (Brasil)")
+        #expect(AppLanguageSettings.endonym(for: "ru") == "Русский")
+        #expect(AppLanguageSettings.endonym(for: "vi") == "Tiếng Việt")
+    }
+
     /// A literal `String(localized:)` key, with where it was written.
     private struct KeyReference {
         let key: String
