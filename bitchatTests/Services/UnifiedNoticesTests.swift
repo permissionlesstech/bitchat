@@ -210,7 +210,7 @@ struct UnifiedNoticesTests {
 
         // Wipe clears bridgedEventIDs so a subsequent delete cannot leak pre-wipe Nostr event IDs.
         store.wipe()
-        try await Task.sleep(nanoseconds: 50_000_000)
+        await drainMainQueueTwice()
 
         #expect(manager.deletePost(createdPost))
         #expect(deletedEventIDs.isEmpty)
@@ -238,10 +238,21 @@ struct UnifiedNoticesTests {
             ttl: 7
         )
         #expect(store.ingest(wire, packet: packet) == .accepted)
-        try await Task.sleep(nanoseconds: 50_000_000)
+        await drainMainQueueTwice()
         #expect(manager.posts(forGeohash: "9Q8YY").count == 1)
 
         currentNow = baseDate.addingTimeInterval(2 * 60 * 60)
         #expect(manager.posts(forGeohash: "9q8yy").isEmpty)
+    }
+
+    @MainActor
+    private func drainMainQueueTwice() async {
+        for _ in 0..<2 {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+        }
     }
 }

@@ -456,7 +456,7 @@ struct BoardStoreTests {
         #expect(store.ingest(older.wire, packet: older.packet) == .accepted)
         #expect(!store.posts(forGeohash: "9q8yy").contains { $0.postID == older.post.postID })
 
-        try await Task.sleep(nanoseconds: 50_000_000)
+        await drainMainQueueTwice()
         #expect(!arrivedIDs.contains(older.post.postID))
         #expect(arrivedIDs.count == BoardStore.Limits.maxPostsPerAuthor)
     }
@@ -468,13 +468,24 @@ struct BoardStoreTests {
 
         let entry = try makePost(author: author, createdAt: baseMs, lifetimeMs: 60 * 60 * 1000)
         #expect(store.ingest(entry.wire, packet: entry.packet) == .accepted)
-        try await Task.sleep(nanoseconds: 50_000_000)
+        await drainMainQueueTwice()
         #expect(store.postsSnapshot.count == 1)
 
         clock.now = baseDate.addingTimeInterval(2 * 60 * 60)
         store.pruneExpired()
-        try await Task.sleep(nanoseconds: 50_000_000)
+        await drainMainQueueTwice()
         #expect(store.postsSnapshot.isEmpty)
+    }
+
+    @MainActor
+    private func drainMainQueueTwice() async {
+        for _ in 0..<2 {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+        }
     }
 
     @Test func orphanTombstoneWithMaxDeletedAtDoesNotOverflow() throws {

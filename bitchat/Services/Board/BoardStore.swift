@@ -55,11 +55,6 @@ final class BoardStore {
         let rawPacket: Data
     }
 
-    private struct TombstoneKey: Hashable {
-        let postID: Data
-        let authorSigningKey: Data
-    }
-
     private struct StoredTombstone {
         let tombstone: BoardTombstonePacket
         let packet: BitchatPacket
@@ -346,13 +341,9 @@ final class BoardStore {
 
     private func removeTombstonesLocked(_ victims: ArraySlice<StoredTombstone>) {
         guard !victims.isEmpty else { return }
-        let victimKeys = Set(victims.map {
-            TombstoneKey(postID: $0.tombstone.postID, authorSigningKey: $0.tombstone.authorSigningKey)
-        })
+        let victimKeys = Set(victims.map { $0.tombstone.postID + $0.tombstone.authorSigningKey })
         tombstones.removeAll {
-            $0.isOrphan && victimKeys.contains(
-                TombstoneKey(postID: $0.tombstone.postID, authorSigningKey: $0.tombstone.authorSigningKey)
-            )
+            $0.isOrphan && victimKeys.contains($0.tombstone.postID + $0.tombstone.authorSigningKey)
         }
     }
 
