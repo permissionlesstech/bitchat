@@ -70,7 +70,11 @@ private final class MockChatNostrContext: ChatNostrContext {
     private(set) var mentionCheckedMessageIDs: [String] = []
     private(set) var hapticMessageIDs: [String] = []
 
-    func handlePublicMessage(_ message: BitchatMessage) { handledPublicMessages.append(message) }
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool {
+        handledPublicMessages.append(message)
+        return true
+    }
     func checkForMentions(_ message: BitchatMessage) { mentionCheckedMessageIDs.append(message.id) }
     func sendHapticFeedback(for message: BitchatMessage) { hapticMessageIDs.append(message.id) }
     func parseMentions(from content: String) -> [String] { [] }
@@ -767,6 +771,36 @@ struct GeoPresenceTrackerTests {
             context.geohashActivityNotifications.last?.bodyPreview
                 == String(repeating: "x", count: TransportConfig.uiGeoNotifySnippetMaxLen) + "…"
         )
+
+        // Wire reaction syntax is formatted into human-readable preview copy.
+        let reactionEvent = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "[react:12345678:🔥]",
+            geohash: "dr5reg",
+            senderIdentity: sender,
+            nickname: "alice"
+        )
+        coordinator.presence.cooldownPerGeohash("dr5reg", content: "[react:12345678:🔥]", event: reactionEvent)
+        await drainMainQueue()
+        #expect(context.geohashActivityNotifications.last?.bodyPreview == "Reacted 🔥")
+    }
+
+    @Test @MainActor
+    func handleNostrEvent_historyReplayDoesNotTriggerMentionsOrHaptics() async throws {
+        let context = MockChatNostrContext()
+        let coordinator = ChatNostrCoordinator(context: context)
+        let sender = try NostrIdentity.generate()
+
+        let event = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "old mention @me",
+            geohash: "u4pruyd",
+            senderIdentity: sender,
+            nickname: "alice"
+        )
+        coordinator.inbound.handleNostrEvent(event, isHistoryReplay: true)
+
+        #expect(context.handledPublicMessages.count == 1)
+        #expect(context.mentionCheckedMessageIDs.isEmpty)
+        #expect(context.hapticMessageIDs.isEmpty)
     }
 
 }

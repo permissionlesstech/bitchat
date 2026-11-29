@@ -48,6 +48,7 @@ final class GeohashPresenceService: ObservableObject {
 
     private var subscriptions = Set<AnyCancellable>()
     private var heartbeatTimer: GeohashPresenceTimerProtocol?
+    private var pendingLocationUpdateScheduled = false
     private var pendingBroadcastTasks: [UUID: Task<Void, Never>] = [:]
     private var heartbeatGeneration: UInt64 = 0
     private var started = false
@@ -188,6 +189,7 @@ final class GeohashPresenceService: ObservableObject {
     func stopForPanic() {
         started = false
         heartbeatGeneration &+= 1
+        pendingLocationUpdateScheduled = false
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         pendingBroadcastTasks.values.forEach { $0.cancel() }
@@ -214,10 +216,16 @@ final class GeohashPresenceService: ObservableObject {
 
     func handleLocationChange() {
         guard started else { return }
+        // Coalesce bursty startup/GPS channel updates while a 5-second settle
+        // timer is already armed so we don't churn timers or log 4x in 13ms.
+        if pendingLocationUpdateScheduled, heartbeatTimer?.isValid == true {
+            return
+        }
         // When location changes, we trigger an immediate (but slightly delayed) heartbeat
         // to announce presence in the new zone, then reset the loop.
         SecureLogger.debug("Presence: location changed, scheduling update", category: .session)
         heartbeatTimer?.invalidate()
+        pendingLocationUpdateScheduled = true
         
         // Small delay to allow location state to settle
         let generation = heartbeatGeneration
@@ -226,6 +234,7 @@ final class GeohashPresenceService: ObservableObject {
                 guard let self,
                       self.started,
                       self.heartbeatGeneration == generation else { return }
+                self.pendingLocationUpdateScheduled = false
                 self.performHeartbeat()
             }
         }
@@ -242,6 +251,7 @@ final class GeohashPresenceService: ObservableObject {
 
     func scheduleNextHeartbeat() {
         guard started else { return }
+        pendingLocationUpdateScheduled = false
         heartbeatTimer?.invalidate()
         let interval = TimeInterval.random(in: loopMinInterval...loopMaxInterval)
         let generation = heartbeatGeneration

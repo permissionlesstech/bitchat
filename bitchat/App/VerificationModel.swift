@@ -1,6 +1,7 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
 
 struct FingerprintPresentationState: Equatable {
     let peerNickname: String
@@ -36,14 +37,16 @@ enum VerificationScanOutcome: Equatable {
     case invalid
 }
 
+@Observable
 @MainActor
-final class VerificationModel: ObservableObject {
-    @Published private(set) var currentNickname: String
-    @Published private(set) var selectedPeerID: PeerID?
+final class VerificationModel {
+    private(set) var currentNickname: String
+    private(set) var selectedPeerID: PeerID?
+    private(set) var trustRevision: UInt64 = 0
 
-    private let chatViewModel: ChatViewModel
-    private let peerIdentityStore: PeerIdentityStore
-    private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private let chatViewModel: ChatViewModel
+    @ObservationIgnored private let peerIdentityStore: PeerIdentityStore
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     init(
         chatViewModel: ChatViewModel,
@@ -120,15 +123,17 @@ final class VerificationModel: ObservableObject {
         // without waiting for an unrelated mesh event.
         chatViewModel.unifiedPeerService.refreshPeers()
         NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
-        objectWillChange.send()
+        trustRevision &+= 1
     }
 
     func isVerified(peerID: PeerID) -> Bool {
+        _ = trustRevision
         guard let fingerprint = chatViewModel.getFingerprint(for: peerID) else { return false }
         return peerIdentityStore.isVerified(fingerprint)
     }
 
     func fingerprintPresentation(for peerID: PeerID) -> FingerprintPresentationState {
+        _ = trustRevision
         let statusPeerID = chatViewModel.getShortIDForNoiseKey(peerID)
         let encryptionStatus = chatViewModel.getEncryptionStatus(for: statusPeerID)
         let theirFingerprint = chatViewModel.getFingerprint(for: statusPeerID)
@@ -168,31 +173,45 @@ final class VerificationModel: ObservableObject {
 
     private func bind(privateConversationModel: PrivateConversationModel) {
         chatViewModel.$nickname
+            .removeDuplicates()
+            .dropFirst()
             .receive(on: DispatchQueue.main)
-            .assign(to: &$currentNickname)
+            .sink { [weak self] value in
+                guard let self, self.currentNickname != value else { return }
+                self.currentNickname = value
+            }
+            .store(in: &cancellables)
 
-        privateConversationModel.$selectedPeerID
+        privateConversationModel.selectedPeerIDPublisher
+            .removeDuplicates()
             .receive(on: DispatchQueue.main)
-            .assign(to: &$selectedPeerID)
+            .sink { [weak self] peerID in
+                guard let self, self.selectedPeerID != peerID else { return }
+                self.selectedPeerID = peerID
+            }
+            .store(in: &cancellables)
 
         peerIdentityStore.$encryptionStatuses
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.objectWillChange.send()
+                self?.trustRevision &+= 1
             }
             .store(in: &cancellables)
 
         peerIdentityStore.$verifiedFingerprints
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.objectWillChange.send()
+                self?.trustRevision &+= 1
             }
             .store(in: &cancellables)
 
         chatViewModel.$allPeers
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.objectWillChange.send()
+                self?.trustRevision &+= 1
             }
             .store(in: &cancellables)
 
@@ -203,7 +222,7 @@ final class VerificationModel: ObservableObject {
         NotificationCenter.default.publisher(for: Notification.Name("peerStatusUpdated"))
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.objectWillChange.send()
+                self?.trustRevision &+= 1
             }
             .store(in: &cancellables)
     }

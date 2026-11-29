@@ -308,11 +308,8 @@ struct CommandProcessorTests {
         #expect(context.geohashBlockListChangeCount == 2)
     }
 
-    /// /fav must go through toggleFavorite (which persists by the real noise
-    /// key) — not write the hex peer ID into the favorites store, and not
-    /// send a second favorite notification.
     @MainActor
-    @Test func favoriteCommandTogglesWithoutDirectStoreWrite() async {
+    @Test func removedFavoriteCommandsAreUnknownAndOmittedFromHelp() async {
         let identityManager = MockIdentityManager(MockKeychain())
         let context = MockCommandContextProvider()
         let processor = CommandProcessor(
@@ -320,71 +317,29 @@ struct CommandProcessorTests {
             meshService: MockTransport(),
             identityManager: identityManager
         )
-        let peerID = PeerID(str: "00aa00bb00cc00dd")
-        context.nicknameToPeerID["alice"] = peerID
 
-        let result = await withSelectedChannel(.mesh, context: context) {
+        let favResult = await withSelectedChannel(.mesh, context: context) {
             processor.process("/fav alice")
         }
-
-        switch result {
-        case .success(let message):
-            #expect(message == "added alice to favorites")
+        switch favResult {
+        case .error(let message):
+            #expect(message.contains("unknown command"))
         default:
-            Issue.record("Expected success result")
+            Issue.record("Expected unknown command error for removed /fav")
         }
-        #expect(context.toggledFavorites == [peerID])
-        #expect(context.favoriteNotifications.isEmpty)
-        // The 8-byte routing ID must never be stored as a "noise key".
-        let bogusKey = Data(hexString: peerID.id)!
-        #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bogusKey) == nil)
 
-        // Unfavoriting someone who is not a favorite is a no-op.
         let unfavResult = await withSelectedChannel(.mesh, context: context) {
             processor.process("/unfav alice")
         }
         switch unfavResult {
-        case .success(let message):
-            #expect(message == "alice is not a favorite")
+        case .error(let message):
+            #expect(message.contains("unknown command"))
         default:
-            Issue.record("Expected success result")
-        }
-        #expect(context.toggledFavorites == [peerID])
-    }
-
-    @MainActor
-    @Test func favoriteCommandSurfacesNotFoundAndAmbiguousOutcomes() async {
-        let identityManager = MockIdentityManager(MockKeychain())
-        let context = MockCommandContextProvider()
-        let processor = CommandProcessor(
-            contextProvider: context,
-            meshService: MockTransport(),
-            identityManager: identityManager
-        )
-        let peerID = PeerID(str: "00aa00bb00cc00ee")
-        context.nicknameToPeerID["ghost"] = peerID
-
-        context.toggleFavoriteOutcome = .notFound
-        let notFoundResult = await withSelectedChannel(.mesh, context: context) {
-            processor.process("/fav ghost")
-        }
-        switch notFoundResult {
-        case .error(let msg):
-            #expect(msg.contains("can't find peer"))
-        default:
-            Issue.record("Expected error result when toggleFavorite returns .notFound")
+            Issue.record("Expected unknown command error for removed /unfav")
         }
 
-        context.toggleFavoriteOutcome = .ambiguous
-        let ambiguousResult = await withSelectedChannel(.mesh, context: context) {
-            processor.process("/fav ghost")
-        }
-        switch ambiguousResult {
-        case .error(let msg):
-            #expect(msg.contains("ambiguous"))
-        default:
-            Issue.record("Expected error result when toggleFavorite returns .ambiguous")
-        }
+        #expect(!CommandProcessor.helpText.contains("/fav"))
+        #expect(!CommandProcessor.helpText.contains("/unfav"))
     }
 
     @MainActor
@@ -427,29 +382,6 @@ struct CommandProcessorTests {
         }
         #expect(!identityManager.isBlocked(fingerprint: fingerprint))
         #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
-    }
-
-    @MainActor
-    @Test func favoriteCommandIsRejectedOutsideMesh() async {
-        let identityManager = MockIdentityManager(MockKeychain())
-        let context = MockCommandContextProvider()
-        let processor = CommandProcessor(
-            contextProvider: context,
-            meshService: MockTransport(),
-            identityManager: identityManager
-        )
-        let channel = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pruy"))
-
-        let result = await withSelectedChannel(channel, context: context) {
-            processor.process("/fav alice")
-        }
-
-        switch result {
-        case .error(let message):
-            #expect(message == "favorites are only for mesh peers in #mesh")
-        default:
-            Issue.record("Expected error result")
-        }
     }
 
     // MARK: - /pay
@@ -709,8 +641,6 @@ private final class MockCommandContextProvider: CommandContextProvider {
     private(set) var publicSystemMessages: [String] = []
     private(set) var commandOutputs: [String] = []
     private(set) var commandOutputDestinations: [CommandOutputDestination] = []
-    private(set) var toggledFavorites: [PeerID] = []
-    private(set) var favoriteNotifications: [(peerID: PeerID, isFavorite: Bool)] = []
     private(set) var geohashBlockListChangeCount = 0
 
     init(nickname: String = "tester", idBridge: NostrIdentityBridge = NostrIdentityBridge(keychain: MockKeychain())) {
@@ -779,14 +709,6 @@ private final class MockCommandContextProvider: CommandContextProvider {
     func addCommandOutput(_ content: String, to destination: CommandOutputDestination) {
         commandOutputs.append(content)
         commandOutputDestinations.append(destination)
-    }
-
-    var toggleFavoriteOutcome: FavoriteToggleOutcome = .toggled
-
-    @discardableResult
-    func toggleFavorite(peerID: PeerID) -> FavoriteToggleOutcome {
-        toggledFavorites.append(peerID)
-        return toggleFavoriteOutcome
     }
 
     // Groups: record the parsed subcommand + argument the processor forwarded.

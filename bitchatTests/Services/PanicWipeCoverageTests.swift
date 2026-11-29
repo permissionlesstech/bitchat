@@ -247,15 +247,17 @@ final class PanicWipeCoverageTests: XCTestCase {
         PrivacyModeSettings.setSendReadReceipts(false, in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
 
-        PrivacyModeSettings.resetForPanic(in: defaults, wasTorEnabled: false)
+        PrivacyModeSettings.resetForPanic(in: defaults)
         XCTAssertNil(defaults.object(forKey: PrivacyModeSettings.sendReadReceiptsKey))
         XCTAssertTrue(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
+        XCTAssertTrue(NetworkActivationService.persistedTorPreference(in: defaults))
 
         // Stealth mode preserves read-receipts-off posture across panic wipe.
         PrivacyModeSettings.setMode(.stealth, in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
-        PrivacyModeSettings.resetForPanic(in: defaults, wasTorEnabled: true)
+        PrivacyModeSettings.resetForPanic(in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
+        XCTAssertTrue(NetworkActivationService.persistedTorPreference(in: defaults))
     }
 
     func test_encryptedHistoryStore_wipe_clearsSealedReadReceipts() {
@@ -546,6 +548,17 @@ final class PanicWipeCoverageTests: XCTestCase {
 
         XCTAssertNil(CashuTokenDecoder.decode(huge))
         XCTAssertFalse(CashuTokenDecoder.hasCachedDecode(for: huge))
+    }
+
+    func test_peerColorCache_clearPeerColorCache_evictsCachedSeed() {
+        let seed = "panic-peer-seed-\(UUID().uuidString)"
+
+        _ = Color(peerSeed: seed, isDark: true)
+        XCTAssertTrue(Color.hasCachedPeerColor(for: seed, isDark: true))
+
+        Color.clearPeerColorCache()
+
+        XCTAssertFalse(Color.hasCachedPeerColor(for: seed, isDark: true))
     }
 
     func test_bleService_courierDepositAndSpray_fencedAcrossPanicLifecycle() async throws {

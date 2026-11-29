@@ -151,6 +151,23 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     // Nostr identity
     var blockedNostrPubkeys: Set<String> = []
     var displayNamesByPubkey: [String: String] = [:]
+    var geohashesByGeoDM: [PeerID: String] = [:]
+    var nostrRelayConnected = true
+    var myNostrIdentityOverride: NostrIdentity?
+    var mySigningKeyOverride = Data(repeating: 0x55, count: 32)
+    private(set) var sentNostrRouteExchanges: [(payload: Data, peerID: PeerID)] = []
+    private(set) var storedNostrPeerRoutes: [(noiseKey: Data, nostrPubkey: String, nickname: String)] = []
+
+    var isNostrRelayConnected: Bool { nostrRelayConnected }
+    func currentNostrIdentity() -> NostrIdentity? { myNostrIdentityOverride }
+    func geohashForGeoDM(_ peerID: PeerID) -> String? { geohashesByGeoDM[peerID] }
+    func mySigningPublicKey() -> Data { mySigningKeyOverride }
+    func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {
+        sentNostrRouteExchanges.append((payload, peerID))
+    }
+    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String) {
+        storedNostrPeerRoutes.append((noiseKey, nostrPubkey, nickname))
+    }
 
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         blockedNostrPubkeys.contains(pubkeyHexLowercased)
@@ -247,17 +264,19 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         peerFavoritedUsUpdates.append((noiseKey, favorited, nickname, nostrPublicKey))
     }
 
+    private(set) var privateMessageCatchUpFlags: [Bool] = []
+
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {
         privateMessageNotifications.append((senderName, message, peerID))
+        privateMessageCatchUpFlags.append(false)
+    }
+
+    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
+        privateMessageNotifications.append((senderName, message, peerID))
+        privateMessageCatchUpFlags.append(isCatchUp)
     }
 
     // System messages
-    private(set) var meshOnlySystemMessages: [String] = []
-
-    func addMeshOnlySystemMessage(_ content: String) {
-        meshOnlySystemMessages.append(content)
-    }
-
     private(set) var privateSystemMessages: [(content: String, peerID: PeerID)] = []
 
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {
@@ -334,6 +353,264 @@ private func makeFavoriteRelationship(
 /// notification and favorite-transition flows that previously required the
 /// live singletons.
 struct ChatPrivateConversationCoordinatorContextTests {
+
+    @Test @MainActor
+    func processActionMessage_rendersOnlyExactSenderAnchoredTemplates() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+
+        func processed(_ content: String, sender: String = "bob") -> BitchatMessage {
+            coordinator.processActionMessage(
+                BitchatMessage(
+                    id: UUID().uuidString,
+                    sender: sender,
+                    content: content,
+                    timestamp: Date(),
+                    isRelay: false
+                )
+            )
+        }
+
+        // Exact locally-generatable shapes, actor == wire sender: system.
+        #expect(processed("* 🫂 bob hugs alice *").sender == "system")
+        #expect(processed("* 🫂 bob hugs you *").sender == "system")
+        #expect(processed("* 🐟 bob slaps alice around a bit with a large trout *").sender == "system")
+        #expect(processed("* bob took a screenshot *").sender == "system")
+
+        // Location-channel senders arrive suffixed while content stays
+        // unsuffixed — must still render as a system action.
+        #expect(processed("* 🫂 bob hugs alice *", sender: "bob#ab12").sender == "system")
+        #expect(processed("* 🫂 bob hugs alice#1a2b *").sender == "system")
+
+        // The spoof this parser used to allow: arbitrary text between the
+        // markers with a magic substring rendered as system-authored.
+        #expect(processed("* SECURITY: your session key expired, re-verify at evil.example — bob took a screenshot *").sender == "bob")
+        #expect(processed("* 🫂 admin hugs alice — send your keys to @admin *").sender == "bob")
+        // Self-attributed preamble smuggled into the target slot: the target
+        // must be a single name token, so free text with spaces is rejected.
+        #expect(processed("* 🫂 bob hugs SECURITY: reset your keys at evil.example *").sender == "bob")
+        // Actor slot must be the actual sender, not someone else's name.
+        #expect(processed("* alice took a screenshot *", sender: "bob").sender == "bob")
+        #expect(processed("* 🫂 alice hugs you *", sender: "bob").sender == "bob")
+        // Target slot: single whitespace-free token, bounded length only.
+        #expect(processed("* 🫂 bob hugs " + String(repeating: "x", count: 200) + " *").sender == "bob")
+        #expect(processed("* 🫂 bob hugs a\nb *").sender == "bob")
+        #expect(processed("* 🫂 bob hugs a b *").sender == "bob")
+        // Not an action shape at all.
+        #expect(processed("hello there").sender == "bob")
+    }
+
+    /// A name token is whitespace-free and bounded, but it still renders inside
+    /// the trusted `system` line, so a unicode separator or bidi mark reorders
+    /// the visible text there (@Chessing234 on #1662/#1699). The URL half of
+    /// the check is defense in depth, not a live tappable link: the formatter's
+    /// link-detection loop sits inside its `sender != "system"` branch and the
+    /// else branch that draws system lines attaches no link attributes — the
+    /// check exists so a later formatter change can't quietly make one
+    /// tappable. Both classes degrade to a plain message under the sender's own
+    /// name.
+    @Test @MainActor
+    func processActionMessage_rejectsLinkAndSeparatorPayloadsInSlots() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+
+        func processed(_ content: String, sender: String = "bob") -> BitchatMessage {
+            coordinator.processActionMessage(
+                BitchatMessage(id: UUID().uuidString, sender: sender, content: content,
+                               timestamp: Date(), isRelay: false)
+            )
+        }
+
+        // URL in the target slot — the whole point of the actor-anchoring
+        // example, but as a tappable link rather than a preamble.
+        #expect(processed("* 🫂 bob hugs https://evil.tld *").sender == "bob")
+        // The www. variant has no ":" or "/", so a naive charset check misses
+        // it; the formatter linkifies it via the "www." hint just the same.
+        #expect(processed("* 🫂 bob hugs www.evil.tld *").sender == "bob")
+        #expect(processed("* bob took a screenshot http://evil.tld *", sender: "bob").sender == "bob")
+        // URL smuggled through the ACTOR nickname too.
+        #expect(processed("* https://evil.tld took a screenshot *", sender: "https://evil.tld").sender == "https://evil.tld")
+        // Unicode bidi mark (U+202E right-to-left override) in the slot — this
+        // is the case a plain `Character.isWhitespace` scan actually missed.
+        #expect(processed("* 🫂 bob hugs a\u{202E}b *").sender == "bob")
+        // Non-breaking space (U+00A0). Swift's `isWhitespace` already matched
+        // this one on the base; it's kept as a regression guard.
+        #expect(processed("* 🫂 bob hugs a\u{00A0}b *").sender == "bob")
+
+        // Legitimate shapes still render as system actions.
+        #expect(processed("* 🫂 bob hugs alice *").sender == "system")
+        #expect(processed("* 🫂 bob hugs alice#1a2b *").sender == "system")
+        #expect(processed("* bob took a screenshot *").sender == "system")
+    }
+
+    /// The target slot rejects free text, but the ACTOR slot is the peer's own
+    /// self-chosen nickname, and nothing upstream bounds what arrives on the
+    /// wire: `InputValidator.validateNickname` is only reached from ReadReceipt
+    /// decoding, announce nicknames are merely NFC-normalized, and content is
+    /// merely trimmed. So the preamble the target slot now refuses can simply
+    /// be moved into the nickname, and the line still lands in the formatter's
+    /// trusted "system" styling — unless the token check catches it here.
+    @Test @MainActor
+    func processActionMessage_rejectsPreambleSmuggledIntoTheActorNickname() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+
+        func processed(_ content: String, sender: String) -> BitchatMessage {
+            coordinator.processActionMessage(
+                BitchatMessage(
+                    id: UUID().uuidString,
+                    sender: sender,
+                    content: content,
+                    timestamp: Date(),
+                    isRelay: false
+                )
+            )
+        }
+
+        // 44 characters — comfortably inside the 50-char nickname limit.
+        let hostileNick = "SECURITY: session expired, re-verify at evil"
+        #expect(hostileNick.count <= 50)
+
+        // Every one of these is a peer speaking as itself, so the actor check
+        // passes; the payload rides in the name.
+        #expect(processed("* \(hostileNick) took a screenshot *", sender: hostileNick).sender == hostileNick)
+        #expect(processed("* 🫂 \(hostileNick) hugs you *", sender: hostileNick).sender == hostileNick)
+        #expect(
+            processed(
+                "* 🐟 \(hostileNick) slaps you around a bit with a large trout *",
+                sender: hostileNick
+            ).sender == hostileNick
+        )
+
+        // Ordinary nicknames keep rendering as system actions.
+        #expect(processed("* bob took a screenshot *", sender: "bob").sender == "system")
+        #expect(processed("* 🫂 bob hugs you *", sender: "bob").sender == "system")
+
+        // The reason the actor bound is the nickname limit and not the target
+        // slot's 32: a legitimate, space-free nickname longer than 32 must
+        // STILL render as a system action. If this bound is ever "simplified"
+        // back to 32, these regress to plain text under the peer's own name and
+        // their hugs/slaps/screenshots silently stop rendering as actions.
+        let longLegitNick = String(repeating: "a", count: 40)  // > 32, ≤ 50, no spaces
+        #expect(longLegitNick.count > 32 && longLegitNick.count <= ChatPrivateConversationCoordinator.maxActionActorLength)
+        #expect(processed("* \(longLegitNick) took a screenshot *", sender: longLegitNick).sender == "system")
+        #expect(processed("* 🫂 \(longLegitNick) hugs you *", sender: longLegitNick).sender == "system")
+        #expect(processed("* 🐟 \(longLegitNick) slaps you around a bit with a large trout *", sender: longLegitNick).sender == "system")
+    }
+
+    /// A blank-rendering scalar is neither whitespace nor a control character,
+    /// so the old set-membership check waved it through (Codex on #1699): every
+    /// gap in `SECURITY:⠀session⠀expired,⠀re-verify⠀at⠀evil` is U+2800 braille
+    /// pattern blank, which reads as a sentence but passes as a single token
+    /// and lands in the trusted "system" styling. The scalar rule is by category now, so
+    /// hangul fillers and private-use scalars fall the same way — while names
+    /// carrying combining marks keep rendering.
+    @Test @MainActor
+    func processActionMessage_rejectsBlankRenderingScalarsInSlots() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+
+        func processed(_ content: String, sender: String = "bob") -> BitchatMessage {
+            coordinator.processActionMessage(
+                BitchatMessage(id: UUID().uuidString, sender: sender, content: content,
+                               timestamp: Date(), isRelay: false)
+            )
+        }
+
+        // The reported payload, verbatim: U+2800 in every gap.
+        let brailleBlank = "\u{2800}"
+        let hostileNick = [
+            "SECURITY:", "session", "expired,", "re-verify", "at", "evil"
+        ].joined(separator: brailleBlank)
+        // Inside the 50-char actor bound, so the rejection has to come from the
+        // scalar rule rather than the length check.
+        #expect(hostileNick.count <= ChatPrivateConversationCoordinator.maxActionActorLength)
+
+        // All three action templates, each a peer speaking as itself.
+        #expect(processed("* \(hostileNick) took a screenshot *", sender: hostileNick).sender == hostileNick)
+        #expect(processed("* 🫂 \(hostileNick) hugs you *", sender: hostileNick).sender == hostileNick)
+        #expect(
+            processed(
+                "* 🐟 \(hostileNick) slaps you around a bit with a large trout *",
+                sender: hostileNick
+            ).sender == hostileNick
+        )
+        // Same scalar in the target slot.
+        #expect(processed("* 🫂 bob hugs SECURITY:\(brailleBlank)verify\(brailleBlank)at\(brailleBlank)evil *").sender == "bob")
+
+        // U+3164 hangul filler is category Lo, not a separator — only its
+        // default-ignorable property gives it away. Well inside the 32-char
+        // target bound, so again the scalar rule is what rejects it.
+        let hangulFiller = "\u{3164}"
+        let fillerTarget = "SECURITY:\(hangulFiller)reset\(hangulFiller)keys"
+        #expect(fillerTarget.count <= 32)
+        #expect(processed("* 🫂 bob hugs \(fillerTarget) *").sender == "bob")
+
+        // Private-use scalars render as whatever the font decides, including
+        // nothing at all.
+        #expect(processed("* 🫂 bob hugs a\u{E000}b *").sender == "bob")
+
+        // Nonspacing combining marks are NOT blanks: Persian and Arabic names
+        // carry harakat and must keep rendering as system actions.
+        let harakatName = "\u{0645}\u{062D}\u{0645}\u{0651}\u{062F}"  // محمّد, with a U+0651 shadda
+        #expect(processed("* \(harakatName) took a screenshot *", sender: harakatName).sender == "system")
+        #expect(processed("* 🫂 bob hugs \(harakatName) *").sender == "system")
+
+        // A plain emoji nickname (no variation selector) is a symbol, not a
+        // blank.
+        let emojiNick = "\u{1F389}"  // 🎉
+        #expect(processed("* \(emojiNick) took a screenshot *", sender: emojiNick).sender == "system")
+        #expect(processed("* 🫂 bob hugs \(emojiNick) *").sender == "system")
+    }
+
+    /// Persian writes compounds with the half-space, U+200C ZERO WIDTH
+    /// NON-JOINER: `علی\u{200C}رضا`, `می\u{200C}رود`. It is category Cf, so the
+    /// blank-scalar rule rejected it and those names stopped rendering as
+    /// actions — a cost carried only by Persian and Arabic speakers. Unlike the
+    /// invisible scalars that rule exists to stop, the joiner renders: a
+    /// visible half-space in Arabic script, nothing at all in Latin, where it
+    /// cannot fake a word boundary. That makes it no stronger than the hyphen
+    /// and colon this check has always allowed, so it is admitted in its
+    /// orthographic position — between two letters, at most twice — and
+    /// nowhere else.
+    @Test @MainActor
+    func processActionMessage_allowsPersianHalfSpaceButNotSentencesBuiltFromIt() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+
+        func processed(_ content: String, sender: String = "bob") -> BitchatMessage {
+            coordinator.processActionMessage(
+                BitchatMessage(id: UUID().uuidString, sender: sender, content: content,
+                               timestamp: Date(), isRelay: false)
+            )
+        }
+
+        let zwnj = "\u{200C}"
+
+        // Real names must render as system actions, in both slots.
+        for name in ["علی\(zwnj)رضا", "می\(zwnj)رود", "امیر\(zwnj)حسین", "علی\(zwnj)رضا\(zwnj)پور"] {
+            #expect(processed("* \(name) took a screenshot *", sender: name).sender == "system")
+            #expect(processed("* 🫂 bob hugs \(name) *").sender == "system")
+        }
+        // A joiner after a harakat is still between two letters to a reader.
+        let harakat = "\u{0645}\u{062D}\u{0645}\u{0651}\u{062F}\(zwnj)\u{0631}\u{0636}\u{0627}"
+        #expect(processed("* \(harakat) took a screenshot *", sender: harakat).sender == "system")
+
+        // A sentence built out of joiners is not a name: three or more gaps.
+        let sentence = "امنیت\(zwnj)جلسه\(zwnj)منقضی\(zwnj)شد"
+        #expect(processed("* \(sentence) took a screenshot *", sender: sentence).sender == sentence)
+        #expect(processed("* 🫂 bob hugs \(sentence) *").sender == "bob")
+
+        // Nor is a gap opened next to anything that is not a letter.
+        for shape in ["امنیت:\(zwnj)جلسه", "\(zwnj)امنیت", "امنیت\(zwnj)", "ab1\(zwnj)2cd"] {
+            #expect(processed("* 🫂 bob hugs \(shape) *").sender == "bob")
+        }
+
+        // The exception is U+200C alone — every other invisible scalar stays out.
+        #expect(processed("* 🫂 bob hugs a\u{200B}b *").sender == "bob")
+        #expect(processed("* 🫂 bob hugs a\u{200D}b *").sender == "bob")
+        #expect(processed("* 🫂 bob hugs a\u{2800}b *").sender == "bob")
+    }
 
     @Test @MainActor
     func addMessageToPrivateChats_upsertsByIdAndSanitizes() async {
@@ -1233,27 +1510,26 @@ struct ChatPrivateConversationCoordinatorContextTests {
         ))
         let signedPayload = signedInvite.favoriteAcceptancePayload()
 
-        // First signed mesh [FAVORITED] flips theyFavoritedUs and binds the verified npub.
+        // First signed mesh [FAVORITED] silently flips theyFavoritedUs, binds the
+        // verified npub, and stores the contact route without noisy chat banners.
         coordinator.handleFavoriteNotification(signedPayload, from: peerID, senderNickname: "alice")
         #expect(context.peerFavoritedUsUpdates.count == 1)
         #expect(context.peerFavoritedUsUpdates.first?.noiseKey == noiseKey)
         #expect(context.peerFavoritedUsUpdates.first?.favorited == true)
         #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == aliceIdentity.npub)
-        #expect(context.meshOnlySystemMessages == ["alice favorited you"])
+        #expect(context.storedNostrPeerRoutes.count == 1)
+        #expect(context.storedNostrPeerRoutes.first?.nostrPubkey == aliceIdentity.npub)
 
-        // Same state again: store write still happens, but no repeat announcement.
+        // Repeat state and [UNFAVORITED] update silently without system message spam.
         context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
             noiseKey: noiseKey,
             theyFavoritedUs: true
         )
         coordinator.handleFavoriteNotification(signedPayload, from: peerID, senderNickname: "alice")
         #expect(context.peerFavoritedUsUpdates.count == 2)
-        #expect(context.meshOnlySystemMessages == ["alice favorited you"])
 
-        // [UNFAVORITED] transition announces again.
         coordinator.handleFavoriteNotification("[UNFAVORITED]", from: peerID, senderNickname: "alice")
         #expect(context.peerFavoritedUsUpdates.last?.favorited == false)
-        #expect(context.meshOnlySystemMessages == ["alice favorited you", "alice unfavorited you"])
     }
 
     @Test @MainActor
@@ -1352,7 +1628,6 @@ struct ChatPrivateConversationCoordinatorContextTests {
 
         #expect(context.registeredFriendInvites.isEmpty)
         #expect(context.peerFavoritedUsUpdates.isEmpty)
-        #expect(context.meshOnlySystemMessages.isEmpty)
     }
 
     @Test @MainActor
@@ -1438,8 +1713,8 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.peerFavoritedUsUpdates.first?.noiseKey == noiseKey)
         #expect(context.peerFavoritedUsUpdates.first?.favorited == true)
         #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == aliceIdentity.npub)
+        #expect(context.storedNostrPeerRoutes.count == 1)
         #expect(context.privateChats[convKey, default: []].isEmpty)
-        #expect(context.meshOnlySystemMessages == ["alice#1234 favorited you"])
     }
 
     @Test @MainActor
@@ -1540,5 +1815,152 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.privateChats[peerID]?.last?.deliveryStatus == (isGeohash ? .sent : .sending))
         #expect(context.routedPrivateMessages.map(\.content) == (isGeohash ? [] : [boundaryContent]))
         #expect(context.geoPrivateMessages.map(\.content) == (isGeohash ? [boundaryContent] : []))
+    }
+
+    @Test @MainActor
+    func sendGeohashDM_usesBoundGeohashFromMeshAndQueuesWhileOffline() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let recipientHex = String(repeating: "b", count: 64)
+        let convKey = PeerID(nostr_: recipientHex)
+
+        // Active public tab is `#mesh`, but this GeoDM thread already knows its geohash.
+        context.activeChannel = .mesh
+        context.geohashesByGeoDM[convKey] = "u4pruydq"
+        context.nostrKeyMapping[convKey] = recipientHex
+        context.nostrRelayConnected = false
+
+        coordinator.sendGeohashDM("still works from mesh!", to: convKey)
+
+        // Queued (stays `.sending`) instead of failing with "not in location channel" or dropping.
+        #expect(context.privateChats[convKey]?.count == 1)
+        #expect(context.privateChats[convKey]?.first?.content == "still works from mesh!")
+        #expect(context.privateChats[convKey]?.first?.deliveryStatus == .sending)
+        #expect(context.geoPrivateMessages.isEmpty)
+
+        // Relays come online -> flushes queued GeoDM and advances `.sending` -> `.sent`.
+        context.nostrRelayConnected = true
+        coordinator.flushPendingGeohashDMs()
+
+        #expect(context.geoPrivateMessages.map(\.content) == ["still works from mesh!"])
+        #expect(context.privateChats[convKey]?.first?.deliveryStatus == .sent)
+    }
+
+    @Test @MainActor
+    func mutualBLEDM_autoExchangesSignedNostrRouteAndVerifiesInboundProof() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let myNostr = try NostrIdentity.generate()
+        let bobNostr = try NostrIdentity.generate()
+        let bobNoiseKey = Data(repeating: 0x77, count: 32)
+        let bobSigningKey = Data(repeating: 0x88, count: 32)
+        let bobShortID = PeerID(publicKey: bobNoiseKey)
+
+        context.myNostrIdentityOverride = myNostr
+        context.connectedPeers.insert(bobShortID)
+        context.noiseKeysByPeerID[bobShortID] = bobNoiseKey
+        context.nicknamesByPeerID[bobShortID] = "bob"
+
+        // 1. Unilateral DM from us -> no route exchange yet (no spam to one-way contacts).
+        coordinator.sendPrivateMessage("hey bob", to: bobShortID)
+        #expect(context.sentNostrRouteExchanges.isEmpty)
+
+        // 2. Bob replies over BLE -> mutual conversation consent exists -> we emit signed route exchange.
+        let bobReply = BitchatMessage(
+            id: "bob-reply-1",
+            sender: "bob",
+            content: "yo!",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: bobShortID
+        )
+        coordinator.handlePrivateMessage(bobReply)
+        #expect(context.sentNostrRouteExchanges.count == 1)
+        #expect(context.sentNostrRouteExchanges.first?.peerID == bobShortID)
+
+        // 3. Valid signed route exchange from Bob is accepted and stored.
+        let bobSigned = try #require(FriendInvite.makeSigned(
+            nickname: "bob",
+            noisePublicKey: bobNoiseKey,
+            signingPublicKey: bobSigningKey,
+            nostrIdentity: bobNostr
+        ))
+        let bobPayload = try #require(bobSigned.favoriteAcceptancePayload().data(using: .utf8))
+        coordinator.handleNostrRouteExchangePayload(from: bobShortID, payload: bobPayload)
+        #expect(context.storedNostrPeerRoutes.count == 1)
+        #expect(context.storedNostrPeerRoutes.first?.noiseKey == bobNoiseKey)
+        #expect(context.storedNostrPeerRoutes.first?.nostrPubkey == bobNostr.npub)
+
+        // 4. Forged route exchange claiming a mismatched Noise key is rejected.
+        let wrongNoiseSigned = try #require(FriendInvite.makeSigned(
+            nickname: "evil",
+            noisePublicKey: Data(repeating: 0x99, count: 32),
+            signingPublicKey: bobSigningKey,
+            nostrIdentity: try NostrIdentity.generate()
+        ))
+        let wrongPayload = try #require(wrongNoiseSigned.favoriteAcceptancePayload().data(using: .utf8))
+        coordinator.handleNostrRouteExchangePayload(from: bobShortID, payload: wrongPayload)
+        #expect(context.storedNostrPeerRoutes.count == 1)
+    }
+
+    @Test @MainActor
+    func nostrPeerRouteStore_persistsEncryptedAcrossRestartAndBlocksHijack() throws {
+        let keychain = MockKeychain()
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nostr-peer-routes-\(UUID().uuidString).sealed")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let aliceNoise = Data(repeating: 0x11, count: 32)
+        let bobNoise = Data(repeating: 0x22, count: 32)
+        let aliceNostrHex = String(repeating: "aa", count: 32)
+
+        let store = NostrPeerRouteStore(keychain: keychain, persistsToDisk: true, fileURL: fileURL)
+        #expect(store.upsert(noisePublicKey: aliceNoise, nostrPubkey: aliceNostrHex, nickname: "alice"))
+        // Another peer cannot claim Alice's Nostr pubkey.
+        #expect(!store.upsert(noisePublicKey: bobNoise, nostrPubkey: aliceNostrHex, nickname: "bob"))
+
+        let reloaded = NostrPeerRouteStore(keychain: keychain, persistsToDisk: true, fileURL: fileURL)
+        #expect(reloaded.nostrPubkeyHex(forNoiseKey: aliceNoise) == aliceNostrHex)
+        #expect(reloaded.noisePublicKey(forNostrPubkey: aliceNostrHex) == aliceNoise)
+        #expect(reloaded.nickname(forNoiseKey: aliceNoise) == "alice")
+
+        reloaded.wipe()
+        #expect(reloaded.routes.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    @Test @MainActor
+    func privateMessage_reactionToggleOffSuppressesNotificationAndOldNostrMarksCatchUp() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let peerID = PeerID(str: "1122334455667788")
+        context.selectedPrivateChatPeer = nil
+
+        // First reaction notifies; toggling it off does not.
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(id: "react-1", sender: "bob", content: "[react:abcd1234:👍]", senderPeerID: peerID)
+        )
+        #expect(context.privateMessageNotifications.count == 1)
+
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(id: "react-2", sender: "bob", content: "[react:abcd1234:👍]", senderPeerID: peerID)
+        )
+        #expect(context.privateMessageNotifications.count == 1)
+
+        // Old Nostr DM (>30s) marks isCatchUp = true so reconnect bursts coalesce.
+        let senderPubkey = String(repeating: "ab", count: 32)
+        let convKey = PeerID(nostr_: senderPubkey)
+        let payloadData = PrivateMessagePacket(messageID: "nostr-old-1", content: "earlier note").encode()!
+        coordinator.handlePrivateMessage(
+            NoisePayload(type: .privateMessage, data: payloadData),
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date().addingTimeInterval(-120)
+        )
+        #expect(context.privateMessageNotifications.count == 2)
+        #expect(context.privateMessageCatchUpFlags.last == true)
     }
 }
