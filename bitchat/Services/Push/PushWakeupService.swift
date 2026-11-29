@@ -493,9 +493,11 @@ final class PushWakeupService: ObservableObject {
         PushWakeupSettings.setGatewayURL(resolvedURL, in: defaults)
         PushWakeupSettings.setEnabled(true, in: defaults)
         syncExtensionBridgeIfAvailable()
+        // Always re-request OS-level APNs registration when enabling push so a
+        // prior disable/unregister resumes remote delivery even if a cached token exists.
+        dependencies.requestSystemPushRegistration()
         if loadStoredDeviceTokenHex() == nil {
             state = .awaitingToken
-            dependencies.requestSystemPushRegistration()
         } else {
             await syncRegistrationWithGateway()
         }

@@ -483,6 +483,51 @@ struct PushWakeupServiceTests {
         let bodyJSON = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
         #expect(bodyJSON["pubkey"] as? String == identity.publicKeyHex)
     }
+
+    @Test @MainActor func reenablingPushRequestsSystemRegistrationEvenWithCachedToken() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-reenable-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let systemRegisterCount = MutableBox<Int>(0)
+        let systemUnregisterCount = MutableBox<Int>(0)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {
+                    systemRegisterCount.value += 1
+                },
+                unregisterSystemPushRegistration: {
+                    systemUnregisterCount.value += 1
+                },
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        #expect(systemRegisterCount.value == 1)
+
+        await service.configure(enabled: false, gatewayURL: "https://push.bitchat.free")
+        #expect(systemUnregisterCount.value == 1)
+
+        // Cached token still exists, yet re-enabling MUST call registerForRemoteNotifications() again
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        #expect(systemRegisterCount.value == 2)
+    }
 }
 
 private actor AsyncGate {
