@@ -94,6 +94,7 @@ final class EncryptedHistoryStore: ObservableObject {
         var unreadPeerIDs: [String]
         var nostrKeyMapping: [String: String]
         var geoDMGeohashByPeerID: [String: String]
+        var nostrWireModesByPubkey: [String: String]
         var sentReadReceipts: [String]
         var deletedMessageIDs: [String]
         var deletedBeforeByKey: [String: Date]
@@ -105,6 +106,7 @@ final class EncryptedHistoryStore: ObservableObject {
             unreadPeerIDs: [String] = [],
             nostrKeyMapping: [String: String] = [:],
             geoDMGeohashByPeerID: [String: String] = [:],
+            nostrWireModesByPubkey: [String: String] = [:],
             sentReadReceipts: [String] = [],
             deletedMessageIDs: [String] = [],
             deletedBeforeByKey: [String: Date] = [:]
@@ -115,6 +117,7 @@ final class EncryptedHistoryStore: ObservableObject {
             self.unreadPeerIDs = unreadPeerIDs
             self.nostrKeyMapping = nostrKeyMapping
             self.geoDMGeohashByPeerID = geoDMGeohashByPeerID
+            self.nostrWireModesByPubkey = nostrWireModesByPubkey
             self.sentReadReceipts = sentReadReceipts
             self.deletedMessageIDs = deletedMessageIDs
             self.deletedBeforeByKey = deletedBeforeByKey
@@ -127,6 +130,7 @@ final class EncryptedHistoryStore: ObservableObject {
             case unreadPeerIDs
             case nostrKeyMapping
             case geoDMGeohashByPeerID
+            case nostrWireModesByPubkey
             case sentReadReceipts
             case deletedMessageIDs
             case deletedBeforeByKey
@@ -140,6 +144,7 @@ final class EncryptedHistoryStore: ObservableObject {
             self.unreadPeerIDs = try container.decode([String].self, forKey: .unreadPeerIDs)
             self.nostrKeyMapping = try container.decode([String: String].self, forKey: .nostrKeyMapping)
             self.geoDMGeohashByPeerID = try container.decodeIfPresent([String: String].self, forKey: .geoDMGeohashByPeerID) ?? [:]
+            self.nostrWireModesByPubkey = try container.decodeIfPresent([String: String].self, forKey: .nostrWireModesByPubkey) ?? [:]
             self.sentReadReceipts = try container.decodeIfPresent([String].self, forKey: .sentReadReceipts) ?? []
             self.deletedMessageIDs = try container.decodeIfPresent([String].self, forKey: .deletedMessageIDs) ?? []
             self.deletedBeforeByKey = try container.decodeIfPresent([String: Date].self, forKey: .deletedBeforeByKey) ?? [:]
@@ -408,6 +413,7 @@ final class EncryptedHistoryStore: ObservableObject {
         from store: ConversationStore,
         nostrKeyMapping: [PeerID: String],
         geoDMGeohashByPeerID: [PeerID: String] = [:],
+        nostrWireModesByPubkey: [String: String] = [:],
         sentReadReceipts: Set<String> = [],
         now: Date = Date(),
         synchronous: Bool = false
@@ -468,6 +474,8 @@ final class EncryptedHistoryStore: ObservableObject {
 
         let cutoff = now.addingTimeInterval(-Self.deletedTombstoneTTL)
         let activeDeletedBefore = deletedBeforeByKey.filter { $0.value >= cutoff }
+        let retainedPubkeys = Set(mappedKeys.values.map { $0.lowercased() })
+        let keptWireModes = nostrWireModesByPubkey.filter { retainedPubkeys.contains($0.key.lowercased()) }
 
         let snapshot = Snapshot(
             messagesByPeerID: messagesByPeerID,
@@ -475,6 +483,7 @@ final class EncryptedHistoryStore: ObservableObject {
             unreadPeerIDs: unreadPeerIDs,
             nostrKeyMapping: mappedKeys,
             geoDMGeohashByPeerID: mappedGeohashes,
+            nostrWireModesByPubkey: keptWireModes,
             sentReadReceipts: retainedReadReceipts,
             deletedMessageIDs: deletedMessageIDs,
             deletedBeforeByKey: activeDeletedBefore
@@ -552,6 +561,8 @@ final class EncryptedHistoryStore: ObservableObject {
         let activeTimers = snapshot.timersByPeerID.filter { $0.value != .off }
         let keptKeys = snapshot.nostrKeyMapping.filter { prunedMessages[$0.key] != nil }
         let keptGeohashes = snapshot.geoDMGeohashByPeerID.filter { prunedMessages[$0.key] != nil }
+        let keptPubkeys = Set(keptKeys.values.map { $0.lowercased() })
+        let keptWireModes = snapshot.nostrWireModesByPubkey.filter { keptPubkeys.contains($0.key.lowercased()) }
         let retainedIDs = Set(prunedMessages.values.flatMap { $0.map(\.id) })
         let keptReadReceipts = snapshot.sentReadReceipts.filter { retainedIDs.contains($0) }
         let tombstoneCutoff = now.addingTimeInterval(-deletedTombstoneTTL)
@@ -567,6 +578,7 @@ final class EncryptedHistoryStore: ObservableObject {
             unreadPeerIDs: validUnread,
             nostrKeyMapping: keptKeys,
             geoDMGeohashByPeerID: keptGeohashes,
+            nostrWireModesByPubkey: keptWireModes,
             sentReadReceipts: keptReadReceipts,
             deletedMessageIDs: keptDeletedIDs,
             deletedBeforeByKey: keptDeletedBefore

@@ -118,6 +118,7 @@ final class CashuWalletStore: ObservableObject {
     private static let storeSubdir = "cashu"
     private static let storeFilename = "wallet.sealed"
     private static let maxTransactions = 250
+    private static let maxClaimedInputProofIDs = 2000
 
     struct PendingSwapOutputDraft: Codable, Equatable, Sendable {
         let amount: Int
@@ -152,23 +153,28 @@ final class CashuWalletStore: ObservableObject {
         var cachedKeysets: [String: [String: [Int: String]]]
         var transactions: [CashuWalletTransaction]
         var pendingSwaps: [PendingSwapIntent]
+        /// Original input proof IDs (`mintURL|keysetID|secret`) already swapped online
+        /// so retrying a partially failed multi-mint V3 token skips completed entries.
+        var claimedInputProofIDs: [String]
 
         init(
             version: Int = currentVersion,
             proofs: [StoredCashuProof] = [],
             cachedKeysets: [String: [String: [Int: String]]] = [:],
             transactions: [CashuWalletTransaction] = [],
-            pendingSwaps: [PendingSwapIntent] = []
+            pendingSwaps: [PendingSwapIntent] = [],
+            claimedInputProofIDs: [String] = []
         ) {
             self.version = version
             self.proofs = proofs
             self.cachedKeysets = cachedKeysets
             self.transactions = transactions
             self.pendingSwaps = pendingSwaps
+            self.claimedInputProofIDs = claimedInputProofIDs
         }
 
         private enum CodingKeys: String, CodingKey {
-            case version, proofs, cachedKeysets, transactions, pendingSwaps
+            case version, proofs, cachedKeysets, transactions, pendingSwaps, claimedInputProofIDs
         }
 
         init(from decoder: Decoder) throws {
@@ -178,12 +184,14 @@ final class CashuWalletStore: ObservableObject {
             cachedKeysets = try c.decode([String: [String: [Int: String]]].self, forKey: .cachedKeysets)
             transactions = try c.decode([CashuWalletTransaction].self, forKey: .transactions)
             pendingSwaps = try c.decodeIfPresent([PendingSwapIntent].self, forKey: .pendingSwaps) ?? []
+            claimedInputProofIDs = try c.decodeIfPresent([String].self, forKey: .claimedInputProofIDs) ?? []
         }
     }
 
     @Published private(set) var proofs: [StoredCashuProof] = []
     @Published private(set) var transactions: [CashuWalletTransaction] = []
     private(set) var pendingSwaps: [PendingSwapIntent] = []
+    private var claimedInputProofIDs: [String] = []
     @Published private(set) var isSyncing: Bool = false
     @Published private(set) var lastSyncError: String?
 
@@ -264,10 +272,10 @@ final class CashuWalletStore: ObservableObject {
         guard let decoded = try? CashuProtocol.decodeTokens(from: rawToken), !decoded.isEmpty else {
             return false
         }
-        let existingIDs = Set(proofs.map(\.id))
+        let knownIDs = Set(proofs.map(\.id)).union(claimedInputProofIDs)
         let allProofsStored = decoded.allSatisfy { token in
             !token.proofs.isEmpty && token.proofs.allSatisfy { proof in
-                existingIDs.contains("\(token.mintURL)|\(proof.id)|\(proof.secret)")
+                knownIDs.contains("\(token.mintURL)|\(proof.id)|\(proof.secret)")
             }
         }
         if allProofsStored { return true }
@@ -307,12 +315,13 @@ final class CashuWalletStore: ObservableObject {
             throw CashuWalletError.invalidToken
         }
 
-        // Deduplicate per entry and validate aggregate sum with checked arithmetic
-        let existingIDs = Set(proofs.map(\.id))
+        // Deduplicate per entry (against stored proofs AND previously swapped inputs)
+        // and validate aggregate sum with checked arithmetic
+        let knownIDs = Set(proofs.map(\.id)).union(claimedInputProofIDs)
         var entriesToClaim: [(token: CashuToken, newProofs: [CashuProof], amount: Int)] = []
         var totalClaimAmount = 0
         for token in decodedTokens {
-            let newProofs = token.proofs.filter { !existingIDs.contains("\(token.mintURL)|\($0.id)|\($0.secret)") }
+            let newProofs = token.proofs.filter { !knownIDs.contains("\(token.mintURL)|\($0.id)|\($0.secret)") }
             guard !newProofs.isEmpty else { continue }
             var entryAmount = 0
             for proof in newProofs {
@@ -377,6 +386,7 @@ final class CashuWalletStore: ObservableObject {
                         )
                     }
                     proofs.append(contentsOf: stamped)
+                    recordClaimedInputProofs(newProofs, mintURL: token.mintURL)
                     recordTransaction(
                         CashuWalletTransaction(
                             id: UUID().uuidString,
@@ -676,6 +686,7 @@ final class CashuWalletStore: ObservableObject {
                 guard wipeGeneration == gen else { return }
                 let consumedIDs = Set(entries.map(\.id))
                 proofs.removeAll { consumedIDs.contains($0.id) }
+                recordClaimedInputProofs(inputProofs, mintURL: first.mintURL)
                 proofs.append(contentsOf: swapped.map {
                     StoredCashuProof(
                         mintURL: first.mintURL,
@@ -790,6 +801,7 @@ final class CashuWalletStore: ObservableObject {
         proofs.removeAll(keepingCapacity: false)
         transactions.removeAll(keepingCapacity: false)
         pendingSwaps.removeAll(keepingCapacity: false)
+        claimedInputProofIDs.removeAll(keepingCapacity: false)
         cachedKeysets.removeAll(keepingCapacity: false)
         encryptionKey = nil
         loadUnavailable = false
@@ -856,6 +868,7 @@ final class CashuWalletStore: ObservableObject {
                         for i in proofs.indices where inputIDs.contains(proofs[i].id) {
                             proofs[i].status = .spent
                         }
+                        recordClaimedInputProofs(intent.inputProofs, mintURL: intent.mintURL)
                         let existingIDs = Set(proofs.map(\.id))
                         for p in recovered {
                             let pid = "\(intent.mintURL)|\(p.id)|\(p.secret)"
@@ -1109,6 +1122,19 @@ final class CashuWalletStore: ObservableObject {
         return picked
     }
 
+    private func recordClaimedInputProofs(_ inputProofs: [CashuProof], mintURL: String) {
+        var existing = Set(claimedInputProofIDs)
+        for proof in inputProofs {
+            let pid = "\(mintURL)|\(proof.id)|\(proof.secret)"
+            if existing.insert(pid).inserted {
+                claimedInputProofIDs.append(pid)
+            }
+        }
+        if claimedInputProofIDs.count > Self.maxClaimedInputProofIDs {
+            claimedInputProofIDs.removeFirst(claimedInputProofIDs.count - Self.maxClaimedInputProofIDs)
+        }
+    }
+
     private func recordTransaction(_ tx: CashuWalletTransaction) {
         transactions.insert(tx, at: 0)
         if transactions.count > Self.maxTransactions {
@@ -1146,6 +1172,7 @@ final class CashuWalletStore: ObservableObject {
             self.cachedKeysets = snapshot.cachedKeysets
             self.transactions = snapshot.transactions
             self.pendingSwaps = snapshot.pendingSwaps
+            self.claimedInputProofIDs = snapshot.claimedInputProofIDs
         } catch {
             SecureLogger.error("CashuWalletStore: failed to decrypt wallet snapshot: \(error)", category: .session)
         }
@@ -1170,7 +1197,8 @@ final class CashuWalletStore: ObservableObject {
             proofs: proofs,
             cachedKeysets: cachedKeysets,
             transactions: transactions,
-            pendingSwaps: pendingSwaps
+            pendingSwaps: pendingSwaps,
+            claimedInputProofIDs: claimedInputProofIDs
         )
         do {
             let plaintext = try JSONEncoder().encode(snapshot)

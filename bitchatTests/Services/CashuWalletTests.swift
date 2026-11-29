@@ -17,6 +17,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     let unit = "sat"
     var isOffline = false
     var dropNextSwapResponse = false
+    var rejectSwapOnceForMintURL: String?
     private let lock = NSLock()
     private var privKeysByAmount: [Int: Data] = [:]
     private var pubKeysByAmount: [Int: String] = [:]
@@ -64,8 +65,18 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         return pubKeysByAmount
     }
 
-    func swap(mintURL _: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature] {
+    func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature] {
         if isOffline { throw CashuMintError.torUnavailable }
+        let shouldRejectOnce = lock.withLock { () -> Bool in
+            if rejectSwapOnceForMintURL == mintURL {
+                rejectSwapOnceForMintURL = nil
+                return true
+            }
+            return false
+        }
+        if shouldRejectOnce {
+            throw CashuMintError.httpError(429)
+        }
         let inputTotal = inputs.reduce(0) { $0 + $1.amount }
         let outputTotal = outputs.reduce(0) { $0 + $1.amount }
         guard inputTotal == outputTotal else {
@@ -388,6 +399,75 @@ struct CashuWalletTests {
         }
         // Proof must stay unspent after rollback (never exposed as a duplicate bearer token)
         #expect(store.spendableBalance(unit: "sat") == 32)
+    }
+
+    @Test func maliciousCBOROversizedLengthThrowsWithoutTrapping() throws {
+        // Exact crafted CBOR bytes: { "m": bstr(UInt64.max) } -> a1616d5bffffffffffffffff
+        let rawBytes = try #require(Data(hexString: "a1616d5bffffffffffffffff"))
+        let b64 = rawBytes.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let crafted = "cashuB" + b64
+
+        #expect(throws: CashuProtocolError.invalidToken) {
+            _ = try CashuProtocol.decodeTokens(from: crafted)
+        }
+    }
+
+    @Test @MainActor func multiMintV3TokenRetriesRemainingEntriesAfterPartialRejection() async throws {
+        let mint = try MockCashuMint()
+        let p1 = try mint.mintProof(amount: 16, secret: "retry-mint-a")
+        let p2 = try mint.mintProof(amount: 32, secret: "retry-mint-b")
+        let root: [String: Any] = [
+            "token": [
+                [
+                    "mint": "https://mint-a.example.com",
+                    "proofs": [["id": p1.id, "amount": p1.amount, "secret": p1.secret, "C": p1.C]]
+                ],
+                [
+                    "mint": "https://mint-b.example.com",
+                    "proofs": [["id": p2.id, "amount": p2.amount, "secret": p2.secret, "C": p2.C]]
+                ]
+            ],
+            "unit": "sat"
+        ]
+        let jsonData = try JSONSerialization.data(withJSONObject: root)
+        let b64 = jsonData.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let v3Multi = "cashuA" + b64
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-partial-retry-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+
+        // First attempt: mint A swaps cleanly, mint B rejects with HTTP 429
+        mint.rejectSwapOnceForMintURL = "https://mint-b.example.com"
+        do {
+            _ = try await store.claimToken(v3Multi, attemptOnlineSwap: true)
+            Issue.record("Expected HTTP 429 failure on mint B")
+        } catch {
+            // Expected partial failure after mint A succeeded
+        }
+        #expect(store.spendableBalance(unit: "sat", mintURL: "https://mint-a.example.com") == 16)
+        #expect(!store.isTokenClaimed(v3Multi))
+
+        // Retry skips already-claimed mint A (without re-submitting spent inputs) and finishes mint B!
+        let retryOutcome = try await store.claimToken(v3Multi, attemptOnlineSwap: true)
+        #expect(retryOutcome == .claimedOnline(amount: 32, unit: "sat", mintHost: "mint-b.example.com"))
+        #expect(store.spendableBalance(unit: "sat") == 48)
+        #expect(store.isTokenClaimed(v3Multi))
     }
 
     @Test func onionMintURLAllowedOnlyWhenTorEnabled() {

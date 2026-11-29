@@ -665,14 +665,14 @@ private struct FullCBORReader {
         case 1:
             return .other
         case 2:
-            let len = Int(arg)
             guard arg <= UInt64(data.count - offset) else { throw CashuProtocolError.invalidToken }
+            let len = Int(arg)
             let slice = Data(data[offset..<(offset + len)])
             offset += len
             return .bytes(slice)
         case 3:
-            let len = Int(arg)
             guard arg <= UInt64(data.count - offset) else { throw CashuProtocolError.invalidToken }
+            let len = Int(arg)
             let slice = Data(data[offset..<(offset + len)])
             offset += len
             guard let str = String(data: slice, encoding: .utf8) else { throw CashuProtocolError.invalidToken }

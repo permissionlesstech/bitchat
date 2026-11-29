@@ -62,6 +62,10 @@ final class NostrPeerInteropStore: @unchecked Sendable {
         return lock.withLock { modesByPubkey[normalized] }
     }
 
+    func allModes() -> [String: NostrPeerWireMode] {
+        lock.withLock { modesByPubkey }
+    }
+
     func recordDMRelays(_ relays: [String], forPubkeyHex pubkeyHex: String) {
         let normalized = pubkeyHex.lowercased()
         guard normalized.count == 64 else { return }

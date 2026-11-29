@@ -203,6 +203,55 @@ struct PushWakeupServiceTests {
         ))
     }
 
+    @Test @MainActor func encryptedHistoryPersistsNostrWireModeAcrossRestarts() throws {
+        let keychain = PreviewKeychainManager()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("wiremode-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("private-chats.sealed")
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let senderHex = String(repeating: "b", count: 64)
+        let peerID = PeerID(nostr_: senderHex)
+
+        let conversations = ConversationStore()
+        _ = conversations.append(
+            BitchatMessage(
+                id: "nip17-msg-1",
+                sender: "anon#bbbb",
+                content: "hello from damus",
+                timestamp: now,
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: .directPeer(peerID)
+        )
+
+        let store1 = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        store1.save(
+            from: conversations,
+            nostrKeyMapping: [peerID: senderHex],
+            nostrWireModesByPubkey: [senderHex: NostrPeerWireMode.standardNIP17Plaintext.rawValue],
+            now: now,
+            synchronous: true
+        )
+
+        let store2 = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let restored = try #require(store2.load(now: now.addingTimeInterval(60)))
+        #expect(restored.nostrWireModesByPubkey[senderHex] == NostrPeerWireMode.standardNIP17Plaintext.rawValue)
+    }
+
     @Test @MainActor func disablingPushWhileAwaitingTorInvalidatesPendingRegistration() async throws {
         let identity = try NostrIdentity.generate()
         let suiteName = "push-cancel-race-\(UUID().uuidString)"

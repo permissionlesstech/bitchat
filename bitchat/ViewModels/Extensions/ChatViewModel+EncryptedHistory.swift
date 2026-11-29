@@ -56,6 +56,7 @@ extension ChatViewModel {
             from: conversations,
             nostrKeyMapping: nostrKeyMapping,
             geoDMGeohashByPeerID: geoDMGeohashByPeerID,
+            nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
             sentReadReceipts: sentReadReceipts,
             synchronous: true
         )
@@ -314,16 +315,24 @@ extension ChatViewModel {
     }
 
     private func applyRestoredPrivateHistory(_ snapshot: EncryptedHistoryStore.Snapshot) {
-        for (rawPeerID, nostrKey) in snapshot.nostrKeyMapping {
-            let peerID = PeerID(str: rawPeerID)
-            if nostrKeyMapping[peerID] == nil {
-                registerNostrKeyMapping(nostrKey, for: peerID)
+        // Restore wire modes and geohash tags BEFORE key mappings so external
+        // standard NIP-17 account conversations immediately register direct Nostr routes.
+        for (pubkey, rawMode) in snapshot.nostrWireModesByPubkey {
+            if let mode = NostrPeerWireMode(rawValue: rawMode),
+               NostrPeerInteropStore.shared.mode(forPubkeyHex: pubkey) == nil {
+                NostrPeerInteropStore.shared.recordMode(mode, forPubkeyHex: pubkey)
             }
         }
         for (rawPeerID, geohash) in snapshot.geoDMGeohashByPeerID {
             let peerID = PeerID(str: rawPeerID)
             if geoDMGeohashByPeerID[peerID] == nil {
                 registerGeoDMGeohash(geohash, for: peerID)
+            }
+        }
+        for (rawPeerID, nostrKey) in snapshot.nostrKeyMapping {
+            let peerID = PeerID(str: rawPeerID)
+            if nostrKeyMapping[peerID] == nil {
+                registerNostrKeyMapping(nostrKey, for: peerID)
             }
         }
         if !snapshot.sentReadReceipts.isEmpty {
@@ -351,6 +360,7 @@ extension ChatViewModel {
                 from: self.conversations,
                 nostrKeyMapping: self.nostrKeyMapping,
                 geoDMGeohashByPeerID: self.geoDMGeohashByPeerID,
+                nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
                 sentReadReceipts: self.sentReadReceipts
             )
             self.historyPersistTask = nil
