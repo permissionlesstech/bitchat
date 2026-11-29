@@ -21,7 +21,8 @@ final class MeshSightingsTracker: ObservableObject {
         static let dayKey = "meshSightings.dayKey"
         static let salt = "meshSightings.salt"
         static let hashes = "meshSightings.hashes"
-        /// Legacy timestamp key written by earlier builds; still cleared on panic.
+        /// Legacy timestamp key written by earlier builds; cleared at the next
+        /// day change and on panic.
         static let legacyLastSeenAt = "meshSightings.lastSeenAt"
     }
 
@@ -106,6 +107,7 @@ final class MeshSightingsTracker: ObservableObject {
         defaults.set(today, forKey: Keys.dayKey)
         defaults.set(freshSalt, forKey: Keys.salt)
         defaults.removeObject(forKey: Keys.hashes)
+        defaults.removeObject(forKey: Keys.legacyLastSeenAt)
         seenHashes.removeAll()
         seenPeerIDsToday.removeAll()
         todayCount = 0
