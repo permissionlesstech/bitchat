@@ -276,8 +276,7 @@ final class ChatMediaTransferCoordinator {
     func sendImage(from sourceURL: URL, cleanup: (() -> Void)? = nil) {
         let prepareImagePacket = self.prepareImagePacket
         prepareAndSendImage(logContext: "Image send preparation", cleanup: cleanup) {
-            try ImageUtils.validateImageSource(at: sourceURL)
-            return try prepareImagePacket(sourceURL)
+            try prepareImagePacket(sourceURL)
         }
     }
 
@@ -310,6 +309,7 @@ final class ChatMediaTransferCoordinator {
                     guard let self,
                           barrier.isCurrent(generation) else {
                         try? FileManager.default.removeItem(at: prepared.outputURL)
+                        ImageDownsampler.purge(url: prepared.outputURL)
                         return
                     }
                     self.enqueuePreparedImage(prepared, targetPeer: targetPeer)
@@ -729,6 +729,7 @@ final class ChatMediaTransferCoordinator {
             }
             do {
                 try FileManager.default.removeItem(at: target)
+                ImageDownsampler.purge(url: target)
             } catch CocoaError.fileNoSuchFile {
                 continue
             } catch {
