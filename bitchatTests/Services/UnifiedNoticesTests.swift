@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitFoundation
 import Foundation
 import Testing
 @testable import bitchat
@@ -138,5 +139,120 @@ struct UnifiedNoticesTests {
         #expect(item.author == "dave")
         #expect(!item.isBoardPost)
         #expect(!item.isUrgent)
+    }
+
+    @Test
+    func merge_withNowFiltersExpiredPostsAndNotes() {
+        let expiredPost = makePost(content: "stale mesh notice", createdAt: baseMs - 48 * 60 * 60 * 1000)
+        let livePost = makePost(content: "fresh mesh notice", createdAt: baseMs)
+        let expiredNote = LocationNotesManager.Note(
+            id: "e-exp",
+            pubkey: "deadbeef",
+            content: "expired drop",
+            createdAt: baseDate.addingTimeInterval(-3600),
+            nickname: "alice",
+            geohash: "9q8yy",
+            expiresAt: baseDate.addingTimeInterval(-60)
+        )
+        let liveNote = LocationNotesManager.Note(
+            id: "e-live",
+            pubkey: "deadbeef",
+            content: "active drop",
+            createdAt: baseDate,
+            nickname: "bob",
+            geohash: "9q8yy",
+            expiresAt: baseDate.addingTimeInterval(3600)
+        )
+
+        let merged = UnifiedNotices.merge(
+            posts: [expiredPost, livePost],
+            notes: [expiredNote, liveNote],
+            now: baseDate
+        )
+
+        #expect(merged.map(\.content) == ["fresh mesh notice", "active drop"])
+    }
+
+    @Test @MainActor
+    func boardManager_normalizesGeohash_filtersExpired_andClearsBridgedIDsOnWipe() async throws {
+        var currentNow = baseDate
+        let store = BoardStore(persistsToDisk: false, now: { currentNow })
+        let transport = MockTransport()
+        var bridgedGeohashes: [String] = []
+        var deletedEventIDs: [(String, String)] = []
+
+        let manager = BoardManager(
+            transport: transport,
+            store: store,
+            now: { currentNow },
+            publishToNostr: { _, gh, _, _, _ in
+                bridgedGeohashes.append(gh)
+                return String(repeating: "a", count: 64)
+            },
+            deleteFromNostr: { eventID, gh in
+                deletedEventIDs.append((eventID, gh))
+            }
+        )
+
+        // Invalid geohash must be rejected before signing or bridging.
+        #expect(!manager.createPost(content: "bad", geohash: "INVALID!", urgent: false, expiryDays: 1, nickname: "alice"))
+        #expect(bridgedGeohashes.isEmpty)
+
+        // Uppercase valid geohash is normalized to lowercase in both wire packet and Nostr bridge.
+        #expect(manager.createPost(content: "ok", geohash: "9Q8YY", urgent: false, expiryDays: 1, nickname: "alice"))
+        #expect(bridgedGeohashes == ["9q8yy"])
+        let encoded = try #require(transport.sentBoardPayloads.last)
+        guard case .post(let createdPost) = BoardWire.decode(from: encoded) else {
+            Issue.record("Expected decodable BoardPostPacket")
+            return
+        }
+        #expect(createdPost.geohash == "9q8yy")
+
+        // Wipe clears bridgedEventIDs so a subsequent delete cannot leak pre-wipe Nostr event IDs.
+        store.wipe()
+        await drainMainQueueTwice()
+
+        #expect(manager.deletePost(createdPost))
+        #expect(deletedEventIDs.isEmpty)
+
+        // posts(forGeohash:) filters expired posts even before a store prune runs.
+        let expiring = BoardPostPacket(
+            postID: Data((0..<16).map { _ in UInt8.random(in: 0...255) }),
+            geohash: "9q8yy",
+            content: "short",
+            authorSigningKey: transport.noiseSigningPublicKeyData(),
+            authorNickname: "alice",
+            createdAt: baseMs,
+            expiresAt: baseMs + 60 * 60 * 1000,
+            flags: 0,
+            signature: Data(repeating: 2, count: 64)
+        )
+        let wire = BoardWire.post(expiring)
+        let packet = BitchatPacket(
+            type: MessageType.boardPost.rawValue,
+            senderID: Data(repeating: 1, count: 8),
+            recipientID: nil,
+            timestamp: baseMs,
+            payload: wire.encode(),
+            signature: nil,
+            ttl: 7
+        )
+        #expect(store.ingest(wire, packet: packet) == .accepted)
+        await drainMainQueueTwice()
+        #expect(manager.posts(forGeohash: "9Q8YY").count == 1)
+
+        currentNow = baseDate.addingTimeInterval(2 * 60 * 60)
+        #expect(manager.posts(forGeohash: "9q8yy").isEmpty)
+    }
+
+    @MainActor
+    private func drainMainQueueTwice() async {
+        for _ in 0..<2 {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+        }
     }
 }

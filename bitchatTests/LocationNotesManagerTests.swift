@@ -89,7 +89,7 @@ struct LocationNotesManagerTests {
         let deps = LocationNotesDependencies(
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { filter, id, relays, handler, eose in
-                #expect(filter.kinds == [1])
+                #expect(filter.kinds == [1, 7, 5])
                 #expect(!id.isEmpty)
                 relaysCaptured = relays
                 storedHandler = handler
@@ -445,6 +445,281 @@ struct LocationNotesManagerTests {
         manager.retryIfRelaysAvailable(relays: ["wss://relay.one"])
         #expect(subscribeCount == 2)
         #expect(manager.state == .loading)
+    }
+
+    @Test @MainActor
+    func networkBecameAvailable_refreshesConnectingNotesImmediately() async {
+        var subscribeCount = 0
+        var storedEOSE: (() -> Void)?
+        let networkAvailable = PassthroughSubject<Void, Never>()
+        var deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.geo"] },
+            subscribe: { _, _, _, _, eose in
+                subscribeCount += 1
+                storedEOSE = eose
+            },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { Date() }
+        )
+        deps.anyRelayConnected = { _ in false }
+        deps.networkBecameAvailable = { networkAvailable.eraseToAnyPublisher() }
+
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+        #expect(subscribeCount == 1)
+        storedEOSE?()
+        #expect(manager.state == .connecting)
+
+        // Network returns online: manager refreshes immediately without waiting for poll.
+        networkAvailable.send(())
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        #expect(subscribeCount == 2)
+        #expect(manager.state == .loading)
+    }
+
+    @Test
+    func inboundDeletionArrivingBeforeNote_suppressesMatchingAuthorOnly() throws {
+        var storedHandler: ((NostrEvent) -> Void)?
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in storedHandler = handler },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { now }
+        )
+
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+        let author = try NostrIdentity.generate()
+        let attacker = try NostrIdentity.generate()
+
+        let deletedNote = try NostrProtocol.createGeohashTextNote(
+            content: "retracted",
+            geohash: "u4pruydq",
+            senderIdentity: author,
+            createdAt: now.addingTimeInterval(-60)
+        )
+        let keptNote = try NostrProtocol.createGeohashTextNote(
+            content: "forged delete target",
+            geohash: "u4pruydq",
+            senderIdentity: author,
+            createdAt: now.addingTimeInterval(-30)
+        )
+
+        // Relay delivers newer kind-5 deletions BEFORE older kind-1 notes.
+        let genuineDelete = try NostrProtocol.createDeleteEvent(
+            ofEventID: deletedNote.id,
+            senderIdentity: author,
+            geohash: "u4pruydq"
+        )
+        let forgedDelete = try NostrProtocol.createDeleteEvent(
+            ofEventID: keptNote.id,
+            senderIdentity: attacker,
+            geohash: "u4pruydq"
+        )
+        storedHandler?(genuineDelete)
+        storedHandler?(forgedDelete)
+
+        // Now older kind-1 notes arrive in backfill.
+        storedHandler?(deletedNote)
+        storedHandler?(keptNote)
+
+        #expect(manager.notes.map(\.id) == [keptNote.id.lowercased()])
+    }
+
+    @Test
+    func inboundDeletionArrivingBeforeReaction_suppressesMatchingAuthorOnly() throws {
+        var storedHandler: ((NostrEvent) -> Void)?
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in storedHandler = handler },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { now }
+        )
+
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+        let author = try NostrIdentity.generate()
+        let reactor = try NostrIdentity.generate()
+        let attacker = try NostrIdentity.generate()
+
+        let note = try NostrProtocol.createGeohashTextNote(
+            content: "hello",
+            geohash: "u4pruydq",
+            senderIdentity: author,
+            createdAt: now.addingTimeInterval(-120)
+        )
+        let removedReaction = try NostrProtocol.createGeohashReactionEvent(
+            emoji: "🔥",
+            targetEventID: note.id,
+            targetAuthorPubkey: author.publicKeyHex,
+            geohash: "u4pruydq",
+            senderIdentity: reactor,
+            createdAt: now.addingTimeInterval(-60)
+        )
+        let keptReaction = try NostrProtocol.createGeohashReactionEvent(
+            emoji: "👍",
+            targetEventID: note.id,
+            targetAuthorPubkey: author.publicKeyHex,
+            geohash: "u4pruydq",
+            senderIdentity: reactor,
+            createdAt: now.addingTimeInterval(-50)
+        )
+
+        // Deliver kind-5 deletions before the kind-7 reactions arrive.
+        storedHandler?(try NostrProtocol.createDeleteEvent(ofEventID: removedReaction.id, senderIdentity: reactor, geohash: "u4pruydq"))
+        storedHandler?(try NostrProtocol.createDeleteEvent(ofEventID: keptReaction.id, senderIdentity: attacker, geohash: "u4pruydq"))
+        storedHandler?(note)
+        storedHandler?(removedReaction)
+        storedHandler?(keptReaction)
+
+        let reactions = manager.reactions(forNoteID: note.id)
+        #expect(reactions.map(\.emoji) == ["👍"])
+    }
+
+    @Test
+    func localDelete_survivesRefreshAndTagsNoteGeohash() throws {
+        var storedHandler: ((NostrEvent) -> Void)?
+        var sentEvents: [NostrEvent] = []
+        let identity = try NostrIdentity.generate()
+        let neighbor = try #require(Geohash.neighbors(of: "u4pruydq").first)
+        var deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in storedHandler = handler },
+            unsubscribe: { _ in },
+            sendEvent: { event, _ in sentEvents.append(event) },
+            deriveIdentity: { _ in try NostrIdentity.generate() },
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        )
+        deps.publicIdentity = { identity }
+
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+        let noteEvent = try NostrProtocol.createGeohashTextNote(
+            content: "neighbor note",
+            geohash: neighbor,
+            senderIdentity: identity,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        storedHandler?(noteEvent)
+        let note = try #require(manager.notes.first)
+        #expect(manager.delete(note: note))
+        #expect(manager.notes.isEmpty)
+
+        // Deletion event must tag the note's own geohash (neighbor).
+        let deletion = try #require(sentEvents.first { $0.kind == NostrProtocol.EventKind.deletion.rawValue })
+        #expect(deletion.tags.contains(["g", neighbor]))
+
+        // Refreshing and replaying the deleted event must not resurrect it.
+        manager.refresh()
+        storedHandler?(noteEvent)
+        #expect(manager.notes.isEmpty)
+    }
+
+    @Test
+    func staleSubscriptionCallbacks_areIgnoredAfterRefreshAndCancel() throws {
+        var handlers: [(NostrEvent) -> Void] = []
+        var eoses: [() -> Void] = []
+        var deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, eose in
+                handlers.append(handler)
+                if let eose { eoses.append(eose) }
+            },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        )
+        deps.anyRelayConnected = { _ in false }
+
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+        manager.refresh()
+        #expect(handlers.count == 2)
+        #expect(eoses.count == 2)
+
+        // Firing the first subscription's stale EOSE must not mark the second subscription loaded/connecting.
+        eoses[0]()
+        #expect(!manager.initialLoadComplete)
+        #expect(manager.state == .loading)
+
+        // Cancelling must ignore late events from the cancelled subscription.
+        manager.cancel()
+        let identity = try NostrIdentity.generate()
+        let lateEvent = try NostrProtocol.createGeohashTextNote(
+            content: "late",
+            geohash: "u4pruydq",
+            senderIdentity: identity
+        )
+        handlers[1](lateEvent)
+        #expect(manager.notes.isEmpty)
+        #expect(manager.state == .idle)
+    }
+
+    @Test
+    func sendAndPostDrop_failWhenActivationDisallowed() throws {
+        var sendCalled = false
+        var deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, _, _ in },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in sendCalled = true },
+            deriveIdentity: { _ in try NostrIdentity.generate() },
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        )
+        deps.activationAllowed = { false }
+
+        #expect(!LocationNotesManager.postDrop(content: "offline drop", nickname: "alice", geohash: "u4pruydq", dependencies: deps))
+        #expect(!sendCalled)
+
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+        manager.send(content: "offline note", nickname: "alice")
+        #expect(!sendCalled)
+        #expect(manager.notes.isEmpty)
+        #expect(manager.errorMessage != nil)
+
+        #expect(!manager.sendFeedPost(content: "offline feed post", nickname: "alice"))
+        #expect(!sendCalled)
+        #expect(manager.notes.isEmpty)
+    }
+
+    @Test
+    func poolRetractEvent_removesBridgedNoteFromCoveringManagers() throws {
+        var storedHandler: ((NostrEvent) -> Void)?
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in storedHandler = handler },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        )
+        let pool = LocationNotesPool(makeManager: { LocationNotesManager(geohash: $0, dependencies: deps) })
+        let manager = pool.acquire("u4pruydq")
+
+        let identity = try NostrIdentity.generate()
+        let bridged = try NostrProtocol.createGeohashTextNote(
+            content: "bridged notice",
+            geohash: "u4pruydq",
+            senderIdentity: identity,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        storedHandler?(bridged)
+        #expect(manager.notes.count == 1)
+
+        pool.retractEvent(id: bridged.id, geohash: "u4pruydq")
+        #expect(manager.notes.isEmpty)
+
+        // Replaying the retracted event must not resurrect it.
+        storedHandler?(bridged)
+        #expect(manager.notes.isEmpty)
+
+        pool.release(manager)
     }
 
     private enum TestError: Error {

@@ -417,7 +417,7 @@ final class GeoRelayDirectory {
         let fetchData = await makeFetchData()
         guard !Task.isCancelled else { return .cancelled }
 
-        return await Task.detached(priority: .utility) {
+        let fetchTask = Task.detached(priority: .utility) {
             guard !Task.isCancelled else { return DetachedFetchOutcome.cancelled }
             do {
                 let data = try await fetchData(request)
@@ -436,7 +436,15 @@ final class GeoRelayDirectory {
                 if Task.isCancelled { return .cancelled }
                 return .network(error.localizedDescription)
             }
-        }.value
+        }
+        // A detached task does not inherit cancellation. Forward the caller's
+        // cancel (panic wipe, a newer fetch) so the checks above and the HTTP
+        // reader's own cancellation handler can stop a request in flight.
+        return await withTaskCancellationHandler {
+            await fetchTask.value
+        } onCancel: {
+            fetchTask.cancel()
+        }
     }
 
     private enum FetchFailure {
@@ -807,10 +815,10 @@ final class GeoRelayDirectory {
 }
 
 /// Chunked, strictly byte-bounded HTTP body reader for `GeoRelayDirectory`.
-/// Replaces byte-by-byte `AsyncBytes` iteration (~50k async suspensions for
-/// the relay CSV) while still enforcing `maximumBytes` before unbounded memory
-/// allocation and rejecting HTTP errors or unexpected redirect URLs.
-private final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+/// Avoids byte-by-byte `AsyncBytes` suspensions while enforcing `maximumBytes`
+/// before unbounded memory allocation, rejecting HTTP errors, and refusing
+/// HTTP redirects before following them.
+final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let expectedURL: URL?
     private let maximumBytes: Int
     private let lock = NSLock()
@@ -887,6 +895,20 @@ private final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @un
         lock.unlock()
 
         pendingContinuation?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        _ = session
+        _ = task
+        _ = response
+        _ = request
+        completionHandler(nil)
     }
 
     func urlSession(
