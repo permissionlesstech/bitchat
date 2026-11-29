@@ -33,7 +33,7 @@ enum OnboardingState {
 }
 
 struct OnboardingSheetView: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
+    @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
 

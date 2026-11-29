@@ -189,13 +189,13 @@ enum AppRootTab: String, Hashable {
 }
 
 struct ContentView: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var publicChatModel: PublicChatModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var privateInboxModel: PrivateInboxModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @EnvironmentObject private var peerListModel: PeerListModel
-    @EnvironmentObject private var sharedContentImportModel: SharedContentImportModel
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(PublicChatModel.self) private var publicChatModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(PrivateInboxModel.self) private var privateInboxModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PeerListModel.self) private var peerListModel
+    @Environment(SharedContentImportModel.self) private var sharedContentImportModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
 
     @StateObject private var voiceRecordingVM = VoiceRecordingViewModel()
@@ -333,6 +333,7 @@ struct ContentView: View {
     }
 
     var body: some View {
+        @Bindable var chrome = appChromeModel
         tabRootView
             .environment(\.composerDraftModel, draftModel)
             .onAppear { [appEnvironmentModels, voiceRecordingVM, draftHost] in
@@ -385,10 +386,10 @@ struct ContentView: View {
                 }
                 syncNearbyViewingState()
             }
-            .onChange(of: colorScheme) { newValue in
+            .onChange(of: colorScheme) { _, newValue in
                 appEnvironmentModels.require("ContentView.colorScheme")?.conversationUIModel.setCurrentColorScheme(newValue)
             }
-            .onChange(of: appTheme) { newValue in
+            .onChange(of: appTheme) { _, newValue in
                 appEnvironmentModels.require("ContentView.appTheme")?.conversationUIModel.setCurrentTheme(newValue)
             }
         .background(ThemedRootBackground())
@@ -396,7 +397,7 @@ struct ContentView: View {
         #if os(macOS)
         .frame(minWidth: 600, minHeight: 400)
         #endif
-        .onChange(of: selectedPrivatePeerID) { newValue in
+        .onChange(of: selectedPrivatePeerID) { _, newValue in
             syncNearbyViewingState()
             sharedContentImportModel.updateDestination(sharedContentDestination)
             let models = appEnvironmentModels.require("ContentView.selectedPrivatePeerID")
@@ -407,7 +408,7 @@ struct ContentView: View {
                 channel: locationChannelsModel.selectedChannel
             ))
         }
-        .onChange(of: locationChannelsModel.selectedChannel) { newChannel in
+        .onChange(of: locationChannelsModel.selectedChannel) { _, newChannel in
             isPublicSearchPresented = false
             publicSearchQuery = ""
             publicSearchMatchIndex = nil
@@ -441,7 +442,7 @@ struct ContentView: View {
                 ))
             }
         }
-        .onChange(of: selectedTab) { newTab in
+        .onChange(of: selectedTab) { _, newTab in
             syncNearbyViewingState()
             isPublicSearchPresented = false
             publicSearchQuery = ""
@@ -462,14 +463,14 @@ struct ContentView: View {
                 break
             }
         }
-        .onChange(of: appChromeModel.isAppInfoPresented) { presented in
+        .onChange(of: appChromeModel.isAppInfoPresented) { _, presented in
             guard presented else { return }
             selectedTab = .settings
             Task { @MainActor in
                 appChromeModel.isAppInfoPresented = false
             }
         }
-        .onChange(of: scenePhase) { phase in
+        .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
                 // Always save, including empty — clearing the composer must
                 // remove the in-memory draft so it does not resurrect on the
@@ -522,7 +523,7 @@ struct ContentView: View {
             AddFriendSheet { _ in
                 selectedTab = .chats
             }
-            .environmentObject(appChromeModel)
+            .environment(appChromeModel)
         }
         .sheet(isPresented: $showOnboardingSheet, onDismiss: {
             OnboardingState.markCompleted()
@@ -534,14 +535,14 @@ struct ContentView: View {
                     }
                 }
             }
-            .environmentObject(appChromeModel)
+            .environment(appChromeModel)
         }
         .sheet(isPresented: $showCreateGroupSheet) {
             CreateGroupSheet(
                 onRequestAddFriend: { showAddFriendSheet = true },
                 onGroupCreated: { selectedTab = .chats }
             )
-            .environmentObject(peerListModel)
+            .environment(peerListModel)
         }
         .sheet(isPresented: $showWalkieTalkieSheet) {
             if let models = appEnvironmentModels.require("ContentView.walkieTalkieSheet") {
@@ -560,7 +561,7 @@ struct ContentView: View {
             if let peerID = appChromeModel.showingFingerprintFor,
                let verificationModel = appEnvironmentModels.require("ContentView.fingerprintSheet")?.verificationModel {
                 FingerprintView(peerID: peerID)
-                    .environmentObject(verificationModel)
+                    .environment(verificationModel)
             }
         }
         .mediaPickerPresentation(
@@ -636,7 +637,7 @@ struct ContentView: View {
             Text(
                 String(localized: "app_info.settings.danger.panic_confirm_title", defaultValue: "wipe all data?", comment: "Title of the confirmation dialog before a panic wipe")
             ),
-            isPresented: $appChromeModel.showPanicConfirmation,
+            isPresented: $chrome.showPanicConfirmation,
             titleVisibility: .visible
         ) {
             Button(role: .destructive) {
@@ -741,7 +742,7 @@ struct ContentView: View {
                         placeChannel: channel
                     )
                 }
-                .onChange(of: activePlaceChannel) { _ in
+                .onChange(of: activePlaceChannel) {
                     activePlaceMode = .chat
                 }
 
@@ -947,7 +948,7 @@ struct ContentView: View {
                         }
                     }
                 )
-                .onChange(of: publicSearchQuery) { newQuery in
+                .onChange(of: publicSearchQuery) { _, newQuery in
                     let latest = appEnvironmentModels.require("ContentView.publicSearchQuery").map {
                         MessageInteractionCodec.matchingMessageIDs(in: $0.publicChatModel.messages, query: newQuery)
                     } ?? []

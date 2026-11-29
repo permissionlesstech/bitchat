@@ -7,8 +7,8 @@ import AppKit
 #endif
 struct LocationChannelsSheet: View {
     @Binding var isPresented: Bool
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.scenePhase) private var scenePhase
     @ThemedPalette private var palette
     @State private var customGeohash: String = ""
@@ -198,14 +198,14 @@ struct LocationChannelsSheet: View {
         .onDisappear {
             locationChannelsModel.endLiveRefresh()
         }
-        .onChange(of: scenePhase) { newPhase in
+        .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 locationChannelsModel.beginLiveRefresh()
             } else {
                 locationChannelsModel.endLiveRefresh()
             }
         }
-        .onChange(of: locationChannelsModel.permissionState) { newValue in
+        .onChange(of: locationChannelsModel.permissionState) { _, newValue in
             if newValue == .authorized {
                 locationChannelsModel.refreshChannels()
             }
@@ -423,7 +423,7 @@ struct LocationChannelsSheet: View {
                     .keyboardType(.asciiCapable)
                     #endif
                     .bitchatFont(size: 14)
-                    .onChange(of: customGeohash) { newValue in
+                    .onChange(of: customGeohash) { _, newValue in
                         let allowed = Set("0123456789bcdefghjkmnpqrstuvwxyz")
                         let filtered = newValue
                             .lowercased()

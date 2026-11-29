@@ -18,8 +18,8 @@ struct MeshEmptyStateView: View {
     /// status line (the timeline isn't empty), keeping live hints visible.
     var compact: Bool = false
 
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PeerListModel.self) private var peerListModel
     @ObservedObject private var activityTracker = GeohashChatActivityTracker.shared
 
     @Environment(\.scenePhase) private var scenePhase

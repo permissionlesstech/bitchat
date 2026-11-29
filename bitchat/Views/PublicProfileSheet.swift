@@ -77,7 +77,7 @@ struct PublicProfileSheet: View {
                     }
                 }
                 .toggleStyle(.switch)
-                .onChange(of: isEnabled) { enabled in
+                .onChange(of: isEnabled) { _, enabled in
                     if !enabled {
                         profileStore.disablePublicHandle()
                         savedBanner = false

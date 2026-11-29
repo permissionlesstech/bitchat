@@ -11,7 +11,7 @@ import BitFoundation
 struct MediaMessageView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
     let message: BitchatMessage
     let media: BitchatMessage.Media
     /// Value snapshot of the message's mutable delivery status, captured at
@@ -86,7 +86,7 @@ struct MediaMessageView: View {
         // under a message storm many rows change status within one frame,
         // and an unconditional state write per change trips SwiftUI's
         // "tried to update multiple times per frame" re-entrancy warning.
-        .onChange(of: deliveryStatus) { _ in
+        .onChange(of: deliveryStatus) {
             if showDeliveryDetail {
                 showDeliveryDetail = false
             }

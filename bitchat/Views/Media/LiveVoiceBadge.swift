@@ -20,7 +20,7 @@ struct PulsingOpacityModifier: ViewModifier {
             .onAppear {
                 if active { dimmed = true }
             }
-            .onChange(of: active) { nowActive in
+            .onChange(of: active) { _, nowActive in
                 dimmed = nowActive
             }
     }

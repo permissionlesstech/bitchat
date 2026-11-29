@@ -9,15 +9,15 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
 import Testing
 @testable import bitchat
 
 @MainActor
 struct PeerListModelTests {
 
-    /// Every @Published write re-renders every view observing the model
-    /// (root view, header, open people sheet), so a refresh trigger that
-    /// leaves the rows as they were must not write anything.
+    /// A refresh trigger that leaves the rows as they were must not trigger
+    /// SwiftUI `@Observable` invalidations on any tracked property.
     @Test func refreshThatChangesNothingDoesNotRepublish() async {
         let viewModel = makeViewModel()
         let model = PeerListModel(
@@ -27,8 +27,19 @@ struct PeerListModelTests {
         )
         await drainMainQueue()
 
-        var changes = 0
-        let cancellable = model.objectWillChange.sink { _ in changes += 1 }
+        let changes = ObservationCounter()
+        withObservationTracking {
+            _ = model.meshRows
+            _ = model.geohashPeople
+            _ = model.groupRows
+            _ = model.recentChatRows
+            _ = model.inboxRows
+            _ = model.reachableMeshPeerCount
+            _ = model.connectedMeshPeerCount
+            _ = model.visibleGeohashPeerCount
+        } onChange: {
+            changes.increment()
+        }
         let roster = viewModel.allPeers
         for _ in 0..<5 {
             NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
@@ -37,8 +48,52 @@ struct PeerListModelTests {
         }
         await drainMainQueue()
 
-        #expect(changes == 0)
-        _ = cancellable
+        #expect(changes.value == 0)
+    }
+
+    /// Under `@Observable`, updating direct-message inbox rows must NOT
+    /// invalidate views that only observe mesh peer counts or mesh rows.
+    @Test func inboxUpdateDoesNotInvalidateMeshObservation() async {
+        let viewModel = makeViewModel()
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+        )
+        await drainMainQueue()
+
+        let meshInvalidations = ObservationCounter()
+        let inboxInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = model.meshRows
+            _ = model.connectedMeshPeerCount
+            _ = model.reachableMeshPeerCount
+        } onChange: {
+            meshInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = model.inboxRows
+        } onChange: {
+            inboxInvalidations.increment()
+        }
+
+        let peerID = PeerID(str: "00000000000000f4")
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "obs-dm-1",
+                sender: "alice",
+                content: "hello",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: .directPeer(peerID)
+        )
+        await drainMainQueue()
+
+        #expect(inboxInvalidations.value == 1)
+        #expect(meshInvalidations.value == 0)
     }
 
     /// `BitchatPeer.==` compares only peer IDs, so a roster in which someone

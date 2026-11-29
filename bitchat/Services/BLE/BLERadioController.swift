@@ -55,6 +55,12 @@ final class BLERadioController {
     private var dutyActive: Bool = false
     private var lastScanAllowDuplicates: Bool?
     private var fragmentScanPauses = BLEFragmentScanPauseTracker<UUID, DispatchWorkItem>()
+    #if os(iOS)
+    // Stale restored pending connects explicitly cancelled on foreground return;
+    // CoreBluetooth still delivers `didFailToConnect` ("Device is invalid") for
+    // each one, so track them briefly to avoid false failure penalties/error logs.
+    private var expectedCancelledConnects: [String: Date] = [:]
+    #endif
 
     init(
         queue: DispatchQueue,
@@ -400,6 +406,10 @@ final class BLERadioController {
         scheduler.recordDisconnectError(peripheralID: peripheralID, at: date)
     }
 
+    func recordRedundantLinkRetirement(peripheralID: String, at date: Date = Date()) {
+        scheduler.recordRedundantLinkRetirement(peripheralID: peripheralID, at: date)
+    }
+
     func recordRecentPeripheral(_ peripheral: CBPeripheral, peripheralID: String, at date: Date) {
         recentPeripheralCache.record(peripheral, peripheralID: peripheralID, at: date)
     }
@@ -413,6 +423,9 @@ final class BLERadioController {
     func reset() {
         cancelFragmentScanPauses()
         scheduler.reset()
+        #if os(iOS)
+        expectedCancelledConnects.removeAll()
+        #endif
     }
 
     #if os(iOS)
@@ -480,6 +493,7 @@ final class BLERadioController {
                 let age = state.lastConnectionAttempt.map { now.timeIntervalSince($0) } ?? .infinity
                 guard age > TransportConfig.bleConnectTimeoutSeconds else { continue }
                 let peripheralID = state.peripheral.identifier.uuidString
+                self.expectedCancelledConnects[peripheralID] = now
                 central.cancelPeripheralConnection(state.peripheral)
                 self.delegate?.radioTearDownPeripheralLink(peripheralID)
                 cancelled += 1
@@ -489,6 +503,13 @@ final class BLERadioController {
                 self.tryConnectFromQueue()
             }
         }
+    }
+
+    func consumeExpectedCancelledConnect(peripheralID: String, now: Date = Date()) -> Bool {
+        expectedCancelledConnects = expectedCancelledConnects.filter {
+            now.timeIntervalSince($0.value) < 10.0
+        }
+        return expectedCancelledConnects.removeValue(forKey: peripheralID) != nil
     }
     #endif
 }

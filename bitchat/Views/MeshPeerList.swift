@@ -2,7 +2,7 @@ import SwiftUI
 import BitFoundation
 
 struct MeshPeerList: View {
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(PeerListModel.self) private var peerListModel
     @ThemedPalette private var palette
     let onTapPeer: (PeerID) -> Void
     let onShowFingerprint: (PeerID) -> Void
@@ -207,7 +207,7 @@ struct MeshPeerList: View {
             .onAppear {
                 orderedIDs = currentIDs
             }
-            .onChange(of: currentIDs) { ids in
+            .onChange(of: currentIDs) { _, ids in
                 let newOrder = PeopleListOrdering.stableOrder(previous: orderedIDs, current: ids)
                 if newOrder != orderedIDs { orderedIDs = newOrder }
             }

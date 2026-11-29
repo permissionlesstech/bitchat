@@ -473,7 +473,7 @@ struct Phase2StoresAndHomeFeedTests {
             onOpenProfileSheet: {},
             feedManager: feedManager
         )
-        .environmentObject(locationModel)
+        .environment(locationModel)
 
         let profileSheet = PublicProfileSheet(defaultNickname: "tester")
 

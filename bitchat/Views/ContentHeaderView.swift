@@ -12,11 +12,11 @@
 import SwiftUI
 
 struct ContentHeaderView: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @EnvironmentObject private var peerListModel: PeerListModel
-    @EnvironmentObject private var boardAlertsModel: BoardAlertsModel
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PeerListModel.self) private var peerListModel
+    @Environment(BoardAlertsModel.self) private var boardAlertsModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
     @ObservedObject private var bridgeService = BridgeService.shared
     @ObservedObject private var pttPreferences = PTTPreferences.shared
     @ThemedPalette private var palette
@@ -45,6 +45,7 @@ struct ContentHeaderView: View {
     }
 
     var body: some View {
+        @Bindable var chrome = appChromeModel
         let countAndColor = channelPeopleCountAndColor()
         let headerCountColor = countAndColor.1
         let headerOtherPeersCount: Int = {
@@ -262,13 +263,13 @@ struct ContentHeaderView: View {
         .onReceive(BoardStore.shared.$postsSnapshot) { posts in
             boardPosts = posts
         }
-        .sheet(isPresented: $appChromeModel.isLocationChannelsSheetPresented) {
-            LocationChannelsSheet(isPresented: $appChromeModel.isLocationChannelsSheetPresented)
-                .environmentObject(locationChannelsModel)
-                .environmentObject(peerListModel)
+        .sheet(isPresented: $chrome.isLocationChannelsSheetPresented) {
+            LocationChannelsSheet(isPresented: $chrome.isLocationChannelsSheetPresented)
+                .environment(locationChannelsModel)
+                .environment(peerListModel)
         }
         .sheet(
-            isPresented: $appChromeModel.isNoticesSheetPresented,
+            isPresented: $chrome.isNoticesSheetPresented,
             onDismiss: { appChromeModel.noticesSheetPrefersGeoTab = false }
         ) {
             NoticesView(
@@ -277,18 +278,18 @@ struct ContentHeaderView: View {
                 initialTab: initialNoticesTab,
                 lockedScope: initialNoticesTab
             )
-            .environmentObject(locationChannelsModel)
+            .environment(locationChannelsModel)
         }
         .onAppear {
             locationChannelsModel.refreshMeshChannelsIfNeeded()
         }
-        .onChange(of: locationChannelsModel.selectedChannel) { _ in
+        .onChange(of: locationChannelsModel.selectedChannel) {
             locationChannelsModel.refreshMeshChannelsIfNeeded()
         }
-        .onChange(of: locationChannelsModel.permissionState) { _ in
+        .onChange(of: locationChannelsModel.permissionState) {
             locationChannelsModel.refreshMeshChannelsIfNeeded()
         }
-        .alert(String(localized: "content.alert.screenshot.title"), isPresented: $appChromeModel.showScreenshotPrivacyWarning) {
+        .alert(String(localized: "content.alert.screenshot.title"), isPresented: $chrome.showScreenshotPrivacyWarning) {
             Button(String(localized: "common.ok"), role: .cancel) {}
         } message: {
             Text(String(localized: "content.alert.screenshot.message"))

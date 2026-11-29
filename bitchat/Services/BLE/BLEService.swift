@@ -4992,6 +4992,7 @@ extension BLEService {
             bleQueue.async { [weak self] in
                 guard let self,
                       let state = self.linkStateStore.state(forPeripheralID: uuid) else { return }
+                self.radio.recordRedundantLinkRetirement(peripheralID: uuid)
                 self.discardPeripheralLinkPhysical(uuid)
                 self.centralManager?.cancelPeripheralConnection(state.peripheral)
             }

@@ -1181,6 +1181,39 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(failureCleared)
     }
 
+    func test_okMessages_boundPendingGiftWrapOrderWithUnackedEntry() async throws {
+        let relayURL = "wss://ok-fifo.example"
+        let context = makeContext(permission: .denied)
+        context.manager.disconnect()
+
+        context.manager.ensureConnections(to: [relayURL])
+        let connected = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL) != nil &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        let stuckID = "gift-wrap-stuck-\(UUID().uuidString)"
+        NostrRelayManager.registerPendingGiftWrap(id: stuckID)
+
+        let baselineOrderCount = NostrRelayManager.pendingGiftWrapOrder.count
+        for index in 0..<25 {
+            let ackedID = "gift-wrap-acked-\(index)-\(UUID().uuidString)"
+            NostrRelayManager.registerPendingGiftWrap(id: ackedID)
+            try context.sessionFactory.latestConnection(for: relayURL)?.emitOK(eventID: ackedID, success: true, reason: "ok")
+            let cleared = await waitUntil {
+                !NostrRelayManager.pendingGiftWrapIDs.contains(ackedID)
+            }
+            XCTAssertTrue(cleared)
+        }
+
+        XCTAssertTrue(NostrRelayManager.pendingGiftWrapIDs.contains(stuckID))
+        XCTAssertEqual(NostrRelayManager.pendingGiftWrapOrder.count, baselineOrderCount)
+        XCTAssertEqual(NostrRelayManager.pendingGiftWrapOrder.count, NostrRelayManager.pendingGiftWrapIDs.count)
+
+        context.manager.disconnect()
+    }
+
     func test_eoseCallback_waitsForAllTargetedRelays() async throws {
         let relayOne = "wss://one.example"
         let relayTwo = "wss://two.example"
@@ -1843,6 +1876,50 @@ final class NostrRelayManagerTests: XCTestCase {
 
         XCTAssertTrue(context.sessionFactory.requestedURLs.isEmpty)
         XCTAssertEqual(eoseCount, 0)
+    }
+
+    func test_torReady_promotesParkedEOSECallbackWithoutPrematureTorUnblock() async throws {
+        let relayURL = "wss://tor-eose-promote.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false
+        )
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "geo-promote",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
+
+        // Tor finishes bootstrapping: parked callback is promoted immediately to
+        // an active EOSE tracker before the socket even opens.
+        context.torWaiter.resolve(true)
+        let promoted = await waitUntil {
+            context.manager.debugPendingEOSECallbackCount == 0
+                && context.sessionFactory.requestedURLs.contains(relayURL)
+        }
+        XCTAssertTrue(promoted)
+        XCTAssertEqual(eoseCount, 0)
+
+        // Running the stale Tor-parked fallback timer (scheduled first) must be a no-op.
+        context.scheduler.runNext()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(eoseCount, 0)
+
+        // Once the relay answers EOSE, the promoted tracker fires once.
+        let subscribed = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(subscribed)
+        try context.sessionFactory.latestConnection(for: relayURL)?.emitEOSE(subscriptionID: "geo-promote")
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
     }
 
     func test_resetForPanicWipe_marksConnectedRelaysDisconnected() async {

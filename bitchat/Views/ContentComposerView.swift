@@ -7,10 +7,10 @@ import AppKit
 #endif
 
 struct ContentComposerView: View {
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
-    @EnvironmentObject private var autocompleteModel: ComposerAutocompleteModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(ComposerAutocompleteModel.self) private var autocompleteModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @ObservedObject private var bridgeService = BridgeService.shared
     @ObservedObject private var pttPreferences = PTTPreferences.shared
     @Environment(\.colorScheme) private var colorScheme
@@ -138,7 +138,7 @@ struct ContentComposerView: View {
                 .themedInputBackground()
                 .modifier(FocusEffectDisabledModifier())
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .onChange(of: draftModel.messageText) { newValue in
+                .onChange(of: draftModel.messageText) { _, newValue in
                     draftModel.scheduleAutocompleteUpdate(for: newValue, in: autocompleteModel)
                 }
 

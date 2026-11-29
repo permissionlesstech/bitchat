@@ -28,7 +28,7 @@ struct NoticesView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @State private var tab: Tab
     @State private var draft: String = ""
     @State private var urgent = false
@@ -331,7 +331,7 @@ struct NoticesView: View {
             }
             reconcileGeoSession()
         }
-        .onChange(of: tab) { newTab in
+        .onChange(of: tab) { _, newTab in
             if newTab == .geo {
                 if Self.revealsNearbyNotes(onSwitchingTo: newTab, geoGeohash: geoGeohash) {
                     NearbyNotesCounter.shared.reveal()
@@ -345,16 +345,16 @@ struct NoticesView: View {
         }
         // Catches both grant and revocation. Revocation must balance the live
         // refresh and release a device-derived building REQ immediately.
-        .onChange(of: locationChannelsModel.permissionState) { _ in
+        .onChange(of: locationChannelsModel.permissionState) {
             reconcileGeoSession()
         }
-        .onChange(of: geoGeohash) { _ in
+        .onChange(of: geoGeohash) {
             reconcileGeoSession()
         }
-        .onChange(of: geoTabNeedsDeviceLocation) { _ in
+        .onChange(of: geoTabNeedsDeviceLocation) {
             reconcileGeoSession()
         }
-        .onChange(of: scenePhase) { _ in
+        .onChange(of: scenePhase) {
             reconcileGeoSession()
         }
         .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in

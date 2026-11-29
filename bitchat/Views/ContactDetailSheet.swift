@@ -20,11 +20,11 @@ import AppKit
 #endif
 
 struct ContactDetailSheet: View {
-    @EnvironmentObject private var verificationModel: VerificationModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var privateInboxModel: PrivateInboxModel
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(VerificationModel.self) private var verificationModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(PrivateInboxModel.self) private var privateInboxModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
@@ -114,7 +114,7 @@ struct ContactDetailSheet: View {
                 didLoadAlias = true
             }
         }
-        .onChange(of: fpState.theirFingerprint) { _ in
+        .onChange(of: fpState.theirFingerprint) {
             if !didLoadAlias {
                 let updated = verificationModel.fingerprintPresentation(for: peerID)
                 if updated.canEditLocalAlias {
@@ -128,7 +128,7 @@ struct ContactDetailSheet: View {
         }
         .sheet(isPresented: $showQRVerifySheet) {
             VerificationSheetView(isPresented: $showQRVerifySheet)
-                .environmentObject(verificationModel)
+                .environment(verificationModel)
         }
         .confirmationDialog(
             String(localized: "content.clear.confirm_title", defaultValue: "Clear This Chat?", comment: "Confirmation title before clearing DM history"),

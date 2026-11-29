@@ -45,8 +45,8 @@ private struct TimelineSignature: Equatable {
 /// Public timeline host: observes only public-channel state so private DM
 /// traffic never invalidates the public message list.
 struct PublicMessageListView: View {
-    @EnvironmentObject private var publicChatModel: PublicChatModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(PublicChatModel.self) private var publicChatModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
 
     @Binding var isAtBottom: Bool
     @Binding var selectedMessageSender: String?
@@ -87,7 +87,7 @@ struct PublicMessageListView: View {
         )
         .onAppear { updateNotesCounterHold() }
         .onDisappear { releaseNotesCounterHold() }
-        .onChange(of: locationChannelsModel.selectedChannel) { _ in updateNotesCounterHold() }
+        .onChange(of: locationChannelsModel.selectedChannel) { updateNotesCounterHold() }
     }
 
     /// The nearby-notes counter is held whenever the mesh public timeline is
@@ -116,7 +116,7 @@ struct PublicMessageListView: View {
 /// channel messages, location updates, and nearby-note counts never invalidate
 /// an open direct-message timeline.
 struct PrivateMessageListView: View {
-    @EnvironmentObject private var privateInboxModel: PrivateInboxModel
+    @Environment(PrivateInboxModel.self) private var privateInboxModel
 
     let privatePeer: PeerID?
     @Binding var isAtBottom: Bool
@@ -172,7 +172,7 @@ struct PrivateMessageListView: View {
 private struct MessageListContentView: View {
     private static let allowedGeohashChars = Set("0123456789bcdefghjkmnpqrstuvwxyz")
 
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.composerDraftModel) private var composerDraftModel
 
@@ -382,7 +382,7 @@ private struct MessageListContentView: View {
                                     emptyStateViewportHeight = geometry.size.height
                                 }
                             }
-                            .onChange(of: geometry.size.height) { newHeight in
+                            .onChange(of: geometry.size.height) { _, newHeight in
                                 if emptyStateViewportHeight != newHeight {
                                     emptyStateViewportHeight = newHeight
                                 }
@@ -422,15 +422,15 @@ private struct MessageListContentView: View {
             // The one change handler: a channel or DM switch changes the
             // signature too, so landing in the new timeline happens here,
             // ahead of that update's row callbacks.
-            .onChange(of: TimelineSignature(privatePeer: privatePeer, contextKey: contextKey, messages: messages)) { signature in
+            .onChange(of: TimelineSignature(privatePeer: privatePeer, contextKey: contextKey, messages: messages)) { _, signature in
                 onTimelineChange(signature, proxy: proxy)
             }
-            .onChange(of: jumpRequestID) { _ in
+            .onChange(of: jumpRequestID) {
                 if let targetID = highlightedMessageID {
                     jumpToMessage(id: targetID, proxy: proxy)
                 }
             }
-            .onChange(of: highlightedMessageID) { targetID in
+            .onChange(of: highlightedMessageID) { _, targetID in
                 if let targetID {
                     jumpToMessage(id: targetID, proxy: proxy)
                 }
@@ -929,7 +929,7 @@ private extension MessageListContentView {
 }
 
 private struct MessageRowView: View, Equatable {
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme

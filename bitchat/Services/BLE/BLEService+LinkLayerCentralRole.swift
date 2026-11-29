@@ -226,6 +226,14 @@ extension BLEService: CBCentralManagerDelegate {
         discardPeripheralLinkPhysical(peripheralID)
         emitLinkEvent(.peripheralLinkEnded(peripheralID: peripheralID, runPeerBookkeeping: false))
 
+        #if os(iOS)
+        if radio.consumeExpectedCancelledConnect(peripheralID: peripheralID) {
+            SecureLogger.debug("🌅 Cleared cancelled stale pending connect: \(peripheral.name ?? "Unknown") [\(peripheralID)]", category: .session)
+            bleQueue.async { [weak self] in self?.radio.tryConnectFromQueue() }
+            return
+        }
+        #endif
+
         SecureLogger.error("❌ Failed to connect to peripheral: \(peripheral.name ?? "Unknown") [\(peripheralID)] - Error: \(error?.localizedDescription ?? "Unknown")", category: .session)
         radio.recordConnectionFailure(peripheralID: peripheralID)
         // Try next candidate

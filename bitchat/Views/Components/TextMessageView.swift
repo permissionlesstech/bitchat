@@ -13,7 +13,7 @@ struct TextMessageView: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme: ColorScheme
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
 
     let message: BitchatMessage
     private let messageIdentity: ObjectIdentifier
@@ -164,7 +164,7 @@ struct TextMessageView: View, Equatable {
         // under a message storm many rows change status within one frame,
         // and an unconditional state write per change trips SwiftUI's
         // "tried to update multiple times per frame" re-entrancy warning.
-        .onChange(of: deliveryStatus) { _ in
+        .onChange(of: deliveryStatus) {
             if showDeliveryDetail {
                 showDeliveryDetail = false
             }
@@ -254,6 +254,6 @@ struct MessageReactionChipsView: View {
         }
         .environment(\.colorScheme, .dark)
     }
-    .environmentObject(conversationUIModel)
+    .environment(conversationUIModel)
 }
 #endif

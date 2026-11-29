@@ -141,9 +141,9 @@ struct GlobeView: View {
                     .allowsHitTesting(false)
             }
             .onAppear { updateViewport(proxy.size) }
-            .onChange(of: proxy.size) { updateViewport($0) }
+            .onChange(of: proxy.size) { _, newSize in updateViewport(newSize) }
         }
-        .onChange(of: state.selectedGeohash) { [previous = state.selectedGeohash] _ in
+        .onChange(of: state.selectedGeohash) { previous, _ in
             guard !previous.isEmpty else { return }
             #if os(iOS)
             selectionFeedback.selectionChanged()
@@ -253,7 +253,7 @@ private struct GlobeCrosshair: View {
         }
         .opacity(isPaused ? 0.9 : (pulseDimmed ? 0.45 : 1.0))
         .onAppear { syncPulseAnimation() }
-        .onChange(of: isPaused) { _ in syncPulseAnimation() }
+        .onChange(of: isPaused) { syncPulseAnimation() }
         .onReceive(
             NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
                 .receive(on: RunLoop.main)

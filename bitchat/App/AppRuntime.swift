@@ -10,6 +10,77 @@ import UIKit
 import AppKit
 #endif
 
+/// Runtime service seams injected into `AppRuntime` so startup, lifecycle,
+/// foreground reconnect, and background dormancy can be tested deterministically
+/// without touching global singletons.
+@MainActor
+struct AppRuntimeDependencies {
+    var locationManager: () -> LocationChannelManager
+    var boardArrivals: () -> AnyPublisher<BoardPostPacket, Never>
+    var boardWipes: () -> AnyPublisher<Void, Never>
+    var prefetchGeoRelays: () -> Void
+    var attachNotificationDelegate: (AppRuntime) -> Void
+    var configureVerification: (Transport) -> Void
+    var buildMyQRString: (_ nickname: String, _ npub: String?) -> String?
+    var startNetworkActivation: () -> Void
+    var startGeohashPresence: () -> Void
+    var activationAllowedPublisher: () -> AnyPublisher<Bool, Never>
+    var nostrIsConnectedPublisher: () -> AnyPublisher<Bool, Never>
+    var torEnforced: () -> Bool
+    var torIsAutoStartAllowed: () -> Bool
+    var performMediaMaintenance: () -> Void
+    #if os(iOS)
+    var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
+    var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
+    var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
+    var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
+    var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
+    var torIsReady: () -> Bool = { TorManager.shared.isReady }
+    var setTorAppForeground: (Bool) -> Void = { TorManager.shared.setAppForeground($0) }
+    var torGoDormantOnBackground: () -> Void = { TorManager.shared.goDormantOnBackground() }
+    var torEnsureRunningOnForeground: () -> Void = { TorManager.shared.ensureRunningOnForeground() }
+    var torAwaitReady: (_ timeout: TimeInterval) async -> Bool = { timeout in
+        await TorManager.shared.awaitReady(timeout: timeout)
+    }
+    var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh() }
+    #endif
+
+    static func live() -> AppRuntimeDependencies {
+        AppRuntimeDependencies(
+            locationManager: { .shared },
+            boardArrivals: { BoardStore.shared.postArrivals.eraseToAnyPublisher() },
+            boardWipes: { BoardStore.shared.didWipe.eraseToAnyPublisher() },
+            prefetchGeoRelays: { GeoRelayDirectory.shared.prefetchIfNeeded() },
+            attachNotificationDelegate: { runtime in
+                NotificationDelegate.shared.runtime = runtime
+            },
+            configureVerification: { transport in
+                VerificationService.shared.configure(with: transport)
+            },
+            buildMyQRString: { nickname, npub in
+                VerificationService.shared.buildMyQRString(nickname: nickname, npub: npub)
+            },
+            startNetworkActivation: { NetworkActivationService.shared.start() },
+            startGeohashPresence: { GeohashPresenceService.shared.start() },
+            activationAllowedPublisher: {
+                NetworkActivationService.shared.$activationAllowed.eraseToAnyPublisher()
+            },
+            nostrIsConnectedPublisher: {
+                NostrRelayManager.shared.$isConnected.eraseToAnyPublisher()
+            },
+            torEnforced: { TorManager.shared.torEnforced },
+            torIsAutoStartAllowed: { TorManager.shared.isAutoStartAllowed() },
+            performMediaMaintenance: {
+                Task.detached(priority: .utility) {
+                    let store = BLEIncomingFileStore.shared
+                    store.expireAgedMedia()
+                    store.migrateFileProtectionIfNeeded()
+                }
+            }
+        )
+    }
+}
+
 @MainActor
 final class AppRuntime: ObservableObject {
     let chatViewModel: ChatViewModel
@@ -31,6 +102,7 @@ final class AppRuntime: ObservableObject {
     let environmentModels: AppEnvironmentModels
 
     private let idBridge: NostrIdentityBridge
+    private let dependencies: AppRuntimeDependencies
     private var cancellables = Set<AnyCancellable>()
     private var started = false
     private var lastNostrRelayConnectedState = false
@@ -39,21 +111,25 @@ final class AppRuntime: ObservableObject {
     #if os(iOS)
     private var didHandleInitialActive = false
     private var didEnterBackground = false
+    private var foregroundTorReconnectTask: Task<Void, Never>?
     #endif
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
         idBridge: NostrIdentityBridge = .shared,
-        sharedContentStore: SharedContentStore? = nil
+        sharedContentStore: SharedContentStore? = nil,
+        dependencies: AppRuntimeDependencies? = nil
     ) {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
         }
+        let dependencies = dependencies ?? .live()
         self.idBridge = idBridge
+        self.dependencies = dependencies
         let conversations = ConversationStore()
         let peerIdentityStore = PeerIdentityStore()
         let locationPresenceStore = LocationPresenceStore()
-        let locationManager = LocationChannelManager.shared
+        let locationManager = dependencies.locationManager()
         self.conversations = conversations
         self.chatViewModel = ChatViewModel(
             keychain: keychain,
@@ -114,8 +190,8 @@ final class AppRuntime: ObservableObject {
         )
         let chatViewModel = self.chatViewModel
         self.boardAlertsModel = BoardAlertsModel(
-            arrivals: BoardStore.shared.postArrivals.eraseToAnyPublisher(),
-            wipes: BoardStore.shared.didWipe.eraseToAnyPublisher(),
+            arrivals: dependencies.boardArrivals(),
+            wipes: dependencies.boardWipes(),
             dependencies: BoardAlertsModel.Dependencies(
                 isOwnPost: { post in
                     let key = chatViewModel.meshService.noiseSigningPublicKeyData()
@@ -144,10 +220,10 @@ final class AppRuntime: ObservableObject {
             sharedContentImportModel: sharedContentImportModel
         )
         if chatViewModel.networkActivationAllowed {
-            GeoRelayDirectory.shared.prefetchIfNeeded()
+            dependencies.prefetchGeoRelays()
         }
         bindRuntimeObservers()
-        NotificationDelegate.shared.runtime = self
+        dependencies.attachNotificationDelegate(self)
     }
 
     func start() {
@@ -158,10 +234,11 @@ final class AppRuntime: ObservableObject {
         }
 
         started = true
-        NotificationDelegate.shared.runtime = self
-        VerificationService.shared.configure(with: chatViewModel.meshService)
+        dependencies.attachNotificationDelegate(self)
+        dependencies.configureVerification(chatViewModel.meshService)
         announceInitialTorStatusIfNeeded()
 
+        let buildQR = dependencies.buildMyQRString
         Task(priority: .utility) { [weak self] in
             guard let self else { return }
             let nickname = await MainActor.run { self.chatViewModel.nickname }
@@ -169,28 +246,14 @@ final class AppRuntime: ObservableObject {
                 try? self.idBridge.getCurrentNostrIdentity()?.npub
             }
             await MainActor.run {
-                _ = VerificationService.shared.buildMyQRString(nickname: nickname, npub: npub)
+                _ = buildQR(nickname, npub)
             }
         }
 
-        NetworkActivationService.shared.start()
-        GeohashPresenceService.shared.start()
+        dependencies.startNetworkActivation()
+        dependencies.startGeohashPresence()
         checkForSharedContent()
-        performMediaMaintenance()
-    }
-
-    /// Drops media that has outlived the retention window, then applies the
-    /// explicit protection class to files that older builds wrote without
-    /// one. Expiry runs first so the migration never touches files the
-    /// sweep is about to delete. Detached because `AppRuntime` is
-    /// main-actor and both passes go file by file through the media tree;
-    /// best-effort, nothing at launch depends on their results.
-    private func performMediaMaintenance() {
-        Task.detached(priority: .utility) {
-            let store = BLEIncomingFileStore.shared
-            store.expireAgedMedia()
-            store.migrateFileProtectionIfNeeded()
-        }
+        dependencies.performMediaMaintenance()
     }
 
     func handleOpenURL(_ url: URL) {
@@ -230,49 +293,57 @@ final class AppRuntime: ObservableObject {
     func handleScenePhaseChange(_ newPhase: ScenePhase) {
         switch newPhase {
         case .background:
+            foregroundTorReconnectTask?.cancel()
+            foregroundTorReconnectTask = nil
             chatViewModel.flushPersistedPrivateHistorySynchronously()
             chatViewModel.setAppActive(false)
-            TorManager.shared.setAppForeground(false)
-            TorManager.shared.goDormantOnBackground()
-            LocationStateManager.shared.endLiveRefresh()
+            dependencies.setTorAppForeground(false)
+            dependencies.torGoDormantOnBackground()
+            dependencies.endLocationLiveRefresh()
             chatViewModel.endGeohashSampling()
-            NostrRelayManager.shared.disconnect()
+            dependencies.disconnectNostrRelays()
             didEnterBackground = true
 
         case .active:
             chatViewModel.setAppActive(true)
             guard chatViewModel.networkActivationAllowed else { return }
             chatViewModel.meshService.startServices()
-            TorManager.shared.setAppForeground(true)
+            dependencies.setTorAppForeground(true)
 
             let reconnectAction = Self.resolveForegroundNostrReconnectAction(
                 didEnterBackground: didEnterBackground,
-                activationAllowed: NetworkActivationService.shared.activationAllowed,
-                userTorEnabled: NetworkActivationService.shared.userTorEnabled,
-                torAutoStartAllowed: TorManager.shared.isAutoStartAllowed()
+                activationAllowed: dependencies.activationAllowed(),
+                userTorEnabled: dependencies.userTorEnabled(),
+                torAutoStartAllowed: dependencies.torIsAutoStartAllowed()
             )
             didHandleInitialActive = true
             didEnterBackground = false
+
+            foregroundTorReconnectTask?.cancel()
+            foregroundTorReconnectTask = nil
 
             switch reconnectAction {
             case .none:
                 break
             case .reconnectDirect:
-                TorURLSession.shared.rebuild()
-                NostrRelayManager.shared.resetAllConnections()
+                dependencies.rebuildTorURLSession()
+                dependencies.resetAllNostrConnections()
             case .awaitTorAndReconnect:
-                if !TorManager.shared.isReady {
-                    TorManager.shared.ensureRunningOnForeground()
+                if !dependencies.torIsReady() {
+                    dependencies.torEnsureRunningOnForeground()
                 }
-                Task { @MainActor [weak self] in
-                    let ready = await TorManager.shared.awaitReady(timeout: 60)
-                    guard ready,
-                          let self,
+                foregroundTorReconnectTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let ready = await self.dependencies.torAwaitReady(60)
+                    guard !Task.isCancelled,
+                          ready,
+                          !self.didEnterBackground,
                           self.chatViewModel.networkActivationAllowed,
-                          NetworkActivationService.shared.activationAllowed,
-                          NetworkActivationService.shared.userTorEnabled else { return }
-                    TorURLSession.shared.rebuild()
-                    NostrRelayManager.shared.resetAllConnections()
+                          self.dependencies.activationAllowed(),
+                          self.dependencies.userTorEnabled() else { return }
+                    self.foregroundTorReconnectTask = nil
+                    self.dependencies.rebuildTorURLSession()
+                    self.dependencies.resetAllNostrConnections()
                 }
             }
 
@@ -293,6 +364,10 @@ final class AppRuntime: ObservableObject {
     #endif
 
     func applicationWillTerminate() {
+        #if os(iOS)
+        foregroundTorReconnectTask?.cancel()
+        foregroundTorReconnectTask = nil
+        #endif
         chatViewModel.flushPersistedPrivateHistorySynchronously()
         chatViewModel.applicationWillTerminate()
     }
@@ -342,12 +417,12 @@ final class AppRuntime: ObservableObject {
 
 private extension AppRuntime {
     func bindRuntimeObservers() {
-        NetworkActivationService.shared.$activationAllowed
+        dependencies.activationAllowedPublisher()
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] allowed in
                 guard allowed, let self, self.chatViewModel.networkActivationAllowed else { return }
-                GeoRelayDirectory.shared.prefetchIfNeeded()
+                self.dependencies.prefetchGeoRelays()
                 // Recover any active location channel or DM inbox subscription
                 // whose subscribe() was dropped while offline or before default
                 // relays were permitted.
@@ -356,7 +431,7 @@ private extension AppRuntime {
             }
             .store(in: &cancellables)
 
-        NostrRelayManager.shared.$isConnected
+        dependencies.nostrIsConnectedPublisher()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] isConnected in
                 self?.handleNostrRelayConnectionChanged(isConnected)
@@ -448,12 +523,7 @@ private extension AppRuntime {
         let isInitialConnection = !didHandleInitialNostrConnection
         didHandleInitialNostrConnection = true
 
-        if !chatViewModel.nostrHandlersSetup {
-            chatViewModel.setupNostrMessageHandling()
-            chatViewModel.nostrHandlersSetup = true
-        } else {
-            chatViewModel.ensureNostrMessageHandlingSubscribed()
-        }
+        chatViewModel.ensureNostrMessageHandlingSubscribed()
 
         if isInitialConnection {
             // If the app launched offline (or teleported before activation
@@ -470,14 +540,14 @@ private extension AppRuntime {
     }
 
     func announceInitialTorStatusIfNeeded() {
-        if TorManager.shared.torEnforced &&
+        if dependencies.torEnforced() &&
             !chatViewModel.torStatusAnnounced &&
-            TorManager.shared.isAutoStartAllowed() {
+            dependencies.torIsAutoStartAllowed() {
             chatViewModel.torStatusAnnounced = true
             chatViewModel.addGeohashOnlySystemMessage(
                 String(localized: "system.tor.starting", comment: "System message when Tor is starting")
             )
-        } else if !TorManager.shared.torEnforced && !chatViewModel.torStatusAnnounced {
+        } else if !dependencies.torEnforced() && !chatViewModel.torStatusAnnounced {
             chatViewModel.torStatusAnnounced = true
             chatViewModel.addGeohashOnlySystemMessage(
                 String(localized: "system.tor.dev_bypass", comment: "System message when Tor bypass is enabled in development")

@@ -366,6 +366,9 @@ enum TransportConfig {
     // usually returns, so only pause long enough for CoreBluetooth to settle.
     static let bleTimeoutDiscoveryIgnoreSeconds: TimeInterval = 15.0
     static let bleDisconnectDiscoveryIgnoreSeconds: TimeInterval = 3.0
+    // Suppress rediscovery of a peripheral UUID we just retired as a redundant
+    // link to an already-connected peer, preventing immediate scan→reconnect thrash.
+    static let bleRedundantLinkCooldownSeconds: TimeInterval = 30.0
 
     // Content hashing / formatting
     static let contentKeyPrefixLength: Int = 256

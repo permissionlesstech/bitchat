@@ -362,7 +362,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
     func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else {
                 onPrivateMessageSendResult?(messageID, peerID, false)
                 return
@@ -411,7 +412,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
         let cachedNpub = queue.sync {
             favoriteNotificationNpubs[peerID] ?? favoriteNotificationNpubs[short]
         }
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard let recipientNpub = cachedNpub ?? resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
@@ -431,7 +433,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// the acceptor over BLE can verify and store their identity.
     func sendFriendInviteAcceptance(to peerID: PeerID, payload: String) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard let recipientNpub = resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
@@ -467,7 +470,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
     func sendGroupMessage(_ payload: Data, to peerID: PeerID) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard let recipientNpub = resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub) else { return }
@@ -481,7 +485,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// other as 1:1 favorites.
     func sendGroupMessage(_ payload: Data, toPubkeyHex recipientHex: String) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             let normalized = recipientHex.lowercased()
             guard normalized.count == 64, Data(hexString: normalized)?.count == 32 else { return }
@@ -500,7 +505,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
         completion: @escaping @MainActor (Bool) -> Void
     ) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else {
                 completion(false)
                 return
@@ -558,7 +564,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
     private func sendGroupState(type: NoisePayloadType, payload: Data, to peerID: PeerID) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard let recipientNpub = resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub) else { return }
@@ -568,7 +575,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
     private func sendGroupState(type: NoisePayloadType, payload: Data, toPubkeyHex recipientHex: String) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             let normalized = recipientHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard normalized.count == 64, Data(hexString: normalized)?.count == 32 else { return }
@@ -625,7 +633,8 @@ extension NostrTransport {
     // MARK: Geohash DMs (per-geohash identity)
     func sendPrivateMessageGeohash(content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard !recipientHex.isEmpty else { return }
             SecureLogger.debug("GeoDM: send PM mid=\(messageID.prefix(8))…", category: .session)

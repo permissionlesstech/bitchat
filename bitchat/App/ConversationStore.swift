@@ -93,7 +93,9 @@ final class Conversation: ObservableObject, Identifiable {
         let inserted: [BitchatMessage]
         let trimmedMessageIDs: [String]
 
-        static let empty = BatchInsertResult(inserted: [], trimmedMessageIDs: [])
+        static var empty: BatchInsertResult {
+            BatchInsertResult(inserted: [], trimmedMessageIDs: [])
+        }
     }
 
     /// Inserts a batch of messages in timestamp order with a single `@Published`

@@ -8,8 +8,8 @@
 import SwiftUI
 
 struct CommandSuggestionsView: View {
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @ThemedPalette private var palette
 
     @Binding var messageText: String
@@ -101,6 +101,6 @@ struct CommandSuggestionsView: View {
     let locationChannelsModel = LocationChannelsModel()
     
     CommandSuggestionsView(messageText: $messageText)
-        .environmentObject(privateConversationModel)
-        .environmentObject(locationChannelsModel)
+        .environment(privateConversationModel)
+        .environment(locationChannelsModel)
 }

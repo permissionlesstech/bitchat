@@ -447,7 +447,15 @@ public final class TorManager: ObservableObject {
         isReady = false
         socksReady = false
         bootstrapProgress = 0
+        let wasActive = didStart || isStarting || restarting || bootstrapMonitorStarted || shutdownsInFlight > 0
         isStarting = false
+        guard wasActive else {
+            if wipeDataDirectoryOnShutdown {
+                wipeDataDirectoryOnShutdown = false
+                removeDataDirectoryOnDisk()
+            }
+            return
+        }
         shutdownsInFlight += 1
         let executor = artiExecutor
         Task.detached { [weak self] in
