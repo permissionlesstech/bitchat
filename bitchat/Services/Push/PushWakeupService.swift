@@ -116,6 +116,7 @@ enum PushNotificationExtensionBridge {
     static let peerNamesKey = "pushExt.peerNames"
     static let peerIDsKey = "pushExt.peerIDs"
     static let blockedPubkeysKey = "pushExt.blockedPubkeys"
+    static let mutedPubkeysKey = "pushExt.mutedPubkeys"
     static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
 
     private static var sharedDefaults: UserDefaults? {
@@ -140,7 +141,8 @@ enum PushNotificationExtensionBridge {
         hideMessagePreviews: Bool = NotificationPrivacySettings.hideMessagePreviews,
         peerNames: [String: String]? = nil,
         peerIDs: [String: String]? = nil,
-        blockedPubkeys: [String]? = nil
+        blockedPubkeys: [String]? = nil,
+        mutedPubkeys: [String]? = nil
     ) {
         #if DEBUG
         if TestEnvironment.isRunningTests { return }
@@ -156,6 +158,9 @@ enum PushNotificationExtensionBridge {
         }
         if let blockedPubkeys {
             defaults.set(blockedPubkeys, forKey: blockedPubkeysKey)
+        }
+        if let mutedPubkeys {
+            defaults.set(mutedPubkeys, forKey: mutedPubkeysKey)
         }
     }
 
@@ -173,6 +178,7 @@ enum PushNotificationExtensionBridge {
         defaults.removeObject(forKey: peerNamesKey)
         defaults.removeObject(forKey: peerIDsKey)
         defaults.removeObject(forKey: blockedPubkeysKey)
+        defaults.removeObject(forKey: mutedPubkeysKey)
         defaults.removeObject(forKey: deliveredEventIDsKey)
     }
 
@@ -308,8 +314,10 @@ final class PushWakeupService: ObservableObject {
     private let dependencies: Dependencies
     private var wipeGeneration: UInt64 = 0
     private var blockedUsersObserver: NSObjectProtocol?
+    private var mutedChatsObserver: NSObjectProtocol?
     private var blockedNostrPubkeysProvider: (() -> Set<String>)?
     private var isFingerprintBlockedProvider: ((String) -> Bool)?
+    private var nostrKeyMappingProvider: (@MainActor () -> [PeerID: String])?
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
@@ -338,12 +346,24 @@ final class PushWakeupService: ObservableObject {
                     self?.syncExtensionBridgeIfAvailable()
                 }
             }
+            mutedChatsObserver = NotificationCenter.default.addObserver(
+                forName: InboxMutedChats.didChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncExtensionBridgeIfAvailable()
+                }
+            }
         }
     }
 
     deinit {
         if let blockedUsersObserver {
             NotificationCenter.default.removeObserver(blockedUsersObserver)
+        }
+        if let mutedChatsObserver {
+            NotificationCenter.default.removeObserver(mutedChatsObserver)
         }
     }
 
@@ -473,18 +493,20 @@ final class PushWakeupService: ObservableObject {
         state = .disabled
     }
 
-    func configureBlocklistProviders(
+    func configureExtensionSyncProviders(
         blockedNostrPubkeys: @escaping () -> Set<String>,
-        isFingerprintBlocked: @escaping (String) -> Bool
+        isFingerprintBlocked: @escaping (String) -> Bool,
+        nostrKeyMapping: @escaping @MainActor () -> [PeerID: String]
     ) {
         self.blockedNostrPubkeysProvider = blockedNostrPubkeys
         self.isFingerprintBlockedProvider = isFingerprintBlocked
+        self.nostrKeyMappingProvider = nostrKeyMapping
         syncExtensionBridgeIfAvailable()
     }
 
-    /// Mirrors the current Nostr private key and display-name map to the shared
-    /// Keychain / App Group so `bitchatNotificationServiceExtension` can decrypt
-    /// incoming NIP-17 push payloads locally on-device.
+    /// Mirrors the current Nostr private key, display-name map, blocklist, and
+    /// conversation mute settings to the shared Keychain / App Group so
+    /// `bitchatNotificationServiceExtension` can decrypt and filter push alerts on-device.
     func syncExtensionBridgeIfAvailable() {
         guard !dependencies.isStealthMode(),
               PushWakeupSettings.isEnabled(in: defaults),
@@ -497,6 +519,9 @@ final class PushWakeupService: ObservableObject {
             (blockedNostrPubkeysProvider?() ?? LocalWebOfTrustService.shared.blockedNostrPubkeys())
                 .map { $0.lowercased() }
         )
+        let mutedKeys = InboxMutedChats.mutedKeys(in: defaults)
+        var mutedPubkeys = Set<String>()
+
         for fav in FavoritesPersistenceService.shared.favorites.values {
             guard let rawNostr = fav.peerNostrPublicKey, !rawNostr.isEmpty else { continue }
             let hex: String?
@@ -510,12 +535,27 @@ final class PushWakeupService: ObservableObject {
                 hex = nil
             }
             if let hex {
+                let fp = fav.peerNoisePublicKey.sha256Fingerprint()
+                let fullID = PeerID(hexData: fav.peerNoisePublicKey).id
+                let shortID = PeerID(publicKey: fav.peerNoisePublicKey).id
                 if !fav.peerNickname.isEmpty {
                     names[hex] = fav.peerNickname
                 }
-                peerIDs[hex] = PeerID(hexData: fav.peerNoisePublicKey).id
-                if isFingerprintBlockedProvider?(fav.peerNoisePublicKey.sha256Fingerprint()) == true {
+                peerIDs[hex] = fullID
+                if isFingerprintBlockedProvider?(fp) == true {
                     blockedPubkeys.insert(hex)
+                }
+                if mutedKeys.contains(fp) || mutedKeys.contains(fullID) || mutedKeys.contains(shortID) {
+                    mutedPubkeys.insert(hex)
+                }
+            }
+        }
+        if let mapped = nostrKeyMappingProvider?() {
+            for (peerID, pubkey) in mapped {
+                let normalized = pubkey.lowercased()
+                guard normalized.count == 64 else { continue }
+                if mutedKeys.contains(peerID.id) {
+                    mutedPubkeys.insert(normalized)
                 }
             }
         }
@@ -524,7 +564,8 @@ final class PushWakeupService: ObservableObject {
             hideMessagePreviews: NotificationPrivacySettings.hideMessagePreviews,
             peerNames: names,
             peerIDs: peerIDs,
-            blockedPubkeys: Array(blockedPubkeys)
+            blockedPubkeys: Array(blockedPubkeys),
+            mutedPubkeys: Array(mutedPubkeys)
         )
     }
 

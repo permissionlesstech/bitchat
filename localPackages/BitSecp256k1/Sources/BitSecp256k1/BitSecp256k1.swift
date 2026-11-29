@@ -280,6 +280,25 @@ public enum BitSecp256k1 {
         return try serializeCompressed(&pubkey)
     }
 
+    /// Serializes a 33-byte SEC1 compressed secp256k1 point to its 65-byte SEC1
+    /// uncompressed representation (`0x04 || X || Y`), as required by Cashu NUT-12 `hash_e`.
+    public static func publicKeyUncompressed(_ compressedPublicKey: Data) throws -> Data {
+        var pubkey = try parseCompressed(compressedPublicKey)
+        var out = [UInt8](repeating: 0, count: 65)
+        var outLen = 65
+        let ok = secp256k1_ec_pubkey_serialize(
+            sharedContext,
+            &out,
+            &outLen,
+            &pubkey,
+            UInt32(SECP256K1_EC_UNCOMPRESSED)
+        )
+        guard ok == 1, outLen == 65 else {
+            throw Error.cryptographicFailure
+        }
+        return Data(out)
+    }
+
     /// Computes `scalar * point` returning the 33-byte SEC1 compressed result.
     public static func publicKeyTweakMul(_ compressedPublicKey: Data, scalar: Data) throws -> Data {
         guard scalar.count == 32 else { throw Error.invalidPrivateKey }

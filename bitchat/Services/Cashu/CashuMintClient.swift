@@ -163,19 +163,38 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         return result
     }
 
+    /// Encodes a NUT-03 `/v1/swap` request body, stripping NUT-12 `dleq` fields
+    /// (especially blinding factor `r`) from inputs so the mint cannot link redemption
+    /// back to issuance.
+    static func encodeSwapRequestBody(
+        inputs: [CashuProof],
+        outputs: [CashuBlindedMessage]
+    ) throws -> Data {
+        struct SwapInput: Encodable {
+            let id: String
+            let amount: Int
+            let secret: String
+            let C: String
+        }
+        struct SwapRequest: Encodable {
+            let inputs: [SwapInput]
+            let outputs: [CashuBlindedMessage]
+        }
+        let sanitizedInputs = inputs.map {
+            SwapInput(id: $0.id, amount: $0.amount, secret: $0.secret, C: $0.C)
+        }
+        return try JSONEncoder().encode(SwapRequest(inputs: sanitizedInputs, outputs: outputs))
+    }
+
     func swap(
         mintURL: String,
         inputs: [CashuProof],
         outputs: [CashuBlindedMessage]
     ) async throws -> [CashuBlindSignature] {
-        struct SwapRequest: Encodable {
-            let inputs: [CashuProof]
-            let outputs: [CashuBlindedMessage]
-        }
         struct SwapResponse: Decodable {
             let signatures: [CashuBlindSignature]
         }
-        let body = try JSONEncoder().encode(SwapRequest(inputs: inputs, outputs: outputs))
+        let body = try Self.encodeSwapRequestBody(inputs: inputs, outputs: outputs)
         let data = try await send(mintURL: mintURL, path: "/v1/swap", method: "POST", body: body)
         guard let decoded = try? JSONDecoder().decode(SwapResponse.self, from: data),
               decoded.signatures.count == outputs.count else {

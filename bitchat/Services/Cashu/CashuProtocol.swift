@@ -270,11 +270,17 @@ enum CashuProtocol {
             return false
         }
 
-        // NUT-12 hash_e: SHA256(lowercaseHex(R1) || lowercaseHex(R2) || lowercaseHex(K) || lowercaseHex(C_))
-        let hashInput = r1.hexEncodedString()
-            + r2.hexEncodedString()
-            + K.hexEncodedString()
-            + point2.hexEncodedString()
+        // NUT-12 hash_e: SHA256(hex(uncompressed(R1)) || hex(uncompressed(R2)) || hex(uncompressed(K)) || hex(uncompressed(C_)))
+        guard let r1Uncompressed = try? BitSecp256k1.publicKeyUncompressed(r1),
+              let r2Uncompressed = try? BitSecp256k1.publicKeyUncompressed(r2),
+              let kUncompressed = try? BitSecp256k1.publicKeyUncompressed(K),
+              let p2Uncompressed = try? BitSecp256k1.publicKeyUncompressed(point2) else {
+            return false
+        }
+        let hashInput = r1Uncompressed.hexEncodedString()
+            + r2Uncompressed.hexEncodedString()
+            + kUncompressed.hexEncodedString()
+            + p2Uncompressed.hexEncodedString()
         let expectedE = Data(SHA256.hash(data: Data(hashInput.utf8)))
         return expectedE == eData
     }
@@ -292,10 +298,14 @@ enum CashuProtocol {
         let r1 = try BitSecp256k1.publicKeyFromPrivateKey(p)
         let r2 = try BitSecp256k1.publicKeyTweakMul(B_, scalar: p)
 
-        let hashInput = r1.hexEncodedString()
-            + r2.hexEncodedString()
-            + K.hexEncodedString()
-            + C_.hexEncodedString()
+        let r1Uncompressed = try BitSecp256k1.publicKeyUncompressed(r1)
+        let r2Uncompressed = try BitSecp256k1.publicKeyUncompressed(r2)
+        let kUncompressed = try BitSecp256k1.publicKeyUncompressed(K)
+        let cPrimeUncompressed = try BitSecp256k1.publicKeyUncompressed(C_)
+        let hashInput = r1Uncompressed.hexEncodedString()
+            + r2Uncompressed.hexEncodedString()
+            + kUncompressed.hexEncodedString()
+            + cPrimeUncompressed.hexEncodedString()
         let e = Data(SHA256.hash(data: Data(hashInput.utf8)))
         let ek = try BitSecp256k1.privateKeyTweakMul(k, tweak: e)
         let s = try BitSecp256k1.privateKeyTweakAdd(p, tweak: ek)

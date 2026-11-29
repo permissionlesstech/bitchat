@@ -148,9 +148,11 @@ final class AppRuntime: ObservableObject {
             locationPresenceStore: locationPresenceStore,
             locationManager: locationManager
         )
-        PushWakeupService.shared.configureBlocklistProviders(
+        let chatVMForPush = self.chatViewModel
+        PushWakeupService.shared.configureExtensionSyncProviders(
             blockedNostrPubkeys: { identityManager.getBlockedNostrPubkeys() },
-            isFingerprintBlocked: { identityManager.isBlocked(fingerprint: $0) }
+            isFingerprintBlocked: { identityManager.isBlocked(fingerprint: $0) },
+            nostrKeyMapping: { [weak chatVMForPush] in chatVMForPush?.nostrKeyMapping ?? [:] }
         )
         let chatVMForPublicModel = self.chatViewModel
         self.publicChatModel = PublicChatModel(

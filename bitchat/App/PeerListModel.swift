@@ -153,6 +153,7 @@ enum InboxPinnedChats {
 /// Persists muted chat keys for the Chats inbox. Cleared on panic wipe.
 enum InboxMutedChats {
     static let storageKey = "inbox.mutedChatKeys"
+    static let didChangeNotification = Notification.Name("bitchat.inboxMutedChatsDidChange")
     private static let cache = LockedDefaultsKeySetCache(storageKey: storageKey)
 
     static func mutedKeys(in defaults: UserDefaults = .standard) -> Set<String> {
@@ -165,15 +166,19 @@ enum InboxMutedChats {
 
     @discardableResult
     static func toggle(_ key: String, in defaults: UserDefaults = .standard) -> Bool {
-        cache.toggle(key, in: defaults)
+        let result = cache.toggle(key, in: defaults)
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
+        return result
     }
 
     static func unmute(_ key: String, in defaults: UserDefaults = .standard) {
         cache.remove(key, in: defaults)
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 
     static func clear(in defaults: UserDefaults = .standard) {
         cache.clear(in: defaults)
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 }
 

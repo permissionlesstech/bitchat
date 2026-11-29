@@ -29,6 +29,7 @@ final class NotificationService: UNNotificationServiceExtension {
     private static let peerNamesKey = "pushExt.peerNames"
     private static let peerIDsKey = "pushExt.peerIDs"
     private static let blockedPubkeysKey = "pushExt.blockedPubkeys"
+    private static let mutedPubkeysKey = "pushExt.mutedPubkeys"
     private static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
     private static let maxDeliveredEventIDs = 64
 
@@ -59,13 +60,16 @@ final class NotificationService: UNNotificationServiceExtension {
                     let blockedPubkeys = Set(
                         (sharedDefaults?.stringArray(forKey: Self.blockedPubkeysKey) ?? []).map { $0.lowercased() }
                     )
+                    let mutedPubkeys = Set(
+                        (sharedDefaults?.stringArray(forKey: Self.mutedPubkeysKey) ?? []).map { $0.lowercased() }
+                    )
                     let isBlockedSender = blockedPubkeys.contains(senderHex)
-                    Self.log.info("Decrypted push DM on-device (hidePreviews=\(hidePreviews), silentControl=\(decrypted.isSilentControl), blocked=\(isBlockedSender))")
+                    let isMutedSender = mutedPubkeys.contains(senderHex)
+                    Self.log.info("Decrypted push DM on-device (hidePreviews=\(hidePreviews), silentControl=\(decrypted.isSilentControl), blocked=\(isBlockedSender), muted=\(isMutedSender))")
                     var updatedInfo = mutable.userInfo
-                    if decrypted.isSilentControl || isBlockedSender {
-                        // Control traffic (delivery/read receipts, key updates, verification,
-                        // silent Crew Radar beacons, or multi-device self-copies) and blocked
-                        // senders must never surface as audible "New private message" alerts.
+                    if decrypted.isSilentControl || isBlockedSender || isMutedSender {
+                        // Control traffic, blocked senders, and muted conversations must never
+                        // surface as audible "New private message" alerts.
                         mutable.title = ""
                         mutable.subtitle = ""
                         mutable.body = ""
@@ -113,8 +117,8 @@ final class NotificationService: UNNotificationServiceExtension {
                         }
                     }
 
-                    // Record both outer gift-wrap event ID and inner rumor ID so the main app
-                    // does not post a duplicate local notification when it syncs the same DM.
+                    // Record outer gift-wrap ID, inner rumor ID, and embedded BitChat message ID
+                    // so the main app does not post a duplicate local notification on sync.
                     if let sharedDefaults {
                         var delivered = sharedDefaults.stringArray(forKey: Self.deliveredEventIDsKey) ?? []
                         if let eventID = userInfo["event_id"] as? String, !eventID.isEmpty, !delivered.contains(eventID) {
@@ -122,6 +126,9 @@ final class NotificationService: UNNotificationServiceExtension {
                         }
                         if let rumorID = decrypted.rumorID, !rumorID.isEmpty, !delivered.contains(rumorID) {
                             delivered.append(rumorID)
+                        }
+                        if let embeddedID = decrypted.embeddedMessageID, !embeddedID.isEmpty, !delivered.contains(embeddedID) {
+                            delivered.append(embeddedID)
                         }
                         if delivered.count > Self.maxDeliveredEventIDs {
                             delivered.removeFirst(delivered.count - Self.maxDeliveredEventIDs)
@@ -152,6 +159,7 @@ final class NotificationService: UNNotificationServiceExtension {
     struct DecryptedPushDM {
         let senderPubkeyHex: String
         let rumorID: String?
+        let embeddedMessageID: String?
         let createdAt: Int?
         let fullContent: String?
         let previewText: String?
@@ -206,6 +214,7 @@ final class NotificationService: UNNotificationServiceExtension {
             return DecryptedPushDM(
                 senderPubkeyHex: senderHex,
                 rumorID: rumorID,
+                embeddedMessageID: nil,
                 createdAt: createdAt,
                 fullContent: nil,
                 previewText: nil,
@@ -218,6 +227,7 @@ final class NotificationService: UNNotificationServiceExtension {
             return DecryptedPushDM(
                 senderPubkeyHex: senderHex,
                 rumorID: rumorID,
+                embeddedMessageID: classified.embeddedMessageID,
                 createdAt: createdAt,
                 fullContent: nil,
                 previewText: classified.previewText,
@@ -230,6 +240,7 @@ final class NotificationService: UNNotificationServiceExtension {
             return DecryptedPushDM(
                 senderPubkeyHex: senderHex,
                 rumorID: rumorID,
+                embeddedMessageID: nil,
                 createdAt: createdAt,
                 fullContent: nil,
                 previewText: nil,
@@ -241,6 +252,7 @@ final class NotificationService: UNNotificationServiceExtension {
         return DecryptedPushDM(
             senderPubkeyHex: senderHex,
             rumorID: rumorID,
+            embeddedMessageID: nil,
             createdAt: createdAt,
             fullContent: trimmed,
             previewText: preview,
@@ -251,13 +263,15 @@ final class NotificationService: UNNotificationServiceExtension {
     /// Classifies an embedded `bitchat1:` binary packet to distinguish user-visible
     /// messages from background control traffic (delivery/read receipts, key updates,
     /// verification challenges, route exchanges, and silent Crew location beacons).
-    private static func classifyEmbeddedBitChat(_ raw: String) -> (previewText: String?, isSilentControl: Bool) {
+    private static func classifyEmbeddedBitChat(
+        _ raw: String
+    ) -> (previewText: String?, embeddedMessageID: String?, isSilentControl: Bool) {
         let encoded = String(raw.dropFirst("bitchat1:".count))
         var b64 = encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         let rem = b64.count % 4
         if rem != 0 { b64 += String(repeating: "=", count: 4 - rem) }
         guard let packet = Data(base64Encoded: b64), packet.count >= 22 else {
-            return (nil, true)
+            return (nil, nil, true)
         }
 
         let version = packet[packet.startIndex]
@@ -265,9 +279,9 @@ final class NotificationService: UNNotificationServiceExtension {
         switch version {
         case 1: headerSize = 14
         case 2: headerSize = 16
-        default: return (nil, true)
+        default: return (nil, nil, true)
         }
-        guard packet.count >= headerSize + 8 else { return (nil, true) }
+        guard packet.count >= headerSize + 8 else { return (nil, nil, true) }
 
         let msgType = packet[packet.startIndex + 1]
         let flags = packet[packet.startIndex + 11]
@@ -286,69 +300,74 @@ final class NotificationService: UNNotificationServiceExtension {
 
         let payloadStart = headerSize + 8 + (hasRecipient ? 8 : 0)
         guard payloadLength > 0, payloadStart + payloadLength <= packet.count else {
-            return (nil, true)
+            return (nil, nil, true)
         }
         let payload = packet[payloadStart..<(payloadStart + payloadLength)]
 
         // MessageType.groupMessage = 0x25
         if msgType == 0x25 {
             if !isCompressed, isSilentGroupTelemetryEnvelope(payload) {
-                return (nil, true)
+                return (nil, nil, true)
             }
-            return ("New group message", false)
+            return ("New group message", nil, false)
         }
 
         // MessageType.noiseEncrypted = 0x11
         guard msgType == 0x11 else {
-            return (nil, true)
+            return (nil, nil, true)
         }
         if isCompressed {
             // Control packets (acks, receipts, route exchanges) are small and never compressed.
-            return (nil, false)
+            return (nil, nil, false)
         }
-        guard let noiseType = payload.first else { return (nil, true) }
+        guard let noiseType = payload.first else { return (nil, nil, true) }
         switch noiseType {
         case 0x01: // NoisePayloadType.privateMessage
             let tlvBytes = payload.dropFirst()
-            if let text = decodePrivateMessageContent(tlvBytes) {
+            let decoded = decodePrivateMessage(tlvBytes)
+            if let text = decoded.content {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty
                     || trimmed.hasPrefix("[FAVORITED]:")
                     || trimmed.hasPrefix("[UNFAVORITED]:")
                     || trimmed.hasPrefix("verify:") {
-                    return (nil, true)
+                    return (nil, decoded.messageID, true)
                 }
                 let preview = trimmed.count > 240 ? String(trimmed.prefix(240)) + "…" : trimmed
-                return (preview, false)
+                return (preview, decoded.messageID, false)
             }
-            return (nil, false)
+            return (nil, decoded.messageID, false)
         case 0x06: // NoisePayloadType.groupInvite
-            return ("Group invitation", false)
+            return ("Group invitation", nil, false)
         case 0x20: // NoisePayloadType.privateFile
-            return ("New media message", false)
+            return ("New media message", nil, false)
         default:
             // readReceipt (0x02), delivered (0x03), groupKeyUpdate (0x07),
             // verifyChallenge/Response (0x10/0x11), authenticatedPeerState (0x21),
             // nostrRouteExchange (0x22), voiceFrame (0x08) -> silent control
-            return (nil, true)
+            return (nil, nil, true)
         }
     }
 
-    private static func decodePrivateMessageContent(_ data: Data) -> String? {
+    private static func decodePrivateMessage(_ data: Data) -> (messageID: String?, content: String?) {
         var idx = data.startIndex
+        var messageID: String?
+        var content: String?
         while idx < data.endIndex {
-            guard data.distance(from: idx, to: data.endIndex) >= 2 else { return nil }
+            guard data.distance(from: idx, to: data.endIndex) >= 2 else { break }
             let type = data[idx]
             let len = Int(data[data.index(after: idx)])
             let valStart = data.index(idx, offsetBy: 2)
-            guard data.distance(from: valStart, to: data.endIndex) >= len else { return nil }
+            guard data.distance(from: valStart, to: data.endIndex) >= len else { break }
             let valEnd = data.index(valStart, offsetBy: len)
-            if type == 0x01 {
-                return String(data: data[valStart..<valEnd], encoding: .utf8)
+            if type == 0x00 {
+                messageID = String(data: data[valStart..<valEnd], encoding: .utf8)
+            } else if type == 0x01 {
+                content = String(data: data[valStart..<valEnd], encoding: .utf8)
             }
             idx = valEnd
         }
-        return nil
+        return (messageID, content)
     }
 
     private static func isSilentGroupTelemetryEnvelope(_ data: Data) -> Bool {

@@ -7,6 +7,7 @@
 //
 
 import BitSecp256k1
+import CryptoKit
 import Foundation
 import Testing
 @testable import bitchat
@@ -158,6 +159,94 @@ struct CashuWalletTests {
         // Wrong denomination pubkey must fail offline DLEQ verification
         let wrongPub = try mint.publicKeyData(for: 32)
         #expect(!CashuProtocol.verifyDLEQ(proof: proof, mintPublicKey: wrongPub))
+    }
+
+    @Test func nut12DLEQVerifiesUncompressedPointHashAndRejectsCompressedHash() throws {
+        // Independent NUT-12 vector built directly from the spec:
+        // e = SHA256(hex(uncompressed(R1)) || hex(uncompressed(R2)) || hex(uncompressed(K)) || hex(uncompressed(C')))
+        let k = Data(repeating: 0x00, count: 31) + Data([0x07]) // mint private scalar k = 7
+        let p = Data(repeating: 0x00, count: 31) + Data([0x05]) // nonce scalar p = 5
+        let r = Data(repeating: 0x00, count: 31) + Data([0x03]) // blinding factor r = 3
+        let secret = "nut12-uncompressed-vector"
+
+        let K = try BitSecp256k1.publicKeyFromPrivateKey(k)
+        let Y = try CashuProtocol.secretPointY(for: secret)
+        let rG = try BitSecp256k1.publicKeyFromPrivateKey(r)
+        let bPrime = try BitSecp256k1.publicKeyCombine([Y, rG])
+        let cPrime = try BitSecp256k1.publicKeyTweakMul(bPrime, scalar: k)
+        let C = try CashuProtocol.unblindSignature(C_: cPrime, blindingFactor: r, mintPublicKey: K)
+
+        let r1 = try BitSecp256k1.publicKeyFromPrivateKey(p)
+        let r2 = try BitSecp256k1.publicKeyTweakMul(bPrime, scalar: p)
+
+        let uR1 = try BitSecp256k1.publicKeyUncompressed(r1)
+        let uR2 = try BitSecp256k1.publicKeyUncompressed(r2)
+        let uK = try BitSecp256k1.publicKeyUncompressed(K)
+        let uCPrime = try BitSecp256k1.publicKeyUncompressed(cPrime)
+        #expect(uR1.count == 65 && uR1.first == 0x04)
+
+        let uncompressedInput = uR1.hexEncodedString()
+            + uR2.hexEncodedString()
+            + uK.hexEncodedString()
+            + uCPrime.hexEncodedString()
+        let eUncompressed = Data(SHA256.hash(data: Data(uncompressedInput.utf8)))
+        let sUncompressed = try BitSecp256k1.privateKeyTweakAdd(
+            p,
+            tweak: try BitSecp256k1.privateKeyTweakMul(k, tweak: eUncompressed)
+        )
+        let validProof = CashuProof(
+            id: "00ad268c4d1f5826",
+            amount: 1,
+            secret: secret,
+            C: C.hexEncodedString(),
+            dleq: CashuDLEQ(
+                e: eUncompressed.hexEncodedString(),
+                s: sUncompressed.hexEncodedString(),
+                r: r.hexEncodedString()
+            )
+        )
+        #expect(CashuProtocol.verifyDLEQ(proof: validProof, mintPublicKey: K))
+
+        // A non-conforming proof hashed with compressed 33-byte points MUST be rejected
+        let compressedInput = r1.hexEncodedString()
+            + r2.hexEncodedString()
+            + K.hexEncodedString()
+            + cPrime.hexEncodedString()
+        let eCompressed = Data(SHA256.hash(data: Data(compressedInput.utf8)))
+        let sCompressed = try BitSecp256k1.privateKeyTweakAdd(
+            p,
+            tweak: try BitSecp256k1.privateKeyTweakMul(k, tweak: eCompressed)
+        )
+        let invalidCompressedProof = CashuProof(
+            id: "00ad268c4d1f5826",
+            amount: 1,
+            secret: secret,
+            C: C.hexEncodedString(),
+            dleq: CashuDLEQ(
+                e: eCompressed.hexEncodedString(),
+                s: sCompressed.hexEncodedString(),
+                r: r.hexEncodedString()
+            )
+        )
+        #expect(!CashuProtocol.verifyDLEQ(proof: invalidCompressedProof, mintPublicKey: K))
+    }
+
+    @Test func swapRequestStripsDLEQMaterialFromInputs() throws {
+        let mint = try MockCashuMint()
+        let proofWithDLEQ = try mint.mintProof(amount: 64, withDLEQ: true)
+        #expect(proofWithDLEQ.dleq != nil)
+        let draft = try CashuProtocol.blindMessage(amount: 64, keysetID: mint.keysetID)
+
+        let body = try CashuMintClient.encodeSwapRequestBody(
+            inputs: [proofWithDLEQ],
+            outputs: [draft.message]
+        )
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let encodedInputs = try #require(json["inputs"] as? [[String: Any]])
+        #expect(encodedInputs.count == 1)
+        #expect(encodedInputs[0]["dleq"] == nil)
+        #expect(encodedInputs[0]["secret"] as? String == proofWithDLEQ.secret)
+        #expect(encodedInputs[0]["C"] as? String == proofWithDLEQ.C)
     }
 
     @Test func v4AndV3TokenEncodeDecodeRoundTrip() throws {
