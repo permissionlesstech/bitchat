@@ -86,7 +86,7 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(request?.content.title, "🔒 DM from Alice")
         XCTAssertEqual(request?.content.body, "hi")
         XCTAssertEqual(request?.content.userInfo["peerID"] as? String, peerID.id)
-        XCTAssertEqual(request?.content.userInfo["senderName"] as? String, "Alice")
+        XCTAssertEqual(request?.content.userInfo.count, 1)
     }
 
     func test_sendPrivateMessageNotification_formatsMediaAndReactions() {
@@ -136,6 +136,7 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertFalse(request?.content.body.contains("hi") ?? true)
         XCTAssertFalse(request?.content.title.isEmpty ?? true)
         XCTAssertEqual(request?.content.userInfo["peerID"] as? String, peerID.id)
+        XCTAssertEqual(request?.content.userInfo.count, 1)
     }
 
     func test_wrapperNotifications_setExpectedIdentifiersAndDeepLinks() {
@@ -190,6 +191,129 @@ final class NotificationServiceTests: XCTestCase {
 
         XCTAssertEqual(removePendingCalls, 0)
         XCTAssertEqual(removeDeliveredCalls, 0)
+    }
+
+    func test_clearAllNotificationsForPanic_invalidatesPostsBeforeRemoving() {
+        let generation = NotificationPostGeneration()
+        let postedBefore = generation.current
+        var stillCurrentAtRemoval: Bool?
+        var deps = NotificationService.Dependencies.noop
+        deps.removeAllPending = {
+            stillCurrentAtRemoval = generation.isCurrent(postedBefore)
+        }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            postGeneration: generation
+        )
+
+        service.clearAllNotificationsForPanic()
+
+        XCTAssertEqual(stillCurrentAtRemoval, false)
+    }
+
+    func test_deliver_handsTheCenterARequestNoWipeOvertook() async {
+        let center = FakeNotificationCenter()
+        let generation = NotificationPostGeneration()
+
+        await NotificationService.deliver(
+            Self.request("dm-1"),
+            postedIn: generation.current,
+            to: center,
+            generation: generation
+        )
+
+        XCTAssertEqual(center.added, ["dm-1"])
+        XCTAssertEqual(center.removedDelivered, [])
+        XCTAssertEqual(center.removedPending, [])
+    }
+
+    func test_deliver_dropsARequestPostedBeforeAWipe() async {
+        let center = FakeNotificationCenter()
+        let generation = NotificationPostGeneration()
+        let postedIn = generation.current
+        generation.invalidate()
+
+        await NotificationService.deliver(
+            Self.request("dm-1"),
+            postedIn: postedIn,
+            to: center,
+            generation: generation
+        )
+
+        XCTAssertEqual(center.added, [])
+    }
+
+    func test_deliver_takesBackARequestAWipeOvertakesInFlight() async {
+        let center = FakeNotificationCenter()
+        let addStarted = expectation(description: "the center started taking the request")
+        center.holdAdds { addStarted.fulfill() }
+        let generation = NotificationPostGeneration()
+        let postedIn = generation.current
+
+        let delivery = Task {
+            await NotificationService.deliver(
+                Self.request("dm-1"),
+                postedIn: postedIn,
+                to: center,
+                generation: generation
+            )
+        }
+        await fulfillment(of: [addStarted], timeout: TestConstants.settleTimeout)
+        generation.invalidate()
+        center.releaseHeldAdd()
+        await delivery.value
+
+        XCTAssertEqual(center.added, ["dm-1"])
+        XCTAssertEqual(center.removedDelivered, ["dm-1"])
+        XCTAssertEqual(center.removedPending, ["dm-1"])
+    }
+
+    private static func request(_ identifier: String) -> UNNotificationRequest {
+        UNNotificationRequest(identifier: identifier, content: UNMutableNotificationContent(), trigger: nil)
+    }
+}
+
+private final class FakeNotificationCenter: NotificationCenterPosting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var addedIDs: [String] = []
+    private var removedDeliveredIDs: [String] = []
+    private var removedPendingIDs: [String] = []
+    private var onAddHeld: (() -> Void)?
+    private var heldAdd: CheckedContinuation<Void, Never>?
+
+    var added: [String] { lock.withLock { addedIDs } }
+    var removedDelivered: [String] { lock.withLock { removedDeliveredIDs } }
+    var removedPending: [String] { lock.withLock { removedPendingIDs } }
+
+    func holdAdds(onHeld: @escaping () -> Void) {
+        lock.withLock { onAddHeld = onHeld }
+    }
+
+    func releaseHeldAdd() {
+        let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            defer { heldAdd = nil }
+            return heldAdd
+        }
+        continuation?.resume()
+    }
+
+    func add(_ request: UNNotificationRequest) async throws {
+        if let onHeld = lock.withLock({ onAddHeld }) {
+            await withCheckedContinuation { continuation in
+                lock.withLock { heldAdd = continuation }
+                onHeld()
+            }
+        }
+        lock.withLock { addedIDs.append(request.identifier) }
+    }
+
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
+        lock.withLock { removedDeliveredIDs += identifiers }
+    }
+
+    func removePendingNotificationRequests(withIdentifiers identifiers: [String]) {
+        lock.withLock { removedPendingIDs += identifiers }
     }
 }
 
