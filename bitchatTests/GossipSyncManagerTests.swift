@@ -1182,6 +1182,72 @@ struct GossipSyncManagerTests {
         #expect(!delegate.packets.isEmpty)
     }
 
+    @Test func groupMessagePacketsPersistInArchiveAndSurvivePublicClear() async throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gossip-group-archive-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let senderID = try #require(Data(hexString: "1122334455667788"))
+        let publicPacket = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: senderID,
+            recipientID: nil,
+            timestamp: nowMs,
+            payload: Data("public hello".utf8),
+            signature: nil,
+            ttl: 1
+        )
+        let groupPacket = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: senderID,
+            recipientID: nil,
+            timestamp: nowMs + 1,
+            payload: Data(repeating: 0x5A, count: 64),
+            signature: nil,
+            ttl: 1
+        )
+
+        let writer = GossipSyncManager(
+            myPeerID: myPeerID,
+            requestSyncManager: RequestSyncManager(),
+            archive: GossipMessageArchive(fileURL: fileURL)
+        )
+        writer.onPublicPacketSeen(publicPacket)
+        writer.onPublicPacketSeen(groupPacket)
+        writer._performMaintenanceSynchronously(now: Date())
+
+        // Clearing public mesh history must NOT drop carried encrypted group packets.
+        writer.removeAllPublicMessages()
+        writer._performMaintenanceSynchronously(now: Date())
+
+        var restoredConfig = GossipSyncManager.Config()
+        restoredConfig.messageSyncIntervalSeconds = 0
+        restoredConfig.fragmentSyncIntervalSeconds = 0
+        restoredConfig.fileTransferSyncIntervalSeconds = 0
+        restoredConfig.prekeyBundleSyncIntervalSeconds = 0
+        let restored = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: restoredConfig,
+            requestSyncManager: RequestSyncManager(),
+            archive: GossipMessageArchive(fileURL: fileURL)
+        )
+        let delegate = RecordingDelegate()
+        restored.delegate = delegate
+        restored._performMaintenanceSynchronously(now: Date())
+
+        let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: [.groupMessage])
+        restored.handleRequestSync(from: PeerID(str: "FFFFFFFFFFFFFFFF"), request: request)
+        restored._performMaintenanceSynchronously(now: Date())
+
+        try await TestHelpers.waitFor({ delegate.packets.contains { $0.type == MessageType.groupMessage.rawValue } }, timeout: TestConstants.settleTimeout)
+        #expect(delegate.packets.contains { PacketIdUtil.computeId($0) == PacketIdUtil.computeId(groupPacket) })
+        let echoes = await withCheckedContinuation { continuation in
+            restored.collectPublicMessagePackets { continuation.resume(returning: $0) }
+        }
+        #expect(echoes.isEmpty)
+    }
+
 }
 
 private final class RecordingDelegate: GossipSyncManager.Delegate {

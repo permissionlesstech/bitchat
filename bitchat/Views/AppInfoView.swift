@@ -9,7 +9,7 @@ struct AppInfoView: View {
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @ObservedObject private var bridgeService = BridgeService.shared
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
@@ -34,7 +34,8 @@ struct AppInfoView: View {
     @State private var showTopology = false
     @State private var privacyMode = PrivacyModeSettings.mode
     @State private var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
-    @ObservedObject private var pttPreferences = PTTPreferences.shared
+    @State private var sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+    private let pttPreferences = PTTPreferences.shared
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
     @State private var customRelays = NostrRelaySettings.customRelays()
@@ -44,6 +45,7 @@ struct AppInfoView: View {
     /// introduction), and afterwards the sheet reopens wherever it was left.
     @AppStorage(AppInfoView.selectedPaneStorageKey) private var selectedPane: Pane = .info
     @State private var showPanicConfirmation = false
+    @State private var showDisableTorConfirmation = false
     @AppStorage(AppLanguageSettings.overrideKey) private var languageOverride = ""
     /// The override changed this session; localization resolves at process
     /// start, so surface the restart hint.
@@ -128,6 +130,12 @@ struct AppInfoView: View {
             // switching it off.
             static let torSubtitle = String(localized: "app_info.settings.tor.subtitle", defaultValue: "Sends internet traffic through Tor so relay operators see Tor's address instead of yours. Covers Places and private messages delivered over the internet.", comment: "Subtitle for the tor routing toggle in settings, explaining what it covers")
             static let torOffWarning = String(localized: "app_info.settings.tor.off_warning", defaultValue: "Tor is off: relays you connect to can see your IP address, including relays carrying your private messages.", comment: "Warning shown under the tor toggle while tor is switched off, stating that relay operators can see the device IP address")
+            static let torDisableConfirmTitle = String(localized: "app_info.settings.tor.disable_confirm_title", defaultValue: "Disable Tor Routing?", comment: "Confirmation dialog title when explicitly turning Tor off in settings")
+            static let torDisableConfirmMessage = String(localized: "app_info.settings.tor.disable_confirm_message", defaultValue: "Without Tor, Nostr relays you connect to can see your IP address and approximate location, including relays carrying your private messages and Places.", comment: "Confirmation dialog message explaining the privacy cost of disabling Tor")
+            static let torDisableConfirmAction = String(localized: "app_info.settings.tor.disable_confirm_action", defaultValue: "Disable Tor", comment: "Destructive button confirming the user wants to disable Tor routing")
+            static let torDisableConfirmCancel = String(localized: "app_info.settings.tor.disable_confirm_cancel", defaultValue: "Keep Tor On", comment: "Cancel button keeping Tor routing enabled")
+            static let stealthAlwaysOnNote = String(localized: "app_info.settings.stealth.always_on", defaultValue: "Always on in Stealth Mode.", comment: "Caption shown under settings forced ON while Stealth Mode is active")
+            static let stealthAutomaticallyOffNote = String(localized: "app_info.settings.stealth.auto_off", defaultValue: "Automatically off in Stealth Mode.", comment: "Caption shown under settings forced OFF while Stealth Mode is active")
 
             static let relaysTitle = String(localized: "app_info.settings.relays.title", defaultValue: "Private Message Relays", comment: "Title of the relay list editor in settings")
             static let relaysSubtitle = String(localized: "app_info.settings.relays.subtitle", defaultValue: "When the mesh can't reach someone, private messages travel through these relays. Built-in relays are well-known addresses that a network filter can block, so you can add your own.", comment: "Subtitle explaining what the relay list is for and why someone would add a relay")
@@ -186,11 +194,6 @@ struct AppInfoView: View {
                 title: "app_info.features.mentions.title",
                 description: "app_info.features.mentions.description"
             )
-            static let favorites = AppInfoFeatureInfo(
-                icon: "star.fill",
-                title: "app_info.features.favorites.title",
-                description: "app_info.features.favorites.description"
-            )
             static let geohash = AppInfoFeatureInfo(
                 icon: "number",
                 title: "app_info.features.geohash.title",
@@ -219,7 +222,6 @@ struct AppInfoView: View {
                 ("lock.fill", nil, String(localized: "app_info.legend.encrypted")),
                 ("lock.slash", nil, String(localized: "app_info.legend.encryption_failed")),
                 ("checkmark.seal.fill", nil, String(localized: "app_info.legend.verified")),
-                ("star.fill", nil, String(localized: "app_info.legend.favorite")),
                 ("envelope.fill", nil, String(localized: "app_info.legend.unread")),
                 ("nosign", nil, String(localized: "app_info.legend.blocked"))
             ]
@@ -324,17 +326,10 @@ struct AppInfoView: View {
 
         return Group {
             if theme.usesGlassChrome {
-                if #available(iOS 17.0, macOS 14.0, *) {
-                    scrollBody
-                        .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                        .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
-                        .overlay(alignment: .top) { topBar }
-                } else {
-                    VStack(spacing: 0) {
-                        topBar
-                        scrollBody
-                    }
-                }
+                scrollBody
+                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
+                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                    .overlay(alignment: .top) { topBar }
             } else {
                 VStack(spacing: 0) {
                     topBar
@@ -345,6 +340,7 @@ struct AppInfoView: View {
         .onReceive(NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)) { _ in
             privacyMode = PrivacyModeSettings.mode
             persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
+            sendReadReceipts = PrivacyModeSettings.sendReadReceipts
             hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -432,7 +428,10 @@ struct AppInfoView: View {
                             Text(verbatim: "@")
                                 .bitchatFont(size: 15, weight: .semibold)
                                 .foregroundColor(secondaryTextColor)
-                            TextField("content.input.nickname_placeholder", text: nicknameBinding)
+                            TextField(
+                                String(localized: "content.input.nickname_placeholder", defaultValue: "Nickname", comment: "Placeholder in the settings field where the user edits their nickname"),
+                                text: nicknameBinding
+                            )
                                 .textFieldStyle(.plain)
                                 .bitchatFont(size: 15, weight: .medium)
                                 .foregroundColor(textColor)
@@ -466,20 +465,21 @@ struct AppInfoView: View {
                                     onClearPersistedHistory: onClearPersistedHistory
                                 )
                                 persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
+                                sendReadReceipts = PrivacyModeSettings.sendReadReceipts
                                 hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
                             }
                         )
                     ) {
                         Text(String(localized: "app_info.settings.privacy_mode.everyday", defaultValue: "Everyday", comment: "Everyday mode option")).tag(PrivacyMode.everyday)
-                        Text(String(localized: "app_info.settings.privacy_mode.stealth", defaultValue: "Stealth (Tor)", comment: "Stealth mode option")).tag(PrivacyMode.stealth)
+                        Text(String(localized: "app_info.settings.privacy_mode.stealth", defaultValue: "Stealth", comment: "Stealth mode option")).tag(PrivacyMode.stealth)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
 
                     Text(
                         privacyMode == .everyday
-                            ? String(localized: "app_info.settings.privacy_mode.everyday_desc", defaultValue: "Instant internet relay connections and encrypted local history for DMs and groups. End-to-end encryption is always on.", comment: "Description of Everyday mode")
-                            : String(localized: "app_info.settings.privacy_mode.stealth_desc", defaultValue: "Routes internet traffic through Tor, keeps chats in RAM only, hides lock-screen previews, and arms triple-tap panic wipe on the logo.", comment: "Description of Stealth mode")
+                            ? String(localized: "app_info.settings.privacy_mode.everyday_desc", defaultValue: "Encrypted local history for DMs and groups, with full control over connectivity and privacy toggles. Tor routing and end-to-end encryption are on by default.", comment: "Description of Everyday mode")
+                            : String(localized: "app_info.settings.privacy_mode.stealth_desc", defaultValue: "Keeps chats in RAM only, enforces Tor, disables read receipts, Mesh Bridge, and Nearby auto-play, hides lock-screen previews, and arms triple-tap panic wipe on the top bar.", comment: "Description of Stealth mode")
                     )
                     .bitchatFont(size: 11)
                     .foregroundColor(secondaryTextColor)
@@ -575,12 +575,13 @@ struct AppInfoView: View {
 
                     settingToggle(
                         title: Text(String(localized: "app_info.voice.public_autoplay.title", defaultValue: "Auto-play in Nearby (#mesh)", comment: "Settings toggle title for automatic speaker playback in public Nearby mesh")),
-                        subtitle: Text(String(localized: "app_info.voice.public_autoplay.description", defaultValue: "Off by default. Play incoming live voices aloud in public Nearby; trusted DMs and groups always auto-play unless muted.", comment: "Settings toggle description for public Nearby live voice auto-play")),
+                        subtitle: Text(String(localized: "app_info.voice.public_autoplay.description", defaultValue: "Off by default. Play incoming live voices aloud in public Nearby; trusted DMs and groups always auto-play unless muted. Automatically off in Stealth Mode.", comment: "Settings toggle description for public Nearby live voice auto-play")),
                         isOn: Binding(
-                            get: { pttPreferences.publicAutoPlayEnabled },
+                            get: { pttPreferences.publicAutoPlayEnabled && privacyMode == .everyday },
                             set: { pttPreferences.setPublicAutoPlayEnabled($0) }
                         )
                     )
+                    .disabled(privacyMode == .stealth)
 
                     Divider().opacity(0.35)
 
@@ -605,10 +606,15 @@ struct AppInfoView: View {
                         subtitle: Text(Strings.Settings.bridgeSubtitle),
                         isOn: bridgeToggleBinding
                     )
-                    // Where the bridge meets: the geohash rendezvous cell, or
-                    // a hint about why there isn't one yet (no location and no
-                    // bridge peer advertising a cell).
-                    if bridgeService.isEnabled {
+                    .disabled(privacyMode == .stealth)
+                    if privacyMode == .stealth {
+                        Text(verbatim: Strings.Settings.stealthAutomaticallyOffNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    } else if bridgeService.isEnabled {
+                        // Where the bridge meets: the geohash rendezvous cell, or
+                        // a hint about why there isn't one yet (no location and no
+                        // bridge peer advertising a cell).
                         Text(bridgeCaption)
                             .bitchatFont(size: 11)
                             .foregroundColor(secondaryTextColor)
@@ -621,10 +627,27 @@ struct AppInfoView: View {
                         subtitle: Text(verbatim: Strings.Settings.torSubtitle),
                         isOn: torToggleBinding
                     )
-                    // Turning tor off is not a location-channels-only choice, so
-                    // say what it costs while it is off rather than in the
-                    // subtitle everyone skims.
-                    if !locationChannelsModel.userTorEnabled {
+                    .disabled(privacyMode == .stealth)
+                    .confirmationDialog(
+                        Strings.Settings.torDisableConfirmTitle,
+                        isPresented: $showDisableTorConfirmation,
+                        titleVisibility: .visible
+                    ) {
+                        Button(Strings.Settings.torDisableConfirmAction, role: .destructive) {
+                            locationChannelsModel.setUserTorEnabled(false)
+                        }
+                        Button(Strings.Settings.torDisableConfirmCancel, role: .cancel) {}
+                    } message: {
+                        Text(verbatim: Strings.Settings.torDisableConfirmMessage)
+                    }
+                    if privacyMode == .stealth {
+                        Text(verbatim: Strings.Settings.stealthAlwaysOnNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    } else if !locationChannelsModel.userTorEnabled {
+                        // Turning tor off is not a location-channels-only choice, so
+                        // say what it costs while it is off rather than in the
+                        // subtitle everyone skims.
                         Text(verbatim: Strings.Settings.torOffWarning)
                             .bitchatFont(size: 11)
                             .foregroundColor(palette.alertRed)
@@ -721,16 +744,37 @@ struct AppInfoView: View {
 
                 settingsCard {
                     settingToggle(
+                        title: Text(String(localized: "app_info.settings.read_receipts.title", defaultValue: "Send Read Receipts", comment: "Title of the setting that controls whether private message read receipts are sent")),
+                        subtitle: Text(String(localized: "app_info.settings.read_receipts.subtitle", defaultValue: "Lets people know when you've viewed their private messages. Automatically off in Stealth Mode.", comment: "Subtitle explaining the read receipts toggle")),
+                        isOn: Binding(
+                            get: { sendReadReceipts && privacyMode == .everyday },
+                            set: { newValue in
+                                sendReadReceipts = newValue
+                                PrivacyModeSettings.setSendReadReceipts(newValue)
+                            }
+                        )
+                    )
+                    .disabled(privacyMode == .stealth)
+                }
+
+                settingsCard {
+                    settingToggle(
                         title: Text(verbatim: Strings.Settings.hidePreviewsTitle),
                         subtitle: Text(verbatim: Strings.Settings.hidePreviewsSubtitle),
                         isOn: Binding(
-                            get: { hideMessagePreviews },
+                            get: { hideMessagePreviews || privacyMode == .stealth },
                             set: { newValue in
                                 hideMessagePreviews = newValue
                                 NotificationPrivacySettings.hideMessagePreviews = newValue
                             }
                         )
                     )
+                    .disabled(privacyMode == .stealth)
+                    if privacyMode == .stealth {
+                        Text(verbatim: Strings.Settings.stealthAlwaysOnNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    }
                 }
             }
 
@@ -916,8 +960,14 @@ struct AppInfoView: View {
 
     private var torToggleBinding: Binding<Bool> {
         Binding(
-            get: { locationChannelsModel.userTorEnabled },
-            set: { locationChannelsModel.setUserTorEnabled($0) }
+            get: { locationChannelsModel.userTorEnabled || privacyMode == .stealth },
+            set: { newValue in
+                if newValue {
+                    locationChannelsModel.setUserTorEnabled(true)
+                } else if privacyMode != .stealth {
+                    showDisableTorConfirmation = true
+                }
+            }
         )
     }
 
@@ -1002,8 +1052,6 @@ struct AppInfoView: View {
                 FeatureRow(info: Strings.Features.extendedRange)
 
                 FeatureRow(info: Strings.Features.bridge)
-
-                FeatureRow(info: Strings.Features.favorites)
 
                 FeatureRow(info: Strings.Features.geohash)
 
@@ -1124,17 +1172,17 @@ struct FeatureRow: View {
 
 #Preview("Default") {
     AppInfoView()
-        .environmentObject(LocationChannelsModel())
+        .environment(LocationChannelsModel())
 }
 
 #Preview("Dynamic Type XXL") {
     AppInfoView()
-        .environmentObject(LocationChannelsModel())
+        .environment(LocationChannelsModel())
         .environment(\.sizeCategory, .accessibilityExtraExtraExtraLarge)
 }
 
 #Preview("Dynamic Type XS") {
     AppInfoView()
-        .environmentObject(LocationChannelsModel())
+        .environment(LocationChannelsModel())
         .environment(\.sizeCategory, .extraSmall)
 }

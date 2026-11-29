@@ -1,5 +1,6 @@
 import BitFoundation
 import Combine
+import Observation
 import SwiftUI
 
 /// Feature model for the active public (mesh/geohash) timeline.
@@ -7,28 +8,37 @@ import SwiftUI
 /// Observes ONE `Conversation` object in the single-writer
 /// `ConversationStore` — the active channel's — so appends to background
 /// conversations (other geohashes, private chats) never invalidate it.
-/// `messages` reads the observed conversation's backing array directly;
-/// there is no mirror copy.
+/// Under `@Observable`, views reading `unreadMeshMessageCount` (e.g. Chats
+/// inbox banner) are completely isolated from `timelineRevision` updates,
+/// and `PublicMessageListView` is isolated from unread counter resets.
+@Observable
 @MainActor
-final class PublicChatModel: ObservableObject {
+final class PublicChatModel {
     struct UnreadMeshPreview: Equatable {
         let sender: String
         let text: String
     }
 
-    @Published private(set) var activeChannel: ChannelID
+    private(set) var activeChannel: ChannelID
     private(set) var unreadMeshMessageCount: Int = 0
     private(set) var latestUnreadMeshPreview: UnreadMeshPreview? = nil
+    /// Incremented whenever the active public conversation changes so views
+    /// reading `messages` re-render without invalidating observers of
+    /// `unreadMeshMessageCount` or `latestUnreadMeshPreview`.
+    private(set) var timelineRevision: UInt64 = 0
 
     /// The active public conversation's timeline.
-    var messages: [BitchatMessage] { activeConversation.messages }
+    var messages: [BitchatMessage] {
+        _ = timelineRevision
+        return activeConversation.messages
+    }
 
-    private let conversations: ConversationStore
-    private let myPeerIDProvider: () -> PeerID?
-    private var activeConversation: Conversation
-    private var activeConversationCancellable: AnyCancellable?
-    private var cancellables = Set<AnyCancellable>()
-    private var isViewingNearbyMesh: Bool
+    @ObservationIgnored private let conversations: ConversationStore
+    @ObservationIgnored private let myPeerIDProvider: () -> PeerID?
+    @ObservationIgnored private var activeConversation: Conversation
+    @ObservationIgnored private var activeConversationCancellable: AnyCancellable?
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private(set) var isViewingNearbyMesh: Bool
 
     init(
         conversations: ConversationStore,
@@ -51,12 +61,15 @@ final class PublicChatModel: ObservableObject {
         isViewingNearbyMesh = viewing
         if viewing {
             clearUnreadMesh()
+            NotificationService.shared.removeDeliveredNotifications(forThreadIdentifiers: [
+                NotificationService.nearbyThreadID,
+                NotificationService.meshMentionsThreadID
+            ])
         }
     }
 
     func clearUnreadMesh() {
         guard unreadMeshMessageCount != 0 || latestUnreadMeshPreview != nil else { return }
-        objectWillChange.send()
         unreadMeshMessageCount = 0
         latestUnreadMeshPreview = nil
     }
@@ -106,28 +119,9 @@ final class PublicChatModel: ObservableObject {
             return
         }
 
-        let preview = Self.formattedPreview(for: message.content)
-        // When `activeConversation` is already `.mesh`, `ConversationStore`
-        // emits a single `activeConversation.objectWillChange` per append/batch;
-        // only emit explicitly here when observing a non-mesh channel.
-        if activeConversation.id != .mesh {
-            objectWillChange.send()
-        }
+        let preview = MessageInteractionCodec.formattedPreview(for: message.content)
         unreadMeshMessageCount += 1
         latestUnreadMeshPreview = UnreadMeshPreview(sender: message.sender, text: preview)
-    }
-
-    private static func formattedPreview(for rawContent: String) -> String {
-        let body = MessageInteractionCodec.parseReply(from: rawContent)?.body ?? rawContent
-        if body.hasPrefix(MimeType.Category.audio.messagePrefix) {
-            return String(localized: "chats.nearby_banner.voice_preview", defaultValue: "Voice message", comment: "Preview text for an unread Nearby voice message")
-        }
-        if body.hasPrefix(MimeType.Category.image.messagePrefix) {
-            return String(localized: "chats.nearby_banner.photo_preview", defaultValue: "Photo", comment: "Preview text for an unread Nearby photo message")
-        }
-        return body
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func retargetActiveConversation(to channel: ChannelID) {
@@ -135,19 +129,19 @@ final class PublicChatModel: ObservableObject {
         guard conversation !== activeConversation else {
             // Same object (e.g. re-selected channel): keep the existing
             // observation, but `messages` may still differ from what views
-            // last rendered, so republish.
-            objectWillChange.send()
+            // last rendered, so bump revision.
+            timelineRevision &+= 1
             return
         }
-        objectWillChange.send()
         activeConversation = conversation
+        timelineRevision &+= 1
         observeActiveConversation()
     }
 
     private func observeActiveConversation() {
         activeConversationCancellable = activeConversation.objectWillChange
             .sink { [weak self] _ in
-                self?.objectWillChange.send()
+                self?.timelineRevision &+= 1
             }
     }
 }

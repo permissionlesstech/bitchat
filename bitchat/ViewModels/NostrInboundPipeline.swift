@@ -22,22 +22,28 @@ protocol NostrInboundPipelineContext: AnyObject {
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
     func displayNameForNostrPubkey(_ pubkeyHex: String) -> String
 
-    // MARK: Favorites bridge
+    // MARK: Favorites & hybrid route bridge
     /// Fast reverse lookup from a Nostr pubkey (hex or npub) to a favorite's
     /// Noise static key.
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data?
+    /// Fallback reverse lookup for mutual-DM learned routes or shared private
+    /// group members when the sender is not in `FavoritesPersistenceService`.
+    func hybridAccountDMConversationKey(forNostrPubkey nostrPubkey: String) -> PeerID?
 
     // MARK: Presence & key mapping
     func setGeoNickname(_ nickname: String, forPubkey pubkeyHex: String)
     /// Records the Nostr pubkey behind a (possibly virtual) peer ID.
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID)
+    /// Binds a GeoDM conversation key to the geohash whose derived identity owns it.
+    func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID)
     /// `seenAt` is the event's own timestamp, so replayed history doesn't
     /// count its authors as present. Returns whether the activity counted.
     @discardableResult
     func recordGeoParticipant(pubkeyHex: String, seenAt: Date) -> Bool
 
     // MARK: Inbound public messages
-    func handlePublicMessage(_ message: BitchatMessage)
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool
     func checkForMentions(_ message: BitchatMessage)
     func sendHapticFeedback(for message: BitchatMessage)
     func parseMentions(from content: String) -> [String]
@@ -66,6 +72,7 @@ protocol NostrInboundPipelineContext: AnyObject {
 }
 
 extension NostrInboundPipelineContext {
+    func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) {}
     func handlePrivateMessage(
         _ payload: NoisePayload,
         senderPubkey: String,
@@ -87,6 +94,7 @@ extension NostrInboundPipelineContext {
     func handleNostrGroupInvite(_ payload: Data, from senderPeerID: PeerID) {}
     func handleNostrGroupKeyUpdate(_ payload: Data, from senderPeerID: PeerID) {}
     func handleNostrGroupMessage(_ payload: Data, timestamp: Date) {}
+    func hybridAccountDMConversationKey(forNostrPubkey nostrPubkey: String) -> PeerID? { nil }
 }
 
 extension ChatViewModel: NostrInboundPipelineContext {
@@ -104,6 +112,31 @@ extension ChatViewModel: NostrInboundPipelineContext {
 
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? {
         FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: nostrPubkey)
+            ?? nostrPeerRouteStore.noisePublicKey(forNostrPubkey: nostrPubkey)
+    }
+
+    func hybridAccountDMConversationKey(forNostrPubkey nostrPubkey: String) -> PeerID? {
+        guard let normalized = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey) else {
+            return nil
+        }
+        if let noiseKey = nostrPeerRouteStore.noisePublicKey(forNostrPubkey: normalized) {
+            return PeerID(hexData: noiseKey)
+        }
+        let myFP = myNoiseFingerprint()
+        for group in groupStore.groups {
+            if let member = group.members.first(where: {
+                $0.fingerprint != myFP
+                    && FavoritesPersistenceService.nostrPubkeyHex(from: $0.nostrPubkeyHex) == normalized
+            }) {
+                let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
+                if let identity = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
+                    .first(where: { $0.fingerprint == member.fingerprint }) {
+                    return PeerID(hexData: identity.publicKey)
+                }
+                return shortID
+            }
+        }
+        return nil
     }
 
     func recordProcessedNostrEvent(_ eventID: String) {
@@ -263,15 +296,17 @@ final class NostrInboundPipeline {
             mentions: mentions.isEmpty ? nil : mentions
         )
 
-        context.handlePublicMessage(message)
-        context.checkForMentions(message)
-        context.sendHapticFeedback(for: message)
+        if context.handlePublicMessage(message), !isHistoryReplay {
+            context.checkForMentions(message)
+            context.sendHapticFeedback(for: message)
+        }
     }
 
     @MainActor
     func handleGiftWrap(
         _ giftWrap: NostrEvent,
         id: NostrIdentity,
+        geohash: String? = nil,
         outerSignatureAlreadyVerified: Bool = false
     ) {
         guard let context else { return }
@@ -282,10 +317,12 @@ final class NostrInboundPipeline {
         // wipe between spawn and delivery bumps the generation, and the task
         // drops its result instead of delivering plaintext post-wipe.
         let wipeGeneration = self.wipeGeneration
+        let resolvedGeohash = geohash ?? context.currentGeohash
         Task.detached(priority: .userInitiated) { [weak self] in
             await self?.processGiftWrap(
                 giftWrap,
                 geohashIdentity: id,
+                geohash: resolvedGeohash,
                 initialWipeGeneration: wipeGeneration,
                 outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
             )
@@ -314,6 +351,7 @@ final class NostrInboundPipeline {
         await processGiftWrap(
             giftWrap,
             geohashIdentity: nil,
+            geohash: nil,
             initialWipeGeneration: nil,
             outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
         )
@@ -326,6 +364,7 @@ final class NostrInboundPipeline {
     private func processGiftWrap(
         _ giftWrap: NostrEvent,
         geohashIdentity: NostrIdentity?,
+        geohash: String?,
         initialWipeGeneration: UInt64?,
         outerSignatureAlreadyVerified: Bool
     ) async {
@@ -415,9 +454,18 @@ final class NostrInboundPipeline {
             let convKey: PeerID
             if isGeohashDM {
                 convKey = PeerID(nostr_: senderPubkey)
+                if let geohash {
+                    context.registerGeoDMGeohash(geohash, for: convKey)
+                }
             } else {
                 let actualSenderNoiseKey = self.findNoiseKey(for: senderPubkey)
-                convKey = PeerID(str: actualSenderNoiseKey?.hexEncodedString()) ?? PeerID(nostr_: senderPubkey)
+                if let actualSenderNoiseKey {
+                    convKey = PeerID(hexData: actualSenderNoiseKey)
+                } else if let hybridKey = context.hybridAccountDMConversationKey(forNostrPubkey: senderPubkey) {
+                    convKey = hybridKey
+                } else {
+                    convKey = PeerID(nostr_: senderPubkey)
+                }
             }
             context.registerNostrKeyMapping(senderPubkey, for: convKey)
 
@@ -443,7 +491,7 @@ final class NostrInboundPipeline {
                 if !isGeohashDM {
                     context.handleNostrGroupKeyUpdate(payload.data, from: convKey)
                 }
-            case .verifyChallenge, .verifyResponse, .vouch, .voiceFrame, .privateFile, .authenticatedPeerState:
+            case .verifyChallenge, .verifyResponse, .vouch, .voiceFrame, .privateFile, .authenticatedPeerState, .nostrRouteExchange:
                 break
             }
         }

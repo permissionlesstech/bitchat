@@ -681,7 +681,11 @@ private final class PerfNostrContext: ChatNostrContext {
     func appendGeohashMessageIfAbsent(_ message: BitchatMessage, toGeohash geohash: String) -> Bool { true }
 
     private(set) var handledPublicMessageCount = 0
-    func handlePublicMessage(_ message: BitchatMessage) { handledPublicMessageCount += 1 }
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool {
+        handledPublicMessageCount += 1
+        return true
+    }
     func checkForMentions(_ message: BitchatMessage) {}
     func sendHapticFeedback(for message: BitchatMessage) {}
     func parseMentions(from content: String) -> [String] {

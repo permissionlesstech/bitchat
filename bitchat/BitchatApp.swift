@@ -82,7 +82,7 @@ struct BitchatApp: App {
                     }
                 }
                 #if os(iOS)
-                .onChange(of: scenePhase) { newPhase in
+                .onChange(of: scenePhase) { _, newPhase in
                     runtime.handleScenePhaseChange(newPhase)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
@@ -145,13 +145,18 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
 
         // Complete only after the response is handled: for a background
         // action (👋 wave) the system may suspend the app the moment the
-        // completion handler runs, which would drop the queued send.
+        // completion handler runs, which would drop the queued BLE send.
         Task { @MainActor in
             self.runtime?.handleNotificationResponse(
                 identifier: identifier,
                 actionIdentifier: actionIdentifier,
                 userInfo: userInfo
             )
+            if actionIdentifier == NotificationService.waveActionID {
+                // Give CoreBluetooth a brief window to flush the queued GATT
+                // write before returning control to the system.
+                try? await Task.sleep(for: .milliseconds(350))
+            }
             completionHandler()
         }
     }

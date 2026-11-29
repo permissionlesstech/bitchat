@@ -97,7 +97,7 @@ struct QRCodeImage: View {
 /// Peer verification QR scanner. Uses the camera on iOS and macOS; macOS also
 /// keeps a paste/validate fallback for machines without a usable camera.
 struct QRScanView: View {
-    @EnvironmentObject private var verificationModel: VerificationModel
+    @Environment(VerificationModel.self) private var verificationModel
     @ThemedPalette private var palette
     var isActive: Bool = true
     var onSuccess: (() -> Void)? = nil  // Called when verification succeeds
@@ -387,7 +387,7 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
 
 // Combined sheet: shows my QR by default with a button to scan instead
 struct VerificationSheetView: View {
-    @EnvironmentObject private var verificationModel: VerificationModel
+    @Environment(VerificationModel.self) private var verificationModel
     @Binding var isPresented: Bool
     @State private var showingScanner = false
     @ThemedPalette private var palette
@@ -417,7 +417,7 @@ struct VerificationSheetView: View {
                         QRScanView(isActive: showingScanner, onSuccess: {
                             showingScanner = false
                         })
-                            .environmentObject(verificationModel)
+                            .environment(verificationModel)
                             .frame(minHeight: 280)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                     }

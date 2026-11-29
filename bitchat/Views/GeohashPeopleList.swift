@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct GeohashPeopleList: View, Equatable {
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(PeerListModel.self) private var peerListModel
     @ThemedPalette private var palette
     let onTapPerson: () -> Void
     @Environment(\.colorScheme) var colorScheme
@@ -158,7 +158,7 @@ struct GeohashPeopleList: View, Equatable {
                     current: peerListModel.geohashPeople.map(\.id)
                 )
             }
-            .onChange(of: currentIDs) { ids in
+            .onChange(of: currentIDs) { _, ids in
                 let newOrder = PeopleListOrdering.stableOrder(previous: orderedIDs, current: ids)
                 if newOrder != orderedIDs { orderedIDs = newOrder }
             }

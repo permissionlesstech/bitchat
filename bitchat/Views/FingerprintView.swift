@@ -10,7 +10,7 @@ import SwiftUI
 import BitFoundation
 
 struct FingerprintView: View {
-    @EnvironmentObject private var verificationModel: VerificationModel
+    @Environment(VerificationModel.self) private var verificationModel
     let peerID: PeerID
     @Environment(\.dismiss) var dismiss
     @ThemedPalette private var palette
@@ -270,7 +270,7 @@ struct FingerprintView: View {
         .onAppear {
             syncAliasDraft(from: fingerprintState, force: true)
         }
-        .onChange(of: fingerprintState.theirFingerprint) { _ in
+        .onChange(of: fingerprintState.theirFingerprint) {
             // Fingerprint can arrive after the sheet opens; load (or reload)
             // the saved alias then, otherwise an empty draft looks like a clear.
             syncAliasDraft(from: fingerprintState, force: false)

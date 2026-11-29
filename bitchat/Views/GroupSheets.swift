@@ -15,7 +15,7 @@ import SwiftUI
 
 struct CreateGroupSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(PeerListModel.self) private var peerListModel
     @ThemedPalette private var palette
 
     @State private var groupName = ""
@@ -213,8 +213,8 @@ struct GroupInfoSheet: View {
     let groupPeerID: PeerID
 
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(PeerListModel.self) private var peerListModel
     @ThemedPalette private var palette
 
     @State private var statusMessage: String?

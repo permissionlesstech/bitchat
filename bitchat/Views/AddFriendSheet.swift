@@ -19,7 +19,7 @@ struct AddFriendSheet: View {
     }
 
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var appChromeModel: AppChromeModel
+    @Environment(AppChromeModel.self) private var appChromeModel
     @ThemedPalette private var palette
 
     @State private var selectedTab: Tab

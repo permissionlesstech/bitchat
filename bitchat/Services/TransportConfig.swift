@@ -154,6 +154,9 @@ enum TransportConfig {
     static let uiStartupPhaseDurationSeconds: TimeInterval = 2.0
     static let uiReadReceiptRetryShortSeconds: TimeInterval = 0.1
     static let uiReadReceiptRetryLongSeconds: TimeInterval = 0.5
+    // Only unmark recent incoming messages on BLE disconnect so reconnects
+    // recover receipts lost mid-drop without replaying full chat history.
+    static let bleReadReceiptDisconnectRetryWindowSeconds: TimeInterval = 5 * 60
     static let uiBatchDispatchStaggerSeconds: TimeInterval = 0.15
     static let uiScrollThrottleSeconds: TimeInterval = 0.15
     static let uiAnimationMediumSeconds: TimeInterval = 0.2
@@ -213,9 +216,13 @@ enum TransportConfig {
     // Live (channel sheet open) distance threshold for meaningful updates
     static let locationDistanceFilterLiveMeters: Double = 10.0
 
-    // Notifications (geohash)
+    // Notifications
     static let uiGeoNotifyCooldownSeconds: TimeInterval = 60.0
     static let uiGeoNotifySnippetMaxLen: Int = 80
+    /// Inbound DM/group messages older than this threshold (e.g. Nostr reconnect
+    /// replay or store-and-forward courier arrivals) coalesce into one updatable
+    /// notification per conversation instead of stacking separate alerts.
+    static let notificationCatchUpThresholdSeconds: TimeInterval = 30.0
 
     // Nostr geohash
     static let nostrGeohashInitialLookbackSeconds: TimeInterval = 3600
@@ -274,6 +281,9 @@ enum TransportConfig {
     // Fallback deadline for treating a subscription's initial fetch as complete
     // when a relay never sends EOSE (generous to cover Tor circuit setup).
     static let nostrSubscriptionEOSEFallbackSeconds: TimeInterval = 10.0
+    // Grace window after at least one relay delivers EOSE so a single slow or
+    // silent straggler relay does not pin the loading indicator for the full 10s.
+    static let nostrSubscriptionEOSEGraceSeconds: TimeInterval = 2.0
     // A bridge drop is durable only after NIP-01 `OK`. Relays that omit OK must
     // not pin the router's in-flight state indefinitely.
     static let nostrConfirmedSendAckTimeoutSeconds: TimeInterval = 10.0
@@ -298,6 +308,8 @@ enum TransportConfig {
     // Prevents rapid enumeration attacks by rate-limiting announce responses
     static let bleSubscriptionRateLimitMinSeconds: TimeInterval = 2.0       // Minimum interval between announces per central
     static let bleSubscriptionRateLimitBackoffFactor: Double = 2.0          // Exponential backoff multiplier
+    // Keep the maximum backoff below the tracking window: otherwise pruning
+    // resets the budget before the capped backoff can elapse.
     static let bleSubscriptionRateLimitMaxBackoffSeconds: TimeInterval = 30.0  // Maximum backoff period
     static let bleSubscriptionRateLimitWindowSeconds: TimeInterval = 60.0   // Window for tracking subscription attempts
     static let bleSubscriptionRateLimitMaxAttempts: Int = 5                 // Max attempts before extended cooldown
@@ -358,6 +370,9 @@ enum TransportConfig {
     // usually returns, so only pause long enough for CoreBluetooth to settle.
     static let bleTimeoutDiscoveryIgnoreSeconds: TimeInterval = 15.0
     static let bleDisconnectDiscoveryIgnoreSeconds: TimeInterval = 3.0
+    // Suppress rediscovery of a peripheral UUID we just retired as a redundant
+    // link to an already-connected peer, preventing immediate scan→reconnect thrash.
+    static let bleRedundantLinkCooldownSeconds: TimeInterval = 30.0
 
     // Content hashing / formatting
     static let contentKeyPrefixLength: Int = 256

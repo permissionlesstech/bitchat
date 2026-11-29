@@ -475,4 +475,64 @@ struct PrekeyEndToEndTests {
         #expect(!alice.prekeyBundleStore.hasUsableBundle(for: bob.noiseStaticPublicKeyData()))
         #expect(!alice._test_hasGossipPrekeyBundle(for: bob.myPeerID))
     }
+
+    @Test func panicResetDropsDeferredPrekeyBundle() async throws {
+        let (alice, aliceIdentity) = makeService()
+        let (bob, _) = makeService()
+
+        let bobOut = PacketTap()
+        bob._test_onOutboundPacket = bobOut.record
+        let (announce, bundlePacket) = try await captureAnnounceAndBundle(from: bob, tap: bobOut)
+
+        // Alice has no Noise-authenticated signing key for Bob, so his bundle
+        // waits in the deferred map.
+        alice._test_handlePacket(announce, fromPeerID: bob.myPeerID, preseedPeer: false)
+        alice._test_handlePacket(bundlePacket, fromPeerID: bob.myPeerID, preseedPeer: false)
+        await alice._test_drainAllPipelines()
+        #expect(alice._test_pendingPrekeyBundleCount == 1)
+
+        alice.suspendForPanicReset()
+        alice.resetIdentityForPanic(currentNickname: "anon1234", restartServices: false)
+        alice.completePanicReset(restartServices: false)
+        #expect(alice._test_pendingPrekeyBundleCount == 0)
+
+        // Bob authenticates after the wipe. His next announce must not pull
+        // the pre-panic bundle into the prekey store.
+        authenticateSigningKey(of: bob, in: aliceIdentity)
+        alice._test_handlePacket(announce, fromPeerID: bob.myPeerID, preseedPeer: false)
+        await alice._test_drainAllPipelines()
+        #expect(!alice.prekeyBundleStore.hasUsableBundle(for: bob.noiseStaticPublicKeyData()))
+    }
+
+    @Test func unsentBundleDoesNotStartTheRebroadcastWindow() async throws {
+        // The prekey store cannot be read, so the bundle is empty and nothing goes out.
+        let keychain = MockKeychain()
+        keychain.simulatedReadError = .deviceLocked
+        keychain.simulatedReadErrorKeys = ["prekeysV1"]
+        let service = BLEService(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            initializeBluetoothManagers: false
+        )
+        service.courierStore = CourierStore(persistsToDisk: false)
+        service.prekeyBundleStore = PrekeyBundleStore(persistsToDisk: false)
+        let tap = PacketTap()
+        service._test_onOutboundPacket = tap.record
+
+        service.sendPrekeyBundle()
+        await service._test_drainAllPipelines()
+        #expect(tap.first(ofType: .prekeyBundle) == nil)
+
+        // Once the store reads again, the next unforced send goes out at once,
+        // not after the rebroadcast window.
+        keychain.simulatedReadError = nil
+        keychain.simulatedReadErrorKeys = nil
+        service.sendPrekeyBundle()
+        let sent = await TestHelpers.waitUntil(
+            { tap.first(ofType: .prekeyBundle) != nil },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(sent)
+    }
 }

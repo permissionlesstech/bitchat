@@ -3,11 +3,12 @@
 // bitchat
 //
 // Coordinates the high-level Everyday vs Stealth privacy posture.
-// Everyday Mode prioritizes instant startup and daily usability (fast direct
-// Nostr relays, encrypted local DM/group history, standard Settings access).
-// Stealth Mode activates activist/high-risk defenses (Tor routing, RAM-only
-// ephemeral timelines, redacted lock-screen notifications, logo triple-tap
-// panic wipe).
+// Tor defaults ON everywhere (disabling it is an explicit opt-out in
+// Connectivity settings). Everyday Mode keeps encrypted local DM/group
+// history and standard Settings flexibility. Stealth Mode activates
+// activist/high-risk defenses (enforced Tor, RAM-only ephemeral timelines,
+// read receipts off, mesh bridge off, public live-voice auto-play off,
+// redacted lock-screen notifications, top-bar triple-tap panic wipe).
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
@@ -25,6 +26,7 @@ enum PrivacyMode: String, CaseIterable, Identifiable {
 enum PrivacyModeSettings {
     static let modeKey = "bitchat.privacyMode"
     static let persistHistoryKey = "bitchat.persistPrivateHistory"
+    static let sendReadReceiptsKey = "bitchat.sendReadReceipts"
     static let migrationCompletedKey = "bitchat.privacyMode.migrationV2Completed"
     static let didChangeNotification = Notification.Name("bitchat.privacyModeDidChange")
 
@@ -140,7 +142,34 @@ enum PrivacyModeSettings {
         notificationCenter.post(name: didChangeNotification, object: nil)
     }
 
-    /// Whether the hidden triple-tap panic wipe gesture on the header logo is armed.
+    /// Whether outbound read receipts are emitted when viewing private messages.
+    /// Defaults to `true` in Everyday Mode and is always `false` in Stealth Mode
+    /// so high-risk users never broadcast live reading or foreground activity.
+    static func shouldSendReadReceipts(in defaults: UserDefaults = .standard) -> Bool {
+        if currentMode(in: defaults) == .stealth {
+            return false
+        }
+        if let stored = defaults.object(forKey: sendReadReceiptsKey) as? Bool {
+            return stored
+        }
+        return true
+    }
+
+    static var sendReadReceipts: Bool {
+        get { shouldSendReadReceipts() }
+        set { setSendReadReceipts(newValue) }
+    }
+
+    static func setSendReadReceipts(
+        _ enabled: Bool,
+        in defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        defaults.set(enabled, forKey: sendReadReceiptsKey)
+        notificationCenter.post(name: didChangeNotification, object: nil)
+    }
+
+    /// Whether the hidden triple-tap panic wipe gesture on the top bar is armed.
     /// Armed in Stealth Mode; in Everyday Mode panic wipe remains available in Settings.
     static func isTripleTapPanicEnabled(in defaults: UserDefaults = .standard) -> Bool {
         currentMode(in: defaults) == .stealth
@@ -171,16 +200,12 @@ enum PrivacyModeSettings {
         onClearPersistedHistory: (() -> Void)? = nil
     ) {
         let activation = networkActivation ?? .shared
-        let previousMode = currentMode(in: defaults)
-        let hasExplicitTorPreference = defaults.object(forKey: NetworkActivationService.torPreferenceKey) != nil
         setMode(newMode, in: defaults)
         switch newMode {
         case .everyday:
-            // Turn Tor off when switching away from Stealth or on initial setup,
-            // but preserve an explicit user Tor toggle if already in Everyday Mode.
-            if previousMode == .stealth || !hasExplicitTorPreference {
-                activation.setUserTorEnabled(false)
-            }
+            // Tor defaults ON everywhere and disabling it is an explicit choice
+            // in Connectivity settings; leaving Stealth never silently turns Tor off.
+            break
         case .stealth:
             activation.setUserTorEnabled(true)
             NotificationPrivacySettings.setHideMessagePreviews(true, in: defaults)
@@ -194,26 +219,26 @@ enum PrivacyModeSettings {
     ) {
         defaults.removeObject(forKey: modeKey)
         defaults.removeObject(forKey: persistHistoryKey)
+        defaults.removeObject(forKey: sendReadReceiptsKey)
         notificationCenter.post(name: didChangeNotification, object: nil)
     }
 
-    /// Panic-wipe reset: clears persisted history preferences while preserving
-    /// Stealth/Tor posture for users who triggered panic wipe from Stealth Mode
-    /// (so wiping never unexpectedly turns disk persistence on or disarms
-    /// triple-tap wipe) and keeping the v2 migration marker set so relaunch
-    /// does not misclassify the wiped container.
+    /// Panic-wipe reset: clears persisted preferences (restoring default-ON Tor)
+    /// while preserving Stealth posture for users who triggered panic wipe from
+    /// Stealth Mode (so wiping never unexpectedly turns disk persistence on or
+    /// disarms triple-tap wipe) and keeping the v2 migration marker set so
+    /// relaunch does not misclassify the wiped container.
     static func resetForPanic(
         in defaults: UserDefaults = .standard,
-        wasTorEnabled: Bool? = nil,
         notificationCenter: NotificationCenter = .default
     ) {
-        let wasStealthOrTor = currentMode(in: defaults) == .stealth
-            || (wasTorEnabled ?? NetworkActivationService.persistedTorPreference(in: defaults))
+        let wasStealth = currentMode(in: defaults) == .stealth
         defaults.removeObject(forKey: modeKey)
         defaults.removeObject(forKey: persistHistoryKey)
+        defaults.removeObject(forKey: sendReadReceiptsKey)
+        defaults.removeObject(forKey: NetworkActivationService.torPreferenceKey)
         defaults.set(true, forKey: migrationCompletedKey)
-        if wasStealthOrTor {
-            defaults.set(true, forKey: NetworkActivationService.torPreferenceKey)
+        if wasStealth {
             defaults.set(PrivacyMode.stealth.rawValue, forKey: modeKey)
             defaults.set(false, forKey: persistHistoryKey)
         }

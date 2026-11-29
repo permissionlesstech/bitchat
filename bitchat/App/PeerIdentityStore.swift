@@ -11,6 +11,7 @@ final class PeerIdentityStore: ObservableObject {
     private(set) var selectedPrivateChatFingerprint: String?
 
     private var stablePeerIDsByShortID: [PeerID: PeerID] = [:]
+    private var shortPeerIDsByStableID: [PeerID: PeerID] = [:]
     private(set) var stablePeerMappingRevision: UInt64 = 0
     private var encryptionStatusCache: [PeerID: EncryptionStatus] = [:]
 
@@ -19,12 +20,17 @@ final class PeerIdentityStore: ObservableObject {
     }
 
     func shortPeerID(forStablePeerID stablePeerID: PeerID) -> PeerID? {
-        stablePeerIDsByShortID.first(where: { $0.value == stablePeerID })?.key
+        shortPeerIDsByStableID[stablePeerID]
     }
 
     func setStablePeerID(_ stablePeerID: PeerID, forShortID peerID: PeerID) {
         guard stablePeerIDsByShortID[peerID] != stablePeerID else { return }
+        if let previousStable = stablePeerIDsByShortID[peerID],
+           shortPeerIDsByStableID[previousStable] == peerID {
+            shortPeerIDsByStableID.removeValue(forKey: previousStable)
+        }
         stablePeerIDsByShortID[peerID] = stablePeerID
+        shortPeerIDsByStableID[stablePeerID] = peerID
         stablePeerMappingRevision &+= 1
     }
 
@@ -121,6 +127,7 @@ final class PeerIdentityStore: ObservableObject {
         selectedPrivateChatFingerprint = nil
         if !stablePeerIDsByShortID.isEmpty {
             stablePeerIDsByShortID.removeAll()
+            shortPeerIDsByStableID.removeAll()
             stablePeerMappingRevision &+= 1
         }
         encryptionStatusCache.removeAll()

@@ -48,6 +48,7 @@ final class GeohashPresenceService: ObservableObject {
 
     private var subscriptions = Set<AnyCancellable>()
     private var heartbeatTimer: GeohashPresenceTimerProtocol?
+    private var pendingLocationUpdateScheduled = false
     private var pendingBroadcastTasks: [UUID: Task<Void, Never>] = [:]
     private var heartbeatGeneration: UInt64 = 0
     private var started = false
@@ -86,10 +87,20 @@ final class GeohashPresenceService: ObservableObject {
         self.availableChannelsProvider = { LocationStateManager.shared.availableChannels }
         self.isLocationAuthorized = { LocationStateManager.shared.permissionState == .authorized }
         self.locationChanges = LocationStateManager.shared.$availableChannels.eraseToAnyPublisher()
-        self.torReadyPublisher = NotificationCenter.default.publisher(for: .TorDidBecomeReady)
-            .map { _ in () }
-            .eraseToAnyPublisher()
-        self.torIsReady = { TorManager.shared.isReady }
+        self.torReadyPublisher = Publishers.Merge(
+            NotificationCenter.default.publisher(for: .TorDidBecomeReady).map { _ in () },
+            NetworkActivationService.shared.$activationAllowed
+                .removeDuplicates()
+                .filter { $0 }
+                .map { _ in () }
+        ).eraseToAnyPublisher()
+        self.torIsReady = {
+            guard NetworkActivationService.shared.activationAllowed else { return false }
+            if NetworkActivationService.shared.userTorEnabled {
+                return TorManager.shared.isReady
+            }
+            return true
+        }
         self.torIsForeground = { TorManager.shared.isForeground() }
         self.deriveIdentity = { try idBridge.deriveIdentity(forGeohash: $0) }
         self.clearIdentityCache = { idBridge.clearInMemoryCaches() }
@@ -178,6 +189,7 @@ final class GeohashPresenceService: ObservableObject {
     func stopForPanic() {
         started = false
         heartbeatGeneration &+= 1
+        pendingLocationUpdateScheduled = false
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         pendingBroadcastTasks.values.forEach { $0.cancel() }
@@ -204,10 +216,16 @@ final class GeohashPresenceService: ObservableObject {
 
     func handleLocationChange() {
         guard started else { return }
+        // Coalesce bursty startup/GPS channel updates while a 5-second settle
+        // timer is already armed so we don't churn timers or log 4x in 13ms.
+        if pendingLocationUpdateScheduled, heartbeatTimer?.isValid == true {
+            return
+        }
         // When location changes, we trigger an immediate (but slightly delayed) heartbeat
         // to announce presence in the new zone, then reset the loop.
         SecureLogger.debug("Presence: location changed, scheduling update", category: .session)
         heartbeatTimer?.invalidate()
+        pendingLocationUpdateScheduled = true
         
         // Small delay to allow location state to settle
         let generation = heartbeatGeneration
@@ -216,6 +234,7 @@ final class GeohashPresenceService: ObservableObject {
                 guard let self,
                       self.started,
                       self.heartbeatGeneration == generation else { return }
+                self.pendingLocationUpdateScheduled = false
                 self.performHeartbeat()
             }
         }
@@ -232,6 +251,7 @@ final class GeohashPresenceService: ObservableObject {
 
     func scheduleNextHeartbeat() {
         guard started else { return }
+        pendingLocationUpdateScheduled = false
         heartbeatTimer?.invalidate()
         let interval = TimeInterval.random(in: loopMinInterval...loopMaxInterval)
         let generation = heartbeatGeneration
