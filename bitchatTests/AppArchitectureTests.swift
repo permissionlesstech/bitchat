@@ -2,6 +2,9 @@ import BitFoundation
 import Combine
 import Foundation
 import Observation
+#if os(iOS)
+import SwiftUI
+#endif
 import Testing
 @testable import bitchat
 
@@ -1542,4 +1545,78 @@ struct AppArchitectureTests {
         #expect(startPresenceCount == 1)
         #expect(mediaMaintenanceCount == 1)
     }
+
+    #if os(iOS)
+    @Test("AppRuntime cancels stale foreground Tor reconnect task across background/lock cycles")
+    @MainActor
+    func appRuntimeCancelsStaleForegroundTorReconnectTask() async {
+        let locationManager = makeArchitectureLocationManager()
+        var rebuildCount = 0
+        var resetCount = 0
+        var pendingContinuations: [CheckedContinuation<Bool, Never>] = []
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowed: { true },
+            userTorEnabled: { true },
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            disconnectNostrRelays: {},
+            resetAllNostrConnections: { resetCount += 1 },
+            rebuildTorURLSession: { rebuildCount += 1 },
+            torEnforced: { true },
+            torIsAutoStartAllowed: { true },
+            torIsReady: { false },
+            setTorAppForeground: { _ in },
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: {},
+            torAwaitReady: { _ in
+                await withCheckedContinuation { continuation in
+                    pendingContinuations.append(continuation)
+                }
+            },
+            endLocationLiveRefresh: {},
+            performMediaMaintenance: {}
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        #expect(runtime.chatViewModel.networkActivationAllowed)
+
+        // Simulate background -> brief unlock -> lock again -> unlock again
+        // before Tor finishes bootstrapping.
+        runtime.handleScenePhaseChange(.background)
+        runtime.handleScenePhaseChange(.active)
+        await waitUntil { pendingContinuations.count == 1 }
+
+        runtime.handleScenePhaseChange(.background)
+        runtime.handleScenePhaseChange(.active)
+        await waitUntil { pendingContinuations.count == 2 }
+
+        // Even if both Tor readiness waiters resolve `true`, the first task was
+        // cancelled on backgrounding so only the active foreground task reconnects.
+        let continuations = pendingContinuations
+        pendingContinuations.removeAll()
+        for continuation in continuations {
+            continuation.resume(returning: true)
+        }
+
+        await waitUntil { resetCount == 1 }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        #expect(rebuildCount == 1)
+        #expect(resetCount == 1)
+    }
+    #endif
 }

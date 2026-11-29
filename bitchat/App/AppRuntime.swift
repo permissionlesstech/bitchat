@@ -118,6 +118,7 @@ final class AppRuntime: ObservableObject {
     #if os(iOS)
     private var didHandleInitialActive = false
     private var didEnterBackground = false
+    private var foregroundTorReconnectTask: Task<Void, Never>?
     #endif
 
     init(
@@ -299,6 +300,8 @@ final class AppRuntime: ObservableObject {
     func handleScenePhaseChange(_ newPhase: ScenePhase) {
         switch newPhase {
         case .background:
+            foregroundTorReconnectTask?.cancel()
+            foregroundTorReconnectTask = nil
             chatViewModel.flushPersistedPrivateHistorySynchronously()
             chatViewModel.setAppActive(false)
             dependencies.setTorAppForeground(false)
@@ -323,6 +326,9 @@ final class AppRuntime: ObservableObject {
             didHandleInitialActive = true
             didEnterBackground = false
 
+            foregroundTorReconnectTask?.cancel()
+            foregroundTorReconnectTask = nil
+
             switch reconnectAction {
             case .none:
                 break
@@ -333,13 +339,16 @@ final class AppRuntime: ObservableObject {
                 if !dependencies.torIsReady() {
                     dependencies.torEnsureRunningOnForeground()
                 }
-                Task { @MainActor [weak self] in
+                foregroundTorReconnectTask = Task { @MainActor [weak self] in
                     guard let self else { return }
                     let ready = await self.dependencies.torAwaitReady(60)
-                    guard ready,
+                    guard !Task.isCancelled,
+                          ready,
+                          !self.didEnterBackground,
                           self.chatViewModel.networkActivationAllowed,
                           self.dependencies.activationAllowed(),
                           self.dependencies.userTorEnabled() else { return }
+                    self.foregroundTorReconnectTask = nil
                     self.dependencies.rebuildTorURLSession()
                     self.dependencies.resetAllNostrConnections()
                 }
@@ -362,6 +371,10 @@ final class AppRuntime: ObservableObject {
     #endif
 
     func applicationWillTerminate() {
+        #if os(iOS)
+        foregroundTorReconnectTask?.cancel()
+        foregroundTorReconnectTask = nil
+        #endif
         chatViewModel.flushPersistedPrivateHistorySynchronously()
         chatViewModel.applicationWillTerminate()
     }
