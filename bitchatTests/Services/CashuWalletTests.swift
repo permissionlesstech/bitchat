@@ -803,6 +803,49 @@ struct CashuWalletTests {
         #expect(store.transactions.count == txCountBefore)
     }
 
+    @Test @MainActor func panicWipeDuringFailedOnlineSplitThrowsStorageUnavailableWithoutCrashing() async throws {
+        let mint = try MockCashuMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-wipe-split-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+
+        let eightSat = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 8)]
+        )
+        _ = try await store.claimToken(try CashuProtocol.encodeV4Token(eightSat), attemptOnlineSwap: true)
+
+        // Suspend fetchKeysets, wipe wallet while suspended, then make the mint throw a network error
+        let gate = CashuAsyncGate()
+        mint.onFetchKeysets = {
+            await gate.wait()
+        }
+
+        let sendTask = Task { @MainActor in
+            try await store.prepareSendToken(amount: 3, unit: "sat", allowOnlineSplit: true)
+        }
+        await gate.waitUntilWaiting()
+
+        store.wipe()
+        mint.isOffline = true
+        await gate.open()
+
+        await #expect(throws: CashuWalletError.storageUnavailable) {
+            _ = try await sendTask.value
+        }
+    }
+
     @Test func onionMintURLAllowedOnlyWhenTorEnabled() {
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: true) != nil)
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: false) == nil)

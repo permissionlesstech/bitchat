@@ -577,9 +577,11 @@ final class CashuWalletStore: ObservableObject {
             }
         } else {
             isOfflineExactSend = false
+            // Snapshot available offline denominations synchronously BEFORE any `await`
+            // so concurrent wallet mutations or panic wipes cannot invalidate indices.
+            let singleAmounts = Array(Set(mintProofIndices.map { proofs[$0].proof.amount })).sorted()
             // Need mint swap to split change
             guard allowOnlineSplit else {
-                let singleAmounts = Array(Set(mintProofIndices.map { proofs[$0].proof.amount })).sorted()
                 throw CashuWalletError.exactOfflineChangeUnavailable(availableOfflineAmounts: singleAmounts)
             }
             let coverIndices = Self.selectMinimalCover(
@@ -622,7 +624,7 @@ final class CashuWalletStore: ObservableObject {
             } catch let error as CashuWalletError {
                 throw error
             } catch {
-                let singleAmounts = Array(Set(mintProofIndices.map { proofs[$0].proof.amount })).sorted()
+                guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
                 if let mintError = error as? CashuMintError, !isDefinitiveRejection(mintError) {
                     throw CashuWalletError.exactOfflineChangeUnavailable(availableOfflineAmounts: singleAmounts)
                 }
