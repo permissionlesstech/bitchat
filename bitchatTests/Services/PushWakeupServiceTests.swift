@@ -415,6 +415,74 @@ struct PushWakeupServiceTests {
         #expect(try authPubkey(for: requests[2]) == newIdentity.publicKeyHex)
         #expect(try bodyPubkey(for: requests[2]) == newIdentity.publicKeyHex)
     }
+
+    @Test @MainActor func panicWipeRevokesSystemPushAndDispatchesPreSignedUnregisterAfterKeychainClear() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-panic-revoke-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let activeIdentity = MutableBox<NostrIdentity?>(identity)
+        let unregisteredSystemPush = MutableFlag(false)
+        let unregisterArrived = AsyncGate()
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    if req.url?.path == "/v1/unregister" {
+                        await unregisterArrived.open()
+                    }
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { activeIdentity.value },
+                requestSystemPushRegistration: {},
+                unregisterSystemPushRegistration: {
+                    unregisteredSystemPush.value = true
+                },
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+
+        // Pre-sign panic revocation BEFORE erasing Keychain (matching ChatViewModel.panicClearAllData)
+        let revocationPlan = service.preparePanicRevocation()
+        #expect(revocationPlan != nil)
+
+        // Erase Keychain and identity before resetForPanic runs
+        _ = keychain.deleteAllKeychainData()
+        activeIdentity.value = nil
+
+        service.resetForPanic(revocation: revocationPlan)
+
+        // Local wipe and OS-level APNs shutdown complete synchronously with zero network wait
+        #expect(!service.hasDeviceToken)
+        #expect(service.state == .disabled)
+        #expect(!PushWakeupSettings.isEnabled(in: defaults))
+        #expect(unregisteredSystemPush.value)
+
+        // Best-effort gateway /v1/unregister still authenticates with the pre-signed NIP-98 header
+        await unregisterArrived.wait()
+        let unregReq = try #require(requestBox.all.first(where: { $0.url?.path == "/v1/unregister" }))
+        let authHeader = try #require(unregReq.value(forHTTPHeaderField: "Authorization"))
+        let authData = try #require(Data(base64Encoded: String(authHeader.dropFirst(6))))
+        let authEvent = try JSONDecoder().decode(NostrEvent.self, from: authData)
+        #expect(authEvent.pubkey == identity.publicKeyHex)
+        let bodyData = try #require(unregReq.httpBody)
+        let bodyJSON = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        #expect(bodyJSON["pubkey"] as? String == identity.publicKeyHex)
+    }
 }
 
 private actor AsyncGate {

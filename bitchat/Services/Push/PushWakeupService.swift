@@ -255,6 +255,11 @@ final class PushWakeupService: ObservableObject {
     private static let apnsTokenKeychainAccount = "apnsDeviceToken"
     nonisolated private static let maxResponseBytes = 32 * 1024
 
+    struct PanicRevocationPlan: Sendable {
+        let request: URLRequest
+        let torEnabled: Bool
+    }
+
     struct Dependencies: Sendable {
         var isNetworkActivationAllowed: @Sendable () async -> Bool
         var isTorEnabled: @Sendable () -> Bool
@@ -263,7 +268,30 @@ final class PushWakeupService: ObservableObject {
         var performRequest: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
         var currentNostrIdentity: @Sendable () -> NostrIdentity?
         var requestSystemPushRegistration: @MainActor @Sendable () -> Void
+        var unregisterSystemPushRegistration: @MainActor @Sendable () -> Void
         var now: @Sendable () -> Date
+
+        init(
+            isNetworkActivationAllowed: @escaping @Sendable () async -> Bool,
+            isTorEnabled: @escaping @Sendable () -> Bool,
+            awaitTorReady: @escaping @Sendable () async -> Bool,
+            isStealthMode: @escaping @Sendable () -> Bool,
+            performRequest: @escaping @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse),
+            currentNostrIdentity: @escaping @Sendable () -> NostrIdentity?,
+            requestSystemPushRegistration: @escaping @MainActor @Sendable () -> Void,
+            unregisterSystemPushRegistration: @escaping @MainActor @Sendable () -> Void = {},
+            now: @escaping @Sendable () -> Date
+        ) {
+            self.isNetworkActivationAllowed = isNetworkActivationAllowed
+            self.isTorEnabled = isTorEnabled
+            self.awaitTorReady = awaitTorReady
+            self.isStealthMode = isStealthMode
+            self.performRequest = performRequest
+            self.currentNostrIdentity = currentNostrIdentity
+            self.requestSystemPushRegistration = requestSystemPushRegistration
+            self.unregisterSystemPushRegistration = unregisterSystemPushRegistration
+            self.now = now
+        }
 
         static let live = Dependencies(
             isNetworkActivationAllowed: {
@@ -299,6 +327,11 @@ final class PushWakeupService: ObservableObject {
             requestSystemPushRegistration: {
                 #if os(iOS)
                 UIApplication.shared.registerForRemoteNotifications()
+                #endif
+            },
+            unregisterSystemPushRegistration: {
+                #if os(iOS)
+                UIApplication.shared.unregisterForRemoteNotifications()
                 #endif
             },
             now: { Date() }
@@ -438,6 +471,7 @@ final class PushWakeupService: ObservableObject {
             wipeGeneration &+= 1
             PushWakeupSettings.setEnabled(false, in: defaults)
             PushNotificationExtensionBridge.clearAll()
+            dependencies.unregisterSystemPushRegistration()
             if !unregisterTarget.isEmpty {
                 await unregisterFromGateway(gatewayURL: unregisterTarget)
             }
@@ -471,6 +505,7 @@ final class PushWakeupService: ObservableObject {
         wipeGeneration &+= 1
         PushWakeupSettings.setEnabled(false, in: defaults)
         PushNotificationExtensionBridge.clearAll()
+        dependencies.unregisterSystemPushRegistration()
         let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
         let configured = PushWakeupSettings.gatewayURL(in: defaults)
         let target = !registered.isEmpty ? registered : configured
@@ -513,7 +548,49 @@ final class PushWakeupService: ObservableObject {
         }
     }
 
-    func resetForPanic() {
+    /// Builds a pre-signed `/v1/unregister` HTTP request BEFORE panic wipe deletes
+    /// the Nostr identity and APNs token from Keychain, holding no private key material.
+    func preparePanicRevocation() -> PanicRevocationPlan? {
+        let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
+        guard !registered.isEmpty || PushWakeupSettings.isEnabled(in: defaults) else {
+            return nil
+        }
+        guard let tokenHex = loadStoredDeviceTokenHex(),
+              let identity = dependencies.currentNostrIdentity() else {
+            return nil
+        }
+        let candidate = !registered.isEmpty ? registered : PushWakeupSettings.effectiveGatewayURL(in: defaults)
+        let rawGateway = Self.normalizedGatewayURL(candidate)
+        let torEnabled = dependencies.isTorEnabled()
+        guard let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: torEnabled) else {
+            return nil
+        }
+        let endpointString = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/unregister"
+        guard let endpointURL = URL(string: endpointString),
+              let auth = try? Self.makeNIP98AuthHeader(
+                  url: endpointURL,
+                  method: "POST",
+                  identity: identity,
+                  now: dependencies.now()
+              ) else {
+            return nil
+        }
+
+        struct UnregisterBody: Encodable {
+            let token: String
+            let pubkey: String
+        }
+        var request = URLRequest(url: endpointURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(auth, forHTTPHeaderField: "Authorization")
+        request.httpBody = try? JSONEncoder().encode(UnregisterBody(token: tokenHex, pubkey: identity.publicKeyHex))
+        return PanicRevocationPlan(request: request, torEnabled: torEnabled)
+    }
+
+    func resetForPanic(revocation explicitRevocation: PanicRevocationPlan? = nil) {
+        let plan = explicitRevocation ?? preparePanicRevocation()
         wipeGeneration &+= 1
         PushWakeupSettings.reset(in: defaults)
         PushNotificationExtensionBridge.clearAll()
@@ -521,6 +598,20 @@ final class PushWakeupService: ObservableObject {
         hasDeviceToken = false
         lastWakeupAt = nil
         state = .disabled
+        // Immediately shut down APNs delivery at the OS level regardless of network state.
+        dependencies.unregisterSystemPushRegistration()
+
+        // Best-effort asynchronous gateway revocation using the pre-signed request so
+        // local panic wipe never blocks on network availability.
+        if let plan {
+            let deps = dependencies
+            Task.detached(priority: .utility) {
+                if plan.torEnabled {
+                    guard await deps.awaitTorReady() else { return }
+                }
+                _ = try? await deps.performRequest(plan.request)
+            }
+        }
     }
 
     func configureExtensionSyncProviders(

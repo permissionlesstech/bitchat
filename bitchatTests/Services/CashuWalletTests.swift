@@ -716,6 +716,93 @@ struct CashuWalletTests {
         #expect(store.pendingClaimBalancesByUnit["sat"] == nil)
     }
 
+    @Test @MainActor func prepareSendTokenCompactsDLEQToFitPrivateMessageLimitAndRejectsOversizedBeforeCommitting() async throws {
+        let mint = try MockCashuMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-wire-limit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+
+        // 1. Single 8-sat proof with DLEQ exceeds 255 bytes with DLEQ, but fits when DLEQ is stripped for private chat.
+        let eightSat = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 8, withDLEQ: true)]
+        )
+        _ = try await store.claimToken(try CashuProtocol.encodeV4Token(eightSat), attemptOnlineSwap: true)
+        #expect(store.spendableBalance(unit: "sat") == 8)
+
+        // Online split for 3 sat produces 2 proofs (1 + 2), which exceeds 255 bytes even without DLEQ —
+        // MUST reject BEFORE touching the mint or locking the 8-sat proof!
+        do {
+            _ = try await store.prepareSendToken(
+                amount: 3,
+                unit: "sat",
+                allowOnlineSplit: true,
+                maxEncodedUTF8Bytes: PrivateMessagePacket.maxContentUTF8Bytes
+            )
+            Issue.record("Expected tokenExceedsMessageLimit for 2-proof online split")
+        } catch let error as CashuWalletError {
+            if case .tokenExceedsMessageLimit(_, let limit) = error {
+                #expect(limit == PrivateMessagePacket.maxContentUTF8Bytes)
+            } else {
+                Issue.record("Unexpected CashuWalletError: \(error)")
+            }
+        }
+        #expect(store.spendableBalance(unit: "sat") == 8)
+        #expect(store.proofs.filter { $0.status == .pendingSend }.isEmpty)
+
+        // Single-proof 8-sat send compacts by stripping optional DLEQ to fit within 255 bytes!
+        let compactToken = try await store.prepareSendToken(
+            amount: 8,
+            unit: "sat",
+            allowOnlineSplit: false,
+            maxEncodedUTF8Bytes: PrivateMessagePacket.maxContentUTF8Bytes
+        )
+        #expect(PrivateMessagePacket.contentFitsOnWire(compactToken))
+        let decodedCompact = try #require(try CashuProtocol.decodeTokens(from: compactToken).first)
+        #expect(decodedCompact.totalAmount == 8)
+        #expect(decodedCompact.proofs.allSatisfy { $0.dleq == nil })
+
+        // 2. Offline exact send with 2 proofs (1 + 2 = 3 sat) exceeds 255 bytes — MUST fail BEFORE marking proofs pendingSend!
+        let multiProof = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 1), try mint.mintProof(amount: 2)]
+        )
+        _ = try await store.claimToken(try CashuProtocol.encodeV4Token(multiProof), attemptOnlineSwap: true)
+        #expect(store.spendableBalance(unit: "sat") == 3)
+        let txCountBefore = store.transactions.count
+
+        do {
+            _ = try await store.prepareSendToken(
+                amount: 3,
+                unit: "sat",
+                allowOnlineSplit: false,
+                maxEncodedUTF8Bytes: PrivateMessagePacket.maxContentUTF8Bytes
+            )
+            Issue.record("Expected tokenExceedsMessageLimit for 2-proof offline exact send")
+        } catch let error as CashuWalletError {
+            if case .tokenExceedsMessageLimit(_, let limit) = error {
+                #expect(limit == PrivateMessagePacket.maxContentUTF8Bytes)
+            } else {
+                Issue.record("Unexpected CashuWalletError: \(error)")
+            }
+        }
+        #expect(store.spendableBalance(unit: "sat") == 3)
+        #expect(store.transactions.count == txCountBefore)
+    }
+
     @Test func onionMintURLAllowedOnlyWhenTorEnabled() {
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: true) != nil)
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: false) == nil)

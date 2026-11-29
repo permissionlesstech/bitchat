@@ -87,6 +87,7 @@ enum CashuWalletError: Error, Equatable, LocalizedError {
     case invalidToken
     case insufficientBalance(available: Int, requested: Int)
     case exactOfflineChangeUnavailable(availableOfflineAmounts: [Int])
+    case tokenExceedsMessageLimit(bytes: Int, limit: Int)
     case storageUnavailable
     case mintSwapFailed(String)
     case transactionNotReclaimable
@@ -100,6 +101,8 @@ enum CashuWalletError: Error, Equatable, LocalizedError {
         case .exactOfflineChangeUnavailable(let amounts):
             let sample = amounts.prefix(5).map(String.init).joined(separator: ", ")
             return "Offline exact change unavailable. Connect to split, or send an exact amount (\(sample))."
+        case .tokenExceedsMessageLimit(let bytes, let limit):
+            return "Token is too large for private chat (\(bytes)B / \(limit)B limit). Create & copy it from Pocket Wallet instead."
         case .storageUnavailable:
             return "Wallet storage is temporarily locked."
         case .mintSwapFailed(let reason):
@@ -519,7 +522,8 @@ final class CashuWalletStore: ObservableObject {
         mintURL requestedMintURL: String? = nil,
         memo: String? = nil,
         peerNickname: String? = nil,
-        allowOnlineSplit: Bool = true
+        allowOnlineSplit: Bool = true,
+        maxEncodedUTF8Bytes: Int? = nil
     ) async throws -> String {
         guard !loadUnavailable else { throw CashuWalletError.storageUnavailable }
         guard amount > 0 else { throw CashuProtocolError.invalidAmount }
@@ -548,7 +552,7 @@ final class CashuWalletStore: ObservableObject {
         }
 
         let txID = UUID().uuidString
-        let sendProofs: [CashuProof]
+        let encoded: String
         let isOfflineExactSend: Bool
         let savedProofs = proofs
         let savedTransactions = transactions
@@ -559,12 +563,18 @@ final class CashuWalletStore: ObservableObject {
             target: amount
         ) {
             isOfflineExactSend = true
+            let candidateProofs = exactIndices.map { proofs[$0].proof }
+            let candidateToken = CashuToken(mintURL: targetMint, unit: unit, memo: memo, proofs: candidateProofs)
+            // Validate wire size BEFORE mutating proof state so oversized tokens never lock funds.
+            encoded = try Self.encodeTokenRespectingLimit(
+                candidateToken,
+                maxEncodedUTF8Bytes: maxEncodedUTF8Bytes
+            )
             // Pure offline send — zero network traffic!
             for idx in exactIndices {
                 proofs[idx].status = .pendingSend
                 proofs[idx].sentTokenID = txID
             }
-            sendProofs = exactIndices.map { proofs[$0].proof }
         } else {
             isOfflineExactSend = false
             // Need mint swap to split change
@@ -583,6 +593,22 @@ final class CashuWalletStore: ObservableObject {
             let changeDenoms = CashuProtocol.splitAmountToDenominations(changeAmount)
             let allOutDenoms = sendDenoms + changeDenoms
             let inputs = coverIndices.map { proofs[$0].proof }
+
+            // Pre-flight check the split token's compact size BEFORE contacting the mint.
+            if let maxBytes = maxEncodedUTF8Bytes {
+                let sampleKeysetID = inputs.first?.id ?? String(repeating: "0", count: 16)
+                let sampleSecret = String(repeating: "0", count: 64)
+                let sampleC = "02" + String(repeating: "0", count: 64)
+                let dryRunToken = CashuToken(
+                    mintURL: targetMint,
+                    unit: unit,
+                    memo: memo,
+                    proofs: sendDenoms.map {
+                        CashuProof(id: sampleKeysetID, amount: $0, secret: sampleSecret, C: sampleC, dleq: nil)
+                    }
+                )
+                _ = try Self.encodeTokenRespectingLimit(dryRunToken, maxEncodedUTF8Bytes: maxBytes)
+            }
 
             let freshProofs: [CashuProof]
             do {
@@ -613,6 +639,29 @@ final class CashuWalletStore: ObservableObject {
 
             let outbound = Array(freshProofs.prefix(sendDenoms.count))
             let change = Array(freshProofs.dropFirst(sendDenoms.count))
+            let outboundToken = CashuToken(mintURL: targetMint, unit: unit, memo: memo, proofs: outbound)
+            do {
+                encoded = try Self.encodeTokenRespectingLimit(
+                    outboundToken,
+                    maxEncodedUTF8Bytes: maxEncodedUTF8Bytes
+                )
+            } catch {
+                // Mint swap already completed; retain all fresh proofs as spendable `.unspent` so no sats are lost.
+                for p in freshProofs {
+                    proofs.append(StoredCashuProof(
+                        mintURL: targetMint,
+                        unit: unit,
+                        proof: p,
+                        status: .unspent,
+                        dleqVerifiedOffline: true,
+                        addedAt: now(),
+                        sentTokenID: nil
+                    ))
+                }
+                persistToDisk()
+                throw error
+            }
+
             for p in outbound {
                 proofs.append(StoredCashuProof(
                     mintURL: targetMint,
@@ -635,11 +684,8 @@ final class CashuWalletStore: ObservableObject {
                     sentTokenID: nil
                 ))
             }
-            sendProofs = outbound
         }
 
-        let token = CashuToken(mintURL: targetMint, unit: unit, memo: memo, proofs: sendProofs)
-        let encoded = try CashuProtocol.encodeV4Token(token)
         recordTransaction(
             CashuWalletTransaction(
                 id: txID,
@@ -668,6 +714,35 @@ final class CashuWalletStore: ObservableObject {
             throw CashuWalletError.storageUnavailable
         }
         return encoded
+    }
+
+    private static func encodeTokenRespectingLimit(
+        _ token: CashuToken,
+        maxEncodedUTF8Bytes: Int?
+    ) throws -> String {
+        let fullEncoded = try CashuProtocol.encodeV4Token(token)
+        guard let maxBytes = maxEncodedUTF8Bytes, fullEncoded.utf8.count > maxBytes else {
+            return fullEncoded
+        }
+        // Strip optional NUT-12 DLEQ metadata so single-proof tokens fit inside
+        // BitChat's 255-byte private-message TLV frame.
+        let compactProofs = token.proofs.map {
+            CashuProof(id: $0.id, amount: $0.amount, secret: $0.secret, C: $0.C, dleq: nil)
+        }
+        let compactToken = CashuToken(
+            mintURL: token.mintURL,
+            unit: token.unit,
+            memo: token.memo,
+            proofs: compactProofs
+        )
+        let compactEncoded = try CashuProtocol.encodeV4Token(compactToken)
+        guard compactEncoded.utf8.count <= maxBytes else {
+            throw CashuWalletError.tokenExceedsMessageLimit(
+                bytes: compactEncoded.utf8.count,
+                limit: maxBytes
+            )
+        }
+        return compactEncoded
     }
 
     // MARK: - Sync Pending Offline Claims & Reclaim Unclaimed Sends

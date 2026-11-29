@@ -300,7 +300,10 @@ struct CashuWalletSheetView: View {
                     amount: amount,
                     unit: "sat",
                     memo: memo.isEmpty ? nil : memo,
-                    allowOnlineSplit: true
+                    allowOnlineSplit: true,
+                    maxEncodedUTF8Bytes: onSendTokenToActiveChat != nil
+                        ? PrivateMessagePacket.maxContentUTF8Bytes
+                        : nil
                 )
                 generatedToken = token
                 sendAmountInput = ""

@@ -539,13 +539,17 @@ final class CommandProcessor {
             guard available >= amount else {
                 return .error(message: CashuWalletError.insufficientBalance(available: available, requested: amount).localizedDescription)
             }
+            let maxWireBytes: Int? = (targetPeerID != nil && targetPeerID?.isGroup != true)
+                ? PrivateMessagePacket.maxContentUTF8Bytes
+                : nil
             Task { @MainActor in
                 do {
                     let encodedToken = try await wallet.prepareSendToken(
                         amount: amount,
                         unit: "sat",
                         memo: memo,
-                        allowOnlineSplit: true
+                        allowOnlineSplit: true,
+                        maxEncodedUTF8Bytes: maxWireBytes
                     )
                     if let targetPeerID {
                         contextProvider?.sendPrivateMessage(encodedToken, to: targetPeerID)
@@ -553,10 +557,11 @@ final class CommandProcessor {
                         contextProvider?.sendPublicMessage(encodedToken)
                     }
                 } catch {
-                    contextProvider?.addLocalPrivateSystemMessage(
-                        error.localizedDescription,
-                        to: targetPeerID ?? PeerID(str: "")
-                    )
+                    if let targetPeerID {
+                        contextProvider?.addLocalPrivateSystemMessage(error.localizedDescription, to: targetPeerID)
+                    } else {
+                        contextProvider?.addPublicSystemMessage(error.localizedDescription)
+                    }
                 }
             }
             return .success(message: String(
