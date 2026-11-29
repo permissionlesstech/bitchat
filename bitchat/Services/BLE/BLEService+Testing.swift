@@ -300,6 +300,14 @@ extension BLEService {
         )
     }
 
+    /// Typed payloads parked for `peerID` behind a handshake, with or
+    /// without a transfer ID (acks and receipts carry none).
+    func _test_pendingTypedPayloadCount(for peerID: PeerID) -> Int {
+        onEngine {
+            pendingNoiseSessionQueues.typedPayloadCount(for: peerID)
+        }
+    }
+
     func _test_privateMediaAdmissionEntryCount() -> Int {
         privateMediaTransferAdmissions.count
     }
