@@ -91,7 +91,12 @@ struct ContentComposerView: View {
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
                 .focused(isTextFieldFocused)
-                .autocorrectionDisabled(true)
+                .autocorrectionDisabled(
+                    Self.shouldDisableAutocorrection(
+                        for: messageText,
+                        isAutocompleting: conversationUIModel.showAutocomplete
+                    )
+                )
                 #if os(iOS)
                 .textInputAutocapitalization(.sentences)
                 #endif
@@ -158,6 +163,12 @@ struct ContentComposerView: View {
             draftModel.cancelAutocompleteDebounce()
             autocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
         }
+    }
+}
+
+extension ContentComposerView {
+    static func shouldDisableAutocorrection(for text: String, isAutocompleting: Bool) -> Bool {
+        isAutocompleting || text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
     }
 }
 
