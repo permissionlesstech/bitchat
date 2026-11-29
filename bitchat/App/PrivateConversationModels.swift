@@ -246,10 +246,7 @@ final class PrivateConversationModel {
     }
 
     func autoListenPolicyKey(for peerID: PeerID) -> String {
-        if peerID.isGroup {
-            return peerID.id
-        }
-        return chatViewModel.getFingerprint(for: peerID) ?? peerID.id
+        chatViewModel.canonicalMuteKey(for: peerID)
     }
 
     func autoListenPolicy(for peerID: PeerID) -> PTTAutoListenPolicy {

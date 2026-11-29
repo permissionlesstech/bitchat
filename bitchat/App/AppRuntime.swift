@@ -29,6 +29,12 @@ struct AppRuntimeDependencies {
     var torEnforced: () -> Bool
     var torIsAutoStartAllowed: () -> Bool
     var performMediaMaintenance: () -> Void
+    var registerNotificationCategories: () -> Void = { NotificationService.shared.registerCategories() }
+    var requestNotificationAuthorization: () -> Void = { NotificationService.shared.requestAuthorization() }
+    var shouldRequestNotificationsAtStart: () -> Bool = { !OnboardingState.shouldPresent() }
+    var clearDeliveredNotifications: (Set<String>) -> Void = {
+        NotificationService.shared.removeDeliveredNotifications(forThreadIdentifiers: $0)
+    }
     #if os(iOS)
     var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
     var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
@@ -224,6 +230,7 @@ final class AppRuntime: ObservableObject {
         }
         bindRuntimeObservers()
         dependencies.attachNotificationDelegate(self)
+        dependencies.registerNotificationCategories()
     }
 
     func start() {
@@ -235,6 +242,10 @@ final class AppRuntime: ObservableObject {
 
         started = true
         dependencies.attachNotificationDelegate(self)
+        dependencies.registerNotificationCategories()
+        if dependencies.shouldRequestNotificationsAtStart() {
+            dependencies.requestNotificationAuthorization()
+        }
         dependencies.configureVerification(chatViewModel.meshService)
         announceInitialTorStatusIfNeeded()
 
@@ -269,7 +280,10 @@ final class AppRuntime: ObservableObject {
            url.host?.lowercased() == "geohash" {
             let geohash = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
             if Geohash.isValidGeohash(geohash) {
+                appChromeModel.dismissWalkieTalkie()
+                chatViewModel.endPrivateChat()
                 locationChannelsModel.teleport(to: geohash)
+                dependencies.clearDeliveredNotifications([NotificationService.geohashThreadID(for: geohash)])
             }
         }
     }
@@ -383,12 +397,33 @@ final class AppRuntime: ObservableObject {
             return
         }
 
-        if identifier.hasPrefix("private-"), let peerID = PeerID(str: userInfo["peerID"] as? String) {
+        if (identifier.hasPrefix("private-") || identifier.hasPrefix("verify-")),
+           let peerID = PeerID(str: userInfo["peerID"] as? String) {
+            appChromeModel.dismissWalkieTalkie()
             chatViewModel.startPrivateChat(with: peerID)
+            clearDeliveredNotifications(forPrivatePeer: peerID)
+            return
+        }
+
+        if let target = userInfo["target"] as? String,
+           target == NotificationService.nearbyTargetValue {
+            appChromeModel.dismissWalkieTalkie()
+            chatViewModel.endPrivateChat()
+            locationChannelsModel.select(.mesh)
+            appChromeModel.requestRootTab(.nearby)
+            dependencies.clearDeliveredNotifications([
+                NotificationService.nearbyThreadID,
+                NotificationService.meshMentionsThreadID
+            ])
+            return
         }
 
         if let deepLink = userInfo["deeplink"] as? String, let url = URL(string: deepLink) {
-            openExternalURL(url)
+            if url.scheme?.lowercased() == "bitchat" {
+                handleOpenURL(url)
+            } else {
+                openExternalURL(url)
+            }
         }
     }
 
@@ -397,21 +432,77 @@ final class AppRuntime: ObservableObject {
         userInfo: [AnyHashable: Any]
     ) async -> UNNotificationPresentationOptions {
         if identifier.hasPrefix("private-"), let peerID = PeerID(str: userInfo["peerID"] as? String) {
-            if conversations.selectedPrivatePeerID == peerID {
+            if isActivelyViewingPrivatePeer(peerID) {
+                return []
+            }
+            return [.banner, .sound]
+        }
+
+        if identifier == "network-available" {
+            return publicChatModel.isViewingNearbyMesh ? [] : [.banner, .sound]
+        }
+
+        if identifier.hasPrefix("mention-") {
+            if let target = userInfo["target"] as? String,
+               target == NotificationService.nearbyTargetValue {
+                return publicChatModel.isViewingNearbyMesh ? [] : [.banner, .sound]
+            }
+            if let geohash = geohashFromDeepLink(userInfo["deeplink"] as? String),
+               isActivelyViewingGeohashChat(geohash) {
                 return []
             }
             return [.banner, .sound]
         }
 
         if identifier.hasPrefix("geo-activity-"),
-           let deepLink = userInfo["deeplink"] as? String,
-           let geohash = deepLink.components(separatedBy: "/").last,
-           case .location(let channel) = locationChannelsModel.selectedChannel,
-           channel.geohash == geohash {
+           let geohash = geohashFromDeepLink(userInfo["deeplink"] as? String),
+           isActivelyViewingGeohashChat(geohash) {
             return []
         }
 
         return [.banner, .sound]
+    }
+
+    private func isActivelyViewingPrivatePeer(_ peerID: PeerID) -> Bool {
+        guard let selected = conversations.selectedPrivatePeerID else { return false }
+        if selected == peerID { return true }
+        if !peerID.isGroup, !selected.isGroup {
+            return chatViewModel.canonicalMuteKey(for: selected) == chatViewModel.canonicalMuteKey(for: peerID)
+        }
+        return false
+    }
+
+    private func isActivelyViewingGeohashChat(_ geohash: String) -> Bool {
+        guard conversations.selectedPrivatePeerID == nil,
+              !appChromeModel.isViewingPlaceFeed,
+              case .location(let channel) = locationChannelsModel.selectedChannel else {
+            return false
+        }
+        return channel.geohash.lowercased() == geohash.lowercased()
+    }
+
+    private func geohashFromDeepLink(_ deepLink: String?) -> String? {
+        guard let deepLink,
+              let url = URL(string: deepLink),
+              url.scheme?.lowercased() == "bitchat",
+              url.host?.lowercased() == "geohash" else {
+            return nil
+        }
+        let gh = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        return gh.isEmpty ? nil : gh
+    }
+
+    private func clearDeliveredNotifications(forPrivatePeer peerID: PeerID) {
+        var threads: Set<String> = [
+            NotificationService.directThreadID(for: peerID.id),
+            NotificationService.verificationThreadID(for: peerID)
+        ]
+        if peerID.isGroup {
+            threads.insert(NotificationService.groupThreadID(for: peerID))
+        } else {
+            threads.insert(NotificationService.directThreadID(for: chatViewModel.canonicalMuteKey(for: peerID)))
+        }
+        dependencies.clearDeliveredNotifications(threads)
     }
 }
 
@@ -480,6 +571,26 @@ private extension AppRuntime {
                 guard self?.chatViewModel.networkActivationAllowed == true
                 else { return }
                 self?.chatViewModel.handleTorPreferenceChanged()
+            }
+            .store(in: &cancellables)
+
+        conversations.$selectedPrivatePeerID
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] peerID in
+                guard let self, let peerID else { return }
+                self.clearDeliveredNotifications(forPrivatePeer: peerID)
+            }
+            .store(in: &cancellables)
+
+        locationChannelsModel.selectedChannelPublisher
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] channel in
+                guard let self, case .location(let geoChannel) = channel else { return }
+                self.dependencies.clearDeliveredNotifications([
+                    NotificationService.geohashThreadID(for: geoChannel.geohash)
+                ])
             }
             .store(in: &cancellables)
 

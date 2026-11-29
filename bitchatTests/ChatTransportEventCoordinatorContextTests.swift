@@ -79,8 +79,12 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
         handledPrivateMessages.append(message)
     }
 
-    func handlePublicMessage(_ message: BitchatMessage) {
+    var rejectPublicMessages = false
+
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool {
         handledPublicMessages.append(message)
+        return !rejectPublicMessages
     }
 
     func checkForMentions(_ message: BitchatMessage) {
@@ -267,12 +271,7 @@ struct ChatTransportEventCoordinatorContextTests {
             "pm-missing-sender"
         ])
         #expect(context.handledPublicMessages.map(\.id) == ["pub"])
-        #expect(context.mentionCheckedMessageIDs == [
-            stableMediaID,
-            "legacy-media",
-            "pm-missing-sender",
-            "pub"
-        ])
+        #expect(context.mentionCheckedMessageIDs == ["pub"])
         #expect(context.hapticMessageIDs == [
             stableMediaID,
             "legacy-media",
@@ -325,6 +324,19 @@ struct ChatTransportEventCoordinatorContextTests {
         #expect(message.content == "hi @me")
         #expect(message.mentions == ["me"])
         #expect(message.senderPeerID == peerID)
+        #expect(context.hapticMessageIDs == ["m1"])
+
+        // Rejected public messages (blocked/duplicate/rate-limited) must not
+        // trigger mention notifications or haptics.
+        context.rejectPublicMessages = true
+        coordinator.didReceivePublicMessageSynchronously(
+            from: peerID,
+            nickname: "alice",
+            content: "spam @me",
+            timestamp: Date(),
+            messageID: "m2"
+        )
+        #expect(context.mentionCheckedMessageIDs == ["m1"])
         #expect(context.hapticMessageIDs == ["m1"])
     }
 

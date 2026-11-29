@@ -1649,9 +1649,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         sendMessage(content)
     }
 
-    /// Handle incoming public message
+    /// Handle incoming public message. Returns `true` when the message was
+    /// accepted into the timeline (not blocked, duplicate, rate-limited, or
+    /// absorbed into an existing live-voice burst).
     @MainActor
-    func handlePublicMessage(_ message: BitchatMessage) {
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool {
         // Bridge hints are unauthenticated and may never suppress a genuine
         // BLE sender. Once the radio packet has passed BLE signature checks,
         // replace any earlier bridge alias before this row is enqueued.
@@ -1662,8 +1665,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         }
         // A finalized voice note whose burst already streamed in live swaps
         // into the existing bubble instead of appearing twice.
-        if liveVoiceCoordinator.absorbFinalizedVoiceNote(message) { return }
-        publicConversationCoordinator.handlePublicMessage(message)
+        if liveVoiceCoordinator.absorbFinalizedVoiceNote(message) { return false }
+        return publicConversationCoordinator.handlePublicMessage(message)
     }
 
     /// Check for mentions and send notifications

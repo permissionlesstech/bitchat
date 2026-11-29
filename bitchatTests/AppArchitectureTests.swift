@@ -1671,4 +1671,160 @@ struct AppArchitectureTests {
         #expect(resetCount == 1)
     }
     #endif
+
+    @Test("AppRuntime routes notification taps, suppresses active foreground views, defers auth during onboarding, and clears threads on read")
+    @MainActor
+    func appRuntimeNotificationRoutingSuppressionAndClearing() async {
+        let locationManager = makeArchitectureLocationManager()
+        var registerCategoriesCount = 0
+        var requestAuthCount = 0
+        var shouldRequestAtStart = false
+        var clearedThreadBatches: [Set<String>] = []
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            registerNotificationCategories: { registerCategoriesCount += 1 },
+            requestNotificationAuthorization: { requestAuthCount += 1 },
+            shouldRequestNotificationsAtStart: { shouldRequestAtStart },
+            clearDeliveredNotifications: { clearedThreadBatches.append($0) }
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+
+        // Categories register early at init; authorization is deferred while onboarding is pending.
+        #expect(registerCategoriesCount == 1)
+        runtime.start()
+        #expect(requestAuthCount == 0)
+
+        // Tap a DM notification -> opens DM, dismisses walkie-talkie token, clears DM thread.
+        let noiseKey = Data(repeating: 0x42, count: 32)
+        let stablePeer = PeerID(hexData: noiseKey)
+        let initialDismissToken = runtime.appChromeModel.dismissWalkieTalkieToken
+        runtime.handleNotificationResponse(
+            identifier: "private-1",
+            userInfo: ["peerID": stablePeer.id]
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == stablePeer)
+        #expect(runtime.appChromeModel.dismissWalkieTalkieToken == initialDismissToken + 1)
+        #expect(clearedThreadBatches.contains { $0.contains(NotificationService.directThreadID(for: stablePeer.id)) })
+
+        // Foreground DM suppression suppresses when actively viewing that peer.
+        let dmOptsWhileViewing = await runtime.presentationOptions(
+            forNotificationIdentifier: "private-2",
+            userInfo: ["peerID": stablePeer.id]
+        )
+        #expect(dmOptsWhileViewing.isEmpty)
+
+        // Offline 64-hex Noise-key mute key resolves to the SHA-256 fingerprint even when absent from UnifiedPeerService.
+        let fingerprint = noiseKey.sha256Fingerprint()
+        #expect(runtime.chatViewModel.canonicalMuteKey(for: stablePeer) == fingerprint)
+
+        // Tapping a geohash notification handles the internal deeplink in-process,
+        // dismisses the open DM, teleports to the geohash, and clears its delivered alerts.
+        runtime.handleNotificationResponse(
+            identifier: "geo-activity-u4pru-1",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == nil)
+        await waitUntil {
+            if case .location(let channel) = runtime.locationChannelsModel.selectedChannel {
+                return channel.geohash == "u4pru"
+            }
+            return false
+        }
+        if case .location(let channel) = runtime.locationChannelsModel.selectedChannel {
+            #expect(channel.geohash == "u4pru")
+        } else {
+            Issue.record("Expected geohash notification tap to select location channel u4pru")
+        }
+        #expect(clearedThreadBatches.contains { $0.contains(NotificationService.geohashThreadID(for: "u4pru")) })
+
+        // Foreground geohash suppression: suppressed on chat, NOT suppressed while viewing Place Feed.
+        runtime.appChromeModel.isViewingPlaceFeed = false
+        let geoChatOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "geo-activity-u4pru-2",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(geoChatOpts.isEmpty)
+
+        let geoMentionOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "mention-geo-1",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(geoMentionOpts.isEmpty)
+
+        runtime.appChromeModel.isViewingPlaceFeed = true
+        let geoFeedOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "geo-activity-u4pru-3",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(geoFeedOpts == [.banner, .sound])
+        runtime.appChromeModel.isViewingPlaceFeed = false
+
+        // Tapping Nearby or a mesh mention routes to the Nearby tab and clears nearby/mention threads.
+        runtime.handleNotificationResponse(
+            identifier: "network-available",
+            userInfo: ["target": NotificationService.nearbyTargetValue]
+        )
+        #expect(runtime.appChromeModel.requestedRootTab == .nearby)
+        await waitUntil { runtime.locationChannelsModel.selectedChannel == .mesh }
+        #expect(runtime.locationChannelsModel.selectedChannel == .mesh)
+        #expect(clearedThreadBatches.contains {
+            $0.contains(NotificationService.nearbyThreadID) && $0.contains(NotificationService.meshMentionsThreadID)
+        })
+
+        // Foreground Nearby & Mesh Mention suppression while viewing Nearby.
+        runtime.publicChatModel.setViewingNearbyMesh(true)
+        let nearbyOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "network-available",
+            userInfo: ["target": NotificationService.nearbyTargetValue]
+        )
+        #expect(nearbyOpts.isEmpty)
+        let meshMentionOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "mention-mesh-1",
+            userInfo: ["target": NotificationService.nearbyTargetValue]
+        )
+        #expect(meshMentionOpts.isEmpty)
+
+        runtime.publicChatModel.setViewingNearbyMesh(false)
+        let nearbyOptsAway = await runtime.presentationOptions(
+            forNotificationIdentifier: "network-available",
+            userInfo: ["target": NotificationService.nearbyTargetValue]
+        )
+        #expect(nearbyOptsAway == [.banner, .sound])
+
+        // Tapping a verification notification opens the peer's chat.
+        runtime.handleNotificationResponse(
+            identifier: "verify-success-1",
+            userInfo: ["peerID": stablePeer.id]
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == stablePeer)
+
+        // Returning users (onboarding already done) request authorization on start().
+        shouldRequestAtStart = true
+        let returningRuntime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        returningRuntime.start()
+        #expect(requestAuthCount == 1)
+    }
 }

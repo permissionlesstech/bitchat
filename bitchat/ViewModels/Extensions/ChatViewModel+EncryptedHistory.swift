@@ -70,6 +70,13 @@ extension ChatViewModel {
         }
     }
 
+    func canonicalMuteKey(for peerID: PeerID) -> String {
+        if peerID.isGroup {
+            return peerID.id
+        }
+        return getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint() ?? peerID.id
+    }
+
     func isConversationMuted(for peerID: PeerID) -> Bool {
         let muted = InboxMutedChats.mutedKeys()
         guard !muted.isEmpty else { return false }
@@ -77,7 +84,7 @@ extension ChatViewModel {
             return true
         }
         if !peerID.isGroup,
-           let fingerprint = getFingerprint(for: peerID),
+           let fingerprint = getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint(),
            muted.contains(fingerprint) {
             return true
         }

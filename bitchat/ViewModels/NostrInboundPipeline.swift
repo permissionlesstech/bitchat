@@ -41,7 +41,8 @@ protocol NostrInboundPipelineContext: AnyObject {
     func recordGeoParticipant(pubkeyHex: String, seenAt: Date) -> Bool
 
     // MARK: Inbound public messages
-    func handlePublicMessage(_ message: BitchatMessage)
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool
     func checkForMentions(_ message: BitchatMessage)
     func sendHapticFeedback(for message: BitchatMessage)
     func parseMentions(from content: String) -> [String]
@@ -289,9 +290,10 @@ final class NostrInboundPipeline {
             mentions: mentions.isEmpty ? nil : mentions
         )
 
-        context.handlePublicMessage(message)
-        context.checkForMentions(message)
-        context.sendHapticFeedback(for: message)
+        if context.handlePublicMessage(message), !isHistoryReplay {
+            context.checkForMentions(message)
+            context.sendHapticFeedback(for: message)
+        }
     }
 
     @MainActor

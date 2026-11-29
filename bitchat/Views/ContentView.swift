@@ -470,6 +470,21 @@ struct ContentView: View {
                 appChromeModel.isAppInfoPresented = false
             }
         }
+        .onChange(of: appChromeModel.requestedRootTab) { _, tab in
+            guard let target = appChromeModel.consumeRequestedRootTab() else { return }
+            selectedTab = target
+        }
+        .onChange(of: appChromeModel.dismissWalkieTalkieToken) { _, _ in
+            if showWalkieTalkieSheet {
+                showWalkieTalkieSheet = false
+            }
+        }
+        .onChange(of: activePlaceMode) { _, mode in
+            appChromeModel.isViewingPlaceFeed = (activePlaceChannel != nil && mode == .feed)
+        }
+        .onChange(of: activePlaceChannel) { _, channel in
+            appChromeModel.isViewingPlaceFeed = (channel != nil && activePlaceMode == .feed)
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
                 // Always save, including empty — clearing the composer must
@@ -527,6 +542,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showOnboardingSheet, onDismiss: {
             OnboardingState.markCompleted()
+            NotificationService.shared.requestAuthorization()
         }) {
             OnboardingSheetView { openAddFriend in
                 if openAddFriend {

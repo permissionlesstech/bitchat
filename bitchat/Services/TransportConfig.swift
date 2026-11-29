@@ -216,9 +216,13 @@ enum TransportConfig {
     // Live (channel sheet open) distance threshold for meaningful updates
     static let locationDistanceFilterLiveMeters: Double = 10.0
 
-    // Notifications (geohash)
+    // Notifications
     static let uiGeoNotifyCooldownSeconds: TimeInterval = 60.0
     static let uiGeoNotifySnippetMaxLen: Int = 80
+    /// Inbound DM/group messages older than this threshold (e.g. Nostr reconnect
+    /// replay or store-and-forward courier arrivals) coalesce into one updatable
+    /// notification per conversation instead of stacking separate alerts.
+    static let notificationCatchUpThresholdSeconds: TimeInterval = 30.0
 
     // Nostr geohash
     static let nostrGeohashInitialLookbackSeconds: TimeInterval = 3600

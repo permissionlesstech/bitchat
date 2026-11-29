@@ -146,8 +146,6 @@ final class GeoPresenceTracker {
 
         #if os(iOS)
         guard UIApplication.shared.applicationState == .active else { return }
-        #elseif os(macOS)
-        guard NSApplication.shared.isActive else { return }
         #endif
 
         cooldownPerGeohash(gh, content: content, event: event)
@@ -174,10 +172,11 @@ final class GeoPresenceTracker {
         if now.timeIntervalSince(last) < TransportConfig.uiGeoNotifyCooldownSeconds { return }
 
         let preview: String = {
+            let formatted = MessageInteractionCodec.formattedPreview(for: content)
             let maxLen = TransportConfig.uiGeoNotifySnippetMaxLen
-            if content.count <= maxLen { return content }
-            let idx = content.index(content.startIndex, offsetBy: maxLen)
-            return String(content[..<idx]) + "…"
+            if formatted.count <= maxLen { return formatted }
+            let idx = formatted.index(formatted.startIndex, offsetBy: maxLen)
+            return String(formatted[..<idx]) + "…"
         }()
 
         Task { @MainActor [weak context] in

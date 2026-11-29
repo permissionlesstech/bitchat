@@ -29,6 +29,13 @@ final class AppChromeModel {
     /// that did not commit must be visible, not just logged — the person who
     /// triggered it needs to know data may remain on the device.
     private(set) var panicWipeBlocked = false
+    /// One-shot tab switch requested by notification tap routing (consumed by ContentView).
+    var requestedRootTab: AppRootTab?
+    /// Monotonic token incremented when notification routing needs to dismiss
+    /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
+    private(set) var dismissWalkieTalkieToken: UInt = 0
+    /// True while the user is viewing a Place's Board/Feed tab instead of its Chat timeline.
+    var isViewingPlaceFeed = false
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let onPanicWipe: () -> Void
@@ -101,6 +108,19 @@ final class AppChromeModel {
     func presentNotices(geoTab: Bool = false) {
         noticesSheetPrefersGeoTab = geoTab
         isNoticesSheetPresented = true
+    }
+
+    func requestRootTab(_ tab: AppRootTab) {
+        requestedRootTab = tab
+    }
+
+    func consumeRequestedRootTab() -> AppRootTab? {
+        defer { requestedRootTab = nil }
+        return requestedRootTab
+    }
+
+    func dismissWalkieTalkie() {
+        dismissWalkieTalkieToken &+= 1
     }
 
     /// Builds the mesh topology map model from the transport's gossiped

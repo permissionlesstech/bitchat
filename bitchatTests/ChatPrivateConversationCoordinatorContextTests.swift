@@ -264,8 +264,16 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         peerFavoritedUsUpdates.append((noiseKey, favorited, nickname, nostrPublicKey))
     }
 
+    private(set) var privateMessageCatchUpFlags: [Bool] = []
+
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {
         privateMessageNotifications.append((senderName, message, peerID))
+        privateMessageCatchUpFlags.append(false)
+    }
+
+    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
+        privateMessageNotifications.append((senderName, message, peerID))
+        privateMessageCatchUpFlags.append(isCatchUp)
     }
 
     // System messages
@@ -1921,5 +1929,38 @@ struct ChatPrivateConversationCoordinatorContextTests {
         reloaded.wipe()
         #expect(reloaded.routes.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    @Test @MainActor
+    func privateMessage_reactionToggleOffSuppressesNotificationAndOldNostrMarksCatchUp() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let peerID = PeerID(str: "1122334455667788")
+        context.selectedPrivateChatPeer = nil
+
+        // First reaction notifies; toggling it off does not.
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(id: "react-1", sender: "bob", content: "[react:abcd1234:👍]", senderPeerID: peerID)
+        )
+        #expect(context.privateMessageNotifications.count == 1)
+
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(id: "react-2", sender: "bob", content: "[react:abcd1234:👍]", senderPeerID: peerID)
+        )
+        #expect(context.privateMessageNotifications.count == 1)
+
+        // Old Nostr DM (>30s) marks isCatchUp = true so reconnect bursts coalesce.
+        let senderPubkey = String(repeating: "ab", count: 32)
+        let convKey = PeerID(nostr_: senderPubkey)
+        let payloadData = PrivateMessagePacket(messageID: "nostr-old-1", content: "earlier note").encode()!
+        coordinator.handlePrivateMessage(
+            NoisePayload(type: .privateMessage, data: payloadData),
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date().addingTimeInterval(-120)
+        )
+        #expect(context.privateMessageNotifications.count == 2)
+        #expect(context.privateMessageCatchUpFlags.last == true)
     }
 }

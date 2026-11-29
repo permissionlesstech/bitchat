@@ -140,9 +140,14 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String, nostrPublicKey: String?)
     /// Posts the incoming-private-message local notification.
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID)
+    /// Catch-up aware private-message notification (coalesces older reconnect/courier arrivals).
+    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool)
 }
 
 extension ChatPrivateConversationContext {
+    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
+        notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
+    }
     var sendReadReceiptsEnabled: Bool { true }
     var isNostrRelayConnected: Bool { true }
     var usesConfirmedNostrPrivateSend: Bool { false }
@@ -357,8 +362,19 @@ extension ChatViewModel: ChatPrivateConversationContext {
     }
 
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {
+        notifyPrivateMessage(from: senderName, message: message, peerID: peerID, isCatchUp: false)
+    }
+
+    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
         guard !isConversationMuted(for: peerID) else { return }
-        NotificationService.shared.sendPrivateMessageNotification(from: senderName, message: message, peerID: peerID)
+        let threadKey = canonicalMuteKey(for: peerID)
+        NotificationService.shared.sendPrivateMessageNotification(
+            from: senderName,
+            message: message,
+            peerID: peerID,
+            threadKey: threadKey,
+            isCatchUp: isCatchUp
+        )
     }
 
     /// Deliberately no `senderPeerID`: geohash envelopes (and the acks for
