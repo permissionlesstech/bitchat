@@ -204,16 +204,43 @@ final class NetworkReachabilityGateTests: XCTestCase {
         XCTAssertTrue(recovered)
     }
 
+    func test_torDefaultsOnAndDisablingRequiresEverydayMode() {
+        let ctx = makeService(permission: .authorized, reachable: true, seedTorPreference: nil)
+        ctx.service.start()
+
+        // Fresh install in Everyday Mode defaults Tor ON.
+        XCTAssertTrue(ctx.service.userTorEnabled)
+        XCTAssertEqual(ctx.torController.startIfNeededCallCount, 1)
+
+        // Explicitly disabling Tor in Everyday Mode shuts Tor down.
+        ctx.service.setUserTorEnabled(false)
+        XCTAssertFalse(ctx.service.userTorEnabled)
+        XCTAssertEqual(ctx.torController.shutdownCompletelyCallCount, 1)
+
+        // Switching to Stealth Mode re-enforces Tor ON and blocks disabling it.
+        PrivacyModeSettings.applyMode(.stealth, in: ctx.storage, networkActivation: ctx.service)
+        XCTAssertTrue(ctx.service.userTorEnabled)
+        ctx.service.setUserTorEnabled(false)
+        XCTAssertTrue(ctx.service.userTorEnabled)
+
+        // Switching back to Everyday Mode never silently turns Tor off.
+        PrivacyModeSettings.applyMode(.everyday, in: ctx.storage, networkActivation: ctx.service)
+        XCTAssertTrue(ctx.service.userTorEnabled)
+    }
+
     // MARK: - Harness
 
     private func makeService(
         permission: LocationChannelManager.PermissionState,
-        reachable: Bool
+        reachable: Bool,
+        seedTorPreference: Bool? = true
     ) -> Context {
         let suiteName = "NetworkReachabilityGateTests-\(UUID().uuidString)"
         let storage = UserDefaults(suiteName: suiteName)!
         storage.removePersistentDomain(forName: suiteName)
-        storage.set(true, forKey: NetworkActivationService.torPreferenceKey)
+        if let seedTorPreference {
+            storage.set(seedTorPreference, forKey: NetworkActivationService.torPreferenceKey)
+        }
 
         let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(permission)
         let favoritesSubject = CurrentValueSubject<Set<Data>, Never>([])
@@ -235,6 +262,7 @@ final class NetworkReachabilityGateTests: XCTestCase {
         )
         return Context(
             service: service,
+            storage: storage,
             reachability: reachability,
             torController: torController,
             relayController: relayController
@@ -257,6 +285,7 @@ final class NetworkReachabilityGateTests: XCTestCase {
 @MainActor
 private struct Context {
     let service: NetworkActivationService
+    let storage: UserDefaults
     let reachability: ControllableReachabilityMonitor
     let torController: GateMockTorController
     let relayController: GateMockRelayController

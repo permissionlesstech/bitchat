@@ -51,6 +51,10 @@ final class BLEConnectionScheduler<Peripheral> {
     // a brief rediscovery ignore — not the timeout backoff/cooldown treatment
     // reserved for peers that never answered a connect attempt.
     private var recentDisconnects: [String: Date] = [:]
+    // Peripheral UUIDs explicitly retired because another live link is already
+    // bound to the same logical peer; suppressed from scan/queue reconnects
+    // until expiry so CoreBluetooth doesn't immediately reconnect 100ms later.
+    private var redundantLinkCooldownUntil: [String: Date] = [:]
     private var lastIsolatedAt: Date?
 
     private let initialDynamicRSSIThreshold: Int
@@ -85,6 +89,11 @@ final class BLEConnectionScheduler<Peripheral> {
         now: Date
     ) -> BLEDiscoveryDecision {
         guard candidate.isConnectable else { return .ignore }
+
+        if let cooldownUntil = redundantLinkCooldownUntil[candidate.peripheralID],
+           now < cooldownUntil {
+            return .ignore
+        }
 
         if candidate.rssi <= dynamicRSSIThreshold {
             enqueue(candidate)
@@ -171,6 +180,11 @@ final class BLEConnectionScheduler<Peripheral> {
             index += 1
             guard candidate.isConnectable else { continue }
 
+            if let cooldownUntil = redundantLinkCooldownUntil[candidate.peripheralID],
+               now < cooldownUntil {
+                continue
+            }
+
             if let delay = weakLinkRetryDelay(for: candidate, now: now) {
                 candidates.removeFirst(index)
                 enqueue(candidate)
@@ -203,6 +217,16 @@ final class BLEConnectionScheduler<Peripheral> {
         failureCounts[peripheralID] = 0
         recentConnectTimeouts.removeValue(forKey: peripheralID)
         recentDisconnects.removeValue(forKey: peripheralID)
+        redundantLinkCooldownUntil.removeValue(forKey: peripheralID)
+    }
+
+    func recordRedundantLinkRetirement(
+        peripheralID: String,
+        cooldown: TimeInterval = TransportConfig.bleRedundantLinkCooldownSeconds,
+        at now: Date
+    ) {
+        candidates.removeAll { $0.peripheralID == peripheralID }
+        redundantLinkCooldownUntil[peripheralID] = now.addingTimeInterval(cooldown)
     }
 
     func recordConnectionFailure(peripheralID: String) {
@@ -221,6 +245,7 @@ final class BLEConnectionScheduler<Peripheral> {
     func pruneConnectionTimeouts(before cutoff: Date) {
         recentConnectTimeouts = recentConnectTimeouts.filter { $0.value >= cutoff }
         recentDisconnects = recentDisconnects.filter { $0.value >= cutoff }
+        redundantLinkCooldownUntil = redundantLinkCooldownUntil.filter { $0.value > Date() }
     }
 
     func reset() {
@@ -229,6 +254,7 @@ final class BLEConnectionScheduler<Peripheral> {
         failureCounts.removeAll()
         recentConnectTimeouts.removeAll()
         recentDisconnects.removeAll()
+        redundantLinkCooldownUntil.removeAll()
         lastIsolatedAt = nil
         dynamicRSSIThreshold = initialDynamicRSSIThreshold
     }
@@ -240,6 +266,9 @@ final class BLEConnectionScheduler<Peripheral> {
         now: Date
     ) -> Int {
         if connectedCount == 0 {
+            // If every live peer link is gone, lift redundant-link suppression
+            // immediately so we can reconnect on whichever UUID answers first.
+            redundantLinkCooldownUntil.removeAll()
             if lastIsolatedAt == nil { lastIsolatedAt = now }
             let isolatedAt = lastIsolatedAt ?? now
             let elapsed = now.timeIntervalSince(isolatedAt)

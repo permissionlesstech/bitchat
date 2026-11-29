@@ -7,6 +7,7 @@
 //
 
 import BitFoundation
+import Combine
 import CryptoKit
 import Foundation
 import Testing
@@ -403,5 +404,101 @@ struct BoardStoreTests {
         let genuineTombstone = try makeTombstone(for: entry.post, author: author, deletedAt: baseMs + 1000)
         #expect(store.ingest(genuineTombstone.wire, packet: genuineTombstone.packet) == .accepted)
         #expect(store.posts(forGeohash: "9q8yy").isEmpty)
+    }
+
+    @Test func attackerOrphanEvictionDoesNotDeleteGenuineAuthorTombstone() throws {
+        let clock = MutableClock(now: baseDate)
+        let store = makeStore(clock: clock)
+        let author = Curve25519.Signing.PrivateKey()
+        let attacker = Curve25519.Signing.PrivateKey()
+
+        // Alice posts and deletes her post, leaving a matched (non-orphan) tombstone.
+        let entry = try makePost(author: author, createdAt: baseMs)
+        #expect(store.ingest(entry.wire, packet: entry.packet) == .accepted)
+        let genuineTombstone = try makeTombstone(for: entry.post, author: author, deletedAt: baseMs + 1000)
+        #expect(store.ingest(genuineTombstone.wire, packet: genuineTombstone.packet) == .accepted)
+        #expect(store.posts(forGeohash: "9q8yy").isEmpty)
+
+        // Attacker plants an orphan tombstone for Alice's postID under attacker's key,
+        // then fills their own orphan quota to force eviction of that orphan.
+        let attackerOrphan = try makeTombstone(for: entry.post, author: attacker, deletedAt: baseMs + 2000)
+        #expect(store.ingest(attackerOrphan.wire, packet: attackerOrphan.packet) == .accepted)
+        for index in 0..<BoardStore.Limits.maxOrphanTombstonesPerAuthor {
+            let dummy = try makePost(author: attacker, createdAt: baseMs + 3000 + UInt64(index))
+            let dummyTombstone = try makeTombstone(for: dummy.post, author: attacker, deletedAt: baseMs + 4000 + UInt64(index))
+            #expect(store.ingest(dummyTombstone.wire, packet: dummyTombstone.packet) == .accepted)
+        }
+
+        // Alice's genuine tombstone MUST still be intact so replaying her post is rejected.
+        #expect(store.ingest(entry.wire, packet: entry.packet) == .rejected)
+        #expect(store.posts(forGeohash: "9q8yy").isEmpty)
+    }
+
+    @Test @MainActor func immediatelyEvictedPostDoesNotFirePostArrivals() async throws {
+        let clock = MutableClock(now: baseDate)
+        let store = makeStore(clock: clock)
+        let author = Curve25519.Signing.PrivateKey()
+
+        var arrivedIDs: [Data] = []
+        let cancellable = store.postArrivals.sink { post in
+            arrivedIDs.append(post.postID)
+        }
+        defer { cancellable.cancel() }
+
+        // Fill author's cap with newer posts.
+        for index in 0..<BoardStore.Limits.maxPostsPerAuthor {
+            let entry = try makePost(author: author, createdAt: baseMs + 10_000 + UInt64(index) * 1000)
+            #expect(store.ingest(entry.wire, packet: entry.packet) == .accepted)
+        }
+
+        // Ingest an older post from the same author: accepted for relay, but immediately evicted locally.
+        let older = try makePost(author: author, createdAt: baseMs)
+        #expect(store.ingest(older.wire, packet: older.packet) == .accepted)
+        #expect(!store.posts(forGeohash: "9q8yy").contains { $0.postID == older.post.postID })
+
+        await drainMainQueueTwice()
+        #expect(!arrivedIDs.contains(older.post.postID))
+        #expect(arrivedIDs.count == BoardStore.Limits.maxPostsPerAuthor)
+    }
+
+    @Test @MainActor func pruneExpiredUpdatesSnapshotForIdleStore() async throws {
+        let clock = MutableClock(now: baseDate)
+        let store = makeStore(clock: clock)
+        let author = Curve25519.Signing.PrivateKey()
+
+        let entry = try makePost(author: author, createdAt: baseMs, lifetimeMs: 60 * 60 * 1000)
+        #expect(store.ingest(entry.wire, packet: entry.packet) == .accepted)
+        await drainMainQueueTwice()
+        #expect(store.postsSnapshot.count == 1)
+
+        clock.now = baseDate.addingTimeInterval(2 * 60 * 60)
+        store.pruneExpired()
+        await drainMainQueueTwice()
+        #expect(store.postsSnapshot.isEmpty)
+    }
+
+    @MainActor
+    private func drainMainQueueTwice() async {
+        for _ in 0..<2 {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    @Test func orphanTombstoneWithMaxDeletedAtDoesNotOverflow() throws {
+        let clock = MutableClock(now: baseDate)
+        let store = makeStore(clock: clock)
+        let author = Curve25519.Signing.PrivateKey()
+        let entry = try makePost(author: author, createdAt: baseMs)
+
+        let tombstone = try makeTombstone(for: entry.post, author: author, deletedAt: UInt64.max)
+        #expect(store.ingest(tombstone.wire, packet: tombstone.packet) == .accepted)
+        #expect(store.syncCandidates().count == 1)
+
+        clock.now = baseDate.addingTimeInterval(8 * 24 * 60 * 60)
+        #expect(store.syncCandidates().isEmpty)
     }
 }

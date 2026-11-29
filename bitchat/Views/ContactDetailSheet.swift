@@ -20,11 +20,11 @@ import AppKit
 #endif
 
 struct ContactDetailSheet: View {
-    @EnvironmentObject private var verificationModel: VerificationModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var privateInboxModel: PrivateInboxModel
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(VerificationModel.self) private var verificationModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(PrivateInboxModel.self) private var privateInboxModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
@@ -86,8 +86,9 @@ struct ContactDetailSheet: View {
                         activeTimer: activeTimer
                     )
 
-                    if !sharedImageURLs.isEmpty {
-                        sharedMediaCard(urls: sharedImageURLs)
+                    let sharedURLs = sharedImageURLs
+                    if !sharedURLs.isEmpty {
+                        sharedMediaCard(urls: sharedURLs)
                     }
 
                     if !sharedGroups.isEmpty {
@@ -114,7 +115,7 @@ struct ContactDetailSheet: View {
                 didLoadAlias = true
             }
         }
-        .onChange(of: fpState.theirFingerprint) { _ in
+        .onChange(of: fpState.theirFingerprint) {
             if !didLoadAlias {
                 let updated = verificationModel.fingerprintPresentation(for: peerID)
                 if updated.canEditLocalAlias {
@@ -128,7 +129,7 @@ struct ContactDetailSheet: View {
         }
         .sheet(isPresented: $showQRVerifySheet) {
             VerificationSheetView(isPresented: $showQRVerifySheet)
-                .environmentObject(verificationModel)
+                .environment(verificationModel)
         }
         .confirmationDialog(
             String(localized: "content.clear.confirm_title", defaultValue: "Clear This Chat?", comment: "Confirmation title before clearing DM history"),
@@ -274,34 +275,6 @@ struct ContactDetailSheet: View {
                     .labelsHidden()
                 }
                 .padding(.vertical, 4)
-
-                if headerState?.supportsFavoriteToggle == true {
-                    Divider().background(palette.divider).padding(.vertical, 8)
-
-                    Button {
-                        privateConversationModel.toggleFavoriteForSelectedConversation()
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: headerState?.isFavorite == true ? "star.fill" : "star")
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundColor(headerState?.isFavorite == true ? .yellow : palette.secondary)
-                                .frame(width: 22)
-
-                            Text(
-                                headerState?.isFavorite == true
-                                    ? String(localized: "content.accessibility.remove_favorite", defaultValue: "Remove from Favorites", comment: "Button to unfavorite a peer")
-                                    : String(localized: "content.accessibility.add_favorite", defaultValue: "Add to Favorites", comment: "Button to favorite a peer")
-                            )
-                            .bitchatFont(size: 14, weight: .medium)
-                            .foregroundColor(palette.primary)
-
-                            Spacer()
-                        }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
 
                 Divider().background(palette.divider).padding(.vertical, 8)
 
@@ -559,7 +532,9 @@ struct ContactDetailSheet: View {
                                 verificationModel.verifyFingerprint(for: peerID)
                             }
                         } label: {
-                            Text(fpState.isVerified ? LocalizedStringKey("fingerprint.action.remove_verification") : LocalizedStringKey("fingerprint.action.mark_verified"))
+                            Text(fpState.isVerified
+                                ? String(localized: "fingerprint.action.remove_verification", defaultValue: "Remove verification", comment: "Contact sheet button that removes a peer's verified status")
+                                : String(localized: "fingerprint.action.mark_verified", defaultValue: "Mark as verified", comment: "Contact sheet button that marks a peer as verified"))
                                 .bitchatFont(size: 13, weight: .semibold)
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
@@ -676,6 +651,8 @@ struct ContactDetailSheet: View {
             return ("point.3.filled.connected.trianglepath.dotted", palette.accentBlue, String(localized: "inbox.status.mesh_relayed", defaultValue: "Reachable on mesh", comment: "Reachability status"))
         case .nostrAvailable:
             return ("globe", .purple, String(localized: "content.accessibility.available_nostr", defaultValue: "Available via Nostr", comment: "Reachability status"))
+        case .nostrQueued:
+            return ("clock.arrow.circlepath", .purple.opacity(0.85), String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects"))
         case .offline, .none:
             return ("antenna.radiowaves.left.and.right.slash", palette.secondary, String(localized: "mesh_peers.state.offline", defaultValue: "Offline", comment: "Reachability status"))
         }
@@ -719,15 +696,9 @@ private struct ContactMediaThumbnail: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color.secondary.opacity(0.15))
                 if let image {
-                    #if os(iOS)
-                    Image(uiImage: image)
+                    Image(platformImage: image)
                         .resizable()
                         .scaledToFill()
-                    #else
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFill()
-                    #endif
                 } else {
                     Image(systemName: "photo")
                         .font(.system(size: 16))

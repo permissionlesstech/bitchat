@@ -68,7 +68,7 @@ extension ChatViewModel {
             // torEnforced is a compile-time constant in release builds; the
             // runtime preference is what says whether anyone is waiting on
             // Tor. Turning Tor off mid-bootstrap must not read as blocking.
-            guard NetworkActivationService.persistedTorPreference() else { return }
+            guard NetworkActivationService.persistedTorPreference(in: self.userDefaults) else { return }
             self.torBlocked = true
             guard !self.torStallAnnounced else { return }
             self.torStallAnnounced = true

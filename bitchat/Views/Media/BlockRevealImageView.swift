@@ -99,12 +99,12 @@ struct BlockRevealImageView: View {
             isBlurred = initiallyBlurred
             loadImage(maxPixelSize: initiallyBlurred ? ImageDownsampler.blurredPreviewMaxPixelSize : ImageDownsampler.inlineMaxPixelSize)
         }
-        .onChange(of: url) { _ in
+        .onChange(of: url) {
             isBlurred = initiallyBlurred
             loadedMaxPixelSize = 0
             loadImage(maxPixelSize: initiallyBlurred ? ImageDownsampler.blurredPreviewMaxPixelSize : ImageDownsampler.inlineMaxPixelSize)
         }
-        .onChange(of: isBlurred) { blurred in
+        .onChange(of: isBlurred) { _, blurred in
             if !blurred && loadedMaxPixelSize < ImageDownsampler.inlineMaxPixelSize {
                 loadImage(maxPixelSize: ImageDownsampler.inlineMaxPixelSize)
             }
@@ -350,15 +350,5 @@ private struct BlockRevealMask: Shape {
             ))
         }
         return path
-    }
-}
-
-private extension Image {
-    init(platformImage: PlatformImage) {
-        #if os(iOS)
-        self.init(uiImage: platformImage)
-        #else
-        self.init(nsImage: platformImage)
-        #endif
     }
 }

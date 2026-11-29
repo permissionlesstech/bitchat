@@ -118,20 +118,38 @@ final class ChatComposerCoordinator {
         guard !matches.isEmpty else { return [] }
 
         let peerNicknames = context.meshPeerNicknames()
-        var validTokens = Set(peerNicknames.values)
-        validTokens.insert(context.nickname)
-        validTokens.insert(context.nickname + "#" + String(context.myPeerID.id.prefix(4)))
+        var validTokens = Set(peerNicknames.values.map { $0.normalizedNickname.lowercased() })
+        let normalizedMyNick = context.nickname.normalizedNickname.lowercased()
+        validTokens.insert(normalizedMyNick)
+        validTokens.insert(normalizedMyNick + "#" + String(context.myPeerID.id.prefix(4)).lowercased())
+
+        if case .location(let channel) = context.activeChannel {
+            if let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) {
+                validTokens.insert(
+                    normalizedMyNick + "#" + String(identity.publicKeyHex.suffix(4)).lowercased()
+                )
+            }
+            for (pubkey, nick) in context.geoNicknames {
+                let normalized = nick.normalizedNickname.lowercased()
+                if !normalized.isEmpty {
+                    validTokens.insert(normalized)
+                    validTokens.insert(normalized + "#" + String(pubkey.suffix(4)).lowercased())
+                }
+            }
+        }
 
         var mentions: [String] = []
+        var seen = Set<String>()
         for match in matches {
             guard let range = Range(match.range(at: 1), in: content) else { continue }
             let mentionedName = String(content[range])
-            if validTokens.contains(mentionedName) {
+            let normalizedMention = mentionedName.normalizedNickname.lowercased()
+            if validTokens.contains(normalizedMention), seen.insert(normalizedMention).inserted {
                 mentions.append(mentionedName)
             }
         }
 
-        return Array(Set(mentions))
+        return mentions
     }
 }
 

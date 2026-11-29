@@ -86,6 +86,11 @@ struct NostrRelayManagerDependencies {
     /// for someone who denied location and has no mutual favorites.
     var isInLocationChannel: () -> Bool = { false }
     var selectedChannelPublisher: AnyPublisher<ChannelID, Never> = Empty().eraseToAnyPublisher()
+    /// Whether the user belongs to any multi-member hybrid group. Allows
+    /// default DM relays to connect and carry sealed group envelopes even when
+    /// the user has no 1:1 mutual favorites and no location permission.
+    var hasNostrGroups: () -> Bool = { false }
+    var hasNostrGroupsPublisher: AnyPublisher<Bool, Never> = Empty().eraseToAnyPublisher()
 }
 
 extension NostrRelayManagerDependencies {
@@ -119,7 +124,9 @@ extension NostrRelayManagerDependencies {
                 if case .location = LocationChannelManager.shared.selectedChannel { return true }
                 return false
             },
-            selectedChannelPublisher: LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher()
+            selectedChannelPublisher: LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher(),
+            hasNostrGroups: { NetworkActivationService.shared.hasNostrGroups },
+            hasNostrGroupsPublisher: NetworkActivationService.shared.$hasNostrGroups.eraseToAnyPublisher()
         )
     }
 }

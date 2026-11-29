@@ -3,24 +3,25 @@ import Testing
 @testable import bitchat
 
 /// Verifies off-main Tor preference reads used by background tasks like geo-relay
-/// directory refresh. Everyday Mode defaults to direct (Tor off) for instant
-/// cold start; Stealth Mode and explicit `true` enable Tor.
+/// directory refresh. Tor defaults ON everywhere; only an explicit `false` in
+/// Everyday Mode disables it, and Stealth Mode always enforces Tor fail-closed.
 struct TorPreferenceReadTests {
     private func makeDefaults() -> UserDefaults {
         UserDefaults(suiteName: "bitchat.tests.tor.\(UUID().uuidString)")!
     }
 
-    @Test func defaultsToOffInEverydayModeWhenNothingHasBeenStored() {
-        #expect(!NetworkActivationService.persistedTorPreference(in: makeDefaults()))
+    @Test func defaultsToOnInEverydayModeWhenNothingHasBeenStored() {
+        #expect(NetworkActivationService.persistedTorPreference(in: makeDefaults()))
     }
 
-    @Test func defaultsToOnInStealthModeWhenExplicitTorPreferenceIsUnset() {
+    @Test func defaultsToOnInStealthModeEvenWhenExplicitFalseStored() {
         let defaults = makeDefaults()
+        defaults.set(false, forKey: NetworkActivationService.torPreferenceKey)
         defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
         #expect(NetworkActivationService.persistedTorPreference(in: defaults))
     }
 
-    @Test func reflectsTheStoredPreference() {
+    @Test func reflectsTheStoredPreferenceInEverydayMode() {
         let defaults = makeDefaults()
 
         defaults.set(false, forKey: NetworkActivationService.torPreferenceKey)
@@ -30,10 +31,10 @@ struct TorPreferenceReadTests {
         #expect(NetworkActivationService.persistedTorPreference(in: defaults))
     }
 
-    @Test func nonBooleanStoredValueFallsBackToPrivacyModeDefault() {
+    @Test func nonBooleanStoredValueFallsBackFailClosedToTrue() {
         let defaults = makeDefaults()
         defaults.set("nonsense", forKey: NetworkActivationService.torPreferenceKey)
-        #expect(!NetworkActivationService.persistedTorPreference(in: defaults))
+        #expect(NetworkActivationService.persistedTorPreference(in: defaults))
 
         defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
         #expect(NetworkActivationService.persistedTorPreference(in: defaults))

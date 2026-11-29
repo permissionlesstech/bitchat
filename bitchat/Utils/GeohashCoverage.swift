@@ -53,11 +53,7 @@ enum GeohashCoverage {
     }
 
     static func usesMetric(_ locale: Locale = .current) -> Bool {
-        if #available(iOS 16.0, macOS 13.0, *) {
-            return locale.measurementSystem == .metric
-        } else {
-            return locale.usesMetricSystem
-        }
+        locale.measurementSystem == .metric
     }
 
     private static func formatDistance(_ value: Double) -> String {

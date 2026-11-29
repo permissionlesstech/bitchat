@@ -8,6 +8,7 @@
 
 import Combine
 import Foundation
+import Observation
 
 /// Turns newly arriving board posts into local, scope-matched chat alerts.
 /// Everything here is derived from posts the mesh already synced — no extra
@@ -18,8 +19,9 @@ import Foundation
 ///   arrive together.
 /// - Every other new pin just marks the header's pin icon until the notices
 ///   sheet is opened.
+@Observable
 @MainActor
-final class BoardAlertsModel: ObservableObject {
+final class BoardAlertsModel {
     struct Dependencies {
         /// Own posts never alert; the author already knows.
         var isOwnPost: @MainActor (BoardPostPacket) -> Bool
@@ -46,16 +48,16 @@ final class BoardAlertsModel: ObservableObject {
 
     /// Unseen new pins by postID (hex) → geohash scope, cleared when the
     /// notices sheet opens.
-    @Published private(set) var unseenPostScopes: [String: String] = [:]
+    private(set) var unseenPostScopes: [String: String] = [:]
 
     /// PostIDs already handled this session, so store eviction/re-sync churn
     /// can't re-alert. Bounded by session wire volume (32-byte strings).
-    private var handledPostIDs = Set<String>()
-    private var pendingUrgent: [String: [BoardPostPacket]] = [:]
-    private var flushScheduled = false
-    private let dependencies: Dependencies
-    private var cancellable: AnyCancellable?
-    private var wipeCancellable: AnyCancellable?
+    @ObservationIgnored private var handledPostIDs = Set<String>()
+    @ObservationIgnored private var pendingUrgent: [String: [BoardPostPacket]] = [:]
+    @ObservationIgnored private var flushScheduled = false
+    @ObservationIgnored private let dependencies: Dependencies
+    @ObservationIgnored private var cancellable: AnyCancellable?
+    @ObservationIgnored private var wipeCancellable: AnyCancellable?
 
     private enum Strings {
         static func urgentSingle(author: String, content: String) -> String {

@@ -33,15 +33,9 @@ struct ImagePreviewView: View {
 
             Group {
                 if let image = platformImage {
-                    #if os(iOS)
-                    Image(uiImage: image)
+                    Image(platformImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
-                    #else
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                    #endif
                 } else {
                     ProgressView()
                         .progressViewStyle(.circular)

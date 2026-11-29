@@ -9,6 +9,9 @@ import Foundation
 /// to the whole `ChatViewModel`. This keeps the coordinator independently
 /// testable (see `ChatTransportEventCoordinatorContextTests`) and makes its
 /// true dependencies explicit.
+///
+/// Give no member a default body: a missing `ChatViewModel` member must
+/// fail the build, not become a silent no-op.
 @MainActor
 protocol ChatTransportEventContext: AnyObject {
     // MARK: Connection & chat state
@@ -35,7 +38,8 @@ protocol ChatTransportEventContext: AnyObject {
     // MARK: Inbound message handling
     func isMessageBlocked(_ message: BitchatMessage) -> Bool
     func handlePrivateMessage(_ message: BitchatMessage)
-    func handlePublicMessage(_ message: BitchatMessage)
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool
     func checkForMentions(_ message: BitchatMessage)
     func sendHapticFeedback(for message: BitchatMessage)
     func parseMentions(from content: String) -> [String]
@@ -85,12 +89,8 @@ protocol ChatTransportEventContext: AnyObject {
     // MARK: Group payloads (creator-signed state over Noise)
     func handleGroupInvitePayload(from peerID: PeerID, payload: Data)
     func handleGroupKeyUpdatePayload(from peerID: PeerID, payload: Data)
+    func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data)
     func handleVouchPayload(from peerID: PeerID, payload: Data)
-}
-
-extension ChatTransportEventContext {
-    func failOverRouterOutboxAfterMeshDisconnect(for peerIDAliases: [PeerID]) {}
-    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID]) {}
 }
 
 extension ChatViewModel: ChatTransportEventContext {
@@ -98,8 +98,7 @@ extension ChatViewModel: ChatTransportEventContext {
     // `unreadPrivateMessages`, `selectedPrivateChatPeer`, `notifyUIChanged()`,
     // the inbound message handlers, `isPeerBlocked(_:)`,
     // `parseMentions(from:)`, `resolveNickname(for:)`,
-    // `cacheStablePeerID(_:for:)`, `cachedStablePeerID(for:)`, and
-    // `retryPendingReadReceiptsIfViewing(peerIDAliases:)` are shared
+    // `cacheStablePeerID(_:for:)`, and `cachedStablePeerID(for:)` are shared
     // requirements with the other contexts or satisfied by existing
     // `ChatViewModel` members. The single-writer intent op
     // `unmarkReadReceiptsSent(_:)` lives next to its backing state in
@@ -120,6 +119,15 @@ extension ChatViewModel: ChatTransportEventContext {
 
     func failOverRouterOutboxAfterMeshDisconnect(for peerIDAliases: [PeerID]) {
         messageRouter.failOverOutbox(for: peerIDAliases, excluding: meshService)
+    }
+
+    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID]) {
+        guard isAppActive, let selected = selectedPrivateChatPeer else { return }
+        let aliasSet = Set(peerIDAliases)
+        let shortAliases = Set(peerIDAliases.map { $0.toShort() })
+        if aliasSet.contains(selected) || shortAliases.contains(selected.toShort()) {
+            markPrivateMessagesAsRead(from: selected)
+        }
     }
 
     func retryCourierDeposits(via peerID: PeerID) {
@@ -165,6 +173,10 @@ extension ChatViewModel: ChatTransportEventContext {
 
     func handleGroupKeyUpdatePayload(from peerID: PeerID, payload: Data) {
         groupCoordinator.handleGroupKeyUpdatePayload(from: peerID, payload: payload)
+    }
+
+    func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data) {
+        privateConversationCoordinator.handleNostrRouteExchangePayload(from: peerID, payload: payload)
     }
 
     func handleVouchPayload(from peerID: PeerID, payload: Data) {
@@ -310,9 +322,10 @@ private extension ChatTransportEventCoordinator {
             mentions: mentions.isEmpty ? nil : mentions
         )
 
-        context.handlePublicMessage(message)
-        context.checkForMentions(message)
-        context.sendHapticFeedback(for: message)
+        if context.handlePublicMessage(message) {
+            context.checkForMentions(message)
+            context.sendHapticFeedback(for: message)
+        }
     }
 
     @MainActor
@@ -326,12 +339,11 @@ private extension ChatTransportEventCoordinator {
 
         if message.isPrivate {
             context.handlePrivateMessage(message)
-        } else {
-            context.handlePublicMessage(message)
+            context.sendHapticFeedback(for: message)
+        } else if context.handlePublicMessage(message) {
+            context.checkForMentions(message)
+            context.sendHapticFeedback(for: message)
         }
-
-        context.checkForMentions(message)
-        context.sendHapticFeedback(for: message)
         return true
     }
 
@@ -467,6 +479,9 @@ private extension ChatTransportEventCoordinator {
             // state inside the transport. Neither payload crosses this
             // UI-facing typed-payload fallback.
             break
+
+        case .nostrRouteExchange:
+            context.handleNostrRouteExchangePayload(from: peerID, payload: payload)
         }
     }
 

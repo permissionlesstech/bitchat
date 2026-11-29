@@ -120,7 +120,14 @@ extension ChatViewModel: ChatLiveVoiceContext {
         let isViewing = isAppActive && selectedPrivateChatPeer == groupPeerID
         if !isViewing {
             markPrivateChatUnread(groupPeerID)
-            notifyPrivateMessage(from: message.sender, message: message.content, peerID: groupPeerID)
+            let groupName = groupStore.group(for: groupPeerID)?.name ?? groupPeerID.id
+            notifyGroupMessage(
+                from: message.sender,
+                groupName: groupName,
+                message: message.content,
+                groupPeerID: groupPeerID,
+                isCatchUp: false
+            )
         }
     }
 
@@ -247,6 +254,7 @@ final class ChatLiveVoiceCoordinator {
 
         deinit {
             idleTimer?.cancel()
+            gapRedrain?.cancel()
         }
     }
 
@@ -267,6 +275,7 @@ final class ChatLiveVoiceCoordinator {
     private let fileStore: BLEIncomingFileStore
     private let asyncQuotaEnforcement: Bool
     private let ioQueue = DispatchQueue(label: "chat.bitchat.ptt.live-io", qos: .utility)
+    private let quotaQueue = DispatchQueue(label: "chat.bitchat.ptt.quota", qos: .utility)
     /// Captures live in the store's directories, so file operations go
     /// through the store's (injectable) file manager.
     private var fileManager: FileManager { fileStore.fileManager }
@@ -543,7 +552,7 @@ final class ChatLiveVoiceCoordinator {
         // are safe no matter which caller triggers enforcement.
         if asyncQuotaEnforcement {
             let store = fileStore
-            ioQueue.async {
+            quotaQueue.async {
                 store.enforceQuota(reservingBytes: TransportConfig.pttMaxBurstBytes)
             }
         } else {

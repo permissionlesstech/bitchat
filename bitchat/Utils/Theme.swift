@@ -289,9 +289,14 @@ extension View {
     }
 
     /// Root background for sheets — same backdrop as the main window so every
-    /// surface speaks one visual language.
+    /// surface speaks one visual language, plus a consistent iOS drag indicator.
     func themedSheetBackground() -> some View {
+        #if os(iOS)
         background(ThemedRootBackground())
+            .presentationDragIndicator(.visible)
+        #else
+        background(ThemedRootBackground())
+        #endif
     }
 
     /// Flat background wash for bars/headers inside sheets. Matrix keeps its

@@ -1,0 +1,399 @@
+import BitFoundation
+import BitLogger
+import Foundation
+
+/// The narrow surface `ChatPrivateConversationCoordinator` needs from its owner.
+///
+/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
+/// minimal context it actually uses instead of holding an `unowned` back-ref
+/// to the whole `ChatViewModel`. This keeps the coordinator independently
+/// testable (see `ChatPrivateConversationCoordinatorContextTests`) and makes
+/// its true dependencies explicit. The surface is intentionally large — it
+/// documents the coordinator's real coupling to private-chat state, peer
+/// identity, and the routing/ack transports.
+@MainActor
+protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageStoreContext {
+    // MARK: Conversation state
+    var privateChats: [PeerID: [BitchatMessage]] { get }
+    var sentReadReceipts: Set<String> { get }
+    var selectedPrivateChatPeer: PeerID? { get }
+    /// Whether the app is currently active in the foreground. A DM left open
+    /// while the app is backgrounded or the phone is locked must not emit
+    /// instant read receipts or suppress notifications.
+    var isAppActive: Bool { get }
+    /// Whether the user's current privacy posture allows emitting read receipts.
+    var sendReadReceiptsEnabled: Bool { get }
+    var nostrKeyMapping: [PeerID: String] { get }
+
+    // MARK: Conversation store intents
+    /// Replace-or-append a private message by ID, keeping its position.
+    func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID)
+    /// Applies a delivery status by message ID; returns `false` when the
+    /// message is unknown or the update would downgrade the status.
+    @discardableResult
+    func setPrivateDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String, peerID: PeerID) -> Bool
+    func markPrivateChatUnread(_ peerID: PeerID)
+    /// Moves all messages from `oldPeerID`'s chat into `newPeerID`'s chat
+    /// (dedup by ID, order preserved, unread carried, old chat removed).
+    func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID)
+    /// Reconciles the destination peer ID's disappearing timer with the source
+    /// without removing the source (partial migrations).
+    func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID)
+    /// Stores a cryptographically verified identity bundle received in a remote
+    /// `[FAVORITED]` invite acceptance notification.
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite)
+    /// `true` when any private chat contains a message with `messageID`.
+    func privateChatsContainMessage(withID messageID: String) -> Bool
+    /// `true` only when `messageID` is one of our outgoing messages in at least
+    /// one of the authenticated peer's conversation aliases.
+    func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool
+
+    /// Records that a read receipt is being sent for `messageID`.
+    /// Returns `false` when one was already recorded — the caller must skip sending.
+    @discardableResult
+    func markReadReceiptSent(_ messageID: String) -> Bool
+    /// Records that a GeoDM delivery ACK is being sent for `messageID`.
+    /// Returns `false` when one was already recorded — the caller must skip sending.
+    @discardableResult
+    func markGeoDeliveryAckSent(_ messageID: String) -> Bool
+    /// Moves the open private chat to `newPeerID` when the current selection is
+    /// one of the peer IDs being migrated away.
+    func handOffSelectedPrivateChat(from oldPeerIDs: [PeerID], to newPeerID: PeerID)
+
+    // MARK: Peers & identity
+    func peerNickname(for peerID: PeerID) -> String?
+    func isPeerConnected(_ peerID: PeerID) -> Bool
+    func isPeerReachable(_ peerID: PeerID) -> Bool
+    func isPeerBlocked(_ peerID: PeerID) -> Bool
+    func noisePublicKey(for peerID: PeerID) -> Data?
+    /// Resolves the ephemeral (short) peer ID for a known Noise public key, if connected.
+    func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID?
+    func getPeerIDForNickname(_ nickname: String) -> PeerID?
+    func getFingerprint(for peerID: PeerID) -> String?
+    func storedFingerprint(for peerID: PeerID) -> String?
+    func clearStoredFingerprint(for peerID: PeerID)
+
+    // MARK: Nostr identity
+    func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
+    func displayNameForNostrPubkey(_ pubkeyHex: String) -> String
+    func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
+    func currentNostrIdentity() -> NostrIdentity?
+    /// Originating geohash bound to a GeoDM conversation, if recorded.
+    func geohashForGeoDM(_ peerID: PeerID) -> String?
+    /// Whether at least one default (DM-capable) Nostr relay is connected right
+    /// now. Prevents offline mutual-favorite DMs from falsely showing `.sent`
+    /// while they are actually queued in the outbox waiting for internet.
+    var isNostrRelayConnected: Bool { get }
+    /// True when the transport stack confirms Nostr 1:1 DM sends asynchronously
+    /// via NIP-01 `OK` (`MessageRouter.onMessageSent`) instead of stamping
+    /// `.sent` synchronously before any relay accepts the event.
+    var usesConfirmedNostrPrivateSend: Bool { get }
+
+    // MARK: Routing & acknowledgements
+    func routePrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String)
+    /// Confirms an authenticated delivery/read acknowledgement so the router
+    /// stops retaining the original private message for resend. The peer
+    /// aliases scope the removal to the authenticated sender.
+    @discardableResult
+    func markMessageDelivered(_ messageID: String, for peerIDs: [PeerID]) -> Bool
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
+    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID)
+    func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String)
+    func sendGeohashPrivateMessageConfirmed(
+        _ content: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        messageID: String,
+        completion: @escaping @MainActor (Bool) -> Void
+    )
+    func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
+    func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
+    /// Sends a signed Nostr route binding payload over the Noise session.
+    func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID)
+    /// Persists a verified mutual-DM Nostr route and refreshes transport routing.
+    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String)
+    /// Known nickname from a learned mutual-DM route or shared group, if any.
+    func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String?
+    /// True when `peerID` has any 1:1 Nostr route (favorite, mutual DM, or shared group).
+    func hasDirectNostrRoute(for peerID: PeerID) -> Bool
+
+    // MARK: System messages
+    /// Appends a local-only system line into a specific private thread —
+    /// errors about a DM belong in that DM, not on the active timeline.
+    func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID)
+
+    // MARK: Favorites & notifications
+    /// The persisted favorite relationship for the peer's Noise static key, if any.
+    func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship?
+    /// The persisted favorite relationship resolved from a short 16-hex mesh
+    /// peer ID (matched against the IDs derived from stored noise keys).
+    func favoriteRelationship(forPeerID peerID: PeerID) -> FavoritesPersistenceService.FavoriteRelationship?
+    /// Fast reverse lookup from a Nostr pubkey (hex or npub) to an existing
+    /// favorite's Noise static key (prevents cross-peer `npub` hijacking).
+    func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data?
+    /// Our own 32-byte Noise static public key (used to reject self-favorites).
+    func myNoisePublicKey() -> Data
+    /// Our own 32-byte Ed25519 signing public key (used to sign mutual-DM Nostr route bindings).
+    func mySigningPublicKey() -> Data
+    /// Persists that the peer favorited/unfavorited us (favorites store write).
+    func updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String, nostrPublicKey: String?)
+    /// Posts the incoming-private-message local notification.
+    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID)
+    /// Catch-up aware private-message notification (coalesces older reconnect/courier arrivals).
+    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool)
+}
+
+extension ChatPrivateConversationContext {
+    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
+        notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
+    }
+    var sendReadReceiptsEnabled: Bool { true }
+    var isNostrRelayConnected: Bool { true }
+    var usesConfirmedNostrPrivateSend: Bool { false }
+    func currentNostrIdentity() -> NostrIdentity? { nil }
+    func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
+    func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID) {}
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {}
+    func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? { nil }
+    func myNoisePublicKey() -> Data { Data() }
+    func mySigningPublicKey() -> Data { Data() }
+    func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {}
+    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String) {}
+    func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String? { nil }
+    func hasDirectNostrRoute(for peerID: PeerID) -> Bool { false }
+    func sendGeohashPrivateMessageConfirmed(
+        _ content: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        messageID: String,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        sendGeohashPrivateMessage(content, toRecipientHex: recipientHex, from: identity, messageID: messageID)
+        completion(true)
+    }
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
+        sendMeshReadReceipt(receipt, to: peerID)
+        return true
+    }
+    func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
+        peerIDs.contains { peerID in
+            privateMessages(for: peerID).contains { message in
+                message.id == messageID && message.senderPeerID == myPeerID
+            }
+        }
+    }
+}
+
+extension ChatViewModel: ChatPrivateConversationContext {
+    // `privateChats` and `notifyUIChanged()` are shared requirements with
+    // `ChatDeliveryContext`; the single-writer intent ops (`markReadReceiptSent`,
+    // `markGeoDeliveryAckSent`, `handOffSelectedPrivateChat`) live next to their
+    // backing state in `ChatViewModel`. The remaining state members are
+    // satisfied by existing `ChatViewModel` properties and methods.
+
+    var myPeerID: PeerID { meshService.myPeerID }
+
+    func peerNickname(for peerID: PeerID) -> String? {
+        meshService.peerNickname(peerID: peerID)
+    }
+
+    func isPeerConnected(_ peerID: PeerID) -> Bool {
+        meshService.isPeerConnected(peerID)
+    }
+
+    func isPeerReachable(_ peerID: PeerID) -> Bool {
+        meshService.isPeerReachable(peerID)
+    }
+
+    func noisePublicKey(for peerID: PeerID) -> Data? {
+        unifiedPeerService.getPeer(by: peerID)?.noisePublicKey
+    }
+
+    func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID? {
+        unifiedPeerService.peers.first(where: {
+            $0.noisePublicKey == noiseKey && $0.peerID.isShort && ($0.isConnected || $0.isReachable)
+        })?.peerID
+    }
+
+    func myNoisePublicKey() -> Data {
+        meshService.noiseStaticPublicKeyData()
+    }
+
+    func storedFingerprint(for peerID: PeerID) -> String? {
+        peerIDToPublicKeyFingerprint[peerID]
+    }
+
+    func clearStoredFingerprint(for peerID: PeerID) {
+        peerIdentityStore.setFingerprint(nil, for: peerID)
+    }
+
+    func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
+        identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased)
+    }
+
+    func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity {
+        if let cached = cachedGeohashIdentity, cached.geohash == geohash {
+            return cached.identity
+        }
+        let identity = try idBridge.deriveIdentity(forGeohash: geohash)
+        cachedGeohashIdentity = (geohash, identity)
+        return identity
+    }
+
+    func currentNostrIdentity() -> NostrIdentity? {
+        try? idBridge.getCurrentNostrIdentity()
+    }
+
+    var isNostrRelayConnected: Bool {
+        isNostrDMRelayConnected()
+    }
+
+    var usesConfirmedNostrPrivateSend: Bool { true }
+
+    func sendGeohashPrivateMessageConfirmed(
+        _ content: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        messageID: String,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        makeGeohashNostrTransport().sendPrivateMessageGeohashConfirmed(
+            content: content,
+            toRecipientHex: recipientHex,
+            from: identity,
+            messageID: messageID,
+            completion: completion
+        )
+    }
+
+    func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {
+        (meshService as? MeshGroupMessaging)?.sendNostrRouteExchange(payload, to: peerID)
+    }
+
+    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String) {
+        if nostrPeerRouteStore.upsert(noisePublicKey: noiseKey, nostrPubkey: nostrPubkey, nickname: nickname) {
+            syncDirectNostrRoutes()
+            messageRouter.flushOutbox(for: PeerID(hexData: noiseKey))
+            messageRouter.flushOutbox(for: PeerID(publicKey: noiseKey))
+        }
+    }
+
+    func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String? {
+        if let noiseKey,
+           let routeNick = nostrPeerRouteStore.nickname(forNoiseKey: noiseKey),
+           !routeNick.isEmpty {
+            return routeNick
+        }
+        if let meshNick = peerNickname(for: peerID), !meshNick.isEmpty {
+            return meshNick
+        }
+        let short = peerID.toShort()
+        let myFP = myNoiseFingerprint()
+        for group in groupStore.groups {
+            if let member = group.members.first(where: {
+                $0.fingerprint != myFP && String($0.fingerprint.prefix(16)) == short.id
+            }), !member.nickname.isEmpty {
+                return member.nickname
+            }
+        }
+        return nil
+    }
+
+    func routePrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String) {
+        messageRouter.sendPrivate(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
+    }
+
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
+        messageRouter.sendReadReceipt(receipt, to: peerID)
+    }
+
+    @discardableResult
+    func markMessageDelivered(_ messageID: String, for peerIDs: [PeerID]) -> Bool {
+        messageRouter.markDelivered(messageID, for: peerIDs)
+    }
+
+    func routeFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
+        messageRouter.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
+    }
+
+    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {
+        meshService.sendReadReceipt(receipt, to: peerID)
+    }
+
+    func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
+        makeGeohashNostrTransport().sendPrivateMessageGeohash(
+            content: content,
+            toRecipientHex: recipientHex,
+            from: identity,
+            messageID: messageID
+        )
+    }
+
+    func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
+        makeGeohashNostrTransport().sendDeliveryAckGeohash(for: messageID, toRecipientHex: recipientHex, from: identity)
+    }
+
+    func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
+        makeGeohashNostrTransport().sendReadReceiptGeohash(messageID, toRecipientHex: recipientHex, from: identity)
+    }
+
+    func addSystemMessage(_ content: String) {
+        addSystemMessage(content, timestamp: Date())
+    }
+
+    func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship? {
+        FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)
+    }
+
+    // `favoriteRelationship(forPeerID:)` is shared with
+    // `ChatPeerIdentityContext`; its witness lives in
+    // `ChatPeerIdentityCoordinator.swift`.
+
+    func updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String, nostrPublicKey: String?) {
+        FavoritesPersistenceService.shared.updatePeerFavoritedUs(
+            peerNoisePublicKey: noiseKey,
+            favorited: favorited,
+            peerNickname: nickname,
+            peerNostrPublicKey: nostrPublicKey
+        )
+    }
+
+    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {
+        notifyPrivateMessage(from: senderName, message: message, peerID: peerID, isCatchUp: false)
+    }
+
+    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
+        guard !isConversationMuted(for: peerID) else { return }
+        let threadKey = canonicalMuteKey(for: peerID)
+        NotificationService.shared.sendPrivateMessageNotification(
+            from: senderName,
+            message: message,
+            peerID: peerID,
+            threadKey: threadKey,
+            isCatchUp: isCatchUp
+        )
+    }
+
+    /// Deliberately no `senderPeerID`: geohash envelopes (and the acks for
+    /// inbound account DMs sent through here) must never carry the mesh
+    /// peer ID. The recipient-less encoders fill that field with random bytes.
+    private func makeGeohashNostrTransport() -> NostrTransport {
+        if let existing = geohashNostrTransportStorage {
+            return existing
+        }
+        let transport = NostrTransport(keychain: keychain, idBridge: idBridge)
+        geohashNostrTransportStorage = transport
+        return transport
+    }
+}
+
+/// Default for conforming test contexts that model chats as a dictionary;
+/// `ChatViewModel` overrides with a store-direct lookup.
+extension ChatPrivateConversationContext {
+    func privateMessages(for peerID: PeerID) -> [BitchatMessage] {
+        privateChats[peerID] ?? []
+    }
+}

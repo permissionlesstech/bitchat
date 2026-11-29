@@ -22,16 +22,16 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertEqual(context.relayController.disconnectCallCount, 1)
     }
 
-    func test_start_defaultsToEverydayDirectModeWhenUnset() {
+    func test_start_defaultsToTorOnInEverydayModeWhenUnset() {
         let context = makeService(permission: .authorized, favorites: [], torEnabled: nil)
 
         context.service.start()
 
         XCTAssertTrue(context.service.activationAllowed)
-        XCTAssertFalse(context.service.userTorEnabled)
-        XCTAssertEqual(context.torController.autoStartAllowedValues, [false])
-        XCTAssertEqual(context.proxyController.proxyModes, [false])
-        XCTAssertEqual(context.torController.startIfNeededCallCount, 0)
+        XCTAssertTrue(context.service.userTorEnabled)
+        XCTAssertEqual(context.torController.autoStartAllowedValues, [true])
+        XCTAssertEqual(context.proxyController.proxyModes, [true])
+        XCTAssertEqual(context.torController.startIfNeededCallCount, 1)
         XCTAssertEqual(context.relayController.connectCallCount, 1)
     }
 
@@ -213,6 +213,21 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertEqual(context.relayController.connectCallCount, 1)
     }
 
+    func test_hasNostrGroups_enablesNetworkWithoutPermissionOrMutualFavorites() {
+        let context = makeService(permission: .denied, favorites: [], torEnabled: true)
+
+        context.service.start()
+        XCTAssertFalse(context.service.activationAllowed)
+
+        context.service.setHasNostrGroups(true)
+        XCTAssertTrue(context.service.activationAllowed)
+        XCTAssertEqual(context.torController.startIfNeededCallCount, 1)
+        XCTAssertEqual(context.relayController.connectCallCount, 1)
+
+        context.service.stopForPanic()
+        XCTAssertFalse(context.service.hasNostrGroups)
+    }
+
     func test_selectedChannelPublisher_activatesOnEnteringALocationChannel() async {
         let channelSubject = CurrentValueSubject<ChannelID, Never>(.mesh)
         let context = makeService(
@@ -265,19 +280,24 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertEqual(context.proxyController.proxyModes.last, true)
     }
 
-    func test_applyModeEveryday_preservesExplicitTorOnWhileSwitchingFromStealthDisablesTor() {
-        let context = makeService(permission: .authorized, favorites: [], torEnabled: true)
+    func test_applyModeEveryday_preservesTorOnWhenSwitchingFromStealth() {
+        let context = makeService(permission: .authorized, favorites: [], torEnabled: nil)
         context.service.start()
         PrivacyModeSettings.setMode(.everyday, in: context.storage)
 
-        // Already in Everyday Mode with explicit user Tor ON -> re-applying Everyday preserves Tor ON.
+        // Tor defaults ON in Everyday Mode; re-applying Everyday preserves Tor ON.
         PrivacyModeSettings.applyMode(.everyday, in: context.storage, networkActivation: context.service)
         XCTAssertTrue(context.service.userTorEnabled)
 
-        // Switching to Stealth forces Tor ON; switching FROM Stealth -> Everyday turns Tor OFF.
+        // Switching to Stealth enforces Tor ON; switching FROM Stealth -> Everyday keeps Tor ON
+        // so disabling Tor is always an explicit choice in Connectivity settings.
         PrivacyModeSettings.applyMode(.stealth, in: context.storage, networkActivation: context.service)
         XCTAssertTrue(context.service.userTorEnabled)
         PrivacyModeSettings.applyMode(.everyday, in: context.storage, networkActivation: context.service)
+        XCTAssertTrue(context.service.userTorEnabled)
+
+        // Explicitly disabling Tor in Everyday Mode works as expected.
+        context.service.setUserTorEnabled(false)
         XCTAssertFalse(context.service.userTorEnabled)
     }
 

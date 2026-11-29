@@ -7,175 +7,6 @@ import Combine
 import UIKit
 #endif
 
-/// Linearizes app-private-media admission against cancellation before work is
-/// handed to the fragment scheduler. A transfer starts here synchronously,
-/// before its `messageQueue` work item is enqueued; cancel/delete can therefore
-/// leave a tombstone that the deferred work must observe.
-///
-/// Active admissions and cancellation tombstones have independent count
-/// bounds. Tombstones may age out or evict older tombstones; active entries
-/// are never evicted under pressure. A one-hour active timeout is reported as
-/// an explicit transfer failure and removes any handshake-queued payload.
-final class BLEPrivateMediaTransferAdmissionRegistry {
-    enum BeginResult: Equatable {
-        case admitted
-        case alreadyKnown
-        case capacityExhausted
-    }
-
-    private enum State: Equatable {
-        case active
-        case cancelled
-    }
-
-    private struct Entry {
-        var state: State
-        var updatedAt: Date
-    }
-
-    private let lock = NSLock()
-    private let maxActiveEntries = 512
-    private let maxCancelledTombstones = 512
-    private let lifetime: TimeInterval = 60 * 60
-    private let onActiveExpired: (String) -> Void
-    private var entries: [String: Entry] = [:]
-
-    init(onActiveExpired: @escaping (String) -> Void) {
-        self.onActiveExpired = onActiveExpired
-    }
-
-    func begin(_ transferId: String, now: Date = Date()) -> BeginResult {
-        guard !transferId.isEmpty else { return .alreadyKnown }
-        lock.lock()
-        let expiredActive = pruneLocked(now: now)
-        // Transfer IDs are invocation-unique. Never revive a cancellation or
-        // admit a duplicate invocation that reused an in-flight identifier.
-        let result: BeginResult
-        if entries[transferId] != nil {
-            result = .alreadyKnown
-        } else if activeCountLocked >= maxActiveEntries {
-            // Never evict an admitted transfer: doing so strands its UI
-            // placeholder with no completion event. Reject the newcomer and
-            // let the caller surface the bounded-pressure failure instead.
-            result = .capacityExhausted
-        } else {
-            entries[transferId] = Entry(state: .active, updatedAt: now)
-            result = .admitted
-        }
-        lock.unlock()
-        notifyExpired(expiredActive)
-        return result
-    }
-
-    func cancel(_ transferId: String, now: Date = Date()) {
-        guard !transferId.isEmpty else { return }
-        lock.lock()
-        // Cancel the requested active entry before expiry pruning so a user
-        // cancellation wins over a simultaneous timeout notification.
-        entries[transferId] = Entry(state: .cancelled, updatedAt: now)
-        let expiredActive = pruneLocked(now: now)
-        trimCancelledTombstonesLocked()
-        lock.unlock()
-        notifyExpired(expiredActive)
-    }
-
-    func isActive(_ transferId: String, now: Date = Date()) -> Bool {
-        lock.lock()
-        let expiredActive = pruneLocked(now: now)
-        let active = entries[transferId]?.state == .active
-        if active {
-            entries[transferId]?.updatedAt = now
-        }
-        lock.unlock()
-        notifyExpired(expiredActive)
-        return active
-    }
-
-    /// Runs `body` while holding the admission lock. Callers use this at the
-    /// collections-queue append/submit boundary so cancellation and admission
-    /// have one deterministic order: whichever acquires this lock first wins.
-    func withActive<Result>(
-        _ transferId: String,
-        now: Date = Date(),
-        _ body: () -> Result
-    ) -> Result? {
-        lock.lock()
-        let expiredActive = pruneLocked(now: now)
-        guard entries[transferId]?.state == .active else {
-            lock.unlock()
-            notifyExpired(expiredActive)
-            return nil
-        }
-        entries[transferId]?.updatedAt = now
-        let result = body()
-        lock.unlock()
-        notifyExpired(expiredActive)
-        return result
-    }
-
-    func finish(_ transferId: String) {
-        lock.lock()
-        entries.removeValue(forKey: transferId)
-        lock.unlock()
-    }
-
-    var count: Int {
-        lock.lock()
-        let expiredActive = pruneLocked(now: Date())
-        let result = entries.count
-        lock.unlock()
-        notifyExpired(expiredActive)
-        return result
-    }
-
-    func prune(now: Date = Date()) {
-        lock.lock()
-        let expiredActive = pruneLocked(now: now)
-        lock.unlock()
-        notifyExpired(expiredActive)
-    }
-
-    private var activeCountLocked: Int {
-        entries.values.reduce(into: 0) { count, entry in
-            if entry.state == .active { count += 1 }
-        }
-    }
-
-    /// Removes stale tombstones silently and stale active admissions with a
-    /// caller-visible timeout notification. Must be called with `lock` held;
-    /// notifications are delivered only after the lock is released.
-    private func pruneLocked(now: Date) -> [String] {
-        var expiredActive: [String] = []
-        let expiredEntries = entries.filter {
-            now.timeIntervalSince($0.value.updatedAt) > lifetime
-        }
-        for (transferId, entry) in expiredEntries {
-            if entry.state == .active {
-                expiredActive.append(transferId)
-            }
-            entries.removeValue(forKey: transferId)
-        }
-        trimCancelledTombstonesLocked()
-        return expiredActive
-    }
-
-    private func trimCancelledTombstonesLocked() {
-        let cancelled = entries
-            .filter { $0.value.state == .cancelled }
-            .sorted { $0.value.updatedAt < $1.value.updatedAt }
-        let overflow = max(0, cancelled.count - maxCancelledTombstones)
-        for victim in cancelled.prefix(overflow) {
-            entries.removeValue(forKey: victim.key)
-        }
-    }
-
-    private func notifyExpired(_ transferIds: [String]) {
-        for transferId in transferIds {
-            onActiveExpired(transferId)
-        }
-    }
-}
-
 /// BLEService — Bluetooth Mesh Transport
 /// - Emits events exclusively via `BitchatDelegate` for UI.
 /// - ChatViewModel must consume delegate callbacks (`didReceivePublicMessage`, `didReceiveNoisePayload`).
@@ -193,12 +24,12 @@ final class BLEService: NSObject {
     private static let peripheralRestorationID = "chat.bitchat.ble.peripheral"
     
     // Default per-fragment chunk size when link limits are unknown
-    private let defaultFragmentSize = TransportConfig.bleDefaultFragmentSize
-    private let bleMaxMTU = 512
+    let defaultFragmentSize = TransportConfig.bleDefaultFragmentSize
+    let bleMaxMTU = 512
     private let maxMessageLength = TransportConfig.maxMessageLength
     let messageTTL: UInt8 = TransportConfig.messageTTLDefault
     // Flood/battery controls
-    private let maxInFlightAssemblies = TransportConfig.bleMaxInFlightAssemblies // cap concurrent fragment assemblies
+    let maxInFlightAssemblies = TransportConfig.bleMaxInFlightAssemblies // cap concurrent fragment assemblies
     private let highDegreeThreshold = TransportConfig.bleHighDegreeThreshold // for adaptive TTL/probabilistic relays
     
     // MARK: - Core State (5 Essential Collections)
@@ -248,7 +79,7 @@ final class BLEService: NSObject {
     let peerRegistry = BLEPeerRegistryStore()
     
     // 4. Efficient Message Deduplication
-    private let messageDeduplicator = MessageDeduplicator()
+    let messageDeduplicator = MessageDeduplicator()
 
     // Courier store-and-forward: envelopes this device carries for offline
     // third parties, and the trust gate for accepting deposits. The policy
@@ -303,16 +134,16 @@ final class BLEService: NSObject {
     /// force the quarantine-restore handler to win the dispatch race.
     var _test_beforeHandshakeRecoveryEnqueued: ((PeerID) -> Void)?
     #endif
-    private var selfBroadcastTracker = BLESelfBroadcastTracker()
+    var selfBroadcastTracker = BLESelfBroadcastTracker()
     let meshTopology = MeshTopologyTracker()
     // Route health for originated source routes (engine-confined).
-    private var sourceRouteFailures = BLESourceRouteFailureCache()
+    var sourceRouteFailures = BLESourceRouteFailureCache()
 
     // Mesh diagnostics (/ping): engine-confined probe and budget state.
     var meshPings = BLEMeshPingTracker()
 
     // 5. Fragment Reassembly (necessary for messages > MTU)
-    private var fragmentAssemblyBuffer = BLEFragmentAssemblyBuffer()
+    var fragmentAssemblyBuffer = BLEFragmentAssemblyBuffer()
     var outboundFragmentTransfers = BLEOutboundFragmentTransferScheduler()
     lazy var privateMediaTransferAdmissions = BLEPrivateMediaTransferAdmissionRegistry { [weak self] transferId in
         self?.handlePrivateMediaAdmissionExpiry(transferId)
@@ -328,7 +159,12 @@ final class BLEService: NSObject {
     
     // Application state tracking (thread-safe)
     #if os(iOS)
-    var isAppActive: Bool = true  // Assume active initially
+    private let appActiveLock = NSLock()
+    private var _isAppActive: Bool = true  // Assume active initially
+    var isAppActive: Bool {
+        get { appActiveLock.withLock { _isAppActive } }
+        set { appActiveLock.withLock { _isAppActive = newValue } }
+    }
     #if DEBUG
     /// Last `UIApplication.shared.backgroundTimeRemaining` sampled on the
     /// main thread, cached so bleQueue status logs can read it without ever
@@ -354,7 +190,12 @@ final class BLEService: NSObject {
     
     // MARK: - Identity
     
-    var noiseService: NoiseEncryptionService
+    private let serviceRefsLock = NSLock()
+    private var _noiseService: NoiseEncryptionService
+    var noiseService: NoiseEncryptionService {
+        get { serviceRefsLock.withLock { _noiseService } }
+        set { serviceRefsLock.withLock { _noiseService = newValue } }
+    }
     /// Injected so tests can compress the quarantine/rollback window;
     /// production always passes the security-constant default.
     private let noiseResponderHandshakeTimeout: TimeInterval
@@ -423,10 +264,10 @@ final class BLEService: NSObject {
     // (bleQueue-owned)
     var pendingWriteBuffers = BLEInboundWriteBuffer()
     // Relay jitter scheduling to reduce redundant floods
-    private var scheduledRelays = BLEScheduledRelayStore()
+    var scheduledRelays = BLEScheduledRelayStore()
     // Track short-lived traffic bursts to adapt announces/scanning under load
     // (lock-backed: written by the receive pipeline, read on bleQueue)
-    private let recentTrafficTracker = BLERecentTrafficMonitor()
+    let recentTrafficTracker = BLERecentTrafficMonitor()
 
     // Ingress link tracking for duplicate and last-hop suppression
     // (lock-backed: recorded on bleQueue the moment a frame decodes, read
@@ -449,39 +290,43 @@ final class BLEService: NSObject {
     // second unbound link carrying the identical verified announce (duplicate
     // links to one phone) can still bind safely after dedup without ever
     // binding on unverified announces. Engine-confined.
-    private var verifiedDirectAnnounceOwners = BoundedCache<String, PeerID>(capacity: 256, ttl: 60)
+    var verifiedDirectAnnounceOwners = BoundedCache<String, PeerID>(capacity: 256, ttl: 60)
     // Store-and-forward for directed messages when we have no links
-    private var pendingDirectedRelays = BLEDirectedRelaySpool()
+    var pendingDirectedRelays = BLEDirectedRelaySpool()
     // Debounce for 'reconnected' logs
-    private var reconnectLogDebouncer = BLEPeerEventDebouncer()
+    var reconnectLogDebouncer = BLEPeerEventDebouncer()
     // Announce-packet orchestration (queue hops stay in the environment closures)
-    private lazy var announceHandler = BLEAnnounceHandler(environment: makeAnnounceHandlerEnvironment())
+    lazy var announceHandler = BLEAnnounceHandler(environment: makeAnnounceHandlerEnvironment())
     // Public-message orchestration (queue hops stay in the environment closures)
-    private lazy var publicMessageHandler = BLEPublicMessageHandler(environment: makePublicMessageHandlerEnvironment())
+    lazy var publicMessageHandler = BLEPublicMessageHandler(environment: makePublicMessageHandlerEnvironment())
     // Noise handshake/encrypted orchestration (queue hops and crypto stay in the environment closures)
     lazy var noisePacketHandler = BLENoisePacketHandler(environment: makeNoisePacketHandlerEnvironment())
     // Fragment-assembly orchestration (queue hops stay in the environment closures)
-    private lazy var fragmentHandler = BLEFragmentHandler(environment: makeFragmentHandlerEnvironment())
+    lazy var fragmentHandler = BLEFragmentHandler(environment: makeFragmentHandlerEnvironment())
     // File-transfer orchestration (queue hops stay in the environment closures)
-    private lazy var fileTransferHandler = BLEFileTransferHandler(environment: makeFileTransferHandlerEnvironment())
+    lazy var fileTransferHandler = BLEFileTransferHandler(environment: makeFileTransferHandlerEnvironment())
 
     // MARK: - Gossip Sync
-    var gossipSyncManager: GossipSyncManager?
+    private var _gossipSyncManager: GossipSyncManager?
+    var gossipSyncManager: GossipSyncManager? {
+        get { serviceRefsLock.withLock { _gossipSyncManager } }
+        set { serviceRefsLock.withLock { _gossipSyncManager = newValue } }
+    }
     private let requestSyncManager = RequestSyncManager()
     
     // MARK: - Maintenance Timer
     
     private var maintenanceTimer: DispatchSourceTimer?  // Single timer for all maintenance tasks
-    private var maintenanceCounter = 0  // Track maintenance cycles
+    var maintenanceCounter = 0  // Track maintenance cycles
     private var maintenanceIntervalSeconds: TimeInterval = TransportConfig.bleMaintenanceInterval
-    private var lastMaintenanceAt = Date.distantPast  // bleQueue-confined; drives background-wake catch-up passes
+    var lastMaintenanceAt = Date.distantPast  // bleQueue-confined; drives background-wake catch-up passes
     /// Whether real CoreBluetooth managers were initialized. When false (unit
     /// tests), periodic mesh background work is not started — the maintenance
     /// timer and the gossip-sync timers only drain BLE writes/notifications,
     /// re-announce, and sign/broadcast sync packets, all meaningless without
     /// Bluetooth. Leaving them running in the test process is pure background
     /// churn that aggravates flaky exit hangs.
-    private var meshBackgroundEnabled = false
+    var meshBackgroundEnabled = false
 
     // MARK: - Radio (central-role policy: discovery admission, connection
     // budget, connect timeouts, background connects, scan duty, advertising)
@@ -494,7 +339,7 @@ final class BLEService: NSObject {
     // Debounced publish to coalesce rapid changes
     private let peerPublishCoalescerLock = NSLock()
     private var peerPublishCoalescer = BLEPeerPublishCoalescer()
-    private func requestPeerDataPublish() {
+    func requestPeerDataPublish() {
         peerPublishCoalescerLock.lock()
         let action = peerPublishCoalescer.requestPublish(now: Date())
         peerPublishCoalescerLock.unlock()
@@ -535,7 +380,7 @@ final class BLEService: NSObject {
         self.shouldInitializeBluetoothManagers = initializeBluetoothManagers
         self._isPanicSuspended = startSuspendedForPanicRecovery
         self.noiseResponderHandshakeTimeout = noiseResponderHandshakeTimeout
-        noiseService = NoiseEncryptionService(
+        self._noiseService = NoiseEncryptionService(
             keychain: keychain,
             ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
         )
@@ -782,6 +627,9 @@ final class BLEService: NSObject {
             pendingDirectedRelays.removeAll()
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
+            // Bundles deferred before the wipe name pre-panic peers. A later
+            // Noise authentication must not ingest them into the fresh store.
+            pendingPrekeyBundles.removeAll()
             recentTrafficTracker.removeAll()
             scheduledRelays.cancelAll()
             // Proofs and revalidation epochs die with the identity; the
@@ -798,6 +646,7 @@ final class BLEService: NSObject {
             privateMediaSessions.panicReset()
             // Let the post-panic identity publish its fresh bundle promptly.
             lastPrekeyBundleSentAt = nil
+            reconnectLogDebouncer.removeAll()
             return transfers
         }
 
@@ -812,8 +661,15 @@ final class BLEService: NSObject {
             pendingWriteBuffers.removeAll()
             radio.reset()
         }
-        disconnectNotifyDebouncer.removeAll()
-        reconnectLogDebouncer.removeAll()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                disconnectNotifyDebouncer.removeAll()
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.disconnectNotifyDebouncer.removeAll()
+            }
+        }
 
         // The crypto-service replacement and the derived identity swap must be
         // one atomic unit with respect to messageQueue senders: a queued send
@@ -910,7 +766,7 @@ final class BLEService: NSObject {
         return signedPacket
     }
 
-    private func markSelfBroadcastProcessed(_ packet: BitchatPacket) {
+    func markSelfBroadcastProcessed(_ packet: BitchatPacket) {
         messageDeduplicator.markProcessed(BLEIngressLinkRegistry.messageID(for: packet))
     }
     
@@ -977,7 +833,7 @@ final class BLEService: NSObject {
     /// back to the standard active cadence as soon as peers, candidates, or
     /// traffic return so fragment stall recovery and retries stay unchanged.
     /// Must run on `bleQueue`.
-    private func updateMaintenanceCadence(isIdle: Bool) {
+    func updateMaintenanceCadence(isIdle: Bool) {
         guard let timer = maintenanceTimer else { return }
         let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         let targetInterval: TimeInterval
@@ -996,7 +852,7 @@ final class BLEService: NSObject {
 
     /// Shared idle predicate (bleQueue-confined): true only when no physical links,
     /// known peers, queued candidates, or pending outbound buffers remain.
-    private func isCompletelyIdle(hasActiveLinks: Bool, hasNoPeers: Bool) -> Bool {
+    func isCompletelyIdle(hasActiveLinks: Bool, hasNoPeers: Bool) -> Bool {
         !hasActiveLinks
             && hasNoPeers
             && radio.candidateCount == 0
@@ -1034,18 +890,18 @@ final class BLEService: NSObject {
         // and cache cleanup would never resume until app restart.
         startMaintenanceTimer()
 
-        // Start BLE services if not already running
-        if centralManager?.state == .poweredOn {
-            centralManager?.scanForPeripherals(
-                withServices: [BLEService.serviceUUID],
-                options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
-            )
-        }
-        // Restart peripheral advertising if Bluetooth is already powered on
-        // (e.g. after stopServicesImmediatelyForPanic() stopped advertising
-        // without tearing down the CBPeripheralManager).
-        if let pm = peripheralManager, pm.state == .poweredOn, !pm.isAdvertising {
-            pm.startAdvertising(BLERadioController.advertisementData())
+        // Start BLE services on bleQueue to preserve CoreBluetooth queue affinity
+        // and route scanning through radio so scan options and pauses stay consistent.
+        bleQueue.async { [weak self] in
+            guard let self,
+                  self.isCurrentPanicLifecycleGeneration(lifecycleGeneration) else { return }
+            self.radio.startScanning()
+            // Restart peripheral advertising if Bluetooth is already powered on
+            // (e.g. after stopServicesImmediatelyForPanic() stopped advertising
+            // without tearing down the CBPeripheralManager).
+            if let pm = self.peripheralManager, pm.state == .poweredOn, !pm.isAdvertising {
+                pm.startAdvertising(BLERadioController.advertisementData())
+            }
         }
         
         // Send initial announce after services are ready
@@ -1118,24 +974,20 @@ final class BLEService: NSObject {
     }
 
     private func shutdownRadioAndDisconnectPeripherals() {
-        // Clear pending notifications and stop timers/duty-cycle on bleQueue
-        // so shutdown cannot race an in-flight scan-resume item.
+        // Clear pending notifications, stop timers/duty-cycle, and tear down
+        // CoreBluetooth radio activity on bleQueue so shutdown cannot race
+        // delegate callbacks or in-flight scan-resume work.
         bleQueue.sync {
             pendingNotifications.removeAll()
             maintenanceTimer?.cancel()
             maintenanceTimer = nil
             radio.stopDutyCycle()
             radio.cancelFragmentScanPauses()
-        }
-
-        centralManager?.stopScan()
-        peripheralManager?.stopAdvertising()
-
-        let peripheralsToDisconnect = bleQueue.sync {
-            linkStateStore.peripheralStates
-        }
-        for state in peripheralsToDisconnect {
-            centralManager?.cancelPeripheralConnection(state.peripheral)
+            centralManager?.stopScan()
+            peripheralManager?.stopAdvertising()
+            for state in linkStateStore.peripheralStates {
+                centralManager?.cancelPeripheralConnection(state.peripheral)
+            }
         }
     }
     
@@ -1411,7 +1263,12 @@ final class BLEService: NSObject {
         )
         guard expiration.expired else { return }
         let policy = privateMediaSendPolicy(to: peerID)
-        if !expiration.deferredOutbound {
+        // The drain encrypts under the current session and never re-queues.
+        // With the handshake still in flight past this deadline, every
+        // encryption would fail and each parked ack, receipt or payload would
+        // be dropped; leave them for the handshake-completion drain instead.
+        if !expiration.deferredOutbound,
+           noiseService.hasEstablishedSession(with: peerID) {
             sendPendingNoisePayloadsAfterHandshake(for: peerID)
         }
         completePrivateMediaPolicyResolution(expiration.completions, with: policy)
@@ -1976,7 +1833,7 @@ final class BLEService: NSObject {
         }
     }
 
-    private func isAcceptedIngressPayload(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
+    func isAcceptedIngressPayload(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
         switch BLEIngressPacketGuard.validatePayload(
             packet,
             from: peerID,
@@ -2026,627 +1883,7 @@ final class BLEService: NSObject {
         )
     }
 
-    // MARK: - Packet Broadcasting
-    
-    func broadcastPacket(
-        _ packet: BitchatPacket,
-        transferId: String? = nil,
-        requiresPrivateMediaAdmission: Bool = false,
-        precomputedMessageID: String? = nil,
-        extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
-    ) {
-        guard !isPanicSuspended else {
-            if requiresPrivateMediaAdmission, let transferId {
-                privateMediaTransferAdmissions.finish(transferId)
-            }
-            return
-        }
-        if requiresPrivateMediaAdmission {
-            guard let transferId,
-                  privateMediaTransferAdmissions.isActive(transferId) else {
-                if let transferId {
-                    privateMediaTransferAdmissions.finish(transferId)
-                }
-                return
-            }
-        }
-        // Apply route if recipient exists (centralized route application)
-        let packetToSend: BitchatPacket
-        if let recipientPeerID = PeerID(hexData: packet.recipientID) {
-            packetToSend = applyRouteIfAvailable(packet, to: recipientPeerID)
-        } else {
-            packetToSend = packet
-        }
-        let originatedFirstHop: PeerID? = (packetToSend.senderID == myPeerIDData)
-            ? packetToSend.route?.first.flatMap(routingPeer(from:))
-            : nil
-
-        // Encode once using a small per-type padding policy, then delegate by type
-        let padForBLE = BLEOutboundPacketPolicy.padsBLEFrame(for: packetToSend.type)
-
-        // The 256-fragment ceiling exists to protect *current Android*
-        // receivers, which only ever receive private media over the directed
-        // raw-file migration fallback (they do not implement the encrypted
-        // 0x20 path). Encrypted private media (`noiseEncrypted`) is sent only to
-        // peers that advertised the `.privateMedia` capability — modern clients
-        // that assemble up to the full receiver ceiling (see
-        // `BLEFragmentAssemblyBuffer`'s 10,000-fragment guard) — so forcing them
-        // down to Android's 256 cap would needlessly reject iOS→iOS photos in
-        // the ~120–512 KiB range that work today. Restrict the low cap to the
-        // migration fallback (directed `fileTransfer`); public media is
-        // unaffected. Run the same planner the scheduler will use, after route
-        // application, and reject before reserving a transfer slot or writing
-        // any fragment.
-        // TODO(#1434): negotiate an explicit per-peer fragment limit so a future
-        // Android client that adopts the encrypted 0x20 path but still caps its
-        // reassembler can advertise its own ceiling instead of relying on the
-        // capability/type proxy above.
-        if let transferId,
-           let recipientPeerID = PeerID(hexData: packetToSend.recipientID),
-           packetToSend.type == MessageType.fileTransfer.rawValue {
-            guard let plan = BLEOutboundFragmentPlanner.makePlan(
-                packet: packetToSend,
-                pad: padForBLE,
-                maxChunk: nil,
-                directedPeer: recipientPeerID,
-                defaultChunkSize: defaultFragmentSize,
-                bleMaxMTU: bleMaxMTU
-            ), BLEOutboundFragmentPlanner.isPrivateMediaV1Compatible(plan) else {
-                SecureLogger.warning(
-                    "Private media rejected: exceeds cross-platform 256-fragment limit",
-                    category: .security
-                )
-                TransferProgressManager.shared.rejectBeforeStart(
-                    id: transferId,
-                    reason: String(
-                        localized: "content.delivery.reason.private_media_too_many_fragments",
-                        defaultValue: "File is too large for this contact's client (more than 256 mesh fragments)",
-                        comment: "Failure reason when private media exceeds the Android-compatible fragment limit"
-                    )
-                )
-                if requiresPrivateMediaAdmission {
-                    privateMediaTransferAdmissions.finish(transferId)
-                }
-                return
-            }
-        }
-
-        // Route planning and fragment preflight can take enough time for a
-        // user cancellation to win. Recheck before exposing even the test tap,
-        // then check atomically with scheduler admission below.
-        if requiresPrivateMediaAdmission {
-            guard let transferId,
-                  privateMediaTransferAdmissions.isActive(transferId) else {
-                if let transferId {
-                    privateMediaTransferAdmissions.finish(transferId)
-                }
-                return
-            }
-        }
-
-        #if DEBUG
-        _test_onOutboundPacket?(packetToSend)
-        #endif
-
-        if packetToSend.type == MessageType.fileTransfer.rawValue {
-            sendFragmentedPacket(
-                packetToSend,
-                pad: padForBLE,
-                maxChunk: nil,
-                directedOnlyPeer: originatedFirstHop,
-                transferId: transferId,
-                requiresPrivateMediaAdmission: requiresPrivateMediaAdmission
-            )
-            return
-        }
-        // App-initiated private media is already one opaque Noise ciphertext.
-        // Always fragment that outer packet so the existing transfer scheduler
-        // retains progress/cancel behavior without exposing the file TLVs.
-        if packetToSend.type == MessageType.noiseEncrypted.rawValue,
-           let transferId,
-           let recipientPeerID = PeerID(hexData: packetToSend.recipientID) {
-            sendFragmentedPacket(
-                packetToSend,
-                pad: padForBLE,
-                maxChunk: nil,
-                directedOnlyPeer: originatedFirstHop ?? recipientPeerID,
-                transferId: transferId,
-                requiresPrivateMediaAdmission: requiresPrivateMediaAdmission
-            )
-            return
-        }
-        if requiresPrivateMediaAdmission {
-            if let transferId {
-                privateMediaTransferAdmissions.finish(transferId)
-            }
-            SecureLogger.error(
-                "Private media admission reached an unsupported non-directed packet shape",
-                category: .security
-            )
-            return
-        }
-        guard let data = packetToSend.toBinaryData(padding: padForBLE) else {
-            SecureLogger.error("❌ Failed to convert packet to binary data", category: .session)
-            return
-        }
-        if packetToSend.type == MessageType.noiseEncrypted.rawValue {
-            sendEncrypted(
-                packetToSend,
-                data: data,
-                pad: padForBLE,
-                originatedFirstHop: originatedFirstHop,
-                precomputedMessageID: precomputedMessageID,
-                extraExcludedPeerID: extraExcludedPeerID,
-                spoolEnqueuedAt: spoolEnqueuedAt
-            )
-            return
-        }
-        sendGenericBroadcast(
-            packetToSend,
-            data: data,
-            pad: padForBLE,
-            directedOnlyPeer: originatedFirstHop,
-            precomputedMessageID: precomputedMessageID,
-            extraExcludedPeerID: extraExcludedPeerID,
-            spoolEnqueuedAt: spoolEnqueuedAt
-        )
-    }
-
-    private func sendEncrypted(
-        _ packet: BitchatPacket,
-        data: Data,
-        pad: Bool,
-        originatedFirstHop: PeerID? = nil,
-        precomputedMessageID: String? = nil,
-        extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
-    ) {
-        guard let recipientPeerID = PeerID(hexData: packet.recipientID) else { return }
-        let linkTargetPeerID = originatedFirstHop ?? recipientPeerID
-        var sentEncrypted = false
-
-        let outboundPriority = BLEOutboundPacketPolicy.priority(for: packet, data: data)
-
-        // Per-link limits for the specific peer (single bleQueue.sync hop)
-        let directLinks = snapshotDirectLinks(for: linkTargetPeerID)
-        let directPeripheralState = directLinks.peripheralState
-        let recipientCentral = directLinks.central
-
-        if let peripheralMaxLen = directPeripheralState?.peripheral.maximumWriteValueLength(for: .withoutResponse),
-           data.count > peripheralMaxLen {
-            let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: peripheralMaxLen)
-            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
-            return
-        }
-        if let centralMaxLen = recipientCentral?.maximumUpdateValueLength,
-           data.count > centralMaxLen {
-            let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: centralMaxLen)
-            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
-            return
-        }
-
-        // Direct write via peripheral link
-        if let state = directPeripheralState,
-           state.isConnected,
-           let characteristic = state.characteristic {
-            writeOrEnqueue(data, to: state.peripheral, characteristic: characteristic, priority: outboundPriority)
-            sentEncrypted = true
-        }
-
-        // Notify via central link (dual-role)
-        if !sentEncrypted,
-           let recipientCentral,
-           let localCharacteristic = readLinkState({ _ in self.characteristic }) {
-            let accepted = notifyOrEnqueueIfAccepted(
-                data: data,
-                centrals: [recipientCentral],
-                characteristic: localCharacteristic,
-                context: "encrypted",
-                requiredAuthenticatedPeer: nil
-            )
-            if accepted {
-                sentEncrypted = true
-            }
-        }
-
-        if !sentEncrypted {
-            // Flood as last resort with recipient set; link aware
-            sendOnAllLinks(
-                packet: packet,
-                data: data,
-                pad: pad,
-                directedOnlyPeer: linkTargetPeerID,
-                precomputedMessageID: precomputedMessageID,
-                extraExcludedPeerID: extraExcludedPeerID,
-                spoolEnqueuedAt: spoolEnqueuedAt
-            )
-        }
-    }
-
-    private func sendGenericBroadcast(
-        _ packet: BitchatPacket,
-        data: Data,
-        pad: Bool,
-        directedOnlyPeer: PeerID? = nil,
-        precomputedMessageID: String? = nil,
-        extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
-    ) {
-        sendOnAllLinks(
-            packet: packet,
-            data: data,
-            pad: pad,
-            directedOnlyPeer: directedOnlyPeer,
-            precomputedMessageID: precomputedMessageID,
-            extraExcludedPeerID: extraExcludedPeerID,
-            spoolEnqueuedAt: spoolEnqueuedAt
-        )
-    }
-
-    private func enqueuePendingNotification(data: Data, centrals: [CBCentral]?, context: String, attempt: Int = 0) {
-        guard !isPanicSuspended else { return }
-        bleQueue.async { [weak self] in
-            guard let self = self else { return }
-            guard !self.isPanicSuspended else { return }
-            let result = self.pendingNotifications.enqueue(
-                data: data,
-                targets: centrals,
-                capCount: TransportConfig.blePendingNotificationsCapCount
-            )
-
-            if case let .enqueued(count) = result {
-                self.logBackpressureSampled("📋 Queued \(context) packet for retry (pending=\(count))")
-                return
-            }
-
-            if attempt >= TransportConfig.bleNotificationRetryMaxAttempts {
-                SecureLogger.error("❌ Dropping \(context) packet after exhausting retry window (pending=\(self.pendingNotifications.count))", category: .session)
-                return
-            }
-
-            let backoff = TransportConfig.bleNotificationRetryDelayMs * max(1, attempt + 1)
-            self.engineScheduler.schedule(after: Double(backoff) / 1_000) { [weak self] in
-                self?.enqueuePendingNotification(data: data, centrals: centrals, context: context, attempt: attempt + 1)
-            }
-        }
-    }
-
-    /// Synchronously admits a notification to the link-specific retry queue.
-    /// Destructive courier handoff uses this result as its commit point, so a
-    /// full process-local queue must be reported as rejection, not success.
-    private func enqueuePendingNotificationIfAccepted(
-        data: Data,
-        centrals: [CBCentral],
-        context: String
-    ) -> Bool {
-        dispatchPrecondition(condition: .onQueue(bleQueue))
-        let result = pendingNotifications.enqueue(
-            data: data,
-            targets: centrals,
-            capCount: TransportConfig.blePendingNotificationsCapCount
-        )
-        switch result {
-        case let .enqueued(count):
-            SecureLogger.debug("📋 Queued \(context) packet for retry (pending=\(count))", category: .session)
-            return true
-        case let .full(count):
-            SecureLogger.warning("⚠️ Rejecting \(context) packet: notification queue full (pending=\(count))", category: .session)
-            return false
-        }
-    }
-
-    /// The authenticated-link eligibility check runs here on the engine —
-    /// the queue that owns bindings and rebinds — so fanout planning and
-    /// the final check are serialized against identity changes by
-    /// construction. Only the physical admission (updateValue and the
-    /// backpressure queue) hops to `bleQueue`; a central that physically
-    /// departs in between is a harmless no-op delivery.
-    private func notifyOrEnqueueIfAccepted(
-        data: Data,
-        centrals: [CBCentral],
-        characteristic: CBMutableCharacteristic,
-        context: String,
-        requiredAuthenticatedPeer: PeerID?
-    ) -> Bool {
-        let eligible: [CBCentral]
-        if let peerID = requiredAuthenticatedPeer {
-            eligible = centrals.filter { central in
-                let link = BLEIngressLinkID.central(central.identifier.uuidString)
-                return linkAuth.isAuthenticated(link, for: peerID)
-                    && linkBindings.peer(forCentralUUID: central.identifier.uuidString) == peerID
-            }
-        } else {
-            eligible = centrals
-        }
-        guard !eligible.isEmpty else { return false }
-
-        let accept = { [self] in
-            if peripheralManager?.updateValue(data, for: characteristic, onSubscribedCentrals: eligible) == true {
-                return true
-            }
-            return enqueuePendingNotificationIfAccepted(
-                data: data,
-                centrals: eligible,
-                context: context
-            )
-        }
-        // queue-contract-ok: engine → bleQueue is the sanctioned sync direction.
-        return bleQueue.sync(execute: accept)
-    }
-
-    private func notifyOrEnqueueOnBLEQueue(
-        data: Data,
-        centrals: [CBCentral],
-        characteristic: CBMutableCharacteristic,
-        context: String
-    ) {
-        guard !isPanicSuspended else { return }
-        bleQueue.async { [weak self] in
-            guard let self = self, !self.isPanicSuspended else { return }
-            let success = self.peripheralManager?.updateValue(
-                data,
-                for: characteristic,
-                onSubscribedCentrals: centrals
-            ) ?? false
-            if !success {
-                // Notification queue full - queue for retry to prevent silent packet loss
-                // This is critical for fragment delivery reliability
-                self.enqueuePendingNotification(data: data, centrals: centrals, context: context)
-            }
-        }
-    }
-
-    /// Returns true only when the packet was accepted by at least one current
-    /// physical link (including its link-specific backpressure queue). A
-    /// process-local directed spool is deliberately not success: callers
-    /// that own a durable upstream copy must keep it retryable.
-    @discardableResult
-    private func sendOnAllLinks(
-        packet: BitchatPacket,
-        data: Data,
-        pad: Bool,
-        directedOnlyPeer: PeerID?,
-        requireDirectPeerLink: Bool = false,
-        requireNoiseAuthenticatedPeerLink: Bool = false,
-        precomputedMessageID: String? = nil,
-        extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
-    ) -> Bool {
-        guard !isPanicSuspended else { return false }
-
-        let allLinks = snapshotAllLinks()
-        let states = allLinks.peripheralStates
-        // A link without a discovered characteristic cannot be written to
-        // (the write loop below skips it); offering it to the planner only
-        // wastes fanout slots — and a peer's single collapsed copy would be
-        // silently dropped if its bound link is still mid-rediscovery.
-        let connectedStates = states.filter { $0.isConnected && $0.characteristic != nil }
-        let centralSnapshot = allLinks.centralSnapshot
-        let localCharacteristic = allLinks.characteristic
-        let subscribedCentrals = localCharacteristic == nil ? [] : centralSnapshot.centrals
-
-        // Fast path when no physical links are active: skip ingress SHA-256,
-        // binding dictionaries, and fanout planning; delegate the spooling
-        // decision to the planner so both paths share the exact same rule.
-        if connectedStates.isEmpty && subscribedCentrals.isEmpty {
-            if !requireNoiseAuthenticatedPeerLink {
-                let directedPeerHint = BLEOutboundLinkPlanner.directedPeerHint(for: packet, explicitPeer: directedOnlyPeer)
-                let emptySelection = BLEFanoutSelection(peripheralIDs: [], centralIDs: [])
-                if let only = directedPeerHint,
-                   BLEOutboundLinkPlanner.shouldSpoolDirectedPacket(
-                       directedPeerHint: directedPeerHint,
-                       selectedLinks: emptySelection,
-                       packetType: packet.type
-                   ) {
-                    spoolDirectedPacket(
-                        packet,
-                        recipientPeerID: only,
-                        precomputedMessageID: precomputedMessageID,
-                        enqueuedAt: spoolEnqueuedAt ?? Date(),
-                        ingressPeerID: extraExcludedPeerID
-                    )
-                }
-            }
-            return false
-        }
-
-        let ingressRecord: BLEIngressLinkRecord?
-        let allIngressLinks: Set<BLEIngressLinkID>
-        let allIngressPeers: Set<PeerID>
-        if ingressLinks.isEmpty {
-            ingressRecord = nil
-            allIngressLinks = []
-            allIngressPeers = []
-        } else if let precomputedMessageID {
-            ingressRecord = ingressLinks.record(forMessageID: precomputedMessageID)
-            allIngressLinks = ingressLinks.allLinks(forMessageID: precomputedMessageID)
-            allIngressPeers = ingressLinks.allPeerIDs(forMessageID: precomputedMessageID)
-        } else {
-            ingressRecord = ingressLinks.record(for: packet)
-            allIngressLinks = ingressLinks.allLinks(for: packet)
-            allIngressPeers = ingressLinks.allPeerIDs(for: packet)
-        }
-        var excludedPeerLinks = allIngressLinks
-        for ingressPeer in allIngressPeers {
-            excludedPeerLinks.formUnion(links(to: ingressPeer))
-        }
-        if let extraExcludedPeerID {
-            excludedPeerLinks.formUnion(links(to: extraExcludedPeerID))
-        }
-        if requireNoiseAuthenticatedPeerLink {
-            guard let directedOnlyPeer else { return false }
-            let boundLinks = links(to: directedOnlyPeer)
-            let authenticatedLinks = currentNoiseAuthenticatedLinks(to: directedOnlyPeer)
-            guard !authenticatedLinks.isEmpty else { return false }
-            excludedPeerLinks.formUnion(boundLinks.subtracting(authenticatedLinks))
-        }
-        let outboundPriority = BLEOutboundPacketPolicy.priority(for: packet, data: data)
-
-        let connectedPeripheralIDs = connectedStates.map { $0.peripheral.identifier.uuidString }
-        let centralIDs = subscribedCentrals.map { $0.identifier.uuidString }
-        let peripheralPeerBindings = Dictionary(uniqueKeysWithValues: connectedStates.compactMap { state -> (String, PeerID)? in
-            let uuid = state.peripheral.identifier.uuidString
-            return linkBindings.peer(forPeripheralID: uuid).map { (uuid, $0) }
-        })
-        let plan = BLEOutboundLinkPlanner.plan(
-            packet: packet,
-            dataCount: data.count,
-            peripheralIDs: connectedPeripheralIDs,
-            peripheralWriteLimits: connectedStates.map { $0.peripheral.maximumWriteValueLength(for: .withoutResponse) },
-            centralIDs: centralIDs,
-            centralNotifyLimits: subscribedCentrals.map { $0.maximumUpdateValueLength },
-            ingressRecord: ingressRecord,
-            excludedLinks: excludedPeerLinks,
-            peripheralPeerBindings: peripheralPeerBindings,
-            centralPeerBindings: centralSnapshot.peerIDsByCentralUUID,
-            preferredPeripheralPerPeer: linkBindings.preferredPeripheralBindings,
-            directAnnounceTTL: messageTTL,
-            directedOnlyPeer: directedOnlyPeer,
-            requireDirectPeerLink: requireDirectPeerLink || requireNoiseAuthenticatedPeerLink,
-            precomputedMessageID: precomputedMessageID
-        )
-
-        if let chunk = plan.fragmentChunkSize {
-            guard !plan.selectedLinks.peripheralIDs.isEmpty || !plan.selectedLinks.centralIDs.isEmpty else {
-                return false
-            }
-            return sendFragmentedPacket(
-                packet,
-                pad: pad,
-                maxChunk: chunk,
-                directedOnlyPeer: directedOnlyPeer,
-                requireDirectPeerLink: requireDirectPeerLink || requireNoiseAuthenticatedPeerLink,
-                requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink
-            )
-        }
-
-        // If directed and we currently have no links to forward on, spool for a short window
-        if let only = plan.directedPeerHint,
-           plan.shouldSpoolDirectedPacket {
-            spoolDirectedPacket(
-                packet,
-                recipientPeerID: only,
-                precomputedMessageID: precomputedMessageID,
-                enqueuedAt: spoolEnqueuedAt ?? Date(),
-                ingressPeerID: extraExcludedPeerID ?? ingressRecord?.peerID
-            )
-        }
-
-        var acceptedByPhysicalLink = false
-
-        // Writes to selected connected peripherals
-        for s in connectedStates {
-            let pid = s.peripheral.identifier.uuidString
-            guard plan.selectedLinks.peripheralIDs.contains(pid) else { continue }
-            if let ch = s.characteristic {
-                if requireDirectPeerLink || requireNoiseAuthenticatedPeerLink {
-                    acceptedByPhysicalLink = writeOrEnqueueIfAccepted(
-                        data,
-                        to: s.peripheral,
-                        characteristic: ch,
-                        priority: outboundPriority,
-                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil
-                    ) || acceptedByPhysicalLink
-                } else {
-                    writeOrEnqueue(data, to: s.peripheral, characteristic: ch, priority: outboundPriority)
-                }
-            }
-        }
-        // Notify selected subscribed centrals
-        if let ch = localCharacteristic {
-            let targets = subscribedCentrals.filter { plan.selectedLinks.centralIDs.contains($0.identifier.uuidString) }
-            if !targets.isEmpty {
-                if requireDirectPeerLink || requireNoiseAuthenticatedPeerLink {
-                    acceptedByPhysicalLink = notifyOrEnqueueIfAccepted(
-                        data: data,
-                        centrals: targets,
-                        characteristic: ch,
-                        context: "directed",
-                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil
-                    ) || acceptedByPhysicalLink
-                } else {
-                    let context = packet.type == MessageType.fragment.rawValue ? "fragment" : "broadcast"
-                    notifyOrEnqueueOnBLEQueue(
-                        data: data,
-                        centrals: targets,
-                        characteristic: ch,
-                        context: context
-                    )
-                }
-            }
-        }
-        if requireDirectPeerLink || requireNoiseAuthenticatedPeerLink { return acceptedByPhysicalLink }
-        return !plan.selectedLinks.peripheralIDs.isEmpty || !plan.selectedLinks.centralIDs.isEmpty
-    }
-
-    // Directed send helper (unicast to a specific peerID) without altering packet contents
-    @discardableResult
-    func sendPacketDirected(
-        _ packet: BitchatPacket,
-        to peerID: PeerID,
-        requireDirectPeerLink: Bool = false,
-        requireNoiseAuthenticatedPeerLink: Bool = false
-    ) -> Bool {
-        #if DEBUG
-        _test_onOutboundPacket?(packet)
-        #endif
-        guard let data = packet.toBinaryData(padding: false) else { return false }
-        return sendOnAllLinks(
-            packet: packet,
-            data: data,
-            pad: false,
-            directedOnlyPeer: peerID,
-            requireDirectPeerLink: requireDirectPeerLink,
-            requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink
-        )
-    }
-
-    // MARK: - Directed store-and-forward
-    private func spoolDirectedPacket(
-        _ packet: BitchatPacket,
-        recipientPeerID: PeerID,
-        precomputedMessageID: String? = nil,
-        enqueuedAt: Date = Date(),
-        ingressPeerID: PeerID? = nil
-    ) {
-        let msgID = precomputedMessageID ?? BLEOutboundPacketPolicy.messageID(for: packet)
-        onEngine {
-            if self.pendingDirectedRelays.enqueue(
-                packet: packet,
-                recipient: recipientPeerID,
-                messageID: msgID,
-                enqueuedAt: enqueuedAt,
-                ingressPeerID: ingressPeerID
-            ) {
-                SecureLogger.debug("🧳 Spooling directed packet for \(recipientPeerID) mid=\(msgID.prefix(8))…", category: .session)
-            }
-        }
-    }
-
-    func flushDirectedSpool() {
-        guard !isPanicSuspended else { return }
-        // Runs from bleQueue maintenance: hop to the engine asynchronously
-        // (bleQueue must never sync-wait on the engine). Move items out and
-        // attempt broadcast; if still no links, they'll be re-spooled with
-        // their original timestamp and ingress peer preserved.
-        messageQueue.async { [weak self] in
-            guard let self, !self.isPanicSuspended else { return }
-            let toSend = self.pendingDirectedRelays.drainUnexpired(
-                now: Date(),
-                window: TransportConfig.bleDirectedSpoolWindowSeconds
-            )
-            for entry in toSend {
-                self.broadcastPacket(
-                    entry.packet,
-                    extraExcludedPeerID: entry.ingressPeerID,
-                    spoolEnqueuedAt: entry.enqueuedAt
-                )
-            }
-        }
-    }
-
-    private func signedSenderDisplayName(for packet: BitchatPacket, from peerID: PeerID) -> String? {
+    func signedSenderDisplayName(for packet: BitchatPacket, from peerID: PeerID) -> String? {
         guard let signature = packet.signature,
               let packetData = packet.toBinaryDataForSigning() else {
             return nil
@@ -2890,7 +2127,7 @@ final class BLEService: NSObject {
 
     /// Verifies a packet's signature against the claimed sender's live
     /// registry signing key or persisted identity cache.
-    private func verifyKnownPeerSignature(
+    func verifyKnownPeerSignature(
         for packet: BitchatPacket,
         peerID: PeerID,
         peersSnapshot: [PeerID: BLEPeerInfo]? = nil
@@ -3024,6 +2261,12 @@ final class BLEService: NSObject {
         sendNoisePayload(NoisePayload(type: .groupKeyUpdate, data: statePayload).encode(), to: peerID)
     }
 
+    /// Sends a signed Nostr route binding payload over the Noise session once
+    /// mutual 1:1 DM consent exists, enabling seamless Nostr fallback.
+    func sendNostrRouteExchange(_ payload: Data, to peerID: PeerID) {
+        sendNoisePayload(NoisePayload(type: .nostrRouteExchange, data: payload).encode(), to: peerID)
+    }
+
     /// Broadcasts a sealed group message (MessageType 0x25) like a public
     /// message: fire-and-flood with gossip-sync backfill. The outer packet is
     /// intentionally unsigned — receivers authenticate the sender's Ed25519
@@ -3112,149 +2355,6 @@ final class BLEService: NSObject {
     }
 }
 
-// MARK: - GossipSyncManager Delegate
-extension BLEService: GossipSyncManager.Delegate {
-    // Gossip calls arrive on the manager's own serial queue; sends read
-    // the engine-owned bindings, so they enter an engine slot. The sync
-    // hop is safe: mesh.sync sits above the engine in the sync order —
-    // production engine code only ever queue.async's into the manager
-    // (the queue.sync helpers are DEBUG test entry points that run on
-    // test threads), so no reverse edge exists.
-    func sendPacket(_ packet: BitchatPacket) {
-        onEngine {
-            broadcastPacket(packet)
-        }
-    }
-
-    func sendPacket(to peerID: PeerID, packet: BitchatPacket) {
-        onEngine {
-            _ = sendPacketDirected(packet, to: peerID)
-        }
-    }
-
-    func signPacketForBroadcast(_ packet: BitchatPacket) -> BitchatPacket {
-        return noiseService.signPacket(packet) ?? packet
-    }
-    
-    func getConnectedPeers() -> [PeerID] {
-        return onEngine {
-            peerRegistry.connectedPeerIDs
-        }
-    }
-
-    func hasSyncTargets() -> Bool {
-        readLinkState(\.hasActiveLinks)
-    }
-}
-
-// MARK: - Radio controller integration
-
-extension BLEService: BLERadioControllerDelegate {
-    func radioIsPanicSuspended() -> Bool {
-        isPanicSuspended
-    }
-
-    func radioIsAppActive() -> Bool {
-        #if os(iOS)
-        return isAppActive
-        #else
-        return true
-        #endif
-    }
-
-    func radioTearDownPeripheralLink(_ peripheralID: String) {
-        // bleQueue (the controller's queue): physical discard now, identity
-        // retirement via the port.
-        discardPeripheralLinkPhysical(peripheralID)
-        emitLinkEvent(.peripheralLinkEnded(peripheralID: peripheralID, runPeerBookkeeping: false))
-    }
-
-    func radioDidQueueConnectionCandidate() {
-        wakeMaintenanceCadenceIfNeeded()
-    }
-
-    /// bleQueue half of a peripheral-link teardown: the link's write
-    /// backpressure and its physical link-state entry. Identity retirement
-    /// (proof, epoch, binding repair) rides a separate engine hop —
-    /// `retirePeripheralLinkIdentity`. bleQueue-confined.
-    func discardPeripheralLinkPhysical(_ peripheralID: String) {
-        pendingPeripheralWrites.discardAll(for: peripheralID)
-        linkStateStore.removePeripheral(peripheralID)
-    }
-
-    /// Engine half of a peripheral-link teardown: retires the link's Noise
-    /// proof and revalidation epoch, and its binding — repairing the peer's
-    /// preferred link onto a connected survivor, preferring a writable one
-    /// (a link mid-service-rediscovery would strand directed sends until
-    /// its characteristic comes back). Returns the peer that owned the
-    /// binding. Engine-confined.
-    @discardableResult
-    func retirePeripheralLinkIdentity(_ peripheralID: String) -> PeerID? {
-        linkAuth.retireLink(.peripheral(peripheralID))
-        return linkBindings.peripheralRemoved(peripheralID) { remaining in
-            let alive = readLinkState { store in
-                remaining.compactMap { uuid -> (uuid: String, writable: Bool)? in
-                    guard let state = store.state(forPeripheralID: uuid),
-                          state.isConnected else { return nil }
-                    return (uuid, state.characteristic != nil)
-                }
-            }
-            return (alive.first(where: \.writable) ?? alive.first)?.uuid
-        }
-    }
-
-    /// Binds only live physical links, preserving the store-era guard that
-    /// a binding can never precede its link (a lost race against a
-    /// concurrent physical removal is healed by that removal's queued
-    /// identity retirement). Engine-confined.
-    func bindPeripheralLink(_ peripheralUUID: String, to peerID: PeerID) {
-        guard readLinkState({ $0.state(forPeripheralID: peripheralUUID) }) != nil else { return }
-        linkBindings.bindPeripheral(peripheralUUID, to: peerID)
-    }
-
-    /// Whether the peer holds a live direct link in either role: bindings
-    /// (engine) joined against physical liveness (readLinkState).
-    /// Engine-confined.
-    func directLinkState(for peerID: PeerID) -> BLEDirectLinkState {
-        let hasPeripheral = linkBindings.preferredPeripheralUUID(for: peerID)
-            .flatMap { uuid in readLinkState { $0.state(forPeripheralID: uuid)?.isConnected } } ?? false
-        return BLEDirectLinkState(
-            hasPeripheral: hasPeripheral,
-            hasCentral: linkBindings.hasCentral(boundTo: peerID)
-        )
-    }
-}
-
-
-// MARK: - Private Media Deletion
-
-extension BLEService: PrivateMediaDeletionPersisting {
-    @MainActor
-    func persistDeletedPrivateMedia(
-        messageIDs: [String],
-        payloadRelativePaths: [String: String],
-        completion: @escaping @MainActor (Bool) -> Void
-    ) {
-        let fileStore = incomingFileStore
-        messageQueue.async {
-            let persisted = fileStore.commitPrivateMediaDeletion(
-                messageIDs: messageIDs,
-                payloadRelativePaths: payloadRelativePaths
-            )
-            Task { @MainActor in
-                completion(persisted)
-            }
-        }
-    }
-
-    @MainActor
-    func removeLegacyPrivateMediaPayload(relativePath: String) {
-        let fileStore = incomingFileStore
-        messageQueue.async {
-            fileStore.removeLegacyIncomingFile(relativePath: relativePath)
-        }
-    }
-}
 
 // MARK: - Private Helpers
 
@@ -3461,7 +2561,7 @@ extension BLEService {
         )
     }
 
-    private func applyRouteIfAvailable(_ packet: BitchatPacket, to recipient: PeerID) -> BitchatPacket {
+    func applyRouteIfAvailable(_ packet: BitchatPacket, to recipient: PeerID) -> BitchatPacket {
         let now = Date()
         let route = BLESourceRouteOriginationPolicy.route(
             for: packet,
@@ -3508,7 +2608,7 @@ extension BLEService {
     // sync-read it here. The bindings half of a combined view comes from
     // the engine-owned identity domain directly.
 
-    private func readLinkState<T>(_ body: (BLELinkStateStore) -> T) -> T {
+    func readLinkState<T>(_ body: (BLELinkStateStore) -> T) -> T {
         if DispatchQueue.getSpecific(key: bleQueueKey) != nil {
             return body(linkStateStore)
         } else {
@@ -3519,7 +2619,7 @@ extension BLEService {
     /// Snapshots both physical link tables and the peripheral characteristic in
     /// a single `bleQueue.sync` hop alongside the engine's central-UUID bindings.
     /// Engine-confined.
-    private func snapshotAllLinks() -> (
+    func snapshotAllLinks() -> (
         peripheralStates: [BLEPeripheralLinkState],
         centralSnapshot: BLESubscribedCentralSnapshot,
         characteristic: CBMutableCharacteristic?
@@ -3539,7 +2639,7 @@ extension BLEService {
 
     /// Snapshots a single peer's preferred peripheral and subscribed central
     /// in a single `bleQueue.sync` hop. Engine-confined.
-    private func snapshotDirectLinks(for peerID: PeerID) -> (peripheralState: BLEPeripheralLinkState?, central: CBCentral?) {
+    func snapshotDirectLinks(for peerID: PeerID) -> (peripheralState: BLEPeripheralLinkState?, central: CBCentral?) {
         let preferredPeripheralUUID = linkBindings.preferredPeripheralUUID(for: peerID)
         let centralPeerBindings = linkBindings.centralPeersByUUID
         let (peripheralState, centrals) = readLinkState { store in
@@ -3557,7 +2657,7 @@ extension BLEService {
     
     // MARK: Helpers: IDs, selection, and write backpressure
     
-    private func writeOrEnqueue(_ data: Data, to peripheral: CBPeripheral, characteristic: CBCharacteristic, priority: BLEOutboundWritePriority) {
+    func writeOrEnqueue(_ data: Data, to peripheral: CBPeripheral, characteristic: CBCharacteristic, priority: BLEOutboundWritePriority) {
         // BLE operations run on bleQueue; keep queue affinity
         bleQueue.async { [weak self] in
             guard let self = self else { return }
@@ -3593,7 +2693,7 @@ extension BLEService {
     /// owns bindings and rebinds, so it is serialized against identity
     /// changes by construction); only the physical admission hops to
     /// `bleQueue`.
-    private func writeOrEnqueueIfAccepted(
+    func writeOrEnqueueIfAccepted(
         _ data: Data,
         to peripheral: CBPeripheral,
         characteristic: CBCharacteristic,
@@ -3673,13 +2773,13 @@ extension BLEService {
     }
 
     /// Periodically try to drain pending notifications as a backup mechanism
-    private func drainPendingNotificationsIfPossible() {
+    func drainPendingNotificationsIfPossible() {
         guard !pendingNotifications.isEmpty else { return }
         drainPendingNotifications(logPrefix: "🔄 Periodic drain: sent")
     }
 
     /// Periodically try to drain pending writes for all connected peripherals
-    private func drainAllPendingWrites() {
+    func drainAllPendingWrites() {
         guard !pendingPeripheralWrites.isEmpty else { return }
         let uuids = pendingPeripheralWrites.peripheralIDs
         for uuid in uuids {
@@ -3937,316 +3037,6 @@ extension BLEService {
         }
     }
     
-    // MARK: Fragmentation (Required for messages > BLE MTU)
-    
-    @discardableResult
-    private func sendFragmentedPacket(
-        _ packet: BitchatPacket,
-        pad: Bool,
-        maxChunk: Int? = nil,
-        directedOnlyPeer: PeerID? = nil,
-        transferId: String? = nil,
-        requireDirectPeerLink: Bool = false,
-        requireNoiseAuthenticatedPeerLink: Bool = false,
-        requiresPrivateMediaAdmission: Bool = false
-    ) -> Bool {
-        let request = BLEOutboundFragmentTransferRequest(
-            packet: packet,
-            pad: pad,
-            maxChunk: maxChunk,
-            directedPeer: directedOnlyPeer,
-            transferId: transferId,
-            requireDirectPeerLink: requireDirectPeerLink,
-            requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink
-        )
-
-        let result: BLEOutboundFragmentTransferScheduler.SubmitResult? = onEngine {
-            if requiresPrivateMediaAdmission {
-                guard let transferId else { return nil }
-                // This lock is taken while the scheduler is already
-                // engine-confined. Cancellation takes the admission lock
-                // synchronously but never waits on the engine, avoiding
-                // lock inversion while giving submit/cancel one linear order.
-                return privateMediaTransferAdmissions.withActive(transferId) {
-                    outboundFragmentTransfers.submit(
-                        request,
-                        maxConcurrentTransfers: TransportConfig.bleMaxConcurrentTransfers
-                    )
-                }
-            }
-            return outboundFragmentTransfers.submit(
-                request,
-                maxConcurrentTransfers: TransportConfig.bleMaxConcurrentTransfers
-            )
-        }
-        guard let result else {
-            if let transferId, requiresPrivateMediaAdmission {
-                privateMediaTransferAdmissions.finish(transferId)
-            }
-            return false
-        }
-        if let transferId, requiresPrivateMediaAdmission {
-            // The scheduler now owns normal cancellation (active or pending).
-            privateMediaTransferAdmissions.finish(transferId)
-        }
-        return handleFragmentTransferSubmitResult(result)
-    }
-
-    @discardableResult
-    private func handleFragmentTransferSubmitResult(_ result: BLEOutboundFragmentTransferScheduler.SubmitResult) -> Bool {
-        switch result {
-        case let .start(request, reservedTransferId):
-            return startFragmentedPacket(request, reservedTransferId: reservedTransferId)
-
-        case let .queued(_, transferId, _):
-            if let transferId {
-                SecureLogger.debug("🚦 Queued media transfer \(transferId.prefix(8))… waiting for slot", category: .session)
-            } else {
-                SecureLogger.debug("🚦 Queued fragment transfer waiting for slot", category: .session)
-            }
-            return false
-
-        case let .rejectedStrict(_, transferId):
-            SecureLogger.debug(
-                "🚫 Strict directed fragment transfer \(transferId?.prefix(8) ?? "?")… rejected while scheduler busy",
-                category: .session
-            )
-            return false
-
-        case let .droppedDuplicate(_, activeTransferId):
-            SecureLogger.debug(
-                "🔁 Skipping duplicate outbound transfer — same content already in flight as \(activeTransferId?.prefix(8) ?? "?")…",
-                category: .session
-            )
-            return false
-        }
-    }
-
-    @discardableResult
-    private func startFragmentedPacket(
-        _ request: BLEOutboundFragmentTransferRequest,
-        reservedTransferId: String?
-    ) -> Bool {
-        let releaseReservedSlot: (String) -> Void = { [weak self] id in
-            guard let self = self else { return }
-            TransferProgressManager.shared.cancel(id: id)
-            messageQueue.async { [weak self] in
-                guard let self else { return }
-                let pauseToken = self.outboundFragmentTransfers.scanPauseToken(for: id)
-                if self.outboundFragmentTransfers.releaseReservation(id) != nil,
-                   let pauseToken {
-                    self.bleQueue.async { [weak self] in
-                        self?.radio.endFragmentScanPause(token: pauseToken)
-                    }
-                }
-            }
-            self.messageQueue.async { [weak self] in
-                self?.startNextPendingTransferIfNeeded()
-            }
-        }
-
-        guard let plan = BLEOutboundFragmentPlanner.makePlan(
-            for: request,
-            defaultChunkSize: defaultFragmentSize,
-            bleMaxMTU: bleMaxMTU
-        ) else {
-            if let id = reservedTransferId {
-                releaseReservedSlot(id)
-            }
-            return false
-        }
-
-        // Lightweight pacing to reduce floods and allow BLE buffers to drain.
-        // Pause scanning during long fragment trains to save battery and keep
-        // it paused via BLERadioController until overlapping transfers finish.
-        let pauseToken: UUID? = plan.shouldPauseScanning ? UUID() : nil
-        let pauseDuration = Double(min(
-            TransportConfig.bleExpectedWriteMaxMs,
-            plan.totalFragments * TransportConfig.bleExpectedWritePerFragmentMs
-        )) / 1_000.0
-
-        let transferIdentifier: String?
-        if let id = reservedTransferId {
-            let activated: Bool = onEngine {
-                let didActivate = self.outboundFragmentTransfers.activateReservedTransfer(
-                    id: id,
-                    totalFragments: plan.totalFragments,
-                    workItems: [],
-                    scanPauseToken: pauseToken
-                )
-                if didActivate, let pauseToken {
-                    self.bleQueue.async { [weak self] in
-                        self?.radio.beginFragmentScanPause(token: pauseToken, duration: pauseDuration)
-                    }
-                }
-                return didActivate
-            }
-            // Cancellation may remove the reservation between submit and plan
-            // construction. Treat that as cancellation, not as permission to
-            // schedule an untracked fragment train.
-            guard activated else { return false }
-            TransferProgressManager.shared.start(id: id, totalFragments: plan.totalFragments)
-            transferIdentifier = id
-        } else {
-            if let pauseToken {
-                bleQueue.async { [weak self] in
-                    self?.radio.beginFragmentScanPause(token: pauseToken, duration: pauseDuration)
-                }
-            }
-            transferIdentifier = nil
-        }
-
-        let sendFragment: (BitchatPacket) -> Bool = { [weak self] fragmentPacket in
-            guard let self else { return false }
-            if request.requireDirectPeerLink, let directedPeer = request.directedPeer {
-                return self.sendPacketDirected(
-                    fragmentPacket,
-                    to: directedPeer,
-                    requireDirectPeerLink: true,
-                    requireNoiseAuthenticatedPeerLink: request.requireNoiseAuthenticatedPeerLink
-                )
-            }
-            if let route = request.packet.route, !route.isEmpty, let nextHop = request.directedPeer {
-                return self.sendPacketDirected(fragmentPacket, to: nextHop)
-            }
-            self.broadcastPacket(fragmentPacket)
-            return true
-        }
-
-        // Strict courier handoff is transactional at the fragment-admission
-        // boundary: every fragment must enter the intended authenticated
-        // link or its bounded retry queue before the durable owner may commit.
-        // A partial train is harmlessly abandoned and the envelope stays
-        // retryable with a fresh fragment ID on the next encounter.
-        if request.requireDirectPeerLink {
-            let admitted = plan.fragmentPackets.allSatisfy { fragmentPacket in
-                guard sendFragment(fragmentPacket) else { return false }
-                if let transferId = transferIdentifier {
-                    markFragmentSent(transferId: transferId)
-                }
-                return true
-            }
-            guard admitted else {
-                if let id = reservedTransferId {
-                    releaseReservedSlot(id)
-                }
-                return false
-            }
-            return true
-        }
-
-        var scheduledItems: [(item: DispatchWorkItem, index: Int)] = []
-
-        for (index, fragmentPacket) in plan.fragmentPackets.enumerated() {
-            let workItem = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                if let transferId = transferIdentifier {
-                    let isActive = onEngine { self.outboundFragmentTransfers.isActive(transferId) }
-                    guard isActive else { return }
-                }
-                if fragmentPacket.recipientID == nil || fragmentPacket.recipientID?.allSatisfy({ $0 == 0xFF }) == true {
-                    self.gossipSyncManager?.onPublicPacketSeen(fragmentPacket)
-                }
-                _ = sendFragment(fragmentPacket)
-                if let transferId = transferIdentifier {
-                    self.markFragmentSent(transferId: transferId)
-                }
-            }
-
-            scheduledItems.append((item: workItem, index: index))
-        }
-
-        if let transferId = transferIdentifier {
-            let workItems = scheduledItems.map { $0.item }
-            messageQueue.async { [weak self] in
-                _ = self?.outboundFragmentTransfers.updateWorkItems(workItems, for: transferId)
-            }
-        }
-
-        for (workItem, index) in scheduledItems {
-            let delayMs = index * plan.spacingMs
-            engineScheduler.schedule(after: Double(delayMs) / 1_000, execute: workItem)
-        }
-        return true
-    }
-    
-    // MARK: - Fragmentation (Required for messages > BLE MTU)
-
-    private func markFragmentSent(transferId: String) {
-        messageQueue.async { [weak self] in
-            guard let self = self else { return }
-
-            let pauseToken = self.outboundFragmentTransfers.scanPauseToken(for: transferId)
-            switch self.outboundFragmentTransfers.markFragmentSent(transferId: transferId) {
-            case .progress, .complete:
-                TransferProgressManager.shared.recordFragmentSent(id: transferId)
-
-            case .missing:
-                return
-            }
-
-            if !self.outboundFragmentTransfers.isActive(transferId) {
-                if let pauseToken {
-                    self.bleQueue.async { [weak self] in
-                        self?.radio.endFragmentScanPause(token: pauseToken)
-                    }
-                }
-                self.messageQueue.async { [weak self] in
-                    self?.startNextPendingTransferIfNeeded()
-                }
-            }
-        }
-    }
-
-    private func startNextPendingTransferIfNeeded() {
-        let results = onEngine {
-            outboundFragmentTransfers.reservePendingStarts(maxConcurrentTransfers: TransportConfig.bleMaxConcurrentTransfers)
-        }
-
-        for result in results {
-            messageQueue.async { [weak self] in
-                self?.handleFragmentTransferSubmitResult(result)
-            }
-        }
-    }
-    
-    private func handleFragment(_ packet: BitchatPacket, from peerID: PeerID, receivedFrom: PeerID? = nil) -> Bool {
-        if DispatchQueue.getSpecific(key: messageQueueKey) != nil {
-            return fragmentHandler.handle(packet, from: peerID, receivedFrom: receivedFrom)
-        } else {
-            return onEngine {
-                fragmentHandler.handle(packet, from: peerID, receivedFrom: receivedFrom)
-            }
-        }
-    }
-
-    /// Builds the fragment handler environment. All queue hops stay here so
-    /// `BLEFragmentHandler` remains queue-agnostic and synchronously testable.
-    private func makeFragmentHandlerEnvironment() -> BLEFragmentHandlerEnvironment {
-        BLEFragmentHandlerEnvironment(
-            localPeerID: { [weak self] in
-                self?.myPeerID ?? PeerID(str: "")
-            },
-            trackPacketSeen: { [weak self] packet in
-                self?.gossipSyncManager?.onPublicPacketSeen(packet)
-            },
-            appendFragment: { [weak self] header in
-                guard let self = self else {
-                    return .stored(header: header, started: false)
-                }
-                return onEngine {
-                    self.fragmentAssemblyBuffer.append(header, maxInFlightAssemblies: self.maxInFlightAssemblies)
-                }
-            },
-            isAcceptedIngressPayload: { [weak self] packet, innerSender in
-                self?.isAcceptedIngressPayload(packet, from: innerSender) ?? false
-            },
-            processReassembledPacket: { [weak self] packet, peerID in
-                self?.handleReceivedPacket(packet, from: peerID)
-            }
-        )
-    }
-    
     // MARK: Link-event port (bleQueue → engine)
 
     /// The single upward entry of the link-layer port: the bleQueue side
@@ -4413,8 +3203,10 @@ extension BLEService {
             // Broadcast duplicate suppression: if a distinct neighbor already
             // relayed this broadcast while our own relay is waiting in its
             // jitter window, cancel our scheduled relay in dense graphs.
-            // Fragments and directed packets are excluded.
+            // Fragments, live voice frames (not gossip-synced), and directed
+            // packets are excluded.
             if packet.type != MessageType.fragment.rawValue,
+               packet.type != MessageType.voiceFrame.rawValue,
                BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
                !priorIngressPeers.contains(context.receivedFromPeerID),
                BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount) {
@@ -4658,836 +3450,6 @@ extension BLEService {
         engineScheduler.schedule(after: Double(decision.delayMs) / 1_000, execute: work)
     }
     
-    private func handleAnnounce(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
-        guard let result = announceHandler.handle(packet, from: peerID),
-              result.isVerified else {
-            return false
-        }
-
-        // Peers advertising PeerCapabilities (TLV 0x05) necessarily speak v2
-        // BinaryProtocol (capabilities shipped after v2 framing). Recording v2
-        // here lets source routing activate on verified announces without
-        // switching announce packets to v2 (which v1-only clients would drop).
-        if result.announcement.capabilities != nil {
-            meshTopology.recordObservedVersion(2, for: result.peerID.routingData)
-        }
-
-        // A verified direct announce proves the sender owns the link it came
-        // in on: bind an unbound link (deferred until after signature/trust
-        // verification so unverified announces can never hijack a peer's
-        // preferred link), heal any stale binding left by a peer-ID rotation,
-        // and consolidate duplicate same-role connections onto that link.
-        if result.isDirectAnnounce {
-            let messageID = BLEIngressLinkRegistry.messageID(for: packet)
-            verifiedDirectAnnounceOwners.set(messageID, value: result.peerID, now: Date())
-            rebindLinkAfterVerifiedDirectAnnounce(packet, to: result.peerID)
-            retireRedundantPeripheralLinks(packet, to: result.peerID)
-        }
-
-        // A capability bit in the public announce is only a discovery hint.
-        // Start authentication promptly for a directly connected candidate,
-        // but never pin private-media capability or trust prekey bundles until
-        // encrypted 0x21 state arrives from the completed Noise session.
-        let needsPrivateMediaProof = result.announcement.capabilities?.contains(.privateMedia) == true
-            && privateMediaSendPolicy(to: result.peerID) == .awaitingCapabilityProof
-        let needsPrekeySigningProof = result.announcement.capabilities?.contains(.prekeys) == true
-            && identityManager.authenticatedSigningPublicKey(
-                forFingerprint: result.announcement.noisePublicKey.sha256Fingerprint()
-            ) == nil
-        if result.isDirectAnnounce,
-           (needsPrivateMediaProof || needsPrekeySigningProof),
-           !noiseService.hasSession(with: result.peerID) {
-            initiateNoiseHandshake(with: result.peerID)
-        }
-
-        // A verified announce is the moment a signing key becomes bound to this
-        // owner's noise key: retry any prekey bundle that raced ahead of it.
-        drainPendingPrekeyBundles(for: result.peerID)
-
-        // Bridge courier watch: a verified announce may add a peer whose
-        // relay-parked drops we should start watching for.
-        onVerifiedPeerAnnounce?(result.peerID)
-
-        // Courier work: an announce is the moment we learn a peer's Noise
-        // static key, so check whether we're carrying mail addressed to them
-        // (or spray-able mail they could carry). Verified announces only.
-        guard !courierStore.isEmpty else { return true }
-        let noiseKey = result.announcement.noisePublicKey
-        let authenticatedIngress = result.isDirectAnnounce
-            && canDeliverSecurely(to: result.peerID)
-            && isNoiseAuthenticatedIngressLink(for: packet, peerID: result.peerID)
-        if authenticatedIngress {
-            // The session was established on this still-bound ingress link.
-            // A peer-level Noise session alone is not enough: it can outlive
-            // its physical link while a replay rebinds an attacker's link to
-            // the victim's ID.
-            deliverCourierMail(to: result.peerID, noiseKey: noiseKey)
-            sprayCourierMail(to: result.peerID, noiseKey: noiseKey, isVerifiedPeer: true)
-        } else {
-            // Relayed announce, or a direct-looking announce that has not yet
-            // proved link ownership with Noise: push a speculative copy while
-            // retaining the durable carried original.
-            deliverCourierMailRemotely(to: result.peerID, noiseKey: noiseKey)
-            if result.isDirectAnnounce,
-               !hasCurrentNoiseAuthenticatedLink(to: result.peerID) {
-                // A cached session may predate this physical link.
-                // rebindLinkAfterVerifiedDirectAnnounce performs its atomic
-                // ordinary reconnect after the binding is published.
-                if !noiseService.hasSession(with: result.peerID) {
-                    initiateNoiseHandshake(with: result.peerID)
-                }
-            }
-        }
-        return true
-    }
-
-    /// When a peer relaunches it rotates its ephemeral peer ID, but an
-    /// already-open BLE connection keeps its old peripheral/central→peerID
-    /// binding. Until that binding heals, the rotated peer shows up twice in
-    /// the peer list and its directed traffic on this link is dropped as
-    /// spoofed. A signature-verified direct announce proves the claimed
-    /// sender owns the link it arrived on, so rebind the link to the new ID
-    /// and retire the old identity.
-    /// Engine-confined: the whole rebind — containment checks, proof
-    /// retirement, binding flip, reconnect decision, and rotated-identity
-    /// retirement — is one engine slot, so no observer can see a
-    /// half-applied rotation. Only the physical connection cancels hop to
-    /// bleQueue.
-    /// Binds a previously unbound link only after the direct announce it
-    /// carried passed full signature and trust-policy verification. Refuses to
-    /// overwrite `preferredPeripheral` when `peerID` already owns a different
-    /// Noise-authenticated peripheral link. Engine-confined.
-    private func bindUnboundLinkAfterVerifiedDirectAnnounce(_ link: BLEIngressLinkID, to peerID: PeerID) {
-        switch link {
-        case .peripheral(let peripheralUUID):
-            let hasOtherAuthenticatedPeripheral = linkAuth.links(ownedBy: peerID).contains { existingLink in
-                guard case .peripheral(let existingUUID) = existingLink, existingUUID != peripheralUUID else {
-                    return false
-                }
-                return linkBindings.peer(forPeripheralID: existingUUID) == peerID
-            }
-            guard !hasOtherAuthenticatedPeripheral else {
-                SecureLogger.warning(
-                    "🚫 Refusing unbound peripheral bind to \(peerID.id.prefix(8))…: peer already owns a Noise-authenticated peripheral link",
-                    category: .security
-                )
-                return
-            }
-            bindPeripheralLink(peripheralUUID, to: peerID)
-        case .central(let centralUUID):
-            linkBindings.bindCentral(centralUUID, to: peerID)
-        }
-        refreshLocalTopology()
-    }
-
-    private func rebindLinkAfterVerifiedDirectAnnounce(_ packet: BitchatPacket, to peerID: PeerID) {
-        guard let link = ingressLinks.link(for: packet) else { return }
-        let linkUUID: String
-        let previousPeerID: PeerID?
-        switch link {
-        case .peripheral(let peripheralUUID):
-            linkUUID = peripheralUUID
-            previousPeerID = linkBindings.peer(forPeripheralID: peripheralUUID)
-        case .central(let centralUUID):
-            linkUUID = centralUUID
-            previousPeerID = linkBindings.peer(forCentralUUID: centralUUID)
-        }
-        guard let previousPeerID else {
-            bindUnboundLinkAfterVerifiedDirectAnnounce(link, to: peerID)
-            refreshNoiseSessionForVerifiedDirectLink(
-                link: link,
-                peerID: peerID
-            )
-            return
-        }
-        guard previousPeerID != peerID else {
-            refreshNoiseSessionForVerifiedDirectLink(
-                link: link,
-                peerID: peerID
-            )
-            return
-        }
-
-        // The signature does not authenticate directness (TTL is excluded
-        // from signing because relays mutate it), so a "verified direct"
-        // announce can be a replay of another peer's fresh announce with
-        // its TTL restored. Contain what a forged rebind could do:
-        // never steal an identity another live link already owns, and
-        // allow at most one rebind per link per cooldown window so two
-        // identities can't fight over a link in a replay flip-flop.
-        guard linkBindings.links(to: peerID).isEmpty else {
-            SecureLogger.warning("🚫 Refusing link rebind to \(peerID.id.prefix(8))…: identity already owns another live link", category: .security)
-            return
-        }
-        let now = Date()
-        guard linkAuth.permitRebind(
-            linkUUID: linkUUID,
-            now: now,
-            cooldown: TransportConfig.bleLinkRebindCooldownSeconds
-        ) else {
-            SecureLogger.warning("🚫 Refusing link rebind to \(peerID.id.prefix(8))…: rebind cooldown active for this link", category: .security)
-            return
-        }
-
-        // A Noise proof belongs to the old physical binding. Never carry
-        // it across an announce-driven rebind, whose direct TTL is
-        // replayable; the new owner must complete a fresh handshake.
-        linkAuth.retireLink(link)
-        switch link {
-        case .peripheral(let peripheralUUID):
-            bindPeripheralLink(peripheralUUID, to: peerID)
-        case .central(let centralUUID):
-            linkBindings.bindCentral(centralUUID, to: peerID)
-        }
-        // Same engine slot as the rebind: no observer may see the new
-        // binding while a cached peer-level sender is still considered
-        // established.
-        refreshNoiseSessionForVerifiedDirectLink(
-            link: link,
-            peerID: peerID
-        )
-        SecureLogger.debug("🔄 Rebinding link after peer-ID rotation: \(previousPeerID.id.prefix(8))… → \(peerID.id.prefix(8))…", category: .session)
-        refreshLocalTopology()
-        // The announce that triggered this rebind was upserted as
-        // disconnected: the registry ran while the link still belonged
-        // to the previous ID (the ambiguous state BLEAnnounceHandler
-        // denies the connected shortcut). The rebind has now
-        // containment-checked the claim and the identity owns a live
-        // link, so promote it — otherwise a healed rotation leaves a
-        // live link that reads as disconnected until the next announce.
-        promoteReboundPeerToConnected(peerID)
-        // Any other peripheral links still bound to the rotated-away ID
-        // are stale duplicates of the same physical device (its restored
-        // connections outlived the relaunch that rotated the ID): cancel
-        // them now instead of leaving ghost links that spray duplicate
-        // traffic until the inactivity timeout.
-        cancelBoundPeripheralLinks(to: previousPeerID, keeping: linkUUID)
-        // Links we cannot cancel (the remote owns its central connections)
-        // must still stop claiming the dead identity, or it lingers as a
-        // ghost peer that the NEW identity's own traffic keeps refreshing
-        // (issue #1538).
-        releaseLinksBoundToRotatedPeer(previousPeerID)
-        retireRotatedPeer(previousPeerID)
-    }
-
-    /// Unbinds every link still bound to an identity a verified direct
-    /// announce just rotated away from, and retires those links' Noise
-    /// proofs.
-    ///
-    /// Release, deliberately not rebind: a rotation announce proves only
-    /// that *its own* link's device now presents as the new ID, so binding
-    /// a different link to that ID on this evidence is exactly what the
-    /// #1401 containment rule ("never steal an identity another live link
-    /// already owns") forbids — and that rule stays intact. Unbinding is
-    /// strictly less trusting than any binding, and it is correct under
-    /// both readings of a second link bound to the retired ID: either it is
-    /// the same physical device (dual links to one phone, the field case),
-    /// or one of the two links is a spoofer holding a forged binding —
-    /// since a peer ID is derived from a Noise key fingerprint, two devices
-    /// cannot both legitimately own it. Dropping the binding is right in
-    /// the first case and a win in the second.
-    ///
-    /// Released links then converge through the ordinary unbound-link path:
-    /// the next raw direct announce on the link binds it to whoever it
-    /// actually carries. Until then the link's frames attribute to their
-    /// claimed sender rather than to a dead ID.
-    ///
-    /// Residual (unchanged in kind from what the containment already
-    /// accepts): an attacker who has bound their own link to X — possible
-    /// by replaying X's raw announce onto an unbound link — can drive a
-    /// rebind on it and so evict X's registry entry. X's next announce
-    /// re-binds its real links and restores presence, and the per-link
-    /// rebind cooldown bounds the repetition rate.
-    private func releaseLinksBoundToRotatedPeer(_ peerID: PeerID) {
-        for link in linkBindings.links(to: peerID) {
-            linkAuth.retireLink(link)
-            switch link {
-            case .peripheral(let peripheralUUID):
-                // No survivor: every link this peer holds is being released.
-                _ = linkBindings.peripheralRemoved(peripheralUUID) { _ in nil }
-            case .central(let centralUUID):
-                _ = linkBindings.centralRemoved(centralUUID)
-            }
-        }
-    }
-
-    /// After a restore relaunch the same phone can reappear under a fresh
-    /// peripheral UUID while its restored connection lives on, leaving
-    /// several live central-role connections to one peer that each carry
-    /// every packet (field-verified: every voice frame arrived 2-3x). A
-    /// verified direct announce is the consolidation point: keep the link it
-    /// proves live (or the peer's most recently bound one) and cancel the
-    /// rest. Only same-role duplicates are touched — one connection per role
-    /// is the normal dual-role topology — and only connections we own as
-    /// central: the peer's central subscriptions on our peripheral manager
-    /// are its connections to cancel, and it runs this same policy.
-    ///
-    /// Directness is forgeable (TTL is unsigned), so a replayed announce
-    /// could nominate the replayer's link as the survivor. Containment
-    /// mirrors the rotation rebind: only links already BOUND to the peer are
-    /// retired (announce-evidenced, never pre-announce links), at most one
-    /// retirement per peer per cooldown window, and the peer keeps a live
-    /// link either way.
-    private func retireRedundantPeripheralLinks(_ packet: BitchatPacket, to peerID: PeerID) {
-        let ingressLink = ingressLinks.link(for: packet)
-        let now = Date()
-        var ingressPeripheralUUID: String?
-        if case .peripheral(let uuid) = ingressLink {
-            ingressPeripheralUUID = uuid
-        }
-        guard let keptUUID = BLERedundantLinkPolicy.keptPeripheralUUID(
-            ingressPeripheralUUID: ingressPeripheralUUID,
-            mostRecentlyBoundUUID: linkBindings.preferredPeripheralUUID(for: peerID),
-            links: peripheralLinkPolicySnapshot(),
-            peerID: peerID
-        ) else { return }
-
-        guard linkAuth.permitRedundantRetirement(
-            peerID: peerID,
-            now: now,
-            cooldown: TransportConfig.bleLinkRebindCooldownSeconds
-        ) else { return }
-        // The survivor becomes the peer's reverse-mapped link so directed
-        // sends follow the consolidation.
-        bindPeripheralLink(keptUUID, to: peerID)
-        cancelBoundPeripheralLinks(to: peerID, keeping: keptUUID)
-        refreshLocalTopology()
-    }
-
-    /// Cancels our central-role connections whose link is bound to `peerID`,
-    /// except `keptUUID`. Engine-confined: each binding is retired BEFORE
-    /// the cancel is issued, so didDisconnectPeripheral's identity hop sees
-    /// no peer binding and skips its peer-disconnect bookkeeping — the peer
-    /// is still live (on the kept link, or under its rotated identity).
-    /// Only the physical discard and the CoreBluetooth cancel hop to
-    /// bleQueue.
-    private func cancelBoundPeripheralLinks(to peerID: PeerID, keeping keptUUID: String?) {
-        let retiring = BLERedundantLinkPolicy.peripheralUUIDsToRetire(
-            links: peripheralLinkPolicySnapshot(),
-            peerID: peerID,
-            keeping: keptUUID ?? ""
-        )
-        for uuid in retiring {
-            retirePeripheralLinkIdentity(uuid)
-            SecureLogger.info(
-                "🔗 Retiring redundant link \(uuid.prefix(8))… bound to \(peerID.id.prefix(8))…\(keptUUID.map { " (keeping \($0.prefix(8))…)" } ?? "")",
-                category: .session
-            )
-            bleQueue.async { [weak self] in
-                guard let self,
-                      let state = self.linkStateStore.state(forPeripheralID: uuid) else { return }
-                self.discardPeripheralLinkPhysical(uuid)
-                self.centralManager?.cancelPeripheralConnection(state.peripheral)
-            }
-        }
-    }
-
-    /// Engine-confined: physical link rows joined with their engine-owned
-    /// bindings.
-    private func peripheralLinkPolicySnapshot() -> [BLERedundantLinkPolicy.PeripheralLink] {
-        let physical = readLinkState { store in
-            store.peripheralStates.map {
-                (uuid: $0.peripheral.identifier.uuidString,
-                 isConnected: $0.isConnected,
-                 hasCharacteristic: $0.characteristic != nil,
-                 lastConnectedAt: $0.lastConnectedAt)
-            }
-        }
-        return physical.map {
-            BLERedundantLinkPolicy.PeripheralLink(
-                uuid: $0.uuid,
-                peerID: linkBindings.peer(forPeripheralID: $0.uuid),
-                isConnected: $0.isConnected,
-                hasCharacteristic: $0.hasCharacteristic,
-                lastConnectedAt: $0.lastConnectedAt
-            )
-        }
-    }
-
-    /// After a successful verified rebind the new identity owns a live link,
-    /// but its announce was stored disconnected (the link was still bound to
-    /// the rotated-away ID when the registry upsert ran). Flip it to
-    /// connected and republish so routing and the peer list see the healed
-    /// link. The `.peerConnected` UI event already fired from the announce
-    /// path (new/reconnected + direct), so only list state needs refreshing.
-    private func promoteReboundPeerToConnected(_ peerID: PeerID) {
-        let promoted = peerRegistry.mutate { $0.markConnected(peerID) }
-        guard promoted else { return }
-        refreshLocalTopology()
-        publishFullPeerData()
-        notifyUI { [weak self] in
-            guard let self else { return }
-            let currentPeerIDs = self.peerRegistry.peerIDs
-            self.deliverTransportEvent(.peerListUpdated(currentPeerIDs))
-        }
-    }
-
-    /// Rotation is an implicit leave of the old identity: drop it immediately
-    /// instead of letting a ghost duplicate linger for the reachability
-    /// retention window.
-    private func retireRotatedPeer(_ peerID: PeerID) {
-        let removed = peerRegistry.mutate { $0.remove(peerID) != nil }
-        guard removed else { return }
-        gossipSyncManager?.removeAnnouncementForPeer(peerID)
-        refreshLocalTopology()
-        notifyUI { [weak self] in
-            guard let self else { return }
-            let currentPeerIDs = self.peerRegistry.peerIDs
-            self.deliverTransportEvent(.peerDisconnected(peerID))
-            self.deliverTransportEvent(.peerListUpdated(currentPeerIDs))
-        }
-    }
-
-    /// Builds the announce handler environment. All queue hops stay here so
-    /// `BLEAnnounceHandler` remains queue-agnostic and synchronously testable.
-    private func makeAnnounceHandlerEnvironment() -> BLEAnnounceHandlerEnvironment {
-        BLEAnnounceHandlerEnvironment(
-            localPeerID: { [weak self] in
-                self?.myPeerID ?? PeerID(str: "")
-            },
-            messageTTL: messageTTL,
-            now: { Date() },
-            existingPeerKeys: { [weak self] peerID in
-                guard let self = self else { return (nil, nil) }
-                return onEngine {
-                    let info = self.peerRegistry.info(for: peerID)
-                    return (info?.noisePublicKey, info?.signingPublicKey)
-                }
-            },
-            persistedSigningPublicKey: { [weak self] peerID in
-                // Same synchronous identity-manager read pattern as
-                // signedSenderDisplayName(for:from:); the manager serializes
-                // access on its own internal queue.
-                guard let self = self else { return nil }
-                return self.identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID)
-                    .compactMap { $0.signingPublicKey }
-                    .first
-            },
-            authenticatedSigningPublicKey: { [weak self] noisePublicKey in
-                self?.identityManager.authenticatedSigningPublicKey(
-                    forFingerprint: noisePublicKey.sha256Fingerprint()
-                )
-            },
-            verifySignature: { [weak self] packet, signingPublicKey in
-                self?.noiseService.verifyPacketSignature(packet, publicKey: signingPublicKey) ?? false
-            },
-            linkState: { [weak self] peerID in
-                self?.directLinkState(for: peerID) ?? .none
-            },
-            linkBoundToOtherPeer: { [weak self] packet, peerID in
-                // Reads the CURRENT binding — i.e. the state before
-                // rebindLinkAfterVerifiedDirectAnnounce (which runs after the
-                // handler) may steal the link and promote the new owner to
-                // connected. See the caller in BLEAnnounceHandler for why the
-                // residual forged-presence window this leaves is accepted.
-                guard let self else { return false }
-                guard let link = self.ingressLinks.link(for: packet) else { return false }
-                guard let boundPeerID = self.linkBindings.boundPeer(for: link) else { return false }
-                return boundPeerID != peerID
-            },
-            withRegistryBarrier: { [weak self] body in
-                self?.onEngine { body() }
-            },
-            upsertVerifiedAnnounce: { [weak self] peerID, announcement, isConnected, now in
-                // Called from inside withRegistryBarrier; access registry directly.
-                guard let self = self else {
-                    return BLEPeerAnnounceUpdate(isNewPeer: false, wasDisconnected: false, previousNickname: nil)
-                }
-                return self.peerRegistry.mutate {
-                    $0.upsertVerifiedAnnounce(
-                        peerID: peerID,
-                        nickname: announcement.nickname,
-                        noisePublicKey: announcement.noisePublicKey,
-                        signingPublicKey: announcement.signingPublicKey,
-                        isConnected: isConnected,
-                        // Propagate `nil` (registry refused the announce because it
-                        // carries a signing key different from the pinned one) so
-                        // the handler's guard rejects it instead of overwriting the
-                        // pinned identity. Main's capabilities/bridgeGeohash are
-                        // preserved.
-                        now: now,
-                        capabilities: announcement.capabilities,
-                        bridgeGeohash: announcement.bridgeGeohash
-                    )
-                }
-            },
-            shouldEmitReconnectLog: { [weak self] peerID, now in
-                // Called from inside withRegistryBarrier; access debouncer directly.
-                self?.reconnectLogDebouncer.shouldEmit(
-                    peerID: peerID,
-                    now: now,
-                    minimumInterval: TransportConfig.bleReconnectLogDebounceSeconds
-                ) ?? false
-            },
-            updateTopology: { [weak self] peerID, neighbors in
-                self?.meshTopology.updateNeighbors(for: peerID.routingData, neighbors: neighbors)
-            },
-            persistIdentity: { [weak self] announcement in
-                self?.identityManager.upsertCryptographicIdentity(
-                    fingerprint: announcement.noisePublicKey.sha256Fingerprint(),
-                    noisePublicKey: announcement.noisePublicKey,
-                    signingPublicKey: announcement.signingPublicKey,
-                    claimedNickname: announcement.nickname
-                )
-            },
-            dedupContains: { [weak self] id in
-                self?.messageDeduplicator.contains(id) ?? true
-            },
-            dedupMarkProcessed: { [weak self] id in
-                self?.messageDeduplicator.markProcessed(id)
-            },
-            deliverAnnounceUIEvents: { [weak self] peerID, notifyPeerConnected, scheduleInitialSync in
-                // Single main-actor hop so event order is guaranteed:
-                // .peerConnected → initial sync scheduling → .peerListUpdated.
-                self?.notifyUI { [weak self] in
-                    guard let self = self else { return }
-                    if notifyPeerConnected {
-                        self.deliverTransportEvent(.peerConnected(peerID))
-                    }
-                    if scheduleInitialSync {
-                        self.gossipSyncManager?.scheduleInitialSyncToPeer(peerID, delaySeconds: 1.0)
-                    }
-                    // Get current peer list (after addition)
-                    let currentPeerIDs = self.peerRegistry.peerIDs
-                    self.requestPeerDataPublish()
-                    self.deliverTransportEvent(.peerListUpdated(currentPeerIDs))
-                }
-            },
-            trackPacketSeen: { [weak self] packet in
-                self?.gossipSyncManager?.onPublicPacketSeen(packet)
-            },
-            sendAnnounceBack: { [weak self] in
-                self?.sendAnnounce(forceSend: true)
-            },
-            scheduleAfterglow: { [weak self] delay in
-                self?.engineScheduler.schedule(after: delay) { [weak self] in
-                    self?.sendAnnounce(forceSend: true)
-                }
-            }
-        )
-    }
-
-    // MARK: - Board (geohash bulletin board)
-
-    /// Validates and stores an incoming board post or tombstone. Returns
-    /// whether the packet is worth relaying onward.
-    private func handleBoardPost(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
-        guard let wire = BoardWire.decode(from: packet.payload) else {
-            SecureLogger.warning("⚠️ Malformed board packet from \(peerID.id.prefix(8))…", category: .session)
-            return false
-        }
-        // Posts are self-authenticating: the payload embeds the author's
-        // Ed25519 key and signature, so verification does not depend on the
-        // author still being around to announce.
-        guard wire.verifySignature() else {
-            if logRateLimiter.shouldLog(key: "board-sig:\(peerID.id)") {
-                SecureLogger.warning("🚫 Dropping board packet with invalid signature from \(peerID.id.prefix(8))…", category: .security)
-            }
-            return false
-        }
-        switch boardStore.ingest(wire, packet: packet) {
-        case .accepted, .duplicate:
-            return true
-        case .rejected:
-            return false
-        }
-    }
-
-    /// Broadcasts a pre-signed board payload (post or tombstone) built by the
-    /// board manager, and ingests it locally so it shows up on our own board
-    /// and joins gossip sync immediately.
-    func sendBoardPayload(_ payload: Data) {
-        guard let wire = BoardWire.decode(from: payload), wire.verifySignature() else {
-            SecureLogger.error("❌ Refusing to send invalid board payload", category: .session)
-            return
-        }
-        messageQueue.async { [weak self] in
-            guard let self,
-                  let signedPacket = self.buildSignedBroadcastPacket(
-                    type: .boardPost,
-                    payload: payload,
-                    logLabel: "board packet"
-                  ) else { return }
-            self.markSelfBroadcastProcessed(signedPacket)
-            self.boardStore.ingest(wire, packet: signedPacket)
-            self.broadcastPacket(signedPacket)
-        }
-    }
-
-    // Handle REQUEST_SYNC: decode payload and respond with missing packets via sync manager
-    private func handleRequestSync(_ packet: BitchatPacket, from peerID: PeerID) {
-        if let recipientID = packet.recipientID,
-           !BLEPacketFreshnessPolicy.isBroadcastRecipient(recipientID),
-           recipientID != myPeerIDData {
-            return
-        }
-        // REQUEST_SYNC is link-local by design (always sent with ttl 0): a
-        // nonzero TTL means a crafted or relayed request, and answering one
-        // would let a single small packet fan a full store replay out of
-        // every node it reaches.
-        guard packet.ttl == 0 else {
-            if logRateLimiter.shouldLog(key: "sync-ttl:\(peerID.id)") {
-                SecureLogger.warning("🚫 Dropping REQUEST_SYNC with nonzero TTL from \(peerID.id.prefix(8))…", category: .security)
-            }
-            return
-        }
-        // A response can replay the entire gossip store, so require proof the
-        // requester owns the claimed sender ID: the request must verify
-        // against the signing key from that peer's announce.
-        let signingKey = peerRegistry.info(for: peerID)?.signingPublicKey
-        guard let signingKey, noiseService.verifyPacketSignature(packet, publicKey: signingKey) else {
-            if logRateLimiter.shouldLog(key: "sync-sig:\(peerID.id)") {
-                SecureLogger.warning("🚫 Dropping REQUEST_SYNC without verifiable signature from \(peerID.id.prefix(8))…", category: .security)
-            }
-            return
-        }
-        guard let req = RequestSyncPacket.decode(from: packet.payload) else {
-            SecureLogger.warning("⚠️ Malformed REQUEST_SYNC from \(peerID.id.prefix(8))…", category: .session)
-            return
-        }
-        gossipSyncManager?.handleRequestSync(from: peerID, request: req)
-    }
-    
-    // Mention parsing moved to ChatViewModel
-    
-    private func handleMessage(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
-        publicMessageHandler.handle(packet, from: peerID)
-    }
-
-    /// Builds the public-message handler environment. All queue hops stay here
-    /// so `BLEPublicMessageHandler` remains queue-agnostic and synchronously
-    /// testable.
-    private func makePublicMessageHandlerEnvironment() -> BLEPublicMessageHandlerEnvironment {
-        BLEPublicMessageHandlerEnvironment(
-            localPeerID: { [weak self] in
-                self?.myPeerID ?? PeerID(str: "")
-            },
-            localSigningPublicKey: { [weak self] in
-                self?.noiseService.getSigningPublicKeyData()
-            },
-            localNickname: { [weak self] in
-                self?.myNickname ?? ""
-            },
-            now: { Date() },
-            peersSnapshot: { [weak self] in
-                guard let self = self else { return [:] }
-                return self.peerRegistry.snapshotByID
-            },
-            verifyPacketSignature: { [weak self] packet, signingPublicKey in
-                self?.noiseService.verifyPacketSignature(packet, publicKey: signingPublicKey) ?? false
-            },
-            signedSenderDisplayName: { [weak self] packet, peerID in
-                self?.signedSenderDisplayName(for: packet, from: peerID)
-            },
-            trackPacketSeen: { [weak self] packet in
-                self?.gossipSyncManager?.onPublicPacketSeen(packet)
-            },
-            takeSelfBroadcastMessageID: { [weak self] packet in
-                // Caller is on messageQueue, where the tracker is owned.
-                self?.selfBroadcastTracker.takeMessageID(for: packet)
-            },
-            deliverPublicMessage: { [weak self] peerID, nickname, content, timestamp, messageID in
-                // Single main-actor hop delivering `.publicMessageReceived`.
-                self?.notifyUI { [weak self] in
-                    self?.deliverTransportEvent(
-                        .publicMessageReceived(
-                            peerID: peerID,
-                            nickname: nickname,
-                            content: content,
-                            timestamp: timestamp,
-                            messageID: messageID
-                        )
-                    )
-                }
-            }
-        )
-    }
-
-    /// Group broadcasts are opaque ciphertext to this layer: validate the
-    /// outer envelope framing and freshness before admitting them into gossip
-    /// backfill, relaying, or forwarding to the UI layer, where the group
-    /// coordinator decrypts and authenticates against the roster.
-    private func handleGroupMessage(_ packet: BitchatPacket, from _: PeerID) -> Bool {
-        let now = Date()
-        let nowMs = UInt64(now.timeIntervalSince1970 * 1000)
-        guard BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
-              !packet.payload.isEmpty,
-              packet.timestamp <= nowMs &+ TransportConfig.bleMaxTimestampSkewMs,
-              !BLEPacketFreshnessPolicy.isStale(
-                  timestampMilliseconds: packet.timestamp,
-                  now: now,
-                  maxAgeSeconds: 6 * 3600
-              ),
-              let envelope = GroupMessageEnvelope.decode(packet.payload),
-              envelope.ciphertext.count > 16 else { return false }
-
-        gossipSyncManager?.onPublicPacketSeen(packet)
-
-        let payload = packet.payload
-        let timestamp = Date(timeIntervalSince1970: TimeInterval(packet.timestamp) / 1000)
-        notifyUI { [weak self] in
-            self?.deliverTransportEvent(.groupMessageReceived(payload: payload, timestamp: timestamp))
-        }
-        return true
-    }
-
-    /// Inbound public live-voice packet: broadcast-only, freshness-gated, and
-    /// signature-verified against the claimed sender's announce (mirrors the
-    /// public-message identity gate — `senderID` is attacker-controlled, so a
-    /// valid packet signature is required before any audio reaches the UI).
-    /// Returns whether the packet was accepted; rejected packets must not be
-    /// relayed either, or spoofed 0x29 floods would still amplify.
-    private func handleVoiceFrame(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
-        guard peerID != myPeerID else { return false }
-        guard BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID) else { return false }
-        guard !BLEPacketFreshnessPolicy.isStale(
-            timestampMilliseconds: packet.timestamp,
-            now: Date(),
-            maxAgeSeconds: TransportConfig.pttPublicFrameMaxAgeSeconds
-        ) else { return false }
-
-        let peersSnapshot = peerRegistry.snapshotByID
-        let auth = verifyKnownPeerSignature(for: packet, peerID: peerID, peersSnapshot: peersSnapshot)
-        guard auth.verifiedViaRegistry || auth.signedDisplayName != nil else {
-            SecureLogger.warning("🚫 Dropping voice frame with missing/invalid signature for claimed sender \(peerID.id.prefix(8))…", category: .security)
-            return false
-        }
-        guard let senderNickname = BLEPeerSenderDisplayName.resolveKnownPeer(
-            peerID: peerID,
-            localPeerID: myPeerID,
-            localNickname: myNickname,
-            peers: peersSnapshot,
-            allowConnectedUnverified: false
-        ) ?? auth.signedDisplayName else {
-            return false
-        }
-
-        let payload = packet.payload
-        let timestamp = Date(timeIntervalSince1970: TimeInterval(packet.timestamp) / 1000)
-        notifyUI { [weak self] in
-            self?.deliverTransportEvent(.publicVoiceFrameReceived(
-                peerID: peerID,
-                nickname: senderNickname,
-                payload: payload,
-                timestamp: timestamp
-            ))
-        }
-        return true
-    }
-
-    private func handleNoiseHandshake(_ packet: BitchatPacket, from peerID: PeerID) {
-        let result = noisePacketHandler.handleHandshakeWithResult(
-            packet,
-            from: peerID
-        )
-        // An inbound message 1 quarantines the old transport receive-only.
-        // Keep its generation-bound BLE state intact: the manager's new
-        // handshaking generation already gates every outbound policy, while
-        // a rollback can become ready again without repeating capability
-        // proof or announce side effects. Only the exact handshake candidate's
-        // authenticated completion may promote the physical ingress link.
-        if result.didEstablishAuthenticatedSession {
-            markNoiseAuthenticatedIngressLink(for: packet, peerID: peerID)
-        }
-    }
-
-    private func handleNoiseEncrypted(_ packet: BitchatPacket, from peerID: PeerID) {
-        noisePacketHandler.handleEncrypted(packet, from: peerID)
-    }
-
-    /// Builds the Noise packet handler environment. All queue hops and
-    /// `noiseService` crypto calls stay here so `BLENoisePacketHandler`
-    /// remains queue-agnostic and synchronously testable.
-    private func makeNoisePacketHandlerEnvironment() -> BLENoisePacketHandlerEnvironment {
-        BLENoisePacketHandlerEnvironment(
-            localPeerID: { [weak self] in
-                self?.myPeerID ?? PeerID(str: "")
-            },
-            localPeerIDData: { [weak self] in
-                self?.myPeerIDData ?? Data()
-            },
-            messageTTL: messageTTL,
-            now: { Date() },
-            processHandshakeMessage: { [weak self] peerID, message in
-                guard let self else {
-                    return NoiseHandshakeProcessingResult(
-                        response: nil,
-                        didEstablishAuthenticatedSession: false
-                    )
-                }
-                return try self.noiseService.processHandshakeMessageWithResult(
-                    from: peerID,
-                    message: message
-                )
-            },
-            hasNoiseSession: { [weak self] peerID in
-                self?.noiseService.hasSession(with: peerID) ?? false
-            },
-            isAwaitingResponderHandshakeCompletion: { [weak self] peerID in
-                self?.noiseService.isAwaitingResponderHandshakeCompletion(
-                    with: peerID
-                ) ?? false
-            },
-            initiateHandshake: { [weak self] peerID in
-                self?.initiateNoiseHandshake(with: peerID)
-            },
-            broadcastPacket: { [weak self] packet in
-                self?.broadcastPacket(packet)
-            },
-            updatePeerLastSeen: { [weak self] peerID in
-                self?.updatePeerLastSeen(peerID)
-            },
-            decrypt: { [weak self] payload, peerID in
-                guard let self = self else { throw NoiseEncryptionError.sessionNotEstablished }
-                // Decrypt runs on the engine queue; the readiness callback
-                // fires on the noise manager's queue; the session store is
-                // a leaf lock, so the read is safe from there.
-                let result = try self.noiseService.decryptWithSessionGeneration(
-                    payload,
-                    from: peerID,
-                    establishedGenerationIsReady: { generation in
-                        self.privateMediaSessions.currentGeneration(
-                            for: peerID.toShort()
-                        ) == generation
-                    }
-                )
-                return BLENoiseDecryptionResult(
-                    plaintext: result.plaintext,
-                    sessionGeneration: result.sessionGeneration
-                )
-            },
-            clearSession: { [weak self] peerID in
-                self?.clearNoiseSession(for: peerID)
-            },
-            handleAuthenticatedPeerState: { [weak self] peerID, payload, generation in
-                self?.handleAuthenticatedPeerState(
-                    payload,
-                    from: peerID,
-                    sessionGeneration: generation
-                )
-            },
-            deliverNoisePayload: { [weak self] peerID, type, payload, timestamp in
-                if type == .privateFile {
-                    self?.fileTransferHandler.handlePrivatePayload(
-                        payload,
-                        from: peerID,
-                        timestamp: timestamp
-                    )
-                    return
-                }
-                // Single main-actor hop delivering `.noisePayloadReceived`.
-                self?.notifyUI { [weak self] in
-                    self?.deliverTransportEvent(.noisePayloadReceived(
-                        peerID: peerID,
-                        type: type,
-                        payload: payload,
-                        timestamp: timestamp
-                    ))
-                }
-            }
-        )
-    }
-
     // MARK: Helper Functions
     
     func sendPendingNoisePayloadsAfterHandshake(for peerID: PeerID) {
@@ -5567,7 +3529,7 @@ extension BLEService {
         }
     }
     
-    private func updatePeerLastSeen(_ peerID: PeerID) {
+    func updatePeerLastSeen(_ peerID: PeerID) {
         peerRegistry.mutate { $0.updateLastSeen(peerID, at: Date()) }
     }
 
@@ -5584,206 +3546,11 @@ extension BLEService {
     }
     
     // NEW: Publish peer snapshots to subscribers and notify Transport delegates
-    private func publishFullPeerData() {
+    func publishFullPeerData() {
         let transportPeers = peerRegistry.transportSnapshots(selfNickname: myNickname)
         notifyUI { [weak self] in
             self?.peerEventsDelegate?.didUpdatePeerSnapshots(transportPeers)
         }
     }
     
-    // MARK: Consolidated Maintenance
-    
-    private func performMaintenance() {
-        guard !isPanicSuspended else { return }
-        maintenanceCounter += 1
-        let now = Date()
-        lastMaintenanceAt = now
-
-        let hasActiveLinks = linkStateStore.hasActiveLinks
-        let (connectedCount, hasNoPeers) = peerRegistry.read { ($0.connectedCount, $0.isEmpty) }
-        let elapsed = announceThrottle.elapsed(since: now)
-        let recentSeen = recentTrafficTracker.hasTraffic(within: 5.0, now: now)
-        let plan = BLEMaintenancePolicy.plan(
-            cycle: maintenanceCounter,
-            connectedCount: connectedCount,
-            peerRegistryIsEmpty: hasNoPeers,
-            elapsedSinceLastAnnounce: elapsed,
-            hasRecentTraffic: recentSeen
-        )
-
-        // Announces travel over GATT writes/notifications; when no physical
-        // peripheral or subscribed central exists, skip signing and encoding.
-        // New connections immediately trigger a forced announce on subscribe.
-        if plan.shouldSendAnnounce && hasActiveLinks {
-            sendAnnounce(forceSend: true)
-        }
-
-        if plan.shouldEnsureAdvertising {
-            // Ensure we're advertising as peripheral
-            if let pm = peripheralManager, pm.state == .poweredOn && !pm.isAdvertising {
-                pm.startAdvertising(BLERadioController.advertisementData())
-            }
-        }
-        
-        // Update scanning duty-cycle based on connectivity
-        radio.updateScanningDutyCycle(connectedCount: connectedCount)
-        radio.updateRSSIThreshold(connectedCount: connectedCount)
-
-        // Drain the connection candidate queue only when candidates exist.
-        if radio.candidateCount > 0 {
-            radio.tryConnectFromQueue()
-        }
-        
-        // Check peer connectivity only when peers or remote topology nodes exist
-        // (ignoring our own self-entry so idle maintenance stops dispatching after
-        // the last peer expires).
-        if !hasNoPeers || meshTopology.hasRemoteNodes(excluding: myPeerID.routingData) {
-            checkPeerConnectivity()
-        }
-        
-        // Every 3 cycles (~15s active): cleanup & fragment stall recovery.
-        if plan.shouldRunCleanup {
-            performCleanup()
-        }
-
-        // Attempt to flush any spooled directed messages periodically when links exist.
-        if plan.shouldFlushDirectedSpool && hasActiveLinks {
-            flushDirectedSpool()
-        }
-
-        // Periodically attempt to drain pending notifications and writes as backup
-        // in case callbacks are missed or delayed.
-        drainPendingNotificationsIfPossible()
-        drainAllPendingWrites()
-
-        // Adapt maintenance wakeup cadence to idle vs active mesh state.
-        let isIdle = isCompletelyIdle(hasActiveLinks: hasActiveLinks, hasNoPeers: hasNoPeers)
-        updateMaintenanceCadence(isIdle: isIdle)
-        
-        // Reset counter to prevent overflow
-        if plan.shouldResetCounter {
-            maintenanceCounter = 0
-        }
-    }
-    
-    #if os(iOS)
-    /// Catch-up maintenance for background wake windows (bleQueue-confined).
-    /// Rate-limited to the normal maintenance cadence so a burst of inbound
-    /// packets during one wake still runs at most one extra pass.
-    private func performBackgroundWakeMaintenanceIfStale() {
-        guard meshBackgroundEnabled,
-              !isAppActive,
-              Date().timeIntervalSince(lastMaintenanceAt) >= TransportConfig.bleMaintenanceInterval else { return }
-        performMaintenance()
-    }
-    #endif
-
-    private func checkPeerConnectivity() {
-        // Maintenance ticks on bleQueue; connectivity reconciliation reads
-        // the engine-owned bindings, so it rides an engine slot.
-        messageQueue.async { [weak self] in
-            self?.checkPeerConnectivityOnEngine()
-        }
-    }
-
-    private func checkPeerConnectivityOnEngine() {
-        let now = Date()
-        let peerIDsForLinkState: [PeerID] = peerRegistry.peerIDs
-        let connectedPeripheralIDs = readLinkState { store in
-            Set(store.peripherals.compactMap { $0.value.isConnected ? $0.key : nil })
-        }
-        var cachedLinkStates: [PeerID: BLEDirectLinkState] = [:]
-        cachedLinkStates.reserveCapacity(peerIDsForLinkState.count)
-        for peerID in peerIDsForLinkState {
-            let hasPeripheral = linkBindings.preferredPeripheralUUID(for: peerID)
-                .map { connectedPeripheralIDs.contains($0) } ?? false
-            cachedLinkStates[peerID] = BLEDirectLinkState(
-                hasPeripheral: hasPeripheral,
-                hasCentral: linkBindings.hasCentral(boundTo: peerID)
-            )
-        }
-        
-        let changes = peerRegistry.mutate {
-            $0.reconcileConnectivity(now: now, linkStates: cachedLinkStates)
-        }
-        for removedPeer in changes.removedPeers {
-            SecureLogger.debug("🗑️ Removing stale peer after reachability window: \(removedPeer.peerID.id.prefix(8))… (\(removedPeer.nickname))", category: .session)
-            gossipSyncManager?.expireStaleAnnouncementForPeer(removedPeer.peerID)
-        }
-        
-        // Update UI if there were direct disconnections or offline removals
-        if !changes.disconnectedPeerIDs.isEmpty || !changes.removedPeers.isEmpty {
-            notifyUI { [weak self] in
-                guard let self else { return }
-                
-                // Get current peer list (after removal)
-                let currentPeerIDs = self.peerRegistry.peerIDs
-                
-                for peerID in changes.disconnectedPeerIDs {
-                    self.deliverTransportEvent(.peerDisconnected(peerID))
-                }
-                // Publish snapshots so UnifiedPeerService updates connection/reachability icons
-                self.requestPeerDataPublish()
-                self.deliverTransportEvent(.peerListUpdated(currentPeerIDs))
-            }
-        }
-        
-        // Refresh local topology to keep our own entry fresh and sync any changes
-        refreshLocalTopology()
-        // Prune stale topology nodes (using safe retention window)
-        meshTopology.prune(olderThan: 60.0)
-    }
-    
-    private func performCleanup() {
-        let now = Date()
-
-        // Admission expiry is a visible transfer failure, never a silent
-        // eviction. The registry delivers notifications after releasing its
-        // lock, so this maintenance pass cannot deadlock a concurrent cancel.
-        privateMediaTransferAdmissions.prune(now: now)
-        
-        // Clean old processed messages efficiently
-        messageDeduplicator.cleanup()
-        
-        // Clean old connection timeout backoff entries (> window)
-        let timeoutCutoff = now.addingTimeInterval(-TransportConfig.bleConnectTimeoutBackoffWindowSeconds)
-        radio.pruneConnectionTimeouts(before: timeoutCutoff)
-
-        // Consolidate all engine-owned cleanup into a single messageQueue dispatch
-        // instead of four separate async hops per cleanup cycle.
-        messageQueue.async { [weak self] in
-            guard let self else { return }
-            if !self.fragmentAssemblyBuffer.isEmpty {
-                let fragmentCutoff = now.addingTimeInterval(-TransportConfig.bleFragmentLifetimeSeconds)
-                self.fragmentAssemblyBuffer.removeExpired(before: fragmentCutoff)
-                let stalledFragmentIDs = self.fragmentAssemblyBuffer.stalledBroadcastFragmentIDs(
-                    stalledAfter: TransportConfig.bleFragmentResyncStallSeconds,
-                    retryAfter: TransportConfig.bleFragmentResyncRetrySeconds,
-                    now: now
-                )
-                if !stalledFragmentIDs.isEmpty {
-                    // GossipSyncManager serializes on its own internal queue.
-                    self.gossipSyncManager?.requestMissingFragments(fragmentIDs: stalledFragmentIDs)
-                }
-            }
-
-            self.sourceRouteFailures.prune(now: now)
-            self.scheduledRelays.removeAllIfOverCapacity(512)
-
-            if !self.ingressLinks.isEmpty {
-                let ingressCutoff = now.addingTimeInterval(-TransportConfig.bleIngressRecordLifetimeSeconds)
-                self.ingressLinks.prune(before: ingressCutoff)
-            }
-            self.pendingDirectedRelays.pruneExpired(
-                now: now,
-                window: TransportConfig.bleDirectedSpoolWindowSeconds
-            )
-
-            if !self.selfBroadcastTracker.isEmpty {
-                let dedupCutoff = now.addingTimeInterval(-TransportConfig.messageDedupMaxAgeSeconds)
-                self.selfBroadcastTracker.prune(before: dedupCutoff)
-            }
-        }
-    }
-
 }
