@@ -226,6 +226,7 @@ final class BridgeService: ObservableObject {
     private var signatureVerificationTokens = Double(Limits.signatureVerificationAttemptsPerMinute)
     private var signatureVerificationLastRefillAt: Date?
     private var presenceTimerArmed = false
+    private var presenceTimerTask: Task<Void, Never>?
     private var lastPresenceAt = Date.distantPast
 
     /// pubkey -> (lastSeen, last known nickname).
@@ -288,6 +289,10 @@ final class BridgeService: ObservableObject {
             }
     }
 
+    deinit {
+        presenceTimerTask?.cancel()
+    }
+
     // MARK: - Toggle & lifecycle
 
     func setEnabled(_ enabled: Bool) {
@@ -308,6 +313,9 @@ final class BridgeService: ObservableObject {
         guard enabled != isEnabled else { return }
         isEnabled = enabled
         if !enabled {
+            presenceTimerTask?.cancel()
+            presenceTimerTask = nil
+            presenceTimerArmed = false
             relayEngine.clearQueuesOnDisable()
             inboundEventTimes.removeAll()
             inboundEventTimesBySigner.removeAll()
@@ -333,6 +341,8 @@ final class BridgeService: ObservableObject {
         activeCell = nil
         subscribedCells = []
         relayEngine.resetForPanic()
+        presenceTimerTask?.cancel()
+        presenceTimerTask = nil
         presenceTimerArmed = false
         lastPresenceAt = .distantPast
         inboundEventTimes.removeAll(keepingCapacity: false)
@@ -506,8 +516,11 @@ final class BridgeService: ObservableObject {
         if let scheduleTimer {
             scheduleTimer(Limits.presenceIntervalSeconds, fire)
         } else {
-            Task { @MainActor in
+            presenceTimerTask?.cancel()
+            presenceTimerTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(Limits.presenceIntervalSeconds * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                self.presenceTimerTask = nil
                 fire()
             }
         }

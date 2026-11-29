@@ -758,7 +758,7 @@ final class ConversationStore: ObservableObject {
 
     func clearAll() {
         let removedIDs = conversationIDs
-        guard !removedIDs.isEmpty || selectedConversationID != nil else { return }
+        guard !removedIDs.isEmpty || selectedConversationID != nil || selectedPrivatePeerID != nil else { return }
 
         conversationsByID.removeAll()
         conversationIDs.removeAll()
@@ -766,6 +766,9 @@ final class ConversationStore: ObservableObject {
         conversationIDsByMessageID.removeAll()
         if selectedConversationID != nil {
             selectedConversationID = nil
+        }
+        if selectedPrivatePeerID != nil {
+            selectedPrivatePeerID = nil
         }
 
         for id in removedIDs {

@@ -248,9 +248,9 @@ extension BLEService: CBPeripheralDelegate {
         guard !isPanicSuspended else { return }
         if let error = error {
             SecureLogger.error("❌ Error discovering services for \(peripheral.name ?? "Unknown"): \(error.localizedDescription)", category: .session)
-            // Retry service discovery after a delay
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                guard peripheral.state == .connected else { return }
+            // Retry service discovery on bleQueue after a delay
+            bleQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, !self.isPanicSuspended, peripheral.state == .connected else { return }
                 peripheral.discoverServices([BLEService.serviceUUID])
             }
             return

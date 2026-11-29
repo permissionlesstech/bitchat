@@ -328,7 +328,12 @@ final class BLEService: NSObject {
     
     // Application state tracking (thread-safe)
     #if os(iOS)
-    var isAppActive: Bool = true  // Assume active initially
+    private let appActiveLock = NSLock()
+    private var _isAppActive: Bool = true  // Assume active initially
+    var isAppActive: Bool {
+        get { appActiveLock.withLock { _isAppActive } }
+        set { appActiveLock.withLock { _isAppActive = newValue } }
+    }
     #if DEBUG
     /// Last `UIApplication.shared.backgroundTimeRemaining` sampled on the
     /// main thread, cached so bleQueue status logs can read it without ever
@@ -354,7 +359,12 @@ final class BLEService: NSObject {
     
     // MARK: - Identity
     
-    var noiseService: NoiseEncryptionService
+    private let serviceRefsLock = NSLock()
+    private var _noiseService: NoiseEncryptionService
+    var noiseService: NoiseEncryptionService {
+        get { serviceRefsLock.withLock { _noiseService } }
+        set { serviceRefsLock.withLock { _noiseService = newValue } }
+    }
     /// Injected so tests can compress the quarantine/rollback window;
     /// production always passes the security-constant default.
     private let noiseResponderHandshakeTimeout: TimeInterval
@@ -466,7 +476,11 @@ final class BLEService: NSObject {
     private lazy var fileTransferHandler = BLEFileTransferHandler(environment: makeFileTransferHandlerEnvironment())
 
     // MARK: - Gossip Sync
-    var gossipSyncManager: GossipSyncManager?
+    private var _gossipSyncManager: GossipSyncManager?
+    var gossipSyncManager: GossipSyncManager? {
+        get { serviceRefsLock.withLock { _gossipSyncManager } }
+        set { serviceRefsLock.withLock { _gossipSyncManager = newValue } }
+    }
     private let requestSyncManager = RequestSyncManager()
     
     // MARK: - Maintenance Timer
@@ -535,7 +549,7 @@ final class BLEService: NSObject {
         self.shouldInitializeBluetoothManagers = initializeBluetoothManagers
         self._isPanicSuspended = startSuspendedForPanicRecovery
         self.noiseResponderHandshakeTimeout = noiseResponderHandshakeTimeout
-        noiseService = NoiseEncryptionService(
+        self._noiseService = NoiseEncryptionService(
             keychain: keychain,
             ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
         )
@@ -801,6 +815,7 @@ final class BLEService: NSObject {
             privateMediaSessions.panicReset()
             // Let the post-panic identity publish its fresh bundle promptly.
             lastPrekeyBundleSentAt = nil
+            reconnectLogDebouncer.removeAll()
             return transfers
         }
 
@@ -815,8 +830,15 @@ final class BLEService: NSObject {
             pendingWriteBuffers.removeAll()
             radio.reset()
         }
-        disconnectNotifyDebouncer.removeAll()
-        reconnectLogDebouncer.removeAll()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                disconnectNotifyDebouncer.removeAll()
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.disconnectNotifyDebouncer.removeAll()
+            }
+        }
 
         // The crypto-service replacement and the derived identity swap must be
         // one atomic unit with respect to messageQueue senders: a queued send
@@ -1037,18 +1059,18 @@ final class BLEService: NSObject {
         // and cache cleanup would never resume until app restart.
         startMaintenanceTimer()
 
-        // Start BLE services if not already running
-        if centralManager?.state == .poweredOn {
-            centralManager?.scanForPeripherals(
-                withServices: [BLEService.serviceUUID],
-                options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
-            )
-        }
-        // Restart peripheral advertising if Bluetooth is already powered on
-        // (e.g. after stopServicesImmediatelyForPanic() stopped advertising
-        // without tearing down the CBPeripheralManager).
-        if let pm = peripheralManager, pm.state == .poweredOn, !pm.isAdvertising {
-            pm.startAdvertising(BLERadioController.advertisementData())
+        // Start BLE services on bleQueue to preserve CoreBluetooth queue affinity
+        // and route scanning through radio so scan options and pauses stay consistent.
+        bleQueue.async { [weak self] in
+            guard let self,
+                  self.isCurrentPanicLifecycleGeneration(lifecycleGeneration) else { return }
+            self.radio.startScanning()
+            // Restart peripheral advertising if Bluetooth is already powered on
+            // (e.g. after stopServicesImmediatelyForPanic() stopped advertising
+            // without tearing down the CBPeripheralManager).
+            if let pm = self.peripheralManager, pm.state == .poweredOn, !pm.isAdvertising {
+                pm.startAdvertising(BLERadioController.advertisementData())
+            }
         }
         
         // Send initial announce after services are ready
@@ -1121,24 +1143,20 @@ final class BLEService: NSObject {
     }
 
     private func shutdownRadioAndDisconnectPeripherals() {
-        // Clear pending notifications and stop timers/duty-cycle on bleQueue
-        // so shutdown cannot race an in-flight scan-resume item.
+        // Clear pending notifications, stop timers/duty-cycle, and tear down
+        // CoreBluetooth radio activity on bleQueue so shutdown cannot race
+        // delegate callbacks or in-flight scan-resume work.
         bleQueue.sync {
             pendingNotifications.removeAll()
             maintenanceTimer?.cancel()
             maintenanceTimer = nil
             radio.stopDutyCycle()
             radio.cancelFragmentScanPauses()
-        }
-
-        centralManager?.stopScan()
-        peripheralManager?.stopAdvertising()
-
-        let peripheralsToDisconnect = bleQueue.sync {
-            linkStateStore.peripheralStates
-        }
-        for state in peripheralsToDisconnect {
-            centralManager?.cancelPeripheralConnection(state.peripheral)
+            centralManager?.stopScan()
+            peripheralManager?.stopAdvertising()
+            for state in linkStateStore.peripheralStates {
+                centralManager?.cancelPeripheralConnection(state.peripheral)
+            }
         }
     }
     

@@ -344,19 +344,36 @@ final class LocationNotesManager: ObservableObject {
     /// `noteIDs` so a relay replay cannot resurrect them.
     func pruneExpiredNotes() {
         let now = dependencies.now()
+        var evictedTargetIDs: Set<String> = []
         if notes.contains(where: { $0.expiresAt.map { $0 <= now } ?? false }) {
             notes.removeAll { note in
-                if let expiresAt = note.expiresAt { return expiresAt <= now }
+                if let expiresAt = note.expiresAt, expiresAt <= now {
+                    evictedTargetIDs.insert(note.id.lowercased())
+                    return true
+                }
                 return false
             }
         }
         var updatedReplies = repliesByRootID
         var repliesChanged = false
         for (rootID, thread) in repliesByRootID {
+            if evictedTargetIDs.contains(rootID.lowercased()) {
+                for reply in thread {
+                    evictedTargetIDs.insert(reply.id.lowercased())
+                }
+                updatedReplies.removeValue(forKey: rootID)
+                repliesChanged = true
+                continue
+            }
             if thread.contains(where: { $0.expiresAt.map { $0 <= now } ?? false }) {
-                let remaining = thread.filter { reply in
-                    if let expiresAt = reply.expiresAt { return expiresAt > now }
-                    return true
+                var remaining: [Note] = []
+                remaining.reserveCapacity(thread.count)
+                for reply in thread {
+                    if let expiresAt = reply.expiresAt, expiresAt <= now {
+                        evictedTargetIDs.insert(reply.id.lowercased())
+                    } else {
+                        remaining.append(reply)
+                    }
                 }
                 if remaining.isEmpty {
                     updatedReplies.removeValue(forKey: rootID)
@@ -369,6 +386,7 @@ final class LocationNotesManager: ObservableObject {
         if repliesChanged {
             repliesByRootID = updatedReplies
         }
+        pruneReactionState(forEvictedTargetIDs: evictedTargetIDs)
     }
 
     func refresh() {
@@ -963,8 +981,6 @@ final class LocationNotesManager: ObservableObject {
         }
 
         let mirrorToDefaultRelays = (identityMode == .publicHandle)
-        isSending = true
-        defer { isSending = false }
 
         do {
             let event = try NostrProtocol.createGeohashTextNote(
@@ -1183,12 +1199,38 @@ final class LocationNotesManager: ObservableObject {
         }
     }
 
-    /// Enforces defensive memory cap on notes array (keeps newest).
+    /// Enforces defensive memory cap on notes array (keeps newest) and prunes
+    /// reaction/reply tracking for evicted notes so memory stays bounded.
     private func enforceMemoryCap() {
         if notes.count > maxNotesInMemory {
             let removed = notes.count - maxNotesInMemory
+            var evictedTargetIDs: Set<String> = []
+            for evictedNote in notes.suffix(removed) {
+                let id = evictedNote.id.lowercased()
+                evictedTargetIDs.insert(id)
+                if let thread = repliesByRootID.removeValue(forKey: id) {
+                    for reply in thread {
+                        evictedTargetIDs.insert(reply.id.lowercased())
+                    }
+                }
+            }
             notes = Array(notes.prefix(maxNotesInMemory))
+            pruneReactionState(forEvictedTargetIDs: evictedTargetIDs)
             SecureLogger.debug("LocationNotesManager: trimmed \(removed) old notes (cap: \(maxNotesInMemory))", category: .session)
+        }
+    }
+
+    private func pruneReactionState(forEvictedTargetIDs evictedTargetIDs: Set<String>) {
+        guard !evictedTargetIDs.isEmpty else { return }
+        for targetID in evictedTargetIDs {
+            reactionActorsByTarget.removeValue(forKey: targetID)
+            reactionEmojiOrderByTarget.removeValue(forKey: targetID)
+            reactionsByNoteID.removeValue(forKey: targetID)
+        }
+        reactionMetaByEventID = reactionMetaByEventID.filter { !evictedTargetIDs.contains($0.value.targetID) }
+        ownReactionEventIDs = ownReactionEventIDs.filter { key, _ in
+            guard let sep = key.firstIndex(of: "|") else { return true }
+            return !evictedTargetIDs.contains(String(key[..<sep]))
         }
     }
 

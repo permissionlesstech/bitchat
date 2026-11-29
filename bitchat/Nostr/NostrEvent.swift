@@ -122,14 +122,10 @@ struct NostrEvent: Codable, Sendable {
         return data.sha256FingerprintAndHash()
     }
     
-    private static let unescapedJSONEncoder: JSONEncoder = {
+    func jsonString() throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
-        return encoder
-    }()
-
-    func jsonString() throws -> String {
-        let data = try Self.unescapedJSONEncoder.encode(self)
+        let data = try encoder.encode(self)
         return String(data: data, encoding: .utf8) ?? ""
     }
 }

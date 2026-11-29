@@ -175,8 +175,9 @@ final class NoiseEncryptionService {
     // inside the store; the batch is minted on first bundle build).
     private let localPrekeys: LocalPrekeyStore
     
-    // Session maintenance
-    private var rekeyTimer: Timer?
+    // Session maintenance (DispatchSourceTimer works regardless of constructing thread)
+    private var rekeyTimer: DispatchSourceTimer?
+    private let rekeyTimerQueue = DispatchQueue(label: "chat.bitchat.noise.rekey-timer", qos: .utility)
     private let rekeyCheckInterval: TimeInterval = 60.0 // Check every minute
     
     // Callbacks
@@ -926,16 +927,24 @@ final class NoiseEncryptionService {
     // MARK: - Session Maintenance
     
     private func startRekeyTimer() {
-        let timer = Timer.scheduledTimer(withTimeInterval: rekeyCheckInterval, repeats: true) { [weak self] _ in
-            self?.checkSessionsForRekey()
+        serviceQueue.sync(flags: .barrier) {
+            rekeyTimer?.cancel()
+            let timer = DispatchSource.makeTimerSource(queue: rekeyTimerQueue)
+            let leeway = DispatchTimeInterval.milliseconds(Int(min(15.0, rekeyCheckInterval * 0.25) * 1000))
+            timer.schedule(deadline: .now() + rekeyCheckInterval, repeating: rekeyCheckInterval, leeway: leeway)
+            timer.setEventHandler { [weak self] in
+                self?.checkSessionsForRekey()
+            }
+            rekeyTimer = timer
+            timer.resume()
         }
-        timer.tolerance = min(15.0, rekeyCheckInterval * 0.25)
-        rekeyTimer = timer
     }
     
     private func stopRekeyTimer() {
-        rekeyTimer?.invalidate()
-        rekeyTimer = nil
+        serviceQueue.sync(flags: .barrier) {
+            rekeyTimer?.cancel()
+            rekeyTimer = nil
+        }
     }
     
     private func checkSessionsForRekey() {

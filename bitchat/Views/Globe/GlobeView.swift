@@ -452,7 +452,7 @@ private struct GlobeRenderer {
             let projected = projector.project(GlobeMath.Terms(lat: beacon.lat, lon: beacon.lon))
             guard projected.cosC > 0.05 else { continue }
             let sx = cx + projected.x * r
-            let sy = cy - projected.y * r
+            let sy = cy + projected.y * r
             guard sx >= -24, sx <= Double(size.width) + 24,
                   sy >= -24, sy <= Double(size.height) + 24 else {
                 continue
