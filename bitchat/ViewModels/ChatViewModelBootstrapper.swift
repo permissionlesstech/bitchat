@@ -159,7 +159,7 @@ private extension ChatViewModelBootstrapper {
             guard let viewModel, connected else { return }
             viewModel.messageRouter.flushAllOutbox()
             viewModel.messageRouter.retryBridgeCourierDeposits()
-            if let selectedPeer = viewModel.selectedPrivateChatPeer {
+            if viewModel.isAppActive, let selectedPeer = viewModel.selectedPrivateChatPeer {
                 viewModel.markPrivateMessagesAsRead(from: selectedPeer)
             }
         }

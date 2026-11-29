@@ -1030,4 +1030,32 @@ final class InboxPinnedChatsTests: XCTestCase {
         XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: [voice], query: "0D84B302"), [])
         XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: [voice], query: "voice"), ["v1"])
     }
+
+    func test_matchesQuotedSnippetHandlesFormattedMediaAndLegacyRawSnippets() {
+        let voiceRaw = "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a"
+        let photoRaw = "[image] 9F11B2C3-1111-2222-3333-444455556666.jpg"
+        let fileRaw = "[file] itinerary.pdf"
+
+        // Formatted media snippets produced by makeSnippet
+        XCTAssertTrue(MessageInteractionCodec.matchesQuotedSnippet(
+            MessageInteractionCodec.makeSnippet(from: voiceRaw),
+            in: voiceRaw
+        ))
+        XCTAssertTrue(MessageInteractionCodec.matchesQuotedSnippet(
+            MessageInteractionCodec.makeSnippet(from: photoRaw),
+            in: photoRaw
+        ))
+        XCTAssertTrue(MessageInteractionCodec.matchesQuotedSnippet(
+            MessageInteractionCodec.makeSnippet(from: fileRaw),
+            in: fileRaw
+        ))
+
+        // Legacy raw media snippets remain navigable
+        XCTAssertTrue(MessageInteractionCodec.matchesQuotedSnippet("[voice] 0D84B302…", in: voiceRaw))
+
+        // Normal text & nested quoted replies
+        let quotedText = "> @alice: earlier\nSee you at noon"
+        XCTAssertTrue(MessageInteractionCodec.matchesQuotedSnippet("See you at noon", in: quotedText))
+        XCTAssertFalse(MessageInteractionCodec.matchesQuotedSnippet("unrelated", in: voiceRaw))
+    }
 }

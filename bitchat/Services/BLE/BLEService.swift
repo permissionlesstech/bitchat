@@ -4421,8 +4421,10 @@ extension BLEService {
             // Broadcast duplicate suppression: if a distinct neighbor already
             // relayed this broadcast while our own relay is waiting in its
             // jitter window, cancel our scheduled relay in dense graphs.
-            // Fragments and directed packets are excluded.
+            // Fragments, live voice frames (not gossip-synced), and directed
+            // packets are excluded.
             if packet.type != MessageType.fragment.rawValue,
+               packet.type != MessageType.voiceFrame.rawValue,
                BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
                !priorIngressPeers.contains(context.receivedFromPeerID),
                BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount) {
