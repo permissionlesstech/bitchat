@@ -87,21 +87,21 @@ final class PrivacyModeSettingsTests: XCTestCase {
         XCTAssertFalse(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
     }
 
-    func test_migrateLegacyInstall_leavesFresh20InstallInEverydayMode() {
+    func test_migrateLegacyInstall_leavesFresh20InstallInEverydayModeWithTorOn() {
         let defaults = makeDefaults()
 
         let migrated = PrivacyModeSettings.migrateLegacyInstallIfNeeded(in: defaults)
 
         XCTAssertFalse(migrated)
         XCTAssertEqual(PrivacyModeSettings.currentMode(in: defaults), .everyday)
-        XCTAssertFalse(NetworkActivationService.persistedTorPreference(in: defaults))
+        XCTAssertTrue(NetworkActivationService.persistedTorPreference(in: defaults))
         XCTAssertTrue(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
         XCTAssertFalse(PrivacyModeSettings.isTripleTapPanicEnabled(in: defaults))
 
         // Writing 2.0 keys afterwards never retro-triggers 1.x migration.
         defaults.set("charlie", forKey: "bitchat.nickname")
         XCTAssertFalse(PrivacyModeSettings.migrateLegacyInstallIfNeeded(in: defaults))
-        XCTAssertFalse(NetworkActivationService.persistedTorPreference(in: defaults))
+        XCTAssertTrue(NetworkActivationService.persistedTorPreference(in: defaults))
     }
 
     func test_resetForPanic_preservesStealthTorPostureAndTripleTap() {
@@ -115,6 +115,48 @@ final class PrivacyModeSettingsTests: XCTestCase {
         XCTAssertTrue(NetworkActivationService.persistedTorPreference(in: defaults))
         XCTAssertFalse(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
         XCTAssertTrue(PrivacyModeSettings.isTripleTapPanicEnabled(in: defaults))
+    }
+
+    func test_resetForPanic_everydayRestoresDefaultTorOnWithoutForcingStealth() {
+        let defaults = makeDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        defaults.set(false, forKey: NetworkActivationService.torPreferenceKey)
+        XCTAssertFalse(NetworkActivationService.persistedTorPreference(in: defaults))
+
+        PrivacyModeSettings.resetForPanic(in: defaults)
+
+        XCTAssertEqual(PrivacyModeSettings.currentMode(in: defaults), .everyday)
+        XCTAssertTrue(NetworkActivationService.persistedTorPreference(in: defaults))
+        XCTAssertTrue(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
+        XCTAssertFalse(PrivacyModeSettings.isTripleTapPanicEnabled(in: defaults))
+    }
+
+    @MainActor
+    func test_stealthMode_enforcesBridgeOffAndPublicAutoPlayOff() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+
+        let bridge = BridgeService(defaults: defaults, notificationCenter: center)
+        bridge.setEnabled(true)
+        PTTSettings.setPublicAutoPlayEnabled(true, in: defaults)
+
+        XCTAssertTrue(bridge.isEnabled)
+        XCTAssertTrue(PTTSettings.publicAutoPlayEnabled(in: defaults))
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: center)
+
+        XCTAssertFalse(bridge.isEnabled)
+        XCTAssertFalse(PTTSettings.publicAutoPlayEnabled(in: defaults))
+        XCTAssertTrue(NotificationPrivacySettings.hideMessagePreviews(in: defaults))
+
+        // Enabling Bridge while in Stealth Mode must be rejected.
+        bridge.setEnabled(true)
+        XCTAssertFalse(bridge.isEnabled)
+
+        // Switching back to Everyday restores the user's Everyday settings.
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: center)
+        XCTAssertTrue(bridge.isEnabled)
+        XCTAssertTrue(PTTSettings.publicAutoPlayEnabled(in: defaults))
     }
 }
 
