@@ -1,4 +1,3 @@
-import BitFoundation
 import SwiftUI
 
 // MARK: - Feed Post Card

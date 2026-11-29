@@ -388,19 +388,6 @@ final class Conversation: ObservableObject, Identifiable {
         guard messages.indices.contains(index) else { return nil }
         return index
     }
-
-    /// Trims oldest messages over the cap; returns the trimmed message IDs.
-    private func trimIfNeeded() -> [String] {
-        guard messages.count > cap else { return [] }
-        let overflow = messages.count - cap
-        let trimmedIDs = messages.prefix(overflow).map(\.id)
-        for id in trimmedIDs {
-            indexByMessageID.removeValue(forKey: id)
-        }
-        messages.removeFirst(overflow)
-        indexOffset += overflow
-        return trimmedIDs
-    }
 }
 
 // MARK: - ConversationChange

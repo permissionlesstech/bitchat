@@ -654,7 +654,7 @@ struct ContentView: View {
                 comment: "Explains that shared content will replace the named destination's composer and will not be sent automatically"
             )
             let header = String(format: format, offer.destination.displayName)
-            Text("\(header)\n\n\(offer.payload.preview)")
+            Text(verbatim: "\(header)\n\n\(offer.payload.preview)")
         }
         .onDisappear {
             draftModel.cancelAutocompleteDebounce()

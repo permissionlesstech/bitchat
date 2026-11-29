@@ -237,6 +237,14 @@ private struct MessageListContentView: View {
             let firstID: String?
             let lastID: String?
             let lastContentCount: Int
+
+            static func == (lhs: Key, rhs: Key) -> Bool {
+                lhs.contextKey == rhs.contextKey
+                    && lhs.count == rhs.count
+                    && lhs.firstID == rhs.firstID
+                    && lhs.lastID == rhs.lastID
+                    && lhs.lastContentCount == rhs.lastContentCount
+            }
         }
 
         private var lastKey: Key?
