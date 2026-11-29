@@ -90,11 +90,7 @@ actor VoiceRecorder {
     nonisolated
     func requestPermission() async -> Bool {
         #if os(iOS)
-        return await withCheckedContinuation { continuation in
-            AVAudioSession.sharedInstance().requestRecordPermission { granted in
-                continuation.resume(returning: granted)
-            }
-        }
+        return await AVAudioApplication.requestRecordPermission()
         #elseif os(macOS)
         return await withCheckedContinuation { continuation in
             AVCaptureDevice.requestAccess(for: .audio) { granted in
@@ -283,7 +279,7 @@ actor VoiceRecorder {
 
     private static func hasSystemPermission() -> Bool {
         #if os(iOS)
-        AVAudioSession.sharedInstance().recordPermission == .granted
+        AVAudioApplication.shared.recordPermission == .granted
         #elseif os(macOS)
         AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         #else
