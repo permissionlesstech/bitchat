@@ -8,17 +8,37 @@
 
 import SwiftUI
 
-/// Slow opacity pulse for live-voice indicators (composer HUD, bubble badge).
+/// Slow opacity pulse for live-voice indicators (composer HUD, bubble badge) and the globe crosshair.
 struct PulsingOpacityModifier: ViewModifier {
     let active: Bool
+    let minOpacity: Double
+    let pausedOpacity: Double
+    let pulseAnimation: Animation
+    let pauseAnimation: Animation
     @State private var dimmed = false
+
+    init(
+        active: Bool,
+        minOpacity: Double = 0.35,
+        pausedOpacity: Double = 1.0,
+        pulseAnimation: Animation = .easeInOut(duration: 0.7).repeatForever(autoreverses: true),
+        pauseAnimation: Animation = .default
+    ) {
+        self.active = active
+        self.minOpacity = minOpacity
+        self.pausedOpacity = pausedOpacity
+        self.pulseAnimation = pulseAnimation
+        self.pauseAnimation = pauseAnimation
+    }
 
     func body(content: Content) -> some View {
         content
-            .opacity(active && dimmed ? 0.35 : 1)
-            .animation(active ? .easeInOut(duration: 0.7).repeatForever(autoreverses: true) : .default, value: dimmed)
+            .opacity(dimmed ? minOpacity : 1.0)
+            .animation(active ? pulseAnimation : pauseAnimation, value: dimmed)
+            .opacity(active ? 1.0 : pausedOpacity)
+            .animation(pauseAnimation, value: active)
             .onAppear {
-                if active { dimmed = true }
+                dimmed = active
             }
             .onChange(of: active) { _, nowActive in
                 dimmed = nowActive
