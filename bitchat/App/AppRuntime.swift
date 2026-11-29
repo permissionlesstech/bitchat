@@ -137,15 +137,20 @@ final class AppRuntime: ObservableObject {
         let peerIdentityStore = PeerIdentityStore()
         let locationPresenceStore = LocationPresenceStore()
         let locationManager = dependencies.locationManager()
+        let identityManager = SecureIdentityStateManager(keychain)
         self.conversations = conversations
         self.chatViewModel = ChatViewModel(
             keychain: keychain,
             idBridge: idBridge,
-            identityManager: SecureIdentityStateManager(keychain),
+            identityManager: identityManager,
             conversations: conversations,
             peerIdentityStore: peerIdentityStore,
             locationPresenceStore: locationPresenceStore,
             locationManager: locationManager
+        )
+        PushWakeupService.shared.configureBlocklistProviders(
+            blockedNostrPubkeys: { identityManager.getBlockedNostrPubkeys() },
+            isFingerprintBlocked: { identityManager.isBlocked(fingerprint: $0) }
         )
         let chatVMForPublicModel = self.chatViewModel
         self.publicChatModel = PublicChatModel(

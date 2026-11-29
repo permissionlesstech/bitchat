@@ -249,9 +249,43 @@ enum IdentityRecoveryKit {
         try validateKeyMaterial(payload)
         let nostrIdentity = try NostrIdentity(privateKeyData: payload.nostrPrivateKey)
 
-        guard keychain.saveIdentityKey(payload.noiseStaticPrivateKey, forKey: noiseStaticKeyAccount),
-              keychain.saveIdentityKey(payload.ed25519SigningPrivateKey, forKey: ed25519SigningKeyAccount),
-              try idBridge.importNostrIdentity(nostrIdentity, deviceSeed: payload.nostrDeviceSeed) else {
+        // Snapshot previous identity keys so a mid-restore keychain failure rolls back
+        // cleanly instead of leaving mixed Noise / Ed25519 / Nostr keys on next launch.
+        let previousNoiseKey = keychain.getIdentityKey(forKey: noiseStaticKeyAccount)
+        let previousEd25519Key = keychain.getIdentityKey(forKey: ed25519SigningKeyAccount)
+        let previousNostrIdentity = try? idBridge.getCurrentNostrIdentity()
+        let previousDeviceSeed = idBridge.exportDeviceSeedIfPresent()
+
+        func rollbackIdentityKeys() {
+            if let previousNoiseKey {
+                _ = keychain.saveIdentityKey(previousNoiseKey, forKey: noiseStaticKeyAccount)
+            } else {
+                _ = keychain.deleteIdentityKey(forKey: noiseStaticKeyAccount)
+            }
+            if let previousEd25519Key {
+                _ = keychain.saveIdentityKey(previousEd25519Key, forKey: ed25519SigningKeyAccount)
+            } else {
+                _ = keychain.deleteIdentityKey(forKey: ed25519SigningKeyAccount)
+            }
+            if let previousNostrIdentity {
+                _ = try? idBridge.importNostrIdentity(previousNostrIdentity, deviceSeed: previousDeviceSeed)
+            }
+        }
+
+        guard keychain.saveIdentityKey(payload.noiseStaticPrivateKey, forKey: noiseStaticKeyAccount) else {
+            throw IdentityRecoveryError.persistenceFailed
+        }
+        guard keychain.saveIdentityKey(payload.ed25519SigningPrivateKey, forKey: ed25519SigningKeyAccount) else {
+            rollbackIdentityKeys()
+            throw IdentityRecoveryError.persistenceFailed
+        }
+        do {
+            guard try idBridge.importNostrIdentity(nostrIdentity, deviceSeed: payload.nostrDeviceSeed) else {
+                rollbackIdentityKeys()
+                throw IdentityRecoveryError.persistenceFailed
+            }
+        } catch {
+            rollbackIdentityKeys()
             throw IdentityRecoveryError.persistenceFailed
         }
 

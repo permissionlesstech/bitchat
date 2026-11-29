@@ -48,6 +48,7 @@ enum PushWakeupFetchOutcome: Equatable, Sendable {
 enum PushWakeupSettings {
     static let enabledKey = "bitchat.pushWakeup.enabled"
     static let gatewayURLKey = "bitchat.pushWakeup.gatewayURL"
+    static let registeredGatewayURLKey = "bitchat.pushWakeup.registeredGatewayURL"
     static let defaultGatewayURL = "https://bitchat-push.fly.dev"
     #if os(iOS)
     static let bgRefreshTaskIdentifier = "chat.bitchat.refresh"
@@ -66,6 +67,19 @@ enum PushWakeupSettings {
         defaults.string(forKey: gatewayURLKey) ?? ""
     }
 
+    static func registeredGatewayURL(in defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: registeredGatewayURLKey) ?? ""
+    }
+
+    static func setRegisteredGatewayURL(_ url: String, in defaults: UserDefaults = .standard) {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            defaults.removeObject(forKey: registeredGatewayURLKey)
+        } else {
+            defaults.set(trimmed, forKey: registeredGatewayURLKey)
+        }
+    }
+
     /// Returns the user's configured gateway URL, or BitChat's default zero-knowledge
     /// push gateway (`https://bitchat-push.fly.dev`) when none has been saved yet.
     static func effectiveGatewayURL(in defaults: UserDefaults = .standard) -> String {
@@ -80,6 +94,7 @@ enum PushWakeupSettings {
     static func reset(in defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: enabledKey)
         defaults.removeObject(forKey: gatewayURLKey)
+        defaults.removeObject(forKey: registeredGatewayURLKey)
     }
 }
 
@@ -100,6 +115,7 @@ enum PushNotificationExtensionBridge {
     static let hidePreviewsKey = "pushExt.hideMessagePreviews"
     static let peerNamesKey = "pushExt.peerNames"
     static let peerIDsKey = "pushExt.peerIDs"
+    static let blockedPubkeysKey = "pushExt.blockedPubkeys"
     static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
 
     private static var sharedDefaults: UserDefaults? {
@@ -123,7 +139,8 @@ enum PushNotificationExtensionBridge {
         nostrPrivateKey: Data,
         hideMessagePreviews: Bool = NotificationPrivacySettings.hideMessagePreviews,
         peerNames: [String: String]? = nil,
-        peerIDs: [String: String]? = nil
+        peerIDs: [String: String]? = nil,
+        blockedPubkeys: [String]? = nil
     ) {
         #if DEBUG
         if TestEnvironment.isRunningTests { return }
@@ -136,6 +153,9 @@ enum PushNotificationExtensionBridge {
         }
         if let peerIDs {
             defaults.set(peerIDs, forKey: peerIDsKey)
+        }
+        if let blockedPubkeys {
+            defaults.set(blockedPubkeys, forKey: blockedPubkeysKey)
         }
     }
 
@@ -152,6 +172,7 @@ enum PushNotificationExtensionBridge {
         defaults.removeObject(forKey: hidePreviewsKey)
         defaults.removeObject(forKey: peerNamesKey)
         defaults.removeObject(forKey: peerIDsKey)
+        defaults.removeObject(forKey: blockedPubkeysKey)
         defaults.removeObject(forKey: deliveredEventIDsKey)
     }
 
@@ -286,6 +307,9 @@ final class PushWakeupService: ObservableObject {
     private let defaults: UserDefaults
     private let dependencies: Dependencies
     private var wipeGeneration: UInt64 = 0
+    private var blockedUsersObserver: NSObjectProtocol?
+    private var blockedNostrPubkeysProvider: (() -> Set<String>)?
+    private var isFingerprintBlockedProvider: ((String) -> Bool)?
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
@@ -303,6 +327,23 @@ final class PushWakeupService: ObservableObject {
             if !hasDeviceToken {
                 self.state = .awaitingToken
             }
+        }
+        if !TestEnvironment.isRunningTests {
+            blockedUsersObserver = NotificationCenter.default.addObserver(
+                forName: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncExtensionBridgeIfAvailable()
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let blockedUsersObserver {
+            NotificationCenter.default.removeObserver(blockedUsersObserver)
         }
     }
 
@@ -368,15 +409,34 @@ final class PushWakeupService: ObservableObject {
     func configure(enabled: Bool, gatewayURL: String) async {
         let trimmed = gatewayURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedURL = trimmed.isEmpty ? PushWakeupSettings.defaultGatewayURL : trimmed
-        PushWakeupSettings.setGatewayURL(resolvedURL, in: defaults)
+        let normalizedNew = Self.normalizedGatewayURL(resolvedURL)
+        let previousRegistered = PushWakeupSettings.registeredGatewayURL(in: defaults)
+        let previousConfigured = PushWakeupSettings.gatewayURL(in: defaults)
+        let unregisterTarget = !previousRegistered.isEmpty ? previousRegistered : previousConfigured
+
         if !enabled || dependencies.isStealthMode() {
             wipeGeneration &+= 1
             PushWakeupSettings.setEnabled(false, in: defaults)
             PushNotificationExtensionBridge.clearAll()
-            await unregisterFromGateway()
+            if !unregisterTarget.isEmpty {
+                await unregisterFromGateway(gatewayURL: unregisterTarget)
+            }
+            PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
+            PushWakeupSettings.setGatewayURL(resolvedURL, in: defaults)
             state = .disabled
             return
         }
+
+        // If switching away from an already-registered gateway, unregister the old
+        // gateway first so it stops sending notifications and cannot duplicate alerts.
+        if !previousRegistered.isEmpty,
+           Self.normalizedGatewayURL(previousRegistered).lowercased() != normalizedNew.lowercased() {
+            wipeGeneration &+= 1
+            await unregisterFromGateway(gatewayURL: previousRegistered)
+            PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
+        }
+
+        PushWakeupSettings.setGatewayURL(resolvedURL, in: defaults)
         PushWakeupSettings.setEnabled(true, in: defaults)
         syncExtensionBridgeIfAvailable()
         if loadStoredDeviceTokenHex() == nil {
@@ -391,7 +451,13 @@ final class PushWakeupService: ObservableObject {
         wipeGeneration &+= 1
         PushWakeupSettings.setEnabled(false, in: defaults)
         PushNotificationExtensionBridge.clearAll()
-        await unregisterFromGateway()
+        let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
+        let configured = PushWakeupSettings.gatewayURL(in: defaults)
+        let target = !registered.isEmpty ? registered : configured
+        if !target.isEmpty {
+            await unregisterFromGateway(gatewayURL: target)
+        }
+        PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
         _ = keychain.deleteIdentityKey(forKey: Self.apnsTokenKeychainAccount)
         hasDeviceToken = false
         state = .disabled
@@ -407,6 +473,15 @@ final class PushWakeupService: ObservableObject {
         state = .disabled
     }
 
+    func configureBlocklistProviders(
+        blockedNostrPubkeys: @escaping () -> Set<String>,
+        isFingerprintBlocked: @escaping (String) -> Bool
+    ) {
+        self.blockedNostrPubkeysProvider = blockedNostrPubkeys
+        self.isFingerprintBlockedProvider = isFingerprintBlocked
+        syncExtensionBridgeIfAvailable()
+    }
+
     /// Mirrors the current Nostr private key and display-name map to the shared
     /// Keychain / App Group so `bitchatNotificationServiceExtension` can decrypt
     /// incoming NIP-17 push payloads locally on-device.
@@ -418,6 +493,10 @@ final class PushWakeupService: ObservableObject {
         }
         var names: [String: String] = [:]
         var peerIDs: [String: String] = [:]
+        var blockedPubkeys = Set(
+            (blockedNostrPubkeysProvider?() ?? LocalWebOfTrustService.shared.blockedNostrPubkeys())
+                .map { $0.lowercased() }
+        )
         for fav in FavoritesPersistenceService.shared.favorites.values {
             guard let rawNostr = fav.peerNostrPublicKey, !rawNostr.isEmpty else { continue }
             let hex: String?
@@ -435,13 +514,17 @@ final class PushWakeupService: ObservableObject {
                     names[hex] = fav.peerNickname
                 }
                 peerIDs[hex] = PeerID(hexData: fav.peerNoisePublicKey).id
+                if isFingerprintBlockedProvider?(fav.peerNoisePublicKey.sha256Fingerprint()) == true {
+                    blockedPubkeys.insert(hex)
+                }
             }
         }
         PushNotificationExtensionBridge.sync(
             nostrPrivateKey: identity.privateKey,
             hideMessagePreviews: NotificationPrivacySettings.hideMessagePreviews,
             peerNames: names,
-            peerIDs: peerIDs
+            peerIDs: peerIDs,
+            blockedPubkeys: Array(blockedPubkeys)
         )
     }
 
@@ -562,6 +645,7 @@ final class PushWakeupService: ObservableObject {
                 guard isRegistrationStillValid(generation: gen) else { return }
                 if (200..<300).contains(response.statusCode) {
                     SecureLogger.info("PushWakeup: registered on \(hostLabel)", category: .session)
+                    PushWakeupSettings.setRegisteredGatewayURL(rawGateway, in: defaults)
                     state = .registered(gatewayHost: hostLabel, updatedAt: attemptTime)
                     return
                 } else {
@@ -584,12 +668,16 @@ final class PushWakeupService: ObservableObject {
         state = .failed(lastErrorDescription)
     }
 
-    func unregisterFromGateway() async {
+    func unregisterFromGateway(gatewayURL explicitGatewayURL: String? = nil) async {
         guard let tokenHex = loadStoredDeviceTokenHex(),
               let identity = dependencies.currentNostrIdentity() else {
             return
         }
-        let rawGateway = PushWakeupSettings.gatewayURL(in: defaults)
+        let candidate = explicitGatewayURL ?? {
+            let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
+            return registered.isEmpty ? PushWakeupSettings.gatewayURL(in: defaults) : registered
+        }()
+        let rawGateway = Self.normalizedGatewayURL(candidate)
         let torEnabled = dependencies.isTorEnabled()
         guard let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: torEnabled),
               await dependencies.isNetworkActivationAllowed() else {

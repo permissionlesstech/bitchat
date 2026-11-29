@@ -256,6 +256,52 @@ struct PushWakeupServiceTests {
         #expect(!PushWakeupSettings.isEnabled(in: defaults))
         #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/register" }))
     }
+
+    @Test @MainActor func switchingGatewayUnregistersPreviousBeforeRegisteringReplacement() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-switch-gw-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+
+        // Register at gateway A
+        await service.configure(enabled: true, gatewayURL: "https://old-gw.example.com")
+        // Switch to gateway B -> must unregister old-gw BEFORE registering new-gw
+        await service.configure(enabled: true, gatewayURL: "https://new-gw.example.com")
+        // Disable while passing an edited URL -> must still unregister new-gw (the registered gateway)
+        await service.configure(enabled: false, gatewayURL: "https://edited-unused.example.com")
+
+        let urls = requestBox.all.compactMap { $0.url?.absoluteString }
+        #expect(urls == [
+            "https://old-gw.example.com/v1/register",
+            "https://old-gw.example.com/v1/unregister",
+            "https://new-gw.example.com/v1/register",
+            "https://new-gw.example.com/v1/unregister"
+        ])
+    }
 }
 
 private actor AsyncGate {

@@ -28,6 +28,7 @@ final class NotificationService: UNNotificationServiceExtension {
     private static let hidePreviewsKey = "pushExt.hideMessagePreviews"
     private static let peerNamesKey = "pushExt.peerNames"
     private static let peerIDsKey = "pushExt.peerIDs"
+    private static let blockedPubkeysKey = "pushExt.blockedPubkeys"
     private static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
     private static let maxDeliveredEventIDs = 64
 
@@ -54,12 +55,17 @@ final class NotificationService: UNNotificationServiceExtension {
                     ciphertext: ciphertext,
                     recipientPrivateKey: recipientPrivateKey
                 ) {
-                    Self.log.info("Decrypted push DM on-device (hidePreviews=\(hidePreviews), silentControl=\(decrypted.isSilentControl))")
+                    let senderHex = decrypted.senderPubkeyHex.lowercased()
+                    let blockedPubkeys = Set(
+                        (sharedDefaults?.stringArray(forKey: Self.blockedPubkeysKey) ?? []).map { $0.lowercased() }
+                    )
+                    let isBlockedSender = blockedPubkeys.contains(senderHex)
+                    Self.log.info("Decrypted push DM on-device (hidePreviews=\(hidePreviews), silentControl=\(decrypted.isSilentControl), blocked=\(isBlockedSender))")
                     var updatedInfo = mutable.userInfo
-                    if decrypted.isSilentControl {
+                    if decrypted.isSilentControl || isBlockedSender {
                         // Control traffic (delivery/read receipts, key updates, verification,
-                        // silent Crew Radar beacons, or multi-device self-copies) must never
-                        // surface as an audible "New private message" alert.
+                        // silent Crew Radar beacons, or multi-device self-copies) and blocked
+                        // senders must never surface as audible "New private message" alerts.
                         mutable.title = ""
                         mutable.subtitle = ""
                         mutable.body = ""
@@ -73,7 +79,6 @@ final class NotificationService: UNNotificationServiceExtension {
                         return
                     }
 
-                    let senderHex = decrypted.senderPubkeyHex.lowercased()
                     let peerNames = sharedDefaults?.dictionary(forKey: Self.peerNamesKey) as? [String: String] ?? [:]
                     let peerIDs = sharedDefaults?.dictionary(forKey: Self.peerIDsKey) as? [String: String] ?? [:]
 

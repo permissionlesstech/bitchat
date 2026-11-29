@@ -142,4 +142,80 @@ struct IdentityRecoveryAndLinkingTests {
         primaryService.resetForPanic()
         #expect(!primaryService.hasLinkedDevices)
     }
+
+    @Test @MainActor func failedRestoreRollsBackPreviousIdentityKeys() throws {
+        let initial = try makeTestPayload()
+        let replacement = try makeTestPayload()
+        let baseKeychain = PreviewKeychainManager()
+        let failingKeychain = SelectiveFailingKeychain(wrapped: baseKeychain)
+        let bridge = NostrIdentityBridge(keychain: failingKeychain)
+        let groupStore = GroupStore(keychain: failingKeychain, persistsToDisk: false)
+        let favorites = FavoritesPersistenceService(keychain: failingKeychain)
+
+        // Install initial identity cleanly
+        try IdentityRecoveryKit.restore(
+            payload: initial,
+            keychain: failingKeychain,
+            idBridge: bridge,
+            favorites: favorites,
+            groupStore: groupStore
+        )
+
+        // Inject failure on ed25519SigningKey write during replacement restore
+        failingKeychain.failNextSaveKey = "ed25519SigningKey"
+        #expect(throws: IdentityRecoveryError.persistenceFailed) {
+            try IdentityRecoveryKit.restore(
+                payload: replacement,
+                keychain: failingKeychain,
+                idBridge: bridge,
+                favorites: favorites,
+                groupStore: groupStore
+            )
+        }
+
+        // Previous Noise, Ed25519, and Nostr keys must remain completely intact
+        #expect(baseKeychain.getIdentityKey(forKey: "noiseStaticKey") == initial.noiseStaticPrivateKey)
+        #expect(baseKeychain.getIdentityKey(forKey: "ed25519SigningKey") == initial.ed25519SigningPrivateKey)
+        #expect(try bridge.getCurrentNostrIdentity()?.privateKey == initial.nostrPrivateKey)
+    }
+}
+
+private final class SelectiveFailingKeychain: KeychainManagerProtocol {
+    let wrapped: KeychainManagerProtocol
+    var failNextSaveKey: String?
+
+    init(wrapped: KeychainManagerProtocol) {
+        self.wrapped = wrapped
+    }
+
+    func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool {
+        if failNextSaveKey == key {
+            failNextSaveKey = nil
+            return false
+        }
+        return wrapped.saveIdentityKey(keyData, forKey: key)
+    }
+
+    func getIdentityKey(forKey key: String) -> Data? { wrapped.getIdentityKey(forKey: key) }
+    func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult { wrapped.getIdentityKeyWithResult(forKey: key) }
+    func saveIdentityKeyWithResult(_ keyData: Data, forKey key: String) -> KeychainSaveResult {
+        if failNextSaveKey == key {
+            failNextSaveKey = nil
+            return .accessDenied
+        }
+        return wrapped.saveIdentityKeyWithResult(keyData, forKey: key)
+    }
+    func deleteIdentityKey(forKey key: String) -> Bool { wrapped.deleteIdentityKey(forKey: key) }
+    func deleteAllKeychainData() -> Bool { wrapped.deleteAllKeychainData() }
+    func secureClear(_ data: inout Data) { wrapped.secureClear(&data) }
+    func verifyIdentityKeyExists() -> Bool { wrapped.verifyIdentityKeyExists() }
+    func save(key: String, data: Data, service: String, accessible: CFString?) {
+        wrapped.save(key: key, data: data, service: service, accessible: accessible)
+    }
+    func load(key: String, service: String) -> Data? { wrapped.load(key: key, service: service) }
+    func loadWithResult(key: String, service: String) -> KeychainReadResult {
+        wrapped.loadWithResult(key: key, service: service)
+    }
+    func delete(key: String, service: String) { wrapped.delete(key: key, service: service) }
+    func deleteAll(service: String) { wrapped.deleteAll(service: service) }
 }
