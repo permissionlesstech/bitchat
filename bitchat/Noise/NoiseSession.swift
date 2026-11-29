@@ -10,6 +10,7 @@ import BitLogger
 import Foundation
 import CryptoKit
 import BitFoundation
+import os
 
 enum NoiseSessionState: Equatable {
     case uninitialized
@@ -49,8 +50,8 @@ class NoiseSession {
     private let localStaticKey: Curve25519.KeyAgreement.PrivateKey
     private var remoteStaticPublicKey: Curve25519.KeyAgreement.PublicKey?
 
-    // Thread safety
-    private let sessionQueue = DispatchQueue(label: "chat.bitchat.noise.session", attributes: .concurrent)
+    // Thread safety: OSAllocatedUnfairLock (~15ns vs ~250-500ns for DispatchQueue.sync(.barrier))
+    private let sessionLock = OSAllocatedUnfairLock()
 
     init(
         peerID: PeerID,
@@ -69,7 +70,7 @@ class NoiseSession {
     // MARK: - Handshake
 
     func startHandshake() throws -> Data {
-        return try sessionQueue.sync(flags: .barrier) {
+        return try sessionLock.withLock {
             guard case .uninitialized = state else {
                 throw NoiseSessionError.invalidState
             }
@@ -100,7 +101,7 @@ class NoiseSession {
     }
 
     func processHandshakeMessage(_ message: Data) throws -> Data? {
-        return try sessionQueue.sync(flags: .barrier) {
+        return try sessionLock.withLock {
             SecureLogger.debug("NoiseSession[\(peerID)]: Processing handshake message, current state: \(state), role: \(role)")
 
             // Initialize handshake state if needed (for responders)
@@ -157,7 +158,7 @@ class NoiseSession {
     // MARK: - Transport
 
     func encrypt(_ plaintext: Data) throws -> Data {
-        return try sessionQueue.sync(flags: .barrier) {
+        return try sessionLock.withLock {
             let now = Date()
             if now.timeIntervalSince(sessionStartTime) > NoiseSecurityConstants.sessionTimeout {
                 throw NoiseSecurityError.sessionExpired
@@ -187,7 +188,7 @@ class NoiseSession {
     }
 
     func decrypt(_ ciphertext: Data) throws -> Data {
-        return try sessionQueue.sync(flags: .barrier) {
+        return try sessionLock.withLock {
             let now = Date()
             if now.timeIntervalSince(sessionStartTime) > NoiseSecurityConstants.sessionTimeout {
                 throw NoiseSecurityError.sessionExpired
@@ -212,7 +213,7 @@ class NoiseSession {
     }
 
     func needsRenegotiation() -> Bool {
-        sessionQueue.sync {
+        sessionLock.withLock {
             let messageThreshold = UInt64(Double(NoiseSecurityConstants.maxMessagesPerSession) * 0.9)
             if messageCount >= messageThreshold {
                 return true
@@ -238,13 +239,13 @@ class NoiseSession {
     // MARK: - State Management
 
     func getState() -> NoiseSessionState {
-        return sessionQueue.sync {
+        return sessionLock.withLock {
             return state
         }
     }
 
     func isEstablished() -> Bool {
-        return sessionQueue.sync {
+        return sessionLock.withLock {
             if case .established = state {
                 return true
             }
@@ -253,13 +254,13 @@ class NoiseSession {
     }
 
     func getRemoteStaticPublicKey() -> Curve25519.KeyAgreement.PublicKey? {
-        return sessionQueue.sync {
+        return sessionLock.withLock {
             return remoteStaticPublicKey
         }
     }
 
     func reset() {
-        sessionQueue.sync(flags: .barrier) {
+        sessionLock.withLock {
             let wasEstablished = state == .established
             state = .uninitialized
             handshakeState = nil
@@ -283,19 +284,19 @@ class NoiseSession {
     // MARK: - Testing Support
     #if DEBUG
     func setLastActivityTimeForTesting(_ date: Date) {
-        sessionQueue.sync(flags: .barrier) {
+        sessionLock.withLock {
             lastActivityTime = date
         }
     }
 
     func setMessageCountForTesting(_ count: UInt64) {
-        sessionQueue.sync(flags: .barrier) {
+        sessionLock.withLock {
             messageCount = count
         }
     }
 
     func setSessionStartTimeForTesting(_ date: Date) {
-        sessionQueue.sync(flags: .barrier) {
+        sessionLock.withLock {
             sessionStartTime = date
         }
     }

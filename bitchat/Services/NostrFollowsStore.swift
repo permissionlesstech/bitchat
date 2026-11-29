@@ -60,6 +60,8 @@ final class NostrFollowsStore {
     @ObservationIgnored private var loadUnavailable = false
     @ObservationIgnored private var pendingFollows: [String: FollowedAuthor] = [:]
     @ObservationIgnored private var pendingUnfollows: Set<String> = []
+    @ObservationIgnored private var explicitFollowByHex: [String: FollowedAuthor] = [:]
+    @ObservationIgnored private var cachedLocalAliasByHex: [String: String] = [:]
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
@@ -150,6 +152,8 @@ final class NostrFollowsStore {
         if let index = explicitFollows.firstIndex(where: { $0.pubkeyHex == hex }) {
             if let cleanAlias, explicitFollows[index].alias != cleanAlias {
                 explicitFollows[index].alias = cleanAlias
+                explicitFollowByHex[hex] = explicitFollows[index]
+                cachedLocalAliasByHex[hex] = cleanAlias
                 if loadUnavailable {
                     pendingFollows[hex] = explicitFollows[index]
                     pendingUnfollows.remove(hex)
@@ -204,14 +208,16 @@ final class NostrFollowsStore {
     }
 
     func isExplicitlyFollowing(_ pubkeyHex: String) -> Bool {
-        let normalized = pubkeyHex.lowercased()
-        return explicitFollows.contains { $0.pubkeyHex == normalized }
+        explicitFollowByHex[pubkeyHex] != nil || explicitFollowByHex[pubkeyHex.lowercased()] != nil
     }
 
     /// True if followed explicitly OR via a favorited peer's exchanged Nostr pubkey.
     func isFollowing(_ pubkeyHex: String) -> Bool {
+        if explicitFollowByHex[pubkeyHex] != nil || favoriteFollowPubkeys.contains(pubkeyHex) {
+            return true
+        }
         let normalized = pubkeyHex.lowercased()
-        return isExplicitlyFollowing(normalized) || favoriteFollowPubkeys.contains(normalized)
+        return explicitFollowByHex[normalized] != nil || favoriteFollowPubkeys.contains(normalized)
     }
 
     func configureContactRoutesStore(_ store: NostrPeerRouteStore) {
@@ -228,41 +234,46 @@ final class NostrFollowsStore {
     }
 
     func localAlias(for pubkeyHex: String) -> String? {
-        let normalized = pubkeyHex.lowercased()
-        if let explicit = explicitFollows.first(where: { $0.pubkeyHex == normalized })?.alias?.trimmedOrNilIfEmpty {
-            return explicit
-        }
-        for rel in favoritesProvider() where rel.isFavorite {
-            if let raw = rel.peerNostrPublicKey,
-               NostrProtocol.normalizePubkeyHex(raw) == normalized,
-               let nick = rel.peerNickname.trimmedOrNilIfEmpty,
-               nick != "Unknown" {
-                return nick
-            }
-        }
-        for route in contactRoutesProvider() {
-            if route.nostrPubkeyHex == normalized,
-               let nick = route.peerNickname.trimmedOrNilIfEmpty,
-               nick != "Unknown" {
-                return nick
-            }
-        }
-        return nil
+        cachedLocalAliasByHex[pubkeyHex] ?? cachedLocalAliasByHex[pubkeyHex.lowercased()]
     }
 
     func refreshMergedFollows() {
+        var explicitIndex: [String: FollowedAuthor] = [:]
+        explicitIndex.reserveCapacity(explicitFollows.count)
+        var aliases: [String: String] = [:]
+        aliases.reserveCapacity(explicitFollows.count)
+
+        for entry in explicitFollows {
+            explicitIndex[entry.pubkeyHex] = entry
+            if let alias = entry.alias?.trimmedOrNilIfEmpty {
+                aliases[entry.pubkeyHex] = alias
+            }
+        }
+
         var favSet = Set<String>()
         for rel in favoritesProvider() where rel.isFavorite {
             if let raw = rel.peerNostrPublicKey,
                let hex = NostrProtocol.normalizePubkeyHex(raw) {
                 favSet.insert(hex)
+                if aliases[hex] == nil,
+                   let nick = rel.peerNickname.trimmedOrNilIfEmpty,
+                   nick != "Unknown" {
+                    aliases[hex] = nick
+                }
             }
         }
         for route in contactRoutesProvider() {
             if let hex = NostrProtocol.normalizePubkeyHex(route.nostrPubkeyHex) {
                 favSet.insert(hex)
+                if aliases[hex] == nil,
+                   let nick = route.peerNickname.trimmedOrNilIfEmpty,
+                   nick != "Unknown" {
+                    aliases[hex] = nick
+                }
             }
         }
+        explicitFollowByHex = explicitIndex
+        cachedLocalAliasByHex = aliases
         favoriteFollowPubkeys = favSet
 
         var seen = Set<String>()
@@ -289,6 +300,8 @@ final class NostrFollowsStore {
         pendingFollows.removeAll(keepingCapacity: false)
         pendingUnfollows.removeAll(keepingCapacity: false)
         explicitFollows.removeAll(keepingCapacity: false)
+        explicitFollowByHex.removeAll(keepingCapacity: false)
+        cachedLocalAliasByHex.removeAll(keepingCapacity: false)
         favoriteFollowPubkeys.removeAll(keepingCapacity: false)
         allFollowedPubkeys.removeAll(keepingCapacity: false)
         keychain.delete(key: Self.storageKey, service: Self.keychainService)

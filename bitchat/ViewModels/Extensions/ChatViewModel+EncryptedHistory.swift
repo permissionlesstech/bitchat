@@ -315,6 +315,11 @@ extension ChatViewModel {
     }
 
     private func applyRestoredPrivateHistory(_ snapshot: EncryptedHistoryStore.Snapshot) {
+        isRestoringPersistedHistory = true
+        defer {
+            isRestoringPersistedHistory = false
+            scheduleNextExpirationSweep()
+        }
         // Restore wire modes and geohash tags BEFORE key mappings so external
         // standard NIP-17 account conversations immediately register direct Nostr routes.
         for (pubkey, rawMode) in snapshot.nostrWireModesByPubkey {
@@ -347,11 +352,10 @@ extension ChatViewModel {
                 conversations.markUnread(convID)
             }
         }
-        scheduleNextExpirationSweep()
     }
 
     func schedulePersistPrivateHistory() {
-        guard !isPanicResetting, PrivacyModeSettings.persistPrivateHistory else { return }
+        guard !isPanicResetting, !isRestoringPersistedHistory, PrivacyModeSettings.persistPrivateHistory else { return }
         historyPersistTask?.cancel()
         historyPersistTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 600_000_000)
@@ -369,9 +373,12 @@ extension ChatViewModel {
 
     func changeAffectsDirectConversation(_ change: ConversationChange) -> Bool {
         switch change {
+        case .statusChanged(let id, _, let status):
+            if case .partiallyDelivered = status { return false }
+            if case .direct = id { return true }
+            return false
         case .appended(let id, _),
              .updated(let id, _),
-             .statusChanged(let id, _, _),
              .messageRemoved(let id, _),
              .cleared(let id),
              .removed(let id),

@@ -113,10 +113,13 @@ final class GroupOutboxStore {
     private var loadUnavailable = false
     private(set) var entries: [Entry] = []
 
+    private var persistGeneration: UInt64 = 0
+
     init(
         keychain: KeychainManagerProtocol,
         persistsToDisk: Bool = true,
-        fileURL: URL? = nil
+        fileURL: URL? = nil,
+        loadSynchronously: Bool = TestEnvironment.isRunningTests
     ) {
         self.keychain = keychain
         self.fileStore = AppSupportFileStore(
@@ -127,7 +130,11 @@ final class GroupOutboxStore {
             protection: .untilFirstUserAuthentication
         )
         if persistsToDisk {
-            loadFromDisk()
+            if loadSynchronously {
+                loadFromDisk()
+            } else {
+                loadFromDiskAsync()
+            }
         }
     }
 
@@ -356,20 +363,86 @@ final class GroupOutboxStore {
         }
     }
 
+    private func loadFromDiskAsync() {
+        let keychainRef = keychain
+        let store = fileStore
+        fileStore.readRawAsync { [weak self] result in
+            enum Outcome {
+                case loaded([Entry], SymmetricKey)
+                case empty
+                case corrupt
+                case unavailable
+            }
+            let outcome: Outcome = {
+                switch result {
+                case .success(nil):
+                    return .empty
+                case .success(let sealedData?):
+                    switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
+                    case .success(let keyData) where keyData.count == 32:
+                        let key = SymmetricKey(data: keyData)
+                        do {
+                            let box = try ChaChaPoly.SealedBox(combined: sealedData)
+                            let plaintext = try ChaChaPoly.open(box, using: key)
+                            let decoded = try JSONDecoder().decode([Entry].self, from: plaintext)
+                            return .loaded(decoded, key)
+                        } catch {
+                            return .corrupt
+                        }
+                    case .itemNotFound, .success:
+                        return .corrupt
+                    case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                        return .unavailable
+                    }
+                case .failure(let error):
+                    return AppSupportFileStore.isMissingFileError(error) ? .empty : .unavailable
+                }
+            }()
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch outcome {
+                case .loaded(let decoded, let key):
+                    self.cachedKey = key
+                    self.loadUnavailable = false
+                    if self.entries.isEmpty {
+                        self.entries = decoded
+                    } else {
+                        let existingKeys = Set(self.entries.map { "\($0.groupID.hexEncodedString()):\($0.messageID)" })
+                        let merged = decoded.filter { !existingKeys.contains("\($0.groupID.hexEncodedString()):\($0.messageID)") } + self.entries
+                        self.entries = Array(merged.suffix(Self.maxTotalMessages))
+                    }
+                case .empty:
+                    self.loadUnavailable = false
+                case .corrupt:
+                    self.loadUnavailable = false
+                    store.removeOffMain()
+                case .unavailable:
+                    self.loadUnavailable = true
+                }
+            }
+        }
+    }
+
     private func persist() {
         guard fileStore.fileURL != nil else { return }
         guard !loadUnavailable else { return }
+        persistGeneration &+= 1
         if entries.isEmpty {
-            fileStore.removeIgnoringErrors()
+            fileStore.removeOffMain()
             return
         }
         guard let key = loadOrCreateEncryptionKey() else { return }
-        do {
-            let plaintext = try JSONEncoder().encode(entries)
-            let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
-            try fileStore.writeRawOffMain(sealed)
-        } catch {
-            SecureLogger.error("Failed to persist group outbox: \(error)", category: .session)
+        let snapshot = entries
+        let store = fileStore
+        AppSupportFileStore.performOffMain {
+            do {
+                let plaintext = try JSONEncoder().encode(snapshot)
+                let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
+                try store.writeRaw(sealed)
+            } catch {
+                SecureLogger.error("Failed to persist group outbox: \(error)", category: .session)
+            }
         }
     }
 }

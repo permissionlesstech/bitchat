@@ -48,7 +48,7 @@ struct MeshPeerList: View {
                 .padding(.horizontal)
                 .padding(.vertical, 4)
         } else {
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(peers) { peer in
                     let isMe = peer.isMe
                     HStack(spacing: 4) {

@@ -307,12 +307,12 @@ final class GatewayService: ObservableObject {
     // MARK: - Downlink (receiver role: carried event arrives over mesh)
 
     private func handleDownlinkBroadcast(_ carrier: NostrCarrierPacket) {
-        guard let event = validatedEvent(from: carrier) else { return }
-        // Mark only AFTER signature verification, so a forged copy carrying a
-        // real event's ID cannot poison the never-republish set, and use the
-        // marking as dedup: the same broadcast relayed along several mesh
-        // paths injects once (the pipeline's Nostr event-ID cache additionally
-        // dedups against our own relay subscription).
+        // Dedup BEFORE Schnorr verify: only verified IDs are ever inserted into
+        // `meshBroadcastEventIDs`, so a forged copy can never poison the set,
+        // while multi-hop BLE duplicates skip redundant MainActor Schnorr checks.
+        guard let event = structurallyValidEvent(from: carrier),
+              !relayEngine.meshBroadcastEventIDs.contains(event.id),
+              event.isValidSignature() else { return }
         guard relayEngine.meshBroadcastEventIDs.insert(event.id) else { return }
         deliverCarriedEvent(event, geohash: carrier.geohash)
     }

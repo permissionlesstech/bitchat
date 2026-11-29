@@ -103,27 +103,78 @@ final class Conversation: ObservableObject, Identifiable {
     /// pipeline flush emits one SwiftUI update instead of N.
     fileprivate func insertBatch(_ batch: [BitchatMessage]) -> BatchInsertResult {
         guard !batch.isEmpty else { return .empty }
-        var updated = messages
+
+        // Deduplicate against existing store and within the batch itself.
         var inserted: [BitchatMessage] = []
         inserted.reserveCapacity(batch.count)
-        var lowestInsertedIndex: Int?
+        var seenInBatch: Set<String> = []
+        if batch.count > 1 {
+            seenInBatch.reserveCapacity(batch.count)
+        }
+        var allInOrderAfterTail = true
+        var lastTimestamp = messages.last?.timestamp
 
         for message in batch {
             guard indexByMessageID[message.id] == nil else { continue }
-            if let last = updated.last, message.timestamp < last.timestamp {
-                let index = Self.insertionIndex(for: message.timestamp, in: updated)
-                updated.insert(message, at: index)
-                lowestInsertedIndex = min(lowestInsertedIndex ?? index, index)
-                // Tentatively register so a later duplicate in the same batch is skipped.
-                indexByMessageID[message.id] = indexOffset + index
-            } else {
-                updated.append(message)
-                indexByMessageID[message.id] = indexOffset + updated.count - 1
+            if batch.count > 1, !seenInBatch.insert(message.id).inserted { continue }
+            if let prev = lastTimestamp, message.timestamp < prev {
+                allInOrderAfterTail = false
             }
+            lastTimestamp = message.timestamp
             inserted.append(message)
         }
 
         guard !inserted.isEmpty else { return .empty }
+
+        var updated: [BitchatMessage]
+        var lowestInsertedIndex: Int?
+
+        if allInOrderAfterTail {
+            // Fast path: pure append in O(B) with no shifting or sorting.
+            updated = messages
+            updated.reserveCapacity(updated.count + inserted.count)
+            for message in inserted {
+                updated.append(message)
+                indexByMessageID[message.id] = indexOffset + updated.count - 1
+            }
+        } else {
+            // Out-of-order batch (e.g. descending Nostr backfill): stably sort
+            // only the incoming batch and merge once in O(N + B log B) instead
+            // of O(B * N) repeated mid-array `insert(at:)` shifts.
+            let sortedBatch = inserted.enumerated().sorted { lhs, rhs in
+                if lhs.element.timestamp != rhs.element.timestamp {
+                    return lhs.element.timestamp < rhs.element.timestamp
+                }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+
+            let existing = messages
+            updated = []
+            updated.reserveCapacity(existing.count + sortedBatch.count)
+            var i = 0
+            var j = 0
+            while i < existing.count && j < sortedBatch.count {
+                if existing[i].timestamp <= sortedBatch[j].timestamp {
+                    updated.append(existing[i])
+                    i += 1
+                } else {
+                    if lowestInsertedIndex == nil {
+                        lowestInsertedIndex = updated.count
+                    }
+                    updated.append(sortedBatch[j])
+                    j += 1
+                }
+            }
+            if i < existing.count {
+                updated.append(contentsOf: existing[i...])
+            }
+            if j < sortedBatch.count {
+                if lowestInsertedIndex == nil {
+                    lowestInsertedIndex = updated.count
+                }
+                updated.append(contentsOf: sortedBatch[j...])
+            }
+        }
 
         var trimmedIDs: [String] = []
         if updated.count > cap {

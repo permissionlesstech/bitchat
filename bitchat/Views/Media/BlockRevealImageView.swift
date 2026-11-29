@@ -107,6 +107,9 @@ struct BlockRevealImageView: View {
         .onChange(of: isBlurred) { _, blurred in
             if !blurred && loadedMaxPixelSize < ImageDownsampler.inlineMaxPixelSize {
                 loadImage(maxPixelSize: ImageDownsampler.inlineMaxPixelSize)
+            } else if blurred && loadedMaxPixelSize > ImageDownsampler.blurredPreviewMaxPixelSize {
+                // Reclaim full inline bitmap when user hides the image again.
+                loadImage(maxPixelSize: ImageDownsampler.blurredPreviewMaxPixelSize)
             }
         }
         .contextMenu {

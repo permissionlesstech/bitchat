@@ -24,25 +24,41 @@ struct ContentPrivateChatSheetView: View {
     @State private var showCrewRadarSheet = false
     @State private var isSearchPresented = false
     @State private var searchQuery = ""
+    @State private var privateSearchMatches: [String] = []
     @State private var searchMatchIndex: Int? = nil
     @State private var searchJumpNonce = 0
+    @State private var searchTask: Task<Void, Never>?
 
     let headerHeight: CGFloat
     let onSendMessage: () -> Void
     @Binding var mediaPickerMode: MediaPickerMode?
 
-    private var privateSearchMatches: [String] {
-        guard isSearchPresented, let peer = privateConversationModel.selectedPeerID else { return [] }
-        return MessageInteractionCodec.matchingMessageIDs(
-            in: privateInboxModel.messages(for: peer),
-            query: searchQuery
-        )
+    private var activePrivateSearchMessageID: String? {
+        guard isSearchPresented,
+              let idx = searchMatchIndex,
+              privateSearchMatches.indices.contains(idx) else { return nil }
+        return privateSearchMatches[idx]
     }
 
-    private var activePrivateSearchMessageID: String? {
-        let matches = privateSearchMatches
-        guard let idx = searchMatchIndex, matches.indices.contains(idx) else { return nil }
-        return matches[idx]
+    private func schedulePrivateSearch(for query: String) {
+        searchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSearchPresented, !trimmed.isEmpty, let peer = privateConversationModel.selectedPeerID else {
+            privateSearchMatches = []
+            searchMatchIndex = nil
+            return
+        }
+        searchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled, isSearchPresented else { return }
+            let latest = MessageInteractionCodec.matchingMessageIDs(
+                in: privateInboxModel.messages(for: peer),
+                query: query
+            )
+            privateSearchMatches = latest
+            searchMatchIndex = latest.isEmpty ? nil : latest.count - 1
+            searchJumpNonce &+= 1
+        }
     }
 
     var body: some View {
@@ -109,7 +125,9 @@ struct ContentPrivateChatSheetView: View {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 isSearchPresented.toggle()
                                 if !isSearchPresented {
+                                    searchTask?.cancel()
                                     searchQuery = ""
+                                    privateSearchMatches = []
                                     searchMatchIndex = nil
                                 }
                             }
@@ -173,20 +191,16 @@ struct ContentPrivateChatSheetView: View {
                     },
                     onClose: {
                         withAnimation(.easeInOut(duration: 0.18)) {
+                            searchTask?.cancel()
                             isSearchPresented = false
                             searchQuery = ""
+                            privateSearchMatches = []
                             searchMatchIndex = nil
                         }
                     }
                 )
                 .onChange(of: searchQuery) { _, newQuery in
-                    let peer = privateConversationModel.selectedPeerID
-                    let latest = MessageInteractionCodec.matchingMessageIDs(
-                        in: privateInboxModel.messages(for: peer),
-                        query: newQuery
-                    )
-                    searchMatchIndex = latest.isEmpty ? nil : latest.count - 1
-                    searchJumpNonce &+= 1
+                    schedulePrivateSearch(for: newQuery)
                 }
             }
 

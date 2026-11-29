@@ -39,6 +39,18 @@ public extension Data {
     }
 }
 
+internal extension Data {
+    /// Returns the first `byteCount` raw bytes of SHA256(self) without hex round-tripping.
+    func sha256PrefixBytes(_ byteCount: Int) -> Data {
+        let clamped = Swift.max(0, Swift.min(byteCount, SHA256.byteCount))
+        guard clamped > 0 else { return Data() }
+        return sha256Digest.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return Data() }
+            return Data(bytes: base, count: clamped)
+        }
+    }
+}
+
 private extension Data {
     var sha256Digest: SHA256.Digest {
         SHA256.hash(data: self)

@@ -1,5 +1,6 @@
+import CommonCrypto
+import Darwin
 import Foundation
-import CryptoKit
 
 // Golomb-Coded Set (GCS) filter utilities for sync.
 // Hashing:
@@ -17,6 +18,29 @@ enum GCSFilter {
     // input tail, so the first `includedCount` inputs are exactly what the
     // filter covers.
     struct Params { let p: Int; let m: UInt32; let data: Data; let includedCount: Int }
+
+    /// Exact Barrett/reciprocal divider for repeated `hash % modulo` with
+    /// loop-invariant `modulo >= 2`. Replaces 64-bit hardware `UDIV` with
+    /// `UMULH + MSUB + CMP/CSUB` for all 64-bit inputs.
+    struct FastMod {
+        let modulo: UInt64
+        private let reciprocal: UInt64
+
+        init(modulo: UInt32) {
+            let d = UInt64(max(1, modulo))
+            self.modulo = d
+            self.reciprocal = d > 1 ? (UInt64.max / d) : 0
+        }
+
+        @inline(__always)
+        func bucket(forHash64 hash: UInt64) -> UInt64 {
+            guard modulo > 1 else { return 0 }
+            let q = hash.multipliedFullWidth(by: reciprocal).high
+            var r = hash &- q &* modulo
+            if r >= modulo { r &-= modulo }
+            return r == 0 ? 1 : r
+        }
+    }
 
     // Highest Golomb-Rice parameter we accept from the wire. P maps to an FPR
     // of ~1/2^P; beyond 32 the remainder width exceeds any practical filter
@@ -46,12 +70,18 @@ enum GCSFilter {
 
         let cap = estimateMaxElements(sizeBytes: maxBytes, p: p)
         let initialCount = min(ids.count, cap)
-        var hashes = [UInt64]()
-        hashes.reserveCapacity(initialCount)
-        for i in 0..<initialCount {
-            hashes.append(hash64(ids[i]))
+        let range = max(1, hashRange(count: initialCount, p: p))
+        let fastMod = FastMod(modulo: range)
+
+        var allMapped = [UInt64](unsafeUninitializedCapacity: initialCount) { buf, initializedCount in
+            var digest = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+            for i in 0..<initialCount {
+                let h = hash64UsingBuffer(ids[i], digest: &digest)
+                buf[i] = fastMod.bucket(forHash64: h)
+            }
+            initializedCount = initialCount
         }
-        return buildFilter(precomputedHashes: hashes, maxBytes: maxBytes, targetFpr: targetFpr)
+        return buildFilterFromMapped(&allMapped, p: p, range: range, maxBytes: maxBytes)
     }
 
     static func buildFilter(precomputedHashes hashes: [UInt64], maxBytes: Int, targetFpr: Double) -> Params {
@@ -65,34 +95,42 @@ enum GCSFilter {
         // Modulus is fixed to the initial candidate count so `m` stays stable
         // as the tail is trimmed to fit the byte budget below.
         let range = max(1, hashRange(count: initialCount, p: p))
+        let fastMod = FastMod(modulo: range)
+
+        var allMapped = [UInt64](unsafeUninitializedCapacity: initialCount) { buf, initializedCount in
+            for i in 0..<initialCount {
+                buf[i] = fastMod.bucket(forHash64: hashes[i])
+            }
+            initializedCount = initialCount
+        }
+        return buildFilterFromMapped(&allMapped, p: p, range: range, maxBytes: maxBytes)
+    }
+
+    private static func buildFilterFromMapped(
+        _ allMapped: inout [UInt64],
+        p: Int,
+        range: UInt32,
+        maxBytes: Int
+    ) -> Params {
+        let initialCount = allMapped.count
         let modulo = UInt64(range)
-
-        // Pre-map the initial candidate prefix once so budget-trimming retries
-        // never re-hash IDs. Input order is newest-first, so slicing the prefix
-        // always retains a contiguous newest-prefix for an exact since-cursor.
-        var allMapped = [UInt64]()
-        allMapped.reserveCapacity(initialCount)
-        for i in 0..<initialCount {
-            allMapped.append(mapHash(hashes[i], modulo: modulo))
-        }
-
-        var scratch = [UInt64]()
-        scratch.reserveCapacity(initialCount)
-
-        func encodeFirst(_ count: Int) -> Data {
-            scratch.removeAll(keepingCapacity: true)
-            scratch.append(contentsOf: allMapped[0..<count])
-            scratch.sort()
-            let uniqueCount = normalizeMappedValuesInPlace(&scratch, modulo: modulo)
-            guard uniqueCount > 0 else { return Data() }
-            return encode(sorted: scratch[0..<uniqueCount], p: p, estimatedBytes: maxBytes)
-        }
+        // Keep an untouched copy only if we end up trimming (rare).
+        var scratch = allMapped
+        sortMapped(&scratch, count: initialCount, modulo: modulo)
+        var uniqueCount = normalizeMappedValuesInPlace(&scratch, count: initialCount, modulo: modulo)
+        var encoded = uniqueCount > 0 ? encode(sorted: scratch, count: uniqueCount, p: p, estimatedBytes: maxBytes) : Data()
 
         var count = initialCount
-        var encoded = encodeFirst(count)
         while encoded.count > maxBytes && count > 1 {
             count = max(1, (count * 9) / 10)
-            encoded = encodeFirst(count)
+            scratch.withUnsafeMutableBufferPointer { dst in
+                allMapped.withUnsafeBufferPointer { src in
+                    dst.baseAddress!.update(from: src.baseAddress!, count: count)
+                }
+            }
+            sortMapped(&scratch, count: count, modulo: modulo)
+            uniqueCount = normalizeMappedValuesInPlace(&scratch, count: count, modulo: modulo)
+            encoded = uniqueCount > 0 ? encode(sorted: scratch, count: uniqueCount, p: p, estimatedBytes: maxBytes) : Data()
         }
         // A single element that still overflows can't be represented.
         if encoded.count > maxBytes {
@@ -102,25 +140,147 @@ enum GCSFilter {
         return Params(p: p, m: range, data: encoded, includedCount: encoded.isEmpty ? 0 : count)
     }
 
+    /// 2-pass 8-bit LSD radix sort for the common `modulo <= 65536` case
+    /// (O(N), branchless, far faster than comparison sort in both Debug & Release),
+    /// falling back to `.sort()` for larger moduli or tiny slices.
+    private static func sortMapped(_ values: inout [UInt64], count: Int, modulo: UInt64) {
+        guard count > 1 else { return }
+        guard modulo <= 65536 && count >= 32 else {
+            if count == values.count {
+                values.sort()
+            } else {
+                values[0..<count].sort()
+            }
+            return
+        }
+
+        var tmp = [UInt64](repeating: 0, count: count)
+        var counts = [Int](repeating: 0, count: 256)
+
+        values.withUnsafeMutableBufferPointer { valBuf in
+            tmp.withUnsafeMutableBufferPointer { tmpBuf in
+                counts.withUnsafeMutableBufferPointer { cntBuf in
+                    let vPtr = valBuf.baseAddress!
+                    let tPtr = tmpBuf.baseAddress!
+                    let cPtr = cntBuf.baseAddress!
+
+                    // Pass 1: low byte (bits 0..7)
+                    var i = 0
+                    while i < count {
+                        cPtr[Int(vPtr[i] & 0xFF)] &+= 1
+                        i &+= 1
+                    }
+                    var sum = 0
+                    for b in 0..<256 {
+                        let c = cPtr[b]
+                        cPtr[b] = sum
+                        sum &+= c
+                    }
+                    i = 0
+                    while i < count {
+                        let v = vPtr[i]
+                        let bucket = Int(v & 0xFF)
+                        tPtr[cPtr[bucket]] = v
+                        cPtr[bucket] &+= 1
+                        i &+= 1
+                    }
+
+                    // Pass 2: high byte (bits 8..15)
+                    cPtr.initialize(repeating: 0, count: 256)
+                    i = 0
+                    while i < count {
+                        cPtr[Int((tPtr[i] &>> 8) & 0xFF)] &+= 1
+                        i &+= 1
+                    }
+                    sum = 0
+                    for b in 0..<256 {
+                        let c = cPtr[b]
+                        cPtr[b] = sum
+                        sum &+= c
+                    }
+                    i = 0
+                    while i < count {
+                        let v = tPtr[i]
+                        let bucket = Int((v &>> 8) & 0xFF)
+                        vPtr[cPtr[bucket]] = v
+                        cPtr[bucket] &+= 1
+                        i &+= 1
+                    }
+                }
+            }
+        }
+    }
+
     static func decodeToSortedSet(p: Int, m: UInt32, data: Data) -> [UInt64] {
         // Reject out-of-range parameters rather than decoding garbage: callers
         // treat the result as "peer has nothing" and fall back to sending data.
         guard p >= 1, p <= maxP, m > 1, !data.isEmpty else { return [] }
         return data.withUnsafeBytes { raw -> [UInt64] in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            var values: [UInt64] = []
-            values.reserveCapacity(max(1, (bytes.count * 8) / max(3, p + 2)))
-            var reader = BitReader(bytes)
-            var acc: UInt64 = 0
+            guard let base = raw.baseAddress else { return [] }
+            let totalBytes = raw.count
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+
+            let maxItems = max(1, (totalBytes &* 8) / (p &+ 1))
+            var values = [UInt64]()
+            values.reserveCapacity(min(maxItems, max(16, (totalBytes &* 8) / max(3, p &+ 2))))
+
+            var byteIndex = 0
+            var accBits: UInt64 = 0
+            var bitsAvailable = 0
+
+            @inline(__always)
+            func refill() {
+                if bitsAvailable == 0 && byteIndex &+ 8 <= totalBytes {
+                    accBits = raw.loadUnaligned(fromByteOffset: byteIndex, as: UInt64.self).bigEndian
+                    byteIndex &+= 8
+                    bitsAvailable = 64
+                    return
+                }
+                while bitsAvailable <= 56 && byteIndex < totalBytes {
+                    accBits = (accBits &<< 8) | UInt64(bytes[byteIndex])
+                    byteIndex &+= 1
+                    bitsAvailable &+= 8
+                }
+            }
+
+            refill()
+
+            var running: UInt64 = 0
             let limit = UInt64(m)
             let pShift = UInt64(p)
+            let remMask: UInt64 = (UInt64(1) &<< pShift) &- 1
+
             while true {
-                guard let q = reader.readUnary() else { break }
-                guard let r = reader.readBits(count: p) else { break }
-                let x = (UInt64(q) << pShift) + r + 1
-                acc &+= x
-                if acc >= limit { break }
-                values.append(acc)
+                // Read unary quotient q (count of 1-bits before terminating 0-bit)
+                var q: UInt64 = 0
+                while true {
+                    if bitsAvailable == 0 {
+                        refill()
+                        if bitsAvailable == 0 { return values }
+                    }
+                    let aligned = accBits &<< UInt64(64 &- bitsAvailable)
+                    let ones = (~aligned).leadingZeroBitCount
+                    if ones < bitsAvailable {
+                        bitsAvailable &-= (ones &+ 1)
+                        q &+= UInt64(ones)
+                        break
+                    }
+                    q &+= UInt64(bitsAvailable)
+                    bitsAvailable = 0
+                }
+
+                // Read p-bit remainder r
+                if bitsAvailable < p {
+                    refill()
+                    if bitsAvailable < p { return values }
+                }
+                bitsAvailable &-= p
+                let r = (accBits &>> UInt64(bitsAvailable)) & remMask
+
+                let x = (q &<< pShift) &+ r &+ 1
+                running &+= x
+                if running >= limit { break }
+                values.append(running)
             }
             return values
         }
@@ -130,10 +290,10 @@ enum GCSFilter {
         var lo = 0
         var hi = sortedValues.count - 1
         while lo <= hi {
-            let mid = (lo + hi) >> 1
+            let mid = (lo &+ hi) &>> 1
             let v = sortedValues[mid]
             if v == candidate { return true }
-            if v < candidate { lo = mid + 1 } else { hi = mid - 1 }
+            if v < candidate { lo = mid &+ 1 } else { hi = mid &- 1 }
         }
         return false
     }
@@ -149,13 +309,21 @@ enum GCSFilter {
     }
 
     static func hash64(_ id16: Data) -> UInt64 {
-        let digest = SHA256.hash(data: id16)
-        return digest.withUnsafeBytes { raw -> UInt64 in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            let hi = (UInt64(bytes[0]) << 56) | (UInt64(bytes[1]) << 48) | (UInt64(bytes[2]) << 40) | (UInt64(bytes[3]) << 32)
-            let lo = (UInt64(bytes[4]) << 24) | (UInt64(bytes[5]) << 16) | (UInt64(bytes[6]) << 8) | UInt64(bytes[7])
-            return (hi | lo) & 0x7fff_ffff_ffff_ffff
+        var digest = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+        return hash64UsingBuffer(id16, digest: &digest)
+    }
+
+    @inline(__always)
+    private static func hash64UsingBuffer(
+        _ id16: Data,
+        digest: inout (UInt64, UInt64, UInt64, UInt64)
+    ) -> UInt64 {
+        id16.withUnsafeBytes { raw in
+            withUnsafeMutableBytes(of: &digest) { out in
+                _ = CC_SHA256(raw.baseAddress, CC_LONG(raw.count), out.baseAddress?.assumingMemoryBound(to: UInt8.self))
+            }
         }
+        return digest.0.bigEndian & 0x7fff_ffff_ffff_ffff
     }
 
     private static func hashRange(count: Int, p: Int) -> UInt32 {
@@ -168,167 +336,163 @@ enum GCSFilter {
         return product > UInt64(UInt32.max) ? UInt32.max : UInt32(product)
     }
 
+    @inline(__always)
     private static func mapHash(_ hash: UInt64, modulo: UInt64) -> UInt64 {
         guard modulo > 1 else { return 0 }
         let value = hash % modulo
         return value == 0 ? 1 : value
     }
 
-    private static func normalizeMappedValuesInPlace(_ values: inout [UInt64], modulo: UInt64) -> Int {
-        guard modulo > 1, !values.isEmpty else { return 0 }
-        let maxVal = modulo - 1
+    private static func normalizeMappedValuesInPlace(_ values: inout [UInt64], count: Int, modulo: UInt64) -> Int {
+        guard modulo > 1, count > 0 else { return 0 }
+        let maxVal = modulo &- 1
         var writeIdx = 0
         var last: UInt64 = 0
-        for readIdx in 0..<values.count {
-            let normalized = min(values[readIdx], maxVal)
-            if normalized > last {
-                values[writeIdx] = normalized
-                writeIdx += 1
-                last = normalized
+        values.withUnsafeMutableBufferPointer { buf in
+            let ptr = buf.baseAddress!
+            var readIdx = 0
+            while readIdx < count {
+                let raw = ptr[readIdx]
+                let normalized = raw < maxVal ? raw : maxVal
+                if normalized > last {
+                    ptr[writeIdx] = normalized
+                    writeIdx &+= 1
+                    last = normalized
+                }
+                readIdx &+= 1
             }
         }
         return writeIdx
     }
 
-    private static func encode(sorted: ArraySlice<UInt64>, p: Int, estimatedBytes: Int) -> Data {
-        var writer = BitWriter(capacity: estimatedBytes + 16)
+    private static func encode(sorted: [UInt64], count: Int, p: Int, estimatedBytes: Int) -> Data {
+        var writer = BitWriter(capacity: max(64, estimatedBytes + 32))
         var prev: UInt64 = 0
         let pShift = UInt64(p)
-        let mask: UInt64 = (p >= 64) ? ~0 : ((UInt64(1) << pShift) - 1)
+        let mask: UInt64 = (p >= 64) ? ~0 : ((UInt64(1) << pShift) &- 1)
         let canCombineZeroAndRem = p <= 32
-        for v in sorted {
-            let delta = v &- prev
-            prev = v
-            let xMinus1 = delta &- 1
-            let q = xMinus1 >> pShift
-            let r = xMinus1 & mask
-            if q > 0 { writer.writeOnes(count: Int(q)) }
-            if canCombineZeroAndRem {
-                // Bit `p` of `r` is 0, so writing `p + 1` bits emits the unary
-                // terminating 0 followed immediately by the `p`-bit remainder.
-                writer.writeBits(value: r, count: p + 1)
-            } else {
-                writer.writeBit(0)
-                writer.writeBits(value: r, count: p)
+        let zeroPlusRemBits = p &+ 1
+
+        sorted.withUnsafeBufferPointer { buf in
+            let ptr = buf.baseAddress!
+            var i = 0
+            while i < count {
+                let v = ptr[i]
+                let delta = v &- prev
+                prev = v
+                let xMinus1 = delta &- 1
+                let q = xMinus1 &>> pShift
+                let r = xMinus1 & mask
+                if q > 0 { writer.writeOnes(count: Int(q)) }
+                if canCombineZeroAndRem {
+                    // Bit `p` of `r` is 0, so writing `p + 1` bits emits the unary
+                    // terminating 0 followed immediately by the `p`-bit remainder.
+                    writer.writeBitsFast(value: r, count: zeroPlusRemBits)
+                } else {
+                    writer.writeBit(0)
+                    writer.writeBits(value: r, count: p)
+                }
+                i &+= 1
             }
         }
-        return writer.toData()
+        return writer.finishToData()
     }
 
-    // MARK: - Bit helpers (MSB-first)
+    // MARK: - Bit helpers (MSB-first, direct raw-buffer writes, zero final copy)
     private struct BitWriter {
-        private var bytes: [UInt8]
+        private var buffer: UnsafeMutablePointer<UInt8>
+        private var capacity: Int
+        private var byteCount: Int = 0
         private var acc: UInt64 = 0
         private var nbits: Int = 0
 
         init(capacity: Int) {
-            bytes = []
-            bytes.reserveCapacity(capacity)
+            let cap = max(64, capacity)
+            self.capacity = cap
+            self.buffer = malloc(cap)!.assumingMemoryBound(to: UInt8.self)
+        }
+
+        @inline(__always)
+        private mutating func ensureCapacity(additional: Int) {
+            let needed = byteCount &+ additional
+            guard needed > capacity else { return }
+            let newCap = max(needed, capacity &* 2)
+            buffer = realloc(buffer, newCap)!.assumingMemoryBound(to: UInt8.self)
+            capacity = newCap
         }
 
         @inline(__always)
         private mutating func flushBytes() {
-            while nbits >= 8 {
-                nbits -= 8
-                bytes.append(UInt8((acc >> UInt64(nbits)) & 0xFF))
+            if nbits >= 32 {
+                ensureCapacity(additional: 8)
+                while nbits >= 32 {
+                    nbits &-= 32
+                    let word = UInt32(truncatingIfNeeded: acc &>> UInt64(nbits)).bigEndian
+                    UnsafeMutableRawPointer(buffer.advanced(by: byteCount)).storeBytes(of: word, as: UInt32.self)
+                    byteCount &+= 4
+                }
+            }
+            if nbits >= 8 {
+                ensureCapacity(additional: 4)
+                while nbits >= 8 {
+                    nbits &-= 8
+                    buffer[byteCount] = UInt8(truncatingIfNeeded: acc &>> UInt64(nbits))
+                    byteCount &+= 1
+                }
             }
         }
 
         @inline(__always)
         mutating func writeBit(_ bit: Int) {
-            acc = (acc << 1) | UInt64(bit & 1)
-            nbits += 1
-            if nbits >= 8 { flushBytes() }
+            acc = (acc &<< 1) | UInt64(bit & 1)
+            nbits &+= 1
+            if nbits >= 32 { flushBytes() }
         }
 
         @inline(__always)
         mutating func writeOnes(count: Int) {
             var remaining = count
             while remaining > 0 {
-                let chunk = min(remaining, 32)
-                let ones = (UInt64(1) << UInt64(chunk)) &- 1
-                acc = (acc << UInt64(chunk)) | ones
-                nbits += chunk
-                flushBytes()
-                remaining -= chunk
+                let chunk = min(remaining, 31)
+                let ones = (UInt64(1) &<< UInt64(chunk)) &- 1
+                acc = (acc &<< UInt64(chunk)) | ones
+                nbits &+= chunk
+                if nbits >= 32 { flushBytes() }
+                remaining &-= chunk
             }
+        }
+
+        @inline(__always)
+        mutating func writeBitsFast(value: UInt64, count: Int) {
+            if nbits &+ count > 64 { flushBytes() }
+            acc = (acc &<< UInt64(count)) | value
+            nbits &+= count
+            if nbits >= 32 { flushBytes() }
         }
 
         @inline(__always)
         mutating func writeBits(value: UInt64, count: Int) {
             guard count > 0 else { return }
             if count <= 33 {
-                let mask = (UInt64(1) << UInt64(count)) &- 1
-                acc = (acc << UInt64(count)) | (value & mask)
-                nbits += count
-                flushBytes()
+                let mask = (UInt64(1) &<< UInt64(count)) &- 1
+                writeBitsFast(value: value & mask, count: count)
             } else {
                 for i in stride(from: count - 1, through: 0, by: -1) {
-                    writeBit(Int((value >> UInt64(i)) & 1))
+                    writeBit(Int((value &>> UInt64(i)) & 1))
                 }
             }
         }
 
-        mutating func toData() -> Data {
+        mutating func finishToData() -> Data {
+            flushBytes()
             if nbits > 0 {
-                let rem = UInt8((acc << UInt64(8 - nbits)) & 0xFF)
-                bytes.append(rem)
+                ensureCapacity(additional: 1)
+                buffer[byteCount] = UInt8(truncatingIfNeeded: acc &<< UInt64(8 &- nbits))
+                byteCount &+= 1
                 nbits = 0
                 acc = 0
             }
-            return Data(bytes)
-        }
-    }
-
-    private struct BitReader {
-        private let bytes: UnsafeBufferPointer<UInt8>
-        private var byteIndex: Int = 0
-        private var acc: UInt64 = 0
-        private var bitsAvailable: Int = 0
-
-        init(_ bytes: UnsafeBufferPointer<UInt8>) {
-            self.bytes = bytes
-            refill()
-        }
-
-        @inline(__always)
-        private mutating func refill() {
-            let count = bytes.count
-            while bitsAvailable <= 56 && byteIndex < count {
-                acc = (acc << 8) | UInt64(bytes[byteIndex])
-                byteIndex += 1
-                bitsAvailable += 8
-            }
-        }
-
-        @inline(__always)
-        mutating func readUnary() -> Int? {
-            var q = 0
-            while true {
-                if bitsAvailable == 0 {
-                    refill()
-                    if bitsAvailable == 0 { return nil }
-                }
-                let aligned = acc << UInt64(64 - bitsAvailable)
-                let ones = (~aligned).leadingZeroBitCount
-                if ones < bitsAvailable {
-                    bitsAvailable -= (ones + 1)
-                    return q + ones
-                }
-                q += bitsAvailable
-                bitsAvailable = 0
-            }
-        }
-
-        @inline(__always)
-        mutating func readBits(count: Int) -> UInt64? {
-            if bitsAvailable < count {
-                refill()
-                guard bitsAvailable >= count else { return nil }
-            }
-            bitsAvailable -= count
-            let mask = (UInt64(1) << UInt64(count)) &- 1
-            return (acc >> UInt64(bitsAvailable)) & mask
+            return Data(bytesNoCopy: buffer, count: byteCount, deallocator: .free)
         }
     }
 }

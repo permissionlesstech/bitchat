@@ -766,6 +766,7 @@ final class BridgeService: ObservableObject {
         // the channel said. Publishing/subscribing remain opt-in.
         guard let (event, kind) = structurallyValidEvent(from: carrier),
               !relayEngine.publishedEventIDs.contains(event.id),
+              !relayEngine.meshBroadcastEventIDs.contains(event.id),
               !isOwnRendezvousEvent(event, cell: carrier.geohash),
               allowSignatureVerificationAttempt(),
               verifyEventSignature(event) else {

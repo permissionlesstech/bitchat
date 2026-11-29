@@ -475,9 +475,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // `EncryptedHistoryStore` (sealed with the Keychain history key and gated on
     // `PrivacyModeSettings.persistPrivateHistory`) so Stealth / RAM-only mode and
     // ephemeral chats never write message IDs to plaintext `UserDefaults`.
+    var isRestoringPersistedHistory = false
+
     var sentReadReceipts: Set<String> = [] {  // messageID set
         didSet {
-            guard oldValue != sentReadReceipts else { return }
+            guard !isRestoringPersistedHistory, oldValue != sentReadReceipts else { return }
             schedulePersistPrivateHistory()
         }
     }
@@ -509,6 +511,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // every `TransportConfig.conversationStoreAuditLogInterval`th audit.
     private var storeAuditCount = 0
     private var storeAuditLastAppendCount = 0
+    private var storeAuditLastTotalMessageCount = -1
+    private var storeAuditLastConversationCount = -1
     // Announce Tor initial readiness once per launch to avoid duplicates
     var torInitialReadyAnnounced: Bool = false
 
@@ -616,9 +620,13 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// Returns the number of receipts removed.
     @MainActor
     func pruneSentReadReceipts(keeping validMessageIDs: Set<String>) -> Int {
-        let oldCount = sentReadReceipts.count
-        sentReadReceipts = sentReadReceipts.intersection(validMessageIDs)
-        return oldCount - sentReadReceipts.count
+        guard !sentReadReceipts.isEmpty else { return 0 }
+        let kept = sentReadReceipts.intersection(validMessageIDs)
+        let removed = sentReadReceipts.count - kept.count
+        if removed > 0 {
+            sentReadReceipts = kept
+        }
+        return removed
     }
 
     @MainActor
@@ -828,7 +836,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 if self.changeAffectsActivePublicConversation(change) {
                     self.visibleMessagesCache = nil
                 }
-                if self.changeAffectsDirectConversation(change) {
+                if !self.isRestoringPersistedHistory && self.changeAffectsDirectConversation(change) {
                     self.pruneExpiredIfIncomingDirectChange(change)
                     self.scheduleNextExpirationSweep()
                     self.schedulePersistPrivateHistory()
@@ -1603,6 +1611,18 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// relative to its cadence, so it always runs.
     @MainActor
     private func auditConversationStore() {
+        let appendCount = conversations.appendCount
+        let totalMessages = conversations.totalMessageCount
+        let conversationCount = conversations.conversationsByID.count
+        // Skip redundant O(total messages) full scan on idle peer-list updates
+        // when the store has not mutated since the previous clean audit.
+        if storeAuditCount > 0,
+           appendCount == storeAuditLastAppendCount,
+           totalMessages == storeAuditLastTotalMessageCount,
+           conversationCount == storeAuditLastConversationCount {
+            return
+        }
+
         storeAuditCount += 1
         let violations = conversations.auditInvariants()
         guard violations.isEmpty else {
@@ -1611,14 +1631,15 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             }
             return
         }
-        let appendCount = conversations.appendCount
         if storeAuditCount == 1 || storeAuditCount.isMultiple(of: TransportConfig.conversationStoreAuditLogInterval) {
             SecureLogger.debug(
-                "Store audit OK: \(conversations.conversationsByID.count) conversations, \(conversations.totalMessageCount) messages, map=\(conversations.messageIDMapCount), appends since last audit=\(appendCount - storeAuditLastAppendCount)",
+                "Store audit OK: \(conversationCount) conversations, \(totalMessages) messages, map=\(conversations.messageIDMapCount), appends since last audit=\(appendCount - storeAuditLastAppendCount)",
                 category: .session
             )
         }
         storeAuditLastAppendCount = appendCount
+        storeAuditLastTotalMessageCount = totalMessages
+        storeAuditLastConversationCount = conversationCount
     }
 
     func parseMentions(from content: String) -> [String] {

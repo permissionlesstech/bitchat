@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import Accelerate
 import AVFoundation
 import BitLogger
 import Foundation
@@ -287,13 +288,8 @@ final class PTTCaptureEngine: @unchecked Sendable {
     private static func normalizedLevel(from buffer: AVAudioPCMBuffer) -> Float {
         let count = Int(buffer.frameLength)
         guard count > 0, let channelData = buffer.floatChannelData else { return 0 }
-        let samples = channelData[0]
-        var sumSquares: Float = 0
-        for i in 0..<count {
-            let sample = samples[i]
-            sumSquares += sample * sample
-        }
-        let rms = sqrt(sumSquares / Float(count))
+        var rms: Float = 0
+        vDSP_rmsqv(channelData[0], 1, &rms, vDSP_Length(count))
         guard rms > 0.0001 else { return 0 }
         // Map roughly -50 dB..0 dB into 0...1 for a responsive voice halo.
         let db = 20 * log10(rms)

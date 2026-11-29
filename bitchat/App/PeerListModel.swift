@@ -549,11 +549,11 @@ final class PeerListModel {
                       MessageInteractionCodec.parseReaction(from: message.content) == nil else {
                     return false
                 }
-                let preview = MessageInteractionCodec.formattedPreview(
-                    for: message.content,
-                    sender: row.isGroup ? message.sender : nil
+                return MessageInteractionCodec.matchesFormattedPreview(
+                    content: message.content,
+                    sender: row.isGroup ? message.sender : nil,
+                    trimmedQuery: query
                 )
-                return preview.localizedCaseInsensitiveContains(query)
             }) {
                 if bestMessage == nil || hit.timestamp > bestMessage!.timestamp {
                     bestMessage = hit
@@ -606,11 +606,13 @@ final class PeerListModel {
 
         // Direct-conversation changes reorder or create recent-chat and inbox
         // rows. Filtered to `.direct` so public-timeline traffic never
-        // triggers a rebuild, and scoped to `.recent`/`.inbox` so mesh and
-        // geohash rosters aren't rebuilt on every DM.
+        // triggers a rebuild, `.statusChanged` is ignored (delivery ticks don't
+        // affect inbox/recent rows), and scoped to `.recent`/`.inbox` so mesh
+        // and geohash rosters aren't rebuilt on every DM.
         conversations.changes
             .receive(on: DispatchQueue.main)
             .sink { [weak self] change in
+                if case .statusChanged = change { return }
                 guard case .direct = Self.changedConversationID(change) else { return }
                 self?.setNeedsRefresh([.recent, .inbox])
             }
@@ -633,6 +635,7 @@ final class PeerListModel {
         NotificationCenter.default.publisher(for: .favoriteStatusChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
+                self?.groupInviteCandidateRevision &+= 1
                 self?.setNeedsRefresh([.mesh, .inbox])
             }
             .store(in: &cancellables)
@@ -661,6 +664,7 @@ final class PeerListModel {
         chatViewModel.nostrPeerRouteStore.$routes
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
+                self?.groupInviteCandidateRevision &+= 1
                 self?.setNeedsRefresh([.mesh, .inbox])
             }
             .store(in: &cancellables)
@@ -668,7 +672,8 @@ final class PeerListModel {
         chatViewModel.participantTracker.$visiblePeople
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh([.geohash, .recent, .inbox])
+                self?.geohashParticipantRevision &+= 1
+                self?.setNeedsRefresh([.geohash, .recent])
             }
             .store(in: &cancellables)
 
@@ -700,6 +705,13 @@ final class PeerListModel {
     func refreshNow() {
         dirtySections = []
         refresh(sections: .all)
+    }
+
+    /// Scoped refresh for the geohash people drawer without rebuilding mesh,
+    /// groups, recent chats, or inbox rows.
+    func refreshGeohashNow() {
+        dirtySections.remove(.geohash)
+        refresh(sections: .geohash)
     }
 
     /// Coalesces bursts of triggers into one rebuild per main-queue turn: a
@@ -766,10 +778,13 @@ final class PeerListModel {
                 }
             }
 
-            if self.meshRows != built { self.meshRows = built }
+            let meshChanged = self.meshRows != built
+            if meshChanged {
+                self.meshRows = built
+                groupInviteCandidateRevision &+= 1
+            }
             if reachableMeshPeerCount != meshCounts.reachable { reachableMeshPeerCount = meshCounts.reachable }
             if connectedMeshPeerCount != meshCounts.connected { connectedMeshPeerCount = meshCounts.connected }
-            groupInviteCandidateRevision &+= 1
             nextMeshRows = built
         } else {
             nextMeshRows = self.meshRows
@@ -778,9 +793,11 @@ final class PeerListModel {
         let nextGeohashPeople: [GeohashPersonRow]
         if sections.contains(.geohash) {
             let built = buildGeohashPeople()
-            if self.geohashPeople != built { self.geohashPeople = built }
+            if self.geohashPeople != built {
+                self.geohashPeople = built
+                geohashParticipantRevision &+= 1
+            }
             if visibleGeohashPeerCount != built.count { visibleGeohashPeerCount = built.count }
-            geohashParticipantRevision &+= 1
             nextGeohashPeople = built
         } else {
             nextGeohashPeople = self.geohashPeople

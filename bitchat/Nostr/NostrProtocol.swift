@@ -299,14 +299,14 @@ struct NostrProtocol {
             throw NostrError.invalidEvent
         }
 
-        let recipientKey = try recipientIdentity.schnorrSigningKey()
-
-        // 1. Unwrap the gift wrap
+        // 1. Unwrap the gift wrap (pass raw privateKey directly — never call
+        //    schnorrSigningKey() which runs an unused secp256k1_keypair_create)
         let seal: NostrEvent
         do {
             seal = try unwrapGiftWrap(
                 giftWrap: giftWrap,
-                recipientKey: recipientKey,
+                recipientPrivateKey: recipientIdentity.privateKey,
+                recipientPubkeyHex: recipientIdentity.publicKeyHex,
                 format: outerFormat
             )
         } catch {
@@ -332,7 +332,8 @@ struct NostrProtocol {
         do {
             rumor = try openSeal(
                 seal: seal,
-                recipientKey: recipientKey,
+                recipientPrivateKey: recipientIdentity.privateKey,
+                recipientPubkeyHex: recipientIdentity.publicKeyHex,
                 format: innerFormat
             )
         } catch {
@@ -597,7 +598,8 @@ struct NostrProtocol {
         let encrypted = try encryptNIP44(
             plaintext: rumorJSON,
             recipientPubkey: recipientPubkey,
-            senderKey: senderKey
+            senderKey: senderKey,
+            cacheKey: true
         )
         let seal = NostrEvent(
             pubkey: senderKey.xonlyPublicKey.hexEncodedString(),
@@ -632,68 +634,96 @@ struct NostrProtocol {
 
     private static func unwrapGiftWrap(
         giftWrap: NostrEvent,
-        recipientKey: BitSecp256k1.SchnorrPrivateKey,
+        recipientPrivateKey: Data,
+        recipientPubkeyHex: String,
         format: EnvelopeFormat
     ) throws -> NostrEvent {
-        let decrypted: String
+        let plaintext: Data
         switch format {
         case .legacyV2:
-            decrypted = try decrypt(
+            plaintext = try decryptRawBytes(
                 ciphertext: giftWrap.content,
                 senderPubkey: giftWrap.pubkey,
-                recipientKey: recipientKey
+                recipientPrivateKey: recipientPrivateKey,
+                recipientPubkeyHex: recipientPubkeyHex,
+                cacheKey: false // Ephemeral wrap key is single-use
             )
         case .nip44v2:
-            decrypted = try decryptNIP44(
+            let decrypted = try decryptNIP44(
                 ciphertext: giftWrap.content,
                 senderPubkey: giftWrap.pubkey,
-                recipientKey: recipientKey
+                recipientPrivateKey: recipientPrivateKey,
+                recipientPubkeyHex: recipientPubkeyHex,
+                cacheKey: false // Ephemeral wrap key is single-use
             )
+            plaintext = Data(decrypted.utf8)
         }
-        
-        // Check UTF-8 size before allocating Data or invoking the general
-        // JSON parser on attacker-influenced plaintext.
-        guard decrypted.utf8.count <= maximumPrivateEnvelopeCiphertextBytes else {
-            throw NostrError.invalidCiphertext
-        }
-        guard let data = decrypted.data(using: .utf8),
-              let sealDict = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw NostrError.invalidEvent
-        }
-
-        return try NostrEvent(from: sealDict)
+        return try decodeInnerNostrEvent(from: plaintext)
     }
-    
+
     private static func openSeal(
         seal: NostrEvent,
-        recipientKey: BitSecp256k1.SchnorrPrivateKey,
+        recipientPrivateKey: Data,
+        recipientPubkeyHex: String,
         format: EnvelopeFormat
     ) throws -> NostrEvent {
-        let decrypted: String
+        let plaintext: Data
         switch format {
         case .legacyV2:
-            decrypted = try decrypt(
+            plaintext = try decryptRawBytes(
                 ciphertext: seal.content,
                 senderPubkey: seal.pubkey,
-                recipientKey: recipientKey
+                recipientPrivateKey: recipientPrivateKey,
+                recipientPubkeyHex: recipientPubkeyHex,
+                cacheKey: true // Static-static conversation key: cache across DMs!
             )
         case .nip44v2:
-            decrypted = try decryptNIP44(
+            let decrypted = try decryptNIP44(
                 ciphertext: seal.content,
                 senderPubkey: seal.pubkey,
-                recipientKey: recipientKey
+                recipientPrivateKey: recipientPrivateKey,
+                recipientPubkeyHex: recipientPubkeyHex,
+                cacheKey: true // Static-static NIP-44 conversation key: cache across DMs!
             )
+            plaintext = Data(decrypted.utf8)
         }
-        
-        guard decrypted.utf8.count <= maximumPrivateEnvelopeCiphertextBytes else {
+        return try decodeInnerNostrEvent(from: plaintext)
+    }
+
+    private static let innerEventDecoder = JSONDecoder()
+
+    private struct InnerEventDTO: Decodable {
+        let id: String?
+        let pubkey: String
+        let created_at: Int
+        let kind: Int
+        let tags: [[String]]
+        let content: String
+        let sig: String?
+    }
+
+    private static func decodeInnerNostrEvent(from plaintext: Data) throws -> NostrEvent {
+        guard plaintext.count <= maximumPrivateEnvelopeCiphertextBytes else {
             throw NostrError.invalidCiphertext
         }
-        guard let data = decrypted.data(using: .utf8),
-              let rumorDict = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        // Authenticate UTF-8 validity matching legacy `String(data:encoding:.utf8)` behavior.
+        guard String(data: plaintext, encoding: .utf8) != nil else {
+            throw NostrError.invalidCiphertext
+        }
+        guard let dto = try? innerEventDecoder.decode(InnerEventDTO.self, from: plaintext),
+              NostrEvent.isWithinInboundTagLimits(dto.tags) else {
             throw NostrError.invalidEvent
         }
-
-        return try NostrEvent(from: rumorDict)
+        var dict: [String: Any] = [
+            "pubkey": dto.pubkey,
+            "created_at": dto.created_at,
+            "kind": dto.kind,
+            "tags": dto.tags,
+            "content": dto.content
+        ]
+        if let id = dto.id { dict["id"] = id }
+        if let sig = dto.sig { dict["sig"] = sig }
+        return try NostrEvent(from: dict)
     }
 
     // MARK: - Standard NIP-44 v2 Encryption
@@ -701,16 +731,36 @@ struct NostrProtocol {
     private static func encryptNIP44(
         plaintext: String,
         recipientPubkey: String,
-        senderKey: BitSecp256k1.SchnorrPrivateKey
+        senderKey: BitSecp256k1.SchnorrPrivateKey,
+        cacheKey: Bool = false
     ) throws -> String {
         guard let recipientData = Data(hexString: recipientPubkey), recipientData.count == 32 else {
             throw NostrError.invalidPublicKey
         }
         do {
-            let convKey = try NIP44v2.conversationKey(
-                privateKey: senderKey.dataRepresentation,
-                peerXOnlyPublicKey: recipientData
-            )
+            let convKey: Data
+            if cacheKey {
+                let pairKey = SharedKeyCache.PairKey(
+                    localPubkeyHex: senderKey.xonlyPublicKey.hexEncodedString(),
+                    peerPubkeyHex: recipientPubkey
+                )
+                if let cached = sharedKeyCache.entry(for: pairKey)?.nip44ConversationKey {
+                    convKey = cached
+                } else {
+                    convKey = try NIP44v2.conversationKey(
+                        privateKey: senderKey.dataRepresentation,
+                        peerXOnlyPublicKey: recipientData
+                    )
+                    var entry = sharedKeyCache.entry(for: pairKey) ?? SharedKeyCache.Entry()
+                    entry.nip44ConversationKey = convKey
+                    sharedKeyCache.store(entry, for: pairKey)
+                }
+            } else {
+                convKey = try NIP44v2.conversationKey(
+                    privateKey: senderKey.dataRepresentation,
+                    peerXOnlyPublicKey: recipientData
+                )
+            }
             return try NIP44v2.encrypt(plaintext: plaintext, conversationKey: convKey)
         } catch {
             throw NostrError.cryptographicFailure
@@ -720,7 +770,9 @@ struct NostrProtocol {
     private static func decryptNIP44(
         ciphertext: String,
         senderPubkey: String,
-        recipientKey: BitSecp256k1.SchnorrPrivateKey
+        recipientPrivateKey: Data,
+        recipientPubkeyHex: String,
+        cacheKey: Bool
     ) throws -> String {
         guard ciphertext.utf8.count <= maximumPrivateEnvelopeCiphertextBytes,
               NIP44v2.isLikelyNIP44v2Payload(ciphertext),
@@ -729,10 +781,29 @@ struct NostrProtocol {
             throw NostrError.invalidCiphertext
         }
         do {
-            let convKey = try NIP44v2.conversationKey(
-                privateKey: recipientKey.dataRepresentation,
-                peerXOnlyPublicKey: senderData
-            )
+            let convKey: Data
+            if cacheKey {
+                let pairKey = SharedKeyCache.PairKey(
+                    localPubkeyHex: recipientPubkeyHex,
+                    peerPubkeyHex: senderPubkey
+                )
+                if let cached = sharedKeyCache.entry(for: pairKey)?.nip44ConversationKey {
+                    convKey = cached
+                } else {
+                    convKey = try NIP44v2.conversationKey(
+                        privateKey: recipientPrivateKey,
+                        peerXOnlyPublicKey: senderData
+                    )
+                    var entry = sharedKeyCache.entry(for: pairKey) ?? SharedKeyCache.Entry()
+                    entry.nip44ConversationKey = convKey
+                    sharedKeyCache.store(entry, for: pairKey)
+                }
+            } else {
+                convKey = try NIP44v2.conversationKey(
+                    privateKey: recipientPrivateKey,
+                    peerXOnlyPublicKey: senderData
+                )
+            }
             return try NIP44v2.decrypt(payload: ciphertext, conversationKey: convKey)
         } catch {
             throw NostrError.invalidCiphertext
@@ -752,23 +823,70 @@ struct NostrProtocol {
     // layout, XChaCha20-Poly1305 cipher, and HKDF parameters are all
     // BitChat-specific.
 
+    /// Bounded, panic-wipeable cache of static-static private-envelope symmetric
+    /// keys and winning Y-parity, eliminating repeated secp256k1 ECDH + HKDF
+    /// across DMs in active conversations and history syncs.
+    private final class SharedKeyCache {
+        struct PairKey: Hashable {
+            let localPubkeyHex: String
+            let peerPubkeyHex: String
+        }
+        struct Entry {
+            var evenKey: Data?
+            var oddKey: Data?
+            var preferredParity: UInt8? // 0x02 or 0x03
+            var nip44ConversationKey: Data?
+        }
+        private var cache = BoundedCache<PairKey, Entry>(capacity: 256)
+        private let lock = NSLock()
+
+        func entry(for pair: PairKey) -> Entry? {
+            lock.withLock { cache.value(for: pair) }
+        }
+
+        func store(_ entry: Entry, for pair: PairKey) {
+            lock.withLock { _ = cache.set(pair, value: entry, refreshOrder: true) }
+        }
+
+        func clear() {
+            lock.withLock { cache.removeAll(keepingCapacity: false) }
+        }
+    }
+
+    private static let sharedKeyCache = SharedKeyCache()
+
+    /// Panic-wipe hook: drops all cached ECDH-derived symmetric keys from memory.
+    static func clearCachedSharedKeys() {
+        sharedKeyCache.clear()
+    }
+
     private static func encrypt(
         plaintext: String,
         recipientPubkey: String,
         senderKey: BitSecp256k1.SchnorrPrivateKey
     ) throws -> String {
-        
         guard let recipientPubkeyData = Data(hexString: recipientPubkey) else {
             throw NostrError.invalidPublicKey
         }
-        
-        // Derive shared secret
-        let sharedSecret = try deriveSharedSecret(
-            privateKey: senderKey,
-            publicKey: recipientPubkeyData
-        )
-        // Derive the BitChat private-envelope symmetric key (HKDF-SHA256)
-        let key = try derivePrivateEnvelopeKey(from: sharedSecret)
+
+        let key: Data
+        let senderPubkeyHex = senderKey.xonlyPublicKey.hexEncodedString()
+        let pairKey = SharedKeyCache.PairKey(localPubkeyHex: senderPubkeyHex, peerPubkeyHex: recipientPubkey)
+        if recipientPubkeyData.count == 32,
+           let cached = sharedKeyCache.entry(for: pairKey)?.evenKey {
+            key = cached
+        } else {
+            let sharedSecret = try deriveSharedSecret(
+                privateKey: senderKey.dataRepresentation,
+                publicKey: recipientPubkeyData
+            )
+            key = try derivePrivateEnvelopeKey(from: sharedSecret)
+            if recipientPubkeyData.count == 32 {
+                var entry = sharedKeyCache.entry(for: pairKey) ?? SharedKeyCache.Entry()
+                entry.evenKey = key
+                sharedKeyCache.store(entry, for: pairKey)
+            }
+        }
 
         // 24-byte random nonce for XChaCha20-Poly1305
         var nonce24 = Data(count: 24)
@@ -783,7 +901,7 @@ struct NostrProtocol {
 
         let pt = Data(plaintext.utf8)
         let sealed = try XChaCha20Poly1305Compat.seal(plaintext: pt, key: key, nonce24: nonce24)
-        
+
         // v2: base64url(nonce24 || ciphertext || tag)
         var combined = Data(capacity: 24 + sealed.ciphertext.count + sealed.tag.count)
         combined.append(nonce24)
@@ -791,12 +909,14 @@ struct NostrProtocol {
         combined.append(sealed.tag)
         return "v2:" + Base64URLCoding.encode(combined)
     }
-    
-    private static func decrypt(
+
+    private static func decryptRawBytes(
         ciphertext: String,
         senderPubkey: String,
-        recipientKey: BitSecp256k1.SchnorrPrivateKey
-    ) throws -> String {
+        recipientPrivateKey: Data,
+        recipientPubkeyHex: String,
+        cacheKey: Bool
+    ) throws -> Data {
         // Expect BitChat's historical `v2:` private-envelope framing, and
         // bound work before Base64 decoding attacker-sized input.
         guard ciphertext.utf8.count <= maximumPrivateEnvelopeCiphertextBytes,
@@ -810,47 +930,60 @@ struct NostrProtocol {
             throw NostrError.invalidCiphertext
         }
 
-        let nonce24 = data.prefix(24)
+        let nonce24 = Data(data.prefix(24))
         let rest = data.dropFirst(24)
-        let tag = rest.suffix(16)
-        let ct = rest.dropLast(16)
+        let tag = Data(rest.suffix(16))
+        let ct = Data(rest.dropLast(16))
 
-        // Try decryption with even-Y then odd-Y when sender pubkey is x-only
-        func attemptDecrypt(using pubKeyData: Data) throws -> Data {
-            let ss = try deriveSharedSecret(privateKey: recipientKey, publicKey: pubKeyData)
-            let key = try derivePrivateEnvelopeKey(from: ss)
-            return try XChaCha20Poly1305Compat.open(
-                ciphertext: Data(ct),
-                tag: Data(tag),
-                key: key,
-                nonce24: Data(nonce24)
-            )
+        func deriveKeyForCompressed(_ compressedPub: Data) throws -> Data {
+            let ss = try deriveSharedSecret(privateKey: recipientPrivateKey, publicKey: compressedPub)
+            return try derivePrivateEnvelopeKey(from: ss)
         }
 
-        // If 32 bytes (x-only) try both parities, otherwise single try
-        let plaintext: Data
         if senderPubkeyData.count == 32 {
-            let even = Data([0x02]) + senderPubkeyData
-            if let pt = try? attemptDecrypt(using: even) {
-                plaintext = pt
-            } else {
-                let odd = Data([0x03]) + senderPubkeyData
-                plaintext = try attemptDecrypt(using: odd)
-            }
-        } else {
-            plaintext = try attemptDecrypt(using: senderPubkeyData)
-        }
+            let pairKey = SharedKeyCache.PairKey(localPubkeyHex: recipientPubkeyHex, peerPubkeyHex: senderPubkey)
+            var entry = cacheKey ? (sharedKeyCache.entry(for: pairKey) ?? SharedKeyCache.Entry()) : SharedKeyCache.Entry()
+            let tryOddFirst = entry.preferredParity == 0x03
+            let firstParity: UInt8 = tryOddFirst ? 0x03 : 0x02
+            let secondParity: UInt8 = tryOddFirst ? 0x02 : 0x03
 
-        // Authenticated plaintext that is not valid UTF-8 is a malformed
-        // envelope, not an empty message.
-        guard let decoded = String(data: plaintext, encoding: .utf8) else {
-            throw NostrError.invalidCiphertext
+            func keyFor(parity: UInt8) throws -> Data {
+                if parity == 0x02, let existing = entry.evenKey { return existing }
+                if parity == 0x03, let existing = entry.oddKey { return existing }
+                var compressed = Data(capacity: 33)
+                compressed.append(parity)
+                compressed.append(senderPubkeyData)
+                let derived = try deriveKeyForCompressed(compressed)
+                if cacheKey {
+                    if parity == 0x02 { entry.evenKey = derived } else { entry.oddKey = derived }
+                }
+                return derived
+            }
+
+            if let firstKey = try? keyFor(parity: firstParity),
+               let pt = try? XChaCha20Poly1305Compat.open(ciphertext: ct, tag: tag, key: firstKey, nonce24: nonce24) {
+                if cacheKey && entry.preferredParity != firstParity {
+                    entry.preferredParity = firstParity
+                    sharedKeyCache.store(entry, for: pairKey)
+                }
+                return pt
+            }
+
+            let secondKey = try keyFor(parity: secondParity)
+            let pt = try XChaCha20Poly1305Compat.open(ciphertext: ct, tag: tag, key: secondKey, nonce24: nonce24)
+            if cacheKey {
+                entry.preferredParity = secondParity
+                sharedKeyCache.store(entry, for: pairKey)
+            }
+            return pt
+        } else {
+            let key = try deriveKeyForCompressed(senderPubkeyData)
+            return try XChaCha20Poly1305Compat.open(ciphertext: ct, tag: tag, key: key, nonce24: nonce24)
         }
-        return decoded
     }
-    
+
     private static func deriveSharedSecret(
-        privateKey: BitSecp256k1.SchnorrPrivateKey,
+        privateKey: Data,
         publicKey: Data
     ) throws -> Data {
         if publicKey.count == 32 {
@@ -859,19 +992,19 @@ struct NostrProtocol {
             compressed.append(0x02)
             compressed.append(publicKey)
             if let shared = try? BitSecp256k1.ecdhCompressed(
-                privateKey: privateKey.dataRepresentation,
+                privateKey: privateKey,
                 compressedPublicKey: compressed
             ) {
                 return shared
             }
             compressed[0] = 0x03
             return try BitSecp256k1.ecdhCompressed(
-                privateKey: privateKey.dataRepresentation,
+                privateKey: privateKey,
                 compressedPublicKey: compressed
             )
         } else {
             return try BitSecp256k1.ecdhCompressed(
-                privateKey: privateKey.dataRepresentation,
+                privateKey: privateKey,
                 compressedPublicKey: publicKey
             )
         }

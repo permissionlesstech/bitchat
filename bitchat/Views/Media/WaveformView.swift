@@ -21,30 +21,49 @@ struct WaveformView: View {
         GeometryReader { geometry in
             ZStack {
                 Canvas { context, size in
-                    guard !samples.isEmpty else { return }
+                    let count = samples.count
+                    guard count > 0 else { return }
                     let width = max(size.width, 1)
                     let height = max(size.height, 1)
-                    let barWidth = max(width / CGFloat(samples.count), 1)
-                    for (index, sample) in samples.enumerated() {
-                        let normalized = max(0, min(sample, 1))
+                    let barWidth = max(width / CGFloat(count), 1)
+                    let rectWidth = max(barWidth * 0.7, 1)
+                    let invCount = 1.0 / Double(count)
+                    let playbackCutoff = clampedPlayback
+                    let sendCutoff = clampedSend
+
+                    // Batch all ~120 bars into at most 3 CoreGraphics fill calls
+                    // instead of 120 individual Path allocations + draws per 20 Hz frame.
+                    var playedPath = Path()
+                    var sentPath = Path()
+                    var unplayedPath = Path()
+
+                    for index in 0..<count {
+                        let normalized = max(0, min(samples[index], 1))
                         let barHeight = CGFloat(normalized) * height
-                        let originX = CGFloat(index) * barWidth
                         let rect = CGRect(
-                            x: originX,
-                            y: (height - barHeight) / 2,
-                            width: max(barWidth * 0.7, 1),
+                            x: CGFloat(index) * barWidth,
+                            y: (height - barHeight) * 0.5,
+                            width: rectWidth,
                             height: barHeight
                         )
-                        let binPosition = Double(index) / Double(samples.count)
-                        let color: Color
-                        if binPosition <= clampedPlayback {
-                            color = palette.accent
-                        } else if let send = clampedSend, binPosition <= send {
-                            color = palette.accentBlue
+                        let binPosition = Double(index) * invCount
+                        if binPosition <= playbackCutoff {
+                            playedPath.addRect(rect)
+                        } else if let sendCutoff, binPosition <= sendCutoff {
+                            sentPath.addRect(rect)
                         } else {
-                            color = palette.secondary.opacity(0.35)
+                            unplayedPath.addRect(rect)
                         }
-                        context.fill(Path(rect), with: .color(color))
+                    }
+
+                    if !unplayedPath.isEmpty {
+                        context.fill(unplayedPath, with: .color(palette.secondary.opacity(0.35)))
+                    }
+                    if !sentPath.isEmpty {
+                        context.fill(sentPath, with: .color(palette.accentBlue))
+                    }
+                    if !playedPath.isEmpty {
+                        context.fill(playedPath, with: .color(palette.accent))
                     }
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)

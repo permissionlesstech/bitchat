@@ -31,7 +31,6 @@ struct HomeFeedView: View {
     @State private var scope: HomeFeedScope = .all
     @State private var sort: PlaceFeedSort = .latest
     @State private var filter: PlaceFeedFilter = .all
-    @State private var draft = ""
     @State private var selectedThread: ThreadSelection?
     @State private var bottomComposerHeight: CGFloat = 0
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
@@ -76,14 +75,6 @@ struct HomeFeedView: View {
 
     private var maxDraftLines: Int {
         dynamicTypeSize.isAccessibilitySize ? 5 : 3
-    }
-
-    private var sendEnabled: Bool {
-        let trimmed = draft.trimmed
-        return profileStore.isPublicHandleEnabled
-            && !trimmed.isEmpty
-            && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes
-            && !feedManager.isSending
     }
 
     var body: some View {
@@ -412,7 +403,54 @@ struct HomeFeedView: View {
 
     @ViewBuilder
     private var composerBar: some View {
-        if profileStore.isPublicHandleEnabled {
+        HomeFeedComposerBar(
+            isPublicHandleEnabled: profileStore.isPublicHandleEnabled,
+            handle: profileStore.ownProfile.displayName.trimmedOrNilIfEmpty ?? senderNickname,
+            isSending: feedManager.isSending,
+            maxDraftLines: maxDraftLines,
+            onOpenProfileSheet: onOpenProfileSheet,
+            onSubmit: { content in
+                let handle = profileStore.ownProfile.displayName.trimmedOrNilIfEmpty ?? senderNickname
+                return feedManager.sendGlobalPost(content: content, nickname: handle)
+            }
+        )
+    }
+
+    private func scopeTitle(_ option: HomeFeedScope) -> String {
+        switch option {
+        case .all:
+            return String(localized: "place_feed.filter.all", defaultValue: "All", comment: "Show all feed items")
+        case .savedPlaces:
+            return String(localized: "home_feed.scope.saved_places", defaultValue: "Saved Places", comment: "Scope pill filtering Home Feed to bookmarked places")
+        case .following:
+            return String(localized: "home_feed.scope.following", defaultValue: "Following", comment: "Scope pill filtering Home Feed to followed accounts")
+        }
+    }
+}
+
+/// Isolated composer child view so typing in the Home Feed text field never
+/// invalidates `HomeFeedView.body` or recomputes `visibleItems`.
+private struct HomeFeedComposerBar: View {
+    let isPublicHandleEnabled: Bool
+    let handle: String
+    let isSending: Bool
+    let maxDraftLines: Int
+    let onOpenProfileSheet: () -> Void
+    let onSubmit: (String) -> Bool
+
+    @ThemedPalette private var palette
+    @State private var draft = ""
+
+    private var sendEnabled: Bool {
+        let trimmed = draft.trimmed
+        return isPublicHandleEnabled
+            && !trimmed.isEmpty
+            && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes
+            && !isSending
+    }
+
+    var body: some View {
+        if isPublicHandleEnabled {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Button(action: onOpenProfileSheet) {
@@ -420,7 +458,6 @@ struct HomeFeedView: View {
                             Image(systemName: "person.crop.circle.fill")
                                 .font(.system(size: 11))
                                 .foregroundColor(palette.accent)
-                            let handle = profileStore.ownProfile.displayName.trimmedOrNilIfEmpty ?? senderNickname
                             Text(
                                 String(
                                     format: String(localized: "place_feed.composer.posting_as", defaultValue: "Posting as %@", comment: "Label showing active posting identity"),
@@ -452,8 +489,13 @@ struct HomeFeedView: View {
                     .themedInputBackground()
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Button(action: submitGlobalPost) {
-                        if feedManager.isSending {
+                    Button {
+                        guard let content = draft.trimmedOrNilIfEmpty else { return }
+                        if onSubmit(content) {
+                            draft = ""
+                        }
+                    } label: {
+                        if isSending {
                             ProgressView()
                                 .frame(width: 32, height: 32)
                         } else {
@@ -491,25 +533,6 @@ struct HomeFeedView: View {
             }
             .buttonStyle(.plain)
             .themedChromePanel(edge: .bottom)
-        }
-    }
-
-    private func submitGlobalPost() {
-        guard let content = draft.trimmedOrNilIfEmpty else { return }
-        let handle = profileStore.ownProfile.displayName.trimmedOrNilIfEmpty ?? senderNickname
-        if feedManager.sendGlobalPost(content: content, nickname: handle) {
-            draft = ""
-        }
-    }
-
-    private func scopeTitle(_ option: HomeFeedScope) -> String {
-        switch option {
-        case .all:
-            return String(localized: "place_feed.filter.all", defaultValue: "All", comment: "Show all feed items")
-        case .savedPlaces:
-            return String(localized: "home_feed.scope.saved_places", defaultValue: "Saved Places", comment: "Scope pill filtering Home Feed to bookmarked places")
-        case .following:
-            return String(localized: "home_feed.scope.following", defaultValue: "Following", comment: "Scope pill filtering Home Feed to followed accounts")
         }
     }
 }

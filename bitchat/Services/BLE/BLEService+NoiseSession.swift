@@ -352,19 +352,12 @@ extension BLEService {
                 // The generation lease (plus the engine slot this section
                 // holds) prevents rekey/session promotion from interleaving
                 // between validation and these durable mutations.
-                identityManager.bindAuthenticatedSigningPublicKey(
-                    state.signingPublicKey,
-                    fingerprint: fingerprint
-                )
-                identityManager.upsertCryptographicIdentity(
+                identityManager.applyAuthenticatedPeerState(
                     fingerprint: fingerprint,
                     noisePublicKey: publicKey,
                     signingPublicKey: state.signingPublicKey,
-                    claimedNickname: nil
+                    markPrivateMediaCapable: state.capabilities.contains(.privateMedia)
                 )
-                if state.capabilities.contains(.privateMedia) {
-                    identityManager.markPrivateMediaCapable(fingerprint: fingerprint)
-                }
 
                 peerRegistry.mutate {
                     $0.bindAuthenticatedSigningPublicKey(

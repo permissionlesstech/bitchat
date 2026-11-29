@@ -71,16 +71,11 @@ struct BlossomMediaDependencies {
         },
         performRequest: { request, maxBytes in
             let session = await MainActor.run { TorURLSession.shared.session }
-            let (bytes, response) = try await session.bytes(for: request)
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            var buffer = Data()
-            for try await byte in bytes {
-                if buffer.count >= maxBytes {
-                    throw BlossomMediaError.payloadTooLarge
-                }
-                buffer.append(byte)
-            }
-            return (buffer, statusCode)
+            return try await BlossomChunkedHTTPReader.fetch(
+                request: request,
+                using: session,
+                maximumBytes: maxBytes
+            )
         },
         now: Date.init
     )
@@ -185,13 +180,31 @@ final class BlossomMediaService {
             return nil
         }
 
-        var quality: CGFloat = 0.80
-        while quality >= 0.30 {
-            if let encoded = encodeCleanJPEG(cgImage: cgImage, quality: quality),
+        // Fast path: 0.80 quality fits most images in a single encode.
+        if let encoded = encodeCleanJPEG(cgImage: cgImage, quality: 0.80),
+           encoded.count <= maxUploadBytes {
+            return (encoded, cgImage.width, cgImage.height)
+        }
+        // Binary-search [0.30, 0.80] in <= 3 encodes instead of linear stepping.
+        var lo: CGFloat = 0.30
+        var hi: CGFloat = 0.80
+        var best: Data?
+        for _ in 0..<3 {
+            let mid = (lo + hi) * 0.5
+            if let encoded = encodeCleanJPEG(cgImage: cgImage, quality: mid),
                encoded.count <= maxUploadBytes {
-                return (encoded, cgImage.width, cgImage.height)
+                best = encoded
+                lo = mid
+            } else {
+                hi = mid
             }
-            quality -= 0.12
+        }
+        if let best {
+            return (best, cgImage.width, cgImage.height)
+        }
+        if let minEncoded = encodeCleanJPEG(cgImage: cgImage, quality: 0.30),
+           minEncoded.count <= maxUploadBytes {
+            return (minEncoded, cgImage.width, cgImage.height)
         }
         return nil
     }
@@ -353,5 +366,161 @@ final class BlossomMediaService {
     func resetForPanic() {
         cache.reset()
         defaults.removeObject(forKey: Self.serverURLKey)
+    }
+}
+
+/// Chunked, byte-bounded `URLSessionDataDelegate` reader for Blossom media
+/// transfers. Replaces byte-by-byte `AsyncBytes` iteration (4.2M awaits for a
+/// 4 MiB image) with chunked `Data` appends while enforcing `maximumBytes`
+/// before allocation and returning the HTTP status code.
+private final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let maximumBytes: Int
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var statusCode = 0
+    private var continuation: CheckedContinuation<(Data, Int), Error>?
+    private var settled = false
+    private weak var task: URLSessionDataTask?
+
+    private init(maximumBytes: Int) {
+        self.maximumBytes = maximumBytes
+    }
+
+    static func fetch(
+        request: URLRequest,
+        using session: URLSession,
+        maximumBytes: Int
+    ) async throws -> (Data, Int) {
+        let reader = BlossomChunkedHTTPReader(maximumBytes: maximumBytes)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let dataTask = session.dataTask(with: request)
+                reader.start(task: dataTask, continuation: continuation)
+            }
+        } onCancel: {
+            reader.cancel()
+        }
+    }
+
+    private func start(task: URLSessionDataTask, continuation: CheckedContinuation<(Data, Int), Error>) {
+        lock.lock()
+        if settled {
+            lock.unlock()
+            task.cancel()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.task = task
+        self.continuation = continuation
+        lock.unlock()
+
+        task.delegate = self
+        task.resume()
+    }
+
+    private func cancel() {
+        let activeTask: URLSessionDataTask?
+        let pendingContinuation: CheckedContinuation<(Data, Int), Error>?
+        lock.lock()
+        activeTask = task
+        if !settled {
+            settled = true
+            pendingContinuation = continuation
+            continuation = nil
+        } else {
+            pendingContinuation = nil
+        }
+        lock.unlock()
+
+        activeTask?.cancel()
+        pendingContinuation?.resume(throwing: CancellationError())
+    }
+
+    private func finish(with result: Result<(Data, Int), Error>) {
+        let pendingContinuation: CheckedContinuation<(Data, Int), Error>?
+        lock.lock()
+        guard !settled else {
+            lock.unlock()
+            return
+        }
+        settled = true
+        pendingContinuation = continuation
+        continuation = nil
+        lock.unlock()
+
+        pendingContinuation?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        _ = session
+        _ = task
+        _ = response
+        // Only follow validated remote HTTPS redirects; refuse downgrades or private hosts.
+        if let urlString = request.url?.absoluteString,
+           NostrProtocol.validatedRemoteHTTPSURL(urlString) != nil {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        _ = session
+        let http = response as? HTTPURLResponse
+        let code = http?.statusCode ?? 0
+        let expected = http?.expectedContentLength ?? -1
+        if expected > Int64(maximumBytes) {
+            completionHandler(.cancel)
+            finish(with: .failure(BlossomMediaError.payloadTooLarge))
+            return
+        }
+        lock.lock()
+        statusCode = code
+        if expected > 0 {
+            buffer.reserveCapacity(Int(expected))
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        _ = session
+        lock.lock()
+        guard !settled else {
+            lock.unlock()
+            return
+        }
+        if buffer.count + data.count > maximumBytes {
+            lock.unlock()
+            dataTask.cancel()
+            finish(with: .failure(BlossomMediaError.payloadTooLarge))
+            return
+        }
+        buffer.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        _ = session
+        _ = task
+        if let error {
+            finish(with: .failure(error))
+            return
+        }
+        lock.lock()
+        let result = (buffer, statusCode)
+        lock.unlock()
+        finish(with: .success(result))
     }
 }

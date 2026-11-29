@@ -55,8 +55,9 @@ final class GeohashParticipantTracker: ObservableObject {
     /// Context for display name resolution and block checking
     private weak var context: GeohashParticipantContext?
 
-    /// Timer for periodic refresh
+    /// Timer for periodic refresh (armed only while at least one participant is tracked).
     private var refreshTimer: Timer?
+    private var configuredRefreshInterval: TimeInterval?
 
     init(activityCutoff: TimeInterval = -300) { // default 5 minutes
         self.activityCutoff = activityCutoff
@@ -108,6 +109,7 @@ final class GeohashParticipantTracker: ObservableObject {
         let previous = participants[geohash]?[key]
         if let previous, previous >= stamp { return true }
         participants[geohash, default: [:]][key] = stamp
+        armRefreshTimerIfNeeded()
 
         let wasActive = previous.map { $0 >= cutoff } ?? false
         guard !wasActive else { return true }
@@ -205,27 +207,47 @@ final class GeohashParticipantTracker: ObservableObject {
     }
 
     /// Start the periodic refresh timer: expires people who went quiet.
+    /// Automatically pauses when `participants` is empty and re-arms on the
+    /// next `recordParticipant` call to avoid idle battery wakeups on mesh.
     func startRefreshTimer(interval: TimeInterval = 30.0) {
-        stopRefreshTimer()
+        configuredRefreshInterval = interval
+        invalidateTimerOnly()
+        armRefreshTimerIfNeeded()
+    }
+
+    private func armRefreshTimerIfNeeded() {
+        guard refreshTimer == nil,
+              let interval = configuredRefreshInterval,
+              !participants.isEmpty else { return }
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.pruneExpired()
-                self?.refresh()
+                guard let self else { return }
+                self.pruneExpired()
+                self.refresh()
+                if self.participants.isEmpty {
+                    self.invalidateTimerOnly()
+                }
             }
         }
         timer.tolerance = min(5.0, interval * 0.2)
         refreshTimer = timer
     }
 
-    /// Stop the periodic refresh timer
-    func stopRefreshTimer() {
+    private func invalidateTimerOnly() {
         refreshTimer?.invalidate()
         refreshTimer = nil
+    }
+
+    /// Stop the periodic refresh timer
+    func stopRefreshTimer() {
+        configuredRefreshInterval = nil
+        invalidateTimerOnly()
     }
 
     /// Clear all participant data
     func clear() {
         participants.removeAll()
+        invalidateTimerOnly()
         publishVisiblePeople([])
     }
 

@@ -139,51 +139,65 @@ public extension SecureLogger {
     
     // Each wrapper checks the level BEFORE evaluating the autoclosure so
     // filtered messages never pay for string interpolation — this matters on
-    // hot paths that log per packet/event. Debug compiles out of release
-    // builds entirely (the core log() drops .debug there anyway).
+    // hot paths that log per packet/event. In Release builds (`#if !DEBUG`),
+    // `@inlinable @inline(__always)` compiles the empty stub away across module
+    // boundaries so callers never allocate autoclosure capture contexts.
+    #if DEBUG
     static func debug(_ message: @autoclosure () -> String, category: OSLog = .noise,
                       file: String = #file, line: Int = #line, function: String = #function) {
-        #if DEBUG
         guard shouldLog(.debug) else { return }
         log(message(), category: category, level: .debug, file: file, line: line, function: function)
-        #endif
     }
 
     static func info(_ message: @autoclosure () -> String, category: OSLog = .noise,
                      file: String = #file, line: Int = #line, function: String = #function) {
-        #if DEBUG
         guard shouldLog(.info) else { return }
         log(message(), category: category, level: .info, file: file, line: line, function: function)
-        #endif
     }
 
     static func warning(_ message: @autoclosure () -> String, category: OSLog = .noise,
                         file: String = #file, line: Int = #line, function: String = #function) {
-        #if DEBUG
         guard shouldLog(.warning) else { return }
         log(message(), category: category, level: .warning, file: file, line: line, function: function)
-        #endif
     }
 
     static func error(_ message: @autoclosure () -> String, category: OSLog = .noise,
                       file: String = #file, line: Int = #line, function: String = #function) {
-        #if DEBUG
         guard shouldLog(.error) else { return }
         log(message(), category: category, level: .error, file: file, line: line, function: function)
-        #endif
     }
-    
+
     /// Log errors with context
     static func error(_ error: Error, context: @autoclosure () -> String, category: OSLog = .noise,
                       file: String = #file, line: Int = #line, function: String = #function) {
-        #if DEBUG
+        guard shouldLog(.error) else { return }
         let location = formatLocation(file: file, line: line, function: function)
         let sanitized = context().sanitized()
         let errorDesc = error.localizedDescription.sanitized()
-        
+
         os_log("%{public}@ Error in %{public}@: %{public}@", log: category, type: .error, location, sanitized, errorDesc)
-        #endif
     }
+    #else
+    @inlinable @inline(__always)
+    static func debug(_ message: @autoclosure () -> String, category: OSLog = .noise,
+                      file: String = #file, line: Int = #line, function: String = #function) {}
+
+    @inlinable @inline(__always)
+    static func info(_ message: @autoclosure () -> String, category: OSLog = .noise,
+                     file: String = #file, line: Int = #line, function: String = #function) {}
+
+    @inlinable @inline(__always)
+    static func warning(_ message: @autoclosure () -> String, category: OSLog = .noise,
+                        file: String = #file, line: Int = #line, function: String = #function) {}
+
+    @inlinable @inline(__always)
+    static func error(_ message: @autoclosure () -> String, category: OSLog = .noise,
+                      file: String = #file, line: Int = #line, function: String = #function) {}
+
+    @inlinable @inline(__always)
+    static func error(_ error: Error, context: @autoclosure () -> String, category: OSLog = .noise,
+                      file: String = #file, line: Int = #line, function: String = #function) {}
+    #endif
 }
 
 // MARK: Security Event Logging
@@ -263,8 +277,10 @@ private extension SecureLogger {
         #if DEBUG
         guard shouldLog(level) else { return }
         let location = formatLocation(file: file, line: line, function: function)
-        let sanitized = "\(location) \(message())".sanitized()
-        os_log("%{public}@", log: category, type: level.osLogType, sanitized)
+        // Sanitize the message BEFORE prepending the millisecond timestamp so
+        // `SanitizedStringCache` actually hits on repeated messages.
+        let sanitizedMessage = message().sanitized()
+        os_log("%{public}@ %{public}@", log: category, type: level.osLogType, location, sanitizedMessage)
         #endif
     }
     

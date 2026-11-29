@@ -40,6 +40,13 @@ public enum BitSecp256k1 {
     public struct SchnorrPrivateKey: Equatable, Sendable {
         public let dataRepresentation: Data
         public let xonlyPublicKey: Data
+        /// Cached precomputed `secp256k1_keypair` so repeated `sign()` calls
+        /// skip redundant `secret * G` scalar multiplication (`secp256k1_keypair_create`).
+        private let cachedKeypair: secp256k1_keypair
+
+        public static func == (lhs: SchnorrPrivateKey, rhs: SchnorrPrivateKey) -> Bool {
+            lhs.dataRepresentation == rhs.dataRepresentation && lhs.xonlyPublicKey == rhs.xonlyPublicKey
+        }
 
         /// Generates a fresh random secp256k1 private key using the OS CSPRNG.
         public init() throws {
@@ -73,20 +80,23 @@ public enum BitSecp256k1 {
         private init(validatedSecretBytes bytes: [UInt8]) throws {
             let ctx = BitSecp256k1.sharedContext
             var keypair = secp256k1_keypair()
-            defer { BitSecp256k1.wipeValue(&keypair) }
             guard secp256k1_keypair_create(ctx, &keypair, bytes) == 1 else {
+                BitSecp256k1.wipeValue(&keypair)
                 throw BitSecp256k1.Error.invalidPrivateKey
             }
             var xonly = secp256k1_xonly_pubkey()
             guard secp256k1_keypair_xonly_pub(ctx, &xonly, nil, &keypair) == 1 else {
+                BitSecp256k1.wipeValue(&keypair)
                 throw BitSecp256k1.Error.cryptographicFailure
             }
             var out = [UInt8](repeating: 0, count: 32)
             guard secp256k1_xonly_pubkey_serialize(ctx, &out, &xonly) == 1 else {
+                BitSecp256k1.wipeValue(&keypair)
                 throw BitSecp256k1.Error.cryptographicFailure
             }
             self.dataRepresentation = Data(bytes)
             self.xonlyPublicKey = Data(out)
+            self.cachedKeypair = keypair
         }
 
         /// Produces a 64-byte BIP-340 Schnorr signature using caller-supplied
@@ -96,16 +106,11 @@ public enum BitSecp256k1 {
                 throw BitSecp256k1.Error.invalidAuxiliaryRandomness
             }
             let ctx = BitSecp256k1.sharedContext
-            var secret = [UInt8](dataRepresentation)
             var aux = auxiliaryRand
-            var keypair = secp256k1_keypair()
+            var keypair = cachedKeypair
             defer {
-                BitSecp256k1.wipe(&secret)
                 BitSecp256k1.wipe(&aux)
                 BitSecp256k1.wipeValue(&keypair)
-            }
-            guard secp256k1_keypair_create(ctx, &keypair, secret) == 1 else {
-                throw BitSecp256k1.Error.invalidPrivateKey
             }
             var signature = [UInt8](repeating: 0, count: 64)
             let ok: Int32 = aux.withUnsafeMutableBytes { auxPtr in
@@ -138,6 +143,17 @@ public enum BitSecp256k1 {
         message: [UInt8],
         xonlyPublicKey: Data
     ) -> Bool {
+        message.withUnsafeBytes { msgPtr in
+            verifySchnorr(signature: signature, messageBytes: msgPtr, xonlyPublicKey: xonlyPublicKey)
+        }
+    }
+
+    /// Zero-copy buffer overload for BIP-340 Schnorr verification.
+    public static func verifySchnorr(
+        signature: Data,
+        messageBytes: UnsafeRawBufferPointer,
+        xonlyPublicKey: Data
+    ) -> Bool {
         guard signature.count == 64, xonlyPublicKey.count == 32 else {
             return false
         }
@@ -150,15 +166,13 @@ public enum BitSecp256k1 {
         guard parsed == 1 else { return false }
         return signature.withUnsafeBytes { sigPtr in
             guard let sigBase = sigPtr.bindMemory(to: UInt8.self).baseAddress else { return false }
-            return message.withUnsafeBytes { msgPtr in
-                secp256k1_schnorrsig_verify(
-                    ctx,
-                    sigBase,
-                    msgPtr.bindMemory(to: UInt8.self).baseAddress,
-                    message.count,
-                    &pubkey
-                ) == 1
-            }
+            return secp256k1_schnorrsig_verify(
+                ctx,
+                sigBase,
+                messageBytes.bindMemory(to: UInt8.self).baseAddress,
+                messageBytes.count,
+                &pubkey
+            ) == 1
         }
     }
 

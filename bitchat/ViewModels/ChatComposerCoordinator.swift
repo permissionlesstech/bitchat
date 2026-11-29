@@ -30,6 +30,16 @@ protocol ChatComposerContext: ChatIdentityContext, ChatGeohashIdentityContext {
     func meshPeerNicknames() -> [PeerID: String]
     /// True when this mesh nickname belongs to a blocked peer.
     func isMeshNicknameBlocked(_ nickname: String) -> Bool
+    /// Single-pass filtered mesh peer nicknames excluding `ownNickname` and blocked peers.
+    func unblockedMeshNicknames(excluding ownNickname: String) -> [String]
+}
+
+extension ChatComposerContext {
+    func unblockedMeshNicknames(excluding ownNickname: String) -> [String] {
+        Array(meshPeerNicknames().values.filter { nick in
+            nick != ownNickname && !isMeshNicknameBlocked(nick)
+        })
+    }
 }
 
 extension ChatViewModel: ChatComposerContext {
@@ -61,6 +71,23 @@ extension ChatViewModel: ChatComposerContext {
             if isPeerBlocked(peerID) { return true }
         }
         return false
+    }
+
+    func unblockedMeshNicknames(excluding ownNickname: String) -> [String] {
+        let peers = meshService.getPeerNicknames()
+        guard !peers.isEmpty else { return [] }
+        var blockedNicks = Set<String>()
+        for (peerID, nick) in peers where nick != ownNickname {
+            if isPeerBlocked(peerID) {
+                blockedNicks.insert(nick)
+            }
+        }
+        var result: [String] = []
+        result.reserveCapacity(peers.count)
+        for (_, nick) in peers where nick != ownNickname && !blockedNicks.contains(nick) {
+            result.append(nick)
+        }
+        return result
     }
 }
 
@@ -107,7 +134,7 @@ final class ChatComposerCoordinator {
     func parseMentions(from content: String) -> [String] {
         // Fast reject: almost no message contains an `@`, so skip NSString
         // bridging, regex matching, and mesh peer dictionary copy on hot paths.
-        guard content.contains("@") else { return [] }
+        guard content.utf8.contains(UInt8(ascii: "@")) else { return [] }
         let regex = ChatViewModel.Patterns.mention
         let nsContent = content as NSString
         let matches = regex.matches(
@@ -117,39 +144,85 @@ final class ChatComposerCoordinator {
         )
         guard !matches.isEmpty else { return [] }
 
-        let peerNicknames = context.meshPeerNicknames()
-        var validTokens = Set(peerNicknames.values.map { $0.normalizedNickname.lowercased() })
-        let normalizedMyNick = context.nickname.normalizedNickname.lowercased()
-        validTokens.insert(normalizedMyNick)
-        validTokens.insert(normalizedMyNick + "#" + String(context.myPeerID.id.prefix(4)).lowercased())
-
-        if case .location(let channel) = context.activeChannel {
-            if let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) {
-                validTokens.insert(
-                    normalizedMyNick + "#" + String(identity.publicKeyHex.suffix(4)).lowercased()
-                )
+        // Extract unique normalized candidate tokens from the message first
+        // (usually 1-3) so we can match against peers/geoNicknames without
+        // normalizing and inserting thousands of unrelated participants.
+        var candidates: [(raw: String, normalized: String)] = []
+        candidates.reserveCapacity(matches.count)
+        var needed = Set<String>()
+        var neededBaseNames = Set<String>()
+        var neededSuffixes = Set<String>()
+        for match in matches {
+            guard let range = Range(match.range(at: 1), in: content) else { continue }
+            let raw = String(content[range])
+            let normalized = raw.normalizedNickname.lowercased()
+            if needed.insert(normalized).inserted {
+                candidates.append((raw, normalized))
+                if let hashIdx = normalized.lastIndex(of: "#") {
+                    let suffix = String(normalized[normalized.index(after: hashIdx)...])
+                    neededSuffixes.insert(suffix)
+                } else {
+                    neededBaseNames.insert(normalized)
+                }
             }
-            for (pubkey, nick) in context.geoNicknames {
+        }
+        guard !candidates.isEmpty else { return [] }
+
+        var matched = Set<String>()
+        let normalizedMyNick = context.nickname.normalizedNickname.lowercased()
+        if needed.remove(normalizedMyNick) != nil {
+            matched.insert(normalizedMyNick)
+        }
+        let myMeshToken = normalizedMyNick + "#" + String(context.myPeerID.id.prefix(4)).lowercased()
+        if needed.remove(myMeshToken) != nil {
+            matched.insert(myMeshToken)
+        }
+
+        if !needed.isEmpty {
+            for nick in context.meshPeerNicknames().values {
                 let normalized = nick.normalizedNickname.lowercased()
-                if !normalized.isEmpty {
-                    validTokens.insert(normalized)
-                    validTokens.insert(normalized + "#" + String(pubkey.suffix(4)).lowercased())
+                if needed.remove(normalized) != nil {
+                    matched.insert(normalized)
+                    if needed.isEmpty { break }
                 }
             }
         }
 
-        var mentions: [String] = []
-        var seen = Set<String>()
-        for match in matches {
-            guard let range = Range(match.range(at: 1), in: content) else { continue }
-            let mentionedName = String(content[range])
-            let normalizedMention = mentionedName.normalizedNickname.lowercased()
-            if validTokens.contains(normalizedMention), seen.insert(normalizedMention).inserted {
-                mentions.append(mentionedName)
+        if !needed.isEmpty, case .location(let channel) = context.activeChannel {
+            if !neededSuffixes.isEmpty,
+               let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) {
+                let myGeoToken = normalizedMyNick + "#" + String(identity.publicKeyHex.suffix(4)).lowercased()
+                if needed.remove(myGeoToken) != nil {
+                    matched.insert(myGeoToken)
+                }
+            }
+
+            if !needed.isEmpty {
+                let needsBase = !neededBaseNames.isEmpty && !needed.isDisjoint(with: neededBaseNames)
+                for (pubkey, nick) in context.geoNicknames {
+                    let suffix = String(pubkey.suffix(4)).lowercased()
+                    let suffixRelevant = neededSuffixes.contains(suffix)
+                    if !needsBase && !suffixRelevant {
+                        continue
+                    }
+                    let normalized = nick.normalizedNickname.lowercased()
+                    guard !normalized.isEmpty else { continue }
+                    if needsBase, needed.remove(normalized) != nil {
+                        matched.insert(normalized)
+                    }
+                    if suffixRelevant {
+                        let suffixed = normalized + "#" + suffix
+                        if needed.remove(suffixed) != nil {
+                            matched.insert(suffixed)
+                        }
+                    }
+                    if needed.isEmpty { break }
+                }
             }
         }
 
-        return mentions
+        guard !matched.isEmpty else { return [] }
+        return candidates.compactMap { matched.contains($0.normalized) ? $0.raw : nil }
     }
 }
 
@@ -176,10 +249,7 @@ private extension ChatComposerCoordinator {
     func autocompleteCandidates(matchingPrefix prefix: String) -> [String] {
         switch context.activeChannel {
         case .mesh:
-            let values = context.meshPeerNicknames().values
-            return Array(values.filter { nick in
-                nick != context.meshNickname && !context.isMeshNicknameBlocked(nick)
-            })
+            return context.unblockedMeshNicknames(excluding: context.meshNickname)
 
         case .location(let channel):
             var tokens = Set<String>()

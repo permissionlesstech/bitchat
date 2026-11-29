@@ -152,7 +152,7 @@ struct GeohashPeopleList: View, Equatable {
                 // The roster republishes only when membership or names
                 // change, so its recency order can be stale. Rebuild once so
                 // the sheet opens with the most recently active people first.
-                peerListModel.refreshNow()
+                peerListModel.refreshGeohashNow()
                 orderedIDs = PeopleListOrdering.stableOrder(
                     previous: [],
                     current: peerListModel.geohashPeople.map(\.id)

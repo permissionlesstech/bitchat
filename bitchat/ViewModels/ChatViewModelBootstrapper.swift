@@ -367,7 +367,7 @@ private extension ChatViewModelBootstrapper {
         TransferProgressManager.shared.publisher
             .receive(on: DispatchQueue.main)
             .sink { [weak viewModel] event in
-                Task { @MainActor [weak viewModel] in
+                MainActor.assumeIsolated {
                     viewModel?.handleTransferEvent(event)
                 }
             }

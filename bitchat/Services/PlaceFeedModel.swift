@@ -117,27 +117,35 @@ enum PlaceFeedOrganizer {
             return true
         }
 
-        return filtered.sorted { lhs, rhs in
-            if lhs.isUrgent != rhs.isUrgent {
-                return lhs.isUrgent
-            }
-            switch sort {
-            case .latest:
+        switch sort {
+        case .latest:
+            return filtered.sorted { lhs, rhs in
+                if lhs.isUrgent != rhs.isUrgent {
+                    return lhs.isUrgent
+                }
                 if lhs.createdAt != rhs.createdAt {
                     return lhs.createdAt > rhs.createdAt
                 }
                 return lhs.id < rhs.id
-            case .top:
-                let lhsScore = engagementScore(
-                    for: lhs,
-                    replyCount: replyCount(lhs.id),
-                    reactionCount: reactionCount(lhs.id)
+            }
+        case .top:
+            // Precompute engagement scores once in O(N) instead of recomputing
+            // reply/reaction counts O(N log N) times inside the sort comparator.
+            var scoresByID: [String: Int] = [:]
+            scoresByID.reserveCapacity(filtered.count)
+            for item in filtered {
+                scoresByID[item.id] = engagementScore(
+                    for: item,
+                    replyCount: replyCount(item.id),
+                    reactionCount: reactionCount(item.id)
                 )
-                let rhsScore = engagementScore(
-                    for: rhs,
-                    replyCount: replyCount(rhs.id),
-                    reactionCount: reactionCount(rhs.id)
-                )
+            }
+            return filtered.sorted { lhs, rhs in
+                if lhs.isUrgent != rhs.isUrgent {
+                    return lhs.isUrgent
+                }
+                let lhsScore = scoresByID[lhs.id] ?? 0
+                let rhsScore = scoresByID[rhs.id] ?? 0
                 if lhsScore != rhsScore {
                     return lhsScore > rhsScore
                 }

@@ -348,15 +348,61 @@ final class EncryptedHistoryStore: ObservableObject {
         return decodeAndPrune(sealedBytes: sealedBytes, key: key, now: now)
     }
 
-    /// Reads the sealed history file off the main thread, then decrypts and
-    /// delivers the snapshot on `@MainActor`.
+    /// Reads, decrypts, decodes, and prunes the sealed history file entirely off
+    /// the main thread, delivering only the finished snapshot on `@MainActor`.
     func loadAsync(now: Date = Date(), completion: @escaping @MainActor (Snapshot?) -> Void) {
         guard persistenceEnabledProvider(), fileStore.fileURL != nil else {
             completion(nil)
             return
         }
         let generation = generationGate.current()
+        let gate = generationGate
+        let existingCachedKey = cachedKey
+        let keychainRef = keychain
         fileStore.readRawAsync { [weak self] result in
+            enum OffMainOutcome {
+                case empty
+                case loaded(Snapshot, SymmetricKey)
+                case unavailable(Error)
+                case failed
+            }
+
+            let outcome: OffMainOutcome = {
+                guard gate.matches(generation) else { return .empty }
+                switch result {
+                case .success(nil):
+                    return .empty
+                case .success(let sealedBytes?):
+                    let resolvedKey: SymmetricKey?
+                    if let existingCachedKey {
+                        resolvedKey = existingCachedKey
+                    } else {
+                        switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
+                        case .success(let keyData) where keyData.count == 32:
+                            resolvedKey = SymmetricKey(data: keyData)
+                        default:
+                            resolvedKey = nil
+                        }
+                    }
+                    guard let key = resolvedKey else { return .failed }
+                    do {
+                        let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
+                        let plaintext = try ChaChaPoly.open(sealedBox, using: key)
+                        let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
+                        let pruned = Self.prunedSnapshot(decoded, now: now)
+                        return .loaded(pruned, key)
+                    } catch {
+                        SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
+                        return .failed
+                    }
+                case .failure(let error):
+                    if AppSupportFileStore.isMissingFileError(error) {
+                        return .empty
+                    }
+                    return .unavailable(error)
+                }
+            }()
+
             Task { @MainActor [weak self] in
                 guard let self, self.generationGate.matches(generation) else {
                     completion(nil)
@@ -366,23 +412,20 @@ final class EncryptedHistoryStore: ObservableObject {
                     completion(nil)
                     return
                 }
-                switch result {
-                case .success(nil):
+                switch outcome {
+                case .empty:
                     self.loadUnavailable = false
                     completion(nil)
-                case .success(let sealedBytes?):
-                    guard let key = self.resolveExistingKey() else {
-                        completion(nil)
-                        return
-                    }
-                    completion(self.decodeAndPrune(sealedBytes: sealedBytes, key: key, now: now))
-                case .failure(let error):
-                    if AppSupportFileStore.isMissingFileError(error) {
-                        self.loadUnavailable = false
-                    } else {
-                        self.loadUnavailable = true
-                        SecureLogger.warning("Private history unreadable; deferring writes: \(error)", category: .security)
-                    }
+                case .loaded(let pruned, let key):
+                    self.cachedKey = key
+                    self.loadUnavailable = false
+                    self.applyLoadedTimers(pruned.timersByPeerID)
+                    completion(pruned)
+                case .unavailable(let error):
+                    self.loadUnavailable = true
+                    SecureLogger.warning("Private history unreadable; deferring writes: \(error)", category: .security)
+                    completion(nil)
+                case .failed:
                     completion(nil)
                 }
             }
@@ -618,6 +661,9 @@ final class EncryptedHistoryStore: ObservableObject {
 
     private func persistSnapshot(_ snapshot: Snapshot, synchronous: Bool) {
         guard fileStore.fileURL != nil else { return }
+        // Advance generation so any older still-queued off-main encode/seal
+        // becomes a no-op (latest-wins coalescing).
+        generationGate.bump()
         let expectedGeneration = generationGate.current()
         let gate = generationGate
         let shouldExecute: @Sendable () -> Bool = {
@@ -633,15 +679,22 @@ final class EncryptedHistoryStore: ObservableObject {
         guard let key = resolveOrCreateKey() else {
             return
         }
-        do {
-            let plaintext = try JSONEncoder().encode(snapshot)
-            let sealed = try ChaChaPoly.seal(plaintext, using: key)
-            try fileStore.writeRawOffMain(sealed.combined, shouldExecute: shouldExecute)
-            if synchronous {
-                AppSupportFileStore.drainPendingWrites()
+        let store = fileStore
+        // Move multi-MB JSONEncoder().encode + ChaChaPoly.seal completely off @MainActor.
+        AppSupportFileStore.performOffMain {
+            guard shouldExecute() else { return }
+            do {
+                let plaintext = try JSONEncoder().encode(snapshot)
+                guard shouldExecute() else { return }
+                let sealed = try ChaChaPoly.seal(plaintext, using: key)
+                guard shouldExecute() else { return }
+                try store.writeRaw(sealed.combined)
+            } catch {
+                SecureLogger.error("Failed to seal and persist private history: \(error)", category: .security)
             }
-        } catch {
-            SecureLogger.error("Failed to seal and persist private history: \(error)", category: .security)
+        }
+        if synchronous {
+            AppSupportFileStore.drainPendingWrites()
         }
     }
 
