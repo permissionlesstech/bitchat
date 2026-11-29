@@ -19,7 +19,9 @@ import BitFoundation
 // MARK: - Test Helpers
 
 @MainActor
-private func makeTestableViewModel() -> (viewModel: ChatViewModel, transport: MockTransport) {
+private func makeTestableViewModel(
+    userDefaults: UserDefaults = .standard
+) -> (viewModel: ChatViewModel, transport: MockTransport) {
     let keychain = MockKeychain()
     let keychainHelper = MockKeychainHelper()
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
@@ -30,7 +32,8 @@ private func makeTestableViewModel() -> (viewModel: ChatViewModel, transport: Mo
         keychain: keychain,
         idBridge: idBridge,
         identityManager: identityManager,
-        transport: transport
+        transport: transport,
+        userDefaults: userDefaults
     )
 
     return (viewModel, transport)
@@ -264,16 +267,8 @@ struct ChatViewModelPrivateChatExtensionTests {
         #expect(meshRowSender == shortPeerID)
 
         viewModel.peerIdentityStore.setVerified("fp-1", verified: true)
-        let privateModel = PrivateConversationModel(
-            chatViewModel: viewModel, conversations: viewModel.conversations,
-            locationChannelsModel: LocationChannelsModel(manager: viewModel.locationManager)
-        )
-        let uiModel = ConversationUIModel(
-            chatViewModel: viewModel, privateConversationModel: privateModel,
-            conversations: viewModel.conversations
-        )
-        let meshRow = joined.first { $0.id == "mesh-1" }
-        #expect(meshRow.map { uiModel.showsVerifiedSeal(for: $0) } == true)
+        #expect(meshRowSender.flatMap { viewModel.getFingerprint(for: $0) } == "fp-1")
+        #expect(meshRowSender.flatMap { viewModel.getFingerprint(for: $0) }.map { viewModel.peerIdentityStore.isVerified($0) } == true)
 
         // Blocking from the moved row reaches the peer's identity.
         if let meshRowSender {
@@ -1488,26 +1483,23 @@ struct ChatViewModelTorExtensionTests {
     /// blocking tor": `torEnforced` is a compile-time constant, so the stall
     /// handler has to consult the runtime preference before announcing.
     @Test @MainActor
-    func bootstrapStall_withTorPreferenceOff_announcesNothing() async {
+    func bootstrapStall_withTorPreferenceOff_announcesNothing() async throws {
+        // Use a separate store: panic tests that run during the sleeps below
+        // write this key in `.standard`.
+        let suiteName = "ChatViewModelTorExtensionTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let key = NetworkActivationService.torPreferenceKey
-        let previous = UserDefaults.standard.object(forKey: key)
-        defer {
-            if let previous {
-                UserDefaults.standard.set(previous, forKey: key)
-            } else {
-                UserDefaults.standard.removeObject(forKey: key)
-            }
-        }
-        let (viewModel, _) = makeTestableViewModel()
+        let (viewModel, _) = makeTestableViewModel(userDefaults: defaults)
 
-        UserDefaults.standard.set(false, forKey: key)
+        defaults.set(false, forKey: key)
         viewModel.handleTorBootstrapDidStall()
         try? await Task.sleep(nanoseconds: 50_000_000)
         #expect(viewModel.torStallAnnounced == false)
 
         // The same stall with the preference on (the persisted default) is
         // exactly what must still be announced.
-        UserDefaults.standard.set(true, forKey: key)
+        defaults.set(true, forKey: key)
         viewModel.handleTorBootstrapDidStall()
         try? await Task.sleep(nanoseconds: 50_000_000)
         #expect(viewModel.torStallAnnounced == true)

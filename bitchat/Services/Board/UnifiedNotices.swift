@@ -33,6 +33,41 @@ struct NoticeItem: Identifiable, Equatable {
         return false
     }
 
+    var nostrNote: LocationNotesManager.Note? {
+        if case .nostr(let note) = source { return note }
+        return nil
+    }
+
+    var authorSuffix: String? {
+        switch source {
+        case .nostr(let note):
+            return note.authorSuffix
+        case .board(let post):
+            return String(post.authorSigningKey.hexEncodedString().suffix(4))
+        }
+    }
+
+    var authorColorSeed: String {
+        switch source {
+        case .nostr(let note):
+            return note.pubkey
+        case .board(let post):
+            return post.authorSigningKey.hexEncodedString()
+        }
+    }
+
+    var powDifficulty: Int {
+        nostrNote?.powDifficulty ?? 0
+    }
+
+    var hasVerifiedPoW: Bool {
+        isBoardPost || powDifficulty >= NostrProtocol.verifiedPoWThresholdBits
+    }
+
+    var isTeleported: Bool {
+        nostrNote?.isTeleported ?? false
+    }
+
     init(post: BoardPostPacket) {
         id = post.postID.hexEncodedString()
         author = post.authorNickname.trimmedOrNilIfEmpty ?? "anon"
@@ -67,23 +102,43 @@ enum UnifiedNotices {
     /// heuristically by content + author within a time window.
     static let bridgeDedupeWindow: TimeInterval = 15 * 60
 
+    /// Whether `note` looks like the Nostr-bridged copy of `post`: exact
+    /// geohash match, identical content and normalized nickname, within
+    /// `bridgeDedupeWindow`.
+    static func isBridgedCopy(post: BoardPostPacket, note: LocationNotesManager.Note) -> Bool {
+        let noteNickname = note.nickname?.trimmedOrNilIfEmpty ?? "anon"
+        let postNickname = post.authorNickname.trimmedOrNilIfEmpty ?? "anon"
+        return post.geohash == note.geohash
+            && post.content == note.content
+            && postNickname == noteNickname
+            && abs(Date(timeIntervalSince1970: TimeInterval(post.createdAt) / 1000).timeIntervalSince(note.createdAt)) <= bridgeDedupeWindow
+    }
+
     /// Returns board posts and notes as one list, urgent posts first, then
     /// newest first. Notes that look like bridged copies of a board post are
     /// dropped — the board copy wins because it carries urgency and supports
     /// merged deletion. The geohash must match exactly: the notes
     /// subscription also surfaces neighboring cells, and a same-text note
-    /// from a neighbor is not the bridged copy.
-    static func merge(posts: [BoardPostPacket], notes: [LocationNotesManager.Note]) -> [NoticeItem] {
-        var items = posts.map(NoticeItem.init(post:))
-        for note in notes {
-            let noteNickname = note.nickname?.trimmedOrNilIfEmpty ?? "anon"
-            let isBridgedCopy = posts.contains { post in
-                post.geohash == note.geohash
-                    && post.content == note.content
-                    && (post.authorNickname.trimmedOrNilIfEmpty ?? "anon") == noteNickname
-                    && abs(Date(timeIntervalSince1970: TimeInterval(post.createdAt) / 1000).timeIntervalSince(note.createdAt)) <= bridgeDedupeWindow
-            }
-            if !isBridgedCopy {
+    /// from a neighbor is not the bridged copy. When `now` is supplied,
+    /// expired board posts and NIP-40 notes are excluded.
+    static func merge(
+        posts: [BoardPostPacket],
+        notes: [LocationNotesManager.Note],
+        now: Date? = nil
+    ) -> [NoticeItem] {
+        let livePosts: [BoardPostPacket]
+        let liveNotes: [LocationNotesManager.Note]
+        if let now {
+            let nowMs = UInt64(max(0, now.timeIntervalSince1970) * 1000)
+            livePosts = posts.filter { $0.expiresAt == 0 || $0.expiresAt > nowMs }
+            liveNotes = notes.filter { $0.expiresAt.map { $0 > now } ?? true }
+        } else {
+            livePosts = posts
+            liveNotes = notes
+        }
+        var items = livePosts.map(NoticeItem.init(post:))
+        for note in liveNotes {
+            if !livePosts.contains(where: { isBridgedCopy(post: $0, note: note) }) {
                 items.append(NoticeItem(note: note))
             }
         }
