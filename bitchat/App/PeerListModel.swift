@@ -99,6 +99,30 @@ private final class LockedDefaultsKeySetCache: @unchecked Sendable {
     }
 }
 
+/// Shared UserDefaults-backed string-set helper for pinned/muted inbox keys.
+private extension LockedDefaultsKeySetCache {
+    @discardableResult
+    func toggle(_ key: String, in defaults: UserDefaults) -> Bool {
+        var current = keys(in: defaults)
+        let nowPresent: Bool
+        if current.contains(key) {
+            current.remove(key)
+            nowPresent = false
+        } else {
+            current.insert(key)
+            nowPresent = true
+        }
+        persist(current, in: defaults)
+        return nowPresent
+    }
+
+    func remove(_ key: String, in defaults: UserDefaults) {
+        var current = keys(in: defaults)
+        guard current.remove(key) != nil else { return }
+        persist(current, in: defaults)
+    }
+}
+
 /// Persists pinned chat keys for the Chats inbox. Cleared on panic wipe.
 enum InboxPinnedChats {
     static let storageKey = "inbox.pinnedChatKeys"
@@ -114,23 +138,11 @@ enum InboxPinnedChats {
 
     @discardableResult
     static func toggle(_ key: String, in defaults: UserDefaults = .standard) -> Bool {
-        var keys = pinnedKeys(in: defaults)
-        let nowPinned: Bool
-        if keys.contains(key) {
-            keys.remove(key)
-            nowPinned = false
-        } else {
-            keys.insert(key)
-            nowPinned = true
-        }
-        cache.persist(keys, in: defaults)
-        return nowPinned
+        cache.toggle(key, in: defaults)
     }
 
     static func unpin(_ key: String, in defaults: UserDefaults = .standard) {
-        var keys = pinnedKeys(in: defaults)
-        guard keys.remove(key) != nil else { return }
-        cache.persist(keys, in: defaults)
+        cache.remove(key, in: defaults)
     }
 
     static func clear(in defaults: UserDefaults = .standard) {
@@ -153,23 +165,11 @@ enum InboxMutedChats {
 
     @discardableResult
     static func toggle(_ key: String, in defaults: UserDefaults = .standard) -> Bool {
-        var keys = mutedKeys(in: defaults)
-        let nowMuted: Bool
-        if keys.contains(key) {
-            keys.remove(key)
-            nowMuted = false
-        } else {
-            keys.insert(key)
-            nowMuted = true
-        }
-        cache.persist(keys, in: defaults)
-        return nowMuted
+        cache.toggle(key, in: defaults)
     }
 
     static func unmute(_ key: String, in defaults: UserDefaults = .standard) {
-        var keys = mutedKeys(in: defaults)
-        guard keys.remove(key) != nil else { return }
-        cache.persist(keys, in: defaults)
+        cache.remove(key, in: defaults)
     }
 
     static func clear(in defaults: UserDefaults = .standard) {
@@ -923,6 +923,66 @@ final class PeerListModel {
             }
         }
 
+        // Shared builder for contacts from favorites and mutual-DM Nostr routes.
+        func makeContactInboxRow(
+            noiseKey: Data,
+            fingerprint: String,
+            fallbackNickname: String,
+            fallbackDate: Date,
+            isFavorite: Bool,
+            nostrAvailable: Bool
+        ) -> (targetPeerID: PeerID, row: InboxChatRow) {
+            let peerID = PeerID(hexData: noiseKey)
+            let meshRow = meshByFingerprint[fingerprint]
+            let targetPeerID = meshRow?.peerID ?? peerID
+
+            let directMsg = latestByPeerID[targetPeerID]
+            let fpMsg = latestByFingerprint[fingerprint]
+            let lastMsg: BitchatMessage?
+            switch (directMsg, fpMsg) {
+            case let (a?, b?): lastMsg = a.timestamp >= b.timestamp ? a : b
+            case let (a?, nil): lastMsg = a
+            case let (nil, b?): lastMsg = b
+            case (nil, nil): lastMsg = nil
+            }
+
+            let reachability: InboxChatRow.Reachability
+            if meshRow?.isConnected == true {
+                reachability = .meshConnected
+            } else if meshRow?.isReachable == true {
+                reachability = .meshReachable
+            } else if nostrAvailable {
+                reachability = .nostr
+            } else {
+                reachability = .offline
+            }
+
+            let fallbackSubtitle: String
+            switch reachability {
+            case .meshConnected: fallbackSubtitle = InboxStrings.nearbyBLE
+            case .meshReachable: fallbackSubtitle = InboxStrings.meshRelayed
+            case .nostr: fallbackSubtitle = InboxStrings.nostrReady
+            case .offline, .group: fallbackSubtitle = InboxStrings.offline
+            }
+
+            let row = InboxChatRow(
+                peerID: targetPeerID,
+                pinKey: fingerprint,
+                displayName: meshRow?.displayName ?? fallbackNickname,
+                subtitle: lastMsg.map { MessageInteractionCodec.formattedPreview(for: $0.content) } ?? fallbackSubtitle,
+                lastActivity: lastMsg?.timestamp ?? fallbackDate,
+                hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID, unreadPeerIDs: unreadPeerIDs),
+                isPinned: pinnedKeys.contains(fingerprint),
+                isMuted: mutedKeys.contains(fingerprint),
+                isGroup: false,
+                memberCount: 0,
+                isFavorite: isFavorite,
+                reachability: reachability,
+                disappearingTimer: chatViewModel.disappearingTimer(for: targetPeerID)
+            )
+            return (targetPeerID, row)
+        }
+
         // 2. Mutual favorites / invited friends (always shown in Inbox even before first message)
         var favoriteFingerprintByPeerID: [PeerID: String] = [:]
         for (noiseKey, rel) in favoritesProvider() where rel.isFavorite {
@@ -930,57 +990,15 @@ final class PeerListModel {
             guard !chatViewModel.isPeerBlocked(peerID) else { continue }
             let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
             favoriteFingerprintByPeerID[peerID] = fingerprint
-            let meshRow = meshByFingerprint[fingerprint]
-            let targetPeerID = meshRow?.peerID ?? peerID
-            favoriteFingerprintByPeerID[targetPeerID] = fingerprint
-
-            let directMsg = latestByPeerID[targetPeerID]
-            let fpMsg = latestByFingerprint[fingerprint]
-            let lastMsg: BitchatMessage?
-            switch (directMsg, fpMsg) {
-            case let (a?, b?):
-                lastMsg = a.timestamp >= b.timestamp ? a : b
-            case let (a?, nil):
-                lastMsg = a
-            case let (nil, b?):
-                lastMsg = b
-            case (nil, nil):
-                lastMsg = nil
-            }
-
-            let reachability: InboxChatRow.Reachability = {
-                if meshRow?.isConnected == true { return .meshConnected }
-                if meshRow?.isReachable == true { return .meshReachable }
-                if rel.isMutual && rel.hasValidNostrPublicKey { return .nostr }
-                return .offline
-            }()
-            let fallbackSubtitle: String = {
-                switch reachability {
-                case .meshConnected:
-                    return InboxStrings.nearbyBLE
-                case .meshReachable:
-                    return InboxStrings.meshRelayed
-                case .nostr:
-                    return InboxStrings.nostrReady
-                case .offline, .group:
-                    return InboxStrings.offline
-                }
-            }()
-            let row = InboxChatRow(
-                peerID: targetPeerID,
-                pinKey: fingerprint,
-                displayName: meshRow?.displayName ?? rel.peerNickname,
-                subtitle: lastMsg.map { MessageInteractionCodec.formattedPreview(for: $0.content) } ?? fallbackSubtitle,
-                lastActivity: lastMsg?.timestamp ?? rel.lastUpdated,
-                hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID, unreadPeerIDs: unreadPeerIDs),
-                isPinned: pinnedKeys.contains(fingerprint),
-                isMuted: mutedKeys.contains(fingerprint),
-                isGroup: false,
-                memberCount: 0,
+            let (targetPeerID, row) = makeContactInboxRow(
+                noiseKey: noiseKey,
+                fingerprint: fingerprint,
+                fallbackNickname: rel.peerNickname,
+                fallbackDate: rel.lastUpdated,
                 isFavorite: true,
-                reachability: reachability,
-                disappearingTimer: chatViewModel.disappearingTimer(for: targetPeerID)
+                nostrAvailable: rel.isMutual && rel.hasValidNostrPublicKey
             )
+            favoriteFingerprintByPeerID[targetPeerID] = fingerprint
             rowsByKey[fingerprint] = row
         }
 
@@ -991,56 +1009,16 @@ final class PeerListModel {
             let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
             favoriteFingerprintByPeerID[peerID] = fingerprint
             if rowsByKey[fingerprint] != nil { continue }
-            let meshRow = meshByFingerprint[fingerprint]
-            let targetPeerID = meshRow?.peerID ?? peerID
-            favoriteFingerprintByPeerID[targetPeerID] = fingerprint
-
-            let directMsg = latestByPeerID[targetPeerID]
-            let fpMsg = latestByFingerprint[fingerprint]
-            let lastMsg: BitchatMessage?
-            switch (directMsg, fpMsg) {
-            case let (a?, b?):
-                lastMsg = a.timestamp >= b.timestamp ? a : b
-            case let (a?, nil):
-                lastMsg = a
-            case let (nil, b?):
-                lastMsg = b
-            case (nil, nil):
-                lastMsg = nil
-            }
-
-            let reachability: InboxChatRow.Reachability = {
-                if meshRow?.isConnected == true { return .meshConnected }
-                if meshRow?.isReachable == true { return .meshReachable }
-                return .nostr
-            }()
-            let fallbackSubtitle: String = {
-                switch reachability {
-                case .meshConnected:
-                    return InboxStrings.nearbyBLE
-                case .meshReachable:
-                    return InboxStrings.meshRelayed
-                case .nostr:
-                    return InboxStrings.nostrReady
-                case .offline, .group:
-                    return InboxStrings.offline
-                }
-            }()
-            rowsByKey[fingerprint] = InboxChatRow(
-                peerID: targetPeerID,
-                pinKey: fingerprint,
-                displayName: meshRow?.displayName ?? route.peerNickname,
-                subtitle: lastMsg.map { MessageInteractionCodec.formattedPreview(for: $0.content) } ?? fallbackSubtitle,
-                lastActivity: lastMsg?.timestamp ?? route.updatedAt,
-                hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID, unreadPeerIDs: unreadPeerIDs),
-                isPinned: pinnedKeys.contains(fingerprint),
-                isMuted: mutedKeys.contains(fingerprint),
-                isGroup: false,
-                memberCount: 0,
+            let (targetPeerID, row) = makeContactInboxRow(
+                noiseKey: noiseKey,
+                fingerprint: fingerprint,
+                fallbackNickname: route.peerNickname,
+                fallbackDate: route.updatedAt,
                 isFavorite: false,
-                reachability: reachability,
-                disappearingTimer: chatViewModel.disappearingTimer(for: targetPeerID)
+                nostrAvailable: true
             )
+            favoriteFingerprintByPeerID[targetPeerID] = fingerprint
+            rowsByKey[fingerprint] = row
         }
 
         // 3. Any other direct conversations that have messages (e.g. mesh passerby or GeoDM)

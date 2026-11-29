@@ -281,8 +281,8 @@ private struct PlaceFeedContent: View {
     @Binding var mediaUploadError: String?
     let maxDraftLines: Int
 
-    @ObservedObject private var profileStore = NostrProfileStore.shared
-    @ObservedObject private var followsStore = NostrFollowsStore.shared
+    private var profileStore = NostrProfileStore.shared
+    private var followsStore = NostrFollowsStore.shared
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()

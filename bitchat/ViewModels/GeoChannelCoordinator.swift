@@ -84,14 +84,14 @@ final class GeoChannelCoordinator {
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] channel in
-                guard let self else { return }
-                Task { @MainActor in
-                    self.context?.switchLocationChannel(to: channel)
+                MainActor.assumeIsolated {
+                    self?.context?.switchLocationChannel(to: channel)
                 }
             }
             .store(in: &cancellables)
 
         locationManager.$availableChannels
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] channels in
                 guard let self else { return }
@@ -124,6 +124,7 @@ final class GeoChannelCoordinator {
             .store(in: &cancellables)
 
         bookmarksStore.$bookmarks
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] bookmarks in
                 guard let self else { return }
@@ -133,6 +134,7 @@ final class GeoChannelCoordinator {
             .store(in: &cancellables)
 
         locationManager.$permissionState
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in
                 guard let self else { return }
@@ -147,6 +149,10 @@ final class GeoChannelCoordinator {
             }
             .store(in: &cancellables)
 
+        permissionState = locationManager.permissionState
+        if permissionState == .authorized {
+            locationManager.refreshChannels()
+        }
         updateSampling()
     }
 

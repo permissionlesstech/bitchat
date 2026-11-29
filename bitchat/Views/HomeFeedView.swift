@@ -23,8 +23,8 @@ struct HomeFeedView: View {
     @ObservedObject var feedManager: HomeFeedManager
 
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
-    @ObservedObject private var followsStore = NostrFollowsStore.shared
-    @ObservedObject private var profileStore = NostrProfileStore.shared
+    private var followsStore = NostrFollowsStore.shared
+    private var profileStore = NostrProfileStore.shared
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ThemedPalette private var palette
 

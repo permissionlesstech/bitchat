@@ -418,7 +418,7 @@ final class BridgeService: ObservableObject {
         if let own = locationCell?(), !own.isEmpty {
             return String(own.prefix(Limits.cellPrecision))
         }
-        if let advertised = meshAdvertisedCell?(), GatewayService.isValidGeohash(advertised) {
+        if let advertised = meshAdvertisedCell?(), Geohash.isValidGeohash(advertised) {
             return String(advertised.prefix(Limits.cellPrecision))
         }
         return nil
@@ -893,7 +893,7 @@ final class BridgeService: ObservableObject {
     private func classify(_ event: NostrEvent, cell: String) -> RendezvousKind? {
         guard relayEngine.isFresh(event),
               event.tags.contains(where: { $0.count >= 2 && $0[0] == "r" && $0[1] == cell }),
-              GatewayService.isValidGeohash(cell) else {
+              Geohash.isValidGeohash(cell) else {
             return nil
         }
         switch event.kind {
@@ -940,7 +940,7 @@ final class BridgeService: ObservableObject {
     /// verification — callers dedup/rate-limit first, Schnorr-verify last.
     private func structurallyValidEvent(from carrier: NostrCarrierPacket) -> (event: NostrEvent, kind: RendezvousKind)? {
         guard carrier.eventJSON.count <= NostrCarrierPacket.maxEventJSONBytes,
-              GatewayService.isValidGeohash(carrier.geohash),
+              Geohash.isValidGeohash(carrier.geohash),
               let event = carrier.event(),
               let kind = classify(event, cell: carrier.geohash) else {
             return nil

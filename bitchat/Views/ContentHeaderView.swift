@@ -18,7 +18,7 @@ struct ContentHeaderView: View {
     @Environment(BoardAlertsModel.self) private var boardAlertsModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @ObservedObject private var bridgeService = BridgeService.shared
-    @ObservedObject private var pttPreferences = PTTPreferences.shared
+    private var pttPreferences = PTTPreferences.shared
     @ThemedPalette private var palette
 
     @Binding var showSidebar: Bool

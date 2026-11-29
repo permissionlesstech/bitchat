@@ -107,6 +107,12 @@ final class ChatMediaTransferCoordinator {
     ] = [:]
     var reconnectRetryExpiryTasks: [String: Task<Void, Never>] = [:]
 
+    deinit {
+        for task in reconnectRetryExpiryTasks.values {
+            task.cancel()
+        }
+    }
+
     var retainedReconnectRetryCount: Int {
         reconnectRetryRecords.count
     }
@@ -255,55 +261,9 @@ final class ChatMediaTransferCoordinator {
     #if os(iOS)
     func processThenSendImage(_ image: UIImage?) {
         guard let image else { return }
-        guard context.canSendMediaInCurrentContext else {
-            SecureLogger.info("Image send blocked outside mesh/private context", category: .session)
-            context.addSystemMessage(String(localized: "Images are only available in mesh chats.", comment: "System message when an image send is attempted outside mesh chats"))
-            return
-        }
-        let targetPeer = context.selectedPrivateChatPeer
-        let generation = imagePreparationBarrier.currentGeneration
-        let barrier = imagePreparationBarrier
-        Task.detached(priority: .userInitiated) { [weak self, barrier] in
-            do {
-                let prepared = try await runBlockingMediaPreparation {
-                    try barrier.performIfCurrent(
-                        generation: generation,
-                        operation: {
-                            let processedURL = try ImageUtils.processImage(image)
-                            return try ChatMediaPreparation.prepareProcessedImagePacket(at: processedURL)
-                        }
-                    )
-                }
-                guard let prepared else {
-                    return
-                }
-                await MainActor.run { [weak self, barrier] in
-                    guard let self,
-                          barrier.isCurrent(generation) else {
-                        try? FileManager.default.removeItem(at: prepared.outputURL)
-                        return
-                    }
-                    self.enqueuePreparedImage(prepared, targetPeer: targetPeer)
-                }
-            } catch ChatMediaPreparationError.imageTooLarge(let size) {
-                SecureLogger.warning("Processed image exceeds size limit (\(size) bytes)", category: .session)
-                await MainActor.run { [weak self, barrier] in
-                    guard let self,
-                          barrier.isCurrent(generation) else {
-                        return
-                    }
-                    self.context.addSystemMessage("Image is too large to send.")
-                }
-            } catch {
-                SecureLogger.error("Image processing failed: \(error)", category: .session)
-                await MainActor.run { [weak self, barrier] in
-                    guard let self,
-                          barrier.isCurrent(generation) else {
-                        return
-                    }
-                    self.context.addSystemMessage("Failed to prepare image for sending.")
-                }
-            }
+        prepareAndSendImage(logContext: "Image processing") {
+            let processedURL = try ImageUtils.processImage(image)
+            return try ChatMediaPreparation.prepareProcessedImagePacket(at: processedURL)
         }
     }
     #elseif os(macOS)
@@ -314,6 +274,18 @@ final class ChatMediaTransferCoordinator {
     #endif
 
     func sendImage(from sourceURL: URL, cleanup: (() -> Void)? = nil) {
+        let prepareImagePacket = self.prepareImagePacket
+        prepareAndSendImage(logContext: "Image send preparation", cleanup: cleanup) {
+            try ImageUtils.validateImageSource(at: sourceURL)
+            return try prepareImagePacket(sourceURL)
+        }
+    }
+
+    private func prepareAndSendImage(
+        logContext: String,
+        cleanup: (() -> Void)? = nil,
+        work: @escaping @Sendable () throws -> ChatPreparedImage
+    ) {
         guard context.canSendMediaInCurrentContext else {
             SecureLogger.info("Image send blocked outside mesh/private context", category: .session)
             cleanup?()
@@ -323,7 +295,6 @@ final class ChatMediaTransferCoordinator {
 
         let targetPeer = context.selectedPrivateChatPeer
         let generation = imagePreparationBarrier.currentGeneration
-        let prepareImagePacket = self.prepareImagePacket
         let barrier = imagePreparationBarrier
         Task.detached(priority: .userInitiated) { [weak self, barrier] in
             defer { cleanup?() }
@@ -331,16 +302,10 @@ final class ChatMediaTransferCoordinator {
                 let prepared = try await runBlockingMediaPreparation {
                     try barrier.performIfCurrent(
                         generation: generation,
-                        operation: {
-                            try ImageUtils.validateImageSource(at: sourceURL)
-                            return try prepareImagePacket(sourceURL)
-                        }
+                        operation: work
                     )
                 }
-                guard let prepared else {
-                    return
-                }
-
+                guard let prepared else { return }
                 await MainActor.run { [weak self, barrier] in
                     guard let self,
                           barrier.isCurrent(generation) else {
@@ -352,19 +317,13 @@ final class ChatMediaTransferCoordinator {
             } catch ChatMediaPreparationError.imageTooLarge(let size) {
                 SecureLogger.warning("Processed image exceeds size limit (\(size) bytes)", category: .session)
                 await MainActor.run { [weak self, barrier] in
-                    guard let self,
-                          barrier.isCurrent(generation) else {
-                        return
-                    }
+                    guard let self, barrier.isCurrent(generation) else { return }
                     self.context.addSystemMessage("Image is too large to send.")
                 }
             } catch {
-                SecureLogger.error("Image send preparation failed: \(error)", category: .session)
+                SecureLogger.error("\(logContext) failed: \(error)", category: .session)
                 await MainActor.run { [weak self, barrier] in
-                    guard let self,
-                          barrier.isCurrent(generation) else {
-                        return
-                    }
+                    guard let self, barrier.isCurrent(generation) else { return }
                     self.context.addSystemMessage("Failed to prepare image for sending.")
                 }
             }

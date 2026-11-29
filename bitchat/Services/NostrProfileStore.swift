@@ -16,6 +16,7 @@ import BitFoundation
 import BitLogger
 import Combine
 import Foundation
+import Observation
 #if os(iOS)
 import UIKit
 #endif
@@ -60,8 +61,9 @@ struct NostrProfileStoreDependencies {
     )
 }
 
+@Observable
 @MainActor
-final class NostrProfileStore: ObservableObject {
+final class NostrProfileStore {
     struct OwnPublicProfile: Codable, Equatable, Sendable {
         var isEnabled: Bool = false
         var displayName: String = ""
@@ -90,19 +92,19 @@ final class NostrProfileStore: ObservableObject {
     private static let maxCachedProfiles = 500
     private static let fetchCooldownSeconds: TimeInterval = 10 * 60
 
-    @Published private(set) var ownProfile: OwnPublicProfile = OwnPublicProfile()
-    @Published private(set) var profiles: [String: CachedProfile] = [:]
+    private(set) var ownProfile: OwnPublicProfile = OwnPublicProfile()
+    private(set) var profiles: [String: CachedProfile] = [:]
 
-    private let keychain: KeychainManagerProtocol
-    private let dependencies: NostrProfileStoreDependencies
-    private var fetchOrder: [String] = []
-    private var lastRequestedAt: [String: Date] = [:]
-    private var activeSubscriptionIDs: Set<String> = []
-    private var pendingRetryPubkeys: Set<String> = []
-    private var connectivityRetryTimer: Timer?
-    private var loadUnavailable = false
+    @ObservationIgnored private let keychain: KeychainManagerProtocol
+    @ObservationIgnored private let dependencies: NostrProfileStoreDependencies
+    @ObservationIgnored private var fetchOrder: [String] = []
+    @ObservationIgnored private var lastRequestedAt: [String: Date] = [:]
+    @ObservationIgnored private var activeSubscriptionIDs: Set<String> = []
+    @ObservationIgnored private var pendingRetryPubkeys: Set<String> = []
+    @ObservationIgnored private var connectivityRetryTimer: Timer?
+    @ObservationIgnored private var loadUnavailable = false
     #if os(iOS)
-    private var unlockObserver: NSObjectProtocol?
+    @ObservationIgnored private var unlockObserver: NSObjectProtocol?
     #endif
 
     init(
