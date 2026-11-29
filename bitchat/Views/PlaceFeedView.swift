@@ -25,6 +25,7 @@ struct PlaceFeedView: View {
     let injectedNotesManager: LocationNotesManager?
 
     @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ThemedPalette private var palette
 
@@ -112,9 +113,12 @@ struct PlaceFeedView: View {
             }
         }
         .onAppear {
+            board.pruneExpired()
+            appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [geohash])
             reconcileManager()
         }
-        .onChange(of: geohash) { _ in
+        .onChange(of: geohash) { newGeohash in
+            appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [newGeohash])
             reconcileManager()
         }
         .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
@@ -281,6 +285,7 @@ private struct PlaceFeedContent: View {
     @ObservedObject private var followsStore = NostrFollowsStore.shared
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
+    @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
 
     private var geohash: String { channel.geohash.lowercased() }
 
@@ -297,6 +302,7 @@ private struct PlaceFeedContent: View {
             sort: sort,
             filter: filter,
             query: searchQuery,
+            blockedPubkeys: blockedPubkeys,
             replyCount: { manager.replyCount(forRootID: $0) },
             reactionCount: { manager.totalReactionCount(forNoteID: $0) },
             isVouched: { item in
@@ -393,6 +399,12 @@ private struct PlaceFeedContent: View {
                                 let alias = profileStore.displayName(for: hex, fallbackNickname: item.nostrNote?.nickname)
                                 followsStore.toggleFollow(hex, alias: alias)
                             } : nil,
+                            onBlockAuthor: (!own && authorHex != nil) ? {
+                                guard let hex = authorHex else { return }
+                                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
+                                followsStore.unfollow(hex)
+                                blockedPubkeys.insert(hex.lowercased())
+                            } : nil,
                             onOpenThread: {
                                 if let note = item.nostrNote {
                                     selectedThreadRoot = note
@@ -416,6 +428,12 @@ private struct PlaceFeedContent: View {
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
             manager.refresh()
+        }
+        .onAppear {
+            blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
+            blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ThemedRootBackground())
@@ -836,6 +854,11 @@ private struct PlaceFeedContent: View {
         switch item.source {
         case .board(let post):
             board.deletePost(post)
+            if let bridgedNote = manager.notes.first(where: {
+                manager.isOwnNote($0) && UnifiedNotices.isBridgedCopy(post: post, note: $0)
+            }) {
+                manager.delete(note: bridgedNote)
+            }
         case .nostr(let note):
             manager.delete(note: note)
         }
@@ -875,6 +898,7 @@ struct PlaceFeedPostCard: View {
     var isFollowingAuthor: Bool = false
     var onTapPlace: (() -> Void)? = nil
     var onToggleFollow: (() -> Void)? = nil
+    var onBlockAuthor: (() -> Void)? = nil
     let onOpenThread: () -> Void
     let onToggleReaction: (String) -> Void
     let onDelete: () -> Void
@@ -967,6 +991,26 @@ struct PlaceFeedPostCard: View {
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                }
+
+                if let onBlockAuthor, !isOwn {
+                    Menu {
+                        Button(role: .destructive, action: onBlockAuthor) {
+                            Label(
+                                String(localized: "content.actions.block"),
+                                systemImage: "hand.raised.slash"
+                            )
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(palette.secondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .accessibilityLabel(String(localized: "content.actions.title"))
                 }
 
                 if isOwn {

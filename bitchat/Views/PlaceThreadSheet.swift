@@ -26,9 +26,12 @@ struct PlaceThreadSheet: View {
     @State private var replyDraft = ""
     /// Optional nested reply target inside the thread (nil replies directly to rootNote).
     @State private var replyTarget: LocationNotesManager.Note?
+    @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
 
     private var replies: [LocationNotesManager.Note] {
-        manager.replies(forRootID: rootNote.id)
+        let all = manager.replies(forRootID: rootNote.id)
+        guard !blockedPubkeys.isEmpty else { return all }
+        return all.filter { !blockedPubkeys.contains($0.pubkey.lowercased()) }
     }
 
     private var maxDraftLines: Int {
@@ -67,6 +70,13 @@ struct PlaceThreadSheet: View {
                         isOwn: manager.isOwnNote(rootNote),
                         replyCount: replies.count,
                         reactions: manager.reactions(forNoteID: rootNote.id),
+                        onBlockAuthor: manager.isOwnNote(rootNote) ? nil : {
+                            let hex = rootNote.pubkey
+                            LocalWebOfTrustService.shared.blockNostrAuthor(hex)
+                            NostrFollowsStore.shared.unfollow(hex)
+                            blockedPubkeys.insert(hex.lowercased())
+                            dismiss()
+                        },
                         onOpenThread: { replyTarget = nil },
                         onToggleReaction: { emoji in
                             manager.toggleReaction(emoji: emoji, on: rootNote)
@@ -104,6 +114,12 @@ struct PlaceThreadSheet: View {
             composer
         }
         .themedSurface()
+        .onAppear {
+            blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
+            blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
+        }
         #if os(macOS)
         .frame(minWidth: 420, idealWidth: 460, minHeight: 560, idealHeight: 660)
         #endif
@@ -166,6 +182,29 @@ struct PlaceThreadSheet: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(String(localized: "board.action.delete", defaultValue: "delete", comment: "Delete own reply"))
+                    } else {
+                        Menu {
+                            Button(role: .destructive) {
+                                let hex = reply.pubkey
+                                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
+                                NostrFollowsStore.shared.unfollow(hex)
+                                blockedPubkeys.insert(hex.lowercased())
+                            } label: {
+                                Label(
+                                    String(localized: "content.actions.block"),
+                                    systemImage: "hand.raised.slash"
+                                )
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(palette.secondary)
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .accessibilityLabel(String(localized: "content.actions.title"))
                     }
                 }
 

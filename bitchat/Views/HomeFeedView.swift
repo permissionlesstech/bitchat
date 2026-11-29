@@ -34,6 +34,7 @@ struct HomeFeedView: View {
     @State private var draft = ""
     @State private var selectedThread: ThreadSelection?
     @State private var bottomComposerHeight: CGFloat = 0
+    @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
 
     private struct ThreadSelection: Identifiable {
         let note: LocationNotesManager.Note
@@ -62,7 +63,9 @@ struct HomeFeedView: View {
     }
 
     private var visibleItems: [HomeFeedItem] {
-        feedManager.filteredItems(scope: scope, sort: sort, filter: filter)
+        let items = feedManager.filteredItems(scope: scope, sort: sort, filter: filter)
+        guard !blockedPubkeys.isEmpty else { return items }
+        return items.filter { !blockedPubkeys.contains($0.note.pubkey.lowercased()) }
     }
 
     private var hasAnySources: Bool {
@@ -86,10 +89,14 @@ struct HomeFeedView: View {
     var body: some View {
         contentLayout
             .onAppear {
+                blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
                 feedManager.activate(
                     bookmarks: locationChannelsModel.bookmarks,
                     followedPubkeys: followsStore.allFollowedPubkeys
                 )
+            }
+            .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
+                blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
             }
             .onChange(of: locationChannelsModel.bookmarks) { bookmarks in
                 feedManager.updateSources(
@@ -220,6 +227,11 @@ struct HomeFeedView: View {
                                     fallbackNickname: item.note.nickname
                                 )
                                 followsStore.toggleFollow(authorHex, alias: alias)
+                            },
+                            onBlockAuthor: isOwn ? nil : {
+                                LocalWebOfTrustService.shared.blockNostrAuthor(authorHex)
+                                followsStore.unfollow(authorHex)
+                                blockedPubkeys.insert(authorHex.lowercased())
                             },
                             onOpenThread: {
                                 if let gh = item.savedPlaceGeohash,

@@ -83,4 +83,12 @@ final class LocalWebOfTrustService {
     func isTrustedAuthor(_ nostrPubkeyHex: String) -> Bool {
         trust(forNostrPubkey: nostrPubkeyHex).isTrusted
     }
+
+    func blockedNostrPubkeys() -> Set<String> {
+        identityManager?.getBlockedNostrPubkeys() ?? []
+    }
+
+    func blockNostrAuthor(_ nostrPubkeyHex: String) {
+        identityManager?.setNostrBlocked(nostrPubkeyHex, isBlocked: true)
+    }
 }
