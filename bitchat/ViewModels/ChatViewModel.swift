@@ -348,7 +348,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     var nostrRelayManager: NostrRelayManager?
     var geohashNostrTransportStorage: NostrTransport?
-    private let userDefaults = UserDefaults.standard
+    let userDefaults: UserDefaults
     let keychain: KeychainManagerProtocol
     private let panicRecoveryOperations: PanicRecoveryOperations
     private let panicNetworkLifecycle: PanicNetworkLifecycle
@@ -1206,6 +1206,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
         locationManager: LocationChannelManager = .shared,
+        userDefaults: UserDefaults = .standard,
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
@@ -1225,6 +1226,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         )
 
         self.keychain = keychain
+        self.userDefaults = userDefaults
         self.panicRecoveryOperations = panicRecoveryOperations
             ?? .ephemeral(wipeMedia: panicMediaWipe ?? {})
         self.panicNetworkLifecycle = panicNetworkLifecycle
