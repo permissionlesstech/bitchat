@@ -56,12 +56,12 @@ struct GroupStoreTests {
         let group = try #require(store.createGroup(named: "big", creator: creator))
 
         // Filling to the cap works…
-        let fifteen = (1...15).map { makeMember(seed: UInt8($0)) }
-        #expect(store.updateRoster(groupID: group.groupID, members: [creator] + fifteen) != nil)
+        let others = (1..<BitchatGroup.maxMembers).map { makeMember(seed: UInt8($0)) }
+        #expect(store.updateRoster(groupID: group.groupID, members: [creator] + others) != nil)
         #expect(store.group(withID: group.groupID)?.members.count == BitchatGroup.maxMembers)
 
         // …one more is rejected.
-        let overflow = [creator] + fifteen + [makeMember(seed: 0x99)]
+        let overflow = [creator] + others + [makeMember(seed: 0x99)]
         #expect(store.updateRoster(groupID: group.groupID, members: overflow) == nil)
         #expect(store.group(withID: group.groupID)?.members.count == BitchatGroup.maxMembers)
 

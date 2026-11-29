@@ -411,7 +411,7 @@ final class GeohashSubscriptionManager {
 
         let filter = NostrFilter.giftWrapsFor(
             pubkey: currentIdentity.publicKeyHex,
-            since: Date().addingTimeInterval(-TransportConfig.nostrDMSubscribeLookbackSeconds)
+            since: Date().addingTimeInterval(-TransportConfig.nostrNIP59SubscribeLookbackSeconds)
         )
 
         context.nostrRelayManager?.subscribe(filter: filter, id: "chat-messages") { [weak self] event in

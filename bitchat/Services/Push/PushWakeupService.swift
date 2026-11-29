@@ -1,0 +1,649 @@
+//
+// PushWakeupService.swift
+// bitchat
+//
+// Privacy-preserving, zero-knowledge background push wake-ups for Everyday Mode:
+// - Strictly opt-in and hard-disabled in Stealth Mode (entering Stealth Mode or
+//   triggering a panic wipe immediately unregisters and deletes all push tokens).
+// - Stores APNs device tokens only in the Keychain (primary service, covered by
+//   `deleteAllKeychainData()`).
+// - Registers with a user-configured / self-hostable push relay gateway over
+//   Tor-routed `TorURLSession`, sending only the APNs token, platform, and a
+//   daily-rotating blinded wake tag (or kind-1059 recipient pubkey filter) —
+//   never private keys, contacts, or message plaintext.
+// - Handles silent APNs pushes (`content-available: 1`) and `BGAppRefreshTask`
+//   by briefly waking Nostr DM relays, decrypting incoming envelopes locally,
+//   posting redacted/configured local notifications, flushing encrypted history,
+//   and returning to dormancy.
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import BitLogger
+import Combine
+import CryptoKit
+import Foundation
+import Security
+import Tor
+#if os(iOS)
+import UIKit
+#endif
+
+enum PushWakeupRegistrationState: Equatable, Sendable {
+    case disabled
+    case awaitingToken
+    case registering
+    case registered(gatewayHost: String, updatedAt: Date)
+    case failed(String)
+}
+
+enum PushWakeupFetchOutcome: Equatable, Sendable {
+    case newData
+    case noData
+    case failed
+}
+
+enum PushWakeupSettings {
+    static let enabledKey = "bitchat.pushWakeup.enabled"
+    static let gatewayURLKey = "bitchat.pushWakeup.gatewayURL"
+    static let defaultGatewayURL = "https://bitchat-push.fly.dev"
+    static let bgRefreshTaskIdentifier = "chat.bitchat.refresh"
+
+    static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        guard PrivacyModeSettings.currentMode(in: defaults) != .stealth else { return false }
+        return defaults.bool(forKey: enabledKey)
+    }
+
+    static func setEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled && PrivacyModeSettings.currentMode(in: defaults) != .stealth, forKey: enabledKey)
+    }
+
+    static func gatewayURL(in defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: gatewayURLKey) ?? ""
+    }
+
+    /// Returns the user's configured gateway URL, or BitChat's default zero-knowledge
+    /// push gateway (`https://bitchat-push.fly.dev`) when none has been saved yet.
+    static func effectiveGatewayURL(in defaults: UserDefaults = .standard) -> String {
+        let saved = gatewayURL(in: defaults).trimmingCharacters(in: .whitespacesAndNewlines)
+        return saved.isEmpty ? defaultGatewayURL : saved
+    }
+
+    static func setGatewayURL(_ url: String, in defaults: UserDefaults = .standard) {
+        defaults.set(url.trimmingCharacters(in: .whitespacesAndNewlines), forKey: gatewayURLKey)
+    }
+
+    static func reset(in defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: enabledKey)
+        defaults.removeObject(forKey: gatewayURLKey)
+    }
+}
+
+/// Bridges minimal decryption material and display preferences between the main app
+/// and `bitchatNotificationServiceExtension` via the shared App Group and shared
+/// Keychain access group (`$(AppIdentifierPrefix)chat.bitchat.push`).
+///
+/// Only populated when opt-in push wake-ups are enabled in Everyday Mode, and wiped
+/// immediately when push is disabled, Stealth Mode activates, or Panic Wipe runs.
+enum PushNotificationExtensionBridge {
+    static let appGroupSuiteName = "group.\(BitchatApp.bundleID)"
+    static let keychainService = "\(BitchatApp.bundleID).pushExt"
+    static let keychainAccount = "nostrPrivateKey"
+    static let keychainAccessGroupSuffix = "\(BitchatApp.bundleID).push"
+
+    static let hidePreviewsKey = "pushExt.hideMessagePreviews"
+    static let peerNamesKey = "pushExt.peerNames"
+    static let peerIDsKey = "pushExt.peerIDs"
+    static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
+    static let maxDeliveredEventIDs = 64
+
+    private static var sharedDefaults: UserDefaults? {
+        #if DEBUG
+        if TestEnvironment.isRunningTests { return nil }
+        #endif
+        return UserDefaults(suiteName: appGroupSuiteName)
+    }
+
+    private static var resolvedKeychainAccessGroup: String? {
+        #if os(iOS)
+        // Use Team ID prefix when available (matches $(AppIdentifierPrefix)chat.bitchat.push).
+        if let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String, !prefix.isEmpty {
+            return "\(prefix)\(keychainAccessGroupSuffix)"
+        }
+        return nil
+        #else
+        return nil
+        #endif
+    }
+
+    static func sync(
+        nostrPrivateKey: Data,
+        hideMessagePreviews: Bool = NotificationPrivacySettings.hideMessagePreviews,
+        peerNames: [String: String]? = nil,
+        peerIDs: [String: String]? = nil
+    ) {
+        #if DEBUG
+        if TestEnvironment.isRunningTests { return }
+        #endif
+        savePrivateKeyToSharedKeychain(nostrPrivateKey)
+        guard let defaults = sharedDefaults else { return }
+        defaults.set(hideMessagePreviews, forKey: hidePreviewsKey)
+        if let peerNames {
+            defaults.set(peerNames, forKey: peerNamesKey)
+        }
+        if let peerIDs {
+            defaults.set(peerIDs, forKey: peerIDsKey)
+        }
+    }
+
+    static func syncHideMessagePreviews(_ hide: Bool) {
+        sharedDefaults?.set(hide, forKey: hidePreviewsKey)
+    }
+
+    static func clearAll() {
+        #if DEBUG
+        if TestEnvironment.isRunningTests { return }
+        #endif
+        deletePrivateKeyFromSharedKeychain()
+        guard let defaults = sharedDefaults else { return }
+        defaults.removeObject(forKey: hidePreviewsKey)
+        defaults.removeObject(forKey: peerNamesKey)
+        defaults.removeObject(forKey: peerIDsKey)
+        defaults.removeObject(forKey: deliveredEventIDsKey)
+    }
+
+    /// Returns `true` (and consumes the marker) if `bitchatNotificationServiceExtension`
+    /// already decrypted and displayed a notification for this gift-wrap event ID.
+    static func consumeDeliveredEventID(_ eventID: String, in defaults: UserDefaults? = nil) -> Bool {
+        guard !eventID.isEmpty, let store = defaults ?? sharedDefaults else { return false }
+        var ids = store.stringArray(forKey: deliveredEventIDsKey) ?? []
+        guard let idx = ids.firstIndex(of: eventID) else { return false }
+        ids.remove(at: idx)
+        store.set(ids, forKey: deliveredEventIDsKey)
+        return true
+    }
+
+    private static func savePrivateKeyToSharedKeychain(_ keyData: Data) {
+        guard keyData.count == 32 else { return }
+        #if os(iOS)
+        var matchQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount
+        ]
+        if let group = resolvedKeychainAccessGroup {
+            matchQuery[kSecAttrAccessGroup as String] = group
+        }
+        let attrs: [String: Any] = [
+            kSecValueData as String: keyData,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        var status = SecItemUpdate(matchQuery as CFDictionary, attrs as CFDictionary)
+        if status == errSecItemNotFound {
+            var addQuery = matchQuery
+            addQuery[kSecValueData as String] = keyData
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(addQuery as CFDictionary, nil)
+        }
+        // If explicit access group returned -34018 on an unsigned/simulator build, retry without access group.
+        if status == errSecMissingEntitlement, matchQuery[kSecAttrAccessGroup as String] != nil {
+            SecureLogger.warning("PushExtBridge: shared Keychain access group returned -34018, retrying default group", category: .session)
+            matchQuery.removeValue(forKey: kSecAttrAccessGroup as String)
+            status = SecItemUpdate(matchQuery as CFDictionary, attrs as CFDictionary)
+            if status == errSecItemNotFound {
+                var addQuery = matchQuery
+                addQuery[kSecValueData as String] = keyData
+                addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                status = SecItemAdd(addQuery as CFDictionary, nil)
+            }
+        }
+        SecureLogger.info("PushExtBridge: synced Nostr key to shared Keychain (status=\(status), group=\(resolvedKeychainAccessGroup ?? "default"))", category: .session)
+        #endif
+    }
+
+    private static func deletePrivateKeyFromSharedKeychain() {
+        #if os(iOS)
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount
+        ]
+        if let group = resolvedKeychainAccessGroup {
+            query[kSecAttrAccessGroup as String] = group
+            _ = SecItemDelete(query as CFDictionary)
+            query.removeValue(forKey: kSecAttrAccessGroup as String)
+        }
+        _ = SecItemDelete(query as CFDictionary)
+        #endif
+    }
+}
+
+@MainActor
+final class PushWakeupService: ObservableObject {
+    static let shared = PushWakeupService()
+
+    private static let apnsTokenKeychainAccount = "apnsDeviceToken"
+    nonisolated private static let maxResponseBytes = 32 * 1024
+
+    struct Dependencies: Sendable {
+        var isNetworkActivationAllowed: @Sendable () async -> Bool
+        var isTorEnabled: @Sendable () -> Bool
+        var awaitTorReady: @Sendable () async -> Bool
+        var isStealthMode: @Sendable () -> Bool
+        var performRequest: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+        var currentNostrIdentity: @Sendable () -> NostrIdentity?
+        var requestSystemPushRegistration: @MainActor @Sendable () -> Void
+        var now: @Sendable () -> Date
+
+        static let live = Dependencies(
+            isNetworkActivationAllowed: {
+                await MainActor.run { NetworkActivationService.shared.activationAllowed }
+            },
+            isTorEnabled: {
+                NetworkActivationService.persistedTorPreference()
+            },
+            awaitTorReady: {
+                await TorManager.shared.awaitReady()
+            },
+            isStealthMode: {
+                PrivacyModeSettings.mode == .stealth
+            },
+            performRequest: { request in
+                let session = TorURLSession.shared.session
+                let (bytes, response) = try await session.bytes(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    throw URLError(.badServerResponse)
+                }
+                var data = Data()
+                for try await byte in bytes {
+                    data.append(byte)
+                    if data.count > PushWakeupService.maxResponseBytes {
+                        throw URLError(.dataLengthExceedsMaximum)
+                    }
+                }
+                return (data, http)
+            },
+            currentNostrIdentity: {
+                try? NostrIdentityBridge.shared.getCurrentNostrIdentity()
+            },
+            requestSystemPushRegistration: {
+                #if os(iOS)
+                UIApplication.shared.registerForRemoteNotifications()
+                #endif
+            },
+            now: { Date() }
+        )
+    }
+
+    @Published private(set) var state: PushWakeupRegistrationState = .disabled
+    @Published private(set) var hasDeviceToken: Bool = false
+    @Published private(set) var lastWakeupAt: Date?
+
+    private let keychain: KeychainManagerProtocol
+    private let defaults: UserDefaults
+    private let dependencies: Dependencies
+    private var wipeGeneration: UInt64 = 0
+
+    init(
+        keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
+        defaults: UserDefaults = .standard,
+        dependencies: Dependencies = .live
+    ) {
+        self.keychain = keychain
+        self.defaults = defaults
+        self.dependencies = dependencies
+        self.hasDeviceToken = loadStoredDeviceTokenHex() != nil
+        if !PushWakeupSettings.isEnabled(in: defaults) {
+            self.state = .disabled
+        } else {
+            syncExtensionBridgeIfAvailable()
+            if !hasDeviceToken {
+                self.state = .awaitingToken
+            }
+        }
+    }
+
+    // MARK: - Blinded Rotating Wake Tag
+
+    /// Computes a daily-rotating blinded tag from the user's Nostr private key:
+    /// `HMAC-SHA256(key: nostrPrivateKey, data: "bitchat-push-wake-v1:" || utcDay)`.
+    /// Unlinkable across UTC days and unforgeable without the private key.
+    nonisolated static func blindedWakeTag(
+        nostrPrivateKey: Data,
+        date: Date = Date()
+    ) -> String {
+        let dayBucket = Int(floor(date.timeIntervalSince1970 / 86_400))
+        let msg = Data("bitchat-push-wake-v1:\(dayBucket)".utf8)
+        let mac = HMAC<SHA256>.authenticationCode(for: msg, using: SymmetricKey(data: nostrPrivateKey))
+        return Data(mac).hexEncodedString()
+    }
+
+    /// Creates a NIP-98 HTTP auth header (`Nostr <base64(signed kind 27235 event)>`)
+    /// proving ownership of the Nostr pubkey registering with the push gateway.
+    nonisolated static func makeNIP98AuthHeader(
+        url: URL,
+        method: String,
+        identity: NostrIdentity,
+        now: Date = Date()
+    ) throws -> String {
+        let tags: [[String]] = [
+            ["u", url.absoluteString],
+            ["method", method.uppercased()]
+        ]
+        let event = NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: now,
+            kind: .httpAuth,
+            tags: tags,
+            content: ""
+        )
+        let signed = try event.sign(with: identity.schnorrSigningKey())
+        let json = try signed.jsonString()
+        return "Nostr " + Data(json.utf8).base64EncodedString()
+    }
+
+    // MARK: - APNs Token Lifecycle
+
+    func updateDeviceToken(_ tokenData: Data) {
+        guard !dependencies.isStealthMode() else { return }
+        let hex = tokenData.hexEncodedString()
+        guard !hex.isEmpty else { return }
+        if keychain.saveIdentityKey(Data(hex.utf8), forKey: Self.apnsTokenKeychainAccount) {
+            hasDeviceToken = true
+            if PushWakeupSettings.isEnabled(in: defaults) {
+                Task { await syncRegistrationWithGateway() }
+            }
+        }
+    }
+
+    func handleRegistrationFailure(_ error: Error) {
+        state = .failed(error.localizedDescription)
+    }
+
+    func configure(enabled: Bool, gatewayURL: String) async {
+        let trimmed = gatewayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedURL = trimmed.isEmpty ? PushWakeupSettings.defaultGatewayURL : trimmed
+        PushWakeupSettings.setGatewayURL(resolvedURL, in: defaults)
+        if !enabled || dependencies.isStealthMode() {
+            PushWakeupSettings.setEnabled(false, in: defaults)
+            PushNotificationExtensionBridge.clearAll()
+            await unregisterFromGateway()
+            state = .disabled
+            return
+        }
+        PushWakeupSettings.setEnabled(true, in: defaults)
+        syncExtensionBridgeIfAvailable()
+        if loadStoredDeviceTokenHex() == nil {
+            state = .awaitingToken
+            dependencies.requestSystemPushRegistration()
+        } else {
+            await syncRegistrationWithGateway()
+        }
+    }
+
+    func handleStealthModeActivated() async {
+        PushWakeupSettings.setEnabled(false, in: defaults)
+        PushNotificationExtensionBridge.clearAll()
+        await unregisterFromGateway()
+        _ = keychain.deleteIdentityKey(forKey: Self.apnsTokenKeychainAccount)
+        hasDeviceToken = false
+        state = .disabled
+    }
+
+    func resetForPanic() {
+        wipeGeneration &+= 1
+        PushWakeupSettings.reset(in: defaults)
+        PushNotificationExtensionBridge.clearAll()
+        _ = keychain.deleteIdentityKey(forKey: Self.apnsTokenKeychainAccount)
+        hasDeviceToken = false
+        lastWakeupAt = nil
+        state = .disabled
+    }
+
+    /// Mirrors the current Nostr private key and display-name map to the shared
+    /// Keychain / App Group so `bitchatNotificationServiceExtension` can decrypt
+    /// incoming NIP-17 push payloads locally on-device.
+    func syncExtensionBridgeIfAvailable() {
+        guard !dependencies.isStealthMode(),
+              PushWakeupSettings.isEnabled(in: defaults),
+              let identity = dependencies.currentNostrIdentity() else {
+            return
+        }
+        var names: [String: String] = [:]
+        var peerIDs: [String: String] = [:]
+        for fav in FavoritesPersistenceService.shared.favorites.values {
+            guard let rawNostr = fav.peerNostrPublicKey, !rawNostr.isEmpty else { continue }
+            let hex: String?
+            if rawNostr.hasPrefix("npub1"),
+               let (hrp, data) = try? Bech32.decode(rawNostr),
+               hrp == "npub", data.count == 32 {
+                hex = data.hexEncodedString().lowercased()
+            } else if rawNostr.count == 64 {
+                hex = rawNostr.lowercased()
+            } else {
+                hex = nil
+            }
+            if let hex {
+                if !fav.peerNickname.isEmpty {
+                    names[hex] = fav.peerNickname
+                }
+                peerIDs[hex] = PeerID(hexData: fav.peerNoisePublicKey).id
+            }
+        }
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: identity.privateKey,
+            hideMessagePreviews: NotificationPrivacySettings.hideMessagePreviews,
+            peerNames: names,
+            peerIDs: peerIDs
+        )
+    }
+
+    // MARK: - Gateway Registration (Over Tor)
+
+    static func normalizedGatewayURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return PushWakeupSettings.defaultGatewayURL }
+        if trimmed.contains("://") {
+            return trimmed
+        }
+        return "https://\(trimmed)"
+    }
+
+    func syncRegistrationWithGateway() async {
+        let gen = wipeGeneration
+        guard !dependencies.isStealthMode(),
+              PushWakeupSettings.isEnabled(in: defaults) else {
+            state = .disabled
+            return
+        }
+        guard let tokenHex = loadStoredDeviceTokenHex() else {
+            SecureLogger.info("PushWakeup: awaiting APNs device token from iOS", category: .session)
+            state = .awaitingToken
+            dependencies.requestSystemPushRegistration()
+            return
+        }
+        let rawGateway = Self.normalizedGatewayURL(PushWakeupSettings.effectiveGatewayURL(in: defaults))
+        let torEnabled = dependencies.isTorEnabled()
+        guard let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: torEnabled) else {
+            SecureLogger.warning("PushWakeup: invalid gateway URL", category: .session)
+            state = .failed("Configure a valid HTTPS push gateway URL.")
+            return
+        }
+        guard await dependencies.isNetworkActivationAllowed() else {
+            SecureLogger.warning("PushWakeup: network activation is disabled", category: .session)
+            state = .failed("Network activation is disabled.")
+            return
+        }
+        if torEnabled {
+            let ready = await dependencies.awaitTorReady()
+            guard ready else {
+                SecureLogger.warning("PushWakeup: Tor not ready for push registration", category: .session)
+                state = .failed("Waiting for Tor to connect.")
+                return
+            }
+        }
+        guard wipeGeneration == gen,
+              let identity = dependencies.currentNostrIdentity() else {
+            SecureLogger.warning("PushWakeup: missing Nostr identity", category: .session)
+            state = .failed("Nostr identity unavailable.")
+            return
+        }
+
+        syncExtensionBridgeIfAvailable()
+        state = .registering
+        let endpointString = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/register"
+        guard let endpointURL = URL(string: endpointString) else {
+            state = .failed("Invalid push gateway endpoint.")
+            return
+        }
+
+        let currentTime = dependencies.now()
+        let wakeTag = Self.blindedWakeTag(nostrPrivateKey: identity.privateKey, date: currentTime)
+
+        struct RegisterBody: Encodable {
+            let platform: String
+            let token: String
+            let pubkey: String
+            let wake_tag: String
+            let bundle_id: String
+            let sandbox: Bool
+            let silent_only: Bool
+        }
+
+        #if DEBUG
+        let isSandbox = true
+        #else
+        let isSandbox = false
+        #endif
+
+        let hostLabel = baseURL.host ?? rawGateway
+        SecureLogger.info("PushWakeup: registering with \(hostLabel) (tor=\(torEnabled), sandbox=\(isSandbox))", category: .session)
+
+        let maxAttempts = torEnabled ? 3 : 1
+        var lastErrorDescription = "Registration failed."
+
+        for attempt in 1...maxAttempts {
+            do {
+                let attemptTime = dependencies.now()
+                var request = URLRequest(url: endpointURL)
+                request.httpMethod = "POST"
+                request.timeoutInterval = 20
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                let auth = try Self.makeNIP98AuthHeader(url: endpointURL, method: "POST", identity: identity, now: attemptTime)
+                request.setValue(auth, forHTTPHeaderField: "Authorization")
+                request.httpBody = try JSONEncoder().encode(RegisterBody(
+                    platform: DeviceLinkingService.currentPlatformName.lowercased(),
+                    token: tokenHex,
+                    pubkey: identity.publicKeyHex,
+                    wake_tag: wakeTag,
+                    bundle_id: BitchatApp.bundleID,
+                    sandbox: isSandbox,
+                    silent_only: false
+                ))
+
+                let (respData, response) = try await dependencies.performRequest(request)
+                guard wipeGeneration == gen else { return }
+                if (200..<300).contains(response.statusCode) {
+                    SecureLogger.info("PushWakeup: registered on \(hostLabel)", category: .session)
+                    state = .registered(gatewayHost: hostLabel, updatedAt: attemptTime)
+                    return
+                } else {
+                    let detail = String(data: respData, encoding: .utf8) ?? ""
+                    SecureLogger.warning("PushWakeup: gateway HTTP \(response.statusCode) \(detail)", category: .session)
+                    state = .failed("Gateway returned HTTP \(response.statusCode)")
+                    return
+                }
+            } catch {
+                guard wipeGeneration == gen else { return }
+                lastErrorDescription = error.localizedDescription
+                SecureLogger.warning("PushWakeup: registration attempt \(attempt)/\(maxAttempts) failed: \(lastErrorDescription)", category: .session)
+                if attempt < maxAttempts {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                }
+            }
+        }
+        state = .failed(lastErrorDescription)
+    }
+
+    func unregisterFromGateway() async {
+        guard let tokenHex = loadStoredDeviceTokenHex(),
+              let identity = dependencies.currentNostrIdentity() else {
+            return
+        }
+        let rawGateway = PushWakeupSettings.gatewayURL(in: defaults)
+        let torEnabled = dependencies.isTorEnabled()
+        guard let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: torEnabled),
+              await dependencies.isNetworkActivationAllowed() else {
+            return
+        }
+        if torEnabled {
+            guard await dependencies.awaitTorReady() else { return }
+        }
+        let endpointString = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/unregister"
+        guard let endpointURL = URL(string: endpointString) else { return }
+
+        struct UnregisterBody: Encodable {
+            let token: String
+            let pubkey: String
+        }
+        var request = URLRequest(url: endpointURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let auth = try? Self.makeNIP98AuthHeader(url: endpointURL, method: "POST", identity: identity, now: dependencies.now()) {
+            request.setValue(auth, forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try? JSONEncoder().encode(UnregisterBody(token: tokenHex, pubkey: identity.publicKeyHex))
+        _ = try? await dependencies.performRequest(request)
+    }
+
+    // MARK: - Background Silent Push & BGAppRefresh Fetch Orchestration
+
+    /// Runs a bounded background sync pass (triggered by a silent APNs wakeup or
+    /// `BGAppRefreshTask`): wakes relays, allows inbound kind-1059 DMs to decrypt
+    /// and post local notifications, flushes history, and disconnects cleanly.
+    func performBackgroundWakeFetch(
+        budgetSeconds: TimeInterval = 18.0,
+        fetchAction: @escaping @MainActor () async -> Int
+    ) async -> PushWakeupFetchOutcome {
+        let gen = wipeGeneration
+        guard !dependencies.isStealthMode(),
+              PushWakeupSettings.isEnabled(in: defaults),
+              await dependencies.isNetworkActivationAllowed() else {
+            return .noData
+        }
+        if dependencies.isTorEnabled() {
+            let ready = await dependencies.awaitTorReady()
+            guard ready else { return .failed }
+        }
+        guard wipeGeneration == gen else { return .noData }
+
+        let receivedCount = await withTaskGroup(of: Int?.self) { group in
+            group.addTask { @MainActor in
+                await fetchAction()
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(1.0, budgetSeconds) * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? 0
+        }
+
+        guard wipeGeneration == gen else { return .noData }
+        lastWakeupAt = dependencies.now()
+        return receivedCount > 0 ? .newData : .noData
+    }
+
+    private func loadStoredDeviceTokenHex() -> String? {
+        guard let data = keychain.getIdentityKey(forKey: Self.apnsTokenKeychainAccount),
+              let hex = String(data: data, encoding: .utf8),
+              !hex.isEmpty else {
+            return nil
+        }
+        return hex
+    }
+}

@@ -1,0 +1,230 @@
+//
+// CashuWalletTests.swift
+// bitchatTests
+//
+// Tests for NUT-00 BDHKE, NUT-12 offline DLEQ, V3/V4 token encoding/decoding,
+// offline-first receive/send, online NUT-03 swap/split, reclaim, and panic wipe.
+//
+
+import BitSecp256k1
+import Foundation
+import Testing
+@testable import bitchat
+
+/// Deterministic in-memory Cashu mint for unit-testing full BDHKE / NUT-03 / NUT-07 flows without network.
+private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable {
+    let keysetID = "00ad268c4d1f5826"
+    let unit = "sat"
+    var isOffline = false
+    private let lock = NSLock()
+    private var privKeysByAmount: [Int: Data] = [:]
+    private var pubKeysByAmount: [Int: String] = [:]
+    private var spentSecrets: Set<String> = []
+
+    init(amounts: [Int] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]) throws {
+        for amount in amounts {
+            let key = try BitSecp256k1.SchnorrPrivateKey()
+            let pub = try BitSecp256k1.publicKeyFromPrivateKey(key.dataRepresentation)
+            privKeysByAmount[amount] = key.dataRepresentation
+            pubKeysByAmount[amount] = pub.hexEncodedString()
+        }
+    }
+
+    func publicKeyData(for amount: Int) throws -> Data {
+        let hex = try #require(pubKeysByAmount[amount])
+        return try #require(Data(hexString: hex))
+    }
+
+    func keysetPublicKeys() -> [Int: String] {
+        pubKeysByAmount
+    }
+
+    func mintProof(amount: Int, secret: String = UUID().uuidString, withDLEQ: Bool = true) throws -> CashuProof {
+        let mintPriv = try #require(privKeysByAmount[amount])
+        let mintPub = try BitSecp256k1.publicKeyFromPrivateKey(mintPriv)
+        let draft = try CashuProtocol.blindMessage(amount: amount, keysetID: keysetID, secret: secret)
+        let bPrime = try #require(Data(hexString: draft.message.B_))
+        let cPrime = try CashuProtocol.signBlindedMessage(B_: bPrime, mintPrivateKey: mintPriv)
+        let cPoint = try CashuProtocol.unblindSignature(C_: cPrime, blindingFactor: draft.blindingFactor, mintPublicKey: mintPub)
+        let dleq = withDLEQ
+            ? try CashuProtocol.createDLEQProof(B_: bPrime, C_: cPrime, mintPrivateKey: mintPriv, blindingFactor: draft.blindingFactor)
+            : nil
+        return CashuProof(id: keysetID, amount: amount, secret: secret, C: cPoint.hexEncodedString(), dleq: dleq)
+    }
+
+    func markSpent(secret: String) {
+        lock.withLock { _ = spentSecrets.insert(secret) }
+    }
+
+    func fetchKeysets(mintURL _: String) async throws -> [CashuKeysetInfo] {
+        if isOffline { throw CashuMintError.torUnavailable }
+        return [CashuKeysetInfo(id: keysetID, unit: unit, active: true)]
+    }
+
+    func fetchKeys(mintURL _: String, keysetID _: String) async throws -> [Int: String] {
+        if isOffline { throw CashuMintError.torUnavailable }
+        return pubKeysByAmount
+    }
+
+    func swap(mintURL _: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature] {
+        if isOffline { throw CashuMintError.torUnavailable }
+        let inputTotal = inputs.reduce(0) { $0 + $1.amount }
+        let outputTotal = outputs.reduce(0) { $0 + $1.amount }
+        guard inputTotal == outputTotal else {
+            throw CashuMintError.mintRejected("Inputs do not equal outputs")
+        }
+        try lock.withLock {
+            for input in inputs {
+                if spentSecrets.contains(input.secret) {
+                    throw CashuMintError.mintRejected("Token already spent")
+                }
+                let priv = try #require(privKeysByAmount[input.amount])
+                let cData = try #require(Data(hexString: input.C))
+                guard try CashuProtocol.verifyProofWithMintKey(secret: input.secret, C: cData, mintPrivateKey: priv) else {
+                    throw CashuMintError.mintRejected("Invalid proof signature")
+                }
+            }
+            for input in inputs {
+                spentSecrets.insert(input.secret)
+            }
+        }
+        return try outputs.map { out in
+            let priv = try #require(privKeysByAmount[out.amount])
+            let bPrime = try #require(Data(hexString: out.B_))
+            let cPrime = try CashuProtocol.signBlindedMessage(B_: bPrime, mintPrivateKey: priv)
+            let dleq = try CashuProtocol.createDLEQProof(B_: bPrime, C_: cPrime, mintPrivateKey: priv)
+            return CashuBlindSignature(amount: out.amount, id: keysetID, C_: cPrime.hexEncodedString(), dleq: dleq)
+        }
+    }
+
+    func checkStates(mintURL _: String, ys: [String]) async throws -> [String: CashuProofState] {
+        if isOffline { throw CashuMintError.torUnavailable }
+        let spent = lock.withLock { spentSecrets }
+        var spentYs = Set<String>()
+        for secret in spent {
+            if let y = try? CashuProtocol.secretPointY(for: secret) {
+                spentYs.insert(y.hexEncodedString())
+            }
+        }
+        var result: [String: CashuProofState] = [:]
+        for y in ys {
+            result[y.lowercased()] = spentYs.contains(y.lowercased()) ? .spent : .unspent
+        }
+        return result
+    }
+}
+
+struct CashuWalletTests {
+
+    @Test func bdhkeAndOfflineDLEQVerification() throws {
+        let mint = try MockCashuMint()
+        let proof = try mint.mintProof(amount: 64, withDLEQ: true)
+        let mintPub = try mint.publicKeyData(for: 64)
+
+        #expect(CashuProtocol.verifyDLEQ(proof: proof, mintPublicKey: mintPub))
+
+        // Wrong denomination pubkey must fail offline DLEQ verification
+        let wrongPub = try mint.publicKeyData(for: 32)
+        #expect(!CashuProtocol.verifyDLEQ(proof: proof, mintPublicKey: wrongPub))
+    }
+
+    @Test func v4AndV3TokenEncodeDecodeRoundTrip() throws {
+        let mint = try MockCashuMint()
+        let p1 = try mint.mintProof(amount: 16, withDLEQ: true)
+        let p2 = try mint.mintProof(amount: 32, withDLEQ: true)
+        let original = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: "coffee on the plane",
+            proofs: [p1, p2]
+        )
+
+        let v4 = try CashuProtocol.encodeV4Token(original)
+        #expect(v4.hasPrefix("cashuB"))
+        let decodedV4 = try CashuProtocol.decodeTokens(from: v4)
+        #expect(decodedV4 == [original])
+        // Also verify display decoder parses our V4 output!
+        let info = CashuTokenDecoder.decode(v4, strict: true)
+        #expect(info?.amount == 48)
+        #expect(info?.mintHost == "mint.example.com")
+        #expect(info?.memo == "coffee on the plane")
+
+        let v3 = try CashuProtocol.encodeV3Token(original)
+        #expect(v3.hasPrefix("cashuA"))
+        let decodedV3 = try CashuProtocol.decodeTokens(from: v3)
+        #expect(decodedV3 == [original])
+    }
+
+    @Test @MainActor func offlineClaimThenOnlineSyncAndOfflineSend() async throws {
+        let mint = try MockCashuMint()
+        mint.isOffline = true
+        let mintURL = "https://mint.example.com"
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-test-\(UUID().uuidString)")
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Pre-cache keyset so offline NUT-12 DLEQ verification succeeds with zero internet
+        store.cacheKeyset(mintURL: mintURL, keysetID: mint.keysetID, keys: mint.keysetPublicKeys())
+
+        let incoming = CashuToken(
+            mintURL: mintURL,
+            unit: "sat",
+            memo: "camp split",
+            proofs: [try mint.mintProof(amount: 64), try mint.mintProof(amount: 32)]
+        )
+        let encodedIn = try CashuProtocol.encodeV4Token(incoming)
+
+        // 1. Claim completely offline
+        let offlineResult = try await store.claimToken(encodedIn, fromPeer: "Maya", attemptOnlineSwap: true)
+        #expect(offlineResult == .savedOfflinePendingSwap(amount: 96, unit: "sat", mintHost: "mint.example.com", dleqVerified: true))
+        #expect(store.pendingClaimBalancesByUnit["sat"] == 96)
+        #expect(store.spendableBalance(unit: "sat") == 0)
+
+        // 2. Come back online -> syncPendingWithMints swaps to confirmed unspent proofs
+        mint.isOffline = false
+        await store.syncPendingWithMints()
+        #expect(store.pendingClaimBalancesByUnit["sat"] == nil)
+        #expect(store.spendableBalance(unit: "sat") == 96)
+
+        // 3. Go offline again -> exact subset send (32 sat) works with ZERO network!
+        mint.isOffline = true
+        let sentToken = try await store.prepareSendToken(amount: 32, unit: "sat", memo: "water", allowOnlineSplit: false)
+        #expect(sentToken.hasPrefix("cashuB"))
+        #expect(store.spendableBalance(unit: "sat") == 64)
+
+        // 4. Online split send (10 sat from 64 sat proof -> 10 sent + 54 change)
+        mint.isOffline = false
+        let splitToken = try await store.prepareSendToken(amount: 10, unit: "sat", memo: "tip", allowOnlineSplit: true)
+        let decodedSplit = try #require(CashuProtocol.decodeTokens(from: splitToken).first)
+        #expect(decodedSplit.totalAmount == 10)
+        #expect(store.spendableBalance(unit: "sat") == 54)
+
+        // 5. Reclaim the earlier unclaimed 32 sat send
+        let sentTx = try #require(store.transactions.first { $0.amount == 32 && $0.direction == .sent })
+        let reclaimed = try await store.reclaimSentTransaction(id: sentTx.id)
+        #expect(reclaimed == 32)
+        #expect(store.spendableBalance(unit: "sat") == 86)
+
+        // 6. Panic wipe removes all proofs, transactions, and sealed file
+        store.wipe()
+        #expect(store.spendableBalance(unit: "sat") == 0)
+        #expect(store.transactions.isEmpty)
+        #expect(store.proofs.isEmpty)
+    }
+
+    @Test func onionMintURLAllowedOnlyWhenTorEnabled() {
+        #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: true) != nil)
+        #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: false) == nil)
+        #expect(CashuMintClient.validatedMintBaseURL("http://127.0.0.1:3338", allowOnion: true) == nil)
+        #expect(CashuMintClient.validatedMintBaseURL("https://mint.minibits.cash", allowOnion: false) != nil)
+    }
+}

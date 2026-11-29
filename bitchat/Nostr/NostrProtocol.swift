@@ -7,31 +7,60 @@ import Security
 // Note: This file depends on Data extension from BinaryEncodingUtils.swift
 // Make sure BinaryEncodingUtils.swift is included in the target
 
-/// BitChat's private-envelope protocol transported over Nostr relays.
+/// Nostr private-envelope protocol transported over Nostr relays.
 ///
-/// This construction is deliberately BitChat-specific and is **not** NIP-17,
-/// NIP-44, or NIP-59 compatible, even though it historically reuses those
-/// NIPs' kind numbers (1059/13/14) and a `v2:` content prefix. It uses Nostr
-/// events and secp256k1 identities, but the XChaCha20-Poly1305 payload layout
-/// and key derivation are proprietary and interoperate only with BitChat
-/// clients.
+/// Supports both:
+/// - **BitChat legacy `v2:` envelopes** (XChaCha20-Poly1305) for 100% backward
+///   compatibility with deployed BitChat iOS/Android clients.
+/// - **Standard NIP-17 / NIP-44 v2 / NIP-59 envelopes** (secp256k1 x-only ECDH,
+///   HKDF-SHA256, padded RFC 8439 ChaCha20 + HMAC-SHA256) for interoperability
+///   with standard Nostr clients (Damus, Amethyst, Primal, 0xchat, etc.) and
+///   multi-device NIP-17 self-copies.
 struct NostrProtocol {
+
+    /// Detected or selected cryptographic framing for a kind-1059/kind-13 envelope.
+    enum EnvelopeFormat: String, Codable, Equatable, Sendable {
+        case legacyV2
+        case nip44v2
+    }
+
+    /// Detailed result from decrypting an inbound kind-1059 private message.
+    struct DecryptedPrivateMessage: Equatable, Sendable {
+        let content: String
+        let senderPubkey: String
+        let timestamp: Int
+        let format: EnvelopeFormat
+        let rumorID: String
+        let rumorTags: [[String]]
+
+        /// For NIP-17 multi-device self-copies (`senderPubkey == localPubkey`),
+        /// returns the first `p` tag that points to a remote peer pubkey.
+        func firstPeerRecipientPubkey(excluding localPubkey: String) -> String? {
+            let normalizedLocal = localPubkey.lowercased()
+            for tag in rumorTags where tag.count >= 2 && tag[0] == "p" {
+                let candidate = tag[1].lowercased()
+                if candidate.count == 64 && candidate != normalizedLocal {
+                    return candidate
+                }
+            }
+            return nil
+        }
+    }
 
     /// Nostr event kinds
     enum EventKind: Int {
         case metadata = 0 // NIP-01 user profile metadata
         case textNote = 1
-        // BitChat's proprietary private-envelope layers. These reuse the
-        // NIP-17/NIP-59 kind numbers (14/13/1059) for historical reasons, but
-        // the encrypted payloads are BitChat-specific and not NIP-compatible.
-        case dm = 14 // unsigned inner message (inside ciphertext)
-        case seal = 13 // sender-signed seal (inside ciphertext)
-        case giftWrap = 1059 // public outer envelope (one-time key)
+        case dm = 14 // NIP-17 unsigned inner message (rumor)
+        case seal = 13 // NIP-59 sender-signed seal
+        case giftWrap = 1059 // NIP-59 public outer envelope (one-time key)
+        case dmRelayList = 10050 // NIP-17 user's preferred DM relay list
         case ephemeralEvent = 20000
         case geohashPresence = 20001
         case deletion = 5 // NIP-09 event deletion request
         case reaction = 7 // NIP-25 reaction
         case blossomAuth = 24242 // BUD-01/02 Blossom upload authorization
+        case httpAuth = 27235 // NIP-98 HTTP authentication
         /// Sealed courier envelope parked on relays under its rotating
         /// recipient tag (`#x`). Regular (stored) kind so it survives until
         /// its NIP-40 expiration — the whole point is store-and-forward.
@@ -95,24 +124,141 @@ struct NostrProtocol {
         return giftWrap
     }
 
-    /// Decrypt a received BitChat private envelope.
-    /// Returns the content, sender pubkey, and the actual message timestamp (not the randomized outer timestamp)
+    /// Create a standard NIP-17 / NIP-44 v2 / NIP-59 private DM (interoperable
+    /// with Damus, Amethyst, Primal, 0xchat, and other Nostr clients).
+    static func createNIP17PrivateMessage(
+        content: String,
+        recipientPubkey: String,
+        senderIdentity: NostrIdentity,
+        extraRumorTags: [[String]] = [],
+        wrapRecipientPubkey: String? = nil
+    ) throws -> NostrEvent {
+        let normalizedRecipient = recipientPubkey.lowercased()
+        let normalizedWrapTarget = (wrapRecipientPubkey ?? recipientPubkey).lowercased()
+        guard Data(hexString: normalizedRecipient)?.count == 32,
+              Data(hexString: normalizedWrapTarget)?.count == 32 else {
+            throw NostrError.invalidPublicKey
+        }
+
+        var rumorTags: [[String]] = [["p", normalizedRecipient]]
+        rumorTags.append(contentsOf: extraRumorTags)
+
+        let rumor = try NostrEvent(
+            pubkey: senderIdentity.publicKeyHex,
+            createdAt: Date(),
+            kind: .dm,
+            tags: rumorTags,
+            content: content
+        ).withComputedEventId()
+
+        let senderKey = try senderIdentity.schnorrSigningKey()
+        let seal = try createNIP44Seal(
+            rumor: rumor,
+            recipientPubkey: normalizedWrapTarget,
+            senderKey: senderKey
+        )
+        return try createNIP44GiftWrap(
+            seal: seal,
+            recipientPubkey: normalizedWrapTarget
+        )
+    }
+
+    /// Create a NIP-17 self-copy addressed to the sender's own pubkey so linked
+    /// devices (Mac ↔ iPhone) sharing the same Nostr identity stay in sync.
+    static func createNIP17SelfCopy(
+        content: String,
+        peerRecipientPubkey: String,
+        senderIdentity: NostrIdentity
+    ) throws -> NostrEvent {
+        try createNIP17PrivateMessage(
+            content: content,
+            recipientPubkey: peerRecipientPubkey,
+            senderIdentity: senderIdentity,
+            wrapRecipientPubkey: senderIdentity.publicKeyHex
+        )
+    }
+
+    /// Create a signed NIP-17 kind-10050 DM relay list event.
+    static func createDMRelayListEvent(
+        relayURLs: [String],
+        senderIdentity: NostrIdentity
+    ) throws -> NostrEvent {
+        let tags = relayURLs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.hasPrefix("wss://") }
+            .prefix(8)
+            .map { ["relay", $0] }
+        let event = NostrEvent(
+            pubkey: senderIdentity.publicKeyHex,
+            createdAt: Date(),
+            kind: .dmRelayList,
+            tags: tags,
+            content: ""
+        )
+        return try event.sign(with: senderIdentity.schnorrSigningKey())
+    }
+
+    /// Parses valid `wss://` relay URLs from a verified NIP-17 kind-10050 event.
+    static func parseDMRelayList(from event: NostrEvent) -> [String] {
+        guard event.kind == EventKind.dmRelayList.rawValue,
+              event.isValidSignature() else {
+            return []
+        }
+        var seen = Set<String>()
+        var result: [String] = []
+        for tag in event.tags where tag.count >= 2 && tag[0] == "relay" {
+            let url = tag[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard url.hasPrefix("wss://"), !seen.contains(url) else { continue }
+            seen.insert(url)
+            result.append(url)
+            if result.count >= 8 { break }
+        }
+        return result
+    }
+
+    /// Decrypt a received private envelope (supports both legacy BitChat `v2:`
+    /// and standard NIP-17 / NIP-44 v2 envelopes).
+    /// Returns the content, sender pubkey, and the actual message timestamp.
     static func decryptPrivateMessage(
         giftWrap: NostrEvent,
         recipientIdentity: NostrIdentity,
         outerSignatureAlreadyVerified: Bool = false
     ) throws -> (content: String, senderPubkey: String, timestamp: Int) {
+        let detailed = try decryptPrivateMessageDetailed(
+            giftWrap: giftWrap,
+            recipientIdentity: recipientIdentity,
+            outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
+        )
+        return (
+            content: detailed.content,
+            senderPubkey: detailed.senderPubkey,
+            timestamp: detailed.timestamp
+        )
+    }
+
+    /// Decrypt a received private envelope and return full NIP-17 metadata
+    /// (format, rumor ID, and rumor tags) alongside the authenticated sender.
+    static func decryptPrivateMessageDetailed(
+        giftWrap: NostrEvent,
+        recipientIdentity: NostrIdentity,
+        outerSignatureAlreadyVerified: Bool = false
+    ) throws -> DecryptedPrivateMessage {
 
         // 0. Validate the untrusted outer envelope before any decryption work.
-        //    Every BitChat client (released iOS and current Android) publishes
-        //    exactly one outer recipient `p` tag on a validly signed kind-1059
-        //    wrap; anything else is malformed or misbound.
         guard giftWrap.content.utf8.count <= maximumPrivateEnvelopeCiphertextBytes else {
             SecureLogger.error("❌ Rejecting DM: oversized outer envelope ciphertext", category: .session)
             throw NostrError.invalidCiphertext
         }
+        let outerFormat: EnvelopeFormat = giftWrap.content.hasPrefix("v2:") ? .legacyV2 : .nip44v2
+        let validOuterTags: Bool
+        switch outerFormat {
+        case .legacyV2:
+            validOuterTags = giftWrap.tags == [["p", recipientIdentity.publicKeyHex]]
+        case .nip44v2:
+            validOuterTags = validNIP59OuterTags(giftWrap.tags, recipientPubkey: recipientIdentity.publicKeyHex)
+        }
         guard giftWrap.kind == EventKind.giftWrap.rawValue,
-              giftWrap.tags == [["p", recipientIdentity.publicKeyHex]],
+              validOuterTags,
               (outerSignatureAlreadyVerified || giftWrap.isValidSignature()) else {
             SecureLogger.error("❌ Rejecting DM: malformed or misbound outer envelope", category: .session)
             throw NostrError.invalidEvent
@@ -125,18 +271,16 @@ struct NostrProtocol {
         do {
             seal = try unwrapGiftWrap(
                 giftWrap: giftWrap,
-                recipientKey: recipientKey
+                recipientKey: recipientKey,
+                format: outerFormat
             )
-            // Successfully unwrapped gift wrap
         } catch {
             SecureLogger.error("❌ Failed to unwrap gift wrap: \(error)", category: .session)
             throw error
         }
-        
+
         // 2. Authenticate the seal. The seal MUST be signed by the sender's real
-        //    identity key; without this check a DM is forgeable by anyone who
-        //    knows the recipient's npub. Every BitChat sender emits a tagless
-        //    kind-13 seal, so bind the decrypted layer to that exact shape.
+        //    identity key and carry no tags (NIP-59).
         guard seal.kind == EventKind.seal.rawValue,
               seal.tags.isEmpty,
               seal.isValidSignature() else {
@@ -144,45 +288,98 @@ struct NostrProtocol {
             throw NostrError.invalidEvent
         }
 
-        // 3. Open the seal
+        // 3. Open the seal (require consistent format with outer wrap to prevent downgrade/confusion)
+        let innerFormat: EnvelopeFormat = seal.content.hasPrefix("v2:") ? .legacyV2 : .nip44v2
+        guard innerFormat == outerFormat else {
+            throw NostrError.invalidCiphertext
+        }
         let rumor: NostrEvent
         do {
             rumor = try openSeal(
                 seal: seal,
-                recipientKey: recipientKey
+                recipientKey: recipientKey,
+                format: innerFormat
             )
-            // Successfully opened seal
         } catch {
             SecureLogger.error("❌ Failed to open seal: \(error)", category: .session)
             throw error
         }
 
-        // 4. The rumor is intentionally unsigned; sender authentication comes
-        //    from the seal. The sender claimed inside the rumor must match the
-        //    key that actually signed the seal, otherwise the sender field is
-        //    unauthenticated and spoofable. Also bind the inner kind and tag
-        //    shape to what BitChat clients actually emit.
+        // 4. Validate the unsigned inner rumor and bind sender to seal signer.
+        let validInnerTags: Bool
+        switch innerFormat {
+        case .legacyV2:
+            validInnerTags = validLegacyInnerMessageTags(rumor.tags, recipientPubkey: recipientIdentity.publicKeyHex)
+        case .nip44v2:
+            validInnerTags = validNIP17InnerMessageTags(
+                rumor.tags,
+                recipientPubkey: recipientIdentity.publicKeyHex,
+                senderPubkey: seal.pubkey
+            )
+        }
         guard rumor.kind == EventKind.dm.rawValue,
-              validInnerMessageTags(rumor.tags, recipientPubkey: recipientIdentity.publicKeyHex),
+              validInnerTags,
               rumor.sig == nil,
               seal.pubkey == rumor.pubkey else {
             SecureLogger.error("❌ Rejecting DM: rumor is malformed or does not match seal signer", category: .session)
             throw NostrError.invalidEvent
         }
 
-        // Return the seal signer's pubkey as the authenticated sender.
-        return (content: rumor.content, senderPubkey: seal.pubkey, timestamp: rumor.created_at)
+        return DecryptedPrivateMessage(
+            content: rumor.content,
+            senderPubkey: seal.pubkey,
+            timestamp: rumor.created_at,
+            format: innerFormat,
+            rumorID: rumor.id,
+            rumorTags: rumor.tags
+        )
     }
 
     /// Released iOS envelopes use no inner tags, while current Android
     /// envelopes place exactly the authenticated recipient's `p` tag on the
-    /// unsigned inner event. Accept only those two historical shapes;
-    /// alternate recipients, duplicate tags, and extra tags are rejected.
-    private static func validInnerMessageTags(
+    /// unsigned inner event. Keep strict checks for legacy `v2:` envelopes.
+    private static func validLegacyInnerMessageTags(
         _ tags: [[String]],
         recipientPubkey: String
     ) -> Bool {
         tags.isEmpty || tags == [["p", recipientPubkey]]
+    }
+
+    /// Standard NIP-59 outer gift-wrap tags must address `recipientPubkey` via a
+    /// `p` tag (allowing an optional relay hint 3rd element) and must not
+    /// address any different recipient pubkey.
+    private static func validNIP59OuterTags(
+        _ tags: [[String]],
+        recipientPubkey: String
+    ) -> Bool {
+        let normalizedRecipient = recipientPubkey.lowercased()
+        let pTags = tags.filter { $0.first == "p" }
+        guard !pTags.isEmpty else { return false }
+        return pTags.allSatisfy { tag in
+            tag.count >= 2 && tag[1].lowercased() == normalizedRecipient
+        }
+    }
+
+    /// Standard NIP-17 kind-14 rumor tags: allows recipient `p` tag (with optional
+    /// relay hint), multi-device self-copy `p` tag when `senderPubkey == recipientPubkey`,
+    /// and standard NIP-17 metadata tags (`e`, `q`, `subject`, `reply`).
+    private static func validNIP17InnerMessageTags(
+        _ tags: [[String]],
+        recipientPubkey: String,
+        senderPubkey: String
+    ) -> Bool {
+        let normalizedRecipient = recipientPubkey.lowercased()
+        let normalizedSender = senderPubkey.lowercased()
+        if tags.isEmpty { return true }
+        let pTags = tags.filter { $0.first == "p" }
+        guard !pTags.isEmpty else { return false }
+        let addressesRecipient = pTags.contains { tag in
+            tag.count >= 2 && tag[1].lowercased() == normalizedRecipient
+        }
+        let isSelfCopy = normalizedSender == normalizedRecipient && pTags.contains { tag in
+            tag.count >= 2 && tag[1].count == 64
+        }
+        return addressesRecipient || isSelfCopy
     }
 
     #if DEBUG
@@ -356,18 +553,68 @@ struct NostrProtocol {
         return try giftWrap.sign(with: wrapKey)
     }
     
+    private static func createNIP44Seal(
+        rumor: NostrEvent,
+        recipientPubkey: String,
+        senderKey: BitSecp256k1.SchnorrPrivateKey
+    ) throws -> NostrEvent {
+        let rumorJSON = try rumor.jsonString()
+        let encrypted = try encryptNIP44(
+            plaintext: rumorJSON,
+            recipientPubkey: recipientPubkey,
+            senderKey: senderKey
+        )
+        let seal = NostrEvent(
+            pubkey: senderKey.xonlyPublicKey.hexEncodedString(),
+            createdAt: randomizedNIP59Timestamp(),
+            kind: .seal,
+            tags: [],
+            content: encrypted
+        )
+        return try seal.sign(with: senderKey)
+    }
+
+    private static func createNIP44GiftWrap(
+        seal: NostrEvent,
+        recipientPubkey: String
+    ) throws -> NostrEvent {
+        let sealJSON = try seal.jsonString()
+        let wrapKey = try BitSecp256k1.SchnorrPrivateKey()
+        let encrypted = try encryptNIP44(
+            plaintext: sealJSON,
+            recipientPubkey: recipientPubkey,
+            senderKey: wrapKey
+        )
+        let giftWrap = NostrEvent(
+            pubkey: wrapKey.xonlyPublicKey.hexEncodedString(),
+            createdAt: randomizedNIP59Timestamp(),
+            kind: .giftWrap,
+            tags: [["p", recipientPubkey]],
+            content: encrypted
+        )
+        return try giftWrap.sign(with: wrapKey)
+    }
+
     private static func unwrapGiftWrap(
         giftWrap: NostrEvent,
-        recipientKey: BitSecp256k1.SchnorrPrivateKey
+        recipientKey: BitSecp256k1.SchnorrPrivateKey,
+        format: EnvelopeFormat
     ) throws -> NostrEvent {
-        
-        // Unwrapping gift wrap
-        
-        let decrypted = try decrypt(
-            ciphertext: giftWrap.content,
-            senderPubkey: giftWrap.pubkey,
-            recipientKey: recipientKey
-        )
+        let decrypted: String
+        switch format {
+        case .legacyV2:
+            decrypted = try decrypt(
+                ciphertext: giftWrap.content,
+                senderPubkey: giftWrap.pubkey,
+                recipientKey: recipientKey
+            )
+        case .nip44v2:
+            decrypted = try decryptNIP44(
+                ciphertext: giftWrap.content,
+                senderPubkey: giftWrap.pubkey,
+                recipientKey: recipientKey
+            )
+        }
         
         // Check UTF-8 size before allocating Data or invoking the general
         // JSON parser on attacker-influenced plaintext.
@@ -379,22 +626,29 @@ struct NostrProtocol {
             throw NostrError.invalidEvent
         }
 
-        let seal = try NostrEvent(from: sealDict)
-        // Unwrapped seal
-
-        return seal
+        return try NostrEvent(from: sealDict)
     }
     
     private static func openSeal(
         seal: NostrEvent,
-        recipientKey: BitSecp256k1.SchnorrPrivateKey
+        recipientKey: BitSecp256k1.SchnorrPrivateKey,
+        format: EnvelopeFormat
     ) throws -> NostrEvent {
-        
-        let decrypted = try decrypt(
-            ciphertext: seal.content,
-            senderPubkey: seal.pubkey,
-            recipientKey: recipientKey
-        )
+        let decrypted: String
+        switch format {
+        case .legacyV2:
+            decrypted = try decrypt(
+                ciphertext: seal.content,
+                senderPubkey: seal.pubkey,
+                recipientKey: recipientKey
+            )
+        case .nip44v2:
+            decrypted = try decryptNIP44(
+                ciphertext: seal.content,
+                senderPubkey: seal.pubkey,
+                recipientKey: recipientKey
+            )
+        }
         
         guard decrypted.utf8.count <= maximumPrivateEnvelopeCiphertextBytes else {
             throw NostrError.invalidCiphertext
@@ -405,6 +659,56 @@ struct NostrProtocol {
         }
 
         return try NostrEvent(from: rumorDict)
+    }
+
+    // MARK: - Standard NIP-44 v2 Encryption
+
+    private static func encryptNIP44(
+        plaintext: String,
+        recipientPubkey: String,
+        senderKey: BitSecp256k1.SchnorrPrivateKey
+    ) throws -> String {
+        guard let recipientData = Data(hexString: recipientPubkey), recipientData.count == 32 else {
+            throw NostrError.invalidPublicKey
+        }
+        do {
+            let convKey = try NIP44v2.conversationKey(
+                privateKey: senderKey.dataRepresentation,
+                peerXOnlyPublicKey: recipientData
+            )
+            return try NIP44v2.encrypt(plaintext: plaintext, conversationKey: convKey)
+        } catch {
+            throw NostrError.cryptographicFailure
+        }
+    }
+
+    private static func decryptNIP44(
+        ciphertext: String,
+        senderPubkey: String,
+        recipientKey: BitSecp256k1.SchnorrPrivateKey
+    ) throws -> String {
+        guard ciphertext.utf8.count <= maximumPrivateEnvelopeCiphertextBytes,
+              NIP44v2.isLikelyNIP44v2Payload(ciphertext),
+              let senderData = Data(hexString: senderPubkey),
+              senderData.count == 32 else {
+            throw NostrError.invalidCiphertext
+        }
+        do {
+            let convKey = try NIP44v2.conversationKey(
+                privateKey: recipientKey.dataRepresentation,
+                peerXOnlyPublicKey: senderData
+            )
+            return try NIP44v2.decrypt(payload: ciphertext, conversationKey: convKey)
+        } catch {
+            throw NostrError.invalidCiphertext
+        }
+    }
+
+    /// NIP-59 randomized timestamp: uniformly distributed up to 2 days in the past.
+    private static func randomizedNIP59Timestamp() -> Date {
+        let twoDays: TimeInterval = 2 * 24 * 60 * 60
+        let offset = -TimeInterval.random(in: 0...twoDays)
+        return Date().addingTimeInterval(offset)
     }
 
     // MARK: - BitChat private-envelope encryption

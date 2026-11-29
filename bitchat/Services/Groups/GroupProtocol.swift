@@ -44,10 +44,12 @@ struct GroupMember: Codable, Equatable {
     }
 }
 
-/// Creator-managed encrypted group. Metadata only — the symmetric key lives
-/// in the keychain (see `GroupStore`).
+/// Admin-managed encrypted group. Metadata only — the symmetric key lives
+/// in the keychain (see `GroupStore`). Supports co-admins (so groups survive
+/// founder device loss) and optional Offline Crew Mode (encrypted location
+/// radar + structured check-ins).
 struct BitchatGroup: Codable, Equatable {
-    static let maxMembers = 16
+    static let maxMembers = 64
     static let maxGroups = 64
     static let maxNameLength = 40
     static let maxNameUTF8Bytes = 160
@@ -62,9 +64,61 @@ struct BitchatGroup: Codable, Equatable {
     /// were sealed under.
     var epoch: UInt32
     var members: [GroupMember]
-    /// Fingerprint of the creator — the only identity allowed to sign group
-    /// state (invites, key updates) in v1.
+    /// Fingerprint of the original founder — permanently pinned for group identity.
     let creatorFingerprint: String
+    /// Fingerprints authorized to rotate keys, invite/remove members, and manage
+    /// co-admins. Always contains `creatorFingerprint` unless explicitly demoted.
+    var adminFingerprints: [String]
+    /// Enables Offline Crew Mode affordances (encrypted location radar & check-ins).
+    var crewModeEnabled: Bool
+
+    init(
+        groupID: Data,
+        name: String,
+        epoch: UInt32,
+        members: [GroupMember],
+        creatorFingerprint: String,
+        adminFingerprints: [String]? = nil,
+        crewModeEnabled: Bool = false
+    ) {
+        self.groupID = groupID
+        self.name = name
+        self.epoch = epoch
+        self.members = members
+        self.creatorFingerprint = creatorFingerprint
+        var resolvedAdmins = adminFingerprints ?? [creatorFingerprint]
+        if resolvedAdmins.isEmpty {
+            resolvedAdmins = [creatorFingerprint]
+        }
+        // Deduplicate preserving order
+        var seen = Set<String>()
+        self.adminFingerprints = resolvedAdmins.filter { seen.insert($0).inserted }
+        self.crewModeEnabled = crewModeEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case groupID, name, epoch, members, creatorFingerprint, adminFingerprints, crewModeEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let groupID = try container.decode(Data.self, forKey: .groupID)
+        let name = try container.decode(String.self, forKey: .name)
+        let epoch = try container.decode(UInt32.self, forKey: .epoch)
+        let members = try container.decode([GroupMember].self, forKey: .members)
+        let creatorFingerprint = try container.decode(String.self, forKey: .creatorFingerprint)
+        let adminFingerprints = try container.decodeIfPresent([String].self, forKey: .adminFingerprints)
+        let crewModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .crewModeEnabled) ?? false
+        self.init(
+            groupID: groupID,
+            name: name,
+            epoch: epoch,
+            members: members,
+            creatorFingerprint: creatorFingerprint,
+            adminFingerprints: adminFingerprints,
+            crewModeEnabled: crewModeEnabled
+        )
+    }
 
     /// Virtual conversation ID this group's chat is keyed under.
     var peerID: PeerID { PeerID(groupID: groupID) }
@@ -75,6 +129,10 @@ struct BitchatGroup: Codable, Equatable {
 
     func isMember(fingerprint: String) -> Bool {
         members.contains { $0.fingerprint == fingerprint }
+    }
+
+    func isAdmin(fingerprint: String) -> Bool {
+        fingerprint == creatorFingerprint || adminFingerprints.contains(fingerprint)
     }
 
     func member(withSigningKey signingKey: Data) -> GroupMember? {
@@ -234,8 +292,38 @@ struct GroupStatePayload: Equatable {
     let epoch: UInt32
     let members: [GroupMember]
     let creatorFingerprint: String
-    /// Ed25519 signature by the creator.
+    /// Authorized admin fingerprints (defaults to `[creatorFingerprint]` for v1 states).
+    let adminFingerprints: [String]
+    /// Fingerprint of the admin who signed this state update (defaults to `creatorFingerprint`).
+    let signerFingerprint: String
+    /// Whether Offline Crew Mode is active on this group.
+    let crewModeEnabled: Bool
+    /// Ed25519 signature by `signerFingerprint`.
     let signature: Data
+
+    init(
+        groupID: Data,
+        name: String,
+        key: Data,
+        epoch: UInt32,
+        members: [GroupMember],
+        creatorFingerprint: String,
+        adminFingerprints: [String]? = nil,
+        signerFingerprint: String? = nil,
+        crewModeEnabled: Bool = false,
+        signature: Data
+    ) {
+        self.groupID = groupID
+        self.name = name
+        self.key = key
+        self.epoch = epoch
+        self.members = members
+        self.creatorFingerprint = creatorFingerprint
+        self.adminFingerprints = adminFingerprints ?? [creatorFingerprint]
+        self.signerFingerprint = signerFingerprint ?? creatorFingerprint
+        self.crewModeEnabled = crewModeEnabled
+        self.signature = signature
+    }
 
     private enum FieldType: UInt8 {
         case groupID = 0x01
@@ -246,16 +334,25 @@ struct GroupStatePayload: Equatable {
         case creatorFingerprint = 0x06
         case signature = 0x07
         /// Optional creator-distributed Nostr routing map (`[fingerprint(32) || xonlyPubkey(32)]`).
-        /// Ignored by legacy BLE-only clients for forward compatibility.
         case memberRouting = 0x08
+        /// Optional co-admin fingerprint list (`[count:1B][fingerprint(32)]*`).
+        case adminFingerprints = 0x09
+        /// Optional 32-byte fingerprint of the admin who signed this state update.
+        case signerFingerprint = 0x0A
+        /// Optional 1-byte flag (`0x01` = Offline Crew Mode active).
+        case crewModeEnabled = 0x0B
     }
 
     static let signingDomain = Data("bitchat-group-v1".utf8)
+    static let signingDomainV2 = Data("bitchat-group-v2".utf8)
 
-    /// The bytes the creator signs. Binding the key, roster, and name by hash
-    /// keeps the signed content fixed-size. The name is covered so a relay
-    /// that caches/replays a signed state (e.g. store-and-forward) cannot swap
-    /// the display name while keeping a valid creator signature.
+    private var usesV2Signing: Bool {
+        signerFingerprint != creatorFingerprint
+            || adminFingerprints != [creatorFingerprint]
+            || crewModeEnabled
+    }
+
+    /// The v1 bytes signed by a creator-only state update (100% wire-compatible with v1 clients).
     static func signingContent(groupID: Data, epoch: UInt32, key: Data, rosterBlob: Data, name: String) -> Data {
         var content = signingDomain
         content.append(groupID)
@@ -266,15 +363,65 @@ struct GroupStatePayload: Equatable {
         return content
     }
 
-    /// Builds a signed state payload. Returns nil when the roster cannot be
-    /// encoded (over cap, malformed member) or signing fails.
+    /// The v2 bytes signed by any authorized admin (covers co-admin list, signer, and crew flag).
+    static func signingContentV2(
+        groupID: Data,
+        epoch: UInt32,
+        key: Data,
+        rosterBlob: Data,
+        name: String,
+        adminFingerprints: [String],
+        signerFingerprint: String,
+        crewModeEnabled: Bool
+    ) -> Data {
+        var content = signingDomainV2
+        content.append(groupID)
+        content.append(GroupTLV.epochData(epoch))
+        content.append(key.sha256Hash())
+        content.append(rosterBlob.sha256Hash())
+        content.append(Data(name.utf8).sha256Hash())
+        let adminsSorted = adminFingerprints.sorted().joined(separator: ",")
+        content.append(Data(adminsSorted.utf8).sha256Hash())
+        content.append(Data(signerFingerprint.utf8).sha256Hash())
+        content.append(crewModeEnabled ? 0x01 : 0x00)
+        return content
+    }
+
+    /// Builds a signed state payload. Uses v1 signing when founder-only and Crew Mode is off
+    /// for 100% wire compatibility with deployed clients, and v2 signing when co-admins or
+    /// Crew Mode are active.
     static func makeSigned(
         group: BitchatGroup,
         key: Data,
+        signerFingerprint: String? = nil,
         sign: (Data) -> Data?
     ) -> GroupStatePayload? {
         guard let rosterBlob = GroupRosterCoding.encode(group.members) else { return nil }
-        let content = signingContent(groupID: group.groupID, epoch: group.epoch, key: key, rosterBlob: rosterBlob, name: group.name)
+        let resolvedSigner = signerFingerprint ?? group.creatorFingerprint
+        let isV2 = resolvedSigner != group.creatorFingerprint
+            || group.adminFingerprints != [group.creatorFingerprint]
+            || group.crewModeEnabled
+        let content: Data
+        if isV2 {
+            content = signingContentV2(
+                groupID: group.groupID,
+                epoch: group.epoch,
+                key: key,
+                rosterBlob: rosterBlob,
+                name: group.name,
+                adminFingerprints: group.adminFingerprints,
+                signerFingerprint: resolvedSigner,
+                crewModeEnabled: group.crewModeEnabled
+            )
+        } else {
+            content = signingContent(
+                groupID: group.groupID,
+                epoch: group.epoch,
+                key: key,
+                rosterBlob: rosterBlob,
+                name: group.name
+            )
+        }
         guard let signature = sign(content) else { return nil }
         return GroupStatePayload(
             groupID: group.groupID,
@@ -283,6 +430,9 @@ struct GroupStatePayload: Equatable {
             epoch: group.epoch,
             members: group.members,
             creatorFingerprint: group.creatorFingerprint,
+            adminFingerprints: group.adminFingerprints,
+            signerFingerprint: resolvedSigner,
+            crewModeEnabled: group.crewModeEnabled,
             signature: signature
         )
     }
@@ -303,6 +453,15 @@ struct GroupStatePayload: Equatable {
             if let routingBlob = Self.encodeMemberRouting(members) {
                 try GroupTLV.put(FieldType.memberRouting.rawValue, routingBlob, into: &out)
             }
+            if usesV2Signing {
+                if let adminsBlob = Self.encodeAdminFingerprints(adminFingerprints) {
+                    try GroupTLV.put(FieldType.adminFingerprints.rawValue, adminsBlob, into: &out)
+                }
+                if let signerData = Data(hexString: signerFingerprint), signerData.count == 32 {
+                    try GroupTLV.put(FieldType.signerFingerprint.rawValue, signerData, into: &out)
+                }
+                try GroupTLV.put(FieldType.crewModeEnabled.rawValue, Data([crewModeEnabled ? 0x01 : 0x00]), into: &out)
+            }
         } catch {
             return nil
         }
@@ -320,6 +479,9 @@ struct GroupStatePayload: Equatable {
         var creatorFingerprint: String?
         var signature: Data?
         var routingByFingerprint: [String: String] = [:]
+        var adminFingerprints: [String]?
+        var signerFingerprint: String?
+        var crewModeEnabled = false
 
         for (type, value) in fields {
             switch FieldType(rawValue: type) {
@@ -342,6 +504,12 @@ struct GroupStatePayload: Equatable {
                 if let decodedRouting = Self.decodeMemberRouting(value) {
                     routingByFingerprint = decodedRouting
                 }
+            case .adminFingerprints:
+                adminFingerprints = Self.decodeAdminFingerprints(value)
+            case .signerFingerprint where value.count == 32:
+                signerFingerprint = value.hexEncodedString()
+            case .crewModeEnabled where value.count == 1:
+                crewModeEnabled = value[0] == 0x01
             default:
                 break // forward compatible; ignore unknown TLVs
             }
@@ -364,8 +532,37 @@ struct GroupStatePayload: Equatable {
             epoch: epoch,
             members: resolvedMembers,
             creatorFingerprint: creatorFingerprint,
+            adminFingerprints: adminFingerprints ?? [creatorFingerprint],
+            signerFingerprint: signerFingerprint ?? creatorFingerprint,
+            crewModeEnabled: crewModeEnabled,
             signature: signature
         )
+    }
+
+    private static func encodeAdminFingerprints(_ fps: [String]) -> Data? {
+        let valid = fps.compactMap { fp -> Data? in
+            guard let data = Data(hexString: fp), data.count == 32 else { return nil }
+            return data
+        }
+        guard !valid.isEmpty, valid.count <= BitchatGroup.maxMembers else { return nil }
+        var out = Data([UInt8(valid.count)])
+        for data in valid {
+            out.append(data)
+        }
+        return out
+    }
+
+    private static func decodeAdminFingerprints(_ data: Data) -> [String]? {
+        guard let count = data.first, count > 0, count <= UInt8(BitchatGroup.maxMembers) else { return nil }
+        guard data.count == 1 + Int(count) * 32 else { return nil }
+        var fps: [String] = []
+        var offset = data.index(after: data.startIndex)
+        for _ in 0..<count {
+            let end = data.index(offset, offsetBy: 32)
+            fps.append(Data(data[offset..<end]).hexEncodedString())
+            offset = end
+        }
+        return fps
     }
 
     private static func encodeMemberRouting(_ members: [GroupMember]) -> Data? {
@@ -407,14 +604,47 @@ struct GroupStatePayload: Equatable {
         return map
     }
 
-    /// Verifies the creator signature against the creator's signing key
-    /// pinned in the roster, and that the creator is actually in the roster.
-    func verifyCreatorSignature() -> Bool {
+    /// Verifies the state signature against the signer's key pinned in the roster.
+    /// When `authorizedAdmins` is provided (for an existing group), requires
+    /// `signerFingerprint` to belong to that authorized admin set.
+    func verifyAuthorizedSignature(authorizedAdmins: Set<String>? = nil) -> Bool {
         guard members.count <= BitchatGroup.maxMembers,
-              let creator = members.first(where: { $0.fingerprint == creatorFingerprint }),
+              let signer = members.first(where: { $0.fingerprint == signerFingerprint }),
               let rosterBlob = GroupRosterCoding.encode(members) else { return false }
-        let content = GroupStatePayload.signingContent(groupID: groupID, epoch: epoch, key: key, rosterBlob: rosterBlob, name: name)
-        return GroupCrypto.verify(signature: signature, for: content, publicKey: creator.signingKey)
+        if let authorizedAdmins {
+            guard authorizedAdmins.contains(signerFingerprint) else { return false }
+        } else {
+            guard signerFingerprint == creatorFingerprint || adminFingerprints.contains(signerFingerprint) else {
+                return false
+            }
+        }
+        let content: Data
+        if usesV2Signing {
+            content = GroupStatePayload.signingContentV2(
+                groupID: groupID,
+                epoch: epoch,
+                key: key,
+                rosterBlob: rosterBlob,
+                name: name,
+                adminFingerprints: adminFingerprints,
+                signerFingerprint: signerFingerprint,
+                crewModeEnabled: crewModeEnabled
+            )
+        } else {
+            content = GroupStatePayload.signingContent(
+                groupID: groupID,
+                epoch: epoch,
+                key: key,
+                rosterBlob: rosterBlob,
+                name: name
+            )
+        }
+        return GroupCrypto.verify(signature: signature, for: content, publicKey: signer.signingKey)
+    }
+
+    /// Verifies the creator/signer signature (backward-compatible helper).
+    func verifyCreatorSignature() -> Bool {
+        verifyAuthorizedSignature(authorizedAdmins: nil)
     }
 
     var asGroup: BitchatGroup {
@@ -423,7 +653,9 @@ struct GroupStatePayload: Equatable {
             name: name,
             epoch: epoch,
             members: members,
-            creatorFingerprint: creatorFingerprint
+            creatorFingerprint: creatorFingerprint,
+            adminFingerprints: adminFingerprints,
+            crewModeEnabled: crewModeEnabled
         )
     }
 }
@@ -481,6 +713,127 @@ struct GroupMessageEnvelope: Equatable {
     }
 }
 
+/// Compact 15-byte encrypted Crew Radar location beacon carried inside
+/// a `GroupMessageEnvelope` (`InnerField.crewLocation`).
+struct CrewLocationBeacon: Codable, Equatable, Sendable {
+    static let wireByteCount = 15
+
+    let latitude: Double
+    let longitude: Double
+    let accuracyMeters: UInt16
+    /// Compass heading in degrees (`0...359`), or `nil` if unavailable.
+    let headingDegrees: UInt16?
+    /// Device battery percentage (`0...100`), or `nil` if unavailable.
+    let batteryPercent: UInt8?
+    /// Beacon validity lifetime in seconds (default 1800 = 30 min).
+    let ttlSeconds: UInt16
+
+    init(
+        latitude: Double,
+        longitude: Double,
+        accuracyMeters: UInt16 = 15,
+        headingDegrees: UInt16? = nil,
+        batteryPercent: UInt8? = nil,
+        ttlSeconds: UInt16 = 1800
+    ) {
+        self.latitude = max(-90, min(90, latitude))
+        self.longitude = max(-180, min(180, longitude))
+        self.accuracyMeters = accuracyMeters
+        self.headingDegrees = headingDegrees.map { $0 % 360 }
+        self.batteryPercent = batteryPercent.map { min($0, 100) }
+        self.ttlSeconds = max(60, ttlSeconds)
+    }
+
+    func encode() -> Data {
+        var out = Data(capacity: Self.wireByteCount)
+        let latMicro = Int32((latitude * 1_000_000).rounded()).bigEndian
+        let lonMicro = Int32((longitude * 1_000_000).rounded()).bigEndian
+        let acc = accuracyMeters.bigEndian
+        let heading = (headingDegrees ?? 0xFFFF).bigEndian
+        let battery = batteryPercent ?? 0xFF
+        let ttl = ttlSeconds.bigEndian
+        withUnsafeBytes(of: latMicro) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: lonMicro) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: acc) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: heading) { out.append(contentsOf: $0) }
+        out.append(battery)
+        withUnsafeBytes(of: ttl) { out.append(contentsOf: $0) }
+        return out
+    }
+
+    static func decode(_ data: Data) -> CrewLocationBeacon? {
+        guard data.count == Self.wireByteCount else { return nil }
+        let b = [UInt8](data)
+        let latMicro = Int32(bitPattern:
+            (UInt32(b[0]) << 24) | (UInt32(b[1]) << 16) | (UInt32(b[2]) << 8) | UInt32(b[3]))
+        let lonMicro = Int32(bitPattern:
+            (UInt32(b[4]) << 24) | (UInt32(b[5]) << 16) | (UInt32(b[6]) << 8) | UInt32(b[7]))
+        let lat = Double(latMicro) / 1_000_000.0
+        let lon = Double(lonMicro) / 1_000_000.0
+        guard (-90.0...90.0).contains(lat), (-180.0...180.0).contains(lon) else { return nil }
+        let acc = (UInt16(b[8]) << 8) | UInt16(b[9])
+        let rawHeading = (UInt16(b[10]) << 8) | UInt16(b[11])
+        let heading: UInt16? = rawHeading == 0xFFFF ? nil : (rawHeading % 360)
+        let rawBattery = b[12]
+        let battery: UInt8? = rawBattery == 0xFF ? nil : min(rawBattery, 100)
+        let ttl = (UInt16(b[13]) << 8) | UInt16(b[14])
+        return CrewLocationBeacon(
+            latitude: lat,
+            longitude: lon,
+            accuracyMeters: acc,
+            headingDegrees: heading,
+            batteryPercent: battery,
+            ttlSeconds: ttl
+        )
+    }
+}
+
+/// Structured Offline Crew Mode check-in status (encrypted inside group messages).
+enum CrewCheckInStatus: UInt8, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+    case safe = 0
+    case moving = 1
+    case atMeetup = 2
+    case needHelp = 3
+    case sos = 4
+
+    var id: UInt8 { rawValue }
+
+    var emoji: String {
+        switch self {
+        case .safe: return "✅"
+        case .moving: return "🚶"
+        case .atMeetup: return "📍"
+        case .needHelp: return "⚠️"
+        case .sos: return "🆘"
+        }
+    }
+
+    var fallbackText: String {
+        switch self {
+        case .safe: return "✅ Safe"
+        case .moving: return "🚶 On the move"
+        case .atMeetup: return "📍 At meetup"
+        case .needHelp: return "⚠️ Need help"
+        case .sos: return "🆘 SOS — Need immediate assistance"
+        }
+    }
+}
+
+struct CrewCheckInPayload: Codable, Equatable, Sendable {
+    let status: CrewCheckInStatus
+    let batteryPercent: UInt8?
+
+    func encode() -> Data {
+        Data([status.rawValue, batteryPercent.map { min($0, 100) } ?? 0xFF])
+    }
+
+    static func decode(_ data: Data) -> CrewCheckInPayload? {
+        guard data.count >= 2, let status = CrewCheckInStatus(rawValue: data[0]) else { return nil }
+        let battery: UInt8? = data[1] == 0xFF ? nil : min(data[1], 100)
+        return CrewCheckInPayload(status: status, batteryPercent: battery)
+    }
+}
+
 /// Decrypted, signature-verified inner content of a group message.
 struct GroupMessagePlaintext: Equatable {
     let messageID: String
@@ -492,6 +845,10 @@ struct GroupMessagePlaintext: Equatable {
     /// sender inside the encrypted group envelope so BLE-formed groups learn
     /// each member's Nostr route automatically.
     let senderNostrPubkeyHex: String?
+    /// Optional sender-signed encrypted Crew Radar location beacon.
+    let crewLocation: CrewLocationBeacon?
+    /// Optional sender-signed structured Crew check-in payload.
+    let crewCheckIn: CrewCheckInPayload?
 
     init(
         messageID: String,
@@ -499,7 +856,9 @@ struct GroupMessagePlaintext: Equatable {
         senderNickname: String,
         timestampMs: UInt64,
         content: String,
-        senderNostrPubkeyHex: String? = nil
+        senderNostrPubkeyHex: String? = nil,
+        crewLocation: CrewLocationBeacon? = nil,
+        crewCheckIn: CrewCheckInPayload? = nil
     ) {
         self.messageID = messageID
         self.senderSigningKey = senderSigningKey
@@ -507,6 +866,8 @@ struct GroupMessagePlaintext: Equatable {
         self.timestampMs = timestampMs
         self.content = content
         self.senderNostrPubkeyHex = senderNostrPubkeyHex
+        self.crewLocation = crewLocation
+        self.crewCheckIn = crewCheckIn
     }
 }
 
@@ -523,6 +884,7 @@ enum GroupCryptoError: Error, Equatable {
 enum GroupCrypto {
     static let messageSigningDomain = Data("bitchat-group-msg-v1".utf8)
     static let nostrBindingDomain = Data("bitchat-group-nostr-bind-v1".utf8)
+    static let crewTelemetryDomain = Data("bitchat-crew-v1".utf8)
 
     /// Bidirectional cryptographic proof binding a group member's pinned Ed25519
     /// `senderSigningKey` to their x-only Nostr public key:
@@ -555,6 +917,32 @@ enum GroupCrypto {
         case senderNostrSigningSig = 0x08
         /// 64-byte BIP-340 Schnorr signature by `senderNostrPubkey` over `SHA256(nostrBindingContent)`.
         case senderNostrSchnorrSig = 0x09
+        /// Optional 15-byte encrypted Crew Radar location beacon (signed by `0x0C`).
+        case crewLocation = 0x0A
+        /// Optional 2-byte structured Crew Check-In payload (signed by `0x0C`).
+        case crewCheckIn = 0x0B
+        /// 64-byte Ed25519 signature by `senderSigningKey` binding `0x0A` / `0x0B` to this message.
+        case crewTelemetrySig = 0x0C
+    }
+
+    static func crewTelemetrySigningContent(
+        groupID: Data,
+        epoch: UInt32,
+        messageID: String,
+        timestampMs: UInt64,
+        locationBytes: Data?,
+        checkInBytes: Data?
+    ) -> Data {
+        var data = crewTelemetryDomain
+        data.append(groupID)
+        data.append(GroupTLV.epochData(epoch))
+        data.append(Data(messageID.utf8))
+        data.append(GroupTLV.timestampData(timestampMs))
+        data.append(UInt8(locationBytes?.count ?? 0))
+        if let locationBytes { data.append(locationBytes) }
+        data.append(UInt8(checkInBytes?.count ?? 0))
+        if let checkInBytes { data.append(checkInBytes) }
+        return data
     }
 
     /// Domain-separated preimage proving a bidirectional binding between a
@@ -657,6 +1045,8 @@ enum GroupCrypto {
         senderNickname: String,
         senderSigningKey: Data,
         senderNostrBinding: SignedNostrBinding? = nil,
+        crewLocation: CrewLocationBeacon? = nil,
+        crewCheckIn: CrewCheckInPayload? = nil,
         timestampMs: UInt64,
         groupID: Data,
         epoch: UInt32,
@@ -688,6 +1078,28 @@ enum GroupCrypto {
             try GroupTLV.put(InnerField.senderNostrPubkey.rawValue, binding.nostrPubkey, into: &inner)
             try GroupTLV.put(InnerField.senderNostrSigningSig.rawValue, binding.ed25519Signature, into: &inner)
             try GroupTLV.put(InnerField.senderNostrSchnorrSig.rawValue, binding.schnorrSignature, into: &inner)
+        }
+        if crewLocation != nil || crewCheckIn != nil {
+            let locBytes = crewLocation?.encode()
+            let checkBytes = crewCheckIn?.encode()
+            let telemetryContent = crewTelemetrySigningContent(
+                groupID: groupID,
+                epoch: epoch,
+                messageID: messageID,
+                timestampMs: timestampMs,
+                locationBytes: locBytes,
+                checkInBytes: checkBytes
+            )
+            guard let telemetrySig = sign(telemetryContent), telemetrySig.count == 64 else {
+                throw GroupCryptoError.signingFailed
+            }
+            if let locBytes {
+                try GroupTLV.put(InnerField.crewLocation.rawValue, locBytes, into: &inner)
+            }
+            if let checkBytes {
+                try GroupTLV.put(InnerField.crewCheckIn.rawValue, checkBytes, into: &inner)
+            }
+            try GroupTLV.put(InnerField.crewTelemetrySig.rawValue, telemetrySig, into: &inner)
         }
 
         do {
@@ -739,6 +1151,9 @@ enum GroupCrypto {
         var senderNostrPubkeyBytes: Data?
         var senderNostrSigningSig: Data?
         var senderNostrSchnorrSig: Data?
+        var rawCrewLocation: Data?
+        var rawCrewCheckIn: Data?
+        var crewTelemetrySig: Data?
         for (type, value) in fields {
             switch InnerField(rawValue: type) {
             case .messageID:
@@ -759,6 +1174,12 @@ enum GroupCrypto {
                 senderNostrSigningSig = value
             case .senderNostrSchnorrSig where value.count == 64:
                 senderNostrSchnorrSig = value
+            case .crewLocation where value.count == CrewLocationBeacon.wireByteCount:
+                rawCrewLocation = value
+            case .crewCheckIn where value.count >= 2:
+                rawCrewCheckIn = value
+            case .crewTelemetrySig where value.count == 64:
+                crewTelemetrySig = value
             default:
                 break
             }
@@ -779,6 +1200,24 @@ enum GroupCrypto {
         )
         guard verify(signature: signature, for: signingContent, publicKey: senderSigningKey) else {
             throw GroupCryptoError.badSenderSignature
+        }
+
+        // Verify sender's Ed25519 telemetry signature before trusting location or check-in pins.
+        var verifiedLocation: CrewLocationBeacon?
+        var verifiedCheckIn: CrewCheckInPayload?
+        if let telemetrySig = crewTelemetrySig, (rawCrewLocation != nil || rawCrewCheckIn != nil) {
+            let telemetryContent = crewTelemetrySigningContent(
+                groupID: envelope.groupID,
+                epoch: envelope.epoch,
+                messageID: messageID,
+                timestampMs: timestampMs,
+                locationBytes: rawCrewLocation,
+                checkInBytes: rawCrewCheckIn
+            )
+            if verify(signature: telemetrySig, for: telemetryContent, publicKey: senderSigningKey) {
+                verifiedLocation = rawCrewLocation.flatMap(CrewLocationBeacon.decode)
+                verifiedCheckIn = rawCrewCheckIn.flatMap(CrewCheckInPayload.decode)
+            }
         }
 
         // Only expose a learned Nostr route when backed by a valid bidirectional
@@ -806,7 +1245,9 @@ enum GroupCrypto {
             senderNickname: senderNickname,
             timestampMs: timestampMs,
             content: content,
-            senderNostrPubkeyHex: verifiedNostrPubkeyHex
+            senderNostrPubkeyHex: verifiedNostrPubkeyHex,
+            crewLocation: verifiedLocation,
+            crewCheckIn: verifiedCheckIn
         )
     }
 }

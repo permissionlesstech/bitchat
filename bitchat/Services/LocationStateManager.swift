@@ -73,6 +73,22 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     // MARK: - Published State (Channel)
 
     @Published private(set) var permissionState: PermissionState = .notDetermined
+    /// Opt-in coordinate & horizontal accuracy published ONLY while Offline Crew
+    /// Mode location sharing is active. Always nil by default and cleared on
+    /// stop, revocation, Stealth Mode, or panic wipe.
+    @Published private(set) var latestCrewCoordinate: CLLocationCoordinate2D?
+    @Published private(set) var latestCrewAccuracyMeters: Double?
+    private var crewCoordinateCaptureEnabled = false
+
+    func setCrewCoordinateCaptureEnabled(_ enabled: Bool) {
+        crewCoordinateCaptureEnabled = enabled && PrivacyModeSettings.mode != .stealth
+        if !crewCoordinateCaptureEnabled {
+            Task { @MainActor in
+                self.latestCrewCoordinate = nil
+                self.latestCrewAccuracyMeters = nil
+            }
+        }
+    }
     @Published private(set) var availableChannels: [GeohashChannel] = []
     @Published private(set) var selectedChannel: ChannelID = .mesh
     @Published var teleported: Bool = false
@@ -352,6 +368,14 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         // after it. It must not refill the channels the revocation cleared,
         // nor go out for geocoding.
         guard isAuthorizedNow, let loc = locations.last else { return }
+        if crewCoordinateCaptureEnabled && PrivacyModeSettings.mode != .stealth {
+            let coord = loc.coordinate
+            let accuracy = loc.horizontalAccuracy > 0 ? loc.horizontalAccuracy : 15
+            Task { @MainActor in
+                self.latestCrewCoordinate = coord
+                self.latestCrewAccuracyMeters = accuracy
+            }
+        }
         computeChannels(from: loc.coordinate)
         reverseGeocodeLocation(loc)
     }
@@ -398,6 +422,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             if newState != .authorized {
                 if !self.availableChannels.isEmpty { self.availableChannels = [] }
                 if !self.locationNames.isEmpty { self.locationNames = [:] }
+                self.latestCrewCoordinate = nil
+                self.latestCrewAccuracyMeters = nil
             }
             self.permissionState = newState
         }

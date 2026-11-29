@@ -202,6 +202,10 @@ final class PrivateConversationModel {
         return chatViewModel.groupStore.group(for: peerID)
     }
 
+    var groupStore: GroupStore {
+        chatViewModel.groupStore
+    }
+
     var myNoiseFingerprint: String {
         chatViewModel.myNoiseFingerprint()
     }
@@ -216,6 +220,63 @@ final class PrivateConversationModel {
         let result = chatViewModel.groupCoordinator.removeMember(fingerprint: fingerprint, from: groupPeerID)
         refreshSelectedConversation()
         return result
+    }
+
+    func promoteCoAdmin(fingerprint: String, in groupPeerID: PeerID) -> Bool {
+        let ok = chatViewModel.groupCoordinator.promoteCoAdmin(fingerprint: fingerprint, in: groupPeerID)
+        refreshSelectedConversation()
+        return ok
+    }
+
+    func demoteCoAdmin(fingerprint: String, in groupPeerID: PeerID) -> Bool {
+        let ok = chatViewModel.groupCoordinator.demoteCoAdmin(fingerprint: fingerprint, in: groupPeerID)
+        refreshSelectedConversation()
+        return ok
+    }
+
+    func setCrewModeEnabled(_ enabled: Bool, in groupPeerID: PeerID) -> Bool {
+        let ok = chatViewModel.groupCoordinator.setCrewModeEnabled(enabled, in: groupPeerID)
+        refreshSelectedConversation()
+        return ok
+    }
+
+    func sendCrewLocationBeacon(_ beacon: CrewLocationBeacon, to groupPeerID: PeerID) {
+        chatViewModel.groupCoordinator.sendCrewLocationBeacon(beacon, to: groupPeerID)
+    }
+
+    func sendCrewCheckIn(_ status: CrewCheckInStatus, location: CrewLocationBeacon?, to groupPeerID: PeerID) {
+        chatViewModel.groupCoordinator.sendCrewCheckIn(status, location: location, to: groupPeerID)
+    }
+
+    func crewInviteURL(for group: BitchatGroup) -> URL? {
+        guard let nostrID = try? NostrIdentityBridge.shared.getCurrentNostrIdentity() else {
+            return nil
+        }
+        let noisePub = chatViewModel.myNoisePublicKey()
+        let signingPub = chatViewModel.mySigningPublicKey()
+        guard noisePub.count == 32, signingPub.count == 32,
+              let invite = CrewInvite.makeSigned(
+                  group: group,
+                  inviterNickname: chatViewModel.nickname,
+                  inviterNoisePublicKey: noisePub,
+                  inviterSigningPublicKey: signingPub,
+                  inviterNostrIdentity: nostrID
+              ) else {
+            return nil
+        }
+        CrewRadarStore.shared.registerInviteToken(invite.inviteToken, for: group.groupID)
+        return invite.universalURL
+    }
+
+    func reloadIdentityAfterRestore() {
+        if let ble = chatViewModel.meshService as? BLEService {
+            ble.reloadIdentityFromKeychain()
+        }
+        chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
+        chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
+            DeviceLinkingService.shared.hasLinkedDevices
+        }
+        refreshSelectedConversation()
     }
 
     func leaveGroup(peerID: PeerID) -> CommandResult {
@@ -505,6 +566,13 @@ final class PrivateConversationModel {
             if let social = chatViewModel.identityManager.getSocialIdentity(for: fingerprint),
                !social.claimedNickname.isEmpty {
                 return social.claimedNickname
+            }
+        }
+
+        if conversationPeerID.isGeoDM {
+            let nostrName = chatViewModel.geohashDisplayName(for: conversationPeerID)
+            if !nostrName.isEmpty {
+                return nostrName
             }
         }
 

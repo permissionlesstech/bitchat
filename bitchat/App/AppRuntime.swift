@@ -5,6 +5,7 @@ import SwiftUI
 import Tor
 import UserNotifications
 #if os(iOS)
+import BackgroundTasks
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -276,6 +277,22 @@ final class AppRuntime: ObservableObject {
             _ = chatViewModel.acceptFriendInvite(invite)
             return
         }
+        if let crewInvite = CrewInvite.parse(url: url) {
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: crewInvite.inviterNoisePublicKey,
+                peerNostrPublicKey: crewInvite.inviterNostrNpub,
+                peerNickname: crewInvite.inviterNickname
+            )
+            chatViewModel.addSystemMessage(
+                String(
+                    format: String(localized: "crew.invite.accepted", defaultValue: "Added %@ for crew #%@ — they can now add you over mesh or Nostr", comment: "System notice after opening a Crew invite link"),
+                    locale: .current,
+                    crewInvite.inviterNickname,
+                    crewInvite.groupName
+                )
+            )
+            return
+        }
         if url.scheme?.lowercased() == "bitchat",
            url.host?.lowercased() == "geohash" {
             let geohash = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
@@ -292,6 +309,10 @@ final class AppRuntime: ObservableObject {
         guard chatViewModel.networkActivationAllowed else { return }
         chatViewModel.handleDidBecomeActive()
         checkForSharedContent()
+        chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
+            DeviceLinkingService.shared.hasLinkedDevices
+        }
+        Task { await CashuWalletStore.shared.syncPendingWithMints() }
     }
 
     #if os(macOS)
@@ -300,6 +321,47 @@ final class AppRuntime: ObservableObject {
         guard chatViewModel.networkActivationAllowed else { return }
         chatViewModel.handleDidBecomeActive()
         checkForSharedContent()
+        chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
+            DeviceLinkingService.shared.hasLinkedDevices
+        }
+        Task { await CashuWalletStore.shared.syncPendingWithMints() }
+    }
+    #endif
+
+    /// Executes a privacy-preserving silent push wake-up fetch: briefly wakes
+    /// Nostr DM relays, lets inbound kind-1059 envelopes decrypt & post local
+    /// notifications, flushes encrypted history, and disconnects cleanly.
+    func handleSilentPushWakeup(userInfo _: [AnyHashable: Any]) async -> PushWakeupFetchOutcome {
+        await PushWakeupService.shared.performBackgroundWakeFetch(budgetSeconds: 18.0) { [weak self] in
+            guard let self else { return 0 }
+            let beforeUnread = self.chatViewModel.unreadPrivateMessages.count
+            NostrRelayManager.shared.connect()
+            self.chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
+            try? await Task.sleep(for: .seconds(6))
+            self.chatViewModel.flushPersistedPrivateHistorySynchronously()
+            if !self.chatViewModel.isAppActive {
+                NostrRelayManager.shared.disconnect()
+            }
+            let afterUnread = self.chatViewModel.unreadPrivateMessages.count
+            return max(0, afterUnread - beforeUnread)
+        }
+    }
+
+    #if os(iOS)
+    func handleBackgroundRefreshTask(_ task: BGAppRefreshTask) async {
+        scheduleBackgroundRefreshIfNeeded()
+        let outcome = await handleSilentPushWakeup(userInfo: [:])
+        task.setTaskCompleted(success: outcome != .failed)
+    }
+
+    func scheduleBackgroundRefreshIfNeeded() {
+        guard PushWakeupSettings.isEnabled(),
+              PrivacyModeSettings.mode != .stealth else {
+            return
+        }
+        let request = BGAppRefreshTaskRequest(identifier: PushWakeupSettings.bgRefreshTaskIdentifier)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(request)
     }
     #endif
 
@@ -316,6 +378,7 @@ final class AppRuntime: ObservableObject {
             dependencies.endLocationLiveRefresh()
             chatViewModel.endGeohashSampling()
             dependencies.disconnectNostrRelays()
+            scheduleBackgroundRefreshIfNeeded()
             didEnterBackground = true
 
         case .active:
@@ -400,8 +463,43 @@ final class AppRuntime: ObservableObject {
         if (identifier.hasPrefix("private-") || identifier.hasPrefix("verify-")),
            let peerID = PeerID(str: userInfo["peerID"] as? String) {
             appChromeModel.dismissWalkieTalkie()
+            appChromeModel.requestRootTab(.chats)
             chatViewModel.startPrivateChat(with: peerID)
             clearDeliveredNotifications(forPrivatePeer: peerID)
+            return
+        }
+
+        if (userInfo["bitchat_wakeup"] as? Bool) == true || userInfo["senderNostrPubkey"] != nil {
+            appChromeModel.dismissWalkieTalkie()
+            appChromeModel.requestRootTab(.chats)
+            let senderHex = (userInfo["senderNostrPubkey"] as? String)?.lowercased()
+            let targetPeerID: PeerID?
+            if let mapped = PeerID(str: userInfo["peerID"] as? String) {
+                targetPeerID = mapped
+            } else if let senderHex, senderHex.count == 64 {
+                targetPeerID = PeerID(nostr_: senderHex)
+            } else {
+                targetPeerID = nil
+            }
+            if let targetPeerID {
+                if let senderHex, senderHex.count == 64 {
+                    chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
+                }
+                chatViewModel.startPrivateChat(with: targetPeerID)
+                if let senderHex, senderHex.count == 64,
+                   let content = userInfo["decryptedContent"] as? String, !content.isEmpty {
+                    let rumorID = (userInfo["rumorID"] as? String) ?? (userInfo["event_id"] as? String) ?? UUID().uuidString
+                    let createdAt = (userInfo["rumorTimestamp"] as? Int).map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
+                    chatViewModel.ingestPushDecryptedStandardNIP17Message(
+                        messageID: rumorID,
+                        content: content,
+                        senderPubkeyHex: senderHex,
+                        peerID: targetPeerID,
+                        timestamp: createdAt
+                    )
+                }
+                clearDeliveredNotifications(forPrivatePeer: targetPeerID)
+            }
             return
         }
 
@@ -431,6 +529,14 @@ final class AppRuntime: ObservableObject {
         forNotificationIdentifier identifier: String,
         userInfo: [AnyHashable: Any]
     ) async -> UNNotificationPresentationOptions {
+        // Suppress generic remote wake-up alerts while the app is already open
+        // in the foreground (the live Nostr connection delivers the real message),
+        // while still displaying explicit /v1/test-push probes.
+        if (userInfo["bitchat_wakeup"] as? Bool) == true,
+           (userInfo["event_id"] as? String) != "test-push" {
+            return []
+        }
+
         if identifier.hasPrefix("private-"), let peerID = PeerID(str: userInfo["peerID"] as? String) {
             if isActivelyViewingPrivatePeer(peerID) {
                 return []

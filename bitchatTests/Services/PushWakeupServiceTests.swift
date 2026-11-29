@@ -1,0 +1,222 @@
+//
+// PushWakeupServiceTests.swift
+// bitchatTests
+//
+// Tests for zero-knowledge blinded push wake-ups: rotating wake tags, Tor-routed
+// registration, Stealth Mode hard-disable, silent push fetch orchestration,
+// and panic wipe cleanup.
+//
+
+import BitFoundation
+import Foundation
+import Testing
+@testable import bitchat
+
+struct PushWakeupServiceTests {
+
+    @Test func blindedWakeTagRotatesDailyAndIsDeterministicWithinDay() throws {
+        let identity = try NostrIdentity.generate()
+        let day1a = Date(timeIntervalSince1970: 1_700_000_000)
+        let day1b = day1a.addingTimeInterval(600)
+        let day2 = day1a.addingTimeInterval(86_400)
+
+        let tag1a = PushWakeupService.blindedWakeTag(nostrPrivateKey: identity.privateKey, date: day1a)
+        let tag1b = PushWakeupService.blindedWakeTag(nostrPrivateKey: identity.privateKey, date: day1b)
+        let tag2 = PushWakeupService.blindedWakeTag(nostrPrivateKey: identity.privateKey, date: day2)
+
+        #expect(tag1a.count == 64)
+        #expect(tag1a == tag1b)
+        #expect(tag1a != tag2)
+    }
+
+    @Test @MainActor func registrationSendsBlindedTagAndStealthModeWipesToken() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-test-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let isStealth = MutableFlag(false)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { true },
+                awaitTorReady: { true },
+                isStealthMode: { isStealth.value },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        #expect(service.hasDeviceToken)
+
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        if case .registered(let host, _) = service.state {
+            #expect(host == "push.bitchat.free")
+        } else {
+            Issue.record("Expected registered state, got \(service.state)")
+        }
+
+        let regReq = try #require(requestBox.last)
+        #expect(regReq.url?.absoluteString == "https://push.bitchat.free/v1/register")
+        let authHeader = try #require(regReq.value(forHTTPHeaderField: "Authorization"))
+        #expect(authHeader.hasPrefix("Nostr "))
+        let authPayloadData = try #require(Data(base64Encoded: String(authHeader.dropFirst(6))))
+        let authEvent = try JSONDecoder().decode(NostrEvent.self, from: authPayloadData)
+        #expect(authEvent.kind == NostrProtocol.EventKind.httpAuth.rawValue)
+        #expect(authEvent.pubkey == identity.publicKeyHex)
+
+        let bodyData = try #require(regReq.httpBody)
+        let bodyJSON = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        #expect(bodyJSON["bundle_id"] as? String == BitchatApp.bundleID)
+        #expect(bodyJSON["silent_only"] as? Bool == false)
+        #expect(bodyJSON["sandbox"] is Bool)
+
+        // Background wake fetch returns .newData when messages arrive
+        let outcome = await service.performBackgroundWakeFetch(budgetSeconds: 5) { 2 }
+        #expect(outcome == .newData)
+
+        // Stealth mode unregisters and deletes APNs token from keychain
+        isStealth.value = true
+        await service.handleStealthModeActivated()
+        #expect(service.state == .disabled)
+        #expect(!service.hasDeviceToken)
+        #expect(requestBox.last?.url?.absoluteString == "https://push.bitchat.free/v1/unregister")
+
+        // Background fetch in Stealth Mode returns .noData immediately
+        let stealthOutcome = await service.performBackgroundWakeFetch(budgetSeconds: 5) { 5 }
+        #expect(stealthOutcome == .noData)
+    }
+
+    @Test @MainActor func panicWipeDeletesTokenAndSettings() throws {
+        let suiteName = "push-panic-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { false },
+                isTorEnabled: { true },
+                awaitTorReady: { false },
+                isStealthMode: { false },
+                performRequest: { _ in throw URLError(.notConnectedToInternet) },
+                currentNostrIdentity: { nil },
+                requestSystemPushRegistration: {},
+                now: { Date() }
+            )
+        )
+
+        service.updateDeviceToken(Data([0x01, 0x02, 0x03]))
+        PushWakeupSettings.setEnabled(true, in: defaults)
+        PushWakeupSettings.setGatewayURL("https://push.example.com", in: defaults)
+        #expect(service.hasDeviceToken)
+
+        service.resetForPanic()
+        #expect(!service.hasDeviceToken)
+        #expect(service.state == .disabled)
+        #expect(PushWakeupSettings.gatewayURL(in: defaults).isEmpty)
+        #expect(PushWakeupSettings.effectiveGatewayURL(in: defaults) == PushWakeupSettings.defaultGatewayURL)
+        #expect(!PushWakeupSettings.isEnabled(in: defaults))
+    }
+
+    @Test func extensionDeliveredEventIDConsumesOnce() throws {
+        let suiteName = "push-ext-dedup-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(["evt-abc"], forKey: PushNotificationExtensionBridge.deliveredEventIDsKey)
+        #expect(PushNotificationExtensionBridge.consumeDeliveredEventID("evt-abc", in: defaults))
+        #expect(!PushNotificationExtensionBridge.consumeDeliveredEventID("evt-abc", in: defaults))
+    }
+
+    @Test @MainActor func deletedPrivateChatTombstonesPersistAndBlockNostrReplay() throws {
+        let keychain = PreviewKeychainManager()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("tombstone-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("private-chats.sealed")
+
+        let deletedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let senderHex = String(repeating: "a", count: 64)
+        let peerID = PeerID(nostr_: senderHex)
+
+        let store1 = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        store1.recordDeletedPrivateMessages(
+            messageIDs: ["msg-old-1"],
+            keys: [peerID.id, senderHex],
+            deletedAt: deletedAt
+        )
+        store1.save(
+            from: ConversationStore(),
+            nostrKeyMapping: [:],
+            now: deletedAt,
+            synchronous: true
+        )
+
+        // Simulate cold app restart
+        let store2 = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let loaded = store2.load(now: deletedAt.addingTimeInterval(60))
+        #expect(loaded != nil)
+        #expect(store2.isDeletedPrivateMessage(
+            messageID: "msg-old-1",
+            peerID: peerID,
+            senderPubkey: senderHex,
+            timestamp: deletedAt.addingTimeInterval(-30)
+        ))
+        // Different message ID from before deletion watermark is also blocked
+        #expect(store2.isDeletedPrivateMessage(
+            messageID: "msg-old-2",
+            peerID: peerID,
+            senderPubkey: senderHex,
+            timestamp: deletedAt.addingTimeInterval(-5)
+        ))
+        // Brand-new message sent AFTER deletion arrives normally
+        #expect(!store2.isDeletedPrivateMessage(
+            messageID: "msg-new-1",
+            peerID: peerID,
+            senderPubkey: senderHex,
+            timestamp: deletedAt.addingTimeInterval(5)
+        ))
+    }
+}
+
+private final class RequestRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requests: [URLRequest] = []
+    func record(_ req: URLRequest) { lock.withLock { requests.append(req) } }
+    var last: URLRequest? { lock.withLock { requests.last } }
+}
+
+private final class MutableFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raw: Bool
+    init(_ initial: Bool) { self.raw = initial }
+    var value: Bool {
+        get { lock.withLock { raw } }
+        set { lock.withLock { raw = newValue } }
+    }
+}

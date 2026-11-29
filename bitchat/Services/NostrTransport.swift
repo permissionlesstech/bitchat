@@ -218,6 +218,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// Invoked on the main actor when a 1:1 Nostr DM send settles with NIP-01
     /// `OK` confirmation (`accepted == true`) or failure/offline drop (`false`).
     var onPrivateMessageSendResult: (@MainActor (_ messageID: String, _ peerID: PeerID, _ accepted: Bool) -> Void)?
+    /// Hook enabled when multi-device linking has at least one linked device;
+    /// publishes a standard NIP-17 self-copy to our own pubkey so Mac ↔ iPhone
+    /// timelines stay synchronized over Nostr.
+    var shouldPublishMultiDeviceSelfCopies: (@MainActor () -> Bool)?
     private let queue = DispatchQueue(label: "nostr.transport.state", attributes: .concurrent)
 
     @MainActor
@@ -394,6 +398,18 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 return
             }
             SecureLogger.debug("NostrTransport: preparing PM to \(recipientNpub.prefix(16))… id=\(messageID.prefix(8))…", category: .session)
+            let wireMode = NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)
+            if wireMode == .standardNIP17Plaintext {
+                sendNIP17PlaintextConfirmed(
+                    content: content,
+                    recipientHex: recipientHex,
+                    senderIdentity: senderIdentity,
+                    expectedGeneration: generation
+                ) { [weak self] accepted in
+                    self?.onPrivateMessageSendResult?(messageID, peerID, accepted)
+                }
+                return
+            }
             guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: content, messageID: messageID, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
                 SecureLogger.error("NostrTransport: failed to embed PM packet", category: .session)
                 onPrivateMessageSendResult?(messageID, peerID, false)
@@ -406,6 +422,14 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 expectedGeneration: generation
             ) { [weak self] accepted in
                 self?.onPrivateMessageSendResult?(messageID, peerID, accepted)
+                if accepted {
+                    self?.sendMultiDeviceSelfCopyIfLinked(
+                        content: content,
+                        peerRecipientHex: recipientHex,
+                        senderIdentity: senderIdentity,
+                        expectedGeneration: generation
+                    )
+                }
             }
         }
     }
@@ -756,6 +780,71 @@ extension NostrTransport {
         }
     }
 
+    /// Sends a standard NIP-17 / NIP-44 v2 plaintext DM to an interoperable
+    /// Nostr client (Damus, Amethyst, Primal, etc.) and also dispatches a
+    /// NIP-17 self-copy when linked devices are present.
+    @MainActor
+    private func sendNIP17PlaintextConfirmed(
+        content: String,
+        recipientHex: String,
+        senderIdentity: NostrIdentity,
+        expectedGeneration: UInt64,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        let dependencies = self.dependencies
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let event = try? NostrProtocol.createNIP17PrivateMessage(
+                content: content,
+                recipientPubkey: recipientHex,
+                senderIdentity: senderIdentity
+            ) else {
+                await MainActor.run { completion(false) }
+                return
+            }
+            await MainActor.run { [weak self] in
+                guard dependencies.ackPacer.currentGeneration() == expectedGeneration else {
+                    completion(false)
+                    return
+                }
+                dependencies.registerPendingGiftWrap(event.id)
+                dependencies.sendEventImmediately(event) { [weak self] accepted in
+                    completion(accepted)
+                    if accepted {
+                        self?.sendMultiDeviceSelfCopyIfLinked(
+                            content: content,
+                            peerRecipientHex: recipientHex,
+                            senderIdentity: senderIdentity,
+                            expectedGeneration: expectedGeneration
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func sendMultiDeviceSelfCopyIfLinked(
+        content: String,
+        peerRecipientHex: String,
+        senderIdentity: NostrIdentity,
+        expectedGeneration: UInt64
+    ) {
+        guard shouldPublishMultiDeviceSelfCopies?() == true else { return }
+        let dependencies = self.dependencies
+        Task.detached(priority: .utility) {
+            guard let selfCopy = try? NostrProtocol.createNIP17SelfCopy(
+                content: content,
+                peerRecipientPubkey: peerRecipientHex,
+                senderIdentity: senderIdentity
+            ) else { return }
+            await MainActor.run {
+                guard dependencies.ackPacer.currentGeneration() == expectedGeneration else { return }
+                dependencies.registerPendingGiftWrap(selfCopy.id)
+                dependencies.sendEvent(selfCopy)
+            }
+        }
+    }
+
     @MainActor
     private func sendWrappedMessageConfirmed(
         content: String,
@@ -786,6 +875,7 @@ extension NostrTransport {
             case .readDirect(let receipt, let peerID):
                 guard let recipientNpub = resolveRecipientNpub(for: peerID),
                       let recipientHex = npubToHex(recipientNpub),
+                      NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
                       let senderIdentity = try? dependencies.currentIdentity() else { return }
                 SecureLogger.debug("NostrTransport: preparing READ ack id=\(receipt.originalMessageID.prefix(8))…", category: .session)
                 guard let ack = NostrEmbeddedBitChat.encodeAckForNostr(type: .readReceipt, messageID: receipt.originalMessageID, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
@@ -797,6 +887,7 @@ extension NostrTransport {
             case .deliveredDirect(let messageID, let peerID):
                 guard let recipientNpub = resolveRecipientNpub(for: peerID),
                       let recipientHex = npubToHex(recipientNpub),
+                      NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
                       let senderIdentity = try? dependencies.currentIdentity() else { return }
                 SecureLogger.debug("NostrTransport: preparing DELIVERED ack id=\(messageID.prefix(8))…", category: .session)
                 guard let ack = NostrEmbeddedBitChat.encodeAckForNostr(type: .delivered, messageID: messageID, recipientPeerID: peerID, senderPeerID: senderPeerID) else {

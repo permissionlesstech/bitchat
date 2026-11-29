@@ -175,11 +175,30 @@ extension ChatViewModel {
             endPrivateChat()
         }
 
+        var deletedIDs: [String] = []
+        var deletedKeys: [String] = [peerID.id, pinKey]
+        var latestTimestamp = Date()
         for id in peerIDsToRemove {
+            let existingMessages = conversations.conversationsByID[.directPeer(id)]?.messages ?? []
+            for msg in existingMessages {
+                deletedIDs.append(msg.id)
+                if msg.timestamp > latestTimestamp {
+                    latestTimestamp = msg.timestamp
+                }
+            }
+            deletedKeys.append(id.id)
+            if let mappedNostr = nostrKeyMapping[id] {
+                deletedKeys.append(mappedNostr)
+            }
             conversations.removeConversation(.directPeer(id))
             encryptedHistoryStore.setTimer(.off, for: id)
             removeGeoDMGeohash(for: id)
         }
+        encryptedHistoryStore.recordDeletedPrivateMessages(
+            messageIDs: deletedIDs,
+            keys: deletedKeys,
+            deletedAt: latestTimestamp
+        )
         _ = pruneSentReadReceipts(keeping: conversations.directMessageIDs())
 
         // Remove any favorite entry for this contact so the deleted chat
@@ -197,6 +216,33 @@ extension ChatViewModel {
         }
 
         flushPersistedPrivateHistorySynchronously()
+    }
+
+    /// Immediately inserts a standard NIP-17 DM already decrypted by
+    /// `bitchatNotificationServiceExtension` when the user taps the notification,
+    /// so the opened chat displays the sender name and message without waiting for
+    /// Nostr relays to reconnect and replay the gift wrap.
+    func ingestPushDecryptedStandardNIP17Message(
+        messageID: String,
+        content: String,
+        senderPubkeyHex: String,
+        peerID: PeerID,
+        timestamp: Date
+    ) {
+        let normalizedPubkey = senderPubkeyHex.lowercased()
+        registerNostrKeyMapping(normalizedPubkey, for: peerID)
+        NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: normalizedPubkey)
+        guard let identity = try? NostrIdentityBridge.shared.getCurrentNostrIdentity() else { return }
+        privateConversationCoordinator.handleStandardNIP17Message(
+            messageID: messageID,
+            content: content,
+            senderPubkey: normalizedPubkey,
+            convKey: peerID,
+            id: identity,
+            messageTimestamp: timestamp,
+            isSelfCopy: false
+        )
+        markPrivateChatRead(peerID)
     }
 
     func pruneExpiredPrivateMessages(for peerID: PeerID, now: Date = Date()) {

@@ -201,14 +201,25 @@ final class GroupStore: ObservableObject {
         return lower
     }
 
-    /// Rotates the group key (creator-side removal/rotation): new random key,
-    /// epoch + 1, and the given roster. Returns the updated group and new key.
-    func rotateKey(groupID: Data, members: [GroupMember]) -> (group: BitchatGroup, key: Data)? {
+    /// Rotates the group key (admin-side removal/rotation/admin change): new random key,
+    /// epoch + 1, and updated roster/admins/crewMode. Returns the updated group and new key.
+    func rotateKey(
+        groupID: Data,
+        members: [GroupMember],
+        adminFingerprints: [String]? = nil,
+        crewModeEnabled: Bool? = nil
+    ) -> (group: BitchatGroup, key: Data)? {
         guard let existing = group(withID: groupID),
               let newKey = Self.randomBytes(BitchatGroup.keyLength) else { return nil }
         var rotated = existing
         rotated.epoch = existing.epoch &+ 1
         rotated.members = members
+        let memberFPs = Set(members.map(\.fingerprint))
+        let nextAdmins = (adminFingerprints ?? existing.adminFingerprints).filter { memberFPs.contains($0) }
+        rotated.adminFingerprints = nextAdmins.isEmpty ? [existing.creatorFingerprint] : nextAdmins
+        if let crewModeEnabled {
+            rotated.crewModeEnabled = crewModeEnabled
+        }
         guard upsert(rotated, key: newKey) else { return nil }
         return (rotated, newKey)
     }

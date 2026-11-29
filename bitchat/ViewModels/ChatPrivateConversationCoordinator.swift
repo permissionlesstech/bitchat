@@ -402,6 +402,90 @@ final class ChatPrivateConversationCoordinator {
         }
     }
 
+    /// Handles a standard NIP-17 / NIP-44 v2 plaintext DM from an external Nostr
+    /// client (Damus, Amethyst, Primal, etc.) or a multi-device NIP-17 self-copy
+    /// sent by another linked device sharing the same Nostr identity.
+    func handleStandardNIP17Message(
+        messageID: String,
+        content: String,
+        senderPubkey: String,
+        convKey: PeerID,
+        id: NostrIdentity,
+        messageTimestamp: Date,
+        isSelfCopy: Bool
+    ) {
+        if !isSelfCopy {
+            if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
+                || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
+                return
+            }
+        }
+
+        guard markInboundGeoDMSeen(messageID) else { return }
+
+        let conversationPeerID = consolidateAccountConversationAliases(for: convKey)
+        if context.privateChatsContainMessage(withID: messageID) { return }
+        if context.isDeletedPrivateMessage(
+            messageID: messageID,
+            peerID: conversationPeerID,
+            senderPubkey: senderPubkey,
+            timestamp: messageTimestamp
+        ) {
+            return
+        }
+
+        if isSelfCopy {
+            let peerNickname = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: conversationPeerID)
+            let message = BitchatMessage(
+                id: messageID,
+                sender: context.nickname,
+                content: content,
+                timestamp: messageTimestamp,
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: peerNickname,
+                senderPeerID: context.myPeerID,
+                deliveryStatus: .sent
+            )
+            context.appendPrivateMessage(message, to: conversationPeerID)
+            return
+        }
+
+        let senderName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
+        let message = BitchatMessage(
+            id: messageID,
+            sender: senderName,
+            content: content,
+            timestamp: messageTimestamp,
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: conversationPeerID,
+            deliveryStatus: .delivered(to: context.nickname, at: Date())
+        )
+
+        context.appendPrivateMessage(message, to: conversationPeerID)
+
+        let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
+        let wasReadBefore = context.sentReadReceipts.contains(messageID)
+        let shouldMarkUnread = !wasReadBefore && !isViewing
+        if shouldMarkUnread {
+            context.markPrivateChatUnread(conversationPeerID)
+        }
+        if !isViewing && shouldMarkUnread {
+            let alreadyNotifiedByExtension = PushNotificationExtensionBridge.consumeDeliveredEventID(messageID)
+            if !alreadyNotifiedByExtension {
+                let isCatchUp = Date().timeIntervalSince(messageTimestamp) > TransportConfig.notificationCatchUpThresholdSeconds
+                context.notifyPrivateMessage(
+                    from: senderName,
+                    message: content,
+                    peerID: conversationPeerID,
+                    isCatchUp: isCatchUp
+                )
+            }
+        }
+    }
+
     func handlePrivateMessage(
         _ payload: NoisePayload,
         senderPubkey: String,
@@ -454,6 +538,14 @@ final class ChatPrivateConversationCoordinator {
         let conversationPeerID = consolidateAccountConversationAliases(for: convKey)
 
         if context.privateChatsContainMessage(withID: messageId) { return }
+        if context.isDeletedPrivateMessage(
+            messageID: messageId,
+            peerID: conversationPeerID,
+            senderPubkey: senderPubkey,
+            timestamp: messageTimestamp
+        ) {
+            return
+        }
 
         let message = BitchatMessage(
             id: messageId,
@@ -486,7 +578,7 @@ final class ChatPrivateConversationCoordinator {
                 matchingActor: { $0.senderPeerID != context.myPeerID && $0.sender != context.nickname },
                 in: context.privateMessages(for: conversationPeerID)
             )
-            if !isReactionOff {
+            if !isReactionOff && !PushNotificationExtensionBridge.consumeDeliveredEventID(pm.messageID) {
                 let isCatchUp = Date().timeIntervalSince(messageTimestamp) > TransportConfig.notificationCatchUpThresholdSeconds
                 context.notifyPrivateMessage(
                     from: senderName,

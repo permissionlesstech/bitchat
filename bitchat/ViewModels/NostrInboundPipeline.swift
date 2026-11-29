@@ -68,6 +68,15 @@ protocol NostrInboundPipelineContext: AnyObject {
     func handleNostrGroupInvite(_ payload: Data, from senderPeerID: PeerID)
     func handleNostrGroupKeyUpdate(_ payload: Data, from senderPeerID: PeerID)
     func handleNostrGroupMessage(_ payload: Data, timestamp: Date)
+    func handleStandardNIP17Message(
+        messageID: String,
+        content: String,
+        senderPubkey: String,
+        convKey: PeerID,
+        id: NostrIdentity,
+        messageTimestamp: Date,
+        isSelfCopy: Bool
+    )
 }
 
 extension NostrInboundPipelineContext {
@@ -93,6 +102,28 @@ extension NostrInboundPipelineContext {
     func handleNostrGroupKeyUpdate(_ payload: Data, from senderPeerID: PeerID) {}
     func handleNostrGroupMessage(_ payload: Data, timestamp: Date) {}
     func hybridAccountDMConversationKey(forNostrPubkey nostrPubkey: String) -> PeerID? { nil }
+    func handleStandardNIP17Message(
+        messageID: String,
+        content: String,
+        senderPubkey: String,
+        convKey: PeerID,
+        id: NostrIdentity,
+        messageTimestamp: Date,
+        isSelfCopy: Bool
+    ) {
+        guard !isSelfCopy,
+              let packetData = PrivateMessagePacket(messageID: messageID, content: String(content.prefix(255))).encode() else {
+            return
+        }
+        handlePrivateMessage(
+            NoisePayload(type: .privateMessage, data: packetData),
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            id: id,
+            messageTimestamp: messageTimestamp,
+            isGeohashDM: false
+        )
+    }
 }
 
 extension ChatViewModel: NostrInboundPipelineContext {
@@ -162,6 +193,26 @@ extension ChatViewModel: NostrInboundPipelineContext {
 
     func handleNostrGroupMessage(_ payload: Data, timestamp: Date) {
         groupCoordinator.handleGroupMessagePayload(payload, timestamp: timestamp)
+    }
+
+    func handleStandardNIP17Message(
+        messageID: String,
+        content: String,
+        senderPubkey: String,
+        convKey: PeerID,
+        id: NostrIdentity,
+        messageTimestamp: Date,
+        isSelfCopy: Bool
+    ) {
+        privateConversationCoordinator.handleStandardNIP17Message(
+            messageID: messageID,
+            content: content,
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            id: id,
+            messageTimestamp: messageTimestamp,
+            isSelfCopy: isSelfCopy
+        )
     }
 }
 
@@ -379,11 +430,9 @@ final class NostrInboundPipeline {
         }
         guard let (recipientIdentity, wipeGeneration) = preDecrypt else { return }
 
-        let content: String
-        let senderPubkey: String
-        let rumorTimestamp: Int
+        let decrypted: NostrProtocol.DecryptedPrivateMessage
         do {
-            (content, senderPubkey, rumorTimestamp) = try NostrProtocol.decryptPrivateMessage(
+            decrypted = try NostrProtocol.decryptPrivateMessageDetailed(
                 giftWrap: giftWrap,
                 recipientIdentity: recipientIdentity,
                 outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
@@ -397,11 +446,17 @@ final class NostrInboundPipeline {
             return
         }
 
+        let content = decrypted.content
+        let senderPubkey = decrypted.senderPubkey
+        let rumorTimestamp = decrypted.timestamp
+
         guard Self.isPlausibleRumorTimestamp(rumorTimestamp) else {
             let label = isGeohashDM ? "GeoDM: dropping gift-wrap" : "Dropping Nostr DM"
             SecureLogger.warning("\(label) with implausible rumor timestamp id=\(giftWrap.id.prefix(8))…", category: .session)
             return
         }
+
+        let messageTimestamp = Date(timeIntervalSince1970: TimeInterval(rumorTimestamp))
 
         if isGeohashDM {
             SecureLogger.debug(
@@ -410,9 +465,58 @@ final class NostrInboundPipeline {
             )
         } else {
             if content.hasPrefix("verify:") { return }
-            guard content.hasPrefix("bitchat1:") else {
-                SecureLogger.debug("Ignoring non-embedded Nostr DM content", category: .session)
+            if !content.hasPrefix("bitchat1:") {
+                // Standard NIP-17 / NIP-44 v2 plaintext DM (from Damus, Amethyst, Primal,
+                // or a linked device's NIP-17 self-copy).
+                let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, content.utf8.count <= 16_384 else {
+                    return
+                }
+                let isSelfCopy = senderPubkey.lowercased() == recipientIdentity.publicKeyHex.lowercased()
+                let peerPubkey: String
+                if isSelfCopy {
+                    guard let targetPeer = decrypted.firstPeerRecipientPubkey(excluding: recipientIdentity.publicKeyHex) else {
+                        return
+                    }
+                    peerPubkey = targetPeer
+                } else {
+                    peerPubkey = senderPubkey.lowercased()
+                    NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerPubkey)
+                }
+
+                let messageID: String
+                if decrypted.rumorID.count == 64 {
+                    messageID = decrypted.rumorID
+                } else {
+                    let seed = "nip17:\(giftWrap.id):\(senderPubkey):\(rumorTimestamp)"
+                    messageID = Data(seed.utf8).sha256Fingerprint()
+                }
+
+                await MainActor.run {
+                    guard self.wipeGeneration == wipeGeneration else { return }
+                    let convKey: PeerID
+                    if let actualNoiseKey = self.findNoiseKey(for: peerPubkey) {
+                        convKey = PeerID(hexData: actualNoiseKey)
+                    } else if let hybridKey = context.hybridAccountDMConversationKey(forNostrPubkey: peerPubkey) {
+                        convKey = hybridKey
+                    } else {
+                        convKey = PeerID(nostr_: peerPubkey)
+                    }
+                    context.registerNostrKeyMapping(peerPubkey, for: convKey)
+                    context.handleStandardNIP17Message(
+                        messageID: messageID,
+                        content: content,
+                        senderPubkey: senderPubkey,
+                        convKey: convKey,
+                        id: recipientIdentity,
+                        messageTimestamp: messageTimestamp,
+                        isSelfCopy: isSelfCopy
+                    )
+                }
                 return
+            } else {
+                let mode: NostrPeerWireMode = decrypted.format == .nip44v2 ? .bitchatNIP44v2 : .bitchatLegacyV2
+                NostrPeerInteropStore.shared.recordMode(mode, forPubkeyHex: senderPubkey)
             }
         }
 
@@ -422,8 +526,6 @@ final class NostrInboundPipeline {
             }
             return
         }
-
-        let messageTimestamp = Date(timeIntervalSince1970: TimeInterval(rumorTimestamp))
 
         if !isGeohashDM, packet.type == MessageType.groupMessage.rawValue {
             let groupPayload = packet.payload

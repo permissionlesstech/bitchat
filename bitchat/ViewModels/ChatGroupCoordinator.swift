@@ -76,7 +76,7 @@ final class ChatGroupCoordinator {
         guard let group = selectedGroup() else {
             return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
         }
-        guard group.creatorFingerprint == context.myNoiseFingerprint() else {
+        guard group.isAdmin(fingerprint: context.myNoiseFingerprint()) else {
             return .error(message: String(localized: "system.group.creator_only", comment: "Error when a non-creator attempts a creator-only group action"))
         }
         guard let peerID = context.getPeerIDForNickname(nickname) else {
@@ -106,7 +106,7 @@ final class ChatGroupCoordinator {
         guard let group = selectedGroup() else {
             return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
         }
-        guard group.creatorFingerprint == context.myNoiseFingerprint() else {
+        guard group.isAdmin(fingerprint: context.myNoiseFingerprint()) else {
             return .error(message: String(localized: "system.group.creator_only", comment: "Error when a non-creator attempts a creator-only group action"))
         }
         guard let member = group.members.first(where: { $0.nickname.caseInsensitiveCompare(nickname) == .orderedSame }) else {
@@ -361,7 +361,7 @@ final class ChatGroupCoordinator {
         guard let group = context.groupStore.group(for: groupPeerID) else {
             return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
         }
-        guard group.creatorFingerprint == context.myNoiseFingerprint() else {
+        guard group.isAdmin(fingerprint: context.myNoiseFingerprint()) else {
             return .error(message: String(localized: "system.group.creator_only", comment: "Error when a non-creator attempts a creator-only group action"))
         }
         let displayName = context.peerNickname(for: peerID) ?? peerID.id
@@ -378,13 +378,198 @@ final class ChatGroupCoordinator {
         guard let group = context.groupStore.group(for: groupPeerID) else {
             return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
         }
-        guard group.creatorFingerprint == context.myNoiseFingerprint() else {
+        guard group.isAdmin(fingerprint: context.myNoiseFingerprint()) else {
             return .error(message: String(localized: "system.group.creator_only", comment: "Error when a non-creator attempts a creator-only group action"))
         }
         guard let member = group.members.first(where: { $0.fingerprint == fingerprint }) else {
             return .error(message: String(localized: "system.group.member_not_found", comment: "Error when the member to remove is not in the roster"))
         }
         return removeResolvedMember(member, from: group)
+    }
+
+    /// Promotes a roster member to co-admin and distributes a newly signed state update.
+    func promoteCoAdmin(fingerprint: String, in groupPeerID: PeerID) -> Bool {
+        guard let group = context.groupStore.group(for: groupPeerID),
+              group.isAdmin(fingerprint: context.myNoiseFingerprint()),
+              group.isMember(fingerprint: fingerprint),
+              !group.isAdmin(fingerprint: fingerprint) else {
+            return false
+        }
+        var admins = group.adminFingerprints
+        admins.append(fingerprint)
+        guard let (rotated, newKey) = context.groupStore.rotateKey(
+            groupID: group.groupID,
+            members: enrichedRoutingMembers(group.members, preserving: group.members),
+            adminFingerprints: admins
+        ), let payload = signedStatePayload(for: rotated, key: newKey) else {
+            return false
+        }
+        distributeState(payload, group: rotated, excluding: [], type: .keyUpdate)
+        return true
+    }
+
+    /// Demotes a co-admin (cannot demote the founder) and distributes an epoch rotation.
+    func demoteCoAdmin(fingerprint: String, in groupPeerID: PeerID) -> Bool {
+        guard let group = context.groupStore.group(for: groupPeerID),
+              group.isAdmin(fingerprint: context.myNoiseFingerprint()),
+              fingerprint != group.creatorFingerprint,
+              group.adminFingerprints.contains(fingerprint) else {
+            return false
+        }
+        let admins = group.adminFingerprints.filter { $0 != fingerprint }
+        guard let (rotated, newKey) = context.groupStore.rotateKey(
+            groupID: group.groupID,
+            members: enrichedRoutingMembers(group.members, preserving: group.members),
+            adminFingerprints: admins
+        ), let payload = signedStatePayload(for: rotated, key: newKey) else {
+            return false
+        }
+        distributeState(payload, group: rotated, excluding: [], type: .keyUpdate)
+        return true
+    }
+
+    /// Toggles Offline Crew Mode on a group (admin-only) and broadcasts updated state.
+    func setCrewModeEnabled(_ enabled: Bool, in groupPeerID: PeerID) -> Bool {
+        guard let group = context.groupStore.group(for: groupPeerID),
+              group.isAdmin(fingerprint: context.myNoiseFingerprint()),
+              group.crewModeEnabled != enabled else {
+            return false
+        }
+        guard let (rotated, newKey) = context.groupStore.rotateKey(
+            groupID: group.groupID,
+            members: enrichedRoutingMembers(group.members, preserving: group.members),
+            crewModeEnabled: enabled
+        ), let payload = signedStatePayload(for: rotated, key: newKey) else {
+            return false
+        }
+        distributeState(payload, group: rotated, excluding: [], type: .keyUpdate)
+        return true
+    }
+
+    /// Broadcasts a silent, sender-signed, end-to-end encrypted Crew Radar location pin
+    /// over BLE mesh + Nostr to all members of `groupPeerID`.
+    func sendCrewLocationBeacon(_ beacon: CrewLocationBeacon, to groupPeerID: PeerID) {
+        guard PrivacyModeSettings.mode != .stealth,
+              let group = context.groupStore.group(for: groupPeerID),
+              let key = context.groupStore.key(forGroupID: group.groupID) else {
+            return
+        }
+        let messageID = UUID().uuidString
+        let timestamp = Date()
+        let timestampMs = UInt64(max(0, timestamp.timeIntervalSince1970 * 1000))
+        let signingKey = context.mySigningPublicKey()
+        guard signingKey.count == 32 else { return }
+
+        guard let sealed = try? GroupCrypto.sealMessage(
+            content: "",
+            messageID: messageID,
+            senderNickname: context.nickname,
+            senderSigningKey: signingKey,
+            senderNostrBinding: currentSignedNostrBinding(),
+            crewLocation: beacon,
+            crewCheckIn: nil,
+            timestampMs: timestampMs,
+            groupID: group.groupID,
+            epoch: group.epoch,
+            key: key,
+            sign: { [weak context] data in context?.signWithNoiseKey(data) }
+        ) else {
+            return
+        }
+
+        CrewRadarStore.shared.recordTelemetry(
+            groupID: group.groupID,
+            memberFingerprint: context.myNoiseFingerprint(),
+            nickname: context.nickname,
+            location: beacon,
+            checkIn: nil,
+            timestamp: timestamp
+        )
+        context.broadcastGroupMessagePayload(sealed)
+        enqueueNostrFanout(sealed: sealed, messageID: messageID, group: group, hadMeshDelivery: true)
+    }
+
+    /// Broadcasts a structured Crew Check-In (e.g. Safe / Moving / Meetup / SOS)
+    /// with optional encrypted GPS pin over BLE mesh + Nostr.
+    func sendCrewCheckIn(
+        _ status: CrewCheckInStatus,
+        location: CrewLocationBeacon? = nil,
+        to groupPeerID: PeerID
+    ) {
+        guard let group = context.groupStore.group(for: groupPeerID),
+              let key = context.groupStore.key(forGroupID: group.groupID) else {
+            return
+        }
+        let messageID = UUID().uuidString
+        let timestamp = Date()
+        let timestampMs = UInt64(max(0, timestamp.timeIntervalSince1970 * 1000))
+        let signingKey = context.mySigningPublicKey()
+        guard signingKey.count == 32 else { return }
+
+        let safeLocation = PrivacyModeSettings.mode == .stealth ? nil : location
+        let checkIn = CrewCheckInPayload(status: status, batteryPercent: safeLocation?.batteryPercent)
+        var text = status.fallbackText
+        if let battery = checkIn.batteryPercent {
+            text += " · \(battery)%"
+        }
+
+        guard let sealed = try? GroupCrypto.sealMessage(
+            content: text,
+            messageID: messageID,
+            senderNickname: context.nickname,
+            senderSigningKey: signingKey,
+            senderNostrBinding: currentSignedNostrBinding(),
+            crewLocation: safeLocation,
+            crewCheckIn: checkIn,
+            timestampMs: timestampMs,
+            groupID: group.groupID,
+            epoch: group.epoch,
+            key: key,
+            sign: { [weak context] data in context?.signWithNoiseKey(data) }
+        ) else {
+            return
+        }
+
+        CrewRadarStore.shared.recordTelemetry(
+            groupID: group.groupID,
+            memberFingerprint: context.myNoiseFingerprint(),
+            nickname: context.nickname,
+            location: safeLocation,
+            checkIn: checkIn,
+            timestamp: timestamp
+        )
+
+        let localMessage = BitchatMessage(
+            id: messageID,
+            sender: context.nickname,
+            content: text,
+            timestamp: timestamp,
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: group.name,
+            senderPeerID: context.myPeerID,
+            deliveryStatus: .sent
+        )
+        _ = context.appendPrivateMessage(localMessage, to: groupPeerID)
+        context.broadcastGroupMessagePayload(sealed)
+        enqueueNostrFanout(sealed: sealed, messageID: messageID, group: group, hadMeshDelivery: true)
+    }
+
+    private func enqueueNostrFanout(sealed: Data, messageID: String, group: BitchatGroup, hadMeshDelivery: Bool) {
+        let myFP = context.myNoiseFingerprint()
+        let otherMembers = group.members.filter { $0.fingerprint != myFP }
+        guard !otherMembers.isEmpty else { return }
+        if let outbox = context.groupOutboxStore {
+            outbox.enqueue(GroupOutboxStore.Entry(
+                groupID: group.groupID,
+                messageID: messageID,
+                payload: sealed,
+                pendingMemberFingerprints: Set(otherMembers.map(\.fingerprint)),
+                hadMeshDeliveryAtSend: hadMeshDelivery,
+                createdAt: Date()
+            ))
+            flushPendingNostrDeliveries()
+        }
     }
 
     func leaveGroup(peerID groupPeerID: PeerID) -> CommandResult {
@@ -556,6 +741,25 @@ final class ChatGroupCoordinator {
             }
         }
 
+        // Record sender-signed Crew Radar location beacons and check-ins.
+        if plaintext.crewLocation != nil || plaintext.crewCheckIn != nil {
+            let senderName = member.nickname.isEmpty ? plaintext.senderNickname : member.nickname
+            let msgDate = min(Date(timeIntervalSince1970: TimeInterval(plaintext.timestampMs) / 1000), Date())
+            CrewRadarStore.shared.recordTelemetry(
+                groupID: group.groupID,
+                memberFingerprint: member.fingerprint,
+                nickname: senderName,
+                location: plaintext.crewLocation,
+                checkIn: plaintext.crewCheckIn,
+                timestamp: msgDate
+            )
+            // Pure silent location beacons carry empty `content` so they update
+            // the Crew Radar without cluttering the chat timeline.
+            if plaintext.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return
+            }
+        }
+
         let groupPeerID = group.peerID
         // Trust the authenticated inner timestamp (clamped so a future-dated
         // message cannot pin itself to the bottom of the timeline).
@@ -694,7 +898,13 @@ private extension ChatGroupCoordinator {
     }
 
     func signedStatePayload(for group: BitchatGroup, key: Data) -> Data? {
-        GroupStatePayload.makeSigned(group: group, key: key) { [weak context] data in
+        let myFingerprint = context.myNoiseFingerprint()
+        let signer = group.isAdmin(fingerprint: myFingerprint) ? myFingerprint : group.creatorFingerprint
+        return GroupStatePayload.makeSigned(
+            group: group,
+            key: key,
+            signerFingerprint: signer
+        ) { [weak context] data in
             context?.signWithNoiseKey(data)
         }?.encode()
     }
@@ -751,28 +961,32 @@ private extension ChatGroupCoordinator {
             return
         }
         let existing = context.groupStore.group(withID: state.groupID)
-        // The Noise/Nostr session authenticated `peerID`; require that the
-        // authenticated peer IS the creator whose key signed the state, so a
-        // member can't re-invite or rotate on the creator's behalf. For an
-        // existing group receiving a Nostr key update from a non-favorite
-        // creator, match the full Nostr sender pubkey against the pinned
-        // creator's `nostrPubkeyHex` (the creator's Ed25519 signature and
-        // stored-creator pin are still enforced below).
+        // Resolve the authenticated sender's Noise fingerprint over BLE or Nostr.
         let senderFingerprint: String? = {
             if let direct = context.meshFingerprint(for: peerID) {
                 return direct
             }
             if let existing,
-               let senderNostrHex = context.senderNostrPubkeyHex(for: peerID)?.lowercased(),
-               let creatorNostrHex = existing.creator?.nostrPubkeyHex?.lowercased(),
-               senderNostrHex == creatorNostrHex {
-                return existing.creatorFingerprint
+               let senderNostrHex = context.senderNostrPubkeyHex(for: peerID)?.lowercased() {
+                if let matchedAdmin = existing.members.first(where: {
+                    existing.isAdmin(fingerprint: $0.fingerprint)
+                        && $0.nostrPubkeyHex?.lowercased() == senderNostrHex
+                }) {
+                    return matchedAdmin.fingerprint
+                }
             }
             return nil
         }()
+
+        // For an existing group, require the authenticated sender to be an admin
+        // pinned in the STORED group AND match `state.signerFingerprint`.
+        // For a brand-new invite, require `senderFingerprint == state.signerFingerprint`
+        // (creator or co-admin listed in the signed invite).
+        let authorizedAdmins: Set<String>? = existing.map { Set($0.adminFingerprints).union([$0.creatorFingerprint]) }
         guard let senderFingerprint,
-              senderFingerprint == state.creatorFingerprint else {
-            SecureLogger.warning("Dropping group state from non-creator \(peerID.id.prefix(8))…", category: .security)
+              senderFingerprint == state.signerFingerprint,
+              (authorizedAdmins?.contains(senderFingerprint) ?? (senderFingerprint == state.creatorFingerprint || state.adminFingerprints.contains(senderFingerprint))) else {
+            SecureLogger.warning("Dropping group state from unauthorized sender \(peerID.id.prefix(8))…", category: .security)
             return
         }
         guard !context.isFingerprintBlocked(senderFingerprint) else {
@@ -786,8 +1000,8 @@ private extension ChatGroupCoordinator {
             SecureLogger.warning("Dropping group state with invalid name length (\(state.name.count) chars, \(state.name.utf8.count) bytes) from \(peerID.id.prefix(8))…", category: .security)
             return
         }
-        guard state.verifyCreatorSignature() else {
-            SecureLogger.warning("Dropping group state with invalid creator signature", category: .security)
+        guard state.verifyAuthorizedSignature(authorizedAdmins: authorizedAdmins) else {
+            SecureLogger.warning("Dropping group state with invalid admin signature", category: .security)
             return
         }
 

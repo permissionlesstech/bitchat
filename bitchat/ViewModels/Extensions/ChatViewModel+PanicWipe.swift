@@ -156,6 +156,13 @@ extension ChatViewModel {
         WaveformCache.shared.resetForPanic()
         ImageDownsampler.resetForPanic()
         CashuTokenDecoder.resetForPanic()
+        CashuWalletStore.shared.wipe()
+        NostrPeerInteropStore.shared.resetForPanic()
+        CrewRadarStore.shared.wipe()
+        LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
+        DeviceLinkingService.shared.resetForPanic()
+        PushWakeupService.shared.resetForPanic()
+        PublicChatModel.clearPersistedLastViewedMeshTimestamp()
         Color.clearPeerColorCache()
 
         // Drop private group outbox, keys, and rosters (keychain + disk)
