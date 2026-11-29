@@ -1033,6 +1033,7 @@ final class NostrRelayManager: ObservableObject {
             }
 
             self.torReadyWaitAttempts = 0
+            self.promoteAllPendingEOSECallbacks()
             self.connectToRelays(pending, shouldLog: true)
         }
     }
@@ -1144,6 +1145,13 @@ final class NostrRelayManager: ObservableObject {
                 self.eoseTrackers.removeValue(forKey: id)
                 tracker.callback()
             }
+        }
+    }
+
+    private func promoteAllPendingEOSECallbacks() {
+        let ids = Array(pendingEOSECallbacks.keys)
+        for id in ids {
+            startPendingEOSETrackingIfNeeded(id: id)
         }
     }
 
@@ -1517,9 +1525,9 @@ final class NostrRelayManager: ObservableObject {
             return
         }
         
-        // Check if this is a DNS or handshake error; treat as permanent
+        // Check if this is a DNS or (direct-mode) handshake error; treat as permanent
         let ns = error as NSError
-        if backoffPolicy.isPermanentDisconnectError(error) {
+        if backoffPolicy.isPermanentDisconnectError(error, viaTor: shouldUseTor) {
             if let index = relayIndexByURL[relayUrl] {
                 if relayStates[index].lastError == nil {
                     SecureLogger.warning("Nostr relay permanent failure for \(relayUrl) - not retrying (code=\(ns.code))", category: .session)
@@ -1672,7 +1680,8 @@ final class NostrRelayManager: ObservableObject {
             reconnectAttempts: r.reconnectAttempts,
             lastError: r.lastError,
             lastDisconnectedAt: r.lastDisconnectedAt,
-            now: dependencies.now()
+            now: dependencies.now(),
+            viaTor: shouldUseTor
         )
     }
 }

@@ -385,8 +385,6 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // message above only reaches geohash timelines; this is the chrome-level
     // signal that stays up until tor actually gets through.
     @Published var torBlocked: Bool = false
-    // Ensure we set up DM subscription only once per app session
-    var nostrHandlersSetup: Bool = false
     var geoChannelCoordinator: GeoChannelCoordinator?
 
     // MARK: - Caches

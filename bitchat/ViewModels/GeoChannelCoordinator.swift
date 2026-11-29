@@ -81,6 +81,7 @@ final class GeoChannelCoordinator {
         bookmarkedGeohashes = bookmarksStore.bookmarks
 
         locationManager.$selectedChannel
+            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] channel in
                 guard let self else { return }
@@ -146,9 +147,6 @@ final class GeoChannelCoordinator {
             }
             .store(in: &cancellables)
 
-        Task { @MainActor in
-            self.context?.switchLocationChannel(to: self.locationManager.selectedChannel)
-        }
         updateSampling()
     }
 

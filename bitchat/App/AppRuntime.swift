@@ -517,12 +517,7 @@ private extension AppRuntime {
         let isInitialConnection = !didHandleInitialNostrConnection
         didHandleInitialNostrConnection = true
 
-        if !chatViewModel.nostrHandlersSetup {
-            chatViewModel.setupNostrMessageHandling()
-            chatViewModel.nostrHandlersSetup = true
-        } else {
-            chatViewModel.ensureNostrMessageHandlingSubscribed()
-        }
+        chatViewModel.ensureNostrMessageHandlingSubscribed()
 
         if isInitialConnection {
             // If the app launched offline (or teleported before activation

@@ -143,4 +143,34 @@ struct NostrRelayPolicyTests {
             )
         )
     }
+
+    @Test func backoffPolicyRetriesBadServerResponseOverTorWhileKeepingDNSPermanent() {
+        let policy = NostrRelayBackoffPolicy.default
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let badServer = NSError(domain: NSURLErrorDomain, code: NSURLErrorBadServerResponse)
+        let cannotFindHost = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost)
+
+        // Over Tor, a single exit node returning -1011 must retry with backoff instead of instant ban.
+        #expect(!policy.isPermanentDisconnectError(badServer, viaTor: true))
+        #expect(
+            !policy.isPermanentlyFailed(
+                reconnectAttempts: 1,
+                lastError: badServer,
+                lastDisconnectedAt: now.addingTimeInterval(-10),
+                now: now,
+                viaTor: true
+            )
+        )
+
+        // DNS host-not-found stays permanent even over Tor.
+        #expect(
+            policy.isPermanentlyFailed(
+                reconnectAttempts: 1,
+                lastError: cannotFindHost,
+                lastDisconnectedAt: now.addingTimeInterval(-10),
+                now: now,
+                viaTor: true
+            )
+        )
+    }
 }

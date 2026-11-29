@@ -302,4 +302,24 @@ struct GeoChannelCoordinatorContextTests {
         for _ in 0..<10 { await Task.yield() }
         try? await Task.sleep(nanoseconds: 50_000_000)
     }
+
+    @Test @MainActor
+    func startupSwitchesInitialLocationChannelOnceWithoutDuplicateEmission() async {
+        let locationManager = makeLocationManager()
+        let initial = ChannelID.location(GeohashChannel(level: .region, geohash: "sr"))
+        locationManager.select(initial)
+        #expect(await waitUntil { locationManager.selectedChannel == initial })
+        let context = MockGeoChannelContext()
+        let coordinator = GeoChannelCoordinator(
+            locationManager: locationManager,
+            bookmarksStore: locationManager,
+            torManager: TorManager.shared,
+            context: context
+        )
+        _ = coordinator
+
+        #expect(await waitUntil { context.switchedChannels.count == 1 })
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(context.switchedChannels == [initial])
+    }
 }

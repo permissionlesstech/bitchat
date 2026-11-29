@@ -19,14 +19,18 @@ struct NostrRelayBackoffPolicy: Sendable {
         failureCooldownSeconds: TransportConfig.nostrRelayFailureCooldownSeconds
     )
 
-    /// DNS resolution and bad-server-response errors are treated as permanent
-    /// until the cooldown elapses (no tight retry loop).
-    func isPermanentDisconnectError(_ error: Error) -> Bool {
+    /// DNS resolution errors are treated as permanent until cooldown elapses.
+    /// On direct connections, `NSURLErrorBadServerResponse` (-1011) is also
+    /// treated as permanent; over Tor, however, a single exit node frequently
+    /// triggers HTTP 403/429/502/WAF challenges (-1011), so over Tor `-1011`
+    /// falls back to exponential backoff rather than an instant 5-minute ban.
+    func isPermanentDisconnectError(_ error: Error, viaTor: Bool = false) -> Bool {
         let description = error.localizedDescription.lowercased()
         let ns = error as NSError
-        return description.contains("hostname could not be found")
-            || description.contains("dns")
-            || (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorBadServerResponse)
+        if description.contains("hostname could not be found") || description.contains("dns") {
+            return true
+        }
+        return !viaTor && ns.domain == NSURLErrorDomain && ns.code == NSURLErrorBadServerResponse
     }
 
     /// Whether a relay is currently suppressed from automatic connection.
@@ -36,7 +40,8 @@ struct NostrRelayBackoffPolicy: Sendable {
         reconnectAttempts: Int,
         lastError: Error?,
         lastDisconnectedAt: Date?,
-        now: Date
+        now: Date,
+        viaTor: Bool = false
     ) -> Bool {
         if let lastDisconnectedAt,
            now.timeIntervalSince(lastDisconnectedAt) >= failureCooldownSeconds {
@@ -46,7 +51,10 @@ struct NostrRelayBackoffPolicy: Sendable {
             return true
         }
         if let ns = lastError as NSError?, ns.domain == NSURLErrorDomain {
-            if ns.code == NSURLErrorBadServerResponse || ns.code == NSURLErrorCannotFindHost {
+            if ns.code == NSURLErrorCannotFindHost {
+                return true
+            }
+            if !viaTor && ns.code == NSURLErrorBadServerResponse {
                 return true
             }
         }
