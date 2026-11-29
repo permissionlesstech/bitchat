@@ -86,18 +86,18 @@ final class GossipSyncManager {
     }
 
     struct Config {
-        var seenCapacity: Int = 1000          // max packets per sync (cap across types)
-        var gcsMaxBytes: Int = 400           // filter size budget (128..1024)
-        var gcsTargetFpr: Double = 0.01      // 1%
-        var maxMessageAgeSeconds: TimeInterval = 900  // 15 min - fragments/files/announces
+        var seenCapacity: Int = TransportConfig.syncSeenCapacity
+        var gcsMaxBytes: Int = TransportConfig.syncGCSMaxBytes
+        var gcsTargetFpr: Double = TransportConfig.syncGCSTargetFpr
+        var maxMessageAgeSeconds: TimeInterval = TransportConfig.syncMaxMessageAgeSeconds
         // Whole public messages stay sync-able much longer so devices carry
         // the room's recent history between partitions and across restarts.
-        var publicMessageMaxAgeSeconds: TimeInterval = 900
-        var maintenanceIntervalSeconds: TimeInterval = 30.0
-        var stalePeerCleanupIntervalSeconds: TimeInterval = 60.0
-        var stalePeerTimeoutSeconds: TimeInterval = 60.0
-        var fragmentCapacity: Int = 600
-        var fileTransferCapacity: Int = 200
+        var publicMessageMaxAgeSeconds: TimeInterval = TransportConfig.syncPublicMessageMaxAgeSeconds
+        var maintenanceIntervalSeconds: TimeInterval = TransportConfig.syncMaintenanceIntervalSeconds
+        var stalePeerCleanupIntervalSeconds: TimeInterval = TransportConfig.syncStalePeerCleanupIntervalSeconds
+        var stalePeerTimeoutSeconds: TimeInterval = TransportConfig.syncStalePeerTimeoutSeconds
+        var fragmentCapacity: Int = TransportConfig.syncFragmentCapacity
+        var fileTransferCapacity: Int = TransportConfig.syncFileTransferCapacity
         var groupMessageCapacity: Int = 200
         // Payload byte budgets on top of the count caps. Each sits well above
         // what the count cap holds in ordinary traffic (1000 chat messages,
@@ -107,21 +107,21 @@ final class GossipSyncManager {
         var fragmentByteBudget: Int = 1024 * 1024
         var fileTransferByteBudget: Int = 32 * 1024 * 1024
         var groupMessageByteBudget: Int = 4 * 1024 * 1024
-        var fragmentSyncIntervalSeconds: TimeInterval = 30.0
-        var fileTransferSyncIntervalSeconds: TimeInterval = 60.0
-        var messageSyncIntervalSeconds: TimeInterval = 15.0
+        var fragmentSyncIntervalSeconds: TimeInterval = TransportConfig.syncFragmentIntervalSeconds
+        var fileTransferSyncIntervalSeconds: TimeInterval = TransportConfig.syncFileTransferIntervalSeconds
+        var messageSyncIntervalSeconds: TimeInterval = TransportConfig.syncMessageIntervalSeconds
         // Board posts are few but long-lived (days, until each post's own
         // expiry), so they get a slow round with their own capacity instead
         // of competing with the 15-minute message window.
         var boardCapacity: Int = 200
         var boardSyncIntervalSeconds: TimeInterval = 60.0
-        var responseRateLimitMaxResponses: Int = 8
-        var responseRateLimitWindowSeconds: TimeInterval = 30.0
+        var responseRateLimitMaxResponses: Int = TransportConfig.syncResponseRateLimitMaxResponses
+        var responseRateLimitWindowSeconds: TimeInterval = TransportConfig.syncResponseRateLimitWindowSeconds
         // Prekey bundles: one per peer, own sync round, long freshness so
         // bundles persist mesh-wide while their owners are offline.
-        var prekeyBundleCapacity: Int = 200
-        var prekeyBundleSyncIntervalSeconds: TimeInterval = 60.0
-        var prekeyBundleMaxAgeSeconds: TimeInterval = 24 * 60 * 60
+        var prekeyBundleCapacity: Int = TransportConfig.syncPrekeyBundleCapacity
+        var prekeyBundleSyncIntervalSeconds: TimeInterval = TransportConfig.syncPrekeyBundleIntervalSeconds
+        var prekeyBundleMaxAgeSeconds: TimeInterval = TransportConfig.syncPrekeyBundleMaxAgeSeconds
         // Future bound for every store: matches the ingress skew so nothing
         // the radio accepts is refused here.
         var maxFutureSkewMs: UInt64 = TransportConfig.bleMaxTimestampSkewMs
@@ -220,25 +220,77 @@ final class GossipSyncManager {
         queue.asyncAfter(deadline: .now() + delaySeconds) { [weak self] in
             guard let self = self else { return }
 
-            var types: SyncTypeFlags = .publicMessages
+            var coreTypes: SyncTypeFlags = .publicMessages
             if self.config.groupMessageCapacity > 0 {
-                types.formUnion(.groupMessage)
-            }
-            if self.config.fragmentCapacity > 0 && self.config.fragmentSyncIntervalSeconds > 0 {
-                types.formUnion(.fragment)
-            }
-            if self.config.fileTransferCapacity > 0 && self.config.fileTransferSyncIntervalSeconds > 0 {
-                types.formUnion(.fileTransfer)
+                coreTypes.formUnion(.groupMessage)
             }
             if self.config.prekeyBundleCapacity > 0 && self.config.prekeyBundleSyncIntervalSeconds > 0 {
-                types.formUnion(.prekeyBundle)
+                coreTypes.formUnion(.prekeyBundle)
             }
             if self.config.boardCapacity > 0 && self.config.boardSyncIntervalSeconds > 0 && self.boardPacketsProvider != nil {
-                types.formUnion(.board)
+                coreTypes.formUnion(.board)
             }
-            let payload = self.buildGcsPayload(for: types)
-            self.sendRequestSync(to: peerID, payload: payload)
+
+            var mediaTypes: SyncTypeFlags = []
+            if self.config.fragmentCapacity > 0 && self.config.fragmentSyncIntervalSeconds > 0 {
+                mediaTypes.formUnion(.fragment)
+            }
+            if self.config.fileTransferCapacity > 0 && self.config.fileTransferSyncIntervalSeconds > 0 {
+                mediaTypes.formUnion(.fileTransfer)
+            }
+
+            if self.shouldSplitInitialSync(coreTypes: coreTypes, mediaTypes: mediaTypes) {
+                // Separate text/presence/boards/prekeys from high-volume media
+                // fragments when combining them would overflow the GCS filter
+                // budget and pull the `sinceTimestamp` cursor past older chat.
+                let corePayload = self.buildGcsPayload(for: coreTypes)
+                self.sendRequestSync(to: peerID, payload: corePayload)
+                let mediaPayload = self.buildGcsPayload(for: mediaTypes)
+                self.sendRequestSync(to: peerID, payload: mediaPayload)
+            } else {
+                let allTypes = coreTypes.union(mediaTypes)
+                let payload = self.buildGcsPayload(for: allTypes)
+                self.sendRequestSync(to: peerID, payload: payload)
+            }
         }
+    }
+
+    private func shouldSplitInitialSync(coreTypes: SyncTypeFlags, mediaTypes: SyncTypeFlags) -> Bool {
+        guard !mediaTypes.isEmpty else { return false }
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        func isFresh(_ pkt: BitchatPacket) -> Bool {
+            isPacketFresh(pkt, nowMs: nowMs)
+        }
+        var mediaCount = 0
+        if mediaTypes.contains(.fragment) {
+            mediaCount += fragments.allEntries(isFresh: isFresh).count
+        }
+        if mediaTypes.contains(.fileTransfer) {
+            mediaCount += fileTransfers.allEntries(isFresh: isFresh).count
+        }
+        guard mediaCount > 0 else { return false }
+
+        var coreCount = 0
+        if coreTypes.contains(.announce) {
+            coreCount += latestAnnouncementByPeer.values.filter { isFresh($0.packet) }.count
+        }
+        if coreTypes.contains(.message) {
+            coreCount += messages.allEntries(isFresh: isFresh).count
+        }
+        if coreTypes.contains(.groupMessage) {
+            coreCount += groupMessages.allEntries(isFresh: isFresh).count
+        }
+        if coreTypes.contains(.prekeyBundle) {
+            coreCount += latestPrekeyBundleByPeer.values.filter { isFresh($0.packet) }.count
+        }
+        if coreTypes.contains(.boardPost) {
+            coreCount += (boardPacketsProvider?() ?? []).count
+        }
+
+        let p = GCSFilter.deriveP(targetFpr: config.gcsTargetFpr)
+        let nMax = GCSFilter.estimateMaxElements(sizeBytes: config.gcsMaxBytes, p: p)
+        let cap = max(1, config.seenCapacity)
+        return (coreCount + mediaCount) > min(nMax, cap)
     }
 
     func onPublicPacketSeen(_ packet: BitchatPacket) {
@@ -294,52 +346,42 @@ final class GossipSyncManager {
 
     private func _onPublicPacketSeen(_ packet: BitchatPacket) {
         guard let messageType = MessageType(rawValue: packet.type) else { return }
-        let isBroadcastRecipient: Bool = {
-            guard let r = packet.recipientID else { return true }
-            return r.count == 8 && r.allSatisfy { $0 == 0xFF }
-        }()
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
 
-        switch messageType {
-        case .announce:
+        if messageType == .announce {
             guard isPacketFresh(packet, nowMs: nowMs) else { return }
+            let sender = PeerID(hexData: packet.senderID)
             guard isAnnouncementFresh(packet, nowMs: nowMs) else {
-                let sender = PeerID(hexData: packet.senderID)
-                removeState(for: sender)
+                expireStalePresence(for: sender)
                 return
             }
-            let sender = PeerID(hexData: packet.senderID)
-            let idBytes = PacketIdUtil.computeId(packet)
-            latestAnnouncementByPeer[sender] = StoredEntry(packet: packet, hash64: GCSFilter.hash64(idBytes))
+            latestAnnouncementByPeer[sender] = Self.makeEntry(packet).entry
+            return
+        }
+
+        guard BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
+              isPacketFresh(packet, nowMs: nowMs) else { return }
+
+        switch messageType {
         case .message:
-            guard isBroadcastRecipient else { return }
-            guard isPacketFresh(packet, nowMs: nowMs) else { return }
             let (idHex, entry) = Self.makeEntry(packet)
             messages.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.seenCapacity), byteBudget: config.messageByteBudget)
             archiveDirty = true
         case .fragment:
-            guard isBroadcastRecipient else { return }
-            guard isPacketFresh(packet, nowMs: nowMs) else { return }
             let (idHex, entry) = Self.makeEntry(packet)
             fragments.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.fragmentCapacity), byteBudget: config.fragmentByteBudget)
         case .fileTransfer:
-            guard isBroadcastRecipient else { return }
-            guard isPacketFresh(packet, nowMs: nowMs) else { return }
             let (idHex, entry) = Self.makeEntry(packet)
             fileTransfers.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.fileTransferCapacity), byteBudget: config.fileTransferByteBudget)
         case .groupMessage:
             // Opaque ciphertext to non-members; carried and served like any
             // other broadcast so members get backfill from any relay.
-            guard isBroadcastRecipient else { return }
-            guard isPacketFresh(packet, nowMs: nowMs) else { return }
             let (idHex, entry) = Self.makeEntry(packet)
             groupMessages.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.groupMessageCapacity), byteBudget: config.groupMessageByteBudget)
         case .prekeyBundle:
             // Callers only feed verified bundles here (own bundles at send
             // time, peers' after signature verification), so gossip never
             // spreads a bundle this node couldn't attribute.
-            guard isBroadcastRecipient else { return }
-            guard isPacketFresh(packet, nowMs: nowMs) else { return }
             // Key by the bundle's authenticated identity (its noise static key),
             // NOT the unauthenticated packet senderID. Otherwise one valid
             // bundle re-broadcast under many fabricated sender IDs would create
@@ -355,8 +397,7 @@ final class GossipSyncManager {
             // allowed so the cap can't block refreshes.
             guard latestPrekeyBundleByPeer[owner] != nil
                     || latestPrekeyBundleByPeer.count < max(1, config.prekeyBundleCapacity) else { return }
-            let idBytes = PacketIdUtil.computeId(packet)
-            latestPrekeyBundleByPeer[owner] = StoredEntry(packet: packet, hash64: GCSFilter.hash64(idBytes))
+            latestPrekeyBundleByPeer[owner] = Self.makeEntry(packet).entry
         default:
             break
         }
@@ -379,6 +420,8 @@ final class GossipSyncManager {
     }
 
     private func sendRequestSync(payload: Data) {
+        requestSyncManager.registerBroadcastRequest()
+
         let pkt = BitchatPacket(
             type: MessageType.requestSync.rawValue,
             senderID: mySenderIDData,
@@ -788,14 +831,23 @@ final class GossipSyncManager {
         }
         guard !stalePeerIDs.isEmpty else { return }
         for peerKey in stalePeerIDs {
-            removeState(for: peerKey)
+            expireStalePresence(for: peerKey)
         }
     }
 
-    // Explicit removal hook for LEAVE/stale peer
+    // Explicit removal hook for LEAVE or identity rotation
     func removeAnnouncementForPeer(_ peerID: PeerID) {
         queue.async { [weak self] in
             self?.removeState(for: peerID)
+        }
+    }
+
+    /// Passive reachability timeout: expire live presence and transient
+    /// fragments without wiping 6-hour public messages or 15-minute
+    /// group/file history, which age out on their own TTLs.
+    func expireStaleAnnouncementForPeer(_ peerID: PeerID) {
+        queue.async { [weak self] in
+            self?.expireStalePresence(for: peerID)
         }
     }
 
@@ -831,9 +883,14 @@ final class GossipSyncManager {
             self.archiveDirty = true
             // Persist now rather than waiting for maintenance: a relaunch in
             // the gap would restore the purged messages from disk.
-            self.persistArchiveIfDirty()
+            self.archiveDirty = false
             self.archive?.wipe()
         }
+    }
+
+    private func expireStalePresence(for peerID: PeerID) {
+        _ = latestAnnouncementByPeer.removeValue(forKey: peerID)
+        fragments.remove { PeerID(hexData: $0.senderID) == peerID }
     }
 
     private func removeState(for peerID: PeerID) {

@@ -21,6 +21,12 @@ enum ImageUtils {
     /// is what keeps a photo readable on the same radio.
     private static let targetImageBytes: Int = FileTransferLimits.maxImageBytes
     private static let maxSourceImageBytes: Int = 10 * 1024 * 1024
+    /// Generous local-source bounds for outgoing photos before ImageIO
+    /// downsamples them to `maxDimension` (448 px). Supports 12–48 MP iPhone
+    /// photos, panoramas, and 5K screenshots while still blocking absurd
+    /// crafted local image headers.
+    static let maxSourceDimensionPixels: Int = 16_384
+    static let maxSourceTotalPixels: Int = 100_000_000
 
     private static let timestampFormatterLock = NSLock()
     private static let timestampFormatter: DateFormatter = {
@@ -36,7 +42,11 @@ enum ImageUtils {
         return try autoreleasepool {
             let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
             guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
-                  ImageContainerValidator.validateDimensions(of: source) == nil else {
+                  ImageContainerValidator.validateDimensions(
+                    of: source,
+                    maxDimensionPixels: maxSourceDimensionPixels,
+                    maxTotalPixels: maxSourceTotalPixels
+                  ) == nil else {
                 throw ImageUtilsError.invalidImage
             }
 
@@ -90,17 +100,27 @@ enum ImageUtils {
     private static func scaledImage(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
         let size = image.size
         let maxSide = max(size.width, size.height)
-        let scale = maxSide > maxDimension ? maxDimension / maxSide : 1
-        let newSize = CGSize(width: size.width * scale, height: size.height * scale)
+        let needsDownscale = maxSide > maxDimension
+        let needsOrientationNormalization = image.imageOrientation != .up
+        guard needsDownscale || needsOrientationNormalization else { return image }
 
-        // Always redraw so EXIF orientation is baked in even when the
-        // pixel size already fits. Returning the original left
-        // `image.cgImage` rotated for camera stills under 512px.
-        UIGraphicsBeginImageContextWithOptions(newSize, true, 1.0)
-        image.draw(in: CGRect(origin: .zero, size: newSize))
-        let rendered = UIGraphicsGetImageFromCurrentImageContext()
-        UIGraphicsEndImageContext()
-        return rendered ?? image
+        let newSize: CGSize
+        if needsDownscale {
+            let scale = maxDimension / maxSide
+            newSize = CGSize(width: size.width * scale, height: size.height * scale)
+        } else {
+            newSize = size
+        }
+
+        // Draw into a fresh renderer so EXIF orientation is baked into pixel
+        // data before taking `.cgImage` (which drops `imageOrientation`).
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: newSize))
+        }
     }
     #else
     static func processImage(_ image: NSImage, maxDimension: CGFloat = 512, outputDirectory: URL? = nil) throws -> URL {
@@ -138,10 +158,12 @@ enum ImageUtils {
         let newSize = NSSize(width: size.width * scale, height: size.height * scale)
         let scaledImage = NSImage(size: newSize)
         scaledImage.lockFocus()
-        image.draw(in: NSRect(origin: .zero, size: newSize),
-                   from: NSRect(origin: .zero, size: size),
-                   operation: .copy,
-                   fraction: 1.0)
+        image.draw(
+            in: NSRect(origin: .zero, size: newSize),
+            from: NSRect(origin: .zero, size: size),
+            operation: .copy,
+            fraction: 1.0
+        )
         scaledImage.unlockFocus()
         return scaledImage
     }
@@ -164,7 +186,11 @@ enum ImageUtils {
         }
 
         let outputURL = try makeOutputURL(outputDirectory: outputDirectory)
+        #if os(iOS)
+        try jpegData.write(to: outputURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
         try jpegData.write(to: outputURL, options: .atomic)
+        #endif
         return outputURL
     }
 

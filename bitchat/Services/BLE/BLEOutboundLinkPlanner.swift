@@ -102,16 +102,13 @@ enum BLEOutboundLinkPlanner {
 
     static func directedPeerHint(for packet: BitchatPacket, explicitPeer: PeerID?) -> PeerID? {
         if let explicitPeer { return explicitPeer }
+        guard !BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID) else {
+            return nil
+        }
         if let recipient = PeerID(str: packet.recipientID?.hexEncodedString()), !recipient.isEmpty {
             return recipient
         }
         return nil
-    }
-
-    static func minimumLinkLimit(peripheralWriteLimits: [Int], centralNotifyLimits: [Int]) -> Int? {
-        [peripheralWriteLimits.min(), centralNotifyLimits.min()]
-            .compactMap { $0 }
-            .min()
     }
 
     static func shouldSpoolDirectedPacket(

@@ -91,15 +91,21 @@ final class BoardStore {
     private var posts: [StoredPost] = []
     private var tombstones: [StoredTombstone] = []
     private let queue = DispatchQueue(label: "chat.bitchat.board.store")
-    private let fileURL: URL?
+    private let fileStore: AppSupportFileStore
     private let now: () -> Date
 
     /// - Parameter fileURL: Overrides the on-disk location (tests). Ignored
     ///   when `persistsToDisk` is false.
     init(persistsToDisk: Bool = true, fileURL: URL? = nil, now: @escaping () -> Date = Date.init) {
         self.now = now
-        self.fileURL = persistsToDisk ? (fileURL ?? Self.defaultFileURL()) : nil
-        if self.fileURL != nil {
+        self.fileStore = AppSupportFileStore(
+            persistsToDisk: persistsToDisk,
+            fileURL: fileURL,
+            subdirectory: "board",
+            fileName: "posts.json",
+            protection: .untilFirstUserAuthentication
+        )
+        if self.fileStore.fileURL != nil {
             // Restore off the calling thread (cold launch on MainActor) on the
             // serial store queue. Every read/write (`posts`, `syncCandidates`,
             // `ingest`, `wipe`) serializes on `queue`, so callers are linearly
@@ -122,7 +128,8 @@ final class BoardStore {
             let result = ingestLocked(wire, packet: packet, rawPacket: rawPacket, nowMs: nowMs)
             if result == .accepted {
                 persistLocked()
-                if case .post(let post) = wire {
+                if case .post(let post) = wire,
+                   posts.contains(where: { $0.post.postID == post.postID }) {
                     DispatchQueue.main.async { [weak self] in
                         self?.postArrivals.send(post)
                     }
@@ -154,14 +161,26 @@ final class BoardStore {
 
     // MARK: - Maintenance
 
+    /// Drops expired posts and tombstones, updating `postsSnapshot` and disk
+    /// storage if anything changed.
+    func pruneExpired() {
+        let nowMs = currentMs()
+        queue.sync {
+            let postsBefore = posts.count
+            let tombstonesBefore = tombstones.count
+            pruneExpiredLocked(nowMs: nowMs)
+            if posts.count != postsBefore || tombstones.count != tombstonesBefore {
+                persistLocked()
+            }
+        }
+    }
+
     /// Panic wipe: drop all board data from memory and disk.
     func wipe() {
         queue.sync {
             posts.removeAll()
             tombstones.removeAll()
-            if let fileURL {
-                try? FileManager.default.removeItem(at: fileURL)
-            }
+            fileStore.removeIgnoringErrors()
             publishSnapshotLocked()
         }
         DispatchQueue.main.async { [weak self] in
@@ -248,14 +267,23 @@ final class BoardStore {
         retainUntilOverride: UInt64? = nil,
         publishSnapshot: Bool = true
     ) -> BoardIngestResult {
-        guard !tombstones.contains(where: { $0.tombstone.postID == tombstone.postID }) else { return .duplicate }
+        // Dedup by (postID, authorSigningKey) so an attacker's orphan tombstone
+        // signed with a different key cannot block the genuine author's
+        // tombstone from deleting their post.
+        guard !tombstones.contains(where: {
+            $0.tombstone.postID == tombstone.postID
+                && $0.tombstone.authorSigningKey == tombstone.authorSigningKey
+        }) else { return .duplicate }
 
         // Cap retention by both the claimed deletion time (so a doctored file
         // cannot pin a tombstone past any legal expiry) and the receive time:
         // deletedAt is sender-chosen, so a far-future value must not retain
         // the tombstone longer than any post still able to arrive could live.
+        let (deletedPlusLifetime, deletedOverflow) = tombstone.deletedAt
+            .addingReportingOverflow(Limits.orphanTombstoneLifetimeMs)
+        let claimedRetain = deletedOverflow ? UInt64.max : deletedPlusLifetime
         let maxRetain = min(
-            tombstone.deletedAt &+ Limits.orphanTombstoneLifetimeMs,
+            claimedRetain,
             nowMs &+ Limits.orphanTombstoneLifetimeMs &+ Limits.clockSkewMs
         )
         let retainUntil: UInt64
@@ -269,6 +297,10 @@ final class BoardStore {
             retainUntil = target.expiresAt
             isOrphan = false
             posts.remove(at: index)
+            tombstones.removeAll {
+                $0.tombstone.postID == tombstone.postID
+                    && $0.tombstone.authorSigningKey != tombstone.authorSigningKey
+            }
             if publishSnapshot {
                 publishSnapshotLocked()
             }
@@ -309,8 +341,10 @@ final class BoardStore {
 
     private func removeTombstonesLocked(_ victims: ArraySlice<StoredTombstone>) {
         guard !victims.isEmpty else { return }
-        let victimIDs = Set(victims.map { $0.tombstone.postID })
-        tombstones.removeAll { victimIDs.contains($0.tombstone.postID) }
+        let victimKeys = Set(victims.map { $0.tombstone.postID + $0.tombstone.authorSigningKey })
+        tombstones.removeAll {
+            $0.isOrphan && victimKeys.contains($0.tombstone.postID + $0.tombstone.authorSigningKey)
+        }
     }
 
     private func evictOldestLocked(from candidates: [StoredPost], keep: Int) {
@@ -345,33 +379,17 @@ final class BoardStore {
     // MARK: - Persistence
 
     private func persistLocked() {
-        guard let fileURL else { return }
         let payloads = posts.map { PersistedEntry(packet: $0.rawPacket, retainUntil: nil) }
             + tombstones.map { PersistedEntry(packet: $0.rawPacket, retainUntil: $0.retainUntil) }
         do {
-            if payloads.isEmpty {
-                try? FileManager.default.removeItem(at: fileURL)
-                return
-            }
-            try FileManager.default.createDirectory(
-                at: fileURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            let data = try JSONEncoder().encode(payloads)
-            var options: Data.WritingOptions = [.atomic]
-            #if os(iOS)
-            options.insert(.completeFileProtection)
-            #endif
-            try data.write(to: fileURL, options: options)
+            try fileStore.saveJSON(payloads, isEmpty: payloads.isEmpty)
         } catch {
             SecureLogger.error("Failed to persist board store: \(error)", category: .session)
         }
     }
 
     private func loadFromDiskLocked() {
-        guard let fileURL,
-              let data = try? Data(contentsOf: fileURL),
-              let payloads = try? JSONDecoder().decode([PersistedEntry].self, from: data) else {
+        guard let payloads = try? fileStore.loadJSON([PersistedEntry].self) else {
             return
         }
         let nowMs = currentMs()
@@ -390,17 +408,5 @@ final class BoardStore {
             )
         }
         publishSnapshotLocked()
-    }
-
-    private static func defaultFileURL() -> URL? {
-        guard let base = try? FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        ) else { return nil }
-        return base
-            .appendingPathComponent("board", isDirectory: true)
-            .appendingPathComponent("posts.json")
     }
 }

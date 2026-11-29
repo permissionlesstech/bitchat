@@ -31,9 +31,19 @@ final class BLEFragmentHandler {
         self.environment = environment
     }
 
-    func handle(_ packet: BitchatPacket, from peerID: PeerID) {
+    @discardableResult
+    func handle(_ packet: BitchatPacket, from peerID: PeerID, receivedFrom: PeerID? = nil) -> Bool {
         let env = environment
-        guard let header = BLEFragmentHeader(packet: packet) else { return }
+        let rsrResponder = packet.isRSR ? (receivedFrom ?? peerID) : nil
+        guard let header = BLEFragmentHeader(packet: packet, rsrResponder: rsrResponder) else { return false }
+
+        // REQUEST_SYNC is strictly link-local (ttl == 0) and never fragmented.
+        // Rejecting it here stops a relayed fragment from zeroing TTL on
+        // reassembly and triggering a mesh-wide gossip store replay.
+        if header.originalType == MessageType.requestSync.rawValue {
+            SecureLogger.warning("🚫 Dropping fragmented REQUEST_SYNC from \(peerID.id.prefix(8))…", category: .security)
+            return false
+        }
 
         // Sync replay legitimately hands us our own fragments back (the RSR
         // ttl=0 restore path): after a relaunch the fragment store starts
@@ -45,9 +55,12 @@ final class BLEFragmentHandler {
             if header.isBroadcastFragment {
                 env.trackPacketSeen(packet)
             }
-            return
+            return true
         }
 
+        // Keep broadcast sync tracking and mesh relay independent of local
+        // first-wins storage rejection so an injected conflicting fragment
+        // cannot suppress honest downstream copies or REQUEST_SYNC recovery.
         if header.isBroadcastFragment {
             env.trackPacketSeen(packet)
         }
@@ -56,29 +69,49 @@ final class BLEFragmentHandler {
 
         logFragmentAssemblyResult(assemblyResult)
 
-        guard case let .complete(completedHeader, reassembled, _) = assemblyResult else { return }
+        switch assemblyResult {
+        case .oversized, .mismatched, .stored:
+            return true
+        case let .complete(completedHeader, reassembled, _):
+            // Decode the original packet bytes we reassembled, so flags/compression are preserved
+            if var originalPacket = BinaryProtocol.decode(reassembled) {
+                // Fragments served via gossip sync carry `isRSR` on the outer
+                // fragment envelopes; propagate that onto the reassembled inner
+                // packet so ingress validation accepts older synced payloads
+                // against the active REQUEST_SYNC responder rather than the
+                // original inner author.
+                if completedHeader.isRSR {
+                    originalPacket.isRSR = true
+                }
 
-        // Decode the original packet bytes we reassembled, so flags/compression are preserved
-        if var originalPacket = BinaryProtocol.decode(reassembled) {
-
-            // Reassembled packet validation. Both platforms' fragmenters copy
-            // the inner type into every fragment, and the assembly was sized
-            // for that claim, so a packet of any other type is forged.
-            let innerSender = PeerID(hexData: originalPacket.senderID)
-            if originalPacket.type != completedHeader.originalType {
-                SecureLogger.warning(
-                    "🚫 Reassembled packet id=\(completedHeader.idLogString) is type \(originalPacket.type), fragments claimed \(completedHeader.originalType)",
-                    category: .security
-                )
-            } else if !env.isAcceptedIngressPayload(originalPacket, innerSender) {
-                // Cleanup below
+                // Reassembled packet validation. Both platforms' fragmenters copy
+                // the inner type into every fragment, and the assembly was sized
+                // for that claim, so a packet of any other type is forged.
+                let innerSender = PeerID(hexData: originalPacket.senderID)
+                let validationPeer = originalPacket.isRSR
+                    ? (completedHeader.rsrResponder ?? receivedFrom ?? innerSender)
+                    : innerSender
+                if originalPacket.type != completedHeader.originalType {
+                    SecureLogger.warning(
+                        "🚫 Reassembled packet id=\(completedHeader.idLogString) is type \(originalPacket.type), fragments claimed \(completedHeader.originalType)",
+                        category: .security
+                    )
+                    return false
+                } else if originalPacket.type == MessageType.requestSync.rawValue {
+                    SecureLogger.warning("🚫 Dropping reassembled REQUEST_SYNC from \(peerID.id.prefix(8))…", category: .security)
+                    return false
+                } else if !env.isAcceptedIngressPayload(originalPacket, validationPeer) {
+                    return false
+                } else {
+                    SecureLogger.debug("✅ Reassembled packet id=\(completedHeader.idLogString) type=\(originalPacket.type) bytes=\(reassembled.count)", category: .session)
+                    originalPacket.ttl = 0
+                    env.processReassembledPacket(originalPacket, receivedFrom ?? peerID)
+                    return true
+                }
             } else {
-                SecureLogger.debug("✅ Reassembled packet id=\(completedHeader.idLogString) type=\(originalPacket.type) bytes=\(reassembled.count)", category: .session)
-                originalPacket.ttl = 0
-                env.processReassembledPacket(originalPacket, peerID)
+                SecureLogger.error("❌ Failed to decode reassembled packet (type=\(completedHeader.originalType), total=\(completedHeader.total))", category: .session)
+                return false
             }
-        } else {
-            SecureLogger.error("❌ Failed to decode reassembled packet (type=\(completedHeader.originalType), total=\(completedHeader.total))", category: .session)
         }
     }
 
@@ -102,6 +135,12 @@ final class BLEFragmentHandler {
             logStartedIfNeeded(header: header, started: started)
             SecureLogger.warning(
                 "🚫 Fragment assembly exceeds size limit (\(projectedSize) bytes > \(limit)), evicting. Type=\(header.originalType) Index=\(header.index)/\(header.total)",
+                category: .security
+            )
+
+        case let .mismatched(header, expectedTotal, expectedOriginalType):
+            SecureLogger.warning(
+                "🚫 Dropping mismatched fragment for id=\(header.idLogString): got total=\(header.total) type=\(header.originalType), expected total=\(expectedTotal) type=\(expectedOriginalType)",
                 category: .security
             )
         }

@@ -33,8 +33,6 @@ protocol ChatVerificationContext: AnyObject {
     func setEncryptionStatus(_ status: EncryptionStatus?, for peerID: PeerID)
     func updateEncryptionStatus(for peerID: PeerID)
     func invalidateEncryptionCache(for peerID: PeerID?)
-    /// Signals that verification state changed so observers refresh (e.g. `objectWillChange.send()`).
-    func notifyUIChanged()
 
     // MARK: Peers
     var unifiedPeers: [BitchatPeer] { get }
@@ -63,6 +61,10 @@ protocol ChatVerificationContext: AnyObject {
     /// session and still pending an ack. Both ephemeral and stable aliases
     /// are supplied because either can own the outbox entry.
     func retrySecurePrivateMessagesAfterAuthentication(for peerIDAliases: [PeerID])
+    /// Re-runs the read-receipt scan if the user is actively viewing one of
+    /// the newly authenticated peer's conversation aliases (recovering any
+    /// receipts evicted from the pre-handshake queue).
+    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID])
     func sendVerifyChallenge(to peerID: PeerID, noiseKeyHex: String, nonceA: Data)
     func sendVerifyResponse(to peerID: PeerID, noiseKeyHex: String, nonceA: Data)
 
@@ -129,6 +131,9 @@ extension ChatViewModel: ChatVerificationContext {
         messageRouter.retrySecurePrivateMessagesAfterAuthentication(for: peerIDAliases)
     }
 
+    // `retryPendingReadReceiptsIfViewing(peerIDAliases:)` is shared with
+    // `ChatTransportEventContext` and implemented in `ChatTransportEventCoordinator.swift`.
+
     /// QR verification rides the mesh's Noise sessions only.
     private var verifyTransport: MeshVerifying? { meshService as? MeshVerifying }
 
@@ -141,7 +146,7 @@ extension ChatViewModel: ChatVerificationContext {
     }
 
     func postLocalNotification(title: String, body: String, identifier: String) {
-        NotificationService.shared.sendLocalNotification(title: title, body: body, identifier: identifier)
+        NotificationService.shared.sendVerificationNotification(title: title, body: body, identifier: identifier)
     }
 }
 
@@ -214,7 +219,6 @@ final class ChatVerificationCoordinator {
         }
 
         context.invalidateEncryptionCache(for: nil)
-        context.notifyUIChanged()
     }
 
     func setupNoiseCallbacks() {
@@ -264,6 +268,7 @@ final class ChatVerificationCoordinator {
                         peerIDAliases.append(stablePeerID)
                     }
                     self.context.retrySecurePrivateMessagesAfterAuthentication(for: peerIDAliases)
+                    self.context.retryPendingReadReceiptsIfViewing(peerIDAliases: peerIDAliases)
 
                     if var pending = self.pendingQRVerifications[peerID], pending.sent == false {
                         self.context.sendVerifyChallenge(
