@@ -22,6 +22,8 @@ bitchat is designed for private, account-free communication. This policy describ
 
 2. **Nickname, preferences, and relationships**
    - Your nickname, settings, favorites, petnames, read-receipt identifiers, and bounded operational metadata are stored locally.
+   - Your **private following list** for Home Feed (followed Nostr public keys and optional local aliases) is stored locally in the system keychain; bitchat does not publish a public Nostr `kind 3` contact list.
+   - If you opt in to a **Public Handle**, your chosen display name and bio are stored locally and published as a public Nostr `kind 0` profile event on relays. Public Handle is off by default.
    - The share extension can retain one item you choose to share in the app-group preferences for up to 24 hours. The app shows the destination and a preview for review; it does not send the item automatically. The item is cleared when you add it to the composer, cancel, panic-wipe, or it expires.
 
 3. **Private group state**
@@ -80,10 +82,13 @@ Private group members receive the group's name, roster, key epoch, and encrypted
 Internet-backed features are optional. When enabled or used:
 
 - Private fallback messages use BitChat's app-specific encrypted envelopes. This format is not NIP-17, NIP-44, or NIP-59 compatible. Relays can observe the recipient public-key tag, event timing and size, and network metadata, but not the message plaintext or stable sender identity.
-- Public location-channel messages, notes, notices, and presence include a geohash tag, event kind, timestamp, and a public key. A geohash reveals an approximate area; finer precision reveals a smaller area.
+- Public location-channel messages, notes, Place Feed posts, threaded replies, emoji reactions (`kind 1`, `kind 7`), notices, and presence include a geohash tag, event kind, timestamp, and a public key. A geohash reveals an approximate area; finer precision reveals a smaller area.
+- If you enable **Public Handle** (off by default), your `kind 0` profile metadata and any global Home Feed posts are published publicly to your configured Nostr relays under your primary Nostr public key.
+- Optional **Blossom image attachments** on Place Feed posts strip EXIF/GPS metadata locally before uploading to a third-party Blossom media server (default `blossom.primal.net`, configurable in settings) and include the public URL and SHA-256 hash in the post's `imeta` tag. When Tor routing is enabled, uploads and downloads route fail-closed through Tor, and remote images require an explicit tap to load.
+- **Read receipts** for private messages are on by default in Everyday Mode (and can be turned off in Settings) and are always off in Stealth Mode.
 - The optional mesh bridge publishes bridge-enabled public mesh messages and presence to a neighborhood rendezvous cell. Those messages are public to participants and relays for that cell. A per-message “nearby only” choice prevents that message from crossing the bridge.
 - Bridge courier drops contain opaque end-to-end encrypted envelopes and a rotating recipient tag. Relays still observe timing and network metadata.
-- A device with gateway features enabled may relay signed bridge/location traffic or opaque courier envelopes for nearby mesh devices.
+- A device with gateway features enabled may relay signed bridge/location traffic (including Place Feed posts and reactions) or opaque courier envelopes for nearby mesh devices.
 
 Nostr relays are operated by third parties. Their retention, logging, availability, and privacy practices are outside the project's control. Public events and encrypted events may remain on relays according to each relay's policy.
 
@@ -91,8 +96,8 @@ You can add custom `wss://` relays yourself in settings. Added relays are stored
 
 bitchat offers two privacy postures that you can choose during setup or switch anytime in Settings:
 
-- **Everyday Mode** (default on fresh 2.0 installs): Connects directly to Nostr relays when internet features are used for fast startup, and stores encrypted private chat history on your device. While Tor routing is off, every relay you connect to can see your IP address, including relays carrying your private messages.
-- **Stealth Mode**: Routes all internet traffic through Tor (fail-closed), keeps chat timelines in RAM only, enforces hidden lock-screen previews, and arms the triple-tap panic wipe gesture on the header bar.
+- **Everyday Mode** (default on fresh 2.0 installs): Connects directly to Nostr relays when internet features are used for fast startup, stores encrypted private chat history on your device, and sends private-message read receipts unless turned off in Settings. While Tor routing is off, every relay or Blossom server you connect to can see your IP address, including relays carrying your private messages.
+- **Stealth Mode**: Routes all internet traffic (relays and Blossom media) through Tor (fail-closed), keeps chat timelines in RAM only, enforces hidden lock-screen previews, disables outbound read receipts, requires tap-to-load for remote feed images, and arms the triple-tap panic wipe gesture on the header bar.
 - **Upgrades from 1.x**: Existing installs preserve their prior Tor setting (keeping Tor on for users who relied on the 1.x Tor-on default) and RAM-only history until you explicitly choose a mode.
 
 Tor routing can also be toggled independently in Settings at any time.
