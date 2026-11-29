@@ -310,7 +310,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
 
     /// Copies PCM samples from CoreAudio's tap buffer into an owned buffer before
     /// handing off asynchronously so CoreAudio cannot recycle storage mid-encode.
-    private static func copyPCMBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+    static func copyPCMBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         let frameLength = buffer.frameLength
         guard frameLength > 0,
               let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: frameLength)
@@ -321,6 +321,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
         guard srcList.count == dstList.count else { return nil }
         for index in 0..<srcList.count {
             let byteCount = Int(srcList[index].mDataByteSize)
+            guard byteCount <= Int(dstList[index].mDataByteSize) else { return nil }
             guard byteCount > 0,
                   let srcData = srcList[index].mData,
                   let dstData = dstList[index].mData else { continue }
