@@ -1031,7 +1031,6 @@ final class ChatPrivateConversationCoordinator {
             // via ordered append (dedup by ID) instead.
             var partiallyMigratedMessages: [BitchatMessage] = []
             var oldPeerIDsToRemove: [PeerID] = []
-            var didMigrate = false
             let cutoffTime = Date().addingTimeInterval(-TransportConfig.uiMigrationCutoffSeconds)
 
             for (oldPeerID, messages) in context.privateChats where oldPeerID != peerID {
@@ -1042,7 +1041,6 @@ final class ChatPrivateConversationCoordinator {
                 if let currentFp = currentFingerprint,
                    let oldFp = oldFingerprint,
                    currentFp == oldFp {
-                    didMigrate = true
                     if recentMessages.count == messages.count {
                         oldPeerIDsToRemove.append(oldPeerID)
                     } else {
@@ -1076,9 +1074,6 @@ final class ChatPrivateConversationCoordinator {
 
             for message in partiallyMigratedMessages {
                 context.appendPrivateMessage(message, to: peerID)
-            }
-
-            if didMigrate {
             }
         }
     }

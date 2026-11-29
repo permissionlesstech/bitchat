@@ -8,8 +8,8 @@ import UIKit
 #endif
 
 /// BLEService — Bluetooth Mesh Transport
-/// - Emits events exclusively via `BitchatDelegate` for UI.
-/// - ChatViewModel must consume delegate callbacks (`didReceivePublicMessage`, `didReceiveNoisePayload`).
+/// - Emits typed `TransportEvent`s to `eventDelegate` for UI.
+/// - ChatViewModel consumes them in `didReceiveTransportEvent(_:)`.
 final class BLEService: NSObject {
     
     // MARK: - Constants

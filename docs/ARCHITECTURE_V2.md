@@ -41,7 +41,7 @@ This branch starts a larger simplification effort focused on performance, reliab
 
 ## Transport Follow-Up
 
-The Bluetooth architecture branch begins step 2 by adding a typed `TransportEvent` boundary while preserving the legacy `BitchatDelegate` bridge. New transport code should emit typed events first, with delegate forwarding used only as a compatibility adapter during migration.
+The Bluetooth architecture branch begins step 2 by adding a typed `TransportEvent` boundary. Transports now emit typed events to `TransportEventDelegate`; #1910 removed the legacy `BitchatDelegate` bridge.
 
 The branch also starts carving performance-sensitive BLE scheduling state out of `BLEService`: pending write backpressure now lives in `BLEOutboundWriteBuffer`, giving the outbound hot path a focused, unit-tested component before deeper fragmentation and link-scheduler work.
 

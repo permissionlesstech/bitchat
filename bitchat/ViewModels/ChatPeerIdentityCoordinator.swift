@@ -111,16 +111,15 @@ protocol ChatPeerIdentityContext: AnyObject {
 extension ChatViewModel: ChatPeerIdentityContext {
     // `privateChats`, `unreadPrivateMessages`, `selectedPrivateChatPeer`,
     // `selectedPrivateChatFingerprint`, `myPeerID`,
-    // `activeChannel`, `connectedPeers`, `geoNicknames`, `notifyUIChanged()`,
+    // `activeChannel`, `connectedPeers`, `geoNicknames`,
     // `addSystemMessage(_:)`, `peerNickname(for:)`, `meshPeerNicknames()`,
     // `ephemeralPeerID(forNoiseKey:)`, `unifiedPeer(for:)`,
     // `registerNostrKeyMapping(_:for:)`, `visibleGeohashPeople()`,
     // `markPrivateMessagesAsRead(from:)`, `sendFavoriteNotificationViaNostr`,
     // and the conversation-store sync methods are shared requirements with
     // the other contexts or satisfied by existing `ChatViewModel` members.
-    // The single-writer intent op `syncReadReceiptsForSentMessages(for:)`
-    // lives next to its backing state in `ChatViewModel`. The members below
-    // flatten nested service accesses into intent-named calls.
+    // The members below flatten nested service accesses into intent-named
+    // calls.
 
     @discardableResult
     func consolidatePrivateMessages(for peerID: PeerID) -> Bool {
