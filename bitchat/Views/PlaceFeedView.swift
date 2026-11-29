@@ -25,7 +25,6 @@ struct PlaceFeedView: View {
     let injectedNotesManager: LocationNotesManager?
 
     @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ThemedPalette private var palette
 
@@ -113,12 +112,9 @@ struct PlaceFeedView: View {
             }
         }
         .onAppear {
-            board.pruneExpired()
-            appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [geohash])
             reconcileManager()
         }
-        .onChange(of: geohash) { newGeohash in
-            appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [newGeohash])
+        .onChange(of: geohash) { _ in
             reconcileManager()
         }
         .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
@@ -854,11 +850,6 @@ private struct PlaceFeedContent: View {
         switch item.source {
         case .board(let post):
             board.deletePost(post)
-            if let bridgedNote = manager.notes.first(where: {
-                manager.isOwnNote($0) && UnifiedNotices.isBridgedCopy(post: post, note: $0)
-            }) {
-                manager.delete(note: bridgedNote)
-            }
         case .nostr(let note):
             manager.delete(note: note)
         }
