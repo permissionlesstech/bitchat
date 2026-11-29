@@ -34,8 +34,10 @@ final class AppChromeModel {
     /// Monotonic token incremented when notification routing needs to dismiss
     /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
     private(set) var dismissWalkieTalkieToken: UInt = 0
-    /// True while the user is viewing a Place's Board/Feed tab instead of its Chat timeline.
-    var isViewingPlaceFeed = false
+    /// Lowercased geohash of the Places Chat currently visible on screen
+    /// (`selectedTab == .places`, chat mode, and no DM sheet covering it); `nil`
+    /// whenever another root tab, Place Feed, Places list, or DM is visible.
+    var visibleGeohashChat: String?
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let onPanicWipe: () -> Void

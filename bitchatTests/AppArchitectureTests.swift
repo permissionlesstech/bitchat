@@ -1732,9 +1732,22 @@ struct AppArchitectureTests {
         )
         #expect(dmOptsWhileViewing.isEmpty)
 
-        // Offline 64-hex Noise-key mute key resolves to the SHA-256 fingerprint even when absent from UnifiedPeerService.
+        // Offline 64-hex Noise-key mute key resolves to the SHA-256 fingerprint even when absent from UnifiedPeerService,
+        // and toggling mute clears legacy raw-ID mute entries so existing users can always unmute.
         let fingerprint = noiseKey.sha256Fingerprint()
         #expect(runtime.chatViewModel.canonicalMuteKey(for: stablePeer) == fingerprint)
+        let isolatedMuteDefaults = UserDefaults(suiteName: "bitchat.tests.mute.\(UUID().uuidString)")!
+        InboxMutedChats.toggle(stablePeer.id, in: isolatedMuteDefaults)
+        #expect(runtime.chatViewModel.isConversationMuted(for: stablePeer, in: isolatedMuteDefaults))
+        let nowMutedAfterToggle = runtime.chatViewModel.toggleConversationMute(for: stablePeer, in: isolatedMuteDefaults)
+        #expect(!nowMutedAfterToggle)
+        #expect(!runtime.chatViewModel.isConversationMuted(for: stablePeer, in: isolatedMuteDefaults))
+        #expect(!InboxMutedChats.isMuted(stablePeer.id, in: isolatedMuteDefaults))
+        #expect(!InboxMutedChats.isMuted(fingerprint, in: isolatedMuteDefaults))
+        // Toggling back on stores under the canonical fingerprint key.
+        let remuted = runtime.chatViewModel.toggleConversationMute(for: stablePeer, in: isolatedMuteDefaults)
+        #expect(remuted)
+        #expect(InboxMutedChats.isMuted(fingerprint, in: isolatedMuteDefaults))
 
         // Tapping a geohash notification handles the internal deeplink in-process,
         // dismisses the open DM, teleports to the geohash, and clears its delivered alerts.
@@ -1756,8 +1769,22 @@ struct AppArchitectureTests {
         }
         #expect(clearedThreadBatches.contains { $0.contains(NotificationService.geohashThreadID(for: "u4pru")) })
 
-        // Foreground geohash suppression: suppressed on chat, NOT suppressed while viewing Place Feed.
-        runtime.appChromeModel.isViewingPlaceFeed = false
+        // Foreground geohash suppression: NOT suppressed when selectedChannel is u4pru
+        // but Places Chat isn't visible (e.g. switched to Chats, Settings, or Place Feed).
+        runtime.appChromeModel.visibleGeohashChat = nil
+        let geoHiddenTabMentionOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "mention-geo-hidden",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(geoHiddenTabMentionOpts == [.banner, .sound])
+        let geoHiddenTabActivityOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "geo-activity-u4pru-hidden",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(geoHiddenTabActivityOpts == [.banner, .sound])
+
+        // Suppressed when Places Chat for u4pru is visibly on screen.
+        runtime.appChromeModel.visibleGeohashChat = "u4pru"
         let geoChatOpts = await runtime.presentationOptions(
             forNotificationIdentifier: "geo-activity-u4pru-2",
             userInfo: ["deeplink": "bitchat://geohash/u4pru"]
@@ -1769,14 +1796,7 @@ struct AppArchitectureTests {
             userInfo: ["deeplink": "bitchat://geohash/u4pru"]
         )
         #expect(geoMentionOpts.isEmpty)
-
-        runtime.appChromeModel.isViewingPlaceFeed = true
-        let geoFeedOpts = await runtime.presentationOptions(
-            forNotificationIdentifier: "geo-activity-u4pru-3",
-            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
-        )
-        #expect(geoFeedOpts == [.banner, .sound])
-        runtime.appChromeModel.isViewingPlaceFeed = false
+        runtime.appChromeModel.visibleGeohashChat = nil
 
         // Tapping Nearby or a mesh mention routes to the Nearby tab and clears nearby/mention threads.
         runtime.handleNotificationResponse(

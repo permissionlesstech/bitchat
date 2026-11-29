@@ -474,11 +474,10 @@ final class AppRuntime: ObservableObject {
 
     private func isActivelyViewingGeohashChat(_ geohash: String) -> Bool {
         guard conversations.selectedPrivatePeerID == nil,
-              !appChromeModel.isViewingPlaceFeed,
-              case .location(let channel) = locationChannelsModel.selectedChannel else {
+              let visibleGeohash = appChromeModel.visibleGeohashChat else {
             return false
         }
-        return channel.geohash.lowercased() == geohash.lowercased()
+        return visibleGeohash.lowercased() == geohash.lowercased()
     }
 
     private func geohashFromDeepLink(_ deepLink: String?) -> String? {

@@ -167,6 +167,36 @@ struct FocusEffectDisabledModifier: ViewModifier {
     }
 }
 
+/// Extracted from `ContentView.body` to keep SwiftUI modifier chains shallow
+/// for fast type-checking across Xcode toolchains.
+private struct NotificationRoutingObserversModifier: ViewModifier {
+    let appChromeModel: AppChromeModel
+    @Binding var selectedTab: AppRootTab
+    @Binding var showWalkieTalkieSheet: Bool
+    let activePlaceChannel: GeohashChannel?
+    let activePlaceMode: PlaceRoomMode
+    let onSyncViewingState: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: appChromeModel.requestedRootTab) { _, _ in
+                guard let target = appChromeModel.consumeRequestedRootTab() else { return }
+                selectedTab = target
+            }
+            .onChange(of: appChromeModel.dismissWalkieTalkieToken) { _, _ in
+                if showWalkieTalkieSheet {
+                    showWalkieTalkieSheet = false
+                }
+            }
+            .onChange(of: activePlaceMode) { _, _ in
+                onSyncViewingState()
+            }
+            .onChange(of: activePlaceChannel) { _, _ in
+                onSyncViewingState()
+            }
+    }
+}
+
 enum AppRootTab: String, Hashable {
     case chats
     case nearby
@@ -470,21 +500,14 @@ struct ContentView: View {
                 appChromeModel.isAppInfoPresented = false
             }
         }
-        .onChange(of: appChromeModel.requestedRootTab) { _, tab in
-            guard let target = appChromeModel.consumeRequestedRootTab() else { return }
-            selectedTab = target
-        }
-        .onChange(of: appChromeModel.dismissWalkieTalkieToken) { _, _ in
-            if showWalkieTalkieSheet {
-                showWalkieTalkieSheet = false
-            }
-        }
-        .onChange(of: activePlaceMode) { _, mode in
-            appChromeModel.isViewingPlaceFeed = (activePlaceChannel != nil && mode == .feed)
-        }
-        .onChange(of: activePlaceChannel) { _, channel in
-            appChromeModel.isViewingPlaceFeed = (channel != nil && activePlaceMode == .feed)
-        }
+        .modifier(NotificationRoutingObserversModifier(
+            appChromeModel: appChromeModel,
+            selectedTab: $selectedTab,
+            showWalkieTalkieSheet: $showWalkieTalkieSheet,
+            activePlaceChannel: activePlaceChannel,
+            activePlaceMode: activePlaceMode,
+            onSyncViewingState: syncNearbyViewingState
+        ))
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
                 // Always save, including empty — clearing the composer must
@@ -715,6 +738,9 @@ struct ContentView: View {
 
     private func syncNearbyViewingState() {
         publicChatModel.setViewingNearbyMesh(selectedTab == .nearby && selectedPrivatePeerID == nil)
+        appChromeModel.visibleGeohashChat = (
+            selectedTab == .places && selectedPrivatePeerID == nil && activePlaceMode == .chat
+        ) ? activePlaceChannel?.geohash.lowercased() : nil
     }
 
     private var tabRootView: some View {

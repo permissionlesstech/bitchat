@@ -427,7 +427,14 @@ final class PeerListModel {
     }
 
     func toggleMute(for row: InboxChatRow) {
-        InboxMutedChats.toggle(row.pinKey)
+        let wasMuted = row.isMuted || chatViewModel.isConversationMuted(for: row.peerID)
+        if wasMuted {
+            InboxMutedChats.unmute(row.pinKey)
+            InboxMutedChats.unmute(row.peerID.id)
+            InboxMutedChats.unmute(chatViewModel.canonicalMuteKey(for: row.peerID))
+        } else {
+            InboxMutedChats.toggle(row.pinKey)
+        }
         refresh(sections: .inbox)
     }
 
