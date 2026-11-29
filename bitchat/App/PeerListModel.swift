@@ -627,7 +627,7 @@ final class PeerListModel {
         chatViewModel.participantTracker.$visiblePeople
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh([.geohash, .recent])
+                self?.setNeedsRefresh([.geohash, .recent, .inbox])
             }
             .store(in: &cancellables)
 
