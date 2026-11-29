@@ -3,6 +3,18 @@ import BitLogger
 import CoreBluetooth
 import Foundation
 
+enum ShortPeerNoiseKeyResolution: Equatable {
+    case resolved(Data)
+    case notFound
+    case ambiguous
+}
+
+enum FavoriteToggleOutcome: Equatable {
+    case toggled
+    case notFound
+    case ambiguous
+}
+
 /// The narrow surface `ChatPeerIdentityCoordinator` needs from its owner.
 ///
 /// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
@@ -31,8 +43,6 @@ protocol ChatPeerIdentityContext: AnyObject {
     var selectedPrivateChatFingerprint: String? { get set }
     var myPeerID: PeerID { get }
     var activeChannel: ChannelID { get }
-    /// Signals that message state changed so observers refresh (e.g. `objectWillChange.send()`).
-    func notifyUIChanged()
     func addSystemMessage(_ content: String)
 
     // MARK: Private chat session lifecycle
@@ -40,10 +50,6 @@ protocol ChatPeerIdentityContext: AnyObject {
     /// Returns `true` when unread messages were discovered during consolidation.
     @discardableResult
     func consolidatePrivateMessages(for peerID: PeerID) -> Bool
-    /// Marks read receipts as sent for own messages already delivered/read in
-    /// `peerID`'s chat. (Single mutation path into the owner's
-    /// `sentReadReceipts`; this coordinator never touches the raw set.)
-    func syncReadReceiptsForSentMessages(for peerID: PeerID)
     /// Re-targets the private chat session: selection mutates through the
     /// `ConversationStore` intent (the store owns selection).
     func beginPrivateChatSession(with peerID: PeerID)
@@ -54,11 +60,15 @@ protocol ChatPeerIdentityContext: AnyObject {
     /// The peer's current entry in the unified peer service, if known.
     func unifiedPeer(for peerID: PeerID) -> BitchatPeer?
     func unifiedIsBlocked(_ peerID: PeerID) -> Bool
-    func unifiedToggleFavorite(_ peerID: PeerID)
+    @discardableResult
+    func unifiedToggleFavorite(_ peerID: PeerID) -> Bool
     func unifiedFingerprint(for peerID: PeerID) -> String?
     func unifiedPeerID(forNickname nickname: String) -> PeerID?
     /// Resolves the ephemeral (short) peer ID for a known Noise public key, if connected.
     func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID?
+    /// Resolves a persisted 32-byte Noise key for an offline 16-hex short peer ID,
+    /// distinguishing missing identities from prefix collisions.
+    func resolveKnownNoiseKey(forShortPeerID peerID: PeerID) -> ShortPeerNoiseKeyResolution
 
     // MARK: Mesh & Noise sessions
     func peerNickname(for peerID: PeerID) -> String?
@@ -72,9 +82,6 @@ protocol ChatPeerIdentityContext: AnyObject {
 
     // MARK: Identity store (fingerprints & encryption status)
     func setStoredFingerprint(_ fingerprint: String, for peerID: PeerID)
-    /// Moves the stored fingerprint mapping from `oldPeerID` to `newPeerID`,
-    /// falling back to `fallback` when none was stored. Returns the migrated fingerprint.
-    func migrateFingerprintMapping(from oldPeerID: PeerID, to newPeerID: PeerID, fallback: String?) -> String?
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool
     func setEncryptionStatus(_ status: EncryptionStatus?, for peerID: PeerID)
     func cachedEncryptionStatus(for peerID: PeerID) -> EncryptionStatus?
@@ -131,8 +138,23 @@ extension ChatViewModel: ChatPeerIdentityContext {
         unifiedPeerService.isBlocked(peerID)
     }
 
-    func unifiedToggleFavorite(_ peerID: PeerID) {
+    @discardableResult
+    func unifiedToggleFavorite(_ peerID: PeerID) -> Bool {
         unifiedPeerService.toggleFavorite(peerID)
+    }
+
+    func resolveKnownNoiseKey(forShortPeerID peerID: PeerID) -> ShortPeerNoiseKeyResolution {
+        guard peerID.isShort else { return .notFound }
+        let matches = identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID)
+            .filter { $0.publicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength }
+        switch matches.count {
+        case 0:
+            return .notFound
+        case 1:
+            return .resolved(matches[0].publicKey)
+        default:
+            return .ambiguous
+        }
     }
 
     func unifiedFingerprint(for peerID: PeerID) -> String? {
@@ -171,10 +193,6 @@ extension ChatViewModel: ChatPeerIdentityContext {
         peerIdentityStore.setFingerprint(fingerprint, for: peerID)
     }
 
-    func migrateFingerprintMapping(from oldPeerID: PeerID, to newPeerID: PeerID, fallback: String?) -> String? {
-        peerIdentityStore.migrateFingerprintMapping(from: oldPeerID, to: newPeerID, fallback: fallback)
-    }
-
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool {
         peerIdentityStore.isVerified(fingerprint)
     }
@@ -200,7 +218,7 @@ extension ChatViewModel: ChatPeerIdentityContext {
     }
 
     func bridgedNostrPublicKey(for noiseKey: Data) -> String? {
-        idBridge.getNostrPublicKey(for: noiseKey)
+        nil
     }
 
     // `favoriteRelationship(forNoiseKey:)` is shared with
@@ -255,7 +273,10 @@ final class ChatPeerIdentityCoordinator {
     }
 
     @MainActor
-    func hasUnreadMessages(for peerID: PeerID) -> Bool {
+    func hasUnreadMessages(for peerID: PeerID, unreadPrivateMessages: Set<PeerID>? = nil) -> Bool {
+        let unreadSet = unreadPrivateMessages ?? context.unreadPrivateMessages
+        guard !unreadSet.isEmpty else { return false }
+
         var noiseKeyPeerID: PeerID?
         var nostrPeerID: PeerID?
 
@@ -274,19 +295,36 @@ final class ChatPeerIdentityCoordinator {
 
         return ChatUnreadStateResolver.hasUnreadMessages(
             for: unreadContext,
-            unreadPrivateMessages: context.unreadPrivateMessages
+            unreadPrivateMessages: unreadSet
         )
     }
 
     @MainActor
-    func toggleFavorite(peerID: PeerID) {
+    @discardableResult
+    func toggleFavorite(peerID: PeerID) -> FavoriteToggleOutcome {
         if let noisePublicKey = peerID.noiseKey {
-            toggleFavoriteForNoiseKey(noisePublicKey, peerID: peerID)
-            return
+            return toggleFavoriteForNoiseKey(noisePublicKey, peerID: peerID) ? .toggled : .notFound
         }
 
-        context.unifiedToggleFavorite(peerID)
-        context.notifyUIChanged()
+        if context.unifiedPeer(for: peerID) != nil {
+            return context.unifiedToggleFavorite(peerID) ? .toggled : .notFound
+        }
+
+        // Offline 16-hex mesh conversation: resolve the underlying 32-byte
+        // Noise key from the favorites store or persisted crypto identities
+        // so one-sided favorites and offline passersby can still be toggled.
+        if let relationship = context.favoriteRelationship(forPeerID: peerID) {
+            return toggleFavoriteForNoiseKey(relationship.peerNoisePublicKey, peerID: peerID) ? .toggled : .notFound
+        }
+
+        switch context.resolveKnownNoiseKey(forShortPeerID: peerID) {
+        case .resolved(let noisePublicKey):
+            return toggleFavoriteForNoiseKey(noisePublicKey, peerID: peerID) ? .toggled : .notFound
+        case .ambiguous:
+            return .ambiguous
+        case .notFound:
+            return .notFound
+        }
     }
 
     @MainActor
@@ -295,7 +333,11 @@ final class ChatPeerIdentityCoordinator {
             return context.favoriteRelationship(forNoiseKey: noisePublicKey)?.isFavorite ?? false
         }
 
-        return context.unifiedPeer(for: peerID)?.isFavorite ?? false
+        if let peer = context.unifiedPeer(for: peerID) {
+            return peer.isFavorite
+        }
+
+        return context.favoriteRelationship(forPeerID: peerID)?.isFavorite ?? false
     }
 
     @MainActor
@@ -308,11 +350,14 @@ final class ChatPeerIdentityCoordinator {
         if let oldPeerID = context.selectedPrivateChatPeer, oldPeerID != currentPeerID {
             migrateChatState(from: oldPeerID, to: currentPeerID)
             context.selectedPrivateChatPeer = currentPeerID
+            context.markPrivateChatRead(currentPeerID)
+            context.markPrivateMessagesAsRead(from: currentPeerID)
         } else if context.selectedPrivateChatPeer == nil {
             context.selectedPrivateChatPeer = currentPeerID
+            context.markPrivateChatRead(currentPeerID)
+        } else {
+            context.markPrivateChatRead(currentPeerID)
         }
-
-        context.markPrivateChatRead(currentPeerID)
     }
 
     @MainActor
@@ -362,11 +407,14 @@ final class ChatPeerIdentityCoordinator {
             SecureLogger.debug("GeoDM: skipping mesh handshake for virtual peerID=\(peerID)", category: .session)
         }
 
-        context.syncReadReceiptsForSentMessages(for: peerID)
-
         if let fingerprint = getFingerprint(for: peerID) {
             context.setStoredFingerprint(fingerprint, for: peerID)
             context.selectedPrivateChatFingerprint = fingerprint
+        } else if let noiseKey = peerID.noiseKey {
+            // Offline 64-hex Noise-key chats (e.g. non-favorite persisted or
+            // courier threads) still carry their static key, so retain the
+            // fingerprint for automatic migration when the peer reconnects on BLE.
+            context.selectedPrivateChatFingerprint = noiseKey.sha256Fingerprint()
         } else {
             context.selectedPrivateChatFingerprint = nil
         }
@@ -386,28 +434,9 @@ final class ChatPeerIdentityCoordinator {
     }
 
     func handleFavoriteStatusChanged(_ notification: Notification) {
-        guard let peerPublicKey = notification.userInfo?["peerPublicKey"] as? Data else { return }
-
-        Task { @MainActor [weak context = self.context] in
-            guard let context else { return }
-
-            if let isKeyUpdate = notification.userInfo?["isKeyUpdate"] as? Bool,
-               isKeyUpdate,
-               let oldKey = notification.userInfo?["oldPeerPublicKey"] as? Data {
-                migrateNoiseKeyUpdate(
-                    oldPeerID: PeerID(hexData: oldKey),
-                    newPeerID: PeerID(hexData: peerPublicKey)
-                )
-            }
-
-            updatePrivateChatPeerIfNeeded()
-
-            if let isFavorite = notification.userInfo?["isFavorite"] as? Bool {
-                let peerID = PeerID(hexData: peerPublicKey)
-                let action = isFavorite ? "favorited" : "unfavorited"
-                let peerNickname = favoriteNotificationNickname(for: peerID, peerPublicKey: peerPublicKey)
-                context.addSystemMessage("\(peerNickname) \(action) you")
-            }
+        _ = notification
+        Task { @MainActor [weak self] in
+            self?.updatePrivateChatPeerIfNeeded()
         }
     }
 
@@ -584,46 +613,6 @@ private extension ChatPeerIdentityCoordinator {
     }
 
     @MainActor
-    func migrateNoiseKeyUpdate(oldPeerID: PeerID, newPeerID: PeerID) {
-        // Capture before the migration: the store hands its selection off to
-        // `newPeerID` during `migrateChatState`, and the manager's selection
-        // mirrors the store, so the old peer ID is no longer selected after.
-        let wasSelected = context.selectedPrivateChatPeer == oldPeerID
-        if wasSelected {
-            SecureLogger.info("📱 Updating private chat peer ID due to key change: \(oldPeerID) -> \(newPeerID)", category: .session)
-        } else if !context.privateMessages(for: oldPeerID).isEmpty {
-            SecureLogger.debug("📱 Migrating private chat messages from \(oldPeerID) to \(newPeerID)", category: .session)
-        }
-
-        migrateChatState(from: oldPeerID, to: newPeerID)
-
-        if wasSelected {
-            context.selectedPrivateChatPeer = newPeerID
-        }
-
-        if let fingerprint = context.migrateFingerprintMapping(
-            from: oldPeerID,
-            to: newPeerID,
-            fallback: getFingerprint(for: newPeerID)
-        ) {
-            if context.selectedPrivateChatPeer == newPeerID {
-                context.selectedPrivateChatFingerprint = fingerprint
-            }
-        }
-    }
-
-    @MainActor
-    func favoriteNotificationNickname(for peerID: PeerID, peerPublicKey: Data) -> String {
-        if let nickname = context.peerNickname(for: peerID) {
-            return nickname
-        }
-        if let favorite = context.favoriteRelationship(forNoiseKey: peerPublicKey) {
-            return favorite.peerNickname
-        }
-        return "Unknown"
-    }
-
-    @MainActor
     func verifiedEncryptionStatus(for peerID: PeerID) -> EncryptionStatus {
         if let fingerprint = getFingerprint(for: peerID),
            context.isVerifiedFingerprint(fingerprint) {
@@ -633,15 +622,19 @@ private extension ChatPeerIdentityCoordinator {
     }
 
     @MainActor
-    func toggleFavoriteForNoiseKey(_ noisePublicKey: Data, peerID: PeerID) {
+    @discardableResult
+    func toggleFavoriteForNoiseKey(_ noisePublicKey: Data, peerID: PeerID) -> Bool {
+        guard noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
+            return false
+        }
+
         if let ephemeralID = context.ephemeralPeerID(forNoiseKey: noisePublicKey) {
-            context.unifiedToggleFavorite(ephemeralID)
-            context.notifyUIChanged()
-            return
+            return context.unifiedToggleFavorite(ephemeralID)
         }
 
         let currentStatus = context.favoriteRelationship(forNoiseKey: noisePublicKey)
         let fallbackNickname = context.privateMessages(for: peerID).first { $0.senderPeerID == peerID }?.sender
+            ?? context.peerNickname(for: peerID)
         let plan = ChatFavoriteTogglePolicy.plan(
             currentStatus: currentStatus.map(ChatFavoriteStatusSnapshot.init),
             fallbackNickname: fallbackNickname,
@@ -655,19 +648,27 @@ private extension ChatPeerIdentityCoordinator {
                 nostrPublicKey: nostrKey,
                 nickname: nickname
             )
+            if case .send(let isFavorite) = plan.notification {
+                context.sendFavoriteNotificationViaNostr(
+                    noisePublicKey: noisePublicKey,
+                    isFavorite: isFavorite
+                )
+            }
 
         case .remove:
+            // Notify BEFORE removing so NostrTransport / ChatNostrCoordinator
+            // can still resolve the peer's npub (including for one-sided
+            // favorites whose record will be deleted completely).
+            if case .send(let isFavorite) = plan.notification {
+                context.sendFavoriteNotificationViaNostr(
+                    noisePublicKey: noisePublicKey,
+                    isFavorite: isFavorite
+                )
+            }
             context.removeFavorite(noiseKey: noisePublicKey)
         }
 
-        context.notifyUIChanged()
-
-        if case .send(let isFavorite) = plan.notification {
-            context.sendFavoriteNotificationViaNostr(
-                noisePublicKey: noisePublicKey,
-                isFavorite: isFavorite
-            )
-        }
+        return true
     }
 }
 
@@ -676,5 +677,9 @@ private extension ChatPeerIdentityCoordinator {
 extension ChatPeerIdentityContext {
     func privateMessages(for peerID: PeerID) -> [BitchatMessage] {
         privateChats[peerID] ?? []
+    }
+
+    func resolveKnownNoiseKey(forShortPeerID peerID: PeerID) -> ShortPeerNoiseKeyResolution {
+        .notFound
     }
 }

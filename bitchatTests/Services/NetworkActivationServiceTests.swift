@@ -7,21 +7,54 @@ final class NetworkActivationServiceTests: XCTestCase {
     private let torPreferenceKey = "networkActivationService.userTorEnabled"
 
     func test_start_leavesNetworkDisabledWithoutPermissionOrFavorites() {
-        let context = makeService(permission: .denied, favorites: [])
+        let context = makeService(permission: .denied, favorites: [], torEnabled: true)
 
         context.service.start()
 
         XCTAssertFalse(context.service.activationAllowed)
         XCTAssertEqual(context.torController.autoStartAllowedValues, [false])
-        XCTAssertEqual(context.proxyController.proxyModes, [false])
+        // Proxy mode tracks userTorEnabled even while the network gate is
+        // closed so Tor-mode callers fail closed on the SOCKS port.
+        XCTAssertEqual(context.proxyController.proxyModes, [true])
         XCTAssertEqual(context.torController.startIfNeededCallCount, 0)
         XCTAssertEqual(context.torController.shutdownCompletelyCallCount, 1)
         XCTAssertEqual(context.relayController.connectCallCount, 0)
         XCTAssertEqual(context.relayController.disconnectCallCount, 1)
     }
 
+    func test_start_defaultsToTorOnInEverydayModeWhenUnset() {
+        let context = makeService(permission: .authorized, favorites: [], torEnabled: nil)
+
+        context.service.start()
+
+        XCTAssertTrue(context.service.activationAllowed)
+        XCTAssertTrue(context.service.userTorEnabled)
+        XCTAssertEqual(context.torController.autoStartAllowedValues, [true])
+        XCTAssertEqual(context.proxyController.proxyModes, [true])
+        XCTAssertEqual(context.torController.startIfNeededCallCount, 1)
+        XCTAssertEqual(context.relayController.connectCallCount, 1)
+    }
+
+    func test_start_afterLegacy1xUpgradeMigration_keepsTorFailClosedOnFirstConnection() {
+        let context = makeService(permission: .authorized, favorites: [], torEnabled: nil)
+        // Simulate a 1.x install that relied on the default Tor-on behavior.
+        context.storage.set("legacy-user", forKey: "bitchat.nickname")
+        context.storage.set(true, forKey: "keychain.installLifecycleMarker.present")
+
+        PrivacyModeSettings.migrateLegacyInstallIfNeeded(in: context.storage)
+        context.service.start()
+
+        XCTAssertTrue(context.service.activationAllowed)
+        XCTAssertTrue(context.service.userTorEnabled)
+        XCTAssertEqual(context.torController.autoStartAllowedValues, [true])
+        XCTAssertEqual(context.proxyController.proxyModes, [true])
+        XCTAssertFalse(context.proxyController.proxyModes.contains(false))
+        XCTAssertEqual(context.torController.startIfNeededCallCount, 1)
+        XCTAssertEqual(context.relayController.connectCallCount, 1)
+    }
+
     func test_start_enablesTorAndRelaysWhenAuthorized() {
-        let context = makeService(permission: .authorized, favorites: [])
+        let context = makeService(permission: .authorized, favorites: [], torEnabled: true)
 
         context.service.start()
 
@@ -34,8 +67,7 @@ final class NetworkActivationServiceTests: XCTestCase {
     }
 
     func test_start_respectsStoredTorPreferenceForDirectMode() {
-        let context = makeService(permission: .authorized, favorites: [])
-        context.storage.set(false, forKey: torPreferenceKey)
+        let context = makeService(permission: .authorized, favorites: [], torEnabled: false)
 
         context.service.start()
 
@@ -49,7 +81,7 @@ final class NetworkActivationServiceTests: XCTestCase {
     }
 
     func test_setUserTorEnabled_postsNotificationAndReconnectsOnTransportSwitch() {
-        let context = makeService(permission: .authorized, favorites: [])
+        let context = makeService(permission: .authorized, favorites: [], torEnabled: true)
         let notified = expectation(description: "Tor preference notification")
         let token = context.notificationCenter.addObserver(
             forName: .TorUserPreferenceChanged,
@@ -75,7 +107,7 @@ final class NetworkActivationServiceTests: XCTestCase {
     }
 
     func test_mutualFavoritesPublisher_reactivatesNetwork() async {
-        let context = makeService(permission: .denied, favorites: [])
+        let context = makeService(permission: .denied, favorites: [], torEnabled: true)
 
         context.service.start()
         XCTAssertFalse(context.service.activationAllowed)
@@ -92,7 +124,7 @@ final class NetworkActivationServiceTests: XCTestCase {
     }
 
     func test_stopForPanic_synchronouslyStopsAndIgnoresPublisherUpdates() async {
-        let context = makeService(permission: .authorized, favorites: [])
+        let context = makeService(permission: .authorized, favorites: [], torEnabled: true)
 
         context.service.start()
         context.service.stopForPanic()
@@ -107,7 +139,10 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertFalse(context.service.activationAllowed)
         XCTAssertEqual(context.reachability.stopCallCount, 1)
         XCTAssertEqual(context.torController.autoStartAllowedValues.last, false)
-        XCTAssertEqual(context.proxyController.proxyModes.last, false)
+        // Must remain fail-closed (true) when userTorEnabled is true so no
+        // in-flight request can leak over clearnet during panic teardown.
+        XCTAssertEqual(context.proxyController.proxyModes.last, true)
+        XCTAssertFalse(context.proxyController.proxyModes.contains(false))
         XCTAssertGreaterThanOrEqual(
             context.torController.shutdownCompletelyCallCount,
             1
@@ -124,6 +159,27 @@ final class NetworkActivationServiceTests: XCTestCase {
             context.torController.startIfNeededCallCount,
             startCountAfterStop
         )
+    }
+
+    func test_deactivation_neverSwitchesProxyToClearnetWhileTorPreferenceIsOn() async {
+        let channelSubject = CurrentValueSubject<ChannelID, Never>(
+            .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+        )
+        let context = makeService(
+            permission: .denied,
+            favorites: [],
+            selectedChannelSubject: channelSubject,
+            torEnabled: true
+        )
+
+        context.service.start()
+        XCTAssertTrue(context.service.activationAllowed)
+
+        channelSubject.send(.mesh)
+        let deactivated = await waitUntil { !context.service.activationAllowed }
+        XCTAssertTrue(deactivated)
+
+        XCTAssertFalse(context.proxyController.proxyModes.contains(false))
     }
 
     func test_start_afterPanicStop_reestablishesSubscriptions() {
@@ -146,7 +202,8 @@ final class NetworkActivationServiceTests: XCTestCase {
         let context = makeService(
             permission: .denied,
             favorites: [],
-            selectedChannel: .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+            selectedChannel: .location(GeohashChannel(level: .city, geohash: "u4pruy")),
+            torEnabled: true
         )
 
         context.service.start()
@@ -154,6 +211,21 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertTrue(context.service.activationAllowed)
         XCTAssertEqual(context.torController.startIfNeededCallCount, 1)
         XCTAssertEqual(context.relayController.connectCallCount, 1)
+    }
+
+    func test_hasNostrGroups_enablesNetworkWithoutPermissionOrMutualFavorites() {
+        let context = makeService(permission: .denied, favorites: [], torEnabled: true)
+
+        context.service.start()
+        XCTAssertFalse(context.service.activationAllowed)
+
+        context.service.setHasNostrGroups(true)
+        XCTAssertTrue(context.service.activationAllowed)
+        XCTAssertEqual(context.torController.startIfNeededCallCount, 1)
+        XCTAssertEqual(context.relayController.connectCallCount, 1)
+
+        context.service.stopForPanic()
+        XCTAssertFalse(context.service.hasNostrGroups)
     }
 
     func test_selectedChannelPublisher_activatesOnEnteringALocationChannel() async {
@@ -194,15 +266,54 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertTrue(deactivated)
     }
 
+    func test_stopForPanic_restoresTorPreferenceAndProxyMode() {
+        let context = makeService(permission: .authorized, favorites: [])
+        context.service.start()
+        context.service.setUserTorEnabled(false)
+        XCTAssertFalse(context.service.userTorEnabled)
+        XCTAssertEqual(context.storage.object(forKey: NetworkActivationService.torPreferenceKey) as? Bool, false)
+
+        context.service.stopForPanic()
+
+        XCTAssertTrue(context.service.userTorEnabled)
+        XCTAssertNil(context.storage.object(forKey: NetworkActivationService.torPreferenceKey))
+        XCTAssertEqual(context.proxyController.proxyModes.last, true)
+    }
+
+    func test_applyModeEveryday_preservesTorOnWhenSwitchingFromStealth() {
+        let context = makeService(permission: .authorized, favorites: [], torEnabled: nil)
+        context.service.start()
+        PrivacyModeSettings.setMode(.everyday, in: context.storage)
+
+        // Tor defaults ON in Everyday Mode; re-applying Everyday preserves Tor ON.
+        PrivacyModeSettings.applyMode(.everyday, in: context.storage, networkActivation: context.service)
+        XCTAssertTrue(context.service.userTorEnabled)
+
+        // Switching to Stealth enforces Tor ON; switching FROM Stealth -> Everyday keeps Tor ON
+        // so disabling Tor is always an explicit choice in Connectivity settings.
+        PrivacyModeSettings.applyMode(.stealth, in: context.storage, networkActivation: context.service)
+        XCTAssertTrue(context.service.userTorEnabled)
+        PrivacyModeSettings.applyMode(.everyday, in: context.storage, networkActivation: context.service)
+        XCTAssertTrue(context.service.userTorEnabled)
+
+        // Explicitly disabling Tor in Everyday Mode works as expected.
+        context.service.setUserTorEnabled(false)
+        XCTAssertFalse(context.service.userTorEnabled)
+    }
+
     private func makeService(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data>,
         selectedChannel: ChannelID = .mesh,
-        selectedChannelSubject: CurrentValueSubject<ChannelID, Never>? = nil
+        selectedChannelSubject: CurrentValueSubject<ChannelID, Never>? = nil,
+        torEnabled: Bool? = nil
     ) -> NetworkActivationTestContext {
         let suiteName = "NetworkActivationServiceTests-\(UUID().uuidString)"
         let storage = UserDefaults(suiteName: suiteName)!
         storage.removePersistentDomain(forName: suiteName)
+        if let torEnabled {
+            storage.set(torEnabled, forKey: torPreferenceKey)
+        }
 
         let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(permission)
         let favoritesSubject = CurrentValueSubject<Set<Data>, Never>(favorites)

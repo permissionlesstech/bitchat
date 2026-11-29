@@ -79,6 +79,11 @@ protocol MeshGroupMessaging: AnyObject {
     func sendGroupInvite(_ statePayload: Data, to peerID: PeerID)
     func sendGroupKeyUpdate(_ statePayload: Data, to peerID: PeerID)
     func broadcastGroupMessage(_ envelope: Data)
+    func sendNostrRouteExchange(_ payload: Data, to peerID: PeerID)
+}
+
+extension MeshGroupMessaging {
+    func sendNostrRouteExchange(_ payload: Data, to peerID: PeerID) {}
 }
 
 /// Bulletin board: broadcast a pre-signed board payload (post or
@@ -145,7 +150,6 @@ protocol MeshBridgingTransport: AnyObject {
     func openBridgedCourierEnvelope(_ envelope: CourierEnvelope) -> Bool
     @discardableResult
     func deliverBridgedEnvelope(_ envelope: CourierEnvelope, to peerID: PeerID) -> Bool
-    func myNoiseStaticPublicKey() -> Data
     func verifiedPeersWithNoiseKeys() -> [(peerID: PeerID, noiseKey: Data)]
     /// Fired (off-main) when a signature-verified announce is processed.
     var onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)? { get set }

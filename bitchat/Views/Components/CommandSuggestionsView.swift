@@ -8,8 +8,8 @@
 import SwiftUI
 
 struct CommandSuggestionsView: View {
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @ThemedPalette private var palette
 
     @Binding var messageText: String
@@ -38,13 +38,14 @@ struct CommandSuggestionsView: View {
     }
 
     var body: some View {
+        let commands = filteredCommands
         // Render nothing when there are no matches: a zero-height view would
         // still receive the composer VStack's spacing and push the input row
         // off-center.
-        if !filteredCommands.isEmpty {
+        if !commands.isEmpty {
             let isUsageReminder = typedCommandAlias != nil
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(filteredCommands) { command in
+                ForEach(commands) { command in
                     Button {
                         // In usage-reminder mode the row is informational; an
                         // insert here would wipe the arguments being typed.
@@ -101,6 +102,6 @@ struct CommandSuggestionsView: View {
     let locationChannelsModel = LocationChannelsModel()
     
     CommandSuggestionsView(messageText: $messageText)
-        .environmentObject(privateConversationModel)
-        .environmentObject(locationChannelsModel)
+        .environment(privateConversationModel)
+        .environment(locationChannelsModel)
 }

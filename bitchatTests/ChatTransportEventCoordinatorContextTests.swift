@@ -24,7 +24,6 @@ import BitFoundation
 @MainActor
 private final class MockChatTransportEventContext: ChatTransportEventContext {
     // Connection & chat state
-    var isConnected = false
     var nickname = "me"
     var myPeerID = PeerID(str: "0011223344556677")
     var privateChats: [PeerID: [BitchatMessage]] = [:]
@@ -35,7 +34,6 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
     var unreadPrivateMessages: Set<PeerID> = []
     var selectedPrivateChatPeer: PeerID?
     private(set) var unmarkedReadReceiptBatches: [[String]] = []
-    private(set) var notifyUIChangedCount = 0
 
     // Conversation store intents (mirror `ConversationStore` semantics)
     @discardableResult
@@ -65,9 +63,6 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
         unmarkedReadReceiptBatches.append(ids)
     }
 
-    func notifyUIChanged() {
-        notifyUIChangedCount += 1
-    }
 
     // Inbound message handling
     var blockedMessageIDs: Set<String> = []
@@ -84,8 +79,12 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
         handledPrivateMessages.append(message)
     }
 
-    func handlePublicMessage(_ message: BitchatMessage) {
+    var rejectPublicMessages = false
+
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool {
         handledPublicMessages.append(message)
+        return !rejectPublicMessages
     }
 
     func checkForMentions(_ message: BitchatMessage) {
@@ -105,14 +104,10 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
     var peersByID: [PeerID: BitchatPeer] = [:]
     var noiseSessionKeysByPeerID: [PeerID: Data] = [:]
     private(set) var stablePeerIDCache: [PeerID: PeerID] = [:]
-    private(set) var registeredEphemeralSessions: [PeerID] = []
-    private(set) var removedEphemeralSessions: [PeerID] = []
 
     func isPeerBlocked(_ peerID: PeerID) -> Bool { blockedPeers.contains(peerID) }
     func unifiedPeer(for peerID: PeerID) -> BitchatPeer? { peersByID[peerID] }
     func resolveNickname(for peerID: PeerID) -> String { "anon\(peerID.id.prefix(4))" }
-    func registerEphemeralSession(peerID: PeerID) { registeredEphemeralSessions.append(peerID) }
-    func removeEphemeralSession(peerID: PeerID) { removedEphemeralSessions.append(peerID) }
     func noiseSessionPublicKeyData(for peerID: PeerID) -> Data? { noiseSessionKeysByPeerID[peerID] }
     func cacheStablePeerID(_ stablePeerID: PeerID, for shortPeerID: PeerID) {
         stablePeerIDCache[shortPeerID] = stablePeerID
@@ -121,10 +116,18 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
 
     // Routing & acknowledgements
     private(set) var flushedOutboxPeerIDs: [PeerID] = []
+    private(set) var failedOverOutboxAliases: [[PeerID]] = []
+    private(set) var readReceiptRetryAliases: [[PeerID]] = []
     private(set) var courierRetryPeerIDs: [PeerID] = []
     private(set) var meshDeliveryAcks: [(messageID: String, peerID: PeerID)] = []
 
     func flushRouterOutbox(for peerID: PeerID) { flushedOutboxPeerIDs.append(peerID) }
+    func failOverRouterOutboxAfterMeshDisconnect(for peerIDAliases: [PeerID]) {
+        failedOverOutboxAliases.append(peerIDAliases)
+    }
+    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID]) {
+        readReceiptRetryAliases.append(peerIDAliases)
+    }
     func retryCourierDeposits(via peerID: PeerID) { courierRetryPeerIDs.append(peerID) }
     func sendMeshDeliveryAck(for messageID: String, to peerID: PeerID) {
         meshDeliveryAcks.append((messageID, peerID))
@@ -187,20 +190,22 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
     func handleVoiceFramePayload(from peerID: PeerID, payload: Data, timestamp: Date) {
         voiceFramePayloads.append((peerID, payload, timestamp))
     }
+
+    // Nostr route exchange payloads
+    private(set) var nostrRouteExchangePayloads: [(peerID: PeerID, payload: Data)] = []
+
+    func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data) {
+        nostrRouteExchangePayloads.append((peerID, payload))
+    }
 }
 
 // MARK: - Helpers
-
-/// Lets the coordinator's internal `Task { @MainActor … }` hops run.
-@MainActor
-private func drainMainActorTasks() async {
-    for _ in 0..<10 { await Task.yield() }
-}
 
 private func makeMessage(
     id: String,
     sender: String = "alice",
     content: String = "hello",
+    timestamp: Date = Date(),
     isPrivate: Bool = false,
     senderPeerID: PeerID? = nil
 ) -> BitchatMessage {
@@ -208,7 +213,7 @@ private func makeMessage(
         id: id,
         sender: sender,
         content: content,
-        timestamp: Date(),
+        timestamp: timestamp,
         isRelay: false,
         isPrivate: isPrivate,
         recipientNickname: isPrivate ? "me" : nil,
@@ -223,22 +228,21 @@ private func makeMessage(
 struct ChatTransportEventCoordinatorContextTests {
 
     @Test @MainActor
-    func didReceiveMessage_routesPrivateAndPublic_skipsBlockedAndEmpty() async {
+    func didReceiveMessage_routesPrivateAndPublic_skipsBlockedAndEmpty() {
         let context = MockChatTransportEventContext()
         let coordinator = ChatTransportEventCoordinator(context: context)
         let peerID = PeerID(str: "1122334455667788")
 
         // Blocked messages are dropped before any handling.
         context.blockedMessageIDs = ["blocked", "blocked-private"]
-        coordinator.didReceiveMessage(makeMessage(id: "blocked"))
-        coordinator.didReceiveMessage(makeMessage(
+        coordinator.didReceiveMessageSynchronously(makeMessage(id: "blocked"))
+        coordinator.didReceiveMessageSynchronously(makeMessage(
             id: "blocked-private",
             isPrivate: true,
             senderPeerID: peerID
         ))
         // Empty public content is dropped too.
-        coordinator.didReceiveMessage(makeMessage(id: "empty", content: "   "))
-        await drainMainActorTasks()
+        coordinator.didReceiveMessageSynchronously(makeMessage(id: "empty", content: "   "))
         #expect(context.handledPublicMessages.isEmpty)
         #expect(context.handledPrivateMessages.isEmpty)
         #expect(context.mentionCheckedMessageIDs.isEmpty)
@@ -249,31 +253,25 @@ struct ChatTransportEventCoordinatorContextTests {
         // belongs to BLEFileTransferHandler after its durable commit and this
         // synchronous acceptance result, not to the generic UI coordinator.
         let stableMediaID = "media-\(String(repeating: "a", count: 32))"
-        coordinator.didReceiveMessage(makeMessage(
+        coordinator.didReceiveMessageSynchronously(makeMessage(
             id: stableMediaID,
             isPrivate: true,
             senderPeerID: peerID
         ))
-        coordinator.didReceiveMessage(makeMessage(
+        coordinator.didReceiveMessageSynchronously(makeMessage(
             id: "legacy-media",
             isPrivate: true,
             senderPeerID: peerID
         ))
-        coordinator.didReceiveMessage(makeMessage(id: "pm-missing-sender", isPrivate: true))
-        coordinator.didReceiveMessage(makeMessage(id: "pub"))
-        await drainMainActorTasks()
+        coordinator.didReceiveMessageSynchronously(makeMessage(id: "pm-missing-sender", isPrivate: true))
+        coordinator.didReceiveMessageSynchronously(makeMessage(id: "pub"))
         #expect(context.handledPrivateMessages.map(\.id) == [
             stableMediaID,
             "legacy-media",
             "pm-missing-sender"
         ])
         #expect(context.handledPublicMessages.map(\.id) == ["pub"])
-        #expect(context.mentionCheckedMessageIDs == [
-            stableMediaID,
-            "legacy-media",
-            "pm-missing-sender",
-            "pub"
-        ])
+        #expect(context.mentionCheckedMessageIDs == ["pub"])
         #expect(context.hapticMessageIDs == [
             stableMediaID,
             "legacy-media",
@@ -308,19 +306,18 @@ struct ChatTransportEventCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func didReceivePublicMessage_trimsContentAndParsesMentions() async {
+    func didReceivePublicMessage_trimsContentAndParsesMentions() {
         let context = MockChatTransportEventContext()
         let coordinator = ChatTransportEventCoordinator(context: context)
         let peerID = PeerID(str: "aabbccdd00112233")
 
-        coordinator.didReceivePublicMessage(
+        coordinator.didReceivePublicMessageSynchronously(
             from: peerID,
             nickname: "alice",
             content: "  hi @me  ",
             timestamp: Date(),
             messageID: "m1"
         )
-        await drainMainActorTasks()
 
         #expect(context.handledPublicMessages.count == 1)
         let message = context.handledPublicMessages[0]
@@ -328,23 +325,35 @@ struct ChatTransportEventCoordinatorContextTests {
         #expect(message.mentions == ["me"])
         #expect(message.senderPeerID == peerID)
         #expect(context.hapticMessageIDs == ["m1"])
+
+        // Rejected public messages (blocked/duplicate/rate-limited) must not
+        // trigger mention notifications or haptics.
+        context.rejectPublicMessages = true
+        coordinator.didReceivePublicMessageSynchronously(
+            from: peerID,
+            nickname: "alice",
+            content: "spam @me",
+            timestamp: Date(),
+            messageID: "m2"
+        )
+        #expect(context.mentionCheckedMessageIDs == ["m1"])
+        #expect(context.hapticMessageIDs == ["m1"])
     }
 
     @Test @MainActor
-    func didConnectAndDisconnect_manageSessionsStableIDsAndReadReceipts() async {
+    func didConnectAndDisconnect_manageSessionsStableIDsAndReadReceipts() {
         let context = MockChatTransportEventContext()
         let coordinator = ChatTransportEventCoordinator(context: context)
         let peerID = PeerID(str: "1122334455667788")
         let noiseKey = Data(repeating: 0xAB, count: 32)
         context.peersByID[peerID] = BitchatPeer(peerID: peerID, noisePublicKey: noiseKey, nickname: "alice")
 
-        coordinator.didConnectToPeer(peerID)
-        await drainMainActorTasks()
-        #expect(context.isConnected)
-        #expect(context.registeredEphemeralSessions == [peerID])
-        #expect(context.stablePeerIDCache[peerID] == PeerID(hexData: noiseKey))
+        let stablePeerID = PeerID(hexData: noiseKey)
+
+        coordinator.didConnectToPeerSynchronously(peerID)
+        #expect(context.stablePeerIDCache[peerID] == stablePeerID)
         #expect(context.flushedOutboxPeerIDs == [peerID])
-        #expect(context.notifyUIChangedCount == 1)
+        #expect(context.readReceiptRetryAliases == [[peerID, stablePeerID]])
 
         // Their messages' read receipts are un-marked on disconnect so READ
         // acks can be re-sent after reconnect; our own messages are not.
@@ -353,11 +362,9 @@ struct ChatTransportEventCoordinatorContextTests {
             makeMessage(id: "mine-1", sender: "me", isPrivate: true, senderPeerID: context.myPeerID),
             makeMessage(id: "theirs-2", isPrivate: true, senderPeerID: peerID)
         ]
-        coordinator.didDisconnectFromPeer(peerID)
-        await drainMainActorTasks()
-        #expect(context.removedEphemeralSessions == [peerID])
+        coordinator.didDisconnectFromPeerSynchronously(peerID)
         #expect(context.unmarkedReadReceiptBatches == [["theirs-1", "theirs-2"]])
-        #expect(context.notifyUIChangedCount == 2)
+        #expect(context.failedOverOutboxAliases == [[peerID, stablePeerID]])
     }
 
     @Test @MainActor
@@ -374,20 +381,19 @@ struct ChatTransportEventCoordinatorContextTests {
 
         coordinator.didConnectToPeerSynchronously(peerID)
 
-        #expect(context.isConnected)
-        #expect(context.registeredEphemeralSessions == [peerID])
         #expect(context.flushedOutboxPeerIDs == [peerID])
         #expect(context.courierRetryPeerIDs == [peerID])
+        // An unknown peer has no stable ID, so its short ID is the only alias.
+        #expect(context.readReceiptRetryAliases == [[peerID]])
 
         coordinator.didDisconnectFromPeerSynchronously(peerID)
 
-        #expect(context.removedEphemeralSessions == [peerID])
         #expect(context.unmarkedReadReceiptBatches == [[incoming.id]])
-        #expect(context.notifyUIChangedCount == 2)
+        #expect(context.failedOverOutboxAliases == [[peerID]])
     }
 
     @Test @MainActor
-    func didDisconnect_whileViewingChat_migratesConversationToStablePeerID() async {
+    func didDisconnect_whileViewingChat_migratesConversationToStablePeerID() {
         let context = MockChatTransportEventContext()
         let coordinator = ChatTransportEventCoordinator(context: context)
         let peerID = PeerID(str: "1122334455667788")
@@ -403,11 +409,12 @@ struct ChatTransportEventCoordinatorContextTests {
             makeMessage(id: "mine", sender: "me", isPrivate: true, senderPeerID: context.myPeerID)
         ]
 
-        coordinator.didDisconnectFromPeer(peerID)
-        await drainMainActorTasks()
+        coordinator.didDisconnectFromPeerSynchronously(peerID)
 
         #expect(context.privateChats[peerID] == nil)
         #expect(context.privateChats[stablePeerID]?.map(\.id) == ["m1", "mine"])
+        // Recent incoming receipt IDs must be captured BEFORE migration deletes the short-ID chat.
+        #expect(context.unmarkedReadReceiptBatches == [["m1"]])
         // Sender IDs migrate to the stable peer ID, except our own.
         #expect(context.privateChats[stablePeerID]?.first?.senderPeerID == stablePeerID)
         #expect(context.privateChats[stablePeerID]?.last?.senderPeerID == context.myPeerID)
@@ -417,7 +424,24 @@ struct ChatTransportEventCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func noisePayloads_driveDeliveryStatusAcksAndVerification() async {
+    func didDisconnect_skipsHistoricalMessagesOutsideRetryWindow() {
+        let context = MockChatTransportEventContext()
+        let coordinator = ChatTransportEventCoordinator(context: context)
+        let peerID = PeerID(str: "1122334455667788")
+        let oldTimestamp = Date().addingTimeInterval(-(TransportConfig.bleReadReceiptDisconnectRetryWindowSeconds + 60))
+
+        context.privateChats[peerID] = [
+            makeMessage(id: "old-msg", timestamp: oldTimestamp, isPrivate: true, senderPeerID: peerID),
+            makeMessage(id: "recent-msg", timestamp: Date(), isPrivate: true, senderPeerID: peerID)
+        ]
+
+        coordinator.didDisconnectFromPeerSynchronously(peerID)
+
+        #expect(context.unmarkedReadReceiptBatches == [["recent-msg"]])
+    }
+
+    @Test @MainActor
+    func noisePayloads_driveDeliveryStatusAcksAndVerification() {
         let context = MockChatTransportEventContext()
         let coordinator = ChatTransportEventCoordinator(context: context)
         let peerID = PeerID(str: "99aabbccddeeff00")
@@ -430,22 +454,20 @@ struct ChatTransportEventCoordinatorContextTests {
 
         // Inbound private message: decoded, handled, and delivery-acked.
         let packet = PrivateMessagePacket(messageID: "pm-1", content: "hi there")
-        coordinator.didReceiveNoisePayload(
+        coordinator.didReceiveNoisePayloadSynchronously(
             from: peerID,
             type: .privateMessage,
             payload: packet.encode() ?? Data(),
             timestamp: Date()
         )
-        await drainMainActorTasks()
         #expect(context.handledPrivateMessages.map(\.id) == ["pm-1"])
         #expect(context.handledPrivateMessages.first?.sender == "alice")
         #expect(context.meshDeliveryAcks.count == 1)
         #expect(context.meshDeliveryAcks.first?.messageID == "pm-1")
 
         // Delivered / read acks resolve the display name from the unified peer.
-        coordinator.didReceiveNoisePayload(from: peerID, type: .delivered, payload: Data("m-1".utf8), timestamp: Date())
-        coordinator.didReceiveNoisePayload(from: peerID, type: .readReceipt, payload: Data("m-2".utf8), timestamp: Date())
-        await drainMainActorTasks()
+        coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .delivered, payload: Data("m-1".utf8), timestamp: Date())
+        coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .readReceipt, payload: Data("m-2".utf8), timestamp: Date())
         #expect(context.appliedDeliveryStatuses.count == 2)
         #expect(context.appliedDeliveryStatuses[0].messageID == "m-1")
         #expect(context.appliedDeliveryStatuses[0].peerIDAliases == [peerID, stablePeerID])
@@ -461,22 +483,24 @@ struct ChatTransportEventCoordinatorContextTests {
             Issue.record("expected .read status")
         }
 
-        // Verification payloads are forwarded untouched.
-        coordinator.didReceiveNoisePayload(from: peerID, type: .verifyChallenge, payload: Data([0x01]), timestamp: Date())
-        coordinator.didReceiveNoisePayload(from: peerID, type: .verifyResponse, payload: Data([0x02]), timestamp: Date())
-        await drainMainActorTasks()
+        // Verification and Nostr route exchange payloads are forwarded untouched.
+        coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .verifyChallenge, payload: Data([0x01]), timestamp: Date())
+        coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .verifyResponse, payload: Data([0x02]), timestamp: Date())
+        coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .nostrRouteExchange, payload: Data([0x03]), timestamp: Date())
         #expect(context.verifyChallengePayloads.count == 1)
         #expect(context.verifyResponsePayloads.count == 1)
+        #expect(context.nostrRouteExchangePayloads.count == 1)
+        #expect(context.nostrRouteExchangePayloads.first?.peerID == peerID)
+        #expect(context.nostrRouteExchangePayloads.first?.payload == Data([0x03]))
 
         // Blocked peers' private messages are dropped (no handling, no ack).
         context.blockedPeers = [peerID]
-        coordinator.didReceiveNoisePayload(
+        coordinator.didReceiveNoisePayloadSynchronously(
             from: peerID,
             type: .privateMessage,
             payload: packet.encode() ?? Data(),
             timestamp: Date()
         )
-        await drainMainActorTasks()
         #expect(context.handledPrivateMessages.count == 1)
         #expect(context.meshDeliveryAcks.count == 1)
     }

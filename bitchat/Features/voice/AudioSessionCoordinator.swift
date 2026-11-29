@@ -22,7 +22,18 @@ import Foundation
 protocol SessionApplying: Sendable {
     func setCategory(_ category: AudioSessionCoordinator.Category) throws
     func setActive(_ active: Bool, notifyOthersOnDeactivation: Bool) throws
+    #if os(iOS)
+    func setCategoryForPushToTalk() throws
+    #endif
 }
+
+#if os(iOS)
+extension SessionApplying {
+    func setCategoryForPushToTalk() throws {
+        try setCategory(.playAndRecord)
+    }
+}
+#endif
 
 /// Sole owner of `AVAudioSession` category/activation for voice features.
 ///
@@ -70,8 +81,9 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         case playAndRecord
     }
 
-    /// Opaque handle for one client's hold on the session. Release exactly
-    /// once when done (extra releases are ignored).
+    /// Opaque handle for one client's hold on the session. Release explicitly
+    /// when done, or simply drop the token — `deinit` automatically releases
+    /// any remaining hold on the coordinator (extra releases are ignored).
     ///
     /// `@unchecked` because the stored callbacks are `@MainActor`-isolated
     /// closures (non-Sendable as stored types). Lifecycle state is protected
@@ -101,6 +113,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
             case released
         }
 
+        private weak var coordinator: AudioSessionCoordinator?
         fileprivate let onInterrupted: @MainActor () -> Void
         fileprivate let onCategoryEscalated: (@MainActor () -> Void)?
         private let stateLock = NSLock()
@@ -111,11 +124,19 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         private var terminalEventPendingHandoff = false
 
         fileprivate init(
+            coordinator: AudioSessionCoordinator,
             onInterrupted: @escaping @MainActor () -> Void,
             onCategoryEscalated: (@MainActor () -> Void)?
         ) {
+            self.coordinator = coordinator
             self.onInterrupted = onInterrupted
             self.onCategoryEscalated = onCategoryEscalated
+        }
+
+        deinit {
+            if let coordinator, markReleased() {
+                coordinator.releaseByID(ObjectIdentifier(self))
+            }
         }
 
         /// Records an event at the same linearization point at which the
@@ -212,10 +233,21 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// activation calls), and hosts the blocking session IPC off main.
     private let queue = DispatchQueue(label: "chat.bitchat.audio-session", qos: .userInitiated)
 
+    private struct WeakHolder {
+        weak var token: Token?
+    }
+
     // Queue-confined state.
-    private var holders: [ObjectIdentifier: Token] = [:]
+    private var holders: [ObjectIdentifier: WeakHolder] = [:]
     private var currentCategory: Category?
     private var sessionActive = false
+    #if os(iOS)
+    /// True while iOS `PushToTalk` owns `AVAudioSession` activation/deactivation
+    /// (between `didActivateAudioSession` and `didDeactivateAudioSession`).
+    /// Calling `setActive(true)` in the background fails with `'!pri'` (561015905),
+    /// and calling `setActive(false)` conflicts with PushToTalk's session lifecycle.
+    private var externallyManaged = false
+    #endif
     /// Written once in init, read in deinit — never touched concurrently.
     private var observers: [NSObjectProtocol] = []
 
@@ -257,7 +289,11 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         onInterrupted: @escaping @MainActor () -> Void,
         onCategoryEscalated: (@MainActor () -> Void)? = nil
     ) async throws -> Token {
-        let token = Token(onInterrupted: onInterrupted, onCategoryEscalated: onCategoryEscalated)
+        let token = Token(
+            coordinator: self,
+            onInterrupted: onInterrupted,
+            onCategoryEscalated: onCategoryEscalated
+        )
         let reconfigured: [Token.CallbackTicket] = try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do {
@@ -294,8 +330,12 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// caller.
     func release(_ token: Token) {
         guard token.markReleased() else { return }
+        releaseByID(ObjectIdentifier(token))
+    }
+
+    fileprivate func releaseByID(_ id: ObjectIdentifier) {
         queue.async {
-            self.releaseOnQueue(token)
+            self.releaseOnQueue(id: id)
         }
     }
 
@@ -329,15 +369,21 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         }
 
         let reconfigured = categoryChanged
-            ? holders.values.compactMap { $0.record(.categoryEscalated) }
+            ? holders.values.compactMap { $0.token?.record(.categoryEscalated) }
             : []
-        holders[ObjectIdentifier(token)] = token
+        holders[ObjectIdentifier(token)] = WeakHolder(token: token)
         return reconfigured
     }
 
-    private func releaseOnQueue(_ token: Token) {
-        guard holders.removeValue(forKey: ObjectIdentifier(token)) != nil else { return }
+    private func releaseOnQueue(id: ObjectIdentifier) {
+        guard holders.removeValue(forKey: id) != nil else { return }
         guard holders.isEmpty else { return }
+        #if os(iOS)
+        if externallyManaged {
+            // iOS PushToTalk owns deactivation and will call didDeactivateAudioSession.
+            return
+        }
+        #endif
         currentCategory = nil
         guard sessionActive else { return }
         sessionActive = false
@@ -375,18 +421,74 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// No auto-resume — the next acquire re-activates.
     func handleInterruptionBegan() async {
         let tickets = await onQueue { () -> [Token.CallbackTicket] in
+            #if os(iOS)
+            self.externallyManaged = false
+            #endif
             self.sessionActive = false
-            return self.holders.values.compactMap { $0.record(.interrupted) }
+            return self.holders.values.compactMap { $0.token?.record(.interrupted) }
         }
         await deliver(tickets)
     }
+
+    #if os(iOS)
+    /// Pre-configures the audio session category before iOS `PushToTalk`
+    /// activates the session on our behalf (must NOT call `setActive(true)`).
+    /// Uses exclusive `.playAndRecord` (without `.mixWithOthers`) so iOS
+    /// PushToTalk grants background transmission audio priority.
+    func prepareForExternalActivation(_ use: Use) {
+        queue.sync {
+            guard self.holders.isEmpty else { return }
+            let target: Category = (use == .capture || self.currentCategory == .playAndRecord) ? .playAndRecord : .playback
+            do {
+                if target == .playAndRecord {
+                    try self.session.setCategoryForPushToTalk()
+                } else {
+                    try self.session.setCategory(target)
+                }
+                self.currentCategory = target
+            } catch {
+                SecureLogger.warning("AudioSession: failed configuring category for external activation: \(error)", category: .session)
+            }
+        }
+    }
+
+    /// Records that iOS `PushToTalk` has activated `AVAudioSession` on our
+    /// behalf. Subsequent `acquire` calls skip `setActive(true)` and `release`
+    /// skips `setActive(false)` until `handleExternalDeactivation()` runs.
+    func handleExternalActivation() {
+        queue.sync {
+            self.externallyManaged = true
+            self.sessionActive = true
+            if self.holders.isEmpty, self.currentCategory != .playAndRecord {
+                do {
+                    try self.session.setCategoryForPushToTalk()
+                    self.currentCategory = .playAndRecord
+                } catch {
+                    SecureLogger.warning("AudioSession: failed setting playAndRecord after external activation: \(error)", category: .session)
+                }
+            }
+        }
+    }
+
+    /// Called when iOS `PushToTalk` deactivates `AVAudioSession`. Releases
+    /// external ownership and interrupts any remaining holders.
+    func handleExternalDeactivation() async {
+        let tickets = await onQueue { () -> [Token.CallbackTicket] in
+            self.externallyManaged = false
+            self.sessionActive = false
+            self.currentCategory = nil
+            return self.holders.values.compactMap { $0.token?.record(.interrupted) }
+        }
+        await deliver(tickets)
+    }
+    #endif
 
     /// The active route's input/output device disappeared (e.g. BT headset
     /// off): ready holders' engines are wedged against a dead route — stop
     /// them; invalidate a holder whose acquire has not returned yet.
     func handleRouteDeviceUnavailable() async {
         let tickets = await onQueue {
-            self.holders.values.compactMap { $0.record(.interrupted) }
+            self.holders.values.compactMap { $0.token?.record(.interrupted) }
         }
         await deliver(tickets)
     }
@@ -453,6 +555,23 @@ private struct SystemAudioSession: SessionApplying {
             )
             #endif
         }
+    }
+
+    func setCategoryForPushToTalk() throws {
+        let session = AVAudioSession.sharedInstance()
+        #if targetEnvironment(simulator)
+        try session.setCategory(
+            .playAndRecord,
+            mode: .default,
+            options: [.defaultToSpeaker, .allowBluetoothA2DP]
+        )
+        #else
+        try session.setCategory(
+            .playAndRecord,
+            mode: .default,
+            options: [.defaultToSpeaker, .allowBluetoothA2DP, .allowBluetoothHFP]
+        )
+        #endif
     }
 
     func setActive(_ active: Bool, notifyOthersOnDeactivation: Bool) throws {

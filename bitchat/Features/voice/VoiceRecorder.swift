@@ -1,3 +1,4 @@
+import BitLogger
 import Foundation
 import AVFoundation
 
@@ -6,7 +7,6 @@ import AVFoundation
 /// microphone on the test host.
 protocol VoiceAudioRecording: AnyObject {
     var isRecording: Bool { get }
-    var isMeteringEnabled: Bool { get set }
     func prepareToRecord() -> Bool
     func record(forDuration duration: TimeInterval) -> Bool
     func stop()
@@ -20,13 +20,7 @@ protocol VoiceAudioRecorderCreating {
 
 private struct SystemVoiceAudioRecorderFactory: VoiceAudioRecorderCreating {
     func makeRecorder(url: URL) throws -> any VoiceAudioRecording {
-        let settings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 16_000,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 16_000
-        ]
-        return try AVAudioRecorder(url: url, settings: settings)
+        try AVAudioRecorder(url: url, settings: PTTAudioFormat.voiceNoteFileSettings)
     }
 }
 
@@ -77,7 +71,7 @@ actor VoiceRecorder {
         sessionCoordinator: AudioSessionCoordinator = .shared,
         recorderFactory: any VoiceAudioRecorderCreating = SystemVoiceAudioRecorderFactory(),
         permissionGranted: (() -> Bool)? = nil,
-        paddingInterval: TimeInterval = 0.5,
+        paddingInterval: TimeInterval = 0,
         maxRecordingDuration: TimeInterval = 120,
         outputDirectory: URL? = nil,
         testingHooks: TestingHooks = TestingHooks()
@@ -96,11 +90,7 @@ actor VoiceRecorder {
     nonisolated
     func requestPermission() async -> Bool {
         #if os(iOS)
-        return await withCheckedContinuation { continuation in
-            AVAudioSession.sharedInstance().requestRecordPermission { granted in
-                continuation.resume(returning: granted)
-            }
-        }
+        return await AVAudioApplication.requestRecordPermission()
         #elseif os(macOS)
         return await withCheckedContinuation { continuation in
             AVCaptureDevice.requestAccess(for: .audio) { granted in
@@ -157,7 +147,6 @@ actor VoiceRecorder {
             let newURL = try makeOutputURL()
             outputURL = newURL
             let audioRecorder = try recorderFactory.makeRecorder(url: newURL)
-            audioRecorder.isMeteringEnabled = true
             guard audioRecorder.prepareToRecord() else {
                 throw RecorderError.failedToStartRecording
             }
@@ -246,19 +235,24 @@ actor VoiceRecorder {
         currentURL = nil
     }
 
-    /// Panic is a synchronous security boundary: the caller must know the
-    /// microphone, audio-session lease, and partial file are gone before it
-    /// rotates identities or deletes the media tree. VoiceRecorder is an
-    /// independent actor and this cleanup path never hops to MainActor, so a
-    /// short semaphore join is safe even when invoked by the UI actor.
+    /// Panic is a synchronous security boundary: the caller wants the
+    /// microphone, audio-session lease, and partial file closed before rotating
+    /// identities or deleting the media tree, but must never deadlock the main
+    /// thread if AVFoundation blocks waiting for main. Use a detached task and
+    /// a bounded wait so panic wipe always proceeds.
     nonisolated
     func panicCancelSynchronously(owner: RecordingOwner) {
         let finished = DispatchSemaphore(value: 0)
-        Task {
-            await cancelRecording(owner: owner)
+        Task.detached(priority: .userInitiated) {
+            await self.cancelRecording(owner: owner)
             finished.signal()
         }
-        finished.wait()
+        if finished.wait(timeout: .now() + .seconds(2)) == .timedOut {
+            SecureLogger.warning(
+                "VoiceRecorder: panicCancelSynchronously timed out after 2s; proceeding with panic wipe",
+                category: .security
+            )
+        }
     }
 
     /// The audio session was interrupted (call, Siri) or reconfigured: stop
@@ -285,7 +279,7 @@ actor VoiceRecorder {
 
     private static func hasSystemPermission() -> Bool {
         #if os(iOS)
-        AVAudioSession.sharedInstance().recordPermission == .granted
+        AVAudioApplication.shared.recordPermission == .granted
         #elseif os(macOS)
         AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         #else
@@ -293,25 +287,41 @@ actor VoiceRecorder {
         #endif
     }
 
-    private func makeOutputURL() throws -> URL {
+    private static let fileNameDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd_HHmmss"
-        let fileName = "voice_\(formatter.string(from: Date()))_\(UUID().uuidString).m4a"
+        return formatter
+    }()
 
-        let baseDirectory = try outputDirectory
-            ?? applicationFilesDirectory().appendingPathComponent("voicenotes/outgoing", isDirectory: true)
-        try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true, attributes: BLEIncomingFileStore.mediaProtectionAttributes)
+    nonisolated static func makeOutgoingVoiceNoteURL(
+        fileName: String,
+        outputDirectory: URL? = nil
+    ) throws -> URL {
+        let baseDirectory: URL
+        if let outputDirectory {
+            baseDirectory = outputDirectory
+        } else {
+            let appSupport = try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            )
+            baseDirectory = appSupport
+                .appendingPathComponent("files", isDirectory: true)
+                .appendingPathComponent("voicenotes/outgoing", isDirectory: true)
+        }
+        try FileManager.default.createDirectory(
+            at: baseDirectory,
+            withIntermediateDirectories: true,
+            attributes: BLEIncomingFileStore.mediaProtectionAttributes
+        )
         return baseDirectory.appendingPathComponent(fileName)
     }
 
-    private func applicationFilesDirectory() throws -> URL {
-        #if os(iOS)
-        return try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appendingPathComponent("files", isDirectory: true)
-        #else
-        let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        return base.appendingPathComponent("files", isDirectory: true)
-        #endif
+    private func makeOutputURL() throws -> URL {
+        let fileName = "voice_\(Self.fileNameDateFormatter.string(from: Date()))_\(UUID().uuidString).m4a"
+        return try Self.makeOutgoingVoiceNoteURL(fileName: fileName, outputDirectory: outputDirectory)
     }
 
     /// Fire-and-forget: the coordinator hops the blocking deactivation IPC

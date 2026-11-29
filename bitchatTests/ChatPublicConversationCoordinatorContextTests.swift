@@ -30,11 +30,7 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
     var currentGeohash: String?
     var nickname = "me"
     var myPeerID = PeerID(str: "0011223344556677")
-    private(set) var notifyUIChangedCount = 0
 
-    func notifyUIChanged() {
-        notifyUIChangedCount += 1
-    }
 
     // Public conversation store (single-writer intents)
     var conversations: [ConversationID: [BitchatMessage]] = [:]
@@ -181,7 +177,7 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
     // Inbound public message processing
     var blockedMessageIDs: Set<String> = []
     var rateLimitAllowed = true
-    private(set) var rateLimitChecks: [(senderKey: String, contentKey: String, powBits: Int)] = []
+    private(set) var rateLimitChecks: [(senderKey: String, contentKey: String)] = []
     private(set) var enqueuedMessages: [(messageID: String, conversationID: ConversationID)] = []
     var enqueuedMessageIDs: [String] { enqueuedMessages.map(\.messageID) }
     var stablePeerIDs: [PeerID: PeerID] = [:]
@@ -194,8 +190,8 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
         blockedMessageIDs.contains(message.id)
     }
 
-    func allowPublicMessage(senderKey: String, contentKey: String, powBits: Int) -> Bool {
-        rateLimitChecks.append((senderKey, contentKey, powBits))
+    func allowPublicMessage(senderKey: String, contentKey: String) -> Bool {
+        rateLimitChecks.append((senderKey, contentKey))
         return rateLimitAllowed
     }
 
@@ -484,7 +480,6 @@ struct ChatPublicConversationCoordinatorContextTests {
         #expect(context.publicMessages(in: .mesh).isEmpty)
         #expect(context.privateChats[peerID] == nil)
         #expect(context.cleanedUpFileMessageIDs == ["doomed-msg"])
-        #expect(context.notifyUIChangedCount == 1)
     }
 
     @Test @MainActor
@@ -666,6 +661,73 @@ struct ChatPublicConversationCoordinatorContextTests {
             )
         )
         #expect(context.mentionNotifications.map(\.message) == ["hi @me", "yo @me"])
+    }
+
+    @Test @MainActor
+    func checkForMentions_matchesGeohashSuffixAndIgnoresPrivateMessages() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        let myGeoHex = MockChatPublicConversationContext.dummyIdentity.publicKeyHex
+        let myGeoSuffix = String(myGeoHex.suffix(4))
+        let otherHex = String(repeating: "ef", count: 32)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+        context.currentGeohash = "u4pruy"
+
+        // Autocomplete geohash mention (`@me#<geoSuffix>`) must trigger a notification.
+        coordinator.checkForMentions(
+            BitchatMessage(
+                id: "geo-suffix-mention",
+                sender: "bob#efef",
+                content: "hey @me#\(myGeoSuffix)",
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: PeerID(nostr: otherHex),
+                mentions: ["me#\(myGeoSuffix)"]
+            )
+        )
+        #expect(context.mentionNotifications.map(\.message) == ["hey @me#\(myGeoSuffix)"])
+
+        // Private messages must never trigger public mention notifications.
+        coordinator.checkForMentions(
+            BitchatMessage(
+                id: "pm-mention",
+                sender: "bob",
+                content: "hey @me",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: PeerID(str: "1122334455667788"),
+                mentions: ["me"]
+            )
+        )
+        #expect(context.mentionNotifications.count == 1)
+    }
+
+    @Test @MainActor
+    func handlePublicMessage_returnsFalseWhenBlockedRateLimitedOrDuplicate() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+
+        let msg = BitchatMessage(
+            id: "pub-ret-1",
+            sender: "alice",
+            content: "hello",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "1122334455667788")
+        )
+        context.blockedMessageIDs = ["pub-ret-1"]
+        #expect(!coordinator.handlePublicMessage(msg))
+
+        context.blockedMessageIDs = []
+        context.rateLimitAllowed = false
+        #expect(!coordinator.handlePublicMessage(msg))
+
+        context.rateLimitAllowed = true
+        #expect(coordinator.handlePublicMessage(msg))
+        // Duplicate already in store returns false.
+        context.appendPublicMessage(msg, to: .mesh)
+        #expect(!coordinator.handlePublicMessage(msg))
     }
 
 }

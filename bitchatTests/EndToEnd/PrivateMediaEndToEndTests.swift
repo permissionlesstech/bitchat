@@ -190,7 +190,7 @@ struct PrivateMediaEndToEndTests {
         let tap = PacketTap()
         let delegate = MessageCaptureDelegate()
         alice._test_onOutboundPacket = tap.record
-        bob.delegate = delegate
+        bob.eventDelegate = delegate
         let content = Data("%PDF-1.7\nprivate".utf8)
         let file = BitchatFilePacket(
             fileName: "private.pdf",
@@ -864,6 +864,50 @@ struct PrivateMediaEndToEndTests {
     }
 
     @Test
+    func proofTimeoutBeforeHandshakeLeavesParkedAckForTheSession() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("private-media-proof-timeout-parked-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let alice = makeService(baseDirectory: root.appendingPathComponent("alice", isDirectory: true))
+        let bob = makeService(baseDirectory: root.appendingPathComponent("bob", isDirectory: true))
+        alice._test_seedConnectedPeer(
+            bob.myPeerID,
+            nickname: "Bob",
+            capabilities: .privateMedia,
+            noisePublicKey: bob.noiseStaticPublicKeyData()
+        )
+
+        // No session yet: resolving the media policy arms the 5 s proof
+        // watchdog and starts a handshake, which on a multi-hop mesh can
+        // take longer than that.
+        let recorder = PrivateMediaPolicyRecorder()
+        alice.resolvePrivateMediaSendPolicy(to: bob.myPeerID) { recorder.record($0) }
+        let registered = await TestHelpers.waitUntil(
+            { alice._test_hasPendingPrivateMediaPolicyResolution(for: bob.myPeerID) },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(registered)
+        #expect(!alice.canDeliverSecurely(to: bob.myPeerID))
+
+        // An ack owed to Bob parks behind that same handshake.
+        alice.sendDeliveryAck(for: "earlier-message-from-bob", to: bob.myPeerID)
+        await alice._test_drainNoiseMessagePipeline()
+        #expect(alice._test_pendingTypedPayloadCount(for: bob.myPeerID) == 1)
+
+        alice._test_forcePrivateMediaProofTimeout(for: bob.myPeerID)
+        let resolved = await TestHelpers.waitUntil(
+            { recorder.snapshot() == .legacyRequiresConsent },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(resolved)
+
+        // The watchdog settles the media policy. It must not consume the ack:
+        // with no session the ack cannot be encrypted, and a drained payload
+        // is never re-queued, so it would be lost for good.
+        #expect(alice._test_pendingTypedPayloadCount(for: bob.myPeerID) == 1)
+    }
+
+    @Test
     func authenticatedFingerprintMismatchCannotPoisonCapabilityPin() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("private-media-key-mismatch-\(UUID().uuidString)", isDirectory: true)
@@ -1090,9 +1134,9 @@ struct PrivateMediaEndToEndTests {
     @Test
     func privateJPEGIsOpaqueBeforeFragmentationAndDelivers() async throws {
         let marker = Data("JPEG_PRIVATE_MARKER_7f5e5eacb86f4b9a".utf8)
-        let content = Data([0xFF, 0xD8, 0xFF, 0xE0])
-            + marker
-            + Data(repeating: 0x4A, count: 6 * 1024)
+        let content = TestImageFixtures.makeJPEG(
+            comment: marker + Data(repeating: 0x4A, count: 6 * 1024)
+        )
         try await assertPrivateMediaRoundTrip(
             fileName: "img_20260725_120000_11111111-1111-1111-1111-111111111111.jpg",
             mimeType: "image/jpeg",
@@ -1199,7 +1243,7 @@ struct PrivateMediaEndToEndTests {
         let alice = makeService(baseDirectory: aliceRoot)
         let bob = makeService(baseDirectory: bobRoot)
         let delegate = MessageCaptureDelegate()
-        bob.delegate = delegate
+        bob.eventDelegate = delegate
         try await establishSession(alice: alice, bob: bob)
 
         let file = BitchatFilePacket(
@@ -1321,7 +1365,7 @@ struct PrivateMediaEndToEndTests {
         let bob = makeService(baseDirectory: bobRoot)
         let tap = PacketTap()
         let delegate = MessageCaptureDelegate()
-        bob.delegate = delegate
+        bob.eventDelegate = delegate
 
         alice._test_seedConnectedPeer(
             bob.myPeerID,
@@ -1544,6 +1588,7 @@ struct PrivateMediaEndToEndTests {
             guard let url = item as? URL,
                   !url.pathComponents.contains(".private-media-receipts"),
                   url.lastPathComponent != ".private-media-receipts.json",
+                  url.lastPathComponent != BLEPrivateMediaReceiptStore.ledgerFileName,
                   (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
                 return nil
             }
@@ -1661,11 +1706,13 @@ private final class ReceiptCapabilityRecorder: @unchecked Sendable {
     }
 }
 
-private final class MessageCaptureDelegate: BitchatDelegate, @unchecked Sendable {
+private final class MessageCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var messages: [BitchatMessage] = []
 
-    func didReceiveMessage(_ message: BitchatMessage) {
+    @MainActor
+    func didReceiveTransportEvent(_ event: TransportEvent) {
+        guard case .messageReceived(let message) = event else { return }
         lock.lock()
         messages.append(message)
         lock.unlock()
@@ -1676,11 +1723,6 @@ private final class MessageCaptureDelegate: BitchatDelegate, @unchecked Sendable
         defer { lock.unlock() }
         return messages
     }
-
-    func didConnectToPeer(_ peerID: PeerID) {}
-    func didDisconnectFromPeer(_ peerID: PeerID) {}
-    func didUpdatePeerList(_ peers: [PeerID]) {}
-    func didUpdateBluetoothState(_ state: CBManagerState) {}
 }
 
 private final class TransferCancellationRecorder: @unchecked Sendable {

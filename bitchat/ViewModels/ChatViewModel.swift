@@ -109,20 +109,10 @@ struct PanicNetworkLifecycle {
     }
 }
 
-private struct PendingPrivateChatClear {
-    let peerID: PeerID
-    let sourceConversationID: ConversationID
-    let messages: [BitchatMessage]
-    let otherMessageIDs: Set<String>
-    let localPeerID: PeerID
-    let nickname: String
-    let outgoingMedia: [BitchatMessage]
-}
-
 /// Manages the application state and business logic for BitChat.
 /// Acts as the primary coordinator between UI components and backend services,
 /// implementing the BitchatDelegate protocol to handle network events.
-final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessageTransportEventDelegate, CommandContextProvider, GeohashParticipantContext, MessageFormattingContext {
+final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDelegate, CommandContextProvider, GeohashParticipantContext {
     // Use MessageFormattingEngine.Patterns for regex matching (shared, precompiled)
     typealias Patterns = MessageFormattingEngine.Patterns
 
@@ -169,17 +159,20 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         return current
     }
     private var visibleMessagesCache: [BitchatMessage]?
-    @Published var currentColorScheme: ColorScheme = .light
-    @Published var currentTheme: AppTheme = .matrix
-    @Published var isConnected = false
+    var currentColorScheme: ColorScheme = .light
+    var currentTheme: AppTheme = .matrix
     @Published private(set) var panicRecoveryBlocked = false
     var networkActivationAllowed: Bool { !panicRecoveryBlocked }
     @Published var nickname: String = "" {
         didSet {
             // Canonicalize whenever nickname is set: trim whitespace
-            // (whitespace-only becomes "") and apply Unicode NFC so accented
-            // names match regardless of how they were typed.
-            let cleaned = (nickname.trimmedOrNilIfEmpty ?? "").normalizedNickname
+            // (whitespace-only becomes ""), apply Unicode NFC so accented
+            // names match regardless of how they were typed, and cap to
+            // AnnouncementPacket's 255-byte UTF-8 TLV limit.
+            let cleaned = (nickname.trimmedOrNilIfEmpty ?? "")
+                .normalizedNickname
+                .truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes)
+                .trimmedOrNilIfEmpty ?? ""
             if cleaned != nickname {
                 nickname = cleaned
                 return
@@ -199,11 +192,11 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
     let unifiedPeerService: UnifiedPeerService
     let autocompleteService: AutocompleteService
     let deduplicationService: MessageDeduplicationService  // internal for test access
-    private lazy var outgoingCoordinator = ChatOutgoingCoordinator(context: self)
+    lazy var outgoingCoordinator = ChatOutgoingCoordinator(context: self)
     private lazy var lifecycleCoordinator = ChatLifecycleCoordinator(context: self)
     private lazy var transportEventCoordinator = ChatTransportEventCoordinator(context: self)
     private lazy var peerListCoordinator = ChatPeerListCoordinator(context: self)
-    private lazy var messageFormatter = ChatMessageFormatter(viewModel: self)
+    lazy var messageFormatter = ChatMessageFormatter(viewModel: self)
     lazy var peerIdentityCoordinator = ChatPeerIdentityCoordinator(context: self)
     lazy var deliveryCoordinator = ChatDeliveryCoordinator(context: self)
     lazy var composerCoordinator = ChatComposerCoordinator(context: self)
@@ -213,7 +206,9 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
     lazy var mediaTransferCoordinator = ChatMediaTransferCoordinator(context: self)
     lazy var liveVoiceCoordinator = ChatLiveVoiceCoordinator(
         context: self,
-        sweepsOnInit: !TestEnvironment.isRunningTests
+        sweepsOnInit: !TestEnvironment.isRunningTests,
+        asyncStartupSweep: true,
+        asyncQuotaEnforcement: !TestEnvironment.isRunningTests
     )
     lazy var verificationCoordinator = ChatVerificationCoordinator(context: self)
     lazy var groupCoordinator = ChatGroupCoordinator(context: self)
@@ -222,10 +217,24 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
     // Computed properties for compatibility
     @MainActor
     var connectedPeers: Set<PeerID> { unifiedPeerService.connectedPeerIDs }
-    @Published var allPeers: [BitchatPeer] = []
+    /// Monotonic counter incremented only when `allPeers`'s peer-ID membership
+    /// changes, allowing `ChatMessageFormatter` to skip O(N) mesh palette
+    /// seed rebuilds on every row lookup.
+    private(set) var meshPeerMembershipRevision: UInt64 = 0
+    @Published var allPeers: [BitchatPeer] = [] {
+        didSet {
+            guard oldValue.count != allPeers.count
+                || zip(oldValue, allPeers).contains(where: { $0.peerID != $1.peerID }) else {
+                return
+            }
+            meshPeerMembershipRevision &+= 1
+        }
+    }
     /// Nickname of whoever is talking live in the public mesh channel right
     /// now (floor-courtesy indicator on the composer mic), nil when nobody.
     @Published var activePublicVoiceTalker: String?
+    /// Peer currently talking live in a direct message, nil when nobody.
+    @Published var activeDirectVoiceTalker: LiveVoiceTalker?
 
     /// Read-only derived view of all direct conversations in the
     /// `ConversationStore`, keyed by routing peer ID. Serves the coordinator
@@ -310,7 +319,7 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
 
     @Published var autocompleteSuggestions: [String] = []
     @Published var showAutocomplete: Bool = false
-    @Published var autocompleteRange: NSRange? = nil
+    var autocompleteRange: NSRange? = nil
     @Published var selectedAutocompleteIndex: Int = 0
 
     // MARK: - Services and Storage
@@ -327,25 +336,29 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
     let locationManager: LocationChannelManager
 
     var nostrRelayManager: NostrRelayManager?
-    private let userDefaults = UserDefaults.standard
+    var geohashNostrTransportStorage: NostrTransport?
+    let userDefaults: UserDefaults
     let keychain: KeychainManagerProtocol
-    private let panicRecoveryOperations: PanicRecoveryOperations
-    private let panicNetworkLifecycle: PanicNetworkLifecycle
-    private var isPanicResetting = false
+    let panicRecoveryOperations: PanicRecoveryOperations
+    let panicNetworkLifecycle: PanicNetworkLifecycle
+    var isPanicResetting = false
     /// Private group membership: keys in the keychain, metadata on disk.
     let groupStore: GroupStore
-    private let nicknameKey = "bitchat.nickname"
+    let groupOutboxStore: GroupOutboxStore?
+    let nostrPeerRouteStore: NostrPeerRouteStore
+    /// Encrypted local persistence for private DMs and group chats, plus
+    /// per-chat disappearing message timers.
+    let encryptedHistoryStore: EncryptedHistoryStore
+    var historyPersistTask: Task<Void, Never>?
+    var expirationSweepTask: Task<Void, Never>?
+    let nicknameKey = "bitchat.nickname"
     // Location channel state (macOS supports manual geohash selection)
     var activeChannel: ChannelID {
         get { conversations.activeChannel }
         set {
             guard conversations.activeChannel != newValue else { return }
-            // Leaving a channel expedites any in-flight NIP-13 mining: the
-            // pending message still sends, at the difficulty already reached.
-            outgoingCoordinator.expeditePendingGeohashMining()
             conversations.setActiveChannel(newValue)
             visibleMessagesCache = nil
-            objectWillChange.send()
         }
     }
     // Single-writer: mutate only via `setGeoChatSubscriptionID(_:)` / `setGeoDmSubscriptionID(_:)` below.
@@ -371,8 +384,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
     // message above only reaches geohash timelines; this is the chrome-level
     // signal that stays up until tor actually gets through.
     @Published var torBlocked: Bool = false
-    // Ensure we set up DM subscription only once per app session
-    var nostrHandlersSetup: Bool = false
     var geoChannelCoordinator: GeoChannelCoordinator?
 
     // MARK: - Caches
@@ -394,11 +405,11 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
     @Published var bluetoothAlertMessage = ""
     @Published var bluetoothState: CBManagerState = .unknown
     @Published private(set) var legacyPrivateMediaConsentRequest: LegacyPrivateMediaConsentRequest?
-    @MainActor private var queuedPrivateChatClears: [
+    @MainActor var queuedPrivateChatClears: [
         PendingPrivateChatClear
     ] = []
-    @MainActor private var privateChatClearInFlight = false
-    @MainActor private var privateChatClearGeneration: UInt64 = 0
+    @MainActor var privateChatClearInFlight = false
+    @MainActor var privateChatClearGeneration: UInt64 = 0
     private var pendingLegacyPrivateMediaConsents: [PendingLegacyPrivateMediaConsent] = []
 
     private func performDeliveryUpdate(_ update: @escaping @MainActor (ChatDeliveryCoordinator) -> Void) {
@@ -414,8 +425,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             update(self.deliveryCoordinator)
         }
     }
-    // Channel activity tracking for background nudges
-    var lastPublicActivityAt: [String: Date] = [:]   // channelKey -> last activity time
     // Geohash participant tracker
     let participantTracker = GeohashParticipantTracker(activityCutoff: -TransportConfig.uiRecentCutoffFiveMinutesSeconds)
     // Participants who indicated they teleported (by tag in their events)
@@ -462,20 +471,30 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         return scratch
     }
 
-    // Track sent read receipts to avoid duplicates (persisted across launches)
-    // Note: Persistence happens automatically in didSet, no lifecycle observers needed
+    // Track sent read receipts to avoid duplicates. Persisted exclusively inside
+    // `EncryptedHistoryStore` (sealed with the Keychain history key and gated on
+    // `PrivacyModeSettings.persistPrivateHistory`) so Stealth / RAM-only mode and
+    // ephemeral chats never write message IDs to plaintext `UserDefaults`.
     var sentReadReceipts: Set<String> = [] {  // messageID set
         didSet {
-            // Only persist if there are changes
             guard oldValue != sentReadReceipts else { return }
-
-            // Persist whenever it changes (no manual synchronize/verify re-read)
-            if let data = try? JSONEncoder().encode(Array(sentReadReceipts)) {
-                readReceiptsDefaults.set(data, forKey: "sentReadReceipts")
-            } else {
-                SecureLogger.error("❌ Failed to encode read receipts for persistence", category: .session)
-            }
+            schedulePersistPrivateHistory()
         }
+    }
+
+    /// Whether outbound read receipts are currently enabled for this app's privacy posture.
+    var sendReadReceiptsEnabled: Bool {
+        PrivacyModeSettings.shouldSendReadReceipts(in: readReceiptsDefaults)
+    }
+
+    /// Scrubs any legacy plaintext `UserDefaults["sentReadReceipts"]` key and
+    /// flushes the sealed history store synchronously (used on backgrounding,
+    /// termination, and panic wipe).
+    func flushPersistedReadReceiptsSynchronously() {
+        if readReceiptsDefaults.object(forKey: "sentReadReceipts") != nil {
+            readReceiptsDefaults.removeObject(forKey: "sentReadReceipts")
+        }
+        flushPersistedPrivateHistorySynchronously()
     }
 
     // Track which GeoDM messages we've already sent a delivery ACK for (by messageID)
@@ -497,6 +516,11 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
     // Single-writer: mutate only via `registerNostrKeyMapping` / `removeNostrKeyMappings` below.
     private(set) var nostrKeyMapping: [PeerID: String] = [:]  // senderPeerID -> nostrPubkey
 
+    // Track originating geohash per GeoDM conversation so replies and read
+    // receipts sign with the thread's own per-geohash identity even if the user
+    // has switched to `.mesh` or a different location channel.
+    private(set) var geoDMGeohashByPeerID: [PeerID: String] = [:]
+
     // MARK: - Single-Writer Intent Operations
     // Owner-side mutation paths for state the coordinator contexts may read
     // but not write directly. Each op is the sole way to mutate its backing
@@ -508,11 +532,45 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         nostrKeyMapping[peerID] = pubkey
     }
 
+    /// Binds a GeoDM conversation key to the geohash whose derived identity owns it.
+    @MainActor
+    func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) {
+        guard peerID.isGeoDM, !geohash.isEmpty else { return }
+        geoDMGeohashByPeerID[peerID] = geohash
+    }
+
+    @MainActor
+    func geohashForGeoDM(_ peerID: PeerID) -> String? {
+        geoDMGeohashByPeerID[peerID]
+    }
+
+    @MainActor
+    func removeGeoDMGeohash(for peerID: PeerID) {
+        geoDMGeohashByPeerID.removeValue(forKey: peerID)
+    }
+
+    @MainActor
+    func clearNostrKeyMappingsForPanic() {
+        nostrKeyMapping.removeAll()
+        geoDMGeohashByPeerID.removeAll()
+    }
+
+    @MainActor
+    func clearGeoDeliveryAcksForPanic() {
+        sentGeoDeliveryAcks.removeAll(keepingCapacity: false)
+    }
+
+    @MainActor
+    func setPanicRecoveryBlocked(_ blocked: Bool) {
+        panicRecoveryBlocked = blocked
+    }
+
     /// Drops every key mapping that resolves to the given (lowercased) Nostr pubkey.
     @MainActor
     func removeNostrKeyMappings(matchingPubkeyHexLowercased hex: String) {
         for (key, value) in nostrKeyMapping where value.lowercased() == hex {
             nostrKeyMapping.removeValue(forKey: key)
+            geoDMGeohashByPeerID.removeValue(forKey: key)
         }
     }
 
@@ -543,17 +601,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
     @MainActor
     func unmarkReadReceiptsSent(_ ids: [String]) {
         sentReadReceipts.subtract(ids)
-    }
-
-    /// Marks read receipts as sent for own messages already delivered/read in
-    /// `peerID`'s chat, syncing the chat manager's tracking with the persisted
-    /// set. (Wraps the manager's `inout` sync so the raw set never leaks.)
-    @MainActor
-    func syncReadReceiptsForSentMessages(for peerID: PeerID) {
-        privateChatManager.syncReadReceiptsForSentMessages(
-            peerID: peerID,
-            externalReceipts: &sentReadReceipts
-        )
     }
 
     /// Drops every recorded read receipt whose message ID is no longer valid.
@@ -610,465 +657,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         selectedPrivateChatPeer = newPeerID
     }
 
-    // MARK: - Private Conversation Store Intents
-    // The sole mutation paths for private (direct) message state. Each op
-    // forwards to the single-writer `ConversationStore`
-    // (docs/CONVERSATION-STORE-DESIGN.md); the read-only `privateChats` /
-    // `unreadPrivateMessages` views above are derived from the same store.
-
-    /// Appends a private message in timestamp order. Returns `false` when a
-    /// message with the same ID is already in that chat (O(1) dedup via the
-    /// conversation's ID index).
-    @MainActor
-    @discardableResult
-    func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool {
-        conversations.append(message, to: .directPeer(peerID))
-    }
-
-    /// Replace-or-append a private message by ID (media progress, mirrored
-    /// copies); an existing message keeps its timeline position.
-    @MainActor
-    func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID) {
-        conversations.upsertByID(message, in: .directPeer(peerID))
-    }
-
-    /// Applies a delivery status to a private message by ID. Returns `false`
-    /// when the message is unknown or the update would downgrade the status
-    /// (read beats delivered beats sent).
-    @MainActor
-    @discardableResult
-    func setPrivateDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String, peerID: PeerID) -> Bool {
-        conversations.setDeliveryStatus(status, forMessageID: messageID, in: .directPeer(peerID))
-    }
-
-    /// Flags the peer's chat as unread (store unread state).
-    @MainActor
-    func markPrivateChatUnread(_ peerID: PeerID) {
-        conversations.markUnread(.directPeer(peerID))
-    }
-
-    /// Clears the peer's unread flag (store unread state only; read-receipt
-    /// sending stays in `PrivateChatManager.markAsRead`).
-    @MainActor
-    func markPrivateChatRead(_ peerID: PeerID) {
-        conversations.markRead(.directPeer(peerID))
-    }
-
-    /// Empties the peer's chat but keeps the conversation alive (`/clear`).
-    @MainActor
-    func clearPrivateChat(_ peerID: PeerID) {
-        let sourceConversationID = ConversationID.directPeer(peerID)
-        // An active live-voice row owns an open FileHandle and may be
-        // republished as frames/final media arrive. Treat it like an in-flight
-        // arrival rather than unlinking its capture or removing its bubble.
-        let messages = privateMessages(for: peerID).filter {
-            !liveVoiceCoordinator.isLiveVoiceMessage($0)
-        }
-        let localPeerID = meshService.myPeerID.toShort()
-        let currentNickname = nickname
-        let mediaPrefixes = [
-            MimeType.Category.audio.messagePrefix,
-            MimeType.Category.image.messagePrefix,
-            MimeType.Category.file.messagePrefix
-        ]
-        let outgoingMedia = messages.filter { message in
-            guard mediaPrefixes.contains(where: {
-                message.content.hasPrefix($0)
-            }) else {
-                return false
-            }
-            if let senderPeerID = message.senderPeerID {
-                return senderPeerID.toShort() == localPeerID
-            }
-            return message.sender == currentNickname
-                || message.sender.hasPrefix(currentNickname + "#")
-        }
-
-        // Send ownership is canceled at command time even when another clear
-        // transaction is ahead in the queue. UI and files remain untouched
-        // until this request's receiver journal commit succeeds.
-        for message in outgoingMedia {
-            mediaTransferCoordinator
-                .cancelMediaTransferForConversationClear(
-                    messageID: message.id
-                )
-        }
-
-        queuedPrivateChatClears.append(PendingPrivateChatClear(
-            peerID: peerID,
-            sourceConversationID: sourceConversationID,
-            messages: messages,
-            otherMessageIDs: Set(
-                privateChats
-                    .filter { $0.key != peerID }
-                    .flatMap { $0.value.map(\.id) }
-            ),
-            localPeerID: localPeerID,
-            nickname: currentNickname,
-            outgoingMedia: outgoingMedia
-        ))
-        startNextPrivateChatClearIfNeeded()
-    }
-
-    @MainActor
-    private func startNextPrivateChatClearIfNeeded() {
-        guard !privateChatClearInFlight,
-              !queuedPrivateChatClears.isEmpty else {
-            return
-        }
-        privateChatClearInFlight = true
-        let request = queuedPrivateChatClears.removeFirst()
-        let generation = privateChatClearGeneration
-        performPrivateChatClear(
-            request,
-            generation: generation
-        ) { [weak self] in
-            guard let self,
-                  self.privateChatClearGeneration == generation else {
-                return
-            }
-            self.privateChatClearInFlight = false
-            self.startNextPrivateChatClearIfNeeded()
-        }
-    }
-
-    @MainActor
-    private func performPrivateChatClear(
-        _ request: PendingPrivateChatClear,
-        generation: UInt64,
-        completion: @escaping @MainActor () -> Void
-    ) {
-        guard privateChatClearGeneration == generation else {
-            completion()
-            return
-        }
-        let peerID = request.peerID
-        let selectedConversationID = request.sourceConversationID
-        let messagesToClear = request.messages
-        guard !messagesToClear.isEmpty else {
-            completion()
-            return
-        }
-
-        // Capture the transaction's exact UI set before any off-main receipt
-        // I/O. Messages arriving while the journal is written are not part of
-        // this command and must remain visible.
-        let capturedMessageIDs = Set(messagesToClear.map(\.id))
-        let survivingMessageIDs = request.otherMessageIDs
-        let mediaPrefixes = [
-            MimeType.Category.audio.messagePrefix,
-            MimeType.Category.image.messagePrefix,
-            MimeType.Category.file.messagePrefix
-        ]
-        let localPeerID = request.localPeerID
-        let isMedia: (BitchatMessage) -> Bool = { message in
-            mediaPrefixes.contains(where: message.content.hasPrefix)
-        }
-        let isFromMe: (BitchatMessage) -> Bool = { [nickname = request.nickname] message in
-            if let senderPeerID = message.senderPeerID {
-                return senderPeerID.toShort() == localPeerID
-            }
-            return message.sender == nickname
-                || message.sender.hasPrefix(nickname + "#")
-        }
-
-        let outgoingMedia = request.outgoingMedia
-
-        let capturedExclusiveIDs =
-            capturedMessageIDs.subtracting(survivingMessageIDs)
-        let capturedIncomingMedia = messagesToClear.filter {
-            isMedia($0) && !isFromMe($0)
-        }
-        let capturedStableMediaIDs = Set(
-            capturedIncomingMedia.compactMap { message in
-                PrivateMediaMessageIdentity.isStableID(message.id)
-                    ? message.id
-                    : nil
-            }
-        )
-
-        func currentRemovalPlan() -> [ConversationID: Set<String>] {
-            // Identity handoff removes the source conversation and inserts its
-            // rows elsewhere. The old source may then be recreated by a new
-            // arrival before journal I/O finishes, so always scan all direct
-            // conversations. Only IDs exclusive at command time may follow a
-            // migration; shared aliases remain outside the source.
-            var plan: [ConversationID: Set<String>] = [:]
-            for (conversationID, conversation) in
-                conversations.conversationsByID {
-                guard case .direct = conversationID else { continue }
-                let eligibleIDs = conversationID == selectedConversationID
-                    ? capturedMessageIDs
-                    : capturedExclusiveIDs
-                let matchingIDs = Set(conversation.messages.map(\.id))
-                    .intersection(eligibleIDs)
-                if !matchingIDs.isEmpty {
-                    plan[conversationID] = matchingIDs
-                }
-            }
-            return plan
-        }
-
-        func hasRemainingCopy(
-            of messageID: String,
-            after plan: [ConversationID: Set<String>]
-        ) -> Bool {
-            conversations.conversationsByID.contains { conversationID, conversation in
-                guard case .direct = conversationID else { return false }
-                return conversation.messages.contains { message in
-                    message.id == messageID
-                        && plan[conversationID]?.contains(messageID) != true
-                }
-            }
-        }
-
-        @MainActor
-        func continueClear(
-            persisted: Bool,
-            durableStableIDs: Set<String>
-        ) {
-            guard privateChatClearGeneration == generation else {
-                completion()
-                return
-            }
-            guard persisted else {
-                SecureLogger.error(
-                    "Refusing to clear private chat without durable media tombstones peer=\(peerID.id.prefix(8))…",
-                    category: .session
-                )
-                notifyPrivateMediaDeletionRefused(peerID: peerID)
-                completion()
-                return
-            }
-
-            let plan = currentRemovalPlan()
-            let newlyLastStableIDs = Set(
-                capturedStableMediaIDs.filter {
-                    !durableStableIDs.contains($0)
-                        && !hasRemainingCopy(of: $0, after: plan)
-                }
-            )
-            if !newlyLastStableIDs.isEmpty {
-                persistDeletedPrivateMedia(
-                    messageIDs: Array(newlyLastStableIDs).sorted()
-                ) { persisted in
-                    continueClear(
-                        persisted: persisted,
-                        durableStableIDs:
-                            durableStableIDs.union(newlyLastStableIDs)
-                    )
-                }
-                return
-            }
-
-            // A stable receiver tombstone is global for that message ID.
-            // Remove any alias that arrived while journal I/O was in flight.
-            if !durableStableIDs.isEmpty {
-                let directConversationIDs = conversations
-                    .conversationsByID.keys.filter {
-                        if case .direct = $0 { return true }
-                        return false
-                    }
-                for conversationID in directConversationIDs {
-                    conversations.removeMessages(from: conversationID) {
-                        durableStableIDs.contains($0.id)
-                    }
-                }
-            }
-
-            // Outgoing media mirrors the incoming alias protection: an ID
-            // whose copy survives in a conversation this clear does not
-            // touch (identity-alias handoff) keeps that bubble and its local
-            // file. Only IDs with no surviving copy are removed from every
-            // direct conversation and have their payload unlinked.
-            let outgoingPlan = currentRemovalPlan()
-            let removableOutgoingMedia = outgoingMedia.filter {
-                !hasRemainingCopy(of: $0.id, after: outgoingPlan)
-            }
-            for message in removableOutgoingMedia {
-                mediaTransferCoordinator.cleanupOutgoingLocalFile(
-                    forMessage: message
-                )
-            }
-            let removableOutgoingIDs = Set(
-                removableOutgoingMedia.map(\.id)
-            )
-            if !removableOutgoingIDs.isEmpty {
-                let directConversationIDs = conversations
-                    .conversationsByID.keys.filter {
-                        if case .direct = $0 { return true }
-                        return false
-                    }
-                for conversationID in directConversationIDs {
-                    conversations.removeMessages(from: conversationID) {
-                        removableOutgoingIDs.contains($0.id)
-                    }
-                }
-            }
-
-            // Stable payload cleanup belongs entirely to the durable receiver
-            // journal. Legacy/raw incoming payloads have no durable identity,
-            // so once their bubbles are gone the transport's gated cleanup
-            // decides per basename: unlink when unreferenced, or leave any
-            // pending/reserved path for bounded quota cleanup.
-            let finalPlan = currentRemovalPlan()
-
-            for (conversationID, messageIDs) in finalPlan {
-                conversations.removeMessages(from: conversationID) {
-                    messageIDs.contains($0.id)
-                }
-            }
-            cleanupLegacyIncomingMediaPayloads(for: capturedIncomingMedia)
-            completion()
-        }
-
-        let initialPlan = currentRemovalPlan()
-        let initialStableIDs = Set(
-            capturedStableMediaIDs.filter {
-                !hasRemainingCopy(of: $0, after: initialPlan)
-            }
-        )
-        persistDeletedPrivateMedia(
-            messageIDs: Array(initialStableIDs).sorted()
-        ) { persisted in
-            continueClear(
-                persisted: persisted,
-                durableStableIDs: initialStableIDs
-            )
-        }
-    }
-
-    /// Removes the peer's chat entirely, including unread state.
-    @MainActor
-    func removePrivateChat(_ peerID: PeerID) {
-        conversations.removeConversation(.directPeer(peerID))
-    }
-
-    /// Moves all messages from `oldPeerID`'s chat into `newPeerID`'s chat
-    /// (ephemeral↔stable peer-ID handoff): dedups by ID, preserves order,
-    /// carries unread state, removes the old chat.
-    @MainActor
-    func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID) {
-        conversations.migrateConversation(from: .directPeer(oldPeerID), to: .directPeer(newPeerID))
-    }
-
-    /// A single private chat's timeline, read straight from the store —
-    /// an O(1) lookup that skips the `privateChats` dictionary build. The
-    /// context protocols' simple per-peer reads dispatch here.
-    @MainActor
-    func privateMessages(for peerID: PeerID) -> [BitchatMessage] {
-        conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
-    }
-
-    /// `true` when any private chat contains a message with `messageID`
-    /// (O(1) per conversation via the store's ID indexes).
-    @MainActor
-    func privateChatsContainMessage(withID messageID: String) -> Bool {
-        conversations.directConversationsContainMessage(withID: messageID)
-    }
-
-    /// `true` when `peerID`'s chat contains a message with `messageID`.
-    @MainActor
-    func privateChat(_ peerID: PeerID, containsMessageWithID messageID: String) -> Bool {
-        conversations.conversationsByID[.directPeer(peerID)]?.containsMessage(withID: messageID) ?? false
-    }
-
-    /// Removes a message by ID from every private chat that contains it,
-    /// dropping chats that become empty. Returns the removed message, if any.
-    @MainActor
-    @discardableResult
-    func removePrivateMessage(withID messageID: String) -> BitchatMessage? {
-        var removed: BitchatMessage?
-        for (id, conversation) in conversations.conversationsByID {
-            guard case .direct = id, conversation.containsMessage(withID: messageID) else { continue }
-            let message = conversations.removeMessage(withID: messageID, from: id)
-            removed = removed ?? message
-            if conversation.messages.isEmpty {
-                conversations.removeConversation(id)
-            }
-        }
-        return removed
-    }
-
-    // MARK: - Public Conversation Store Intents
-    // The sole mutation paths for public (mesh/geohash) message state,
-    // mirroring the private intents above. The store's per-conversation cap
-    // and timestamp-ordered insert replace `PublicTimelineStore`'s trim and
-    // the pipeline's late-insert positioning; the read-only `messages` shim
-    // above is derived from the same store.
-
-    /// Appends a public message in timestamp order. Returns `false` when a
-    /// message with the same ID is already in that conversation (O(1) dedup
-    /// via the conversation's ID index).
-    @MainActor
-    @discardableResult
-    func appendPublicMessage(_ message: BitchatMessage, to conversationID: ConversationID) -> Bool {
-        conversations.append(message, to: conversationID)
-    }
-
-    /// Appends a geohash message if absent. Returns `true` when stored
-    /// (the legacy `PublicTimelineStore.appendIfAbsent` contract).
-    @MainActor
-    @discardableResult
-    func appendGeohashMessageIfAbsent(_ message: BitchatMessage, toGeohash geohash: String) -> Bool {
-        conversations.append(message, to: .geohash(geohash.lowercased()))
-    }
-
-    /// A public (mesh/geohash) channel's full timeline.
-    @MainActor
-    func publicMessages(for channel: ChannelID) -> [BitchatMessage] {
-        conversations.conversation(for: ConversationID(channelID: channel)).messages
-    }
-
-    /// `true` when the conversation contains a message with `messageID`.
-    @MainActor
-    func publicConversationContainsMessage(withID messageID: String, in conversationID: ConversationID) -> Bool {
-        conversations.conversationsByID[conversationID]?.containsMessage(withID: messageID) ?? false
-    }
-
-    @MainActor
-    func bridgeInjectedPublicMessageIsPresent(withID messageID: String) -> Bool {
-        publicMessagePipeline.containsMessage(withID: messageID) ||
-            publicConversationContainsMessage(withID: messageID, in: .mesh)
-    }
-
-    /// Removes a message by ID from whichever public conversation contains
-    /// it. Returns the removed message, if any.
-    @MainActor
-    @discardableResult
-    func removePublicMessage(withID messageID: String) -> BitchatMessage? {
-        publicMessagePipeline.removeMessage(withID: messageID)
-        return conversations.removePublicMessage(withID: messageID)
-    }
-
-    /// Replaces an unauthenticated bridge alias with a later authenticated
-    /// radio row. In addition to both storage layers, clear the content-window
-    /// marker written by an already-flushed alias or it would suppress the
-    /// genuine row during the next public-message batch.
-    @MainActor
-    func removeBridgeInjectedPublicMessage(withID messageID: String) {
-        publicMessagePipeline.removeMessage(withID: messageID)
-        guard let removed = conversations.removePublicMessage(withID: messageID) else { return }
-        deduplicationService.forgetContent(removed.content, ifRecordedAt: removed.timestamp)
-    }
-
-    /// Removes every message matching `predicate` from a geohash
-    /// conversation (block-user purge).
-    @MainActor
-    func removePublicMessages(fromGeohash geohash: String, where predicate: (BitchatMessage) -> Bool) {
-        conversations.removeMessages(from: .geohash(geohash.lowercased()), where: predicate)
-    }
-
-    /// Empties a public conversation's timeline (`/clear`).
-    @MainActor
-    func clearPublicConversation(_ conversationID: ConversationID) {
-        conversations.clear(conversationID)
-    }
-
-    func purgeArchivedPublicMessages() {
-        (meshService as? MeshPublicArchiving)?.purgeAllArchivedPublicMessages()
-    }
-
     /// Queues a system message for the next geohash channel visit. (Tiny
     /// UI-flow queue formerly on `PublicTimelineStore`; it is notice text,
     /// not conversation state, so it stays on the owner.)
@@ -1085,8 +673,13 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         return pendingGeohashSystemMessages
     }
 
-    // Single-writer: mutate only via `queueGeohashSystemMessage(_:)` /
-    // `drainPendingGeohashSystemMessages()` above.
+    @MainActor
+    func clearPendingGeohashSystemMessages() {
+        pendingGeohashSystemMessages.removeAll()
+    }
+
+    // Single-writer: mutate only via `queueGeohashSystemMessage(_:)`,
+    // `drainPendingGeohashSystemMessages()`, and `clearPendingGeohashSystemMessages()`.
     private var pendingGeohashSystemMessages: [String] = []
 
     // MARK: - Initialization
@@ -1129,7 +722,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             identityManager: identityManager,
             startSuspendedForPanicRecovery: startSuspendedForRecovery
         )
-        meshService.sfMetrics = .shared
         self.init(
             keychain: keychain,
             idBridge: idBridge,
@@ -1140,7 +732,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             locationPresenceStore: locationPresenceStore ?? LocationPresenceStore(),
             locationManager: locationManager,
             outboxStore: MessageOutboxStore(keychain: keychain),
-            sfMetrics: .shared,
             panicRecoveryOperations: panicRecoveryOperations,
             panicNetworkLifecycle: .live
         )
@@ -1158,9 +749,10 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
         locationManager: LocationChannelManager = .shared,
+        userDefaults: UserDefaults = .standard,
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
-        sfMetrics: StoreAndForwardMetrics? = nil,
+        encryptedHistoryStore: EncryptedHistoryStore? = nil,
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,
         panicNetworkLifecycle: PanicNetworkLifecycle = .noop
@@ -1173,15 +765,30 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             idBridge: idBridge,
             identityManager: identityManager,
             meshService: transport,
-            outboxStore: outboxStore,
-            sfMetrics: sfMetrics
+            outboxStore: outboxStore
         )
 
         self.keychain = keychain
+        self.userDefaults = userDefaults
         self.panicRecoveryOperations = panicRecoveryOperations
             ?? .ephemeral(wipeMedia: panicMediaWipe ?? {})
         self.panicNetworkLifecycle = panicNetworkLifecycle
-        self.groupStore = GroupStore(keychain: keychain)
+        self.groupStore = GroupStore(
+            keychain: keychain,
+            loadSynchronously: TestEnvironment.isRunningTests
+        )
+        self.groupOutboxStore = GroupOutboxStore(
+            keychain: keychain,
+            persistsToDisk: !TestEnvironment.isRunningTests
+        )
+        self.nostrPeerRouteStore = NostrPeerRouteStore(
+            keychain: keychain,
+            persistsToDisk: !TestEnvironment.isRunningTests
+        )
+        self.encryptedHistoryStore = encryptedHistoryStore ?? EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: !TestEnvironment.isRunningTests
+        )
         self.idBridge = idBridge
         self.identityManager = identityManager
         self.conversations = conversations
@@ -1212,7 +819,11 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
                 if self.changeAffectsActivePublicConversation(change) {
                     self.visibleMessagesCache = nil
                 }
-                self.objectWillChange.send()
+                if self.changeAffectsDirectConversation(change) {
+                    self.pruneExpiredIfIncomingDirectChange(change)
+                    self.scheduleNextExpirationSweep()
+                    self.schedulePersistPrivateHistory()
+                }
             }
             .store(in: &cancellables)
 
@@ -1238,15 +849,16 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             _ = panicClearAllData(restartServices: false)
         }
 
+        // Eagerly initialize coordinators before transports attach so non-main
+        // BitchatDelegate callers (e.g. test transports like MockTransport or
+        // any future off-main delegate delivery) cannot race Swift lazy var init.
+        _ = transportEventCoordinator
+        _ = peerListCoordinator
+
         if networkActivationAllowed {
+            restorePersistedPrivateHistoryIfEnabled()
             ChatViewModelBootstrapper(viewModel: self).configure()
         }
-    }
-
-    // MARK: - Deinitialization
-
-    deinit {
-        // No need to force UserDefaults synchronization
     }
 
     // MARK: - Nickname Management
@@ -1277,18 +889,8 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
 
     /// Check if a peer has unread messages, including messages stored under stable Noise keys and temporary Nostr peer IDs
     @MainActor
-    func hasUnreadMessages(for peerID: PeerID) -> Bool {
-        peerIdentityCoordinator.hasUnreadMessages(for: peerID)
-    }
-
-    @MainActor
-    func toggleFavorite(peerID: PeerID) {
-        peerIdentityCoordinator.toggleFavorite(peerID: peerID)
-    }
-
-    @MainActor
-    func isFavorite(peerID: PeerID) -> Bool {
-        peerIdentityCoordinator.isFavorite(peerID: peerID)
+    func hasUnreadMessages(for peerID: PeerID, unreadPeerIDs: Set<PeerID>? = nil) -> Bool {
+        peerIdentityCoordinator.hasUnreadMessages(for: peerID, unreadPrivateMessages: unreadPeerIDs)
     }
 
     // MARK: - Public Key and Identity Management
@@ -1328,19 +930,20 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         guard let peerID else { return false }
         if peerID == meshService.myPeerID { return true }
         guard peerID.isGeoDM || peerID.isGeoChat else { return false }
+        guard let gh = currentGeohash,
+              let myIdentity = geohashIdentity(for: gh) else { return false }
 
-        if let mapped = nostrKeyMapping[peerID]?.lowercased(),
-           let gh = currentGeohash,
-           let myIdentity = try? idBridge.deriveIdentity(forGeohash: gh) {
-            if mapped == myIdentity.publicKeyHex.lowercased() { return true }
+        let myPubkeyHex = myIdentity.publicKeyHex.lowercased()
+        if let mapped = nostrKeyMapping[peerID]?.lowercased(), mapped == myPubkeyHex {
+            return true
         }
-
-        if let gh = currentGeohash,
-           let myIdentity = try? idBridge.deriveIdentity(forGeohash: gh) {
-            if peerID == PeerID(nostr: myIdentity.publicKeyHex) { return true }
-            let suffix = myIdentity.publicKeyHex.suffix(4)
-            let expected = (nickname + "#" + suffix).lowercased()
-            if let display = displayName?.lowercased(), display == expected { return true }
+        if peerID == PeerID(nostr: myIdentity.publicKeyHex) {
+            return true
+        }
+        let suffix = myIdentity.publicKeyHex.suffix(4)
+        let expected = (nickname + "#" + suffix).lowercased()
+        if let display = displayName?.lowercased(), display == expected {
+            return true
         }
 
         return false
@@ -1424,7 +1027,7 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
 
     @MainActor
     private func setMeshPeerBlocked(_ peerID: PeerID, blocked: Bool, displayName: String) {
-        guard unifiedPeerService.setBlocked(peerID, blocked: blocked) != nil else {
+        guard let fingerprint = unifiedPeerService.setBlocked(peerID, blocked: blocked) else {
             addCommandOutput(
                 String(
                     format: String(
@@ -1437,6 +1040,10 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             )
             return
         }
+        if blocked {
+            nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+        }
+        syncDirectNostrRoutes()
         addCommandOutput(
             String(
                 format: String(
@@ -1481,7 +1088,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             senderPeerID: meshService.myPeerID
         )
         appendPrivateMessage(systemMessage, to: peerID)
-        objectWillChange.send()
     }
 
     // MARK: - Bluetooth State Management
@@ -1520,12 +1126,112 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
 
     @objc func handleFavoriteStatusChanged(_ notification: Notification) {
         peerIdentityCoordinator.handleFavoriteStatusChanged(notification)
+        groupCoordinator.refreshMemberNostrRoutingFromFavorites()
+        syncDirectNostrRoutes()
+    }
+
+    /// Rebuilds supplemental 1:1 Nostr DM routes from mutual-DM key exchanges
+    /// (`nostrPeerRouteStore`) and shared encrypted private groups (`groupStore`),
+    /// pushing them to `NostrTransport` and keeping default Nostr relay
+    /// activation alive when any hybrid route exists.
+    func syncDirectNostrRoutes() {
+        var routes: [PeerID: String] = [:]
+        let myFingerprint = myNoiseFingerprint()
+
+        // 1. Learned mutual-DM Nostr routes (cryptographically bound over Noise).
+        for (noiseKey, route) in nostrPeerRouteStore.routes {
+            let fingerprint = noiseKey.sha256Fingerprint()
+            guard !identityManager.isBlocked(fingerprint: fingerprint),
+                  !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
+            routes[PeerID(hexData: noiseKey)] = route.nostrPubkeyHex
+            routes[PeerID(publicKey: noiseKey)] = route.nostrPubkeyHex
+        }
+
+        // 2. Shared encrypted private-group members with known Nostr pubkeys.
+        for group in groupStore.groups {
+            for member in group.members where member.fingerprint != myFingerprint {
+                guard !identityManager.isBlocked(fingerprint: member.fingerprint),
+                      let pubkeyHex = FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex),
+                      !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) else { continue }
+                let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
+                if routes[shortID] == nil {
+                    routes[shortID] = pubkeyHex
+                }
+                if let identity = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
+                    .first(where: { $0.fingerprint == member.fingerprint }) {
+                    let fullID = PeerID(hexData: identity.publicKey)
+                    if routes[fullID] == nil {
+                        routes[fullID] = pubkeyHex
+                    }
+                }
+            }
+        }
+
+        messageRouter.nostrTransport?.updateAdditionalNostrRoutes(routes)
+        let hasHybridNostr = groupStore.hasActiveMultiMemberGroup || !routes.isEmpty
+        if networkActivationAllowed && !TestEnvironment.isRunningTests {
+            NetworkActivationService.shared.setHasNostrGroups(hasHybridNostr)
+        }
+    }
+
+    /// Precomputes the set of 16-hex short peer IDs reachable via shared
+    /// encrypted groups so list rebuilds don't scan every group on every row.
+    func groupNostrShortPeerIDs() -> Set<String> {
+        let myFingerprint = myNoiseFingerprint()
+        var shortIDs: Set<String> = []
+        for group in groupStore.groups {
+            for member in group.members {
+                guard member.fingerprint != myFingerprint,
+                      FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex) != nil else {
+                    continue
+                }
+                shortIDs.insert(String(member.fingerprint.prefix(16)))
+            }
+        }
+        return shortIDs
+    }
+
+    /// True when `peerID` has a known 1:1 Nostr route via mutual favorite,
+    /// mutual-DM Noise exchange, or shared encrypted group membership.
+    func hasDirectNostrRoute(for peerID: PeerID, precomputedGroupShortIDs: Set<String>? = nil) -> Bool {
+        if let nostr = messageRouter.nostrTransport, nostr.isPeerReachable(peerID) {
+            return true
+        }
+        if nostrPeerRouteStore.nostrPubkeyHex(forPeerID: peerID) != nil {
+            return true
+        }
+        let short = peerID.toShort()
+        if let precomputedGroupShortIDs {
+            return precomputedGroupShortIDs.contains(short.id)
+        }
+        let myFingerprint = myNoiseFingerprint()
+        for group in groupStore.groups {
+            if group.members.contains(where: {
+                $0.fingerprint != myFingerprint
+                    && String($0.fingerprint.prefix(16)) == short.id
+                    && FavoritesPersistenceService.nostrPubkeyHex(from: $0.nostrPubkeyHex) != nil
+            }) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - App Lifecycle
 
+    /// Tracks whether the app is currently active in the foreground so an open
+    /// DM does not emit read receipts or suppress alerts while backgrounded or
+    /// locked. Defaults to `true` for headless tests and foreground launch.
+    private(set) var isAppActive: Bool = true
+
+    @MainActor
+    func setAppActive(_ active: Bool) {
+        isAppActive = active
+    }
+
     @MainActor
     func handleDidBecomeActive() {
+        isAppActive = true
         lifecycleCoordinator.handleDidBecomeActive()
     }
 
@@ -1536,10 +1242,12 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
 
     /// Save identity state without stopping services (for backgrounding)
     func saveIdentityState() {
+        flushPersistedReadReceiptsSynchronously()
         lifecycleCoordinator.saveIdentityState()
     }
 
     @objc func applicationWillTerminate() {
+        flushPersistedReadReceiptsSynchronously()
         lifecycleCoordinator.applicationWillTerminate()
     }
 
@@ -1552,271 +1260,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
     func getPeerIDForNickname(_ nickname: String) -> PeerID? {
         peerIdentityCoordinator.getPeerIDForNickname(nickname)
     }
-
-    // MARK: - Emergency Functions
-
-    // PANIC: Emergency data clearing for activist safety
-    @MainActor
-    @discardableResult
-    func panicClearAllData(restartServices: Bool = true) -> Bool {
-        panicRecoveryBlocked = true
-        isPanicResetting = true
-        defer { isPanicResetting = false }
-
-        // Stop internet and location-presence work before clearing identity or
-        // state. These services cancel their subscriptions and delayed tasks,
-        // so old callbacks cannot reconnect during the transaction.
-        panicNetworkLifecycle.stop()
-
-        // Establish both independent durable intents before erasing anything.
-        // `wipeMedia` will still attempt deletion if neither write succeeds.
-        let recoveryIntent = panicRecoveryOperations.begin()
-
-        // Quiesce the mesh before clearing stores. Identity replacement below
-        // deliberately stays stopped until media deletion and marker commit.
-        if let panicTransport = meshService as? PanicResettingTransport {
-            panicTransport.suspendForPanicReset()
-        } else {
-            meshService.emergencyDisconnectAll()
-        }
-
-        // Invalidate detached media preparation and close live capture file
-        // handles before clearing state or removing the media directory.
-        mediaTransferCoordinator.resetForPanic()
-        liveVoiceCoordinator.resetForPanic()
-        privateChatClearGeneration &+= 1
-        queuedPrivateChatClears.removeAll(keepingCapacity: false)
-        privateChatClearInFlight = false
-
-        // Deny and release any clear-media confirmations before identities,
-        // message state, and local files are wiped.
-        cancelAllLegacyPrivateMediaConsents()
-
-        // Clear all messages (public timelines and private chats live in the
-        // single-writer ConversationStore; the derived `messages` view and
-        // the legacy mirror empty with it)
-        conversations.clearAll()
-        pendingGeohashSystemMessages.removeAll()
-
-        // Delete all keychain data (including Noise and Nostr keys)
-        let keychainWipeCompleted = keychain.deleteAllKeychainData()
-        if !keychainWipeCompleted {
-            SecureLogger.error(
-                "Panic keychain cleanup incomplete; recovery remains pending",
-                category: .security
-            )
-        }
-
-        // Clear UserDefaults identity data
-        userDefaults.removeObject(forKey: "bitchat.noiseIdentityKey")
-        userDefaults.removeObject(forKey: "bitchat.messageRetentionKey")
-
-        // Wipe persisted location state (selected channel, teleport set,
-        // bookmarks). For an activist-safety wipe, where the user has been is
-        // exactly the data an adversary inspecting the device wants. The app
-        // runs on `LocationChannelManager.shared` (AppRuntime injects it), so
-        // this wipes the process-wide state there; a test's own manager keeps
-        // the wipe from resetting the channel under every other test.
-        locationManager.panicWipe()
-
-        // Reset nickname to anonymous
-        nickname = "anon\(Int.random(in: 1000...9999))"
-        userDefaults.set(nickname, forKey: nicknameKey)
-
-        // Clear favorites and peer mappings
-        // Clear through SecureIdentityStateManager instead of directly
-        identityManager.clearAllIdentityData()
-        peerIdentityStore.clearAll()
-        locationPresenceStore.reset()
-        publicRateLimiter.reset()
-
-        // Clear persistent favorites from keychain
-        FavoritesPersistenceService.shared.clearAllFavorites()
-
-        // Drop courier mail carried for third parties (memory and disk),
-        // our own queued outbox, the carried public history, and the
-        // counters describing all of it
-        CourierStore.shared.wipe()
-        BridgeCourierService.shared.wipe()
-        messageRouter.wipeOutbox()
-        GossipMessageArchive.wipeDefault()
-        StoreAndForwardMetrics.shared.reset()
-
-        // Ambient-liveliness bookkeeping: sampled nearby-chat previews, the
-        // daily sightings tally, and the echoes-dismissed watermark
-        GeohashChatActivityTracker.shared.clear()
-        MeshSightingsTracker.shared.clear()
-        MeshEchoSettings.reset()
-        NotificationPrivacySettings.reset()
-        ComposerDraftStore.reset()
-        // A hand-added relay names an operator someone chose to route through,
-        // which is the kind of trace a wipe should not leave behind.
-        NostrRelaySettings.reset()
-
-        // Drop private group keys and rosters (keychain + disk)
-        groupStore.wipe()
-        // Drop cached peers' prekey bundles (who we could write to is
-        // metadata too). Our own prekey privates are keychain-backed and go
-        // with deleteAllKeychainData above plus the identity reset below.
-        PrekeyBundleStore.shared.wipe()
-        // Drop bulletin-board posts and tombstones (memory and disk); board
-        // posts are signed with our identity key and persist for days.
-        BoardStore.shared.wipe()
-
-        // Drop any share-extension handoff staged in the app group. The normal
-        // panic path clears this through AppChromeModel.onPanicWipe, but the
-        // crash-recovery replay calls this method directly and would otherwise
-        // let a staged envelope survive the wipe. Clearing here is idempotent
-        // (it only removes the app-group key), so the double-clear is harmless.
-        if let sharedDefaults = UserDefaults(suiteName: BitchatApp.groupID) {
-            SharedContentStore(defaults: sharedDefaults).discardAll()
-        }
-
-        // Identity manager has cleared persisted identity data above
-
-        // Clear autocomplete state
-        autocompleteSuggestions.removeAll()
-        showAutocomplete = false
-        autocompleteRange = nil
-        selectedAutocompleteIndex = 0
-
-        // Clear selected private chat
-        selectedPrivateChatPeer = nil
-
-        // Clear live location/geohash session state. Persisted location state
-        // was wiped above, but the running view model can still be scoped to a
-        // geohash channel and hold subscriptions tied to the old Nostr identity.
-        activeChannel = .mesh
-        setGeoChatSubscriptionID(nil)
-        setGeoDmSubscriptionID(nil)
-        _ = clearGeoSamplingSubs()
-        cachedGeohashIdentity = nil
-        nostrKeyMapping.removeAll()
-        // Every pubkey seen in any geohash this session, with when.
-        participantTracker.clear()
-
-        // Clear read receipt tracking
-        sentReadReceipts.removeAll()
-        deduplicationService.clearAll()
-
-        // IMPORTANT: Clear Nostr-related state
-        // Drop relay subscriptions, handlers, pending sends, and replay state.
-        // Geohash DM handlers can capture pre-wipe Nostr identities, so a plain
-        // disconnect is not enough here.
-        NostrRelayManager.shared.resetForPanicWipe()
-        // Clearing relay handlers stops NEW events, but a detached gift-wrap
-        // decrypt spawned just before the wipe still holds a pre-wipe key and
-        // ciphertext; bump the pipeline's wipe generation so its result is
-        // dropped at the main-actor delivery hop instead of landing here.
-        nostrCoordinator.inbound.invalidateInFlightDecrypts()
-        nostrRelayManager = nil
-
-        // Clear Nostr identity associations
-        idBridge.clearAllAssociations()
-
-        // Replace the BLE identity while keeping the radio stopped. It may
-        // reopen only after the durable panic transaction commits.
-        if let panicTransport = meshService as? PanicResettingTransport {
-            panicTransport.resetIdentityForPanic(
-                currentNickname: nickname,
-                restartServices: false
-            )
-        } else {
-            meshService.setNickname(nickname)
-        }
-
-        // The wipe must finish before this security action returns. A detached
-        // task could otherwise lose a race with a new capture or app exit and
-        // leave pre-panic media behind.
-        let panicCompleted: Bool
-        do {
-            try panicRecoveryOperations.wipeMedia(recoveryIntent)
-            if keychainWipeCompleted {
-                try panicRecoveryOperations.complete()
-                panicCompleted = true
-                SecureLogger.info(
-                    "🗑️ Deleted all media files during panic clear",
-                    category: .session
-                )
-            } else {
-                // Do not clear either durable recovery marker. Startup must
-                // retry the entire transaction before any transport restarts.
-                panicCompleted = false
-            }
-        } catch {
-            panicCompleted = false
-            SecureLogger.error(
-                "Panic transaction did not commit; services remain stopped: \(error)",
-                category: .security
-            )
-        }
-        panicRecoveryBlocked = !panicCompleted
-
-        // BCH-01-013: Clear iOS app switcher snapshots. Keep tests away from
-        // the host user's real cache tree just as the default media wipe does.
-        #if os(iOS)
-        if !TestEnvironment.isRunningTests {
-            Self.clearAppSwitcherSnapshots()
-        }
-        #endif
-
-        guard panicCompleted else { return false }
-
-        if let panicTransport = meshService as? PanicResettingTransport {
-            // Startup recovery reopens admission but leaves actual service
-            // start to the bootstrapper immediately after this method.
-            panicTransport.completePanicReset(
-                restartServices: restartServices
-            )
-        }
-
-        if restartServices {
-            // All persistent state and media are gone. Bring each service back
-            // only now, under the new identity — a panic-resetting transport
-            // owns its own restart sequencing above.
-            if !(meshService is PanicResettingTransport) {
-                meshService.startServices()
-            }
-
-            if !TestEnvironment.isRunningTests {
-                nostrRelayManager = NostrRelayManager.shared
-                setupNostrMessageHandling()
-            }
-            panicNetworkLifecycle.restart()
-        }
-
-        // In a duress scenario "did it work?" must not be a guess — the
-        // natural response to uncertainty is to trigger the wipe again.
-        // The failure case surfaces separately via `panicRecoveryBlocked`.
-        addMeshOnlySystemMessage(
-            String(localized: "system.panic.completed", defaultValue: "all data wiped — new identity created", comment: "System message confirming a successful panic wipe")
-        )
-
-        return true
-    }
-
-    /// BCH-01-013: Clear iOS app switcher snapshots during panic mode
-    /// iOS stores preview screenshots in Library/Caches/Snapshots/<bundle_id>/
-    /// These could reveal sensitive information visible in the app at the time
-    #if os(iOS)
-    private nonisolated static func clearAppSwitcherSnapshots() {
-        do {
-            let cacheDir = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
-            let snapshotsDir = cacheDir.appendingPathComponent("Snapshots", isDirectory: true)
-
-            // Clear all snapshots (iOS stores them in subdirectories by bundle ID and scene)
-            if FileManager.default.fileExists(atPath: snapshotsDir.path) {
-                let contents = try FileManager.default.contentsOfDirectory(at: snapshotsDir, includingPropertiesForKeys: nil)
-                for item in contents {
-                    try FileManager.default.removeItem(at: item)
-                }
-                SecureLogger.info("🗑️ Cleared app switcher snapshots during panic clear", category: .session)
-            }
-        } catch {
-            SecureLogger.error("Failed to clear app switcher snapshots: \(error)", category: .session)
-        }
-    }
-    #endif
 
     // MARK: - Autocomplete
 
@@ -1873,7 +1316,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
     @MainActor
     func refreshVisibleMessages(from channel: ChannelID? = nil) {
         visibleMessagesCache = nil
-        objectWillChange.send()
     }
 
     /// `true` when a store change touches the active public conversation
@@ -1895,28 +1337,6 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         }
     }
 
-    @MainActor
-    private func peerColor(for message: BitchatMessage, isDark: Bool) -> Color {
-        messageFormatter.senderColor(for: message, isDark: isDark)
-    }
-
-    // MARK: - MessageFormattingContext Protocol
-
-    @MainActor
-    func isSelfMessage(_ message: BitchatMessage) -> Bool {
-        messageFormatter.isSelfMessage(message)
-    }
-
-    @MainActor
-    func senderColor(for message: BitchatMessage, isDark: Bool) -> Color {
-        peerColor(for: message, isDark: isDark)
-    }
-
-    @MainActor
-    func peerURL(for peerID: PeerID) -> URL? {
-        messageFormatter.peerURL(for: peerID)
-    }
-
     // Public helpers for views to color peers consistently in lists
     @MainActor
     func colorForNostrPubkey(_ pubkeyHexLowercased: String, isDark: Bool) -> Color {
@@ -1926,6 +1346,16 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
     @MainActor
     func colorForMeshPeer(id peerID: PeerID, isDark: Bool) -> Color {
         messageFormatter.colorForMeshPeer(id: peerID, isDark: isDark)
+    }
+
+    @MainActor
+    func colorForPeer(id peerID: PeerID, isDark: Bool) -> Color {
+        messageFormatter.colorForPeer(id: peerID, isDark: isDark)
+    }
+
+    @MainActor
+    func colorForSenderName(_ senderName: String, isDark: Bool) -> Color {
+        messageFormatter.colorForSenderName(senderName, isDark: isDark)
     }
 
     // Clear the current public channel's timeline (visible + persistent buffer)
@@ -2111,14 +1541,14 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
             // where a peer's `.vouch` capability actually arrives.
             vouchCoordinator.peersUpdated(peers)
 
-        case .peerSnapshotsUpdated:
-            break
-
         case let .messageDeliveryStatusUpdated(messageID, status):
             deliveryCoordinator.didUpdateMessageDeliveryStatus(
                 messageID,
                 status: status
             )
+
+        case .readReceiptEvicted(let messageID):
+            unmarkReadReceiptsSent([messageID])
 
         case .bluetoothStateUpdated(let state):
             updateBluetoothState(state)
@@ -2130,86 +1560,10 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         transportEventCoordinator.didReceiveMessageSynchronously(message)
     }
 
-    func didReceiveMessage(_ message: BitchatMessage) {
-        transportEventCoordinator.didReceiveMessage(message)
-    }
-
-    // Low-level BLE events
-    func didReceiveNoisePayload(from peerID: PeerID, type: NoisePayloadType, payload: Data, timestamp: Date) {
-        transportEventCoordinator.didReceiveNoisePayload(
-            from: peerID,
-            type: type,
-            payload: payload,
-            timestamp: timestamp
-        )
-    }
-
-    func didReceivePublicMessage(from peerID: PeerID, nickname: String, content: String, timestamp: Date, messageID: String?) {
-        transportEventCoordinator.didReceivePublicMessage(
-            from: peerID,
-            nickname: nickname,
-            content: content,
-            timestamp: timestamp,
-            messageID: messageID
-        )
-    }
-
-    func didReceiveGroupMessage(payload: Data, timestamp: Date) {
-        Task { @MainActor [weak self] in
-            self?.groupCoordinator.handleGroupMessagePayload(payload, timestamp: timestamp)
-        }
-    }
-
-    func didReceivePublicVoiceFrame(from peerID: PeerID, nickname: String, payload: Data, timestamp: Date) {
-        Task { @MainActor [weak self] in
-            self?.liveVoiceCoordinator.handlePublicVoiceFramePayload(
-                from: peerID,
-                nickname: nickname,
-                payload: payload,
-                timestamp: timestamp
-            )
-        }
-    }
-
     // MARK: - QR Verification API
     @MainActor
     func beginQRVerification(with qr: VerificationService.VerificationQR) -> Bool {
         verificationCoordinator.beginQRVerification(with: qr)
-    }
-
-    // Mention parsing moved from BLE – use the existing non-optional helper below
-    // MARK: - Bluetooth State Monitoring
-
-    func didUpdateBluetoothState(_ state: CBManagerState) {
-        Task { @MainActor in
-            updateBluetoothState(state)
-        }
-    }
-
-    // MARK: - Peer Connection Events
-
-    func didConnectToPeer(_ peerID: PeerID) {
-        transportEventCoordinator.didConnectToPeer(peerID)
-        Task { @MainActor [weak self] in
-            self?.mediaTransferCoordinator.peerDidReconnect(peerID)
-        }
-    }
-
-    func didDisconnectFromPeer(_ peerID: PeerID) {
-        transportEventCoordinator.didDisconnectFromPeer(peerID)
-        Task { @MainActor [weak self] in
-            self?.mediaTransferCoordinator.peerDidDisconnect(peerID)
-        }
-    }
-
-    func didUpdatePeerList(_ peers: [PeerID]) {
-        peerListCoordinator.didUpdatePeerList(peers)
-        // A peer-list update follows every verified announce, which is where a
-        // peer's `.vouch` capability actually arrives — retry vouching now that
-        // capabilities may finally be known (closes the auth-time capability race).
-        Task { @MainActor [weak self] in
-            self?.vouchCoordinator.peersUpdated(peers)
-        }
     }
 
     @MainActor
@@ -2250,17 +1604,7 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         composerCoordinator.parseMentions(from: content)
     }
 
-    func isFavorite(fingerprint: String) -> Bool {
-        return identityManager.isFavorite(fingerprint: fingerprint)
-    }
-
     // MARK: - Delivery Tracking
-
-    func didReceiveReadReceipt(_ receipt: ReadReceipt) {
-        performDeliveryUpdate { coordinator in
-            coordinator.didReceiveReadReceipt(receipt)
-        }
-    }
 
     func didUpdateMessageDeliveryStatus(_ messageID: String, status: DeliveryStatus) {
         performDeliveryUpdate { coordinator in
@@ -2326,9 +1670,12 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         sendMessage(content)
     }
 
-    /// Handle incoming public message
+    /// Handle incoming public message. Returns `true` when the message was
+    /// accepted into the timeline (not blocked, duplicate, rate-limited, or
+    /// absorbed into an existing live-voice burst).
     @MainActor
-    func handlePublicMessage(_ message: BitchatMessage) {
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool {
         // Bridge hints are unauthenticated and may never suppress a genuine
         // BLE sender. Once the radio packet has passed BLE signature checks,
         // replace any earlier bridge alias before this row is enqueued.
@@ -2339,15 +1686,8 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
         }
         // A finalized voice note whose burst already streamed in live swaps
         // into the existing bubble instead of appearing twice.
-        if liveVoiceCoordinator.absorbFinalizedVoiceNote(message) { return }
-        publicConversationCoordinator.handlePublicMessage(message)
-    }
-
-    /// Handle an incoming public Nostr message with its validated NIP-13
-    /// difficulty; sufficient PoW relaxes the per-sender rate limit.
-    @MainActor
-    func handlePublicMessage(_ message: BitchatMessage, powBits: Int) {
-        publicConversationCoordinator.handlePublicMessage(message, powBits: powBits)
+        if liveVoiceCoordinator.absorbFinalizedVoiceNote(message) { return false }
+        return publicConversationCoordinator.handlePublicMessage(message)
     }
 
     /// Check for mentions and send notifications

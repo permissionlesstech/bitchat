@@ -9,10 +9,12 @@ import Foundation
 /// to the whole `ChatViewModel`. This keeps the coordinator independently
 /// testable (see `ChatTransportEventCoordinatorContextTests`) and makes its
 /// true dependencies explicit.
+///
+/// Give no member a default body: a missing `ChatViewModel` member must
+/// fail the build, not become a silent no-op.
 @MainActor
 protocol ChatTransportEventContext: AnyObject {
     // MARK: Connection & chat state
-    var isConnected: Bool { get set }
     var nickname: String { get }
     var myPeerID: PeerID { get }
     /// A single private chat's timeline (store-direct lookup on
@@ -32,13 +34,12 @@ protocol ChatTransportEventContext: AnyObject {
     /// re-sent after the peer reconnects. (Single mutation path for the
     /// owner's `sentReadReceipts`; this coordinator never reads the raw set.)
     func unmarkReadReceiptsSent(_ ids: [String])
-    /// Signals that message state changed so observers refresh (e.g. `objectWillChange.send()`).
-    func notifyUIChanged()
 
     // MARK: Inbound message handling
     func isMessageBlocked(_ message: BitchatMessage) -> Bool
     func handlePrivateMessage(_ message: BitchatMessage)
-    func handlePublicMessage(_ message: BitchatMessage)
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool
     func checkForMentions(_ message: BitchatMessage)
     func sendHapticFeedback(for message: BitchatMessage)
     func parseMentions(from content: String) -> [String]
@@ -48,8 +49,6 @@ protocol ChatTransportEventContext: AnyObject {
     /// The peer's current entry in the unified peer service, if known.
     func unifiedPeer(for peerID: PeerID) -> BitchatPeer?
     func resolveNickname(for peerID: PeerID) -> String
-    func registerEphemeralSession(peerID: PeerID)
-    func removeEphemeralSession(peerID: PeerID)
     /// Resolves the peer's Noise static key from the active Noise session, if any.
     func noiseSessionPublicKeyData(for peerID: PeerID) -> Data?
     func cacheStablePeerID(_ stablePeerID: PeerID, for shortPeerID: PeerID)
@@ -57,6 +56,13 @@ protocol ChatTransportEventContext: AnyObject {
 
     // MARK: Routing & acknowledgements
     func flushRouterOutbox(for peerID: PeerID)
+    /// Immediately fails over any unacked outbox entries for `peerIDAliases`
+    /// onto an alternate prompt transport (e.g. Nostr) when a mesh link drops.
+    func failOverRouterOutboxAfterMeshDisconnect(for peerIDAliases: [PeerID])
+    /// Re-runs the read-receipt pass if the user is actively viewing a direct
+    /// chat for one of `peerIDAliases`, so receipts deferred while offline
+    /// leave as soon as the peer reconnects.
+    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID])
     /// Offer queued mail for *other* peers to this newly connected courier.
     func retryCourierDeposits(via peerID: PeerID)
     func sendMeshDeliveryAck(for messageID: String, to peerID: PeerID)
@@ -83,6 +89,7 @@ protocol ChatTransportEventContext: AnyObject {
     // MARK: Group payloads (creator-signed state over Noise)
     func handleGroupInvitePayload(from peerID: PeerID, payload: Data)
     func handleGroupKeyUpdatePayload(from peerID: PeerID, payload: Data)
+    func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data)
     func handleVouchPayload(from peerID: PeerID, payload: Data)
 }
 
@@ -102,20 +109,25 @@ extension ChatViewModel: ChatTransportEventContext {
         unifiedPeerService.getPeer(by: peerID)
     }
 
-    func registerEphemeralSession(peerID: PeerID) {
-        identityManager.registerEphemeralSession(peerID: peerID, handshakeState: .none)
-    }
-
-    func removeEphemeralSession(peerID: PeerID) {
-        identityManager.removeEphemeralSession(peerID: peerID)
-    }
-
     func noiseSessionPublicKeyData(for peerID: PeerID) -> Data? {
         meshService.noiseSessionPublicKeyData(for: peerID)
     }
 
     func flushRouterOutbox(for peerID: PeerID) {
         messageRouter.flushOutbox(for: peerID)
+    }
+
+    func failOverRouterOutboxAfterMeshDisconnect(for peerIDAliases: [PeerID]) {
+        messageRouter.failOverOutbox(for: peerIDAliases, excluding: meshService)
+    }
+
+    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID]) {
+        guard isAppActive, let selected = selectedPrivateChatPeer else { return }
+        let aliasSet = Set(peerIDAliases)
+        let shortAliases = Set(peerIDAliases.map { $0.toShort() })
+        if aliasSet.contains(selected) || shortAliases.contains(selected.toShort()) {
+            markPrivateMessagesAsRead(from: selected)
+        }
     }
 
     func retryCourierDeposits(via peerID: PeerID) {
@@ -163,6 +175,10 @@ extension ChatViewModel: ChatTransportEventContext {
         groupCoordinator.handleGroupKeyUpdatePayload(from: peerID, payload: payload)
     }
 
+    func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data) {
+        privateConversationCoordinator.handleNostrRouteExchangePayload(from: peerID, payload: payload)
+    }
+
     func handleVouchPayload(from peerID: PeerID, payload: Data) {
         vouchCoordinator.handleVouchPayload(from: peerID, payload: payload)
     }
@@ -175,12 +191,6 @@ final class ChatTransportEventCoordinator {
         self.context = context
     }
 
-    func didReceiveMessage(_ message: BitchatMessage) {
-        runOnMain { [self] context in
-            handleReceivedMessage(message, in: context)
-        }
-    }
-
     /// Typed transport events already arrive on the main actor. Handle them
     /// synchronously so observers see the ConversationStore mutation before
     /// the transport completes delivery.
@@ -188,25 +198,6 @@ final class ChatTransportEventCoordinator {
     @discardableResult
     func didReceiveMessageSynchronously(_ message: BitchatMessage) -> Bool {
         handleReceivedMessage(message, in: context)
-    }
-
-    func didReceivePublicMessage(
-        from peerID: PeerID,
-        nickname: String,
-        content: String,
-        timestamp: Date,
-        messageID: String?
-    ) {
-        runOnMain { [self] context in
-            handlePublicMessage(
-                from: peerID,
-                nickname: nickname,
-                content: content,
-                timestamp: timestamp,
-                messageID: messageID,
-                in: context
-            )
-        }
     }
 
     @MainActor
@@ -227,23 +218,6 @@ final class ChatTransportEventCoordinator {
         )
     }
 
-    func didReceiveNoisePayload(
-        from peerID: PeerID,
-        type: NoisePayloadType,
-        payload: Data,
-        timestamp: Date
-    ) {
-        runOnMain { [self] context in
-            handleNoisePayload(
-                from: peerID,
-                type: type,
-                payload: payload,
-                timestamp: timestamp,
-                in: context
-            )
-        }
-    }
-
     @MainActor
     func didReceiveNoisePayloadSynchronously(
         from peerID: PeerID,
@@ -260,40 +234,27 @@ final class ChatTransportEventCoordinator {
         )
     }
 
-    func didConnectToPeer(_ peerID: PeerID) {
-        runOnMain { [weak self] _ in
-            self?.didConnectToPeerSynchronously(peerID)
-        }
-    }
-
     @MainActor
     func didConnectToPeerSynchronously(_ peerID: PeerID) {
         SecureLogger.debug("🤝 Peer connected: \(peerID)", category: .session)
 
-        context.isConnected = true
-        context.registerEphemeralSession(peerID: peerID)
-        context.notifyUIChanged()
-
+        var aliases = [peerID]
         if let peer = context.unifiedPeer(for: peerID) {
             let stablePeerID = PeerID(hexData: peer.noisePublicKey)
             context.cacheStablePeerID(stablePeerID, for: peerID)
+            if stablePeerID != peerID {
+                aliases.append(stablePeerID)
+            }
         }
 
         context.flushRouterOutbox(for: peerID)
         context.retryCourierDeposits(via: peerID)
-    }
-
-    func didDisconnectFromPeer(_ peerID: PeerID) {
-        runOnMain { [weak self] _ in
-            self?.didDisconnectFromPeerSynchronously(peerID)
-        }
+        context.retryPendingReadReceiptsIfViewing(peerIDAliases: aliases)
     }
 
     @MainActor
     func didDisconnectFromPeerSynchronously(_ peerID: PeerID) {
         SecureLogger.debug("👋 Peer disconnected: \(peerID)", category: .session)
-
-        context.removeEphemeralSession(peerID: peerID)
 
         var stablePeerID = context.cachedStablePeerID(for: peerID)
         if stablePeerID == nil,
@@ -302,6 +263,17 @@ final class ChatTransportEventCoordinator {
             context.cacheStablePeerID(derivedPeerID, for: peerID)
             stablePeerID = derivedPeerID
         }
+
+        // Capture recent incoming message IDs BEFORE migrating the selected
+        // conversation (migration removes the short-ID chat), and bound the
+        // retry window so a disconnect never triggers a full-history receipt
+        // burst for older already-acknowledged messages on reconnect.
+        let retryCutoff = Date().addingTimeInterval(
+            -TransportConfig.bleReadReceiptDisconnectRetryWindowSeconds
+        )
+        let recentReceiptIDs = context.privateMessages(for: peerID)
+            .filter { $0.senderPeerID == peerID && $0.timestamp >= retryCutoff }
+            .map(\.id)
 
         if let currentPeerID = context.selectedPrivateChatPeer,
            currentPeerID == peerID,
@@ -313,12 +285,15 @@ final class ChatTransportEventCoordinator {
             )
         }
 
-        let receiptIDs = context.privateMessages(for: peerID)
-            .filter { $0.senderPeerID == peerID }
-            .map(\.id)
-        context.unmarkReadReceiptsSent(receiptIDs)
+        if !recentReceiptIDs.isEmpty {
+            context.unmarkReadReceiptsSent(recentReceiptIDs)
+        }
 
-        context.notifyUIChanged()
+        var aliases = [peerID]
+        if let stablePeerID, stablePeerID != peerID {
+            aliases.append(stablePeerID)
+        }
+        context.failOverRouterOutboxAfterMeshDisconnect(for: aliases)
     }
 }
 
@@ -347,9 +322,10 @@ private extension ChatTransportEventCoordinator {
             mentions: mentions.isEmpty ? nil : mentions
         )
 
-        context.handlePublicMessage(message)
-        context.checkForMentions(message)
-        context.sendHapticFeedback(for: message)
+        if context.handlePublicMessage(message) {
+            context.checkForMentions(message)
+            context.sendHapticFeedback(for: message)
+        }
     }
 
     @MainActor
@@ -363,20 +339,12 @@ private extension ChatTransportEventCoordinator {
 
         if message.isPrivate {
             context.handlePrivateMessage(message)
-        } else {
-            context.handlePublicMessage(message)
+            context.sendHapticFeedback(for: message)
+        } else if context.handlePublicMessage(message) {
+            context.checkForMentions(message)
+            context.sendHapticFeedback(for: message)
         }
-
-        context.checkForMentions(message)
-        context.sendHapticFeedback(for: message)
         return true
-    }
-
-    func runOnMain(_ action: @escaping @MainActor (any ChatTransportEventContext) -> Void) {
-        Task { @MainActor [weak context = self.context] in
-            guard let context else { return }
-            action(context)
-        }
     }
 
     @MainActor
@@ -511,6 +479,9 @@ private extension ChatTransportEventCoordinator {
             // state inside the transport. Neither payload crosses this
             // UI-facing typed-payload fallback.
             break
+
+        case .nostrRouteExchange:
+            context.handleNostrRouteExchangePayload(from: peerID, payload: payload)
         }
     }
 

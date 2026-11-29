@@ -29,53 +29,111 @@ enum BLEOutboundFragmentPlanner {
         bleMaxMTU: Int,
         fragmentID: Data = randomFragmentID()
     ) -> BLEOutboundFragmentPlan? {
+        makePlan(
+            packet: request.packet,
+            pad: request.pad,
+            maxChunk: request.maxChunk,
+            directedPeer: request.directedPeer,
+            defaultChunkSize: defaultChunkSize,
+            bleMaxMTU: bleMaxMTU,
+            fragmentID: fragmentID
+        )
+    }
+
+    static func makePlan(
+        packet: BitchatPacket,
+        pad: Bool,
+        maxChunk: Int?,
+        directedPeer: PeerID?,
+        defaultChunkSize: Int,
+        bleMaxMTU: Int,
+        fragmentID: Data = randomFragmentID()
+    ) -> BLEOutboundFragmentPlan? {
         guard fragmentID.count == fragmentIDLength,
-              let fullData = request.packet.toBinaryData(padding: request.pad) else {
+              let fullData = packet.toBinaryData(padding: pad) else {
             return nil
         }
 
         let sizing = sizingPolicy(
-            for: request.packet,
-            requestedMaxChunk: request.maxChunk,
+            for: packet,
+            requestedMaxChunk: maxChunk,
             defaultChunkSize: defaultChunkSize,
             bleMaxMTU: bleMaxMTU
         )
 
-        let chunks = stride(from: 0, to: fullData.count, by: sizing.chunkSize).map { offset in
-            Data(fullData[offset..<min(offset + sizing.chunkSize, fullData.count)])
-        }
+        let fullCount = fullData.count
+        let chunkSize = sizing.chunkSize
+        guard fullCount > 0 else { return nil }
+        let totalFragments = (fullCount + chunkSize - 1) / chunkSize
 
-        guard !chunks.isEmpty else { return nil }
-
+        // Source-routed packets must preserve their final recipientID on every
+        // fragment (SOURCE_ROUTING.md §5) even when `directedPeer` names an
+        // intermediate next-hop relay; overwriting it with the relay's ID would
+        // cause the relay to reassemble and drop the packet with TTL 0.
+        let hasRoute = !(packet.route?.isEmpty ?? true)
         let fragmentRecipient: Data? = {
-            if let directedPeer = request.directedPeer {
+            if hasRoute, let originalRecipient = packet.recipientID {
+                return originalRecipient
+            }
+            if let directedPeer {
                 return Data(hexString: directedPeer.id)
             }
-            return request.packet.recipientID
+            return packet.recipientID
         }()
 
-        let fragmentPackets = chunks.enumerated().map { index, chunk in
-            makeFragmentPacket(
-                original: request.packet,
-                fragmentID: fragmentID,
-                index: index,
-                total: chunks.count,
-                fragmentData: chunk,
-                fragmentRecipient: fragmentRecipient,
-                fragmentVersion: sizing.fragmentVersion
+        var fragmentPackets: [BitchatPacket] = []
+        fragmentPackets.reserveCapacity(totalFragments)
+        var offset = 0
+        var index = 0
+        while offset < fullCount {
+            let end = min(offset + chunkSize, fullCount)
+            fragmentPackets.append(
+                makeFragmentPacket(
+                    original: packet,
+                    fragmentID: fragmentID,
+                    index: index,
+                    total: totalFragments,
+                    fragmentSlice: fullData[offset..<end],
+                    fragmentRecipient: fragmentRecipient,
+                    fragmentVersion: sizing.fragmentVersion
+                )
             )
+            offset = end
+            index += 1
         }
 
         return BLEOutboundFragmentPlan(
             fragmentPackets: fragmentPackets,
             fragmentVersion: sizing.fragmentVersion,
-            chunkSize: sizing.chunkSize,
-            spacingMs: spacingMs(for: request)
+            chunkSize: chunkSize,
+            spacingMs: spacingMs(directedPeer: directedPeer, recipientID: packet.recipientID)
         )
     }
 
     static func isPrivateMediaV1Compatible(_ plan: BLEOutboundFragmentPlan) -> Bool {
         plan.totalFragments <= privateMediaV1MaxFragments
+    }
+
+    /// Preflights whether `packet` fits inside the v1 cross-platform fragment
+    /// ceiling without allocating the full array of fragment packets.
+    static func isPrivateMediaV1Compatible(
+        packet: BitchatPacket,
+        pad: Bool,
+        maxChunk: Int?,
+        defaultChunkSize: Int,
+        bleMaxMTU: Int
+    ) -> Bool {
+        guard let fullData = packet.toBinaryData(padding: pad), !fullData.isEmpty else {
+            return false
+        }
+        let sizing = sizingPolicy(
+            for: packet,
+            requestedMaxChunk: maxChunk,
+            defaultChunkSize: defaultChunkSize,
+            bleMaxMTU: bleMaxMTU
+        )
+        let totalFragments = (fullData.count + sizing.chunkSize - 1) / sizing.chunkSize
+        return totalFragments <= privateMediaV1MaxFragments
     }
 
     private static func sizingPolicy(
@@ -105,16 +163,20 @@ enum BLEOutboundFragmentPlanner {
         fragmentID: Data,
         index: Int,
         total: Int,
-        fragmentData: Data,
+        fragmentSlice: Data.SubSequence,
         fragmentRecipient: Data?,
         fragmentVersion: UInt8
     ) -> BitchatPacket {
-        var payload = Data()
+        var payload = Data(capacity: fragmentIDLength + 5 + fragmentSlice.count)
         payload.append(fragmentID)
-        payload.append(contentsOf: withUnsafeBytes(of: UInt16(index).bigEndian) { Data($0) })
-        payload.append(contentsOf: withUnsafeBytes(of: UInt16(total).bigEndian) { Data($0) })
+        let idx = UInt16(index)
+        let tot = UInt16(total)
+        payload.append(UInt8(idx >> 8))
+        payload.append(UInt8(idx & 0xFF))
+        payload.append(UInt8(tot >> 8))
+        payload.append(UInt8(tot & 0xFF))
         payload.append(packet.type)
-        payload.append(fragmentData)
+        payload.append(contentsOf: fragmentSlice)
 
         return BitchatPacket(
             type: MessageType.fragment.rawValue,
@@ -130,8 +192,8 @@ enum BLEOutboundFragmentPlanner {
         )
     }
 
-    private static func spacingMs(for request: BLEOutboundFragmentTransferRequest) -> Int {
-        if request.directedPeer != nil || request.packet.recipientID != nil {
+    private static func spacingMs(directedPeer: PeerID?, recipientID: Data?) -> Int {
+        if directedPeer != nil || recipientID != nil {
             return TransportConfig.bleFragmentSpacingDirectedMs
         }
 

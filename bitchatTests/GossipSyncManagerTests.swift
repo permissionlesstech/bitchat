@@ -84,10 +84,16 @@ struct GossipSyncManagerTests {
         #expect(manager._hasAnnouncement(for: PeerID(str: peerHex)))
         #expect(manager._messageCount(for: PeerID(str: peerHex)) == 1)
         
-        // Run cleanup past the timeout
+        // Run cleanup past the stale peer timeout: presence expires, but
+        // carried public messages survive until maxMessageAgeSeconds (6h).
         let future = Date().addingTimeInterval(config.stalePeerTimeoutSeconds + 1)
         manager._performMaintenanceSynchronously(now: future)
         #expect(manager._hasAnnouncement(for: PeerID(str: peerHex)) == false)
+        #expect(manager._messageCount(for: PeerID(str: peerHex)) == 1)
+
+        // Explicit LEAVE removal still drops carried messages for the peer.
+        manager.removeAnnouncementForPeer(PeerID(str: peerHex))
+        manager._performMaintenanceSynchronously(now: future)
         #expect(manager._messageCount(for: PeerID(str: peerHex)) == 0)
     }
 
@@ -169,7 +175,8 @@ struct GossipSyncManagerTests {
         manager._performMaintenanceSynchronously()
 
         #expect(manager._hasAnnouncement(for: PeerID(str: peerHex)) == false)
-        #expect(manager._messageCount(for: PeerID(str: peerHex)) == 0)
+        // A stale announce must not wipe fresh public messages within maxMessageAgeSeconds.
+        #expect(manager._messageCount(for: PeerID(str: peerHex)) == 1)
     }
 
     @Test func maintenanceEmitsTypedSyncRequests() throws {
@@ -507,6 +514,53 @@ struct GossipSyncManagerTests {
         #expect(types.contains(.fragment))
         #expect(types.contains(.fileTransfer))
         #expect(types.contains(.prekeyBundle))
+    }
+
+    @Test func initialSyncSplitsMediaWhenFragmentsWouldOverflowGCSFilter() async throws {
+        var config = GossipSyncManager.Config()
+        config.seenCapacity = 10
+        config.gcsMaxBytes = 32
+        config.fragmentCapacity = 50
+        config.fileTransferCapacity = 4
+        config.fragmentSyncIntervalSeconds = 1
+        config.fileTransferSyncIntervalSeconds = 1
+
+        let requestSyncManager = RequestSyncManager()
+        let manager = GossipSyncManager(myPeerID: myPeerID, config: config, requestSyncManager: requestSyncManager)
+        let delegate = RecordingDelegate()
+        manager.delegate = delegate
+
+        let sender = try #require(Data(hexString: "aabbccddeeff0011"))
+        let now = UInt64(Date().timeIntervalSince1970 * 1000)
+        // Disable periodic sync during seeding so maintenance only acts as a
+        // queue barrier before we inspect the initial sync packets.
+        delegate.syncTargetsAvailable = false
+        for index in 0..<25 {
+            let frag = makeFragmentPacket(
+                sender: sender,
+                fragmentID: Data([0, 0, 0, 0, 0, 0, 0, UInt8(index)]),
+                index: 0,
+                timestamp: now + UInt64(index)
+            )
+            manager.onPublicPacketSeen(frag)
+        }
+        manager._performMaintenanceSynchronously(now: Date())
+        #expect(delegate.packets.isEmpty)
+
+        manager.scheduleInitialSyncToPeer(PeerID(str: "FFFFFFFFFFFFFFFF"), delaySeconds: 0.0)
+
+        try await TestHelpers.waitFor({ delegate.packets.count == 2 }, timeout: TestConstants.settleTimeout)
+        let requests = try delegate.packets.map { try #require(RequestSyncPacket.decode(from: $0.payload)) }
+        let coreTypes = try #require(requests[0].types)
+        let mediaTypes = try #require(requests[1].types)
+
+        #expect(coreTypes.contains(.announce))
+        #expect(coreTypes.contains(.message))
+        #expect(!coreTypes.contains(.fragment))
+        #expect(!coreTypes.contains(.fileTransfer))
+        #expect(mediaTypes.contains(.fragment))
+        #expect(mediaTypes.contains(.fileTransfer))
+        #expect(!mediaTypes.contains(.message))
     }
 
     @Test func handleRequestSyncHonorsTypeFilter() async throws {
@@ -1101,11 +1155,105 @@ struct GossipSyncManagerTests {
         #expect(erased)
     }
 
+    @Test func periodicSyncSkipsWorkWhenNoSyncTargetsExist() throws {
+        let requestSyncManager = RequestSyncManager()
+        let manager = GossipSyncManager(myPeerID: myPeerID, requestSyncManager: requestSyncManager)
+        let delegate = RecordingDelegate()
+        delegate.syncTargetsAvailable = false
+        manager.delegate = delegate
+
+        let senderID = try #require(Data(hexString: "1122334455667788"))
+        manager.onPublicPacketSeen(BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: senderID,
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: Data([0x01, 0x02]),
+            signature: nil,
+            ttl: 1
+        ))
+
+        manager._performMaintenanceSynchronously(now: Date())
+        #expect(delegate.packets.isEmpty)
+
+        // Once a sync target appears, periodic sync resumes sending.
+        delegate.syncTargetsAvailable = true
+        manager._performMaintenanceSynchronously(now: Date())
+        #expect(!delegate.packets.isEmpty)
+    }
+
+    @Test func groupMessagePacketsPersistInArchiveAndSurvivePublicClear() async throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gossip-group-archive-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let senderID = try #require(Data(hexString: "1122334455667788"))
+        let publicPacket = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: senderID,
+            recipientID: nil,
+            timestamp: nowMs,
+            payload: Data("public hello".utf8),
+            signature: nil,
+            ttl: 1
+        )
+        let groupPacket = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: senderID,
+            recipientID: nil,
+            timestamp: nowMs + 1,
+            payload: Data(repeating: 0x5A, count: 64),
+            signature: nil,
+            ttl: 1
+        )
+
+        let writer = GossipSyncManager(
+            myPeerID: myPeerID,
+            requestSyncManager: RequestSyncManager(),
+            archive: GossipMessageArchive(fileURL: fileURL)
+        )
+        writer.onPublicPacketSeen(publicPacket)
+        writer.onPublicPacketSeen(groupPacket)
+        writer._performMaintenanceSynchronously(now: Date())
+
+        // Clearing public mesh history must NOT drop carried encrypted group packets.
+        writer.removeAllPublicMessages()
+        writer._performMaintenanceSynchronously(now: Date())
+
+        var restoredConfig = GossipSyncManager.Config()
+        restoredConfig.messageSyncIntervalSeconds = 0
+        restoredConfig.fragmentSyncIntervalSeconds = 0
+        restoredConfig.fileTransferSyncIntervalSeconds = 0
+        restoredConfig.prekeyBundleSyncIntervalSeconds = 0
+        let restored = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: restoredConfig,
+            requestSyncManager: RequestSyncManager(),
+            archive: GossipMessageArchive(fileURL: fileURL)
+        )
+        let delegate = RecordingDelegate()
+        restored.delegate = delegate
+        restored._performMaintenanceSynchronously(now: Date())
+
+        let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: [.groupMessage])
+        restored.handleRequestSync(from: PeerID(str: "FFFFFFFFFFFFFFFF"), request: request)
+        restored._performMaintenanceSynchronously(now: Date())
+
+        try await TestHelpers.waitFor({ delegate.packets.contains { $0.type == MessageType.groupMessage.rawValue } }, timeout: TestConstants.settleTimeout)
+        #expect(delegate.packets.contains { PacketIdUtil.computeId($0) == PacketIdUtil.computeId(groupPacket) })
+        let echoes = await withCheckedContinuation { continuation in
+            restored.collectPublicMessagePackets { continuation.resume(returning: $0) }
+        }
+        #expect(echoes.isEmpty)
+    }
+
 }
 
 private final class RecordingDelegate: GossipSyncManager.Delegate {
     var onSend: (() -> Void)?
     var connectedPeers: [PeerID] = []
+    var syncTargetsAvailable = true
     private(set) var lastPacket: BitchatPacket?
     private(set) var packets: [BitchatPacket] = []
     private let lock = NSLock()
@@ -1132,5 +1280,9 @@ private final class RecordingDelegate: GossipSyncManager.Delegate {
     
     func getConnectedPeers() -> [PeerID] {
         return connectedPeers
+    }
+
+    func hasSyncTargets() -> Bool {
+        syncTargetsAvailable
     }
 }

@@ -18,22 +18,21 @@ struct ChatViewModelServiceBundle {
         idBridge: NostrIdentityBridge,
         identityManager: SecureIdentityStateManagerProtocol,
         meshService: Transport,
-        outboxStore: MessageOutboxStore? = nil,
-        sfMetrics: StoreAndForwardMetrics? = nil
+        outboxStore: MessageOutboxStore? = nil
     ) {
         let commandProcessor = CommandProcessor(identityManager: identityManager)
         let privateChatManager = PrivateChatManager(meshService: meshService)
         let unifiedPeerService = UnifiedPeerService(
             meshService: meshService,
-            idBridge: idBridge,
             identityManager: identityManager
         )
         let nostrTransport = NostrTransport(keychain: keychain, idBridge: idBridge)
-        nostrTransport.senderPeerID = meshService.myPeerID
+        nostrTransport.senderPeerIDProvider = { [weak meshService] in
+            meshService?.myPeerID ?? PeerID(str: "")
+        }
         let messageRouter = MessageRouter(
             transports: [meshService, nostrTransport],
-            outboxStore: outboxStore,
-            metrics: sfMetrics
+            outboxStore: outboxStore
         )
 
         self.commandProcessor = commandProcessor
@@ -58,8 +57,19 @@ final class ChatViewModelBootstrapper {
         self.viewModel = viewModel
     }
 
+    /// One-time migration from legacy plaintext `UserDefaults["sentReadReceipts"]`.
+    /// Read receipts are now sealed inside `EncryptedHistoryStore` alongside private
+    /// history so Stealth/RAM-only mode never leaves message IDs on disk. Any legacy
+    /// plaintext key is always scrubbed from `UserDefaults`; its IDs are only loaded
+    /// into memory when private history persistence is enabled.
     static func loadPersistedReadReceipts(userDefaults: UserDefaults = .standard) -> Set<String> {
-        guard let data = userDefaults.data(forKey: "sentReadReceipts"),
+        defer {
+            if userDefaults.object(forKey: "sentReadReceipts") != nil {
+                userDefaults.removeObject(forKey: "sentReadReceipts")
+            }
+        }
+        guard PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults),
+              let data = userDefaults.data(forKey: "sentReadReceipts"),
               let receipts = try? JSONDecoder().decode([String].self, from: data) else {
             return []
         }
@@ -80,17 +90,21 @@ final class ChatViewModelBootstrapper {
         configureBridge()
         configureBridgeCourier()
         bindTeleportState()
-        requestNotifications()
         registerObservers()
     }
 }
 
 private extension ChatViewModelBootstrapper {
     func wireServiceGraph() {
+        LocalWebOfTrustService.shared.configure(
+            identityManager: viewModel.identityManager,
+            nostrPeerRouteStore: viewModel.nostrPeerRouteStore
+        )
+        NostrFollowsStore.shared.configureContactRoutesStore(viewModel.nostrPeerRouteStore)
         viewModel.privateChatManager.conversationStore = viewModel.conversations
-        viewModel.privateChatManager.messageRouter = viewModel.messageRouter
         viewModel.privateChatManager.unifiedPeerService = viewModel.unifiedPeerService
         viewModel.unifiedPeerService.messageRouter = viewModel.messageRouter
+        viewModel.unifiedPeerService.configureNostrPeerRouteStore(viewModel.nostrPeerRouteStore)
         // Surface silent outbox drops (attempt cap, TTL expiry, overflow
         // eviction) as a visible failure. The store's no-downgrade rule does
         // not cover `.failed` over confirmed receipts, so guard here: a drop
@@ -135,28 +149,37 @@ private extension ChatViewModelBootstrapper {
                 viewModel.conversations.setDeliveryStatus(.carried, forMessageID: messageID)
             }
         }
+        // When a queued/offline DM flushes onto a newly available transport
+        // (BLE reconnect or Nostr relay recovery), advance `.sending` → `.sent`
+        // (ConversationStore's no-downgrade rule protects `.carried`/`.delivered`/`.read`).
+        viewModel.messageRouter.onMessageSent = { [weak viewModel] messageID, _ in
+            guard let viewModel else { return }
+            _ = viewModel.conversations.setDeliveryStatus(.sent, forMessageID: messageID)
+        }
+        // Settle Nostr 1:1 DM sends against real NIP-01 `OK` relay acceptance
+        // so half-dead sockets or transient rejections stay `.sending` and retry.
+        viewModel.messageRouter.nostrTransport?.onPrivateMessageSendResult = { [weak viewModel] messageID, peerID, accepted in
+            viewModel?.messageRouter.handleNostrPrivateMessageSendResult(
+                messageID: messageID,
+                peerID: peerID,
+                accepted: accepted
+            )
+        }
+        // Offline → online DM handoff: flush retained outbox messages, retry
+        // bridge courier drops, flush queued hybrid group Nostr deliveries,
+        // flush queued GeoDMs, ensure the gift-wrap inbox subscription is
+        // registered, and emit any deferred read receipts for the currently
+        // viewed chat the moment a DM-capable Nostr relay connects.
+        viewModel.messageRouter.nostrTransport?.onRelayConnectivityChanged = { [weak viewModel] connected in
+            guard let viewModel, connected else { return }
+            Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: true)
+        }
         viewModel.commandProcessor.contextProvider = viewModel
         viewModel.commandProcessor.meshService = viewModel.meshService
         viewModel.participantTracker.configure(context: viewModel)
     }
 
     func bindFeatureObjectChanges() {
-        viewModel.privateChatManager.objectWillChange
-            .sink { [weak viewModel] _ in
-                viewModel?.objectWillChange.send()
-            }
-            .store(in: &viewModel.cancellables)
-
-        // Private message state flows through the single-writer
-        // `ConversationStore` intents and its `changes` subject; selection
-        // is owned by the store too (`PrivateChatManager.selectedPeer` is a
-        // read-only mirror), so no selection bridge is needed here.
-        viewModel.participantTracker.objectWillChange
-            .sink { [weak viewModel] _ in
-                viewModel?.objectWillChange.send()
-            }
-            .store(in: &viewModel.cancellables)
-
         // Teleport markers describe people present now, so they follow the
         // roster (pruned against it as it is when this runs, not the
         // delivered snapshot). Nicknames don't: they name the authors of
@@ -173,6 +196,31 @@ private extension ChatViewModelBootstrapper {
                 }
             }
             .store(in: &viewModel.cancellables)
+
+        // Keep Nostr network activation, supplemental 1:1 Nostr routes, and
+        // default DM relays alive whenever the user belongs to a multi-member
+        // encrypted group or has mutual-DM Nostr routes.
+        viewModel.groupStore.$groups
+            .receive(on: DispatchQueue.main)
+            .sink { [weak viewModel] groups in
+                MainActor.assumeIsolated {
+                    guard let viewModel else { return }
+                    if groups.contains(where: { $0.members.count > 1 }) {
+                        viewModel.groupCoordinator.refreshMemberNostrRoutingFromFavorites()
+                    }
+                    viewModel.syncDirectNostrRoutes()
+                }
+            }
+            .store(in: &viewModel.cancellables)
+
+        viewModel.nostrPeerRouteStore.$routes
+            .receive(on: DispatchQueue.main)
+            .sink { [weak viewModel] _ in
+                MainActor.assumeIsolated {
+                    viewModel?.syncDirectNostrRoutes()
+                }
+            }
+            .store(in: &viewModel.cancellables)
     }
 
     func loadPersistedViewState() {
@@ -181,7 +229,6 @@ private extension ChatViewModelBootstrapper {
     }
 
     func configureTransport() {
-        viewModel.meshService.delegate = viewModel
         viewModel.meshService.eventDelegate = viewModel
 
         DispatchQueue.main.asyncAfter(deadline: .now() + TransportConfig.uiStartupInitialDelaySeconds) { [weak viewModel] in
@@ -206,7 +253,11 @@ private extension ChatViewModelBootstrapper {
         }
 
         viewModel.nostrRelayManager = NostrRelayManager.shared
+        viewModel.syncDirectNostrRoutes()
         viewModel.messageRouter.flushAllOutbox()
+        viewModel.groupCoordinator.refreshMemberNostrRoutingFromFavorites()
+        viewModel.groupCoordinator.flushPendingNostrDeliveries()
+        viewModel.privateConversationCoordinator.flushPendingGeohashDMs()
 
         Task { @MainActor [weak viewModel] in
             guard let viewModel else { return }
@@ -330,6 +381,19 @@ private extension ChatViewModelBootstrapper {
         )
     }
 
+    private static func publishToGeoRelays(event: NostrEvent, geohash: String, logPrefix: String) {
+        let relays = GeoRelayDirectory.shared.closestRelays(
+            toGeohash: geohash,
+            count: TransportConfig.nostrGeoRelayCount
+        )
+        // Refuse rather than publish to default relays no geo subscriber reads.
+        guard !relays.isEmpty else {
+            SecureLogger.warning("\(logPrefix): no geo relays for #\(geohash); not publishing", category: .session)
+            return
+        }
+        NostrRelayManager.shared.sendEvent(event, to: relays)
+    }
+
     /// Wires the gateway-mode policy layer (`GatewayService`) to the mesh
     /// transport, the relay manager, and the inbound Nostr pipeline. All
     /// dependencies are closures so the service stays unit-testable with
@@ -341,19 +405,7 @@ private extension ChatViewModelBootstrapper {
         let gateway = GatewayService.shared
 
         gateway.publishToRelays = { event, geohash in
-            let relays = GeoRelayDirectory.shared.closestRelays(
-                toGeohash: geohash,
-                count: TransportConfig.nostrGeoRelayCount
-            )
-            // Symmetric with the local send path (GeohashSubscriptionManager
-            // .sendGeohash): with no known geo relay, refuse rather than
-            // publish to default relays no geo subscriber reads — that would
-            // be silent dead traffic, not delivery.
-            guard !relays.isEmpty else {
-                SecureLogger.warning("🌐 Gateway: no geo relays for #\(geohash); not publishing carried event", category: .session)
-                return
-            }
-            NostrRelayManager.shared.sendEvent(event, to: relays)
+            Self.publishToGeoRelays(event: event, geohash: geohash, logPrefix: "🌐 Gateway")
         }
         gateway.broadcastToMesh = { [weak bleService] payload in
             bleService?.broadcastNostrCarrier(payload)
@@ -370,6 +422,9 @@ private extension ChatViewModelBootstrapper {
         // blocking, rate limits, dedup, and rendering behave identically.
         gateway.injectInbound = { [weak viewModel] event in
             viewModel?.handleNostrEvent(event)
+        }
+        gateway.injectFeedInbound = { event, geohash in
+            LocationNotesPool.shared.injectCarriedEvent(event, geohash: geohash)
         }
         // The capability bit is advertised ONLY while the toggle is on; a
         // change forces a re-announce so peers learn promptly.
@@ -400,6 +455,7 @@ private extension ChatViewModelBootstrapper {
             .sink { connected in
                 if connected {
                     GatewayService.shared.flushQueuedUplinks()
+                    BridgeService.shared.ensureSubscriptionOpen()
                     BridgeService.shared.flushQueuedUplinks()
                     BridgeService.shared.publishPresence()
                 }
@@ -421,15 +477,7 @@ private extension ChatViewModelBootstrapper {
         let idBridge = viewModel.idBridge
 
         bridge.publishToRelays = { event, cell in
-            let relays = GeoRelayDirectory.shared.closestRelays(
-                toGeohash: cell,
-                count: TransportConfig.nostrGeoRelayCount
-            )
-            guard !relays.isEmpty else {
-                SecureLogger.warning("🌉 Bridge: no geo relays for cell \(cell); not publishing", category: .session)
-                return
-            }
-            NostrRelayManager.shared.sendEvent(event, to: relays)
+            Self.publishToGeoRelays(event: event, geohash: cell, logPrefix: "🌉 Bridge")
         }
         bridge.openSubscription = { cells in
             guard let cell = cells.first else { return }
@@ -442,18 +490,23 @@ private extension ChatViewModelBootstrapper {
                 id: Self.bridgeSubscriptionID,
                 relayUrls: relays.isEmpty ? nil : relays,
                 handler: { event in
-                    BridgeService.shared.handleRendezvousEvent(event)
+                    BridgeService.shared.handleRendezvousEvent(event, signatureAlreadyVerified: true)
                 }
             )
         }
         bridge.closeSubscription = {
             NostrRelayManager.shared.unsubscribe(id: Self.bridgeSubscriptionID)
         }
+        bridge.isSubscriptionRegistered = {
+            NostrRelayManager.shared.hasRegisteredSubscription(id: Self.bridgeSubscriptionID)
+        }
         bridge.relaysConnected = { NostrRelayManager.shared.isConnected }
         bridge.locationCell = { [weak viewModel] in
-            viewModel?.locationManager.availableChannels
-                .first { $0.level == .neighborhood }?
-                .geohash
+            guard let location = viewModel?.locationManager else { return nil }
+            return BridgeService.ownLocationCell(
+                from: location.availableChannels,
+                permission: location.permissionState
+            )
         }
         bridge.requestLocationFix = { [weak viewModel] in
             viewModel?.locationManager.refreshChannels()
@@ -583,8 +636,9 @@ private extension ChatViewModelBootstrapper {
         courier.closeSubscription = {
             NostrRelayManager.shared.unsubscribe(id: Self.courierDropSubscriptionID)
         }
-        courier.myNoiseKey = { [weak bleService] in
-            bleService?.myNoiseStaticPublicKey()
+        let transport = viewModel.meshService
+        courier.myNoiseKey = { [weak transport] in
+            transport?.noiseStaticPublicKeyData()
         }
         courier.localVerifiedPeers = { [weak bleService] in
             bleService?.verifiedPeersWithNoiseKeys() ?? []
@@ -628,7 +682,22 @@ private extension ChatViewModelBootstrapper {
         NostrRelayManager.shared.$isDMRelayConnected
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
-            .sink { _ in BridgeCourierService.shared.refresh() }
+            .sink { [weak viewModel] connected in
+                BridgeCourierService.shared.refresh()
+                guard connected, let viewModel else { return }
+                Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: false)
+            }
+            .store(in: &viewModel.cancellables)
+
+        // Retry deferred GeoDM/Nostr read receipts and queued hybrid group /
+        // GeoDM Nostr deliveries when network activation returns.
+        NetworkActivationService.shared.$activationAllowed
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak viewModel] allowed in
+                guard allowed, let viewModel else { return }
+                Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: false)
+            }
             .store(in: &viewModel.cancellables)
         // Toggle changes re-evaluate the watch set.
         BridgeService.shared.$isEnabled
@@ -638,6 +707,25 @@ private extension ChatViewModelBootstrapper {
             .store(in: &viewModel.cancellables)
 
         courier.refresh()
+    }
+
+    @MainActor
+    private static func flushNostrConnectivityRecovery(
+        for viewModel: ChatViewModel,
+        includeRouterOutbox: Bool
+    ) {
+        if viewModel.networkActivationAllowed {
+            viewModel.ensureNostrMessageHandlingSubscribed()
+        }
+        if includeRouterOutbox {
+            viewModel.messageRouter.flushAllOutbox()
+            viewModel.messageRouter.retryBridgeCourierDeposits()
+        }
+        viewModel.groupCoordinator.flushPendingNostrDeliveries()
+        viewModel.privateConversationCoordinator.flushPendingGeohashDMs()
+        if viewModel.isAppActive, let selectedPeer = viewModel.selectedPrivateChatPeer {
+            viewModel.markPrivateMessagesAsRead(from: selectedPeer)
+        }
     }
 
     private static let bridgeSubscriptionID = "bridge-rendezvous"
@@ -670,10 +758,6 @@ private extension ChatViewModelBootstrapper {
                 }
             }
             .store(in: &viewModel.cancellables)
-    }
-
-    func requestNotifications() {
-        NotificationService.shared.requestAuthorization()
     }
 
     func registerObservers() {

@@ -70,13 +70,16 @@ private final class MockChatNostrContext: ChatNostrContext {
     private(set) var mentionCheckedMessageIDs: [String] = []
     private(set) var hapticMessageIDs: [String] = []
 
-    func handlePublicMessage(_ message: BitchatMessage, powBits: Int) { handledPublicMessages.append(message) }
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool {
+        handledPublicMessages.append(message)
+        return true
+    }
     func checkForMentions(_ message: BitchatMessage) { mentionCheckedMessageIDs.append(message.id) }
     func sendHapticFeedback(for message: BitchatMessage) { hapticMessageIDs.append(message.id) }
     func parseMentions(from content: String) -> [String] { [] }
 
     // Inbound private (geohash DM) payloads
-    var selectedPrivateChatPeer: PeerID?
     var nostrKeyMapping: [PeerID: String] = [:]
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID) { nostrKeyMapping[peerID] = pubkey }
     private(set) var handledPrivateMessages: [(payload: NoisePayload, senderPubkey: String, convKey: PeerID, timestamp: Date)] = []
@@ -137,6 +140,10 @@ private final class MockChatNostrContext: ChatNostrContext {
     func recordProcessedNostrEvent(_ eventID: String) {
         processedNostrEventIDs.insert(eventID)
         recordedNostrEventIDs.append(eventID)
+    }
+
+    func recordProcessedEphemeralNostrEvent(_ eventID: String) {
+        recordProcessedNostrEvent(eventID)
     }
 
     func clearProcessedNostrEvents() {
@@ -208,19 +215,9 @@ private final class MockChatNostrContext: ChatNostrContext {
 
     // Routing & acknowledgements
     private(set) var routedFavoriteNotifications: [(peerID: PeerID, isFavorite: Bool)] = []
-    private(set) var geoDeliveryAcks: [(messageID: String, recipientHex: String)] = []
-    private(set) var geoReadReceipts: [(messageID: String, recipientHex: String)] = []
 
     func routeFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
         routedFavoriteNotifications.append((peerID, isFavorite))
-    }
-
-    func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
-        geoDeliveryAcks.append((messageID, recipientHex))
-    }
-
-    func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
-        geoReadReceipts.append((messageID, recipientHex))
     }
 
     // Favorites & notifications
@@ -231,8 +228,20 @@ private final class MockChatNostrContext: ChatNostrContext {
         favoriteRelationshipsByNoiseKey[noiseKey]
     }
 
-    func allFavoriteRelationships() -> [FavoritesPersistenceService.FavoriteRelationship] {
-        Array(favoriteRelationshipsByNoiseKey.values)
+    func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? {
+        for relationship in favoriteRelationshipsByNoiseKey.values {
+            if let stored = relationship.peerNostrPublicKey, stored == nostrPubkey {
+                return relationship.peerNoisePublicKey
+            }
+            if let stored = relationship.peerNostrPublicKey,
+               !nostrPubkey.hasPrefix("npub"),
+               let data = Data(hexString: nostrPubkey),
+               let npub = try? Bech32.encode(hrp: "npub", data: data),
+               stored == npub {
+                return relationship.peerNoisePublicKey
+            }
+        }
+        return nil
     }
 
     func notifyGeohashActivity(geohash: String, bodyPreview: String) {
@@ -420,7 +429,7 @@ struct ChatNostrCoordinatorContextTests {
         let recent = try teleportedGeohashEvent(from: stillHere, sentAt: Date().addingTimeInterval(-60))
 
         coordinator.inbound.handleNostrEvent(expired, isHistoryReplay: true)
-        coordinator.inbound.subscribeNostrEvent(expiredOnResubscribe, isHistoryReplay: true)
+        coordinator.inbound.handleNostrEvent(expiredOnResubscribe, isHistoryReplay: true)
         coordinator.inbound.handleNostrEvent(recent, isHistoryReplay: true)
         await drainMainQueue()
 
@@ -594,43 +603,6 @@ struct ChatNostrCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func sendDeliveryAckViaNostrEmbedded_sendsReadReceiptOnlyWhenViewingUnread() async throws {
-        let context = MockChatNostrContext()
-        let coordinator = ChatNostrCoordinator(context: context)
-        context.nostrIdentity = try NostrIdentity.generate()
-        let senderPubkey = "feedface00112233"
-        let convKey = PeerID(nostr_: senderPubkey)
-
-        let message = BitchatMessage(
-            id: "mid-1",
-            sender: "alice#1234",
-            content: "hi",
-            timestamp: Date(),
-            isRelay: false,
-            isPrivate: true,
-            recipientNickname: "me",
-            senderPeerID: convKey
-        )
-
-        // Not viewing the chat: delivery ack only.
-        coordinator.sendDeliveryAckViaNostrEmbedded(message, wasReadBefore: false, senderPubkey: senderPubkey, key: nil)
-        #expect(context.geoDeliveryAcks.map(\.messageID) == ["mid-1"])
-        #expect(context.geoDeliveryAcks.first?.recipientHex == senderPubkey)
-        #expect(context.geoReadReceipts.isEmpty)
-
-        // Viewing the chat: delivery ack plus read receipt.
-        context.selectedPrivateChatPeer = convKey
-        coordinator.sendDeliveryAckViaNostrEmbedded(message, wasReadBefore: false, senderPubkey: senderPubkey, key: Data([0x01]))
-        #expect(context.geoDeliveryAcks.count == 2)
-        #expect(context.geoReadReceipts.map(\.messageID) == ["mid-1"])
-
-        // Already read: no further read receipt.
-        coordinator.sendDeliveryAckViaNostrEmbedded(message, wasReadBefore: true, senderPubkey: senderPubkey, key: nil)
-        #expect(context.geoDeliveryAcks.count == 3)
-        #expect(context.geoReadReceipts.count == 1)
-    }
-
-    @Test @MainActor
     func geohashDMKeyMappingHelpers_resolveAndStartChats() async {
         let context = MockChatNostrContext()
         let coordinator = ChatNostrCoordinator(context: context)
@@ -799,6 +771,36 @@ struct GeoPresenceTrackerTests {
             context.geohashActivityNotifications.last?.bodyPreview
                 == String(repeating: "x", count: TransportConfig.uiGeoNotifySnippetMaxLen) + "…"
         )
+
+        // Wire reaction syntax is formatted into human-readable preview copy.
+        let reactionEvent = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "[react:12345678:🔥]",
+            geohash: "dr5reg",
+            senderIdentity: sender,
+            nickname: "alice"
+        )
+        coordinator.presence.cooldownPerGeohash("dr5reg", content: "[react:12345678:🔥]", event: reactionEvent)
+        await drainMainQueue()
+        #expect(context.geohashActivityNotifications.last?.bodyPreview == "Reacted 🔥")
+    }
+
+    @Test @MainActor
+    func handleNostrEvent_historyReplayDoesNotTriggerMentionsOrHaptics() async throws {
+        let context = MockChatNostrContext()
+        let coordinator = ChatNostrCoordinator(context: context)
+        let sender = try NostrIdentity.generate()
+
+        let event = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "old mention @me",
+            geohash: "u4pruyd",
+            senderIdentity: sender,
+            nickname: "alice"
+        )
+        coordinator.inbound.handleNostrEvent(event, isHistoryReplay: true)
+
+        #expect(context.handledPublicMessages.count == 1)
+        #expect(context.mentionCheckedMessageIDs.isEmpty)
+        #expect(context.hapticMessageIDs.isEmpty)
     }
 
 }

@@ -12,7 +12,7 @@ import struct Foundation.Data
 /// Encapsulates all data needed for routing through the mesh network,
 /// including TTL for hop limiting and optional encryption.
 /// - Note: Packets larger than BLE MTU (512 bytes) are automatically fragmented
-public struct BitchatPacket: Codable {
+public struct BitchatPacket: Codable, Sendable {
     public let version: UInt8
     public let type: UInt8
     public let senderID: Data
@@ -39,11 +39,6 @@ public struct BitchatPacket: Codable {
 
     public func toBinaryData(padding: Bool = true) -> Data? {
         BinaryProtocol.encode(self, padding: padding)
-    }
-
-    // Backward-compatible helper (defaults to padded encoding)
-    public func toBinaryData() -> Data? {
-        toBinaryData(padding: true)
     }
     
     /// Create binary representation for signing (without signature and TTL fields)

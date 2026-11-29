@@ -2,10 +2,9 @@ import SwiftUI
 import BitFoundation
 
 struct MeshPeerList: View {
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(PeerListModel.self) private var peerListModel
     @ThemedPalette private var palette
     let onTapPeer: (PeerID) -> Void
-    let onToggleFavorite: (PeerID) -> Void
     let onShowFingerprint: (PeerID) -> Void
     /// Optional so existing call sites (and previews/tests) keep compiling;
     /// when absent the block/unblock context-menu entry is hidden.
@@ -15,20 +14,17 @@ struct MeshPeerList: View {
     @State private var orderedIDs: [String] = []
 
     private enum Strings {
-        static let noneNearby: LocalizedStringKey = "geohash_people.none_nearby"
+        static let noneNearby = String(localized: "geohash_people.none_nearby")
         static let blockedTooltip = String(localized: "geohash_people.tooltip.blocked", comment: "Tooltip shown next to a blocked peer indicator")
         static let newMessagesTooltip = String(localized: "mesh_peers.tooltip.new_messages", comment: "Tooltip for the unread messages indicator")
         static let connected = String(localized: "content.accessibility.connected_mesh", comment: "Accessibility label for mesh-connected peer indicator")
         static let reachable = String(localized: "content.accessibility.reachable_mesh", comment: "Accessibility label for mesh-reachable peer indicator")
         static let nostr = String(localized: "content.accessibility.available_nostr", comment: "Accessibility label for Nostr-available peer indicator")
         static let offline = String(localized: "mesh_peers.state.offline", comment: "State label for a peer that is not currently reachable")
-        static let favorite = String(localized: "mesh_peers.state.favorite", comment: "State label for a favorited peer")
         static let unread = String(localized: "mesh_peers.state.unread", comment: "State label for a peer with unread private messages")
         static let blocked = String(localized: "mesh_peers.state.blocked", comment: "State label for a blocked peer")
         static let vouched = String(localized: "mesh_peers.state.vouched", comment: "State label for a peer vouched for by someone the user verified")
         static let vouchedTooltip = String(localized: "mesh_peers.tooltip.vouched", comment: "Tooltip for the vouched (unfilled seal) badge next to a peer")
-        static let addFavorite = String(localized: "content.accessibility.add_favorite", comment: "Accessibility label to add a favorite")
-        static let removeFavorite = String(localized: "content.accessibility.remove_favorite", comment: "Accessibility label to remove a favorite")
         static let showFingerprint = String(localized: "mesh_peers.action.fingerprint", comment: "Context menu action that shows a peer's fingerprint/verification screen")
         static let openDMHint = String(localized: "mesh_peers.accessibility.open_dm_hint", comment: "Accessibility hint on a peer row explaining activation opens a private chat")
         static let directMessage = String(localized: "content.actions.direct_message", comment: "Action that opens a private chat with the person")
@@ -77,7 +73,7 @@ struct MeshPeerList: View {
                                 .font(.bitchatSystem(size: 10))
                                 .foregroundColor(baseColor)
                                 .help(Strings.reachable)
-                        } else if peer.isMutualFavorite {
+                        } else if peer.isNostrAvailable {
                             // Mutual favorite reachable via Nostr: globe icon (purple)
                             Image(systemName: "globe")
                                 .font(.bitchatSystem(size: 10))
@@ -160,20 +156,6 @@ struct MeshPeerList: View {
                                 .foregroundColor(.orange)
                                 .help(Strings.newMessagesTooltip)
                         }
-
-                        if !isMe {
-                            Button(action: { onToggleFavorite(peer.peerID) }) {
-                                Image(systemName: peer.isFavorite ? "star.fill" : "star")
-                                    .font(.bitchatSystem(size: 12))
-                                    .foregroundColor(peer.isFavorite ? .yellow : palette.secondary)
-                                    // Widen the tap target beyond the bare glyph;
-                                    // height stays row-bound so neighboring rows
-                                    // keep their own taps.
-                                    .frame(width: 36)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
                     }
                     .padding(.horizontal)
                     .padding(.vertical, 4)
@@ -186,9 +168,6 @@ struct MeshPeerList: View {
                         if !isMe {
                             Button(Strings.directMessage) {
                                 onTapPeer(peer.peerID)
-                            }
-                            Button(peer.isFavorite ? Strings.removeFavorite : Strings.addFavorite) {
-                                onToggleFavorite(peer.peerID)
                             }
                             Button(Strings.showFingerprint) {
                                 onShowFingerprint(peer.peerID)
@@ -212,9 +191,6 @@ struct MeshPeerList: View {
                     .accessibilityHint(isMe ? "" : Strings.openDMHint)
                     .accessibilityActions {
                         if !isMe {
-                            Button(peer.isFavorite ? Strings.removeFavorite : Strings.addFavorite) {
-                                onToggleFavorite(peer.peerID)
-                            }
                             Button(Strings.showFingerprint) {
                                 onShowFingerprint(peer.peerID)
                             }
@@ -231,7 +207,7 @@ struct MeshPeerList: View {
             .onAppear {
                 orderedIDs = currentIDs
             }
-            .onChange(of: currentIDs) { ids in
+            .onChange(of: currentIDs) { _, ids in
                 let newOrder = PeopleListOrdering.stableOrder(previous: orderedIDs, current: ids)
                 if newOrder != orderedIDs { orderedIDs = newOrder }
             }
@@ -247,14 +223,13 @@ struct MeshPeerList: View {
                 parts.append(Strings.connected)
             } else if peer.isReachable {
                 parts.append(Strings.reachable)
-            } else if peer.isMutualFavorite {
+            } else if peer.isNostrAvailable {
                 parts.append(Strings.nostr)
             } else {
                 parts.append(Strings.offline)
             }
         }
         if peer.showsVouchedBadge { parts.append(Strings.vouched) }
-        if peer.isFavorite { parts.append(Strings.favorite) }
         if peer.hasUnread { parts.append(Strings.unread) }
         if peer.isBlocked { parts.append(Strings.blocked) }
         return parts.joined(separator: ", ")

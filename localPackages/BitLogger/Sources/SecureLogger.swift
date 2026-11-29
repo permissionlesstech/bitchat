@@ -61,6 +61,7 @@ public final class SecureLogger {
     
     // MARK: - Timestamp Formatter
     
+    private static let timestampFormatterLock = NSLock()
     private static let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
@@ -100,9 +101,8 @@ public final class SecureLogger {
 
     // MARK: - Global Threshold
 
-    /// Minimum level that will be logged. Defaults to .info. Override via env BITCHAT_LOG_LEVEL.
-    /// Internal-settable so tests can verify level filtering; app code should not mutate it.
-    internal static var minimumLevel: LogLevel = {
+    private static let minimumLevelLock = NSLock()
+    private nonisolated(unsafe) static var minimumLevelStorage: LogLevel = {
         let env = ProcessInfo.processInfo.environment["BITCHAT_LOG_LEVEL"]?.lowercased()
         switch env {
         case "debug": return .debug
@@ -112,6 +112,21 @@ public final class SecureLogger {
         default: return .info
         }
     }()
+
+    /// Minimum level that will be logged. Defaults to .info. Override via env BITCHAT_LOG_LEVEL.
+    /// Internal-settable so tests can verify level filtering; app code should not mutate it.
+    internal static var minimumLevel: LogLevel {
+        get {
+            minimumLevelLock.lock()
+            defer { minimumLevelLock.unlock() }
+            return minimumLevelStorage
+        }
+        set {
+            minimumLevelLock.lock()
+            minimumLevelStorage = newValue
+            minimumLevelLock.unlock()
+        }
+    }
 
     private static func shouldLog(_ level: LogLevel) -> Bool {
         return level.order >= minimumLevel.order
@@ -166,11 +181,7 @@ public extension SecureLogger {
         let sanitized = context().sanitized()
         let errorDesc = error.localizedDescription.sanitized()
         
-        #if DEBUG
         os_log("%{public}@ Error in %{public}@: %{public}@", log: category, type: .error, location, sanitized, errorDesc)
-        #else
-        os_log("%{private}@ Error in %{private}@: %{private}@", log: category, type: .error, location, sanitized, errorDesc)
-        #endif
         #endif
     }
 }
@@ -271,7 +282,9 @@ private extension SecureLogger {
     /// Format location information for logging
     static func formatLocation(file: String, line: Int, function: String) -> String {
         let fileName = (file as NSString).lastPathComponent
+        timestampFormatterLock.lock()
         let timestamp = timestampFormatter.string(from: Date())
+        timestampFormatterLock.unlock()
         return "[\(timestamp)] [\(fileName):\(line) \(function)]"
     }
 }

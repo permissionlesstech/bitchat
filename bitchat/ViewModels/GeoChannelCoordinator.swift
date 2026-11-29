@@ -81,16 +81,17 @@ final class GeoChannelCoordinator {
         bookmarkedGeohashes = bookmarksStore.bookmarks
 
         locationManager.$selectedChannel
+            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] channel in
-                guard let self else { return }
-                Task { @MainActor in
-                    self.context?.switchLocationChannel(to: channel)
+                MainActor.assumeIsolated {
+                    self?.context?.switchLocationChannel(to: channel)
                 }
             }
             .store(in: &cancellables)
 
         locationManager.$availableChannels
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] channels in
                 guard let self else { return }
@@ -123,6 +124,7 @@ final class GeoChannelCoordinator {
             .store(in: &cancellables)
 
         bookmarksStore.$bookmarks
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] bookmarks in
                 guard let self else { return }
@@ -132,6 +134,7 @@ final class GeoChannelCoordinator {
             .store(in: &cancellables)
 
         locationManager.$permissionState
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in
                 guard let self else { return }
@@ -139,15 +142,16 @@ final class GeoChannelCoordinator {
                 if state == .authorized {
                     self.locationManager.refreshChannels()
                 }
-                // Cached channels outlive authorization by design. Recompute
-                // regardless of direction so revocation tears down regional
-                // sampling instead of continuing from stale coordinates.
+                // Revocation also clears the cached channels, but recompute
+                // regardless of direction so tearing down regional sampling
+                // never depends on that list being current.
                 self.updateSampling()
             }
             .store(in: &cancellables)
 
-        Task { @MainActor in
-            self.context?.switchLocationChannel(to: self.locationManager.selectedChannel)
+        permissionState = locationManager.permissionState
+        if permissionState == .authorized {
+            locationManager.refreshChannels()
         }
         updateSampling()
     }

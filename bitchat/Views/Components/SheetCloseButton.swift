@@ -8,22 +8,72 @@
 
 import SwiftUI
 
-/// The close "X" every sheet and header shares. One glyph size and weight
-/// everywhere (the sheets had drifted across 12/13/14pt), a 32pt visual box
-/// so existing header metrics don't move, and a hit target extended to 44pt
-/// per platform guidelines. Tint comes from the environment, so callers keep
-/// their own foreground color.
+/// The close "X" every sheet and header shares. In `.sheet` style (default),
+/// renders inside a circular Liquid Glass / tinted chrome button sized to sit
+/// concentrically inside iOS 26's large sheet corner radius with a 44pt hit
+/// target. In `.plain` style, renders a bare glyph for use inside an existing
+/// floating glass bar.
 struct SheetCloseButton: View {
+    enum Style {
+        case sheet
+        case plain
+    }
+
+    let style: Style
     let action: () -> Void
+
+    init(style: Style = .sheet, action: @escaping () -> Void) {
+        self.style = style
+        self.action = action
+    }
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: "xmark")
-                .bitchatFont(size: 13, weight: .semibold)
-                .frame(width: 32, height: 32)
-                .contentShape(Rectangle().inset(by: -6))
+            switch style {
+            case .sheet:
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
+                    .modifier(SheetCloseChromeModifier())
+                    .contentShape(Circle().inset(by: -4))
+            case .plain:
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
+                    .contentShape(Rectangle().inset(by: -4))
+            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(String(localized: "common.close", comment: "Accessibility label for close buttons"))
+    }
+}
+
+private struct SheetCloseChromeModifier: ViewModifier {
+    @Environment(\.appTheme) private var theme
+    @ThemedPalette private var palette
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if theme.usesGlassChrome {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, macOS 26.0, *) {
+                content.glassEffect(.regular.interactive(), in: Circle())
+            } else {
+                materialFallback(content)
+            }
+            #else
+            materialFallback(content)
+            #endif
+        } else {
+            content
+                .background(Circle().fill(palette.cardBackground))
+                .overlay(Circle().stroke(palette.cardBorder, lineWidth: 1))
+        }
+    }
+
+    private func materialFallback(_ content: Content) -> some View {
+        content
+            .background(Circle().fill(.ultraThinMaterial))
+            .overlay(Circle().stroke(palette.cardBorder, lineWidth: 0.75))
     }
 }

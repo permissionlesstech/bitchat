@@ -10,9 +10,6 @@ struct BLEPeerInfo: Equatable {
     var isVerifiedNickname: Bool
     var lastSeen: Date
     var capabilities: PeerCapabilities = []
-    /// Distinguishes an old client that omitted the capabilities TLV from a
-    /// modern client that explicitly advertised a set without a given bit.
-    var capabilitiesWereExplicitlyAdvertised: Bool = false
     /// Rendezvous cell from the peer's announce when it advertises `.bridge`.
     var bridgeGeohash: String?
 }
@@ -21,11 +18,6 @@ struct BLEPeerAnnounceUpdate: Equatable {
     let isNewPeer: Bool
     let wasDisconnected: Bool
     let previousNickname: String?
-}
-
-struct BLEPeerLinkPresence: Equatable {
-    var hasPeripheral: Bool
-    var hasCentral: Bool
 }
 
 struct BLERemovedPeer: Equatable {
@@ -40,6 +32,7 @@ struct BLEPeerConnectivityChanges: Equatable {
 
 struct BLEPeerRegistry {
     private var peers: [PeerID: BLEPeerInfo] = [:]
+    private(set) var connectedCount: Int = 0
 
     var isEmpty: Bool {
         peers.isEmpty
@@ -53,16 +46,30 @@ struct BLEPeerRegistry {
         Array(peers.keys)
     }
 
-    var connectedCount: Int {
-        peers.values.filter(\.isConnected).count
+    private mutating func setPeer(_ info: BLEPeerInfo, for key: PeerID) {
+        let wasConnected = peers[key]?.isConnected ?? false
+        if wasConnected != info.isConnected {
+            connectedCount += info.isConnected ? 1 : -1
+        }
+        peers[key] = info
     }
 
     var connectedPeerIDs: [PeerID] {
-        peers.values.compactMap { $0.isConnected ? $0.peerID : nil }
+        var result: [PeerID] = []
+        for peer in peers.values where peer.isConnected {
+            result.append(peer.peerID)
+        }
+        return result
     }
 
     var connectedRoutingData: [Data] {
-        peers.values.filter(\.isConnected).compactMap { $0.peerID.routingData }
+        var result: [Data] = []
+        for peer in peers.values where peer.isConnected {
+            if let data = peer.peerID.routingData {
+                result.append(data)
+            }
+        }
+        return result
     }
 
     var snapshotByID: [PeerID: BLEPeerInfo] {
@@ -71,6 +78,7 @@ struct BLEPeerRegistry {
 
     mutating func removeAll() {
         peers.removeAll()
+        connectedCount = 0
     }
 
     func info(for peerID: PeerID) -> BLEPeerInfo? {
@@ -78,12 +86,16 @@ struct BLEPeerRegistry {
     }
 
     mutating func upsert(_ info: BLEPeerInfo) {
-        peers[info.peerID] = info
+        setPeer(info, for: info.peerID)
     }
 
     @discardableResult
     mutating func remove(_ peerID: PeerID) -> BLEPeerInfo? {
-        peers.removeValue(forKey: peerID)
+        guard let removed = peers.removeValue(forKey: peerID) else { return nil }
+        if removed.isConnected {
+            connectedCount -= 1
+        }
+        return removed
     }
 
     func isConnected(_ peerID: PeerID) -> Bool {
@@ -115,10 +127,6 @@ struct BLEPeerRegistry {
 
     func capabilities(for peerID: PeerID) -> PeerCapabilities {
         peers[peerID.toShort()]?.capabilities ?? []
-    }
-
-    func capabilitiesWereExplicitlyAdvertised(for peerID: PeerID) -> Bool {
-        peers[peerID.toShort()]?.capabilitiesWereExplicitlyAdvertised == true
     }
 
     /// Peers whose last verified announce advertised the given capability.
@@ -162,7 +170,7 @@ struct BLEPeerRegistry {
     mutating func markDisconnected(_ peerID: PeerID) {
         guard var info = peers[peerID] else { return }
         info.isConnected = false
-        peers[peerID] = info
+        setPeer(info, for: peerID)
     }
 
     /// Flips an already-known peer to connected. Returns false when the peer
@@ -171,7 +179,7 @@ struct BLEPeerRegistry {
     mutating func markConnected(_ peerID: PeerID) -> Bool {
         guard var info = peers[peerID], !info.isConnected else { return false }
         info.isConnected = true
-        peers[peerID] = info
+        setPeer(info, for: peerID)
         return true
     }
 
@@ -221,18 +229,20 @@ struct BLEPeerRegistry {
             previousNickname: existing?.nickname
         )
 
-        peers[peerID] = BLEPeerInfo(
-            peerID: existing?.peerID ?? peerID,
-            nickname: nickname.normalizedNickname,
-            isConnected: isConnected,
-            noisePublicKey: noisePublicKey,
-            // Never drop an already-pinned signing key.
-            signingPublicKey: signingPublicKey ?? existing?.signingPublicKey,
-            isVerifiedNickname: true,
-            lastSeen: now,
-            capabilities: capabilities ?? [],
-            capabilitiesWereExplicitlyAdvertised: capabilities != nil,
-            bridgeGeohash: bridgeGeohash
+        setPeer(
+            BLEPeerInfo(
+                peerID: existing?.peerID ?? peerID,
+                nickname: nickname.normalizedNickname,
+                isConnected: isConnected,
+                noisePublicKey: noisePublicKey,
+                // Never drop an already-pinned signing key.
+                signingPublicKey: signingPublicKey ?? existing?.signingPublicKey,
+                isVerifiedNickname: true,
+                lastSeen: now,
+                capabilities: capabilities ?? [],
+                bridgeGeohash: bridgeGeohash
+            ),
+            for: peerID
         )
 
         return update
@@ -240,7 +250,7 @@ struct BLEPeerRegistry {
 
     mutating func reconcileConnectivity(
         now: Date,
-        linkStates: [PeerID: BLEPeerLinkPresence]
+        linkStates: [PeerID: BLEDirectLinkState]
     ) -> BLEPeerConnectivityChanges {
         var changes = BLEPeerConnectivityChanges()
 
@@ -251,21 +261,101 @@ struct BLEPeerRegistry {
                 : TransportConfig.bleReachabilityRetentionUnverifiedSeconds
 
             if peer.isConnected && age > TransportConfig.blePeerInactivityTimeoutSeconds {
-                let state = linkStates[peerID] ?? BLEPeerLinkPresence(hasPeripheral: false, hasCentral: false)
-                if !state.hasPeripheral && !state.hasCentral {
+                let state = linkStates[peerID] ?? .none
+                if !state.isConnected {
                     var updated = peer
                     updated.isConnected = false
-                    peers[peerID] = updated
+                    setPeer(updated, for: peerID)
                     changes.disconnectedPeerIDs.append(peerID)
                 }
             }
 
             if !peer.isConnected && age > retention {
-                peers.removeValue(forKey: peerID)
+                _ = remove(peerID)
                 changes.removedPeers.append(BLERemovedPeer(peerID: peerID, nickname: peer.nickname))
             }
         }
 
         return changes
+    }
+}
+
+
+// MARK: - Lock-Backed Shared Registry Store
+
+/// Lock-backed shared ownership of the peer registry, readable from any
+/// queue or the main actor without hopping onto a transport queue.
+final class BLEPeerRegistryStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var registry = BLEPeerRegistry()
+
+    func read<T>(_ body: (BLEPeerRegistry) -> T) -> T {
+        lock.withLock { body(registry) }
+    }
+
+    func mutate<T>(_ body: (inout BLEPeerRegistry) -> T) -> T {
+        lock.withLock { body(&registry) }
+    }
+
+    // MARK: - Single-question reads
+
+    var peerIDs: [PeerID] { read { $0.peerIDs } }
+    var connectedCount: Int { read { $0.connectedCount } }
+    var connectedPeerIDs: [PeerID] { read { $0.connectedPeerIDs } }
+    var connectedRoutingData: [Data] { read { $0.connectedRoutingData } }
+    var snapshotByID: [PeerID: BLEPeerInfo] { read { $0.snapshotByID } }
+
+    func info(for peerID: PeerID) -> BLEPeerInfo? {
+        read { $0.info(for: peerID) }
+    }
+
+    func isConnected(_ peerID: PeerID) -> Bool {
+        read { $0.isConnected(peerID) }
+    }
+
+    func isReachable(_ peerID: PeerID, now: Date) -> Bool {
+        read { $0.isReachable(peerID, now: now) }
+    }
+
+    func nickname(for peerID: PeerID, connectedOnly: Bool) -> String? {
+        read { $0.nickname(for: peerID, connectedOnly: connectedOnly) }
+    }
+
+    func fingerprint(for peerID: PeerID) -> String? {
+        read { $0.fingerprint(for: peerID) }
+    }
+
+    func capabilities(for peerID: PeerID) -> PeerCapabilities {
+        read { $0.capabilities(for: peerID) }
+    }
+
+    func advertisedBridgeGeohash() -> String? {
+        read { $0.advertisedBridgeGeohash() }
+    }
+
+    func displayNicknames(selfNickname: String) -> [PeerID: String] {
+        read { $0.displayNicknames(selfNickname: selfNickname) }
+    }
+
+    func transportSnapshots(selfNickname: String) -> [TransportPeerSnapshot] {
+        read { $0.transportSnapshots(selfNickname: selfNickname) }
+    }
+
+    func reachablePeers(advertising capability: PeerCapabilities, now: Date) -> [PeerID] {
+        read { registry in
+            registry.peers(advertising: capability)
+                .filter { registry.isReachable($0, now: now) }
+        }
+    }
+
+    func verifiedReachablePeersWithNoiseKeys(now: Date) -> [(peerID: PeerID, noiseKey: Data)] {
+        read { registry in
+            registry.snapshotByID.values.compactMap { info in
+                guard info.isVerifiedNickname,
+                      let key = info.noisePublicKey,
+                      registry.isReachable(info.peerID, now: now) else { return nil }
+                return (info.peerID, key)
+            }
+        }
     }
 }

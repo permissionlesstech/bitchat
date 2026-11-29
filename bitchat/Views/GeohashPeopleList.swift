@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct GeohashPeopleList: View, Equatable {
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(PeerListModel.self) private var peerListModel
     @ThemedPalette private var palette
     let onTapPerson: () -> Void
     @Environment(\.colorScheme) var colorScheme
@@ -17,11 +17,11 @@ struct GeohashPeopleList: View, Equatable {
     }
 
     private enum Strings {
-        static let noneNearby: LocalizedStringKey = "geohash_people.none_nearby"
-        static let youSuffix: LocalizedStringKey = "geohash_people.you_suffix"
+        static let noneNearby = String(localized: "geohash_people.none_nearby")
+        static let youSuffix = String(localized: "geohash_people.you_suffix")
         static let blockedTooltip = String(localized: "geohash_people.tooltip.blocked", comment: "Tooltip shown next to users blocked in geohash channels")
-        static let unblock: LocalizedStringKey = "geohash_people.action.unblock"
-        static let block: LocalizedStringKey = "geohash_people.action.block"
+        static let unblock = String(localized: "geohash_people.action.unblock")
+        static let block = String(localized: "geohash_people.action.block")
         static let unblockText = String(localized: "geohash_people.action.unblock", comment: "Context menu action to unblock a person")
         static let blockText = String(localized: "geohash_people.action.block", comment: "Context menu action to block a person")
         static let teleported = String(localized: "geohash_people.state.teleported", comment: "State label for someone who joined the location channel from elsewhere")
@@ -158,7 +158,7 @@ struct GeohashPeopleList: View, Equatable {
                     current: peerListModel.geohashPeople.map(\.id)
                 )
             }
-            .onChange(of: currentIDs) { ids in
+            .onChange(of: currentIDs) { _, ids in
                 let newOrder = PeopleListOrdering.stableOrder(previous: orderedIDs, current: ids)
                 if newOrder != orderedIDs { orderedIDs = newOrder }
             }

@@ -66,7 +66,6 @@
 
 import Foundation
 import CoreBluetooth
-import BitFoundation
 
 // MARK: - Noise Payload Types
 
@@ -92,6 +91,10 @@ enum NoisePayloadType: UInt8 {
     // capabilities are discovery hints, while this payload proves possession
     // of the advertised Noise static key before downgrade state is pinned.
     case authenticatedPeerState = 0x21
+    // Signed Nostr routing key exchange sent automatically over an established
+    // Noise session once both sides have exchanged a 1:1 DM (mutual consent),
+    // enabling seamless mesh ↔ Nostr 1:1 DM handoff without manual starring.
+    case nostrRouteExchange = 0x22
     // Verification (QR-based OOB binding)
     case verifyChallenge = 0x10     // Verification challenge
     case verifyResponse  = 0x11     // Verification response
@@ -122,6 +125,7 @@ enum NoisePayloadType: UInt8 {
         case .voiceFrame: return "voiceFrame"
         case .privateFile: return "privateFile"
         case .authenticatedPeerState: return "authenticatedPeerState"
+        case .nostrRouteExchange: return "nostrRouteExchange"
         case .verifyChallenge: return "verifyChallenge"
         case .verifyResponse: return "verifyResponse"
         case .vouch: return "vouch"
@@ -138,58 +142,4 @@ enum LazyHandshakeState {
     case handshaking           // Currently in handshake process
     case established           // Session ready for use
     case failed(Error)         // Handshake failed
-}
-
-// MARK: - Delegate Protocol
-
-protocol BitchatDelegate: AnyObject {
-    func didReceiveMessage(_ message: BitchatMessage)
-    func didConnectToPeer(_ peerID: PeerID)
-    func didDisconnectFromPeer(_ peerID: PeerID)
-    func didUpdatePeerList(_ peers: [PeerID])
-
-    // Optional method to check if a fingerprint belongs to a favorite peer
-    func isFavorite(fingerprint: String) -> Bool
-
-    func didUpdateMessageDeliveryStatus(_ messageID: String, status: DeliveryStatus)
-
-    // Low-level events for better separation of concerns
-    func didReceiveNoisePayload(from peerID: PeerID, type: NoisePayloadType, payload: Data, timestamp: Date)
-
-    // Encrypted group broadcast (opaque envelope; decrypted by the group coordinator)
-    func didReceiveGroupMessage(payload: Data, timestamp: Date)
-
-    // Public live-voice burst packet (signature-verified by the transport)
-    func didReceivePublicVoiceFrame(from peerID: PeerID, nickname: String, payload: Data, timestamp: Date)
-
-    // Bluetooth state updates for user notifications
-    func didUpdateBluetoothState(_ state: CBManagerState)
-    func didReceivePublicMessage(from peerID: PeerID, nickname: String, content: String, timestamp: Date, messageID: String?)
-}
-
-// Provide default implementation to make it effectively optional
-extension BitchatDelegate {
-    func isFavorite(fingerprint: String) -> Bool {
-        return false
-    }
-    
-    func didUpdateMessageDeliveryStatus(_ messageID: String, status: DeliveryStatus) {
-        // Default empty implementation
-    }
-
-    func didReceiveNoisePayload(from peerID: PeerID, type: NoisePayloadType, payload: Data, timestamp: Date) {
-        // Default empty implementation
-    }
-
-    func didReceiveGroupMessage(payload: Data, timestamp: Date) {
-        // Default empty implementation
-    }
-
-    func didReceivePublicVoiceFrame(from peerID: PeerID, nickname: String, payload: Data, timestamp: Date) {
-        // Default empty implementation
-    }
-
-    func didReceivePublicMessage(from peerID: PeerID, nickname: String, content: String, timestamp: Date, messageID: String?) {
-        // Default empty implementation
-    }
 }

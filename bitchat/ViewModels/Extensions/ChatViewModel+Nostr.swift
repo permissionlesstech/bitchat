@@ -16,13 +16,8 @@ extension ChatViewModel {
     }
 
     @MainActor
-    func subscribeNostrEvent(_ event: NostrEvent) {
-        nostrCoordinator.inbound.subscribeNostrEvent(event)
-    }
-
-    @MainActor
-    func subscribeGiftWrap(_ giftWrap: NostrEvent, id: NostrIdentity) {
-        nostrCoordinator.inbound.subscribeGiftWrap(giftWrap, id: id)
+    func ensureCurrentGeohashSubscribed() {
+        nostrCoordinator.subscriptions.ensureCurrentGeohashSubscribed()
     }
 
     @MainActor
@@ -63,6 +58,11 @@ extension ChatViewModel {
     @MainActor
     func setupNostrMessageHandling() {
         nostrCoordinator.subscriptions.setupNostrMessageHandling()
+    }
+
+    @MainActor
+    func ensureNostrMessageHandlingSubscribed() {
+        nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
     }
 
     @MainActor

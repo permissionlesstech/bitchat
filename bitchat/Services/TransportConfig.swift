@@ -154,8 +154,11 @@ enum TransportConfig {
     static let uiStartupPhaseDurationSeconds: TimeInterval = 2.0
     static let uiReadReceiptRetryShortSeconds: TimeInterval = 0.1
     static let uiReadReceiptRetryLongSeconds: TimeInterval = 0.5
+    // Only unmark recent incoming messages on BLE disconnect so reconnects
+    // recover receipts lost mid-drop without replaying full chat history.
+    static let bleReadReceiptDisconnectRetryWindowSeconds: TimeInterval = 5 * 60
     static let uiBatchDispatchStaggerSeconds: TimeInterval = 0.15
-    static let uiScrollThrottleSeconds: TimeInterval = 0.5
+    static let uiScrollThrottleSeconds: TimeInterval = 0.15
     static let uiAnimationMediumSeconds: TimeInterval = 0.2
     static let uiRecentCutoffFiveMinutesSeconds: TimeInterval = 5 * 60
     static let uiMeshEmptyConfirmationSeconds: TimeInterval = 30.0
@@ -204,15 +207,22 @@ enum TransportConfig {
     static let bleConnectedAnnounceJitterDense: TimeInterval = 8.0
     static let bleConnectedAnnounceJitterSparse: TimeInterval = 4.0
 
+    // BinaryProtocol caps payload length at UInt16.max (65_535). Leave headroom
+    // for headers/padding by limiting user content to 60_000 bytes.
+    static let maxMessageLength: Int = 60_000
+
     // Location
     static let locationDistanceFilterMeters: Double = 1000
     // Live (channel sheet open) distance threshold for meaningful updates
     static let locationDistanceFilterLiveMeters: Double = 10.0
-    static let locationLiveRefreshInterval: TimeInterval = 5.0
 
-    // Notifications (geohash)
+    // Notifications
     static let uiGeoNotifyCooldownSeconds: TimeInterval = 60.0
     static let uiGeoNotifySnippetMaxLen: Int = 80
+    /// Inbound DM/group messages older than this threshold (e.g. Nostr reconnect
+    /// replay or store-and-forward courier arrivals) coalesce into one updatable
+    /// notification per conversation instead of stacking separate alerts.
+    static let notificationCatchUpThresholdSeconds: TimeInterval = 30.0
 
     // Nostr geohash
     static let nostrGeohashInitialLookbackSeconds: TimeInterval = 3600
@@ -248,6 +258,9 @@ enum TransportConfig {
     static let nostrRelayInitialBackoffSeconds: TimeInterval = 1.0
     static let nostrRelayMaxBackoffSeconds: TimeInterval = 300.0
     static let nostrRelayBackoffMultiplier: Double = 2.0
+    // Grace period before closing a non-default (geohash/notes) relay socket
+    // with zero active/pending subscriptions or outbound work.
+    static let nostrIdleRelayTeardownSeconds: TimeInterval = 30.0
     static let nostrRelayMaxReconnectAttempts: Int = 10
     // Reconnect delays get ±20% random jitter so relays that dropped together
     // (e.g. a network blip) don't thundering-herd the same reconnect instant.
@@ -268,6 +281,9 @@ enum TransportConfig {
     // Fallback deadline for treating a subscription's initial fetch as complete
     // when a relay never sends EOSE (generous to cover Tor circuit setup).
     static let nostrSubscriptionEOSEFallbackSeconds: TimeInterval = 10.0
+    // Grace window after at least one relay delivers EOSE so a single slow or
+    // silent straggler relay does not pin the loading indicator for the full 10s.
+    static let nostrSubscriptionEOSEGraceSeconds: TimeInterval = 2.0
     // A bridge drop is durable only after NIP-01 `OK`. Relays that omit OK must
     // not pin the router's in-flight state indefinitely.
     static let nostrConfirmedSendAckTimeoutSeconds: TimeInterval = 10.0
@@ -292,6 +308,8 @@ enum TransportConfig {
     // Prevents rapid enumeration attacks by rate-limiting announce responses
     static let bleSubscriptionRateLimitMinSeconds: TimeInterval = 2.0       // Minimum interval between announces per central
     static let bleSubscriptionRateLimitBackoffFactor: Double = 2.0          // Exponential backoff multiplier
+    // Keep the maximum backoff below the tracking window: otherwise pruning
+    // resets the budget before the capped backoff can elapse.
     static let bleSubscriptionRateLimitMaxBackoffSeconds: TimeInterval = 30.0  // Maximum backoff period
     static let bleSubscriptionRateLimitWindowSeconds: TimeInterval = 60.0   // Window for tracking subscription attempts
     static let bleSubscriptionRateLimitMaxAttempts: Int = 5                 // Max attempts before extended cooldown
@@ -352,6 +370,9 @@ enum TransportConfig {
     // usually returns, so only pause long enough for CoreBluetooth to settle.
     static let bleTimeoutDiscoveryIgnoreSeconds: TimeInterval = 15.0
     static let bleDisconnectDiscoveryIgnoreSeconds: TimeInterval = 3.0
+    // Suppress rediscovery of a peripheral UUID we just retired as a redundant
+    // link to an already-connected peer, preventing immediate scan→reconnect thrash.
+    static let bleRedundantLinkCooldownSeconds: TimeInterval = 30.0
 
     // Content hashing / formatting
     static let contentKeyPrefixLength: Int = 256
@@ -369,9 +390,13 @@ enum TransportConfig {
     static let uiPeerPaletteRingBrightnessDeltaDark: Double = -0.07
 
     // UI windowing (infinite scroll)
-    static let uiWindowInitialCountPublic: Int = 300
-    static let uiWindowInitialCountPrivate: Int = 300
-    static let uiWindowStepCount: Int = 200
+    static let uiWindowInitialCountPublic: Int = 150
+    static let uiWindowInitialCountPrivate: Int = 150
+    static let uiWindowStepCount: Int = 150
+    /// Maximum tail messages synchronously prewarmed per public pipeline flush;
+    /// caps main-actor work during crowded-room history bursts to the rows near
+    /// the bottom viewport.
+    static let uiBatchPrewarmLimit: Int = 30
 
     // Share extension
     static let uiShareExtensionDismissDelaySeconds: TimeInterval = 2.0
@@ -389,7 +414,7 @@ enum TransportConfig {
     // the receive-side acceptance window (BLEPublicMessagePolicy uses this
     // same constant) or served packets would be dropped as stale.
     static let syncPublicMessageMaxAgeSeconds: TimeInterval = 6 * 60 * 60
-    static let syncMaintenanceIntervalSeconds: TimeInterval = 30.0
+    static let syncMaintenanceIntervalSeconds: TimeInterval = 15.0
     static let syncStalePeerCleanupIntervalSeconds: TimeInterval = 60.0
     static let syncStalePeerTimeoutSeconds: TimeInterval = 60.0
     static let syncFragmentCapacity: Int = 600

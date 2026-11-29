@@ -259,7 +259,6 @@ struct GeoChannelCoordinatorContextTests {
         #expect(await waitUntil {
             context.beginSamplingCalls.last?.count == GeohashChannelLevel.allCases.count
         })
-        let cachedChannels = locationManager.availableChannels
         let endCountBeforeRevocation = context.endSamplingCount
 
         locationManager.locationManager(CLLocationManager(), didChangeAuthorization: .denied)
@@ -268,7 +267,9 @@ struct GeoChannelCoordinatorContextTests {
             locationManager.permissionState == .denied &&
             context.endSamplingCount > endCountBeforeRevocation
         })
-        #expect(locationManager.availableChannels == cachedChannels)
+        // Revocation also clears the cached channels; the coordinator's own
+        // permission check would end sampling either way.
+        #expect(locationManager.availableChannels.isEmpty)
 
         // A bookmark is an explicit remote scope and does not derive from
         // the now-revoked device location.
@@ -300,5 +301,25 @@ struct GeoChannelCoordinatorContextTests {
         coordinator.refreshSampling()
         for _ in 0..<10 { await Task.yield() }
         try? await Task.sleep(nanoseconds: 50_000_000)
+    }
+
+    @Test @MainActor
+    func startupSwitchesInitialLocationChannelOnceWithoutDuplicateEmission() async {
+        let locationManager = makeLocationManager()
+        let initial = ChannelID.location(GeohashChannel(level: .region, geohash: "sr"))
+        locationManager.select(initial)
+        #expect(await waitUntil { locationManager.selectedChannel == initial })
+        let context = MockGeoChannelContext()
+        let coordinator = GeoChannelCoordinator(
+            locationManager: locationManager,
+            bookmarksStore: locationManager,
+            torManager: TorManager.shared,
+            context: context
+        )
+        _ = coordinator
+
+        #expect(await waitUntil { context.switchedChannels.count == 1 })
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(context.switchedChannels == [initial])
     }
 }
