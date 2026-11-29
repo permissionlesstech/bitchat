@@ -429,6 +429,26 @@ struct MessageRouterTests {
     }
 
     @Test @MainActor
+    func sendReadReceipt_prefersSecurelyDeliverableTransportOverStaleReachable() async {
+        let peerID = PeerID(str: "0000000000000003")
+        let staleBLE = MockTransport()
+        staleBLE.reachablePeers.insert(peerID)
+        staleBLE.securePeers = [] // e.g. 60s stale BLE retention window, no active session
+
+        let liveNostr = MockTransport()
+        liveNostr.reachablePeers.insert(peerID)
+        liveNostr.securePeers = [peerID] // relay connected and ready
+
+        let router = MessageRouter(transports: [staleBLE, liveNostr])
+        let receipt = ReadReceipt(originalMessageID: "m-prefer-live", readerID: staleBLE.myPeerID, readerNickname: "Me")
+        let routed = router.sendReadReceipt(receipt, to: peerID)
+
+        #expect(routed)
+        #expect(staleBLE.sentReadReceipts.isEmpty)
+        #expect(liveNostr.sentReadReceipts.map(\.receipt.originalMessageID) == ["m-prefer-live"])
+    }
+
+    @Test @MainActor
     func sendFavoriteNotification_usesConnectedOrReachable() async {
         let peerID = PeerID(str: "0000000000000004")
         let transport = MockTransport()
@@ -1268,6 +1288,264 @@ struct MessageRouterTests {
         transport.reachablePeers.formUnion([peerA, peerB])
         router.flushAllOutbox()
         #expect(writeCount == writesAfterEnqueue + 1)
+    }
+
+    @Test @MainActor
+    func unknownAckDuringFailedRecoveryWriteStillSuppressesUnseenDurableMessage() async {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("router-unseen-recovery-ack-\(UUID().uuidString).sealed")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let keychain = MockKeychain()
+        let peerID = PeerID(str: "00000000000000e7")
+        let durable = MessageOutboxStore.QueuedMessage(
+            content: "Unseen before unlock",
+            nickname: "Peer",
+            messageID: "unseen-recovery-ack-target",
+            timestamp: Date()
+        )
+        MessageOutboxStore(keychain: keychain, fileURL: fileURL).save([peerID: [durable]])
+
+        var protectedDataUnavailable = true
+        var failWrites = false
+        let restoredStore = MessageOutboxStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            readData: { url in
+                if protectedDataUnavailable {
+                    throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)
+                }
+                return try Data(contentsOf: url)
+            },
+            writeData: { data, url, options in
+                if failWrites {
+                    throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)
+                }
+                try data.write(to: url, options: options)
+            }
+        )
+        let transport = MockTransport()
+        let router = MessageRouter(transports: [transport], outboxStore: restoredStore)
+        router.sendPrivate(
+            "Known wake",
+            to: peerID,
+            recipientNickname: "Peer",
+            messageID: "unseen-recovery-ack-known"
+        )
+
+        // Trigger post-unlock read with failing disk write so the store enters
+        // `unseenRecoveryPendingPersistence == true`.
+        protectedDataUnavailable = false
+        failWrites = true
+        router.sendPrivate(
+            "Known wake",
+            to: peerID,
+            recipientNickname: "Peer",
+            messageID: "unseen-recovery-ack-known"
+        )
+        #expect(restoredStore.hasDeferredDiskState)
+
+        // Ack the unseen durable message while `cleared == false`: the router
+        // must still record the removal tombstone so recovery does not resend it.
+        failWrites = false
+        router.markDelivered("unseen-recovery-ack-target")
+
+        transport.connectedPeers.insert(peerID)
+        transport.securePeers = [peerID]
+        restoredStore.retryDeferredLoad()
+        await Task.yield()
+        await Task.yield()
+
+        let sentIDs = transport.sentPrivateMessages.map(\.messageID)
+        #expect(!sentIDs.contains("unseen-recovery-ack-target"))
+        let remaining = MessageOutboxStore(keychain: keychain, fileURL: fileURL).load()[peerID]?.map(\.messageID) ?? []
+        #expect(!remaining.contains("unseen-recovery-ack-target"))
+    }
+
+    @Test @MainActor
+    func flushOutboxForShortIDDeliversMessagesQueuedUnderStableNoiseKeyID() {
+        let noiseKey = Data(repeating: 0x5A, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = PeerID(publicKey: noiseKey)
+        #expect(stableID != shortID)
+        #expect(stableID.toShort() == shortID)
+
+        let transport = MockTransport()
+        let router = MessageRouter(
+            transports: [transport],
+            courierDirectory: CourierDirectory(noiseKey: { _ in nil }, isTrustedCourier: { _ in false })
+        )
+
+        // Queued offline under the 64-hex stable ID (e.g. after disconnect migration).
+        router.sendPrivate("Offline message", to: stableID, recipientNickname: "Bob", messageID: "stable-1")
+        #expect(transport.sentPrivateMessages.isEmpty)
+
+        // Peer returns over BLE under its 16-hex short routing ID.
+        transport.connectedPeers.insert(shortID)
+        transport.securePeers = [shortID]
+        router.flushOutbox(for: shortID)
+
+        #expect(transport.sentPrivateMessages.map(\.messageID) == ["stable-1"])
+        #expect(transport.sentPrivateMessages.first?.peerID == shortID)
+    }
+
+    @Test @MainActor
+    func authRetryDeliversOfflineMessagesQueuedUnderStableNoiseKeyIDInChronologicalOrder() {
+        let clock = MutableTestClock()
+        let noiseKey = Data(repeating: 0x6B, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = PeerID(publicKey: noiseKey)
+
+        let transport = MockTransport()
+        let router = MessageRouter(
+            transports: [transport],
+            now: { clock.now },
+            courierDirectory: CourierDirectory(noiseKey: { _ in nil }, isTrustedCourier: { _ in false })
+        )
+
+        // Message 1 queued offline under the 64-hex stable ID.
+        router.sendPrivate("First offline", to: stableID, recipientNickname: "Bob", messageID: "m1")
+        clock.now = clock.now.addingTimeInterval(5)
+        // Message 2 queued offline under the 16-hex short ID.
+        router.sendPrivate("Second offline", to: shortID, recipientNickname: "Bob", messageID: "m2")
+        #expect(transport.sentPrivateMessages.isEmpty)
+
+        // Noise authentication completes for the short ID.
+        transport.connectedPeers.insert(shortID)
+        transport.securePeers = [shortID]
+        router.retrySecurePrivateMessagesAfterAuthentication(for: [shortID])
+
+        #expect(transport.sentPrivateMessages.map(\.messageID) == ["m1", "m2"])
+    }
+
+    @Test @MainActor
+    func sendPrivate_offlineNostrDoesNotBurnAttemptsAndFlushesOnReconnect() {
+        let peerID = PeerID(str: "00000000000000f1")
+        let ble = MockTransport()
+        let nostr = MockTransport()
+        nostr.reachablePeers.insert(peerID)
+        nostr.promptDelivery = false // relays offline
+
+        let router = MessageRouter(transports: [ble, nostr])
+        var dropped: [String] = []
+        var sentNotifications: [String] = []
+        router.onMessageDropped = { id, _ in dropped.append(id) }
+        router.onMessageSent = { id, _ in sentNotifications.append(id) }
+
+        router.sendPrivate("Offline hello", to: peerID, recipientNickname: "Alice", messageID: "off-1")
+        nostr.resetRecordings()
+
+        // Repeated flushes while offline must NOT send or burn attempts to failure.
+        for _ in 0..<12 {
+            router.flushAllOutbox()
+        }
+        #expect(nostr.sentPrivateMessages.isEmpty)
+        #expect(dropped.isEmpty)
+        #expect(sentNotifications.isEmpty)
+
+        // Relays come online: flushing delivers immediately and notifies `.sent`.
+        nostr.promptDelivery = true
+        router.flushAllOutbox()
+        #expect(nostr.sentPrivateMessages.map(\.messageID) == ["off-1"])
+        #expect(sentNotifications == ["off-1"])
+        #expect(dropped.isEmpty)
+    }
+
+    @Test @MainActor
+    func sendPrivate_staleBLERetentionStillDeliversOverLiveNostr() {
+        let peerID = PeerID(str: "00000000000000f2")
+        let ble = MockTransport()
+        ble.reachablePeers.insert(peerID) // in 60s retention window, NOT connected
+        let nostr = MockTransport()
+        nostr.reachablePeers.insert(peerID)
+        nostr.promptDelivery = true // DM relay connected
+
+        let router = MessageRouter(transports: [ble, nostr])
+        router.sendPrivate("Crossing boundary", to: peerID, recipientNickname: "Alice", messageID: "edge-1")
+
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["edge-1"])
+        #expect(nostr.sentPrivateMessages.map(\.messageID) == ["edge-1"])
+    }
+
+    @Test @MainActor
+    func failOverOutboxAfterMeshDisconnect_deliversUnackedBLEMessageOverLiveNostr() {
+        let noiseKey = Data(repeating: 0xF3, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = PeerID(publicKey: noiseKey)
+        let ble = MockTransport()
+        ble.connectedPeers.insert(shortID)
+        ble.securePeers = [shortID]
+        let nostr = MockTransport()
+        nostr.reachablePeers.formUnion([shortID, stableID])
+        nostr.promptDelivery = true
+
+        let router = MessageRouter(transports: [ble, nostr])
+        var sentNotifications: [String] = []
+        router.onMessageSent = { id, _ in sentNotifications.append(id) }
+
+        // Sent while directly BLE-connected -> BLE only.
+        router.sendPrivate("Before drop", to: shortID, recipientNickname: "Alice", messageID: "ble-drop-1")
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["ble-drop-1"])
+        #expect(nostr.sentPrivateMessages.isEmpty)
+
+        // BLE disconnects (even if BLE still reports stale reachability retention).
+        ble.connectedPeers.remove(shortID)
+        ble.reachablePeers.insert(shortID)
+        router.failOverOutbox(for: [shortID, stableID], excluding: ble)
+
+        // Must immediately fail over to live Nostr without resending on BLE.
+        #expect(ble.sentPrivateMessages.count == 1)
+        #expect(nostr.sentPrivateMessages.map(\.messageID) == ["ble-drop-1"])
+        #expect(sentNotifications == ["ble-drop-1"])
+    }
+
+    @Test @MainActor
+    func flushOutbox_offlineMessageHandedToPreHandshakeBLEDoesNotDuplicateOnAuth() {
+        let noiseKey = Data(repeating: 0xF4, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = PeerID(publicKey: noiseKey)
+        let ble = MockTransport()
+
+        let router = MessageRouter(
+            transports: [ble],
+            courierDirectory: CourierDirectory(noiseKey: { _ in nil }, isTrustedCourier: { _ in false })
+        )
+
+        // Queued while completely offline (sendAttempts == 0).
+        router.sendPrivate("Wait for BLE", to: stableID, recipientNickname: "Bob", messageID: "pre-hs-1")
+        #expect(ble.sentPrivateMessages.isEmpty)
+
+        // Peer reconnects over BLE (not yet Noise-authenticated); outbox flushes
+        // into BLE's pre-handshake queue.
+        ble.connectedPeers.insert(shortID)
+        ble.securePeers = []
+        router.flushOutbox(for: shortID)
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["pre-hs-1"])
+
+        // Noise authentication completes: BLE drains its own queue, so the
+        // router's auth retry must NOT emit a duplicate copy.
+        ble.securePeers = [shortID]
+        router.retrySecurePrivateMessagesAfterAuthentication(for: [shortID, stableID])
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["pre-hs-1"])
+    }
+
+    @Test @MainActor
+    func sendReadReceipt_returnsFalseWhenOnlyOfflineNostrIsReachable() {
+        let peerID = PeerID(str: "00000000000000f5")
+        let ble = MockTransport()
+        let nostr = MockTransport()
+        nostr.reachablePeers.insert(peerID)
+        nostr.promptDelivery = false // relays offline
+
+        let router = MessageRouter(transports: [ble, nostr])
+        let receipt = ReadReceipt(originalMessageID: "rr-offline", readerID: ble.myPeerID, readerNickname: "Me")
+
+        #expect(router.sendReadReceipt(receipt, to: peerID) == false)
+        #expect(nostr.sentReadReceipts.isEmpty)
+
+        // Once relays come back online, the retry succeeds.
+        nostr.promptDelivery = true
+        #expect(router.sendReadReceipt(receipt, to: peerID) == true)
+        #expect(nostr.sentReadReceipts.map(\.receipt.originalMessageID) == ["rr-offline"])
     }
 }
 

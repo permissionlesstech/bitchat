@@ -21,14 +21,12 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     @Published private(set) var peers: [BitchatPeer] = []
     @Published private(set) var connectedPeerIDs: Set<PeerID> = []
     @Published private(set) var favorites: [BitchatPeer] = []
-    @Published private(set) var mutualFavorites: [BitchatPeer] = []
     
     // MARK: - Private Properties
     
     private var peerIndex: [PeerID: BitchatPeer] = [:]
     private var fingerprintCache: [PeerID: String] = [:]
     private let meshService: Transport
-    private let idBridge: NostrIdentityBridge
     private let identityManager: SecureIdentityStateManagerProtocol
     weak var messageRouter: MessageRouter?
     private let favoritesService = FavoritesPersistenceService.shared
@@ -38,11 +36,9 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     
     init(
         meshService: Transport,
-        idBridge: NostrIdentityBridge,
         identityManager: SecureIdentityStateManagerProtocol
     ) {
         self.meshService = meshService
-        self.idBridge = idBridge
         self.identityManager = identityManager
         
         // Subscribe to changes from both services
@@ -72,6 +68,17 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     // TransportPeerEventsDelegate
     func didUpdatePeerSnapshots(_: [TransportPeerSnapshot]) {
         updatePeers()
+    }
+
+    /// Panic-wipe hook: synchronously clears all in-memory peer rosters and
+    /// cached SHA-256 fingerprints so pre-wipe peer metadata does not linger
+    /// in RAM after panic completion.
+    func resetForPanic() {
+        peers = []
+        connectedPeerIDs = []
+        favorites = []
+        peerIndex.removeAll(keepingCapacity: false)
+        fingerprintCache.removeAll(keepingCapacity: false)
     }
     
     // MARK: - Core Update Logic
@@ -149,7 +156,6 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         
         // Phase 4: Build subsets and indices
         var favoritesList: [BitchatPeer] = []
-        var mutualsList: [BitchatPeer] = []
         var newIndex: [PeerID: BitchatPeer] = [:]
         newIndex.reserveCapacity(enrichedPeers.count)
         
@@ -158,9 +164,6 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             
             if peer.isFavorite {
                 favoritesList.append(peer)
-            }
-            if peer.isMutualFavorite {
-                mutualsList.append(peer)
             }
         }
         
@@ -177,9 +180,6 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         }
         if !Self.peersVisuallyEqual(self.favorites, favoritesList) {
             self.favorites = favoritesList
-        }
-        if !Self.peersVisuallyEqual(self.mutualFavorites, mutualsList) {
-            self.mutualFavorites = mutualsList
         }
         
         // Log summary (commented out to reduce noise)
@@ -336,6 +336,26 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             return nil
         }
         identityManager.setBlocked(fingerprint, isBlocked: blocked)
+
+        // Keep favorites and Nostr blocks aligned with Noise identity blocks.
+        // Never send a network [UNFAVORITED] signal on block (no liveness leak).
+        // Record the fingerprint->Nostr link in `identityManager` before
+        // removing the favorite so unblocking a one-sided favorite (whose
+        // favorites entry is deleted) still clears the Nostr block cleanly.
+        let matchingFavorite = resolveFavoriteRelationship(for: peerID, fingerprint: fingerprint)
+        if let rel = matchingFavorite {
+            if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
+                if blocked {
+                    identityManager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
+                } else {
+                    identityManager.setNostrBlocked(nostrHex, isBlocked: false)
+                }
+            }
+            if blocked && rel.isFavorite {
+                favoritesService.removeFavorite(peerNoisePublicKey: rel.peerNoisePublicKey)
+            }
+        }
+
         if blocked {
             // Purge while the fingerprint↔peerID mapping is still known: the
             // archived-echo seed filter can't resolve offline strangers, so
@@ -346,11 +366,35 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         return fingerprint
     }
 
-    /// Toggle favorite status
-    func toggleFavorite(_ peerID: PeerID) {
+    private func resolveFavoriteRelationship(
+        for peerID: PeerID,
+        fingerprint: String
+    ) -> FavoritesPersistenceService.FavoriteRelationship? {
+        if let noiseKey = peerID.noiseKey,
+           let rel = favoritesService.getFavoriteStatus(for: noiseKey) {
+            return rel
+        }
+        if let peer = getPeer(by: peerID),
+           peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
+           let rel = favoritesService.getFavoriteStatus(for: peer.noisePublicKey) {
+            return rel
+        }
+        if let rel = favoritesService.getFavoriteStatus(forPeerID: peerID) {
+            return rel
+        }
+        return favoritesService.favorites.first(where: { $0.key.sha256Fingerprint() == fingerprint })?.value
+    }
+
+    /// Toggle favorite status. Returns `true` when the favorite state changed.
+    @discardableResult
+    func toggleFavorite(_ peerID: PeerID) -> Bool {
         guard let peer = getPeer(by: peerID) else {
             SecureLogger.warning("⚠️ Cannot toggle favorite - peer not found: \(peerID)", category: .session)
-            return 
+            return false
+        }
+        guard peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
+            SecureLogger.warning("⚠️ Cannot toggle favorite - missing valid Noise key for peer: \(peerID)", category: .security)
+            return false
         }
         
         let wasFavorite = peer.isFavorite
@@ -373,34 +417,31 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         let finalNickname = actualNickname.isEmpty ? peer.displayName : actualNickname
         
         if wasFavorite {
-            // Remove favorite
+            // Send [UNFAVORITED] BEFORE removing so NostrTransport can still
+            // resolve the peer's npub (even for one-sided favorites).
+            if let router = messageRouter {
+                router.sendFavoriteNotification(to: peerID, isFavorite: false)
+            } else {
+                meshService.sendFavoriteNotification(to: peerID, isFavorite: false)
+            }
             favoritesService.removeFavorite(peerNoisePublicKey: peer.noisePublicKey)
         } else {
-            // Get or derive peer's Nostr public key if not already known
-            var peerNostrKey = peer.nostrPublicKey
-            if peerNostrKey == nil {
-                // Try to get from NostrIdentityBridge association
-                peerNostrKey = idBridge.getNostrPublicKey(for: peer.noisePublicKey)
-            }
-            
-            // Add favorite
-            favoritesService.addFavorite(
+            guard favoritesService.addFavorite(
                 peerNoisePublicKey: peer.noisePublicKey,
-                peerNostrPublicKey: peerNostrKey,
+                peerNostrPublicKey: peer.nostrPublicKey,
                 peerNickname: finalNickname
-            )
+            ) else {
+                return false
+            }
+            if let router = messageRouter {
+                router.sendFavoriteNotification(to: peerID, isFavorite: true)
+            } else {
+                meshService.sendFavoriteNotification(to: peerID, isFavorite: true)
+            }
         }
         
         // Log the final nickname being saved
         SecureLogger.debug("⭐️ Toggled favorite for '\(finalNickname)' (peerID: \(peerID), was: \(wasFavorite), now: \(!wasFavorite))", category: .session)
-        
-        // Send favorite notification to the peer via router (mesh or Nostr)
-        if let router = messageRouter {
-            router.sendFavoriteNotification(to: peerID, isFavorite: !wasFavorite)
-        } else {
-            // Fallback to mesh-only if router not yet wired
-            meshService.sendFavoriteNotification(to: peerID, isFavorite: !wasFavorite)
-        }
         
         // Force update of peers to reflect the change
         updatePeers()
@@ -409,6 +450,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.objectWillChange.send()
         }
+        return true
     }
     
     func getFingerprint(for peerID: PeerID) -> String? {
@@ -424,7 +466,8 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         }
         
         // Try to get from peer's public key
-        if let peer = getPeer(by: peerID) {
+        if let peer = getPeer(by: peerID),
+           peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
             let fingerprint = peer.noisePublicKey.sha256Fingerprint()
             fingerprintCache[peerID] = fingerprint
             return fingerprint

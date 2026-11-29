@@ -1,130 +1,6 @@
 import BitLogger
 import Foundation
-import Network
 import Combine
-import Tor
-
-protocol NostrRelayConnectionProtocol: AnyObject {
-    func resume()
-    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
-    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void)
-    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
-    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void)
-}
-
-protocol NostrRelaySessionProtocol {
-    func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol
-}
-
-private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol {
-    private let base: URLSessionWebSocketTask
-
-    init(base: URLSessionWebSocketTask) {
-        self.base = base
-    }
-
-    func resume() {
-        base.resume()
-    }
-
-    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-        base.cancel(with: closeCode, reason: reason)
-    }
-
-    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void) {
-        base.send(message, completionHandler: completionHandler)
-    }
-
-    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
-        base.receive(completionHandler: completionHandler)
-    }
-
-    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
-        base.sendPing(pongReceiveHandler: pongReceiveHandler)
-    }
-}
-
-private struct URLSessionAdapter: NostrRelaySessionProtocol {
-    let base: URLSession
-
-    func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
-        let task = base.webSocketTask(with: url)
-        // Byte bound per inbound frame; without it the per-relay buffer cap
-        // (nostrInboundPerRelayBufferCap) bounds FRAMES but not BYTES, and a
-        // hostile relay could pile up cap × 1 MiB (URLSession default) per
-        // connection. See TransportConfig.nostrInboundMaxFrameBytes for the
-        // sizing rationale. Oversized frames fail the receive with an error.
-        task.maximumMessageSize = TransportConfig.nostrInboundMaxFrameBytes
-        return URLSessionWebSocketTaskAdapter(base: task)
-    }
-}
-
-struct NostrRelayManagerDependencies {
-    var activationAllowed: () -> Bool
-    var userTorEnabled: () -> Bool
-    var hasMutualFavorites: () -> Bool
-    var hasLocationPermission: () -> Bool
-    var mutualFavoritesPublisher: AnyPublisher<Set<Data>, Never>
-    var locationPermissionPublisher: AnyPublisher<LocationChannelManager.PermissionState, Never>
-    var torEnforced: () -> Bool
-    var torIsReady: () -> Bool
-    var torIsForeground: () -> Bool
-    var awaitTorReady: (@escaping (Bool) -> Void) -> Void
-    var makeSession: () -> NostrRelaySessionProtocol
-    var scheduleAfter: @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void
-    var now: () -> Date
-    /// Uniform random value in [0, 1) used to jitter reconnect backoff.
-    /// Injectable so tests can pin or sweep the jitter deterministically.
-    var jitterUnit: () -> Double
-    /// Where relay-settings changes are observed. Injectable so a test can use
-    /// its own center instead of racing the process-wide one.
-    var notificationCenter: NotificationCenter = .default
-    /// Relays added by hand, merged with the built-in set. Injectable so tests
-    /// do not have to write to shared preferences.
-    var customRelays: () -> [String] = { NostrRelaySettings.customRelays() }
-    /// Whether a location channel is currently open. Mirrors the third arm of
-    /// `NetworkActivationService`'s gate: teleporting into a geohash needs no
-    /// location permission, and without this the relays would stay filtered out
-    /// for someone who denied location and has no mutual favorites.
-    var isInLocationChannel: () -> Bool = { false }
-    var selectedChannelPublisher: AnyPublisher<ChannelID, Never> = Empty().eraseToAnyPublisher()
-}
-
-private extension NostrRelayManagerDependencies {
-    @MainActor
-    static func live() -> Self {
-        Self(
-            activationAllowed: { NetworkActivationService.shared.activationAllowed },
-            userTorEnabled: { NetworkActivationService.shared.userTorEnabled },
-            hasMutualFavorites: { !FavoritesPersistenceService.shared.mutualFavorites.isEmpty },
-            hasLocationPermission: { LocationChannelManager.shared.permissionState == .authorized },
-            mutualFavoritesPublisher: FavoritesPersistenceService.shared.$mutualFavorites.eraseToAnyPublisher(),
-            locationPermissionPublisher: LocationChannelManager.shared.$permissionState.eraseToAnyPublisher(),
-            torEnforced: { TorManager.shared.torEnforced },
-            torIsReady: { TorManager.shared.isReady },
-            torIsForeground: { TorManager.shared.isForeground() },
-            awaitTorReady: { completion in
-                Task.detached {
-                    let ready = await TorManager.shared.awaitReady()
-                    await MainActor.run {
-                        completion(ready)
-                    }
-                }
-            },
-            makeSession: { URLSessionAdapter(base: TorURLSession.shared.session) },
-            scheduleAfter: { delay, action in
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
-            },
-            now: Date.init,
-            jitterUnit: { Double.random(in: 0..<1) },
-            isInLocationChannel: {
-                if case .location = LocationChannelManager.shared.selectedChannel { return true }
-                return false
-            },
-            selectedChannelPublisher: LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher()
-        )
-    }
-}
 
 /// Manages WebSocket connections to Nostr relays
 @MainActor
@@ -270,7 +146,6 @@ final class NostrRelayManager: ObservableObject {
         var pendingRelays: Set<String>
     }
     private var messageQueue: [PendingSend] = []
-    private let messageQueueLock = NSLock()
     /// Non-queued sends whose callers require relay durability. A WebSocket
     /// write only proves bytes left this process; NIP-01 `OK` is the relay's
     /// accept/reject acknowledgment.
@@ -418,7 +293,7 @@ final class NostrRelayManager: ObservableObject {
                             continue
                         }
                         await self.deliverVerifiedInboundEvent(subscriptionID: subId, event: event, from: relayUrl)
-                    case .eose, .ok, .notice:
+                    case .eose, .ok:
                         await self.handleParsedMessage(parsed, from: relayUrl)
                     }
                 }
@@ -445,6 +320,64 @@ final class NostrRelayManager: ObservableObject {
         // Global network policy gate
         guard dependencies.activationAllowed() else { return }
         connectToRelays(relays.map(\.url), shouldLog: true)
+    }
+
+    /// Reconnects after an offline → online transition or gate reopening.
+    /// Clears transient DNS and backoff failure state accumulated while the
+    /// network was dropping, ensures relays referenced by durable
+    /// subscriptions are present, and connects immediately.
+    func resetForNetworkRecovery() {
+        guard dependencies.activationAllowed() else { return }
+        for index in relays.indices {
+            relays[index].reconnectAttempts = 0
+            relays[index].nextReconnectTime = nil
+            relays[index].lastError = nil
+        }
+        var existing = Set(relays.map(\.url))
+        let requiredSubRelays = subscriptionRequestState.values.flatMap(\.relayURLs)
+        for url in allowedRelayList(from: requiredSubRelays) where !existing.contains(url) {
+            relays.append(Relay(url: url))
+            existing.insert(url)
+        }
+        connect()
+    }
+
+    /// Retries only disconnected relays that accumulated backoff or DNS
+    /// failures (e.g. during a brief Wi-Fi ↔ Cellular handoff) without
+    /// touching already-connected sockets.
+    func recoverFailedRelays() {
+        guard dependencies.activationAllowed() else { return }
+        var recoveredURLs: [String] = []
+        for index in relays.indices {
+            let url = relays[index].url
+            guard !relays[index].isConnected,
+                  connections[url] == nil,
+                  relays[index].reconnectAttempts > 0 || relays[index].lastError != nil else {
+                continue
+            }
+            relays[index].reconnectAttempts = 0
+            relays[index].nextReconnectTime = nil
+            relays[index].lastError = nil
+            recoveredURLs.append(url)
+        }
+        guard !recoveredURLs.isEmpty else { return }
+        SecureLogger.info(
+            "🌐 Recovering \(recoveredURLs.count) failed Nostr relay(s) after network path change",
+            category: .session
+        )
+        connectToRelays(recoveredURLs, shouldLog: true)
+    }
+
+    /// Whether a durable subscription with `id` is currently registered with
+    /// at least one target relay (active or pending). Used after offline →
+    /// online transitions to detect subscriptions that were dropped while the
+    /// network gate was closed.
+    func hasRegisteredSubscription(id: String) -> Bool {
+        guard messageHandlers[id] != nil,
+              let state = subscriptionRequestState[id] else {
+            return false
+        }
+        return !state.relayURLs.isEmpty
     }
     
     /// Disconnect from all relays
@@ -510,10 +443,8 @@ final class NostrRelayManager: ObservableObject {
         Self.pendingGiftWrapIDs.removeAll()
         confirmedSends.removeAll()
 
-        messageQueueLock.lock()
         messageQueue.removeAll()
         pendingSendDropCount = 0
-        messageQueueLock.unlock()
 
         updateConnectionStatus()
     }
@@ -697,13 +628,11 @@ final class NostrRelayManager: ObservableObject {
     }
 
     private func enqueuePendingSend(_ event: NostrEvent, pendingRelays: Set<String>) {
-        messageQueueLock.lock()
         messageQueue.append(PendingSend(event: event, pendingRelays: pendingRelays))
         let overflow = messageQueue.count - TransportConfig.nostrPendingSendQueueCap
         if overflow > 0 {
             messageQueue.removeFirst(overflow)
         }
-        messageQueueLock.unlock()
         guard overflow > 0 else { return }
         // Dropped events are ephemeral (presence/geo), so no status surfacing
         // is needed — but the drops should be visible. Sampled so a sustained
@@ -720,8 +649,6 @@ final class NostrRelayManager: ObservableObject {
 
     /// Try to flush any queued messages for relays that are now connected.
     private func flushMessageQueue(for relayUrl: String? = nil) {
-        messageQueueLock.lock()
-        defer { messageQueueLock.unlock() }
         guard !messageQueue.isEmpty else { return }
         if let target = relayUrl {
             // Flush only for a specific relay
@@ -772,8 +699,13 @@ final class NostrRelayManager: ObservableObject {
         handler: @escaping (NostrEvent) -> Void,
         onEOSE: (() -> Void)? = nil
     ) {
-        // Global network policy gate
-        guard dependencies.activationAllowed() else { return }
+        // Global network policy gate. Always settle an EOSE waiter when
+        // disallowed so callers (e.g. LocationNotesManager) transition to
+        // their connecting/retry state instead of hanging in `.loading`.
+        guard dependencies.activationAllowed() else {
+            onEOSE?()
+            return
+        }
         // Coalesce rapid duplicate subscribe requests even while Tor readiness is pending.
         let now = dependencies.now()
         if let last = subscribeCoalesce[id], now.timeIntervalSince(last) < subscribeCoalesceInterval {
@@ -867,7 +799,6 @@ final class NostrRelayManager: ObservableObject {
             subscriptions.removeValue(forKey: url)
             pendingSubscriptions.removeValue(forKey: url)
         }
-        messageQueueLock.lock()
         for index in (0..<messageQueue.count).reversed() {
             var item = messageQueue[index]
             item.pendingRelays.subtract(urls)
@@ -877,7 +808,6 @@ final class NostrRelayManager: ObservableObject {
                 messageQueue[index] = item
             }
         }
-        messageQueueLock.unlock()
         // A relay queued while Tor bootstraps would otherwise reconnect when
         // the queue drains, overriding the explicit removal.
         pendingTorConnectionURLs.subtract(urls)
@@ -940,8 +870,6 @@ final class NostrRelayManager: ObservableObject {
     }
 
     private func hasPendingMessages(for relayUrl: String) -> Bool {
-        messageQueueLock.lock()
-        defer { messageQueueLock.unlock() }
         return messageQueue.contains { $0.pendingRelays.contains(relayUrl) }
     }
 
@@ -1436,8 +1364,6 @@ final class NostrRelayManager: ObservableObject {
                     SecureLogger.error("📮 Rejected id=\(eventId.prefix(16))… relay=\(relayUrl) reason=\(reason)", category: .session)
                 }
             }
-        case .notice:
-            break
         }
     }
     
@@ -1682,10 +1608,9 @@ final class NostrRelayManager: ObservableObject {
         }
     }
 
+    #if DEBUG
     var debugPendingMessageQueueCount: Int {
-        messageQueueLock.lock()
-        defer { messageQueueLock.unlock() }
-        return messageQueue.count
+        messageQueue.count
     }
 
     func debugPendingSubscriptionCount(for relayUrl: String) -> Int {
@@ -1720,6 +1645,7 @@ final class NostrRelayManager: ObservableObject {
     func debugFlushMessageQueue() {
         flushMessageQueue(for: nil)
     }
+    #endif
     
     /// Reset all relay connections
     func resetAllConnections() {
@@ -1755,393 +1681,5 @@ final class NostrRelayManager: ObservableObject {
             }
         }
         return false
-    }
-}
-
-// MARK: - Off-main inbound parsing helpers (file scope, non-isolated)
-
-/// A single raw socket frame awaiting off-main parse + Schnorr verification.
-private struct InboundFrame: Sendable {
-    let message: URLSessionWebSocketTask.Message
-}
-
-/// Lock-guarded registry of per-relay inbound streams.
-///
-/// The raw WebSocket receive callback is not main-actor isolated, so it needs a
-/// `Sendable` path to route a frame to the correct relay's stream without a
-/// per-frame hop onto the main actor. Pipeline lifecycle (start/finish) is
-/// driven from the main actor; frame delivery (`yield`) can come from any
-/// thread. All access is serialized by a single lock — contention is negligible
-/// because the guarded critical section is only a dictionary lookup + yield.
-private final class InboundFrameRouter: @unchecked Sendable {
-    /// Full cryptographic identity of a Nostr event being verified.
-    /// Including every field covered by the NIP-01 event ID + signature ensures
-    /// a forged/tampered copy can never coalesce onto — or poison — a genuine copy.
-    private struct VerificationFingerprint: Hashable {
-        let id: String
-        let pubkey: String
-        let createdAt: Int
-        let kind: Int
-        let tags: [[String]]
-        let content: String
-        let sig: String?
-
-        init(event: NostrEvent) {
-            self.id = event.id
-            self.pubkey = event.pubkey
-            self.createdAt = event.created_at
-            self.kind = event.kind
-            self.tags = event.tags
-            self.content = event.content
-            self.sig = event.sig
-        }
-
-        static func == (lhs: VerificationFingerprint, rhs: VerificationFingerprint) -> Bool {
-            lhs.id == rhs.id &&
-            lhs.pubkey == rhs.pubkey &&
-            lhs.createdAt == rhs.createdAt &&
-            lhs.kind == rhs.kind &&
-            lhs.sig == rhs.sig &&
-            lhs.content == rhs.content &&
-            lhs.tags == rhs.tags
-        }
-
-        func hash(into hasher: inout Hasher) {
-            hasher.combine(id)
-            hasher.combine(pubkey)
-            hasher.combine(createdAt)
-            hasher.combine(kind)
-            hasher.combine(sig)
-            hasher.combine(content)
-            hasher.combine(tags)
-        }
-    }
-
-    private let lock = NSLock()
-    private var continuations: [String: AsyncStream<InboundFrame>.Continuation] = [:]
-    private var tasks: [String: Task<Void, Never>] = [:]
-    private var activeConnections: [String: ObjectIdentifier] = [:]
-    private var inFlightVerifications: [VerificationFingerprint: [CheckedContinuation<Bool, Never>]] = [:]
-
-    /// Start a relay's stream + consumer if one does not already exist.
-    /// Returns true when a new pipeline was created. The bounded
-    /// `.bufferingNewest` policy makes a single relay shed its OWN oldest
-    /// frames under a flood, never other relays' frames. Buffered memory per
-    /// relay is bounded (not eliminated) at the frame cap times the per-frame
-    /// byte cap (`maximumMessageSize`) — see TransportConfig.
-    func startPipeline(
-        for relayUrl: String,
-        connectionID: ObjectIdentifier,
-        makeConsumer: (AsyncStream<InboundFrame>) -> Task<Void, Never>
-    ) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        activeConnections[relayUrl] = connectionID
-        if continuations[relayUrl] != nil { return false }
-        let (stream, continuation) = AsyncStream<InboundFrame>.makeStream(
-            bufferingPolicy: .bufferingNewest(TransportConfig.nostrInboundPerRelayBufferCap)
-        )
-        continuations[relayUrl] = continuation
-        tasks[relayUrl] = makeConsumer(stream)
-        return true
-    }
-
-    /// Route a frame to a relay's stream if `connectionID` is still the active
-    /// socket for `relayUrl`. Returns whether the caller should re-arm receive.
-    @discardableResult
-    func yield(_ frame: InboundFrame, to relayUrl: String, from connectionID: ObjectIdentifier) -> Bool {
-        lock.lock()
-        guard activeConnections[relayUrl] == connectionID,
-              let continuation = continuations[relayUrl] else {
-            lock.unlock()
-            return false
-        }
-        lock.unlock()
-        continuation.yield(frame)
-        return true
-    }
-
-    /// Verifies `event.isValidSignature()` while coalescing simultaneous fan-in
-    /// deliveries of byte-identical events across multiple relay pipelines.
-    func verifySignatureCoalesced(_ event: NostrEvent) async -> Bool {
-        let fingerprint = VerificationFingerprint(event: event)
-        let isOwner: Bool = {
-            lock.lock()
-            defer { lock.unlock() }
-            if inFlightVerifications[fingerprint] != nil {
-                return false
-            }
-            inFlightVerifications[fingerprint] = []
-            return true
-        }()
-
-        if isOwner {
-            let valid = event.isValidSignature()
-            let waiters: [CheckedContinuation<Bool, Never>] = {
-                lock.lock()
-                defer { lock.unlock() }
-                return inFlightVerifications.removeValue(forKey: fingerprint) ?? []
-            }()
-            for waiter in waiters {
-                waiter.resume(returning: valid)
-            }
-            return valid
-        }
-
-        return await withCheckedContinuation { continuation in
-            lock.lock()
-            if var waiters = inFlightVerifications[fingerprint] {
-                waiters.append(continuation)
-                inFlightVerifications[fingerprint] = waiters
-                lock.unlock()
-            } else {
-                lock.unlock()
-                continuation.resume(returning: event.isValidSignature())
-            }
-        }
-    }
-
-    /// Finish a relay's stream. The consumer drains any already-buffered frames
-    /// before exiting, so in-flight verified events are still delivered.
-    func finishPipeline(for relayUrl: String) {
-        lock.lock()
-        activeConnections.removeValue(forKey: relayUrl)
-        let continuation = continuations.removeValue(forKey: relayUrl)
-        tasks.removeValue(forKey: relayUrl)
-        lock.unlock()
-        continuation?.finish()
-    }
-
-    func finishAll() {
-        lock.lock()
-        let allContinuations = continuations
-        activeConnections.removeAll()
-        continuations.removeAll()
-        tasks.removeAll()
-        lock.unlock()
-        for continuation in allContinuations.values {
-            continuation.finish()
-        }
-    }
-}
-
-private enum ParsedInbound {
-    case event(subId: String, event: NostrEvent)
-    case ok(eventId: String, success: Bool, reason: String)
-    case eose(subscriptionId: String)
-    case notice(String)
-    
-    init?(_ message: URLSessionWebSocketTask.Message) {
-        guard let data = message.dataWithinInboundLimit,
-              let array = try? JSONSerialization.jsonObject(with: data) as? [Any],
-              array.count >= 2,
-              let type = array[0] as? String else {
-            return nil
-        }
-
-        switch type {
-        case "EVENT":
-            if array.count >= 3,
-               let subId = array[1] as? String,
-               let eventDict = array[2] as? [String: Any],
-               let event = try? NostrEvent(from: eventDict) {
-                self = .event(subId: subId, event: event)
-                return
-            }
-            return nil
-        case "EOSE":
-            if let subId = array[1] as? String {
-                self = .eose(subscriptionId: subId)
-                return
-            }
-            return nil
-        case "OK":
-            if array.count >= 3,
-               let eventId = array[1] as? String,
-               let success = array[2] as? Bool {
-                let reason = array.count >= 4 ? (array[3] as? String ?? "no reason given") : "no reason given"
-                self = .ok(eventId: eventId, success: success, reason: reason)
-                return
-            }
-            return nil
-        case "NOTICE":
-            if array.count >= 2, let msg = array[1] as? String {
-                self = .notice(msg)
-                return
-            }
-            return nil
-        default:
-            return nil
-        }
-    }
-}
-
-private extension URLSessionWebSocketTask.Message {
-    /// Prefer rejecting oversized frames before UTF-8/Data materialization
-    /// where we can (string length), and always before JSON parse.
-    var dataWithinInboundLimit: Data? {
-        let maxBytes = TransportConfig.nostrMaxInboundMessageBytes
-        switch self {
-        case .string(let text):
-            guard text.utf8.count <= maxBytes else { return nil }
-            return text.data(using: .utf8)
-        case .data(let data):
-            guard data.count <= maxBytes else { return nil }
-            return data
-        @unknown default:
-            return nil
-        }
-    }
-}
-
-// MARK: - Nostr Protocol Types
-
-enum NostrRequest: Encodable {
-    case event(NostrEvent)
-    case subscribe(id: String, filters: [NostrFilter])
-    case close(id: String)
-    
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.unkeyedContainer()
-        
-        switch self {
-        case .event(let event):
-            try container.encode("EVENT")
-            try container.encode(event)
-            
-        case .subscribe(let id, let filters):
-            try container.encode("REQ")
-            try container.encode(id)
-            for filter in filters {
-                try container.encode(filter)
-            }
-            
-        case .close(let id):
-            try container.encode("CLOSE")
-            try container.encode(id)
-        }
-    }
-}
-
-struct NostrFilter: Encodable {
-    var ids: [String]?
-    var authors: [String]?
-    var kinds: [Int]?
-    var since: Int?
-    var until: Int?
-    var limit: Int?
-    
-    // Tag filters - stored internally but encoded specially
-    fileprivate var tagFilters: [String: [String]]?
-    
-    init() {
-        // Default initializer
-    }
-    
-    // Custom encoding to handle tag filters properly
-    enum CodingKeys: String, CodingKey {
-        case ids, authors, kinds, since, until, limit
-    }
-    
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: DynamicCodingKey.self)
-        
-        // Encode standard fields
-        if let ids = ids { try container.encode(ids, forKey: DynamicCodingKey(stringValue: "ids")) }
-        if let authors = authors { try container.encode(authors, forKey: DynamicCodingKey(stringValue: "authors")) }
-        if let kinds = kinds { try container.encode(kinds, forKey: DynamicCodingKey(stringValue: "kinds")) }
-        if let since = since { try container.encode(since, forKey: DynamicCodingKey(stringValue: "since")) }
-        if let until = until { try container.encode(until, forKey: DynamicCodingKey(stringValue: "until")) }
-        if let limit = limit { try container.encode(limit, forKey: DynamicCodingKey(stringValue: "limit")) }
-        
-        // Encode tag filters with # prefix
-        if let tagFilters = tagFilters {
-            for (tag, values) in tagFilters {
-                try container.encode(values, forKey: DynamicCodingKey(stringValue: "#\(tag)"))
-            }
-        }
-    }
-    
-    // For NIP-17 gift wraps
-    static func giftWrapsFor(pubkey: String, since: Date? = nil) -> NostrFilter {
-        var filter = NostrFilter()
-        filter.kinds = [1059] // Gift wrap kind
-        filter.since = since?.timeIntervalSince1970.toInt()
-        filter.tagFilters = ["p": [pubkey]]
-        filter.limit = TransportConfig.nostrRelayDefaultFetchLimit // reasonable limit
-        return filter
-    }
-
-    // For location channels: geohash-scoped ephemeral events (kind 20000) and presence (kind 20001)
-    static func geohashEphemeral(_ geohash: String, since: Date? = nil, limit: Int = 1000) -> NostrFilter {
-        var filter = NostrFilter()
-        filter.kinds = [20000, 20001]
-        filter.since = since?.timeIntervalSince1970.toInt()
-        filter.tagFilters = ["g": [geohash]]
-        filter.limit = limit
-        return filter
-    }
-
-    // For location notes: persistent text notes (kind 1) tagged with geohash
-    static func geohashNotes(_ geohash: String, since: Date? = nil, limit: Int = 200) -> NostrFilter {
-        var filter = NostrFilter()
-        filter.kinds = [1]
-        filter.since = since?.timeIntervalSince1970.toInt()
-        filter.tagFilters = ["g": [geohash]]
-        filter.limit = limit
-        return filter
-    }
-
-    // For location notes with neighbors: subscribe to multiple geohashes (center + neighbors)
-    static func geohashNotes(_ geohashes: [String], since: Date? = nil, limit: Int = 200) -> NostrFilter {
-        var filter = NostrFilter()
-        filter.kinds = [1]
-        filter.since = since?.timeIntervalSince1970.toInt()
-        filter.tagFilters = ["g": geohashes]
-        filter.limit = limit
-        return filter
-    }
-
-    // For the mesh bridge: rendezvous messages (kind 20000) and presence
-    // (kind 20001) tagged `#r` with one or more cells (own + neighbors).
-    static func bridgeRendezvous(_ cells: [String], since: Date? = nil, limit: Int = 200) -> NostrFilter {
-        var filter = NostrFilter()
-        filter.kinds = [20000, 20001]
-        filter.since = since?.timeIntervalSince1970.toInt()
-        filter.tagFilters = ["r": cells]
-        filter.limit = limit
-        return filter
-    }
-
-    // For courier drops: sealed envelopes (kind 1401) parked under rotating
-    // recipient tags (`#x`, hex). Callers pass every candidate tag (adjacent
-    // UTC days x recipients) in one filter.
-    static func courierDrops(recipientTagsHex: [String], since: Date? = nil, limit: Int = 100) -> NostrFilter {
-        var filter = NostrFilter()
-        filter.kinds = [NostrProtocol.EventKind.courierDrop.rawValue]
-        filter.since = since?.timeIntervalSince1970.toInt()
-        filter.tagFilters = ["x": recipientTagsHex]
-        filter.limit = limit
-        return filter
-    }
-}
-
-// Dynamic coding key for tag filters
-private struct DynamicCodingKey: CodingKey {
-    var stringValue: String
-    var intValue: Int? { nil }
-    
-    init(stringValue: String) {
-        self.stringValue = stringValue
-    }
-    
-    init?(intValue: Int) {
-        return nil
-    }
-}
-
-private extension TimeInterval {
-    func toInt() -> Int {
-        return Int(self)
     }
 }

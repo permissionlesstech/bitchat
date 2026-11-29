@@ -10,42 +10,6 @@ import AVFoundation
 import BitLogger
 import Foundation
 
-/// Owns one capture token and returns it even when the capture engine's owner
-/// disappears without reaching its normal stop/cancel path. The coordinator
-/// retains registered tokens strongly, so relying on `Token.deinit` cannot
-/// reclaim an abandoned hold.
-final class PTTCaptureSessionLease: @unchecked Sendable {
-    private let coordinator: AudioSessionCoordinator
-    private let lock = NSLock()
-    private var token: AudioSessionCoordinator.Token?
-
-    init(coordinator: AudioSessionCoordinator) {
-        self.coordinator = coordinator
-    }
-
-    func install(_ token: AudioSessionCoordinator.Token) {
-        let previous = lock.withLock {
-            let previous = self.token
-            self.token = token
-            return previous
-        }
-        previous.map(coordinator.release)
-    }
-
-    func release() {
-        let token = lock.withLock {
-            let token = self.token
-            self.token = nil
-            return token
-        }
-        token.map(coordinator.release)
-    }
-
-    deinit {
-        release()
-    }
-}
-
 /// Monotonic capture identity shared by main-actor lifecycle code and queued
 /// engine callbacks. Removing a notification observer does not cancel a block
 /// already enqueued on the main queue, so every callback must also prove it
@@ -85,7 +49,7 @@ final class PTTCaptureGeneration: @unchecked Sendable {
 ///   handles delivery to receivers that missed the live stream.
 /// `@unchecked Sendable`: every mutable property is confined to one executor —
 /// the capture `queue` (resampler/encoder/file/counters) or the main actor
-/// (`engine`, `engineStarted`, `sessionLease`, `configChangeObserver`) — so
+/// (`engine`, `engineStarted`, `sessionToken`, `configChangeObserver`) — so
 /// weak references may cross the `@Sendable` tap/notification closures, which
 /// immediately hop back to the owning executor.
 final class PTTCaptureEngine: @unchecked Sendable {
@@ -100,7 +64,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
     private var engine = AVAudioEngine()
     private let queue = DispatchQueue(label: "chat.bitchat.ptt.capture", qos: .userInitiated)
     private let coordinator: AudioSessionCoordinator
-    private let sessionLease: PTTCaptureSessionLease
+    @MainActor private var sessionToken: AudioSessionCoordinator.Token?
     private let captureGeneration = PTTCaptureGeneration()
 
     // Capture-queue-confined state.
@@ -117,6 +81,10 @@ final class PTTCaptureEngine: @unchecked Sendable {
     @MainActor private var configChangeObserver: NSObjectProtocol?
     /// Called on the capture queue with each batch of encoded AAC frames.
     var onFrames: (([Data]) -> Void)?
+    /// Called on the capture queue with normalized input loudness in `0...1`
+    /// for live voice-level rings in the walkie-talkie UI.
+    var onAudioLevel: (@Sendable (Float) -> Void)?
+    private var lastLevelEmit = Date.distantPast
 
     enum CaptureError: Error {
         case inputUnavailable
@@ -125,11 +93,6 @@ final class PTTCaptureEngine: @unchecked Sendable {
 
     init(coordinator: AudioSessionCoordinator = .shared) {
         self.coordinator = coordinator
-        self.sessionLease = PTTCaptureSessionLease(coordinator: coordinator)
-    }
-
-    deinit {
-        sessionLease.release()
     }
 
     /// Async because acquiring the session hops its blocking IPC off the main
@@ -147,7 +110,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
             coordinator.release(token)
             throw CancellationError()
         }
-        sessionLease.install(token)
+        sessionToken = token
         do {
             try beginCapture(outputURL: outputURL, generation: generation)
         } catch {
@@ -290,7 +253,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
 
     @MainActor
     private func releaseSessionToken() {
-        sessionLease.release()
+        sessionToken = nil
     }
 
     // MARK: - Capture queue
@@ -302,6 +265,14 @@ final class PTTCaptureEngine: @unchecked Sendable {
               let resampled = resampler?.resample(buffer)
         else { return }
 
+        if let onAudioLevel {
+            let now = Date()
+            if now.timeIntervalSince(lastLevelEmit) >= 0.05 {
+                lastLevelEmit = now
+                onAudioLevel(Self.normalizedLevel(from: resampled))
+            }
+        }
+
         do {
             try file?.write(from: resampled)
         } catch {
@@ -311,6 +282,22 @@ final class PTTCaptureEngine: @unchecked Sendable {
         guard let frames = encoder?.encode(resampled), !frames.isEmpty else { return }
         encodedFrameCount += frames.count
         onFrames?(frames)
+    }
+
+    private static func normalizedLevel(from buffer: AVAudioPCMBuffer) -> Float {
+        let count = Int(buffer.frameLength)
+        guard count > 0, let channelData = buffer.floatChannelData else { return 0 }
+        let samples = channelData[0]
+        var sumSquares: Float = 0
+        for i in 0..<count {
+            let sample = samples[i]
+            sumSquares += sample * sample
+        }
+        let rms = sqrt(sumSquares / Float(count))
+        guard rms > 0.0001 else { return 0 }
+        // Map roughly -50 dB..0 dB into 0...1 for a responsive voice halo.
+        let db = 20 * log10(rms)
+        return min(max((db + 50) / 50, 0), 1)
     }
 
     private func teardown(deleteFile: Bool) {

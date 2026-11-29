@@ -2,6 +2,12 @@ import BitFoundation
 import BitLogger
 import Foundation
 
+/// Remote peer currently streaming a live voice burst in a DM.
+struct LiveVoiceTalker: Equatable {
+    let peerID: PeerID
+    let nickname: String
+}
+
 /// The narrow surface `ChatLiveVoiceCoordinator` needs from its owner.
 ///
 /// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
@@ -12,6 +18,8 @@ protocol ChatLiveVoiceContext: AnyObject {
     var nickname: String { get }
     var myPeerID: PeerID { get }
     var selectedPrivateChatPeer: PeerID? { get }
+    var isAppActive: Bool { get }
+    var sendReadReceiptsEnabled: Bool { get }
     /// Whether the public mesh timeline is what's on screen (autoplay gate
     /// for public bursts).
     var isViewingPublicMeshTimeline: Bool { get }
@@ -36,13 +44,41 @@ protocol ChatLiveVoiceContext: AnyObject {
     func hasSentReadReceipt(_ messageID: String) -> Bool
     @discardableResult
     func markReadReceiptSent(_ messageID: String) -> Bool
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
     func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID)
     /// Removes a message from whichever conversation holds it.
     func removeMessage(withID messageID: String, cleanupFile: Bool)
     /// Publishes who is currently talking live in the public mesh channel
     /// (floor-courtesy indicator on the composer mic), nil when nobody is.
     func setActivePublicVoiceTalker(_ nickname: String?)
-    func notifyUIChanged()
+    /// Publishes who is currently talking live in a direct message or group, nil when nobody is.
+    func setActiveDirectVoiceTalker(_ talker: LiveVoiceTalker?)
+    /// Verifies that `senderPeerID` belongs to `groupID` and returns the
+    /// group's virtual `PeerID`, or `nil` if unknown/unauthorized.
+    func resolveAuthorizedGroupPeerID(forGroupID groupID: Data, senderPeerID: PeerID) -> PeerID?
+    /// Appends an inbound live voice bubble into a group conversation, marking
+    /// unread and notifying if the user isn't currently viewing that group.
+    func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID)
+    /// Stable preference key for per-chat live voice auto-listen rules.
+    func autoListenPolicyKey(for peerID: PeerID) -> String
+    /// Whether notifications/audio are muted for this conversation.
+    func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool
+}
+
+extension ChatLiveVoiceContext {
+    var isAppActive: Bool { true }
+    var sendReadReceiptsEnabled: Bool { true }
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
+        sendMeshReadReceipt(receipt, to: peerID)
+        return true
+    }
+    func setActiveDirectVoiceTalker(_ talker: LiveVoiceTalker?) {}
+    func resolveAuthorizedGroupPeerID(forGroupID groupID: Data, senderPeerID: PeerID) -> PeerID? { nil }
+    func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {}
+    func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
+    func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool { false }
 }
 
 extension ChatViewModel: ChatLiveVoiceContext {
@@ -63,11 +99,47 @@ extension ChatViewModel: ChatLiveVoiceContext {
             activePublicVoiceTalker = nickname
         }
     }
+
+    func setActiveDirectVoiceTalker(_ talker: LiveVoiceTalker?) {
+        if activeDirectVoiceTalker != talker {
+            activeDirectVoiceTalker = talker
+        }
+    }
+
+    func resolveAuthorizedGroupPeerID(forGroupID groupID: Data, senderPeerID: PeerID) -> PeerID? {
+        guard let group = groupStore.group(withID: groupID),
+              let fingerprint = meshFingerprint(for: senderPeerID),
+              group.isMember(fingerprint: fingerprint) else {
+            return nil
+        }
+        return group.peerID
+    }
+
+    func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {
+        _ = appendPrivateMessage(message, to: groupPeerID)
+        let isViewing = isAppActive && selectedPrivateChatPeer == groupPeerID
+        if !isViewing {
+            markPrivateChatUnread(groupPeerID)
+            notifyPrivateMessage(from: message.sender, message: message.content, peerID: groupPeerID)
+        }
+    }
+
+    func autoListenPolicyKey(for peerID: PeerID) -> String {
+        if peerID.isGroup {
+            return peerID.id
+        }
+        return getFingerprint(for: peerID) ?? peerID.id
+    }
+
+    func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool {
+        isConversationMuted(for: peerID)
+    }
 }
 
-/// Where a live voice burst lives: a Noise DM or the public mesh timeline.
+/// Where a live voice burst lives: a Noise DM, a mesh group, or the public mesh timeline.
 enum VoiceBurstScope: Hashable {
     case directMessage
+    case group(PeerID)
     case publicMesh
 }
 
@@ -79,6 +151,11 @@ enum VoiceBurstScope: Hashable {
 /// bubble so nobody sees a duplicate.
 @MainActor
 final class ChatLiveVoiceCoordinator {
+    /// Injectable so tests exercise the live path without racing other
+    /// suites through the shared UserDefaults-backed preference (which now
+    /// defaults OFF).
+    var liveVoiceEnabled: () -> Bool = { PTTSettings.liveVoiceEnabled }
+
     /// Burst IDs are sender-chosen, so they only identify a burst *within*
     /// an authenticated (peer, scope) pair: keying assemblies by the full
     /// triple stops an attacker who observed a public burst ID from racing
@@ -195,6 +272,11 @@ final class ChatLiveVoiceCoordinator {
     private var fileManager: FileManager { fileStore.fileManager }
     private var assemblies: [AssemblyKey: Assembly] = [:]
     private var finishedBursts: [AssemblyKey: FinishedBurst] = [:]
+    /// Live capture filenames created by *this* coordinator instance so an
+    /// asynchronous startup sweep launched during lazy initialization can never
+    /// unlink an in-flight capture that started immediately after `init()`.
+    private var createdCaptureFileNames: Set<String> = []
+    private var startupSweepTask: Task<Void, Never>?
     /// Players still draining after their assembly — the sole strong owner —
     /// was discarded on burst END. Without this hold the player deallocates
     /// mid-tail (or mid session-acquire, killing the whole burst's audio)
@@ -210,7 +292,7 @@ final class ChatLiveVoiceCoordinator {
     /// `ioQueue` in production while keeping synchronous unit tests deterministic.
     init(
         context: any ChatLiveVoiceContext,
-        fileStore: BLEIncomingFileStore = BLEIncomingFileStore(),
+        fileStore: BLEIncomingFileStore = .shared,
         sweepsOnInit: Bool = true,
         asyncStartupSweep: Bool = false,
         asyncQuotaEnforcement: Bool = false
@@ -225,8 +307,14 @@ final class ChatLiveVoiceCoordinator {
         if sweepsOnInit {
             if asyncStartupSweep {
                 let store = fileStore
-                Task.detached(priority: .utility) {
-                    Self.sweepStaleLiveCaptures(in: store)
+                startupSweepTask = Task.detached(priority: .utility) { [weak self] in
+                    let candidates = Self.discoverStaleLiveCaptures(in: store)
+                    guard !candidates.isEmpty, !Task.isCancelled else { return }
+                    let excluded: Set<String> = await MainActor.run { [weak self] in
+                        self?.createdCaptureFileNames ?? []
+                    }
+                    guard !Task.isCancelled else { return }
+                    Self.removeLiveCaptures(candidates, excludingFileNames: excluded, in: store)
                 }
             } else {
                 Self.sweepStaleLiveCaptures(in: fileStore)
@@ -251,7 +339,7 @@ final class ChatLiveVoiceCoordinator {
         // Live voice off means classic-notes-only in both directions: no live
         // bubble, no partial file, no early notification — the finalized
         // voice note still arrives through the normal pipeline.
-        guard PTTSettings.liveVoiceEnabled else {
+        guard liveVoiceEnabled() else {
             SecureLogger.debug("PTT: dropping inbound voice frame — live voice is toggled off", category: .session)
             return
         }
@@ -264,11 +352,25 @@ final class ChatLiveVoiceCoordinator {
             return
         }
 
+        // Group-scoped live bursts ride encrypted Noise sessions (never public
+        // broadcast) and carry a 16-byte groupID verified against local membership.
+        let resolvedScope: VoiceBurstScope
+        if let groupID = packet.groupID {
+            guard scope == .directMessage,
+                  let groupPeerID = context.resolveAuthorizedGroupPeerID(forGroupID: groupID, senderPeerID: peerID) else {
+                SecureLogger.debug("PTT: dropping unauthorized/unknown group voice frame from \(peerID.id.prefix(8))…", category: .security)
+                return
+            }
+            resolvedScope = .group(groupPeerID)
+        } else {
+            resolvedScope = scope
+        }
+
         // The sender is authenticated (Noise session or packet signature),
         // and the key binds the burst ID to that (peer, scope): a colliding
         // START from another peer opens its own assembly instead of
         // capturing this one's frames.
-        let key = AssemblyKey(peerID: peerID, scope: scope, burstID: packet.burstID)
+        let key = AssemblyKey(peerID: peerID, scope: resolvedScope, burstID: packet.burstID)
         let payloadByteCount = payload.count
         if let assembly = assemblies[key] {
             apply(packet, payloadByteCount: payloadByteCount, to: assembly)
@@ -283,7 +385,7 @@ final class ChatLiveVoiceCoordinator {
                 SecureLogger.debug("PTT: dropping burst from \(peerID.id.prefix(8))… — assembly cap reached", category: .session)
                 return
             }
-            guard let assembly = makeAssembly(burstID: packet.burstID, peerID: peerID, scope: scope, nickname: nickname, timestamp: timestamp) else { return }
+            guard let assembly = makeAssembly(burstID: packet.burstID, peerID: peerID, scope: resolvedScope, nickname: nickname, timestamp: timestamp) else { return }
             assemblies[key] = assembly
             updatePublicTalkerIndicator()
             apply(packet, payloadByteCount: payloadByteCount, to: assembly)
@@ -298,6 +400,19 @@ final class ChatLiveVoiceCoordinator {
         assemblies.values.contains { $0.messageID == message.id }
     }
 
+    /// Stops any live speaker playback immediately (when the user taps Mute)
+    /// while continuing to record the inbound stream into its replayable bubble.
+    func muteActivePlayback() {
+        for assembly in assemblies.values {
+            assembly.player?.stop()
+            assembly.player = nil
+        }
+        for player in drainingPlayers.values {
+            player.stop()
+        }
+        drainingPlayers.removeAll(keepingCapacity: false)
+    }
+
     /// Stop every live file handle/player before the panic media directory is
     /// removed. This prevents an in-flight assembly from continuing to write
     /// through an unlinked file after the wipe returns.
@@ -310,6 +425,10 @@ final class ChatLiveVoiceCoordinator {
         }
         drainingPlayers.removeAll(keepingCapacity: false)
         finishedBursts.removeAll(keepingCapacity: false)
+        createdCaptureFileNames.removeAll(keepingCapacity: false)
+        startupSweepTask?.cancel()
+        startupSweepTask = nil
+        SystemPTTChannelManager.shared.leaveCurrentChannel()
         updatePublicTalkerIndicator()
     }
 
@@ -369,9 +488,11 @@ final class ChatLiveVoiceCoordinator {
         case .directMessage:
             // Capture read state before rekeying. The user may have read the
             // live bubble and navigated away before the finalized .m4a lands.
-            let shouldSendAdoptedReadReceipt =
-                context.hasSentReadReceipt(finished.messageID)
-                || context.selectedPrivateChatPeer == finished.peerID
+            // Never emit a read receipt while backgrounded/locked or when read
+            // receipts are disabled.
+            let shouldSendAdoptedReadReceipt = context.sendReadReceiptsEnabled
+                && (context.hasSentReadReceipt(finished.messageID)
+                    || (context.isAppActive && context.selectedPrivateChatPeer == finished.peerID))
 
             // Insert first so replacing the only row in a DM never
             // transiently deletes its conversation, unread state, or current
@@ -384,16 +505,20 @@ final class ChatLiveVoiceCoordinator {
             // before the sender created its finalized media row. Re-emit once
             // for the adopted stable ID now that the file has arrived.
             if shouldSendAdoptedReadReceipt,
-               context.markReadReceiptSent(replacementID) {
+               !context.hasSentReadReceipt(replacementID) {
                 let receipt = ReadReceipt(
                     originalMessageID: replacementID,
                     readerID: context.myPeerID,
                     readerNickname: context.nickname
                 )
-                context.sendMeshReadReceipt(receipt, to: finished.peerID)
+                if context.routeReadReceipt(receipt, to: finished.peerID) {
+                    context.markReadReceiptSent(replacementID)
+                }
             }
         case .publicMesh:
             context.upsertPublicMeshMessage(replacement)
+        case .group(let groupPeerID):
+            context.upsertPrivateMessage(replacement, in: groupPeerID)
         }
 
         // The complete .m4a replaces the partial live capture.
@@ -401,7 +526,6 @@ final class ChatLiveVoiceCoordinator {
         try? fileManager.removeItem(at: finished.fileURL)
         finishedBursts.removeValue(forKey: entry.key)
 
-        context.notifyUIChanged()
         SecureLogger.debug("PTT: absorbed finalized note for burst \(burstID.hexEncodedString())", category: .session)
         return true
     }
@@ -425,6 +549,7 @@ final class ChatLiveVoiceCoordinator {
         } else {
             fileStore.enforceQuota(reservingBytes: TransportConfig.pttMaxBurstBytes)
         }
+        createdCaptureFileNames.insert(fileURL.lastPathComponent)
         fileManager.createFile(
             atPath: fileURL.path,
             contents: nil,
@@ -436,7 +561,10 @@ final class ChatLiveVoiceCoordinator {
             return nil
         }
 
-        let isPrivate = scope == .directMessage
+        let isPrivate: Bool = switch scope {
+        case .directMessage, .group: true
+        case .publicMesh: false
+        }
         let message = BitchatMessage(
             sender: nickname,
             content: "\(MimeType.Category.audio.messagePrefix)\(fileURL.lastPathComponent)",
@@ -465,29 +593,90 @@ final class ChatLiveVoiceCoordinator {
         switch scope {
         case .directMessage:
             context.handlePrivateMessage(message)
+        case .group(let groupPeerID):
+            context.appendGroupLiveVoiceMessage(message, to: groupPeerID)
         case .publicMesh:
             context.appendPublicMeshMessage(message)
         }
 
         // Live playback only when the user is looking at this conversation
-        // with the app frontmost and live voice enabled.
-        let isViewing = switch scope {
-        case .directMessage: context.selectedPrivateChatPeer == peerID
-        case .publicMesh: context.isViewingPublicMeshTimeline
+        // with the app frontmost, live voice enabled, speaker unmuted, and the
+        // conversation's auto-listen policy allows automatic playback.
+        let isViewing: Bool
+        let policyAllowsAutoPlay: Bool
+        switch scope {
+        case .directMessage:
+            isViewing = context.selectedPrivateChatPeer?.toShort() == peerID.toShort()
+            policyAllowsAutoPlay = PTTSettings.shouldAutoPlayInbound(
+                isPublicMesh: false,
+                chatKey: context.autoListenPolicyKey(for: peerID),
+                isChatMuted: context.isConversationMutedForLiveVoice(peerID),
+                liveEnabled: liveVoiceEnabled(),
+                isSpeakerMuted: PTTSettings.isAutoListenMuted
+            )
+        case .group(let groupPeerID):
+            isViewing = context.selectedPrivateChatPeer == groupPeerID
+            policyAllowsAutoPlay = PTTSettings.shouldAutoPlayInbound(
+                isPublicMesh: false,
+                chatKey: context.autoListenPolicyKey(for: groupPeerID),
+                isChatMuted: context.isConversationMutedForLiveVoice(groupPeerID),
+                liveEnabled: liveVoiceEnabled(),
+                isSpeakerMuted: PTTSettings.isAutoListenMuted
+            )
+        case .publicMesh:
+            isViewing = context.isViewingPublicMeshTimeline
+            policyAllowsAutoPlay = PTTSettings.shouldAutoPlayInbound(
+                isPublicMesh: true,
+                chatKey: nil,
+                isChatMuted: false,
+                liveEnabled: liveVoiceEnabled(),
+                isSpeakerMuted: PTTSettings.isAutoListenMuted
+            )
         }
-        if PTTSettings.liveVoiceEnabled, PTTSettings.isAppActive, isViewing {
+        if policyAllowsAutoPlay, PTTSettings.isAppActive, isViewing {
             assembly.player = PTTBurstPlayer()
+            if assembly.player != nil {
+                WalkieFeedback.incomingBurstStarted()
+            }
         }
 
         SecureLogger.debug("PTT: burst \(burstID.hexEncodedString()) started from \(peerID.id.prefix(8))…", category: .session)
         return assembly
     }
 
-    /// Keeps the composer's floor-courtesy indicator pointing at whoever is
-    /// currently talking live in the public mesh channel.
+    /// Keeps the floor-courtesy and live-talker indicators pointing at whoever
+    /// is currently talking live in the public mesh channel, a DM, or a group.
     private func updatePublicTalkerIndicator() {
-        let talker = assemblies.values.first { $0.scope == .publicMesh }?.nickname
-        context.setActivePublicVoiceTalker(talker)
+        let publicTalker = assemblies.values.first { $0.scope == .publicMesh }?.nickname
+        context.setActivePublicVoiceTalker(publicTalker)
+
+        let selected = context.selectedPrivateChatPeer
+        let matchingDirect = assemblies.values.first { assembly in
+            switch assembly.scope {
+            case .directMessage:
+                return selected != nil && selected?.toShort() == assembly.peerID.toShort()
+            case .group(let groupPeerID):
+                return selected == groupPeerID
+            case .publicMesh:
+                return false
+            }
+        } ?? assemblies.values.first {
+            switch $0.scope {
+            case .directMessage, .group: return true
+            case .publicMesh: return false
+            }
+        }
+
+        let directTalker: LiveVoiceTalker? = matchingDirect.map { assembly in
+            switch assembly.scope {
+            case .group(let groupPeerID):
+                return LiveVoiceTalker(peerID: groupPeerID, nickname: assembly.nickname)
+            case .directMessage, .publicMesh:
+                return LiveVoiceTalker(peerID: assembly.peerID, nickname: assembly.nickname)
+            }
+        }
+        context.setActiveDirectVoiceTalker(directTalker)
+        SystemPTTChannelManager.shared.reportRemoteSpeaker(directTalker?.nickname ?? publicTalker)
     }
 
     private func apply(_ packet: VoiceBurstPacket, payloadByteCount: Int, to assembly: Assembly) {
@@ -599,7 +788,6 @@ final class ChatLiveVoiceCoordinator {
             // Nothing audible ever arrived — drop the empty bubble.
             removeBubble(of: assembly)
             try? fileManager.removeItem(at: assembly.fileURL)
-            context.notifyUIChanged()
             return
         }
 
@@ -636,13 +824,12 @@ final class ChatLiveVoiceCoordinator {
             messageTimestamp: assembly.messageTimestamp,
             expiresAt: Date().addingTimeInterval(TransportConfig.pttFinishedBurstRegistrySeconds)
         )
-        context.notifyUIChanged()
         SecureLogger.debug("PTT: burst \(assembly.burstID.hexEncodedString()) finalized (\(assembly.deliveredFrames) frames)", category: .session)
     }
 
     private func removeBubble(of assembly: Assembly) {
         switch assembly.scope {
-        case .directMessage:
+        case .directMessage, .group:
             context.removePrivateMessage(withID: assembly.messageID)
         case .publicMesh:
             context.removeMessage(withID: assembly.messageID, cleanupFile: false)
@@ -653,20 +840,26 @@ final class ChatLiveVoiceCoordinator {
         // Same row (same ID), content re-pointed at `fileURL`; the delivery
         // status is carried over because the inbound pipeline may have
         // updated it on the shared original.
+        let isPrivate: Bool = switch assembly.scope {
+        case .directMessage, .group: true
+        case .publicMesh: false
+        }
         let message = BitchatMessage(
             id: assembly.messageID,
             sender: assembly.nickname,
             content: "\(MimeType.Category.audio.messagePrefix)\(fileURL.lastPathComponent)",
             timestamp: assembly.messageTimestamp,
             isRelay: false,
-            isPrivate: assembly.scope == .directMessage,
-            recipientNickname: assembly.scope == .directMessage ? context.nickname : nil,
+            isPrivate: isPrivate,
+            recipientNickname: isPrivate ? context.nickname : nil,
             senderPeerID: assembly.peerID,
             deliveryStatus: assembly.message.deliveryStatus
         )
         switch assembly.scope {
         case .directMessage:
             context.upsertPrivateMessage(message, in: assembly.peerID)
+        case .group(let groupPeerID):
+            context.upsertPrivateMessage(message, in: groupPeerID)
         case .publicMesh:
             context.upsertPublicMeshMessage(message)
         }
@@ -706,7 +899,6 @@ final class ChatLiveVoiceCoordinator {
         removeBubble(of: assembly)
         WaveformCache.shared.purge(url: assembly.fileURL)
         try? fileManager.removeItem(at: assembly.fileURL)
-        context.notifyUIChanged()
     }
 
     // MARK: - Timers
@@ -772,7 +964,11 @@ final class ChatLiveVoiceCoordinator {
     /// so live captures can never absorb a note.
     private func makeIncomingURL(burstID: Data, peerID: PeerID, scope: VoiceBurstScope) -> URL? {
         guard let directory = try? fileStore.incomingDirectory(subdirectory: Self.incomingSubdirectory) else { return nil }
-        let scopeTag = scope == .directMessage ? "dm" : "mesh"
+        let scopeTag: String = switch scope {
+        case .directMessage: "dm"
+        case .publicMesh: "mesh"
+        case .group(let groupPeerID): "grp_\(groupPeerID.id.prefix(12))"
+        }
         return directory.appendingPathComponent("\(BLEIncomingFileStore.liveCapturePrefix)\(burstID.hexEncodedString())_\(peerID.id)_\(scopeTag).aac")
     }
 
@@ -784,7 +980,7 @@ final class ChatLiveVoiceCoordinator {
     /// only (ConversationStore never persists; the gossip archive replays
     /// `MessageType.message` packets only), so no row from a previous
     /// process can reference the file.
-    nonisolated private static func sweepStaleLiveCaptures(in fileStore: BLEIncomingFileStore) {
+    nonisolated private static func discoverStaleLiveCaptures(in fileStore: BLEIncomingFileStore) -> [URL] {
         let fileManager = fileStore.fileManager
         guard let directory = try? fileStore.incomingDirectory(subdirectory: Self.incomingSubdirectory),
               let contents = try? fileManager.contentsOfDirectory(
@@ -792,9 +988,25 @@ final class ChatLiveVoiceCoordinator {
                   includingPropertiesForKeys: nil,
                   options: [.skipsHiddenFiles]
               )
-        else { return }
-        for url in contents where url.lastPathComponent.hasPrefix(BLEIncomingFileStore.liveCapturePrefix) && url.pathExtension == "aac" {
+        else { return [] }
+        return contents.filter {
+            $0.lastPathComponent.hasPrefix(BLEIncomingFileStore.liveCapturePrefix) && $0.pathExtension == "aac"
+        }
+    }
+
+    nonisolated private static func removeLiveCaptures(
+        _ urls: [URL],
+        excludingFileNames: Set<String>,
+        in fileStore: BLEIncomingFileStore
+    ) {
+        let fileManager = fileStore.fileManager
+        for url in urls where !excludingFileNames.contains(url.lastPathComponent) {
             try? fileManager.removeItem(at: url)
         }
+    }
+
+    nonisolated private static func sweepStaleLiveCaptures(in fileStore: BLEIncomingFileStore) {
+        let candidates = discoverStaleLiveCaptures(in: fileStore)
+        removeLiveCaptures(candidates, excludingFileNames: [], in: fileStore)
     }
 }

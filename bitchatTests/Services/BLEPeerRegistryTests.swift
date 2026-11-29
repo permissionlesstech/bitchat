@@ -149,9 +149,7 @@ struct BLEPeerRegistryTests {
         )
 
         #expect(registry.capabilities(for: oldPeer).isEmpty)
-        #expect(!registry.capabilitiesWereExplicitlyAdvertised(for: oldPeer))
         #expect(registry.capabilities(for: modernPeer).isEmpty)
-        #expect(registry.capabilitiesWereExplicitlyAdvertised(for: modernPeer))
     }
 
     @Test("upsertVerifiedAnnounce ignores older announce timestamp to prevent nickname rollback")

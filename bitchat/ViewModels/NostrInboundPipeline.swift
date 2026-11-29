@@ -22,27 +22,23 @@ protocol NostrInboundPipelineContext: AnyObject {
     func displayNameForNostrPubkey(_ pubkeyHex: String) -> String
 
     // MARK: Favorites bridge
-    /// All favorite relationships, used to bridge a Nostr pubkey back to a
-    /// Noise key on the inbound DM path.
-    func allFavoriteRelationships() -> [FavoritesPersistenceService.FavoriteRelationship]
     /// Fast reverse lookup from a Nostr pubkey (hex or npub) to a favorite's
-    /// Noise static key; defaults to scanning `allFavoriteRelationships()`.
+    /// Noise static key.
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data?
 
     // MARK: Presence & key mapping
     func setGeoNickname(_ nickname: String, forPubkey pubkeyHex: String)
     /// Records the Nostr pubkey behind a (possibly virtual) peer ID.
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID)
+    /// Binds a GeoDM conversation key to the geohash whose derived identity owns it.
+    func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID)
     /// `seenAt` is the event's own timestamp, so replayed history doesn't
     /// count its authors as present. Returns whether the activity counted.
     @discardableResult
     func recordGeoParticipant(pubkeyHex: String, seenAt: Date) -> Bool
 
     // MARK: Inbound public messages
-    /// `powBits` is the validated NIP-13 difficulty of the source event
-    /// (`NostrPoW.validatedDifficulty`); it relaxes the per-sender rate limit
-    /// downstream.
-    func handlePublicMessage(_ message: BitchatMessage, powBits: Int)
+    func handlePublicMessage(_ message: BitchatMessage)
     func checkForMentions(_ message: BitchatMessage)
     func sendHapticFeedback(for message: BitchatMessage)
     func parseMentions(from content: String) -> [String]
@@ -55,40 +51,43 @@ protocol NostrInboundPipelineContext: AnyObject {
         id: NostrIdentity,
         messageTimestamp: Date
     )
+    func handlePrivateMessage(
+        _ payload: NoisePayload,
+        senderPubkey: String,
+        convKey: PeerID,
+        id: NostrIdentity,
+        messageTimestamp: Date,
+        isGeohashDM: Bool
+    )
     func handleDelivered(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID)
     func handleReadReceipt(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID)
+    func handleNostrGroupInvite(_ payload: Data, from senderPeerID: PeerID)
+    func handleNostrGroupKeyUpdate(_ payload: Data, from senderPeerID: PeerID)
+    func handleNostrGroupMessage(_ payload: Data, timestamp: Date)
 }
 
 extension NostrInboundPipelineContext {
-    func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? {
-        let favorites = allFavoriteRelationships()
-        var npubToMatch = nostrPubkey
-
-        if !nostrPubkey.hasPrefix("npub") {
-            if let pubkeyData = Data(hexString: nostrPubkey),
-               let encoded = try? Bech32.encode(hrp: "npub", data: pubkeyData) {
-                npubToMatch = encoded
-            } else {
-                SecureLogger.warning(
-                    "⚠️ Invalid hex public key format or encoding failed: \(nostrPubkey.prefix(16))...",
-                    category: .session
-                )
-            }
-        }
-
-        for relationship in favorites {
-            if let storedNostrKey = relationship.peerNostrPublicKey {
-                if storedNostrKey == npubToMatch {
-                    return relationship.peerNoisePublicKey
-                }
-                if !storedNostrKey.hasPrefix("npub") && storedNostrKey == nostrPubkey {
-                    SecureLogger.debug("✅ Found Noise key for Nostr sender (hex match)", category: .session)
-                    return relationship.peerNoisePublicKey
-                }
-            }
-        }
-        return nil
+    func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) {}
+    func handlePrivateMessage(
+        _ payload: NoisePayload,
+        senderPubkey: String,
+        convKey: PeerID,
+        id: NostrIdentity,
+        messageTimestamp: Date,
+        isGeohashDM _: Bool
+    ) {
+        handlePrivateMessage(
+            payload,
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            id: id,
+            messageTimestamp: messageTimestamp
+        )
     }
+
+    func handleNostrGroupInvite(_ payload: Data, from senderPeerID: PeerID) {}
+    func handleNostrGroupKeyUpdate(_ payload: Data, from senderPeerID: PeerID) {}
+    func handleNostrGroupMessage(_ payload: Data, timestamp: Date) {}
 }
 
 extension ChatViewModel: NostrInboundPipelineContext {
@@ -98,10 +97,6 @@ extension ChatViewModel: NostrInboundPipelineContext {
 
     func hasProcessedNostrEvent(_ eventID: String) -> Bool {
         deduplicationService.hasProcessedNostrEvent(eventID)
-    }
-
-    func allFavoriteRelationships() -> [FavoritesPersistenceService.FavoriteRelationship] {
-        Array(FavoritesPersistenceService.shared.favorites.values)
     }
 
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? {
@@ -125,6 +120,18 @@ extension ChatViewModel: NostrInboundPipelineContext {
     @discardableResult
     func recordGeoParticipant(pubkeyHex: String, seenAt: Date) -> Bool {
         participantTracker.recordParticipant(pubkeyHex: pubkeyHex, seenAt: seenAt)
+    }
+
+    func handleNostrGroupInvite(_ payload: Data, from senderPeerID: PeerID) {
+        groupCoordinator.handleGroupInvitePayload(from: senderPeerID, payload: payload)
+    }
+
+    func handleNostrGroupKeyUpdate(_ payload: Data, from senderPeerID: PeerID) {
+        groupCoordinator.handleGroupKeyUpdatePayload(from: senderPeerID, payload: payload)
+    }
+
+    func handleNostrGroupMessage(_ payload: Data, timestamp: Date) {
+        groupCoordinator.handleGroupMessagePayload(payload, timestamp: timestamp)
     }
 }
 
@@ -170,7 +177,7 @@ final class NostrInboundPipeline {
     /// replayed history doesn't make its authors look present; live events
     /// count when they arrive, which keeps senders with skewed clocks visible.
     @MainActor
-    func subscribeNostrEvent(_ event: NostrEvent, isHistoryReplay: Bool = false) {
+    func handleNostrEvent(_ event: NostrEvent, isHistoryReplay: Bool = false) {
         guard let context else { return }
         // Cheap rejects (kind, dedup lookup) — duplicates dominate real
         // traffic. The signature was already verified (exactly once, off the
@@ -181,103 +188,19 @@ final class NostrInboundPipeline {
         else {
             return
         }
-
         context.recordProcessedEphemeralNostrEvent(event.id)
-
-        if let gh = context.currentGeohash,
-           let myGeoIdentity = try? context.deriveNostrIdentity(forGeohash: gh),
-           myGeoIdentity.publicKeyHex.lowercased() == event.pubkey.lowercased() {
-            let eventTime = Date(timeIntervalSince1970: TimeInterval(event.created_at))
-            if Date().timeIntervalSince(eventTime) < 15 {
-                return
-            }
-        }
-
-        if let nickTag = event.tags.first(where: { $0.first == "n" }), nickTag.count >= 2 {
-            let nick = nickTag[1].trimmed
-            context.setGeoNickname(nick, forPubkey: event.pubkey)
-        }
-
-        context.registerNostrKeyMapping(event.pubkey, for: PeerID(nostr_: event.pubkey))
-        context.registerNostrKeyMapping(event.pubkey, for: PeerID(nostr: event.pubkey))
-        let countsAsPresence = context.recordGeoParticipant(
-            pubkeyHex: event.pubkey,
-            seenAt: isHistoryReplay ? Date(timeIntervalSince1970: TimeInterval(event.created_at)) : Date()
-        )
-
-        if event.kind == NostrProtocol.EventKind.geohashPresence.rawValue {
-            return
-        }
-
-        // Teleport markers describe people present now and are pruned only
-        // when the roster changes, so a tag on history too old to count must
-        // not mark its absent author: the marker could still be there when
-        // they came back. A teleported sender tags every message, so their
-        // recent ones still mark them.
-        if countsAsPresence, GeoPresenceTracker.hasTeleportTag(event) {
-            let key = event.pubkey.lowercased()
-            let isSelf: Bool = {
-                if let gh = context.currentGeohash,
-                   let myIdentity = try? context.deriveNostrIdentity(forGeohash: gh) {
-                    return myIdentity.publicKeyHex.lowercased() == key
-                }
-                return false
-            }()
-            if !isSelf {
-                presence.scheduleMarkPeerTeleported(key, logged: false)
-            }
-        }
-
-        let senderName = context.displayNameForNostrPubkey(event.pubkey)
-        let content = event.content.trimmed
-        let rawTs = Date(timeIntervalSince1970: TimeInterval(event.created_at))
-        let timestamp = min(rawTs, Date())
-        let mentions = context.parseMentions(from: content)
-        let powBits = NostrPoW.validatedDifficulty(idHex: event.id, tags: event.tags)
-        let message = BitchatMessage(
-            id: event.id,
-            sender: senderName,
-            content: content,
-            timestamp: timestamp,
-            isRelay: false,
-            senderPeerID: PeerID(nostr: event.pubkey),
-            mentions: mentions.isEmpty ? nil : mentions
-        )
-
-        let isBlocked = context.isNostrBlocked(pubkeyHexLowercased: event.pubkey.lowercased())
-        context.handlePublicMessage(message, powBits: powBits)
-        if !isBlocked {
-            context.checkForMentions(message)
-            context.sendHapticFeedback(for: message)
-        }
-    }
-
-    /// See `subscribeNostrEvent(_:isHistoryReplay:)` for `isHistoryReplay`.
-    @MainActor
-    func handleNostrEvent(_ event: NostrEvent, isHistoryReplay: Bool = false) {
-        guard let context else { return }
-        // Cheap rejects (kind, dedup lookup) — the signature was already
-        // verified (exactly once, off the main actor) by NostrRelayManager.
-        guard (event.kind == NostrProtocol.EventKind.ephemeralEvent.rawValue
-            || event.kind == NostrProtocol.EventKind.geohashPresence.rawValue)
-        else {
-            return
-        }
-        if context.hasProcessedNostrEvent(event.id) { return }
-        context.recordProcessedEphemeralNostrEvent(event.id)
-
-        let powBits = NostrPoW.validatedDifficulty(idHex: event.id, tags: event.tags)
 
         // Sampled: fires for every geo event and floods dev logs in busy geohashes.
         geoEventLogCount += 1
         if geoEventLogCount == 1 || geoEventLogCount.isMultiple(of: TransportConfig.nostrInboundEventLogInterval) {
             SecureLogger.debug(
-                "GeoTeleport: recv #\(geoEventLogCount) pub=\(event.pubkey.prefix(8))… pow=\(powBits) tagCount=\(event.tags.count)",
+                "GeoTeleport: recv #\(geoEventLogCount) pub=\(event.pubkey.prefix(8))… tagCount=\(event.tags.count)",
                 category: .session
             )
         }
 
-        if context.isNostrBlocked(pubkeyHexLowercased: event.pubkey) {
+        let lowercasedPubkey = event.pubkey.lowercased()
+        if context.isNostrBlocked(pubkeyHexLowercased: lowercasedPubkey) {
             return
         }
 
@@ -286,7 +209,7 @@ final class NostrInboundPipeline {
         let isSelf: Bool = {
             if let gh = context.currentGeohash,
                let my = try? context.deriveNostrIdentity(forGeohash: gh) {
-                return my.publicKeyHex.lowercased() == event.pubkey.lowercased()
+                return my.publicKeyHex.lowercased() == lowercasedPubkey
             }
             return false
         }()
@@ -308,9 +231,11 @@ final class NostrInboundPipeline {
         context.registerNostrKeyMapping(event.pubkey, for: PeerID(nostr: event.pubkey))
         let countsAsPresence = context.recordGeoParticipant(pubkeyHex: event.pubkey, seenAt: seenAt)
 
-        // Only activity that counts marks teleport; see subscribeNostrEvent.
+        // Teleport markers describe people present now and are pruned only
+        // when the roster changes, so a tag on history too old to count must
+        // not mark its absent author.
         if hasTeleportTag, !isSelf, countsAsPresence {
-            presence.scheduleMarkPeerTeleported(event.pubkey.lowercased(), logged: true)
+            presence.scheduleMarkPeerTeleported(lowercasedPubkey, logged: true)
         }
 
         if event.kind == NostrProtocol.EventKind.geohashPresence.rawValue {
@@ -320,41 +245,34 @@ final class NostrInboundPipeline {
         let senderName = context.displayNameForNostrPubkey(event.pubkey)
         let content = event.content
 
-        if let teleTag = event.tags.first(where: { $0.first == "t" }),
-           teleTag.count >= 2,
-           teleTag[1] == "teleport",
-           content.trimmed.isEmpty {
+        if hasTeleportTag, content.trimmed.isEmpty {
             return
         }
 
-        let rawTs = Date(timeIntervalSince1970: TimeInterval(event.created_at))
         let mentions = context.parseMentions(from: content)
         let message = BitchatMessage(
             id: event.id,
             sender: senderName,
             content: content,
-            timestamp: min(rawTs, Date()),
+            timestamp: min(eventTime, Date()),
             isRelay: false,
             senderPeerID: PeerID(nostr: event.pubkey),
             mentions: mentions.isEmpty ? nil : mentions
         )
 
-        context.handlePublicMessage(message, powBits: powBits)
+        context.handlePublicMessage(message)
         context.checkForMentions(message)
         context.sendHapticFeedback(for: message)
     }
 
     @MainActor
-    func subscribeGiftWrap(
+    func handleGiftWrap(
         _ giftWrap: NostrEvent,
         id: NostrIdentity,
+        geohash: String? = nil,
         outerSignatureAlreadyVerified: Bool = false
     ) {
         guard let context else { return }
-        // Cheap dedup pre-check only; processGeohashGiftWrap does the
-        // authoritative main-actor check-and-record before the off-main
-        // NIP-17 unwrap. The outer signature was already verified (exactly
-        // once, off the main actor) by NostrRelayManager when sourced from a relay.
         guard !context.hasProcessedNostrEvent(giftWrap.id) else { return }
 
         // Capture the wipe generation at spawn, alongside the per-geohash
@@ -362,133 +280,15 @@ final class NostrInboundPipeline {
         // wipe between spawn and delivery bumps the generation, and the task
         // drops its result instead of delivering plaintext post-wipe.
         let wipeGeneration = self.wipeGeneration
+        let resolvedGeohash = geohash ?? context.currentGeohash
         Task.detached(priority: .userInitiated) { [weak self] in
-            await self?.processGeohashGiftWrap(
+            await self?.processGiftWrap(
                 giftWrap,
-                id: id,
-                verbose: false,
-                wipeGeneration: wipeGeneration,
+                geohashIdentity: id,
+                geohash: resolvedGeohash,
+                initialWipeGeneration: wipeGeneration,
                 outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
             )
-        }
-    }
-
-    @MainActor
-    func handleGiftWrap(
-        _ giftWrap: NostrEvent,
-        id: NostrIdentity,
-        outerSignatureAlreadyVerified: Bool = false
-    ) {
-        guard let context else { return }
-        // Cheap dedup pre-check only; see subscribeGiftWrap.
-        if context.hasProcessedNostrEvent(giftWrap.id) {
-            return
-        }
-
-        // Spawn-time wipe-generation capture; see subscribeGiftWrap.
-        let wipeGeneration = self.wipeGeneration
-        Task.detached(priority: .userInitiated) { [weak self] in
-            await self?.processGeohashGiftWrap(
-                giftWrap,
-                id: id,
-                verbose: true,
-                wipeGeneration: wipeGeneration,
-                outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
-            )
-        }
-    }
-
-    /// Geohash-DM gift wrap ingest. The NIP-17 unwrap (two ECDH+ChaCha
-    /// layers) and BitChat packet decode run off the main actor; results hop
-    /// back for state updates. `verbose` keeps `handleGiftWrap`'s decrypt
-    /// logging without adding it to the sampling path.
-    ///
-    /// `wipeGeneration` is this pipeline's generation captured at spawn (the
-    /// moment the pre-wipe `id` was captured); a mismatch at either main-actor
-    /// hop means a panic wipe happened in between, so the task bails without
-    /// decrypting (first hop) or without delivering the plaintext (second
-    /// hop) — the captured identity and any decrypted material are simply
-    /// dropped with the task.
-    private func processGeohashGiftWrap(
-        _ giftWrap: NostrEvent,
-        id: NostrIdentity,
-        verbose: Bool,
-        wipeGeneration: UInt64,
-        outerSignatureAlreadyVerified: Bool
-    ) async {
-        guard let context else { return }
-        // Authoritative check-and-record, atomic on the main actor so two
-        // concurrent detached tasks can't both process the same event.
-        let alreadyProcessed: Bool = await MainActor.run {
-            guard self.wipeGeneration == wipeGeneration else { return true }
-            if context.hasProcessedNostrEvent(giftWrap.id) { return true }
-            context.recordProcessedNostrEvent(giftWrap.id)
-            return false
-        }
-        if alreadyProcessed { return }
-
-        guard let (content, senderPubkey, rumorTs) = try? NostrProtocol.decryptPrivateMessage(
-            giftWrap: giftWrap,
-            recipientIdentity: id,
-            outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
-        ) else {
-            if verbose {
-                SecureLogger.warning("GeoDM: failed decrypt giftWrap id=\(giftWrap.id.prefix(8))…", category: .session)
-            }
-            return
-        }
-
-        guard Self.isPlausibleRumorTimestamp(rumorTs) else {
-            if verbose {
-                SecureLogger.warning("GeoDM: dropping gift-wrap with implausible rumor timestamp id=\(giftWrap.id.prefix(8))…", category: .session)
-            }
-            return
-        }
-
-        if verbose {
-            SecureLogger.debug(
-                "GeoDM: decrypted gift-wrap id=\(giftWrap.id.prefix(16))... from=\(senderPubkey.prefix(8))...",
-                category: .session
-            )
-        }
-
-        guard let packet = Self.decodeEmbeddedBitChatPacket(from: content),
-              packet.type == MessageType.noiseEncrypted.rawValue,
-              let payload = NoisePayload.decode(packet.payload)
-        else {
-            return
-        }
-
-        await MainActor.run {
-            // A panic wipe during the off-main decrypt must not let the
-            // pre-wipe plaintext reach post-wipe state; drop it here, atomic
-            // with the wipe on the main actor.
-            guard self.wipeGeneration == wipeGeneration else { return }
-
-            let convKey = PeerID(nostr_: senderPubkey)
-            context.registerNostrKeyMapping(senderPubkey, for: convKey)
-
-            switch payload.type {
-            case .privateMessage:
-                let messageTimestamp = Date(timeIntervalSince1970: TimeInterval(rumorTs))
-                context.handlePrivateMessage(
-                    payload,
-                    senderPubkey: senderPubkey,
-                    convKey: convKey,
-                    id: id,
-                    messageTimestamp: messageTimestamp
-                )
-            case .delivered:
-                context.handleDelivered(payload, senderPubkey: senderPubkey, convKey: convKey)
-            case .readReceipt:
-                context.handleReadReceipt(payload, senderPubkey: senderPubkey, convKey: convKey)
-            // Group state travels only over mesh Noise sessions in v1; anything
-            // claiming to be group traffic over Nostr is ignored.
-            // Live voice is mesh-only: latency and relay cost make it
-            // meaningless over Nostr.
-            case .verifyChallenge, .verifyResponse, .groupInvite, .groupKeyUpdate, .vouch, .voiceFrame, .privateFile, .authenticatedPeerState:
-                break
-            }
         }
     }
 
@@ -497,10 +297,6 @@ final class NostrInboundPipeline {
         guard let context else { return }
         // Cheap dedup pre-check only; processNostrMessage does the
         // authoritative check-and-record before the off-main NIP-17 unwrap.
-        // The outer signature was already verified (exactly once, off the
-        // main actor) by NostrRelayManager, and only verified events are
-        // recorded, so a forged-signature copy can never poison the dedup
-        // set and suppress the genuine event.
         if context.hasProcessedNostrEvent(giftWrap.id) { return }
 
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -515,81 +311,144 @@ final class NostrInboundPipeline {
         _ giftWrap: NostrEvent,
         outerSignatureAlreadyVerified: Bool = false
     ) async {
+        await processGiftWrap(
+            giftWrap,
+            geohashIdentity: nil,
+            geohash: nil,
+            initialWipeGeneration: nil,
+            outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
+        )
+    }
+
+    /// Unified NIP-17 gift-wrap ingest for both geohash DMs (`geohashIdentity != nil`)
+    /// and account DMs (`geohashIdentity == nil`). Decryption and BitChat packet
+    /// decoding run off the main actor; dedup check-and-record and delivery run
+    /// atomically on `@MainActor` guarded by `wipeGeneration`.
+    private func processGiftWrap(
+        _ giftWrap: NostrEvent,
+        geohashIdentity: NostrIdentity?,
+        geohash: String?,
+        initialWipeGeneration: UInt64?,
+        outerSignatureAlreadyVerified: Bool
+    ) async {
         guard let context else { return }
+        let isGeohashDM = geohashIdentity != nil
+
         // Single pre-decrypt main-actor hop: atomically check-and-record dedup
-        // AND snapshot `(currentIdentity, wipeGeneration)` so the generation
-        // vouches for exactly this identity.
+        // AND resolve `(recipientIdentity, wipeGeneration)` so the generation
+        // vouches for exactly the identity used to decrypt.
         let preDecrypt: (identity: NostrIdentity, wipeGeneration: UInt64)? = await MainActor.run {
+            if let expectedGen = initialWipeGeneration, self.wipeGeneration != expectedGen {
+                return nil
+            }
             if context.hasProcessedNostrEvent(giftWrap.id) { return nil }
             context.recordProcessedNostrEvent(giftWrap.id)
-            guard let identity = context.currentNostrIdentity() else { return nil }
-            return (identity, self.wipeGeneration)
+            guard let identity = geohashIdentity ?? context.currentNostrIdentity() else { return nil }
+            return (identity, initialWipeGeneration ?? self.wipeGeneration)
         }
-        guard let (currentIdentity, wipeGeneration) = preDecrypt else { return }
+        guard let (recipientIdentity, wipeGeneration) = preDecrypt else { return }
 
+        let content: String
+        let senderPubkey: String
+        let rumorTimestamp: Int
         do {
-            let (content, senderPubkey, rumorTimestamp) = try NostrProtocol.decryptPrivateMessage(
+            (content, senderPubkey, rumorTimestamp) = try NostrProtocol.decryptPrivateMessage(
                 giftWrap: giftWrap,
-                recipientIdentity: currentIdentity,
+                recipientIdentity: recipientIdentity,
                 outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
             )
-
-            guard Self.isPlausibleRumorTimestamp(rumorTimestamp) else {
-                SecureLogger.warning("Dropping Nostr DM with implausible rumor timestamp id=\(giftWrap.id.prefix(8))…", category: .session)
-                return
+        } catch {
+            if isGeohashDM {
+                SecureLogger.warning("GeoDM: failed decrypt giftWrap id=\(giftWrap.id.prefix(8))…", category: .session)
+            } else {
+                SecureLogger.error("Failed to decrypt Nostr message: \(error)", category: .session)
             }
+            return
+        }
 
-            if content.hasPrefix("verify:") {
-                return
-            }
+        guard Self.isPlausibleRumorTimestamp(rumorTimestamp) else {
+            let label = isGeohashDM ? "GeoDM: dropping gift-wrap" : "Dropping Nostr DM"
+            SecureLogger.warning("\(label) with implausible rumor timestamp id=\(giftWrap.id.prefix(8))…", category: .session)
+            return
+        }
 
+        if isGeohashDM {
+            SecureLogger.debug(
+                "GeoDM: decrypted gift-wrap id=\(giftWrap.id.prefix(16))... from=\(senderPubkey.prefix(8))...",
+                category: .session
+            )
+        } else {
+            if content.hasPrefix("verify:") { return }
             guard content.hasPrefix("bitchat1:") else {
                 SecureLogger.debug("Ignoring non-embedded Nostr DM content", category: .session)
                 return
             }
+        }
 
-            guard let packet = Self.decodeEmbeddedBitChatPacket(from: content) else {
+        guard let packet = Self.decodeEmbeddedBitChatPacket(from: content) else {
+            if !isGeohashDM {
                 SecureLogger.error("Failed to decode embedded BitChat packet from Nostr DM", category: .session)
-                return
             }
+            return
+        }
 
-            guard packet.type == MessageType.noiseEncrypted.rawValue,
-                  let payload = NoisePayload.decode(packet.payload) else {
-                return
-            }
+        let messageTimestamp = Date(timeIntervalSince1970: TimeInterval(rumorTimestamp))
 
-            let messageTimestamp = Date(timeIntervalSince1970: TimeInterval(rumorTimestamp))
+        if !isGeohashDM, packet.type == MessageType.groupMessage.rawValue {
+            let groupPayload = packet.payload
             await MainActor.run {
-                // Drop pre-wipe plaintext if a panic wipe landed
-                // during the off-main decrypt (see above).
                 guard self.wipeGeneration == wipeGeneration else { return }
-                let actualSenderNoiseKey = self.findNoiseKey(for: senderPubkey)
-                let targetPeerID = PeerID(str: actualSenderNoiseKey?.hexEncodedString()) ?? PeerID(nostr_: senderPubkey)
-                context.registerNostrKeyMapping(senderPubkey, for: targetPeerID)
-
-                switch payload.type {
-                case .privateMessage:
-                    context.handlePrivateMessage(
-                        payload,
-                        senderPubkey: senderPubkey,
-                        convKey: targetPeerID,
-                        id: currentIdentity,
-                        messageTimestamp: messageTimestamp
-                    )
-                case .delivered:
-                    context.handleDelivered(payload, senderPubkey: senderPubkey, convKey: targetPeerID)
-                case .readReceipt:
-                    context.handleReadReceipt(payload, senderPubkey: senderPubkey, convKey: targetPeerID)
-                // Group state travels only over mesh Noise sessions
-                // in v1; group traffic over Nostr is ignored.
-                // Live voice is mesh-only: latency and relay cost make it
-                // meaningless over Nostr.
-                case .verifyChallenge, .verifyResponse, .groupInvite, .groupKeyUpdate, .vouch, .voiceFrame, .privateFile, .authenticatedPeerState:
-                    break
-                }
+                context.handleNostrGroupMessage(groupPayload, timestamp: messageTimestamp)
             }
-        } catch {
-            SecureLogger.error("Failed to decrypt Nostr message: \(error)", category: .session)
+            return
+        }
+
+        guard packet.type == MessageType.noiseEncrypted.rawValue,
+              let payload = NoisePayload.decode(packet.payload) else {
+            return
+        }
+
+        await MainActor.run {
+            // Drop pre-wipe plaintext if a panic wipe landed during the off-main decrypt.
+            guard self.wipeGeneration == wipeGeneration else { return }
+
+            let convKey: PeerID
+            if isGeohashDM {
+                convKey = PeerID(nostr_: senderPubkey)
+                if let geohash {
+                    context.registerGeoDMGeohash(geohash, for: convKey)
+                }
+            } else {
+                let actualSenderNoiseKey = self.findNoiseKey(for: senderPubkey)
+                convKey = PeerID(str: actualSenderNoiseKey?.hexEncodedString()) ?? PeerID(nostr_: senderPubkey)
+            }
+            context.registerNostrKeyMapping(senderPubkey, for: convKey)
+
+            switch payload.type {
+            case .privateMessage:
+                context.handlePrivateMessage(
+                    payload,
+                    senderPubkey: senderPubkey,
+                    convKey: convKey,
+                    id: recipientIdentity,
+                    messageTimestamp: messageTimestamp,
+                    isGeohashDM: isGeohashDM
+                )
+            case .delivered:
+                context.handleDelivered(payload, senderPubkey: senderPubkey, convKey: convKey)
+            case .readReceipt:
+                context.handleReadReceipt(payload, senderPubkey: senderPubkey, convKey: convKey)
+            case .groupInvite:
+                if !isGeohashDM {
+                    context.handleNostrGroupInvite(payload.data, from: convKey)
+                }
+            case .groupKeyUpdate:
+                if !isGeohashDM {
+                    context.handleNostrGroupKeyUpdate(payload.data, from: convKey)
+                }
+            case .verifyChallenge, .verifyResponse, .vouch, .voiceFrame, .privateFile, .authenticatedPeerState:
+                break
+            }
         }
     }
 

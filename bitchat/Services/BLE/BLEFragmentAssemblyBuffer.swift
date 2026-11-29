@@ -13,12 +13,34 @@ struct BLEFragmentHeader: Equatable {
     let originalType: UInt8
     let fragmentData: Data
     let isBroadcastFragment: Bool
+    let isRSR: Bool
+    let rsrResponder: PeerID?
 
     var idLogString: String {
         String(format: "%016llx", key.id)
     }
 
-    init?(packet: BitchatPacket) {
+    init(
+        key: BLEFragmentKey,
+        index: Int,
+        total: Int,
+        originalType: UInt8,
+        fragmentData: Data,
+        isBroadcastFragment: Bool,
+        isRSR: Bool = false,
+        rsrResponder: PeerID? = nil
+    ) {
+        self.key = key
+        self.index = index
+        self.total = total
+        self.originalType = originalType
+        self.fragmentData = fragmentData
+        self.isBroadcastFragment = isBroadcastFragment
+        self.isRSR = isRSR
+        self.rsrResponder = isRSR ? rsrResponder : nil
+    }
+
+    init?(packet: BitchatPacket, rsrResponder: PeerID? = nil) {
         // Minimum header: 8 bytes ID + 2 index + 2 total + 1 type.
         guard packet.payload.count >= 13 else { return nil }
 
@@ -50,6 +72,8 @@ struct BLEFragmentHeader: Equatable {
         self.originalType = packet.payload[12]
         self.fragmentData = Data(packet.payload.suffix(from: 13))
         self.isBroadcastFragment = isBroadcastFragment
+        self.isRSR = packet.isRSR
+        self.rsrResponder = packet.isRSR ? rsrResponder : nil
     }
 }
 
@@ -58,15 +82,19 @@ struct BLEFragmentAssemblyBuffer {
         case stored(header: BLEFragmentHeader, started: Bool)
         case complete(header: BLEFragmentHeader, reassembledData: Data, started: Bool)
         case oversized(header: BLEFragmentHeader, projectedSize: Int, limit: Int, started: Bool)
+        case mismatched(header: BLEFragmentHeader, expectedTotal: Int, expectedOriginalType: UInt8)
     }
 
     private struct Metadata {
         let total: Int
+        let originalType: UInt8
         let timestamp: Date
         let isBroadcast: Bool
         var lastFragmentAt: Date
         var lastResyncRequestAt: Date?
         var totalBytes: Int = 0
+        var hasRSRFragment: Bool = false
+        var rsrResponder: PeerID? = nil
     }
 
     private var fragmentsByKey: [BLEFragmentKey: [Int: Data]] = [:]
@@ -101,10 +129,30 @@ struct BLEFragmentAssemblyBuffer {
         maxInFlightAssemblies: Int,
         now: Date = Date()
     ) -> AppendResult {
-        let started = startAssemblyIfNeeded(for: header, maxInFlightAssemblies: maxInFlightAssemblies, now: now)
+        if let existingMetadata = metadataByKey[header.key] {
+            guard header.total == existingMetadata.total,
+                  header.originalType == existingMetadata.originalType,
+                  header.isBroadcastFragment == existingMetadata.isBroadcast,
+                  header.index >= 0,
+                  header.index < existingMetadata.total else {
+                // Reject conflicting header metadata without evicting the
+                // in-flight assembly so a spoofed fragment cannot force early
+                // completion or downgrade the assembly size limit.
+                return .mismatched(
+                    header: header,
+                    expectedTotal: existingMetadata.total,
+                    expectedOriginalType: existingMetadata.originalType
+                )
+            }
+        }
 
-        let currentSize = metadataByKey[header.key]?.totalBytes ?? 0
-        let limit = Self.assemblyLimit(for: header.originalType)
+        let started = startAssemblyIfNeeded(for: header, maxInFlightAssemblies: maxInFlightAssemblies, now: now)
+        guard let metadata = metadataByKey[header.key] else {
+            return .stored(header: header, started: started)
+        }
+
+        let currentSize = metadata.totalBytes
+        let limit = Self.assemblyLimit(for: metadata.originalType)
         // A re-delivered index replaces what it held rather than adding to
         // it: fragments bypass dedup and sync re-serves held indexes, so a
         // duplicate near the cap must not tip a valid assembly over it.
@@ -127,24 +175,43 @@ struct BLEFragmentAssemblyBuffer {
         if isNewIndex {
             metadataByKey[header.key]?.lastFragmentAt = now
         }
+        if header.isRSR {
+            metadataByKey[header.key]?.hasRSRFragment = true
+            if let responder = header.rsrResponder {
+                metadataByKey[header.key]?.rsrResponder = responder
+            }
+        }
 
         guard let fragments = fragmentsByKey[header.key],
-              fragments.count == header.total else {
+              let updatedMetadata = metadataByKey[header.key],
+              fragments.count == updatedMetadata.total else {
             return .stored(header: header, started: started)
         }
 
         var reassembled = Data()
         reassembled.reserveCapacity(projectedSize)
-        for index in 0..<header.total {
-            if let fragment = fragments[index] {
-                reassembled.append(fragment)
+        for index in 0..<updatedMetadata.total {
+            guard let fragment = fragments[index] else {
+                return .stored(header: header, started: started)
             }
+            reassembled.append(fragment)
         }
 
         fragmentsByKey.removeValue(forKey: header.key)
         metadataByKey.removeValue(forKey: header.key)
 
-        return .complete(header: header, reassembledData: reassembled, started: started)
+        let completedHeader = BLEFragmentHeader(
+            key: header.key,
+            index: header.index,
+            total: header.total,
+            originalType: header.originalType,
+            fragmentData: header.fragmentData,
+            isBroadcastFragment: header.isBroadcastFragment,
+            isRSR: updatedMetadata.hasRSRFragment || header.isRSR,
+            rsrResponder: header.rsrResponder ?? updatedMetadata.rsrResponder
+        )
+
+        return .complete(header: completedHeader, reassembledData: reassembled, started: started)
     }
 
     private mutating func startAssemblyIfNeeded(
@@ -163,9 +230,12 @@ struct BLEFragmentAssemblyBuffer {
         fragmentsByKey[header.key] = [:]
         metadataByKey[header.key] = Metadata(
             total: header.total,
+            originalType: header.originalType,
             timestamp: now,
             isBroadcast: header.isBroadcastFragment,
-            lastFragmentAt: now
+            lastFragmentAt: now,
+            hasRSRFragment: header.isRSR,
+            rsrResponder: header.rsrResponder
         )
         return true
     }
