@@ -944,6 +944,41 @@ struct CashuWalletTests {
         #expect(splitStore.spendableBalance(unit: "sat") == 21)
     }
 
+    @Test @MainActor func offlineClaimRollsBackAndThrowsWhenPersistenceFails() async throws {
+        let mint = try MockCashuMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-offline-unwritable-\(UUID().uuidString)")
+        let blockedFileURL = tempDir.appendingPathComponent("wallet.sealed")
+        try FileManager.default.createDirectory(at: blockedFileURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: blockedFileURL,
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+
+        let incoming = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 16)]
+        )
+        let encoded = try CashuProtocol.encodeV4Token(incoming)
+
+        await #expect(throws: CashuWalletError.storageUnavailable) {
+            _ = try await store.claimToken(encoded, attemptOnlineSwap: false)
+        }
+        #expect(store.pendingClaimBalancesByUnit["sat"] == nil)
+        #expect(store.proofs.isEmpty)
+        #expect(store.transactions.isEmpty)
+        #expect(!store.isTokenClaimed(encoded))
+    }
+
     @Test func onionMintURLAllowedOnlyWhenTorEnabled() {
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: true) != nil)
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: false) == nil)

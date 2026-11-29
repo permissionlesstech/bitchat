@@ -482,6 +482,8 @@ final class CashuWalletStore: ObservableObject {
 
             if !handledEntry {
                 guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+                let savedProofs = proofs
+                let savedTransactions = transactions
                 let pendingEntries = newProofs.map {
                     StoredCashuProof(
                         mintURL: token.mintURL,
@@ -508,7 +510,11 @@ final class CashuWalletStore: ObservableObject {
                         state: .pendingOffline
                     )
                 )
-                persistToDisk()
+                guard persistToDisk() else {
+                    proofs = savedProofs
+                    transactions = savedTransactions
+                    throw CashuWalletError.storageUnavailable
+                }
             }
         }
 

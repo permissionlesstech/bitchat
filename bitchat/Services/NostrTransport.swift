@@ -85,6 +85,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     // the live mesh peer ID at send time so a panic-wipe identity rotation
     // never embeds the pre-wipe peer ID in subsequent Nostr envelopes.
     private var storedSenderPeerID = PeerID(str: "")
+    /// Preserves the original kind-14 rumor `created_at` per outgoing NIP-17
+    /// `messageID` across retries so recipients deduplicate retries as the same rumor ID.
+    private var nip17RumorCreatedAtByKey: [String: Date] = [:]
+    private var nip17RumorCacheGeneration: UInt64 = 0
     var senderPeerIDProvider: (() -> PeerID)?
     var senderPeerID: PeerID {
         get { senderPeerIDProvider?() ?? storedSenderPeerID }
@@ -794,12 +798,30 @@ extension NostrTransport {
         expectedGeneration: UInt64,
         completion: @escaping @MainActor (Bool) -> Void
     ) {
+        if nip17RumorCacheGeneration != expectedGeneration {
+            nip17RumorCreatedAtByKey.removeAll(keepingCapacity: false)
+            nip17RumorCacheGeneration = expectedGeneration
+        }
+        let rumorKey = "\(senderIdentity.publicKeyHex):\(recipientHex.lowercased()):\(messageID)"
+        let rumorCreatedAt: Date
+        if let cached = nip17RumorCreatedAtByKey[rumorKey] {
+            rumorCreatedAt = cached
+        } else {
+            let now = Date()
+            if nip17RumorCreatedAtByKey.count >= 256 {
+                nip17RumorCreatedAtByKey.removeAll(keepingCapacity: true)
+            }
+            nip17RumorCreatedAtByKey[rumorKey] = now
+            rumorCreatedAt = now
+        }
+
         let dependencies = self.dependencies
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let event = try? NostrProtocol.createNIP17PrivateMessage(
                 content: content,
                 recipientPubkey: recipientHex,
-                senderIdentity: senderIdentity
+                senderIdentity: senderIdentity,
+                rumorCreatedAt: rumorCreatedAt
             ) else {
                 await MainActor.run { completion(false) }
                 return
@@ -811,6 +833,9 @@ extension NostrTransport {
                 }
                 dependencies.registerPendingGiftWrap(event.id)
                 dependencies.sendEventImmediately(event) { [weak self] accepted in
+                    if accepted {
+                        self?.nip17RumorCreatedAtByKey.removeValue(forKey: rumorKey)
+                    }
                     completion(accepted)
                     if accepted {
                         self?.sendMultiDeviceSelfCopyIfLinked(

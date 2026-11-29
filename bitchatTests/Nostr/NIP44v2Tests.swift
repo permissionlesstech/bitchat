@@ -120,6 +120,26 @@ struct NIP44v2Tests {
         #expect(openedSelf.senderPubkey == alice.publicKeyHex)
         #expect(openedSelf.firstPeerRecipientPubkey(excluding: alice.publicKeyHex) == bob.publicKeyHex)
         #expect(openedSelf.originalMessageID == originalMessageID)
+
+        // Retrying a NIP-17 send with the cached rumorCreatedAt preserves the exact kind-14 rumor ID
+        // even when the outer gift wrap is regenerated with fresh ephemeral keys.
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_123)
+        let firstWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: body,
+            recipientPubkey: bob.publicKeyHex,
+            senderIdentity: alice,
+            rumorCreatedAt: fixedDate
+        )
+        let retryWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: body,
+            recipientPubkey: bob.publicKeyHex,
+            senderIdentity: alice,
+            rumorCreatedAt: fixedDate
+        )
+        #expect(firstWrap.id != retryWrap.id)
+        let firstOpened = try NostrProtocol.decryptPrivateMessageDetailed(giftWrap: firstWrap, recipientIdentity: bob)
+        let retryOpened = try NostrProtocol.decryptPrivateMessageDetailed(giftWrap: retryWrap, recipientIdentity: bob)
+        #expect(firstOpened.rumorID == retryOpened.rumorID)
     }
 
     @Test func dmRelayListKind10050RoundTrip() throws {

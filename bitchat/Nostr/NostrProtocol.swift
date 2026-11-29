@@ -143,7 +143,8 @@ struct NostrProtocol {
         recipientPubkey: String,
         senderIdentity: NostrIdentity,
         extraRumorTags: [[String]] = [],
-        wrapRecipientPubkey: String? = nil
+        wrapRecipientPubkey: String? = nil,
+        rumorCreatedAt: Date = Date()
     ) throws -> NostrEvent {
         let normalizedRecipient = recipientPubkey.lowercased()
         let normalizedWrapTarget = (wrapRecipientPubkey ?? recipientPubkey).lowercased()
@@ -157,7 +158,7 @@ struct NostrProtocol {
 
         let rumor = try NostrEvent(
             pubkey: senderIdentity.publicKeyHex,
-            createdAt: Date(),
+            createdAt: rumorCreatedAt,
             kind: .dm,
             tags: rumorTags,
             content: content
