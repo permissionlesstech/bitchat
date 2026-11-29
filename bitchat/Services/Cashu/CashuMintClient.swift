@@ -22,6 +22,29 @@ struct CashuKeysetInfo: Codable, Equatable, Sendable {
     let id: String
     let unit: String
     let active: Bool
+    /// NUT-02 input fee in parts-per-thousand (`input_fee_ppk`); defaults to `0`.
+    let inputFeePPK: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, unit, active
+        case inputFeePPK = "input_fee_ppk"
+    }
+
+    init(id: String, unit: String, active: Bool, inputFeePPK: Int = 0) {
+        self.id = id
+        self.unit = unit
+        self.active = active
+        self.inputFeePPK = max(0, inputFeePPK)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        unit = try c.decode(String.self, forKey: .unit)
+        active = try c.decode(Bool.self, forKey: .active)
+        let rawFee = try c.decodeIfPresent(Int.self, forKey: .inputFeePPK) ?? 0
+        inputFeePPK = max(0, rawFee)
+    }
 }
 
 enum CashuProofState: String, Codable, Equatable, Sendable {

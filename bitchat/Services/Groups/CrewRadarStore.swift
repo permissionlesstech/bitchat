@@ -171,6 +171,25 @@ final class CrewRadarStore: ObservableObject {
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
+    /// Returns the earliest upcoming expiry timestamp among stored pins for `groupID`,
+    /// or `nil` when no pins are stored. Used to drive expiry-based SwiftUI refreshes.
+    func nextExpiryDate(for groupID: Data) -> Date? {
+        guard let groupPins = pinsByGroupID[groupID] else { return nil }
+        var earliest: Date?
+        for pin in groupPins.values {
+            for candidate in [pin.locationExpiresAt, pin.checkInExpiresAt].compactMap({ $0 }) {
+                if let currentEarliest = earliest {
+                    if candidate < currentEarliest {
+                        earliest = candidate
+                    }
+                } else {
+                    earliest = candidate
+                }
+            }
+        }
+        return earliest
+    }
+
     func pruneExpired() {
         let current = now()
         for groupID in Array(pinsByGroupID.keys) {
@@ -183,7 +202,7 @@ final class CrewRadarStore: ObservableObject {
             }
             if prunedPins.isEmpty {
                 pinsByGroupID.removeValue(forKey: groupID)
-            } else {
+            } else if prunedPins != groupPins {
                 pinsByGroupID[groupID] = prunedPins
             }
         }

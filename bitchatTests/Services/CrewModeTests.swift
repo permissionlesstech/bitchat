@@ -268,6 +268,7 @@ struct CrewModeTests {
             timestamp: clock
         )
         #expect(store.activePins(for: groupID).first?.location != nil)
+        #expect(store.nextExpiryDate(for: groupID) == clock.addingTimeInterval(60))
 
         // Advance past the 60s coordinate TTL and send a check-in without coordinates
         clock = clock.addingTimeInterval(65)
@@ -285,6 +286,13 @@ struct CrewModeTests {
         #expect(pins.first?.checkIn?.status == .safe)
         // Expired coordinate must NOT be revived or extended by a later check-in
         #expect(pins.first?.location == nil)
+        #expect(store.nextExpiryDate(for: groupID) == clock.addingTimeInterval(1800))
+
+        // Advance past check-in TTL -> pruneExpired clears the pin and nextExpiryDate becomes nil
+        clock = clock.addingTimeInterval(1801)
+        store.pruneExpired()
+        #expect(store.activePins(for: groupID).isEmpty)
+        #expect(store.nextExpiryDate(for: groupID) == nil)
     }
 
     @Test func crewInviteUniversalURLRoundTripAndTamperRejection() throws {

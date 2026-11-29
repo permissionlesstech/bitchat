@@ -17,6 +17,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     let keysetID = "00ad268c4d1f5826"
     let unit = "sat"
     var isOffline = false
+    var inputFeePPK = 0
     var dropNextSwapResponse = false
     var rejectSwapOnceForMintURL: String?
     var onFetchKeysets: (@Sendable () async -> Void)?
@@ -64,7 +65,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
             await hook()
         }
         if isOffline { throw CashuMintError.torUnavailable }
-        return [CashuKeysetInfo(id: keysetID, unit: unit, active: true)]
+        return [CashuKeysetInfo(id: keysetID, unit: unit, active: true, inputFeePPK: inputFeePPK)]
     }
 
     func fetchKeys(mintURL _: String, keysetID _: String) async throws -> [Int: String] {
@@ -86,8 +87,9 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         }
         let inputTotal = inputs.reduce(0) { $0 + $1.amount }
         let outputTotal = outputs.reduce(0) { $0 + $1.amount }
-        guard inputTotal == outputTotal else {
-            throw CashuMintError.mintRejected("Inputs do not equal outputs")
+        let expectedFee = inputFeePPK == 0 ? 0 : ((inputs.count * inputFeePPK) + 999) / 1000
+        guard inputTotal - expectedFee == outputTotal else {
+            throw CashuMintError.mintRejected("Inputs minus fees do not equal outputs")
         }
         try lock.withLock {
             for input in inputs {
@@ -844,6 +846,102 @@ struct CashuWalletTests {
         await #expect(throws: CashuWalletError.storageUnavailable) {
             _ = try await sendTask.value
         }
+    }
+
+    @Test @MainActor func nonzeroInputFeePPKWorksAcrossClaimSendSplitOfflineSyncAndReclaim() async throws {
+        // Verify NUT-02 JSON decoding of input_fee_ppk (present and omitted)
+        let withFeeJSON = Data(#"{"id":"00ad268c4d1f5826","unit":"sat","active":true,"input_fee_ppk":100}"#.utf8)
+        let withoutFeeJSON = Data(#"{"id":"00ad268c4d1f5826","unit":"sat","active":true}"#.utf8)
+        #expect(try JSONDecoder().decode(CashuKeysetInfo.self, from: withFeeJSON).inputFeePPK == 100)
+        #expect(try JSONDecoder().decode(CashuKeysetInfo.self, from: withoutFeeJSON).inputFeePPK == 0)
+
+        let mint = try MockCashuMint()
+        mint.inputFeePPK = 100 // 1 sat fee for 1..10 inputs
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-nut02-fees-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+
+        // 1. Online claim of 16 sat -> 1 sat fee -> 15 sat net balance
+        let incoming16 = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 16)]
+        )
+        let claimOutcome = try await store.claimToken(try CashuProtocol.encodeV4Token(incoming16), attemptOnlineSwap: true)
+        #expect(claimOutcome == .claimedOnline(amount: 15, unit: "sat", mintHost: "mint.example.com"))
+        #expect(store.spendableBalance(unit: "sat") == 15)
+
+        // 2. Online split send from single 32-sat proof: sending 10 sat costs 1 sat fee -> 21 sat change!
+        let incoming32 = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 32)]
+        )
+        _ = try await store.claimToken(try CashuProtocol.encodeV4Token(incoming32), attemptOnlineSwap: true)
+        // Balance is now 15 + 31 = 46 sat; send 20 sat (will need split or exact; test split from fresh store)
+        let splitDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-nut02-split-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: splitDir) }
+        let splitStore = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: splitDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+        // Give splitStore a single 16-sat proof via a 0-fee minting step, then turn on 100 ppk fee
+        mint.inputFeePPK = 0
+        _ = try await splitStore.claimToken(
+            try CashuProtocol.encodeV4Token(CashuToken(
+                mintURL: "https://mint.example.com",
+                unit: "sat",
+                memo: nil,
+                proofs: [try mint.mintProof(amount: 16)]
+            )),
+            attemptOnlineSwap: true
+        )
+        #expect(splitStore.spendableBalance(unit: "sat") == 16)
+        mint.inputFeePPK = 100
+
+        // Split 16-sat proof to send 10 sat with 1 sat fee -> 5 sat change
+        let sentToken = try await splitStore.prepareSendToken(amount: 10, unit: "sat", allowOnlineSplit: true)
+        let decodedSent = try #require(try CashuProtocol.decodeTokens(from: sentToken).first)
+        #expect(decodedSent.totalAmount == 10)
+        #expect(splitStore.spendableBalance(unit: "sat") == 5)
+
+        // 3. Reclaim that 10-sat outbound transfer -> 1 sat fee -> +9 sat back (total 14 sat)
+        let sentTxID = try #require(splitStore.transactions.first(where: { $0.direction == .sent })?.id)
+        let reclaimed = try await splitStore.reclaimSentTransaction(id: sentTxID)
+        #expect(reclaimed == 9)
+        #expect(splitStore.spendableBalance(unit: "sat") == 14)
+
+        // 4. Offline claim of 8 sat + online syncPendingWithMints -> 1 sat fee -> +7 sat (total 21 sat)
+        _ = try await splitStore.claimToken(
+            try CashuProtocol.encodeV4Token(CashuToken(
+                mintURL: "https://mint.example.com",
+                unit: "sat",
+                memo: nil,
+                proofs: [try mint.mintProof(amount: 8)]
+            )),
+            attemptOnlineSwap: false
+        )
+        await splitStore.syncPendingWithMints()
+        #expect(splitStore.lastSyncError == nil)
+        #expect(splitStore.pendingClaimBalancesByUnit["sat"] == nil)
+        #expect(splitStore.spendableBalance(unit: "sat") == 21)
     }
 
     @Test func onionMintURLAllowedOnlyWhenTorEnabled() {

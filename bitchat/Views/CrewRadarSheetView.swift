@@ -71,6 +71,20 @@ struct CrewRadarSheetView: View {
                 locationManager.setCrewCoordinateCaptureEnabled(true)
             }
         }
+        .task(id: radarStore.nextExpiryDate(for: group.groupID)) {
+            while !Task.isCancelled,
+                  let nextExpiry = radarStore.nextExpiryDate(for: group.groupID) {
+                let remaining = nextExpiry.timeIntervalSinceNow + 0.05
+                if remaining <= 0 {
+                    radarStore.pruneExpired()
+                    return
+                }
+                let delay = min(remaining, 3600.0)
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                radarStore.pruneExpired()
+            }
+        }
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 560)
         #endif

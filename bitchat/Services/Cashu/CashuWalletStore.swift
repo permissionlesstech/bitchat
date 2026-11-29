@@ -154,6 +154,8 @@ final class CashuWalletStore: ObservableObject {
         var proofs: [StoredCashuProof]
         /// mintURL -> keysetID -> amount -> 66-hex compressed pubkey
         var cachedKeysets: [String: [String: [Int: String]]]
+        /// mintURL -> keysetID -> NUT-02 input_fee_ppk
+        var cachedKeysetFees: [String: [String: Int]]
         var transactions: [CashuWalletTransaction]
         var pendingSwaps: [PendingSwapIntent]
         /// Original input proof IDs (`mintURL|keysetID|secret`) already swapped online
@@ -164,6 +166,7 @@ final class CashuWalletStore: ObservableObject {
             version: Int = currentVersion,
             proofs: [StoredCashuProof] = [],
             cachedKeysets: [String: [String: [Int: String]]] = [:],
+            cachedKeysetFees: [String: [String: Int]] = [:],
             transactions: [CashuWalletTransaction] = [],
             pendingSwaps: [PendingSwapIntent] = [],
             claimedInputProofIDs: [String] = []
@@ -171,13 +174,14 @@ final class CashuWalletStore: ObservableObject {
             self.version = version
             self.proofs = proofs
             self.cachedKeysets = cachedKeysets
+            self.cachedKeysetFees = cachedKeysetFees
             self.transactions = transactions
             self.pendingSwaps = pendingSwaps
             self.claimedInputProofIDs = claimedInputProofIDs
         }
 
         private enum CodingKeys: String, CodingKey {
-            case version, proofs, cachedKeysets, transactions, pendingSwaps, claimedInputProofIDs
+            case version, proofs, cachedKeysets, cachedKeysetFees, transactions, pendingSwaps, claimedInputProofIDs
         }
 
         init(from decoder: Decoder) throws {
@@ -185,6 +189,7 @@ final class CashuWalletStore: ObservableObject {
             version = try c.decode(Int.self, forKey: .version)
             proofs = try c.decode([StoredCashuProof].self, forKey: .proofs)
             cachedKeysets = try c.decode([String: [String: [Int: String]]].self, forKey: .cachedKeysets)
+            cachedKeysetFees = try c.decodeIfPresent([String: [String: Int]].self, forKey: .cachedKeysetFees) ?? [:]
             transactions = try c.decode([CashuWalletTransaction].self, forKey: .transactions)
             pendingSwaps = try c.decodeIfPresent([PendingSwapIntent].self, forKey: .pendingSwaps) ?? []
             claimedInputProofIDs = try c.decodeIfPresent([String].self, forKey: .claimedInputProofIDs) ?? []
@@ -205,6 +210,7 @@ final class CashuWalletStore: ObservableObject {
     @Published private(set) var lastSyncError: String?
 
     private var cachedKeysets: [String: [String: [Int: String]]] = [:]
+    private var cachedKeysetFees: [String: [String: Int]] = [:]
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
     private let mintClient: CashuMintClientProtocol
@@ -360,6 +366,7 @@ final class CashuWalletStore: ObservableObject {
 
         var allClaimedOnline = true
         var allDLEQVerified = true
+        var totalNetClaimAmount = 0
         var uniqueHosts: [String] = []
         var seenHosts = Set<String>()
 
@@ -390,10 +397,19 @@ final class CashuWalletStore: ObservableObject {
                         mintURL: token.mintURL,
                         unit: token.unit,
                         inputProofs: newProofs,
-                        outputAmounts: CashuProtocol.splitAmountToDenominations(amount),
                         generation: gen
-                    )
+                    ) { fee in
+                        let netAmount = amount - fee
+                        guard netAmount > 0 else {
+                            throw CashuWalletError.mintSwapFailed(
+                                "Token amount (\(amount) \(token.unit)) does not cover mint fee (\(fee) \(token.unit))."
+                            )
+                        }
+                        return CashuProtocol.splitAmountToDenominations(netAmount)
+                    }
                     guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+                    let netReceived = swapped.reduce(0) { $0 + $1.amount }
+                    totalNetClaimAmount += netReceived
                     let stamped = swapped.map {
                         StoredCashuProof(
                             mintURL: token.mintURL,
@@ -411,7 +427,7 @@ final class CashuWalletStore: ObservableObject {
                         CashuWalletTransaction(
                             id: UUID().uuidString,
                             direction: .received,
-                            amount: amount,
+                            amount: netReceived,
                             unit: token.unit,
                             mintURL: token.mintURL,
                             memo: token.memo,
@@ -500,7 +516,7 @@ final class CashuWalletStore: ObservableObject {
             ? "\(uniqueHosts[0]) +\(uniqueHosts.count - 1)"
             : (uniqueHosts.first ?? firstToken.mintURL)
         if allClaimedOnline {
-            return .claimedOnline(amount: totalClaimAmount, unit: firstToken.unit, mintHost: mintHostLabel)
+            return .claimedOnline(amount: totalNetClaimAmount, unit: firstToken.unit, mintHost: mintHostLabel)
         }
         return .savedOfflinePendingSwap(
             amount: totalClaimAmount,
@@ -584,17 +600,59 @@ final class CashuWalletStore: ObservableObject {
             guard allowOnlineSplit else {
                 throw CashuWalletError.exactOfflineChangeUnavailable(availableOfflineAmounts: singleAmounts)
             }
-            let coverIndices = Self.selectMinimalCover(
-                indices: mintProofIndices,
+
+            // Ensure keyset fees are known for all candidate proofs so we select enough
+            // inputs to cover `amount + NUT-02 input_fee_ppk`.
+            var activeIndices = mintProofIndices
+            let hasAllCachedFees = activeIndices.allSatisfy {
+                cachedKeysetFees[targetMint]?[proofs[$0].proof.id] != nil
+            }
+            if !hasAllCachedFees {
+                do {
+                    let keysets = try await mintClient.fetchKeysets(mintURL: targetMint)
+                    guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+                    var feeMap = cachedKeysetFees[targetMint] ?? [:]
+                    for ks in keysets {
+                        feeMap[ks.id] = ks.inputFeePPK
+                    }
+                    cachedKeysetFees[targetMint] = feeMap
+                } catch let error as CashuWalletError {
+                    throw error
+                } catch {
+                    guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+                    if let mintError = error as? CashuMintError, !isDefinitiveRejection(mintError) {
+                        throw CashuWalletError.exactOfflineChangeUnavailable(availableOfflineAmounts: singleAmounts)
+                    }
+                    throw CashuWalletError.mintSwapFailed(error.localizedDescription)
+                }
+                let refreshedLocked = pendingSwapInputIDs
+                activeIndices = proofs.indices.filter {
+                    proofs[$0].status == .unspent
+                        && !refreshedLocked.contains(proofs[$0].id)
+                        && proofs[$0].unit == unit
+                        && proofs[$0].mintURL == targetMint
+                }
+            }
+
+            let feeMap = cachedKeysetFees[targetMint] ?? [:]
+            guard let cover = Self.selectMinimalCoverWithFees(
+                indices: activeIndices,
                 amounts: { proofs[$0].proof.amount },
+                feePPK: { feeMap[proofs[$0].proof.id] ?? 0 },
                 target: amount
-            )
-            let coverSum = coverIndices.reduce(0) { $0 + proofs[$1].proof.amount }
-            let changeAmount = coverSum - amount
-            let sendDenoms = CashuProtocol.splitAmountToDenominations(amount)
-            let changeDenoms = CashuProtocol.splitAmountToDenominations(changeAmount)
-            let allOutDenoms = sendDenoms + changeDenoms
+            ) else {
+                let allProofs = activeIndices.map { proofs[$0].proof }
+                let totalSum = allProofs.reduce(0) { $0 + $1.amount }
+                let totalFee = Self.computeInputFee(for: allProofs, feePPKByKeysetID: feeMap)
+                throw CashuWalletError.insufficientBalance(
+                    available: max(0, totalSum - totalFee),
+                    requested: amount
+                )
+            }
+            let coverIndices = cover.indices
             let inputs = coverIndices.map { proofs[$0].proof }
+            let coverSum = inputs.reduce(0) { $0 + $1.amount }
+            let sendDenoms = CashuProtocol.splitAmountToDenominations(amount)
 
             // Pre-flight check the split token's compact size BEFORE contacting the mint.
             if let maxBytes = maxEncodedUTF8Bytes {
@@ -618,9 +676,18 @@ final class CashuWalletStore: ObservableObject {
                     mintURL: targetMint,
                     unit: unit,
                     inputProofs: inputs,
-                    outputAmounts: allOutDenoms,
                     generation: gen
-                )
+                ) { fee in
+                    let changeAmount = coverSum - amount - fee
+                    guard changeAmount >= 0 else {
+                        throw CashuWalletError.insufficientBalance(
+                            available: max(0, coverSum - fee),
+                            requested: amount
+                        )
+                    }
+                    let changeDenoms = changeAmount > 0 ? CashuProtocol.splitAmountToDenominations(changeAmount) : []
+                    return sendDenoms + changeDenoms
+                }
             } catch let error as CashuWalletError {
                 throw error
             } catch {
@@ -775,9 +842,16 @@ final class CashuWalletStore: ObservableObject {
                     mintURL: first.mintURL,
                     unit: first.unit,
                     inputProofs: inputProofs,
-                    outputAmounts: CashuProtocol.splitAmountToDenominations(total),
                     generation: gen
-                )
+                ) { fee in
+                    let netAmount = total - fee
+                    guard netAmount > 0 else {
+                        throw CashuWalletError.mintSwapFailed(
+                            "Pending proofs (\(total) \(first.unit)) do not cover mint fee (\(fee) \(first.unit))."
+                        )
+                    }
+                    return CashuProtocol.splitAmountToDenominations(netAmount)
+                }
                 guard wipeGeneration == gen else { return }
                 let consumedIDs = Set(entries.map(\.id))
                 proofs.removeAll { consumedIDs.contains($0.id) }
@@ -850,11 +924,19 @@ final class CashuWalletStore: ObservableObject {
             mintURL: first.mintURL,
             unit: first.unit,
             inputProofs: inputs,
-            outputAmounts: CashuProtocol.splitAmountToDenominations(amount),
             generation: gen
-        )
+        ) { fee in
+            let netAmount = amount - fee
+            guard netAmount > 0 else {
+                throw CashuWalletError.mintSwapFailed(
+                    "Transfer amount (\(amount) \(first.unit)) does not cover mint fee (\(fee) \(first.unit))."
+                )
+            }
+            return CashuProtocol.splitAmountToDenominations(netAmount)
+        }
         guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
 
+        let reclaimedAmount = fresh.reduce(0) { $0 + $1.amount }
         let oldIDs = Set(entries.map(\.id))
         proofs.removeAll { oldIDs.contains($0.id) }
         proofs.append(contentsOf: fresh.map {
@@ -875,7 +957,7 @@ final class CashuWalletStore: ObservableObject {
             CashuWalletTransaction(
                 id: UUID().uuidString,
                 direction: .reclaimed,
-                amount: amount,
+                amount: reclaimedAmount,
                 unit: first.unit,
                 mintURL: first.mintURL,
                 memo: nil,
@@ -886,7 +968,7 @@ final class CashuWalletStore: ObservableObject {
             )
         )
         persistToDisk()
-        return amount
+        return reclaimedAmount
     }
 
     // MARK: - Panic Wipe
@@ -900,6 +982,7 @@ final class CashuWalletStore: ObservableObject {
         reservedProofIDs.removeAll(keepingCapacity: false)
         activeSwapIntentIDs.removeAll(keepingCapacity: false)
         cachedKeysets.removeAll(keepingCapacity: false)
+        cachedKeysetFees.removeAll(keepingCapacity: false)
         encryptionKey = nil
         loadUnavailable = false
         lastSyncError = nil
@@ -1046,8 +1129,8 @@ final class CashuWalletStore: ObservableObject {
         mintURL: String,
         unit: String,
         inputProofs: [CashuProof],
-        outputAmounts: [Int],
-        generation gen: UInt64
+        generation gen: UInt64,
+        outputAmountsForFee: (_ inputFee: Int) throws -> [Int]
     ) async throws -> [CashuProof] {
         guard wipeGeneration == gen, !loadUnavailable else {
             throw CashuWalletError.storageUnavailable
@@ -1056,11 +1139,11 @@ final class CashuWalletStore: ObservableObject {
         // so concurrent `/pay` or reclaim calls cannot double-spend them while we
         // fetch keysets/keys or wait on the mint.
         let reservedIDs = inputProofs.map { "\(mintURL)|\($0.id)|\($0.secret)" }
-        let requestedTotal = outputAmounts.reduce(0, +)
+        let inputTotal = inputProofs.reduce(0) { $0 + $1.amount }
         guard reservedIDs.allSatisfy({ !reservedProofIDs.contains($0) }) else {
             throw CashuWalletError.insufficientBalance(
                 available: spendableBalance(unit: unit, mintURL: mintURL),
-                requested: requestedTotal
+                requested: inputTotal
             )
         }
         for pid in reservedIDs {
@@ -1073,9 +1156,23 @@ final class CashuWalletStore: ObservableObject {
                 }
             }
         }
-        // Resolve active keyset for unit & ensure we have its pubkeys
+        // Resolve active keyset for unit, refresh NUT-02 keyset fee schedule, and ensure pubkeys
         let keysets = try await mintClient.fetchKeysets(mintURL: mintURL)
         guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+        var feeMap = cachedKeysetFees[mintURL] ?? [:]
+        for ks in keysets {
+            feeMap[ks.id] = ks.inputFeePPK
+        }
+        cachedKeysetFees[mintURL] = feeMap
+
+        let inputFee = Self.computeInputFee(for: inputProofs, feePPKByKeysetID: feeMap)
+        let outputAmounts = try outputAmountsForFee(inputFee)
+        guard !outputAmounts.isEmpty,
+              outputAmounts.allSatisfy({ $0 > 0 }),
+              outputAmounts.reduce(0, +) + inputFee == inputTotal else {
+            throw CashuWalletError.mintSwapFailed("Swap outputs do not match inputs minus mint fee.")
+        }
+
         guard let activeKeyset = keysets.first(where: { $0.active && $0.unit == unit }) ?? keysets.first(where: { $0.active }) else {
             throw CashuMintError.invalidResponse
         }
@@ -1243,26 +1340,62 @@ final class CashuWalletStore: ObservableObject {
         return nil
     }
 
-    /// Picks the minimal set of proofs whose sum is `>= target` (smallest overshoot first).
-    static func selectMinimalCover(
+    /// Computes the NUT-02 input fee `ceil(sum(input_fee_ppk) / 1000)` for a set of proofs.
+    static func computeInputFee(
+        for inputs: [CashuProof],
+        feePPKByKeysetID: [String: Int]
+    ) -> Int {
+        var totalPPK = 0
+        for proof in inputs {
+            let ppk = max(0, feePPKByKeysetID[proof.id] ?? 0)
+            let (sum, overflow) = totalPPK.addingReportingOverflow(ppk)
+            if overflow { return Int.max / 1000 }
+            totalPPK = sum
+        }
+        guard totalPPK > 0 else { return 0 }
+        let (adjusted, overflow) = totalPPK.addingReportingOverflow(999)
+        if overflow { return (totalPPK / 1000) + 1 }
+        return adjusted / 1000
+    }
+
+    /// Picks the minimal set of proofs whose sum covers `target + NUT-02 input fee`.
+    static func selectMinimalCoverWithFees(
         indices: [Int],
         amounts: (Int) -> Int,
+        feePPK: (Int) -> Int,
         target: Int
-    ) -> [Int] {
-        let sortedAsc = indices.sorted { amounts($0) < amounts($1) }
-        // Single proof >= target? Prefer the smallest one that covers it!
-        if let single = sortedAsc.first(where: { amounts($0) >= target }) {
-            return [single]
+    ) -> (indices: [Int], fee: Int)? {
+        func feeFor(_ picked: [Int]) -> Int {
+            var totalPPK = 0
+            for idx in picked {
+                let ppk = max(0, feePPK(idx))
+                let (sum, overflow) = totalPPK.addingReportingOverflow(ppk)
+                if overflow { return Int.max / 1000 }
+                totalPPK = sum
+            }
+            guard totalPPK > 0 else { return 0 }
+            let (adjusted, overflow) = totalPPK.addingReportingOverflow(999)
+            if overflow { return (totalPPK / 1000) + 1 }
+            return adjusted / 1000
         }
-        // Otherwise accumulate largest proofs first until sum >= target
+
+        let sortedAsc = indices.sorted { amounts($0) < amounts($1) }
+        // Single proof >= target + its own input fee? Prefer the smallest one that covers it.
+        if let single = sortedAsc.first(where: { amounts($0) >= target + feeFor([$0]) }) {
+            return ([single], feeFor([single]))
+        }
+        // Otherwise accumulate largest proofs first until sum >= target + fee(picked)
         var picked: [Int] = []
         var total = 0
         for idx in sortedAsc.reversed() {
             picked.append(idx)
             total += amounts(idx)
-            if total >= target { break }
+            let fee = feeFor(picked)
+            if total >= target + fee {
+                return (picked, fee)
+            }
         }
-        return picked
+        return nil
     }
 
     private func recordClaimedInputProofs(_ inputProofs: [CashuProof], mintURL: String) {
@@ -1313,6 +1446,7 @@ final class CashuWalletStore: ObservableObject {
             let snapshot = try JSONDecoder().decode(Snapshot.self, from: plaintext)
             self.proofs = snapshot.proofs
             self.cachedKeysets = snapshot.cachedKeysets
+            self.cachedKeysetFees = snapshot.cachedKeysetFees
             self.transactions = snapshot.transactions
             self.pendingSwaps = snapshot.pendingSwaps
             self.claimedInputProofIDs = snapshot.claimedInputProofIDs
@@ -1339,6 +1473,7 @@ final class CashuWalletStore: ObservableObject {
         let snapshot = Snapshot(
             proofs: proofs,
             cachedKeysets: cachedKeysets,
+            cachedKeysetFees: cachedKeysetFees,
             transactions: transactions,
             pendingSwaps: pendingSwaps,
             claimedInputProofIDs: claimedInputProofIDs
