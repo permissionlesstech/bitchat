@@ -148,14 +148,13 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func notifyGroupInvite(
-        from inviterName: String,
+        from _: String,
         groupName: String,
         notice: String,
         groupPeerID: PeerID
     ) {
         guard !isConversationMuted(for: groupPeerID) else { return }
         NotificationService.shared.sendGroupInviteNotification(
-            from: inviterName,
             groupName: groupName,
             notice: notice,
             groupPeerID: groupPeerID

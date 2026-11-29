@@ -417,7 +417,6 @@ final class NotificationService {
     }
 
     func sendGroupInviteNotification(
-        from inviter: String,
         groupName: String,
         notice: String,
         groupPeerID: PeerID

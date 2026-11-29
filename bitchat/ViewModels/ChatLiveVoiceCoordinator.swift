@@ -132,7 +132,10 @@ extension ChatViewModel: ChatLiveVoiceContext {
     }
 
     func autoListenPolicyKey(for peerID: PeerID) -> String {
-        canonicalMuteKey(for: peerID)
+        if peerID.isGroup {
+            return peerID.id
+        }
+        return getFingerprint(for: peerID) ?? peerID.id
     }
 
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool {

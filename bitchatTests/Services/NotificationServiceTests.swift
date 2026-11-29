@@ -301,7 +301,6 @@ final class NotificationServiceTests: XCTestCase {
             groupPeerID: groupPeerID
         )
         shown.sendGroupInviteNotification(
-            from: "Bob",
             groupName: "Squad",
             notice: "You joined Squad",
             groupPeerID: groupPeerID
