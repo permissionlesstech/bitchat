@@ -459,16 +459,26 @@ final class ChatGroupCoordinator {
             return
         }
 
+        let myFingerprint = context.myNoiseFingerprint()
+        let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
+        let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
+
         CrewRadarStore.shared.recordTelemetry(
             groupID: group.groupID,
-            memberFingerprint: context.myNoiseFingerprint(),
+            memberFingerprint: myFingerprint,
             nickname: context.nickname,
             location: beacon,
             checkIn: nil,
             timestamp: timestamp
         )
         context.broadcastGroupMessagePayload(sealed)
-        enqueueNostrFanout(sealed: sealed, messageID: messageID, group: group, hadMeshDelivery: true)
+        enqueueNostrFanout(
+            sealed: sealed,
+            messageID: messageID,
+            group: group,
+            hadMeshDelivery: anyMeshConnected,
+            timestamp: timestamp
+        )
     }
 
     /// Broadcasts a structured Crew Check-In (e.g. Safe / Moving / Meetup / SOS)
@@ -512,9 +522,29 @@ final class ChatGroupCoordinator {
             return
         }
 
+        let myFingerprint = context.myNoiseFingerprint()
+        let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
+        let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
+        let anyNostrRoute = otherMembers.contains { resolvedNostrPubkeyHex(for: $0) != nil }
+        let hasDurableOutbox = context.groupOutboxStore != nil
+        let initialStatus: DeliveryStatus
+        if otherMembers.isEmpty || anyMeshConnected {
+            initialStatus = .sent
+        } else if hasDurableOutbox || anyNostrRoute {
+            initialStatus = .sending
+        } else {
+            initialStatus = .failed(
+                reason: String(
+                    localized: "content.delivery.reason.unreachable",
+                    defaultValue: "no crew member reachable",
+                    comment: "Failure reason when a Crew check-in has no connected BLE member or Nostr route"
+                )
+            )
+        }
+
         CrewRadarStore.shared.recordTelemetry(
             groupID: group.groupID,
-            memberFingerprint: context.myNoiseFingerprint(),
+            memberFingerprint: myFingerprint,
             nickname: context.nickname,
             location: safeLocation,
             checkIn: checkIn,
@@ -530,27 +560,50 @@ final class ChatGroupCoordinator {
             isPrivate: true,
             recipientNickname: group.name,
             senderPeerID: context.myPeerID,
-            deliveryStatus: .sent
+            deliveryStatus: initialStatus
         )
         _ = context.appendPrivateMessage(localMessage, to: groupPeerID)
         context.broadcastGroupMessagePayload(sealed)
-        enqueueNostrFanout(sealed: sealed, messageID: messageID, group: group, hadMeshDelivery: true)
+        enqueueNostrFanout(
+            sealed: sealed,
+            messageID: messageID,
+            group: group,
+            hadMeshDelivery: anyMeshConnected,
+            timestamp: timestamp
+        )
     }
 
-    private func enqueueNostrFanout(sealed: Data, messageID: String, group: BitchatGroup, hadMeshDelivery: Bool) {
+    private func enqueueNostrFanout(
+        sealed: Data,
+        messageID: String,
+        group: BitchatGroup,
+        hadMeshDelivery: Bool,
+        timestamp: Date
+    ) {
         let myFP = context.myNoiseFingerprint()
         let otherMembers = group.members.filter { $0.fingerprint != myFP }
         guard !otherMembers.isEmpty else { return }
         if let outbox = context.groupOutboxStore {
-            outbox.enqueue(GroupOutboxStore.Entry(
+            let evicted = outbox.enqueue(GroupOutboxStore.Entry(
                 groupID: group.groupID,
                 messageID: messageID,
                 payload: sealed,
                 pendingMemberFingerprints: Set(otherMembers.map(\.fingerprint)),
                 hadMeshDeliveryAtSend: hadMeshDelivery,
-                createdAt: Date()
+                createdAt: timestamp
             ))
-            flushPendingNostrDeliveries()
+            for dropped in evicted where !dropped.hadMeshDeliveryAtSend && !dropped.hadAnyNostrConfirmation {
+                markGroupMessageFailed(dropped.messageID)
+            }
+            flushPendingNostrDeliveries(now: timestamp)
+        } else {
+            for member in otherMembers {
+                if let nostrPeerID = context.nostrReachablePeerID(forFingerprint: member.fingerprint) {
+                    context.sendGroupMessageViaNostr(sealed, to: nostrPeerID)
+                } else if let pubkeyHex = resolvedNostrPubkeyHex(for: member) {
+                    context.sendGroupMessageViaNostr(sealed, toPubkeyHex: pubkeyHex)
+                }
+            }
         }
     }
 

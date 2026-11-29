@@ -700,4 +700,48 @@ struct ChatGroupCoordinatorContextTests {
         #expect(outbox.entries.isEmpty)
         #expect(context.deliveryStatusUpdates.contains { $0.status == .sent })
     }
+
+    @Test
+    func crewCheckIn_tracksActualTransportAvailabilityAndTransitionsToFailedWhenUndelivered() throws {
+        let context = MockChatGroupContext(identity: me)
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        context.groupOutboxStore = outbox
+        context.dmRelayConnected = false
+
+        let peerPubkey = String(repeating: "ab", count: 32)
+        let peerMember = GroupMember(
+            fingerprint: member.fingerprint,
+            signingKey: member.member.signingKey,
+            nickname: member.nickname,
+            nostrPubkeyHex: peerPubkey
+        )
+        let crewGroup = BitchatGroup(
+            groupID: groupID,
+            name: "trail-crew",
+            epoch: 1,
+            members: [me.member, peerMember],
+            creatorFingerprint: me.fingerprint,
+            crewModeEnabled: true
+        )
+        #expect(context.groupStore.upsert(crewGroup, key: groupKey))
+
+        let coordinator = ChatGroupCoordinator(context: context)
+        // Nobody connected over BLE and DM relay offline -> SOS must NOT falsely report `.sent`!
+        coordinator.sendCrewCheckIn(.sos, to: crewGroup.peerID)
+
+        let appended = try #require(context.appendedMessages.last?.message)
+        #expect(appended.deliveryStatus == .sending)
+        let queued = try #require(outbox.entries.first)
+        #expect(queued.hadMeshDeliveryAtSend == false)
+
+        // When the outbox entry expires without delivery, the SOS check-in transitions to `.failed`
+        coordinator.flushPendingNostrDeliveries(now: queued.createdAt.addingTimeInterval(GroupOutboxStore.messageTTLSeconds + 1))
+        #expect(outbox.entries.isEmpty)
+        #expect(context.deliveryStatusUpdates.contains { update in
+            if update.messageID == appended.id, case .failed = update.status {
+                return true
+            }
+            return false
+        })
+    }
 }
