@@ -169,6 +169,40 @@ struct CrewModeTests {
         #expect(store.activePins(for: groupID).isEmpty)
     }
 
+    @Test @MainActor func crewRadarExpiresCoordinatesIndependentlyOfCheckIns() {
+        var clock = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = CrewRadarStore(now: { clock })
+        let groupID = Data(repeating: 0x09, count: 16)
+        let shortBeacon = CrewLocationBeacon(latitude: 37.7759, longitude: -122.4194, ttlSeconds: 60)
+
+        store.recordTelemetry(
+            groupID: groupID,
+            memberFingerprint: "fp-maya",
+            nickname: "Maya",
+            location: shortBeacon,
+            checkIn: nil,
+            timestamp: clock
+        )
+        #expect(store.activePins(for: groupID).first?.location != nil)
+
+        // Advance past the 60s coordinate TTL and send a check-in without coordinates
+        clock = clock.addingTimeInterval(65)
+        store.recordTelemetry(
+            groupID: groupID,
+            memberFingerprint: "fp-maya",
+            nickname: "Maya",
+            location: nil,
+            checkIn: CrewCheckInPayload(status: .safe, batteryPercent: 80),
+            timestamp: clock
+        )
+
+        let pins = store.activePins(for: groupID)
+        #expect(pins.count == 1)
+        #expect(pins.first?.checkIn?.status == .safe)
+        // Expired coordinate must NOT be revived or extended by a later check-in
+        #expect(pins.first?.location == nil)
+    }
+
     @Test func crewInviteUniversalURLRoundTripAndTamperRejection() throws {
         let founder = makeTestMember("Alice")
         let nostrID = try NostrIdentity.generate()

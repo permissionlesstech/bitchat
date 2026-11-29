@@ -138,8 +138,21 @@ final class ChatPrivateConversationCoordinator {
         }
 
         if peerID.isGeoDM {
-            sendGeohashDM(content, to: peerID)
-            return
+            let mappedPubkey = context.nostrKeyMapping[peerID]
+            let isStandardAccountNIP17 = context.geohashForGeoDM(peerID) == nil
+                && mappedPubkey.map { NostrPeerInteropStore.shared.mode(forPubkeyHex: $0) == .standardNIP17Plaintext } == true
+            if !isStandardAccountNIP17 {
+                sendGeohashDM(content, to: peerID)
+                return
+            }
+            if let recipientHex = mappedPubkey,
+               context.isNostrBlocked(pubkeyHexLowercased: recipientHex.lowercased()) {
+                context.addLocalPrivateSystemMessage(
+                    String(localized: "system.dm.blocked_generic", comment: "System message when sending fails because the person is blocked"),
+                    to: peerID
+                )
+                return
+            }
         }
 
         // Resolve the favorite behind this conversation. It may be keyed by

@@ -104,11 +104,13 @@ struct NIP44v2Tests {
         #expect(decrypted.rumorID.count == 64)
         #expect(decrypted.rumorTags.contains(where: { $0 == ["p", bob.publicKeyHex] }))
 
-        // Multi-device NIP-17 self-copy addressed to Alice herself
+        // Multi-device NIP-17 self-copy addressed to Alice herself preserves original message ID
+        let originalMessageID = "bitchat-local-uuid-1234"
         let selfCopy = try NostrProtocol.createNIP17SelfCopy(
             content: body,
             peerRecipientPubkey: bob.publicKeyHex,
-            senderIdentity: alice
+            senderIdentity: alice,
+            originalMessageID: originalMessageID
         )
         let openedSelf = try NostrProtocol.decryptPrivateMessageDetailed(
             giftWrap: selfCopy,
@@ -117,6 +119,7 @@ struct NIP44v2Tests {
         #expect(openedSelf.content == body)
         #expect(openedSelf.senderPubkey == alice.publicKeyHex)
         #expect(openedSelf.firstPeerRecipientPubkey(excluding: alice.publicKeyHex) == bob.publicKeyHex)
+        #expect(openedSelf.originalMessageID == originalMessageID)
     }
 
     @Test func dmRelayListKind10050RoundTrip() throws {

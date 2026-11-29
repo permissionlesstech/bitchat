@@ -478,13 +478,18 @@ final class NostrInboundPipeline {
                         return
                     }
                     peerPubkey = targetPeer
+                    if NostrPeerInteropStore.shared.mode(forPubkeyHex: peerPubkey) == nil {
+                        NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerPubkey)
+                    }
                 } else {
                     peerPubkey = senderPubkey.lowercased()
                     NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerPubkey)
                 }
 
                 let messageID: String
-                if decrypted.rumorID.count == 64 {
+                if isSelfCopy, let originalID = decrypted.originalMessageID {
+                    messageID = originalID
+                } else if decrypted.rumorID.count == 64 {
                     messageID = decrypted.rumorID
                 } else {
                     let seed = "nip17:\(giftWrap.id):\(senderPubkey):\(rumorTimestamp)"

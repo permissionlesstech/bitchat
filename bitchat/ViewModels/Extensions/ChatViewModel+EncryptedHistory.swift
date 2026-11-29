@@ -230,8 +230,8 @@ extension ChatViewModel {
         timestamp: Date
     ) {
         let normalizedPubkey = senderPubkeyHex.lowercased()
-        registerNostrKeyMapping(normalizedPubkey, for: peerID)
         NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: normalizedPubkey)
+        registerNostrKeyMapping(normalizedPubkey, for: peerID)
         privateConversationCoordinator.handleStandardNIP17Message(
             messageID: messageID,
             content: content,

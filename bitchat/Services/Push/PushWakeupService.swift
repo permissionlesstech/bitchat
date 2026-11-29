@@ -370,6 +370,7 @@ final class PushWakeupService: ObservableObject {
         let resolvedURL = trimmed.isEmpty ? PushWakeupSettings.defaultGatewayURL : trimmed
         PushWakeupSettings.setGatewayURL(resolvedURL, in: defaults)
         if !enabled || dependencies.isStealthMode() {
+            wipeGeneration &+= 1
             PushWakeupSettings.setEnabled(false, in: defaults)
             PushNotificationExtensionBridge.clearAll()
             await unregisterFromGateway()
@@ -387,6 +388,7 @@ final class PushWakeupService: ObservableObject {
     }
 
     func handleStealthModeActivated() async {
+        wipeGeneration &+= 1
         PushWakeupSettings.setEnabled(false, in: defaults)
         PushNotificationExtensionBridge.clearAll()
         await unregisterFromGateway()
@@ -454,6 +456,12 @@ final class PushWakeupService: ObservableObject {
         return "https://\(trimmed)"
     }
 
+    private func isRegistrationStillValid(generation: UInt64) -> Bool {
+        wipeGeneration == generation
+            && !dependencies.isStealthMode()
+            && PushWakeupSettings.isEnabled(in: defaults)
+    }
+
     func syncRegistrationWithGateway() async {
         let gen = wipeGeneration
         guard !dependencies.isStealthMode(),
@@ -474,21 +482,24 @@ final class PushWakeupService: ObservableObject {
             state = .failed("Configure a valid HTTPS push gateway URL.")
             return
         }
-        guard await dependencies.isNetworkActivationAllowed() else {
+        let networkAllowed = await dependencies.isNetworkActivationAllowed()
+        guard isRegistrationStillValid(generation: gen) else { return }
+        guard networkAllowed else {
             SecureLogger.warning("PushWakeup: network activation is disabled", category: .session)
             state = .failed("Network activation is disabled.")
             return
         }
         if torEnabled {
             let ready = await dependencies.awaitTorReady()
+            guard isRegistrationStillValid(generation: gen) else { return }
             guard ready else {
                 SecureLogger.warning("PushWakeup: Tor not ready for push registration", category: .session)
                 state = .failed("Waiting for Tor to connect.")
                 return
             }
         }
-        guard wipeGeneration == gen,
-              let identity = dependencies.currentNostrIdentity() else {
+        guard isRegistrationStillValid(generation: gen) else { return }
+        guard let identity = dependencies.currentNostrIdentity() else {
             SecureLogger.warning("PushWakeup: missing Nostr identity", category: .session)
             state = .failed("Nostr identity unavailable.")
             return
@@ -528,6 +539,7 @@ final class PushWakeupService: ObservableObject {
         var lastErrorDescription = "Registration failed."
 
         for attempt in 1...maxAttempts {
+            guard isRegistrationStillValid(generation: gen) else { return }
             do {
                 let attemptTime = dependencies.now()
                 var request = URLRequest(url: endpointURL)
@@ -547,7 +559,7 @@ final class PushWakeupService: ObservableObject {
                 ))
 
                 let (respData, response) = try await dependencies.performRequest(request)
-                guard wipeGeneration == gen else { return }
+                guard isRegistrationStillValid(generation: gen) else { return }
                 if (200..<300).contains(response.statusCode) {
                     SecureLogger.info("PushWakeup: registered on \(hostLabel)", category: .session)
                     state = .registered(gatewayHost: hostLabel, updatedAt: attemptTime)
@@ -559,14 +571,16 @@ final class PushWakeupService: ObservableObject {
                     return
                 }
             } catch {
-                guard wipeGeneration == gen else { return }
+                guard isRegistrationStillValid(generation: gen) else { return }
                 lastErrorDescription = error.localizedDescription
                 SecureLogger.warning("PushWakeup: registration attempt \(attempt)/\(maxAttempts) failed: \(lastErrorDescription)", category: .session)
                 if attempt < maxAttempts {
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard isRegistrationStillValid(generation: gen) else { return }
                 }
             }
         }
+        guard isRegistrationStillValid(generation: gen) else { return }
         state = .failed(lastErrorDescription)
     }
 

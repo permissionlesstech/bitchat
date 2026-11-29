@@ -45,6 +45,18 @@ struct NostrProtocol {
             }
             return nil
         }
+
+        /// Original BitChat message ID carried on linked-device NIP-17 self-copies
+        /// so the originating device deduplicates against its local outgoing echo.
+        var originalMessageID: String? {
+            for tag in rumorTags where tag.count >= 2 && tag[0] == "bitchat-mid" {
+                let candidate = tag[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty && candidate.count <= 128 {
+                    return candidate
+                }
+            }
+            return nil
+        }
     }
 
     /// Nostr event kinds
@@ -168,12 +180,20 @@ struct NostrProtocol {
     static func createNIP17SelfCopy(
         content: String,
         peerRecipientPubkey: String,
-        senderIdentity: NostrIdentity
+        senderIdentity: NostrIdentity,
+        originalMessageID: String? = nil
     ) throws -> NostrEvent {
-        try createNIP17PrivateMessage(
+        let extraTags: [[String]]
+        if let originalMessageID, !originalMessageID.isEmpty {
+            extraTags = [["bitchat-mid", originalMessageID]]
+        } else {
+            extraTags = []
+        }
+        return try createNIP17PrivateMessage(
             content: content,
             recipientPubkey: peerRecipientPubkey,
             senderIdentity: senderIdentity,
+            extraRumorTags: extraTags,
             wrapRecipientPubkey: senderIdentity.publicKeyHex
         )
     }

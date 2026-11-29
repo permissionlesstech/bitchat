@@ -23,12 +23,44 @@ struct CrewMemberPin: Equatable, Identifiable, Sendable {
     let memberFingerprint: String
     let nickname: String
     let location: CrewLocationBeacon?
+    let locationExpiresAt: Date?
     let checkIn: CrewCheckInPayload?
+    let checkInExpiresAt: Date?
     let updatedAt: Date
-    let expiresAt: Date
 
-    func isExpired(at date: Date = Date()) -> Bool {
-        date >= expiresAt
+    /// Returns a copy with any expired coordinate or check-in stripped, or `nil`
+    /// once both fields have expired.
+    func pruned(at date: Date = Date()) -> CrewMemberPin? {
+        let activeLocation: CrewLocationBeacon?
+        let activeLocationExpiry: Date?
+        if let location, let locationExpiresAt, locationExpiresAt > date {
+            activeLocation = location
+            activeLocationExpiry = locationExpiresAt
+        } else {
+            activeLocation = nil
+            activeLocationExpiry = nil
+        }
+
+        let activeCheckIn: CrewCheckInPayload?
+        let activeCheckInExpiry: Date?
+        if let checkIn, let checkInExpiresAt, checkInExpiresAt > date {
+            activeCheckIn = checkIn
+            activeCheckInExpiry = checkInExpiresAt
+        } else {
+            activeCheckIn = nil
+            activeCheckInExpiry = nil
+        }
+
+        guard activeLocation != nil || activeCheckIn != nil else { return nil }
+        return CrewMemberPin(
+            memberFingerprint: memberFingerprint,
+            nickname: nickname,
+            location: activeLocation,
+            locationExpiresAt: activeLocationExpiry,
+            checkIn: activeCheckIn,
+            checkInExpiresAt: activeCheckInExpiry,
+            updatedAt: updatedAt
+        )
     }
 }
 
@@ -62,6 +94,8 @@ final class CrewRadarStore: ObservableObject {
         self.now = now
     }
 
+    private static let defaultCheckInTTLSeconds: TimeInterval = 1800
+
     func recordTelemetry(
         groupID: Data,
         memberFingerprint: String,
@@ -71,21 +105,60 @@ final class CrewRadarStore: ObservableObject {
         timestamp: Date
     ) {
         guard location != nil || checkIn != nil else { return }
-        let ttl = TimeInterval(location?.ttlSeconds ?? 1800)
-        let expiresAt = timestamp.addingTimeInterval(ttl)
-        guard expiresAt > now() else { return }
+        let current = now()
 
-        let existing = pinsByGroupID[groupID]?[memberFingerprint]
+        let incomingLocation: CrewLocationBeacon?
+        let incomingLocationExpiry: Date?
+        if let location {
+            let exp = timestamp.addingTimeInterval(TimeInterval(location.ttlSeconds))
+            if exp > current {
+                incomingLocation = location
+                incomingLocationExpiry = exp
+            } else {
+                incomingLocation = nil
+                incomingLocationExpiry = nil
+            }
+        } else {
+            incomingLocation = nil
+            incomingLocationExpiry = nil
+        }
+
+        let incomingCheckIn: CrewCheckInPayload?
+        let incomingCheckInExpiry: Date?
+        if let checkIn {
+            let exp = timestamp.addingTimeInterval(Self.defaultCheckInTTLSeconds)
+            if exp > current {
+                incomingCheckIn = checkIn
+                incomingCheckInExpiry = exp
+            } else {
+                incomingCheckIn = nil
+                incomingCheckInExpiry = nil
+            }
+        } else {
+            incomingCheckIn = nil
+            incomingCheckInExpiry = nil
+        }
+
+        guard incomingLocation != nil || incomingCheckIn != nil else { return }
+
+        let existing = pinsByGroupID[groupID]?[memberFingerprint]?.pruned(at: current)
         if let existing, existing.updatedAt > timestamp {
             return
         }
+
+        let mergedLocation = incomingLocation ?? existing?.location
+        let mergedLocationExpiry = incomingLocation != nil ? incomingLocationExpiry : existing?.locationExpiresAt
+        let mergedCheckIn = incomingCheckIn ?? existing?.checkIn
+        let mergedCheckInExpiry = incomingCheckIn != nil ? incomingCheckInExpiry : existing?.checkInExpiresAt
+
         let merged = CrewMemberPin(
             memberFingerprint: memberFingerprint,
             nickname: nickname,
-            location: location ?? existing?.location,
-            checkIn: checkIn ?? existing?.checkIn,
-            updatedAt: timestamp,
-            expiresAt: max(expiresAt, existing?.expiresAt ?? expiresAt)
+            location: mergedLocation,
+            locationExpiresAt: mergedLocationExpiry,
+            checkIn: mergedCheckIn,
+            checkInExpiresAt: mergedCheckInExpiry,
+            updatedAt: timestamp
         )
         pinsByGroupID[groupID, default: [:]][memberFingerprint] = merged
     }
@@ -94,16 +167,24 @@ final class CrewRadarStore: ObservableObject {
         guard let groupPins = pinsByGroupID[groupID] else { return [] }
         let current = now()
         return groupPins.values
-            .filter { !$0.isExpired(at: current) }
+            .compactMap { $0.pruned(at: current) }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
     func pruneExpired() {
         let current = now()
         for groupID in Array(pinsByGroupID.keys) {
-            pinsByGroupID[groupID] = pinsByGroupID[groupID]?.filter { !$0.value.isExpired(at: current) }
-            if pinsByGroupID[groupID]?.isEmpty == true {
+            guard let groupPins = pinsByGroupID[groupID] else { continue }
+            var prunedPins: [String: CrewMemberPin] = [:]
+            for (fp, pin) in groupPins {
+                if let active = pin.pruned(at: current) {
+                    prunedPins[fp] = active
+                }
+            }
+            if prunedPins.isEmpty {
                 pinsByGroupID.removeValue(forKey: groupID)
+            } else {
+                pinsByGroupID[groupID] = prunedPins
             }
         }
     }

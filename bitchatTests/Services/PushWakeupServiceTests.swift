@@ -202,6 +202,95 @@ struct PushWakeupServiceTests {
             timestamp: deletedAt.addingTimeInterval(5)
         ))
     }
+
+    @Test @MainActor func disablingPushWhileAwaitingTorInvalidatesPendingRegistration() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-cancel-race-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let torGate = AsyncGate()
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { true },
+                awaitTorReady: {
+                    await torGate.wait()
+                    return true
+                },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+
+        // Start enabling push (suspends waiting for Tor readiness)
+        let enableTask = Task { @MainActor in
+            await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        }
+        await torGate.waitUntilWaiting()
+
+        // User disables push before Tor comes up
+        let disableTask = Task { @MainActor in
+            await service.configure(enabled: false, gatewayURL: "https://push.bitchat.free")
+        }
+        // Release Tor gate so both suspended tasks can proceed
+        await torGate.open()
+        await enableTask.value
+        await disableTask.value
+
+        #expect(service.state == .disabled)
+        #expect(!PushWakeupSettings.isEnabled(in: defaults))
+        #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/register" }))
+    }
+}
+
+private actor AsyncGate {
+    private var isOpen = false
+    private var waitingCount = 0
+    private var waitContinuations: [CheckedContinuation<Void, Never>] = []
+    private var observerContinuations: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        waitingCount += 1
+        let observers = observerContinuations
+        observerContinuations.removeAll()
+        for obs in observers { obs.resume() }
+        await withCheckedContinuation { cont in
+            waitContinuations.append(cont)
+        }
+    }
+
+    func waitUntilWaiting() async {
+        if waitingCount > 0 || isOpen { return }
+        await withCheckedContinuation { cont in
+            observerContinuations.append(cont)
+        }
+    }
+
+    func open() {
+        isOpen = true
+        let waiters = waitContinuations
+        waitContinuations.removeAll()
+        for waiter in waiters { waiter.resume() }
+        let observers = observerContinuations
+        observerContinuations.removeAll()
+        for obs in observers { obs.resume() }
+    }
 }
 
 private final class RequestRecorder: @unchecked Sendable {
@@ -209,6 +298,7 @@ private final class RequestRecorder: @unchecked Sendable {
     private var requests: [URLRequest] = []
     func record(_ req: URLRequest) { lock.withLock { requests.append(req) } }
     var last: URLRequest? { lock.withLock { requests.last } }
+    var all: [URLRequest] { lock.withLock { requests } }
 }
 
 private final class MutableFlag: @unchecked Sendable {

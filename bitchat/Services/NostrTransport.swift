@@ -402,6 +402,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             if wireMode == .standardNIP17Plaintext {
                 sendNIP17PlaintextConfirmed(
                     content: content,
+                    messageID: messageID,
                     recipientHex: recipientHex,
                     senderIdentity: senderIdentity,
                     expectedGeneration: generation
@@ -425,6 +426,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 if accepted {
                     self?.sendMultiDeviceSelfCopyIfLinked(
                         content: content,
+                        messageID: messageID,
                         peerRecipientHex: recipientHex,
                         senderIdentity: senderIdentity,
                         expectedGeneration: generation
@@ -786,6 +788,7 @@ extension NostrTransport {
     @MainActor
     private func sendNIP17PlaintextConfirmed(
         content: String,
+        messageID: String,
         recipientHex: String,
         senderIdentity: NostrIdentity,
         expectedGeneration: UInt64,
@@ -812,6 +815,7 @@ extension NostrTransport {
                     if accepted {
                         self?.sendMultiDeviceSelfCopyIfLinked(
                             content: content,
+                            messageID: messageID,
                             peerRecipientHex: recipientHex,
                             senderIdentity: senderIdentity,
                             expectedGeneration: expectedGeneration
@@ -825,6 +829,7 @@ extension NostrTransport {
     @MainActor
     private func sendMultiDeviceSelfCopyIfLinked(
         content: String,
+        messageID: String,
         peerRecipientHex: String,
         senderIdentity: NostrIdentity,
         expectedGeneration: UInt64
@@ -835,7 +840,8 @@ extension NostrTransport {
             guard let selfCopy = try? NostrProtocol.createNIP17SelfCopy(
                 content: content,
                 peerRecipientPubkey: peerRecipientHex,
-                senderIdentity: senderIdentity
+                senderIdentity: senderIdentity,
+                originalMessageID: messageID
             ) else { return }
             await MainActor.run {
                 guard dependencies.ackPacer.currentGeneration() == expectedGeneration else { return }
