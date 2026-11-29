@@ -201,8 +201,8 @@ struct WalkieTalkieSheetView: View {
 
             bottomControlsRow
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 16)
+        .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+        .padding(.top, ChromeMetrics.sheetHeaderTopPadding)
         .padding(.bottom, 20)
         .themedSheetBackground()
         .foregroundColor(palette.primary)
@@ -357,17 +357,10 @@ struct WalkieTalkieSheetView: View {
 
             Spacer(minLength: 8)
 
-            Button {
+            SheetCloseButton {
                 dismiss()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 24))
-                    .foregroundColor(palette.secondary.opacity(0.75))
-                    .frame(width: 34, height: 34)
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(String(localized: "common.close", defaultValue: "Close", comment: "Close button"))
+            .foregroundColor(palette.primary)
         }
     }
 

@@ -1273,6 +1273,73 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(completed)
     }
 
+    func test_eoseGraceTimeout_completesAfterFirstEOSEWhenStragglerStalls() async throws {
+        let relayFast = "wss://eose-grace-fast.example"
+        let relaySlow = "wss://eose-grace-slow.example"
+        let context = makeContext(permission: .denied)
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "eose-grace",
+            relayUrls: [relayFast, relaySlow],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        let subscribed = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayFast)?.sentStrings.count == 1 &&
+            context.sessionFactory.latestConnection(for: relaySlow)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(subscribed)
+
+        // First relay sends EOSE while second relay stalls: schedules the short grace deadline.
+        try context.sessionFactory.latestConnection(for: relayFast)?.emitEOSE(subscriptionID: "eose-grace")
+        let graceScheduled = await waitUntil {
+            context.scheduler.scheduled.contains { $0.delay == TransportConfig.nostrSubscriptionEOSEGraceSeconds }
+        }
+        XCTAssertTrue(graceScheduled)
+        XCTAssertEqual(eoseCount, 0)
+
+        // Running the grace callback settles initial load without waiting for the 10s fallback.
+        context.scheduler.runFirst(matchingDelay: TransportConfig.nostrSubscriptionEOSEGraceSeconds)
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+
+        // Running the remaining fallback timer and emitting late EOSE must not double-fire.
+        context.scheduler.runNext()
+        try context.sessionFactory.latestConnection(for: relaySlow)?.emitEOSE(subscriptionID: "eose-grace")
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(eoseCount, 1)
+    }
+
+    func test_eose_failedReqSendDoesNotStallTracker() async throws {
+        let relayGood = "wss://eose-sendfail-good.example"
+        let relayBad = "wss://eose-sendfail-bad.example"
+        let context = makeContext(permission: .denied)
+        context.sessionFactory.sendErrorByURL[relayBad] = NSError(domain: "send", code: 1)
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "eose-sendfail",
+            relayUrls: [relayGood, relayBad],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        let attempted = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayGood)?.sentStrings.count == 1 &&
+            context.sessionFactory.latestConnection(for: relayBad)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(attempted)
+
+        // Once the healthy relay sends EOSE, the failed-send relay must not stall completion.
+        try context.sessionFactory.latestConnection(for: relayGood)?.emitEOSE(subscriptionID: "eose-sendfail")
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+    }
+
     func test_reconnect_replaysActiveSubscriptionsAndDeliversEvents() async throws {
         let relayURL = "wss://replay.example"
         let context = makeContext(permission: .denied)
@@ -2345,6 +2412,12 @@ private final class MockRelayScheduler: @unchecked Sendable {
     func runNext() {
         guard !scheduled.isEmpty else { return }
         let next = scheduled.removeFirst()
+        next.action()
+    }
+
+    func runFirst(matchingDelay delay: TimeInterval) {
+        guard let index = scheduled.firstIndex(where: { $0.delay == delay }) else { return }
+        let next = scheduled.remove(at: index)
         next.action()
     }
 }
