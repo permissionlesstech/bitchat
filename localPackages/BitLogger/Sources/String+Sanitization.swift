@@ -54,10 +54,25 @@ extension String {
 
 // MARK: - Cache Helpers
 
-private extension String {
-    static let cache: NSCache<NSString, NSString> = {
+private final class SanitizedStringCache: @unchecked Sendable {
+    // NSCache is documented by Foundation as thread-safe.
+    private let cache: NSCache<NSString, NSString>
+
+    init(countLimit: Int) {
         let cache = NSCache<NSString, NSString>()
-        cache.countLimit = 100 // Keep last 100 sanitized strings
-        return cache
-    }()
+        cache.countLimit = countLimit
+        self.cache = cache
+    }
+
+    func object(forKey key: NSString) -> NSString? {
+        cache.object(forKey: key)
+    }
+
+    func setObject(_ obj: NSString, forKey key: NSString) {
+        cache.setObject(obj, forKey: key)
+    }
+}
+
+private extension String {
+    static let cache = SanitizedStringCache(countLimit: 100) // Keep last 100 sanitized strings
 }

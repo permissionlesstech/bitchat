@@ -19,6 +19,7 @@ struct NostrProtocol {
 
     /// Nostr event kinds
     enum EventKind: Int {
+        case metadata = 0 // NIP-01 user profile metadata
         case textNote = 1
         // BitChat's proprietary private-envelope layers. These reuse the
         // NIP-17/NIP-59 kind numbers (14/13/1059) for historical reasons, but
@@ -29,6 +30,8 @@ struct NostrProtocol {
         case ephemeralEvent = 20000
         case geohashPresence = 20001
         case deletion = 5 // NIP-09 event deletion request
+        case reaction = 7 // NIP-25 reaction
+        case blossomAuth = 24242 // BUD-01/02 Blossom upload authorization
         /// Sealed courier envelope parked on relays under its rotating
         /// recipient tag (`#x`). Regular (stored) kind so it survives until
         /// its NIP-40 expiration — the whole point is store-and-forward.
@@ -296,144 +299,6 @@ struct NostrProtocol {
         return try event.sign(with: schnorrKey)
     }
 
-    // MARK: - Mesh bridge (rendezvous) events
-
-    /// Create a mesh-bridge public message (kind 20000) for a geohash-cell
-    /// rendezvous. The distinct `r` tag keeps bridge traffic out of geohash
-    /// channel subscriptions (which filter on `#g`); `m` is
-    /// `[stable ID, mesh sender ID, wire timestamp in ms]`. Element 1 is the
-    /// content-stable mesh message ID (`MeshMessageIdentity`) for v1.7.0
-    /// parsers, which key their dedup on `m[1]` unconditionally and need it
-    /// per-message-unique. Current parsers key bridge rows by the authenticated
-    /// event ID and recompute elements 2-3 only as a radio-copy hint; the mesh
-    /// coordinates are public and cannot authenticate the Nostr signer.
-    static func createBridgeMeshEvent(
-        content: String,
-        cell: String,
-        senderIdentity: NostrIdentity,
-        nickname: String? = nil,
-        meshSenderID: String? = nil,
-        meshTimestampMs: UInt64? = nil
-    ) throws -> NostrEvent {
-        var tags = [["r", cell]]
-        if let nickname = nickname?.trimmedOrNilIfEmpty {
-            tags.append(["n", nickname])
-        }
-        if let meshSenderID = meshSenderID?.trimmedOrNilIfEmpty, let meshTimestampMs {
-            let stableID = MeshMessageIdentity.stableID(
-                senderIDHex: meshSenderID,
-                timestampMs: meshTimestampMs,
-                content: content
-            )
-            tags.append(["m", stableID, meshSenderID, String(meshTimestampMs)])
-        }
-        let event = NostrEvent(
-            pubkey: senderIdentity.publicKeyHex,
-            createdAt: Date(),
-            kind: .ephemeralEvent,
-            tags: tags,
-            content: content
-        )
-        let schnorrKey = try senderIdentity.schnorrSigningKey()
-        return try event.sign(with: schnorrKey)
-    }
-
-    /// Create a mesh-bridge presence heartbeat (kind 20001) on a rendezvous
-    /// cell: empty content, `r` tag only — the bridge analogue of geohash
-    /// presence, counted into "people across the bridge".
-    static func createBridgePresenceEvent(
-        cell: String,
-        senderIdentity: NostrIdentity
-    ) throws -> NostrEvent {
-        let event = NostrEvent(
-            pubkey: senderIdentity.publicKeyHex,
-            createdAt: Date(),
-            kind: .geohashPresence,
-            tags: [["r", cell]],
-            content: ""
-        )
-        let schnorrKey = try senderIdentity.schnorrSigningKey()
-        return try event.sign(with: schnorrKey)
-    }
-
-    /// Create a courier drop (kind 1401): an opaque sealed courier envelope
-    /// parked on relays. `x` is the hex recipient tag the recipient (or a
-    /// gateway acting for them) subscribes for; the NIP-40 expiration tracks
-    /// the envelope expiry so honoring relays garbage-collect the drop. The
-    /// signing identity should be a throwaway — the envelope authenticates
-    /// its sender internally via Noise-X, and linking drops to a stable
-    /// publisher key would leak courier traffic patterns.
-    static func createCourierDropEvent(
-        envelope: Data,
-        recipientTagHex: String,
-        expiresAt: Date,
-        senderIdentity: NostrIdentity
-    ) throws -> NostrEvent {
-        let tags = [
-            ["x", recipientTagHex],
-            ["expiration", String(Int(expiresAt.timeIntervalSince1970))]
-        ]
-        let event = NostrEvent(
-            pubkey: senderIdentity.publicKeyHex,
-            createdAt: Date(),
-            kind: .courierDrop,
-            tags: tags,
-            content: envelope.base64EncodedString()
-        )
-        let schnorrKey = try senderIdentity.schnorrSigningKey()
-        return try event.sign(with: schnorrKey)
-    }
-
-    /// Create a persistent location note (kind 1: text note) tagged to a street-level geohash.
-    /// An optional `expiresAt` adds a NIP-40 expiration tag so honoring relays
-    /// drop the note in step with a bridged board post's expiry.
-    static func createGeohashTextNote(
-        content: String,
-        geohash: String,
-        senderIdentity: NostrIdentity,
-        nickname: String? = nil,
-        expiresAt: Date? = nil,
-        urgent: Bool = false
-    ) throws -> NostrEvent {
-        var tags = [["g", geohash]]
-        if let nickname = nickname?.trimmedOrNilIfEmpty {
-            tags.append(["n", nickname])
-        }
-        if let expiresAt {
-            tags.append(["expiration", String(Int(expiresAt.timeIntervalSince1970))])
-        }
-        if urgent {
-            tags.append(["t", "urgent"])
-        }
-        let event = NostrEvent(
-            pubkey: senderIdentity.publicKeyHex,
-            createdAt: Date(),
-            kind: .textNote,
-            tags: tags,
-            content: content
-        )
-        let schnorrKey = try senderIdentity.schnorrSigningKey()
-        return try event.sign(with: schnorrKey)
-    }
-
-    /// Create a NIP-09 deletion request for one of our own events. Relays that
-    /// honor NIP-09 drop the referenced event; it must be signed by the same
-    /// key that signed the original.
-    static func createDeleteEvent(
-        ofEventID eventID: String,
-        senderIdentity: NostrIdentity
-    ) throws -> NostrEvent {
-        let event = NostrEvent(
-            pubkey: senderIdentity.publicKeyHex,
-            createdAt: Date(),
-            kind: .deletion,
-            tags: [["e", eventID]],
-            content: ""
-        )
-        let schnorrKey = try senderIdentity.schnorrSigningKey()
-        return try event.sign(with: schnorrKey)
-    }
-
     // MARK: - Private Methods
     
     private static func createSeal(
@@ -682,144 +547,6 @@ struct NostrProtocol {
     }
 }
 
-/// Nostr Event structure
-struct NostrEvent: Codable {
-    var id: String
-    let pubkey: String
-    let created_at: Int
-    let kind: Int
-    let tags: [[String]]
-    let content: String
-    var sig: String?
-    
-    init(
-        pubkey: String,
-        createdAt: Date,
-        kind: NostrProtocol.EventKind,
-        tags: [[String]],
-        content: String
-    ) {
-        self.pubkey = pubkey
-        self.created_at = Int(createdAt.timeIntervalSince1970)
-        self.kind = kind.rawValue
-        self.tags = tags
-        self.content = content
-        self.sig = nil
-        self.id = "" // Will be set during signing
-    }
-    
-    init(from dict: [String: Any]) throws {
-        guard let pubkey = dict["pubkey"] as? String,
-              let createdAt = dict["created_at"] as? Int,
-              let kind = dict["kind"] as? Int,
-              let tags = dict["tags"] as? [[String]],
-              let content = dict["content"] as? String else {
-            throw NostrError.invalidEvent
-        }
-
-        guard Self.isWithinInboundTagLimits(tags) else {
-            throw NostrError.invalidEvent
-        }
-        
-        self.id = dict["id"] as? String ?? ""
-        self.pubkey = pubkey
-        self.created_at = createdAt
-        self.kind = kind
-        self.tags = tags
-        self.content = content
-        self.sig = dict["sig"] as? String
-    }
-
-    /// Bounds untrusted relay tag arrays so attackers cannot force large
-    /// allocations or expensive joins on the inbound hot path.
-    static func isWithinInboundTagLimits(_ tags: [[String]]) -> Bool {
-        guard tags.count <= TransportConfig.nostrMaxEventTags else { return false }
-
-        for tag in tags {
-            guard tag.count <= TransportConfig.nostrMaxEventTagValues else { return false }
-            guard tag.allSatisfy({ $0.utf8.count <= TransportConfig.nostrMaxEventTagValueBytes }) else {
-                return false
-            }
-        }
-
-        return true
-    }
-    
-    func sign(with key: BitSecp256k1.SchnorrPrivateKey) throws -> NostrEvent {
-        let (eventId, eventIdHash) = try calculateEventId()
-        
-        // Sign with Schnorr (BIP-340)
-        let messageBytes = [UInt8](eventIdHash)
-        var auxRand = [UInt8](repeating: 0, count: 32)
-        let auxStatus = auxRand.withUnsafeMutableBytes { ptr in
-            SecRandomCopyBytes(kSecRandomDefault, 32, ptr.baseAddress!)
-        }
-        guard auxStatus == errSecSuccess else {
-            throw NostrError.cryptographicFailure
-        }
-        let schnorrSignature = try key.sign(message: messageBytes, auxiliaryRand: auxRand)
-        
-        let signatureHex = schnorrSignature.hexEncodedString()
-        
-        var signed = self
-        signed.id = eventId
-        signed.sig = signatureHex
-        return signed
-    }
-
-    /// Validate that the event ID and Schnorr signature match the content and pubkey.
-    /// Returns false when the signature is missing, malformed, or does not verify.
-    func isValidSignature() -> Bool {
-        guard let sig = sig,
-              let sigData = Data(hexString: sig),
-              let pubData = Data(hexString: pubkey),
-              sigData.count == 64,
-              pubData.count == 32,
-              let (expectedId, eventHash) = try? calculateEventId(),
-              expectedId == id
-        else {
-            return false
-        }
-
-        return BitSecp256k1.verifySchnorr(
-            signature: sigData,
-            message: [UInt8](eventHash),
-            xonlyPublicKey: pubData
-        )
-    }
-    
-    private func calculateEventId() throws -> (String, Data) {
-        let serialized = [
-            0,
-            pubkey,
-            created_at,
-            kind,
-            tags,
-            content
-        ] as [Any]
-        
-        let data = try JSONSerialization.data(withJSONObject: serialized, options: [.withoutEscapingSlashes])
-        return data.sha256FingerprintAndHash()
-    }
-    
-    private static let unescapedJSONEncoder: JSONEncoder = {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        return encoder
-    }()
-
-    func jsonString() throws -> String {
-        let data = try Self.unescapedJSONEncoder.encode(self)
-        return String(data: data, encoding: .utf8) ?? ""
-    }
-}
-
-enum NostrError: Error {
-    case invalidPublicKey
-    case invalidEvent
-    case invalidCiphertext
-    case cryptographicFailure
-}
 
 // MARK: - BitChat private-envelope key derivation
 

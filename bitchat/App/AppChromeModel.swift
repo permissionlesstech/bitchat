@@ -2,41 +2,52 @@ import BitFoundation
 import Combine
 import CoreBluetooth
 import Foundation
+import Observation
 
+@Observable
 @MainActor
-final class AppChromeModel: ObservableObject {
-    @Published private(set) var hasUnreadPrivateMessages = false
-    @Published var nickname: String
-    @Published var showingFingerprintFor: PeerID?
-    @Published var isAppInfoPresented = false
-    @Published var isLocationChannelsSheetPresented = false
-    @Published var isNoticesSheetPresented = false
+final class AppChromeModel {
+    private(set) var hasUnreadPrivateMessages = false
+    var nickname: String
+    var showingFingerprintFor: PeerID?
+    var isAppInfoPresented = false
+    var isNoticesSheetPresented = false
     /// When the sheet is opened for "notes left here" (empty mesh timeline),
     /// it should land on the geo tab instead of the channel-derived default.
-    @Published var noticesSheetPrefersGeoTab = false
-    @Published var showBluetoothAlert = false
-    @Published var bluetoothAlertMessage = ""
-    @Published var bluetoothState: CBManagerState = .unknown
+    var noticesSheetPrefersGeoTab = false
+    var showBluetoothAlert = false
+    var bluetoothAlertMessage = ""
+    var bluetoothState: CBManagerState = .unknown
     /// Tor bootstrap has stalled (network likely blocks it); drives the
     /// connectivity banner. Mirrored from `ChatViewModel.torBlocked`.
-    @Published private(set) var torBlocked = false
-    @Published var showScreenshotPrivacyWarning = false
+    private(set) var torBlocked = false
+    var showScreenshotPrivacyWarning = false
     /// Triple-tapping the logo asks first; the dialog lives on the header.
-    @Published var showPanicConfirmation = false
+    var showPanicConfirmation = false
     /// Mirrors `ChatViewModel.panicRecoveryBlocked` for the chrome: a wipe
     /// that did not commit must be visible, not just logged — the person who
     /// triggered it needs to know data may remain on the device.
-    @Published private(set) var panicWipeBlocked = false
+    private(set) var panicWipeBlocked = false
+    /// One-shot tab switch requested by notification tap routing (consumed by ContentView).
+    var requestedRootTab: AppRootTab?
+    /// Monotonic token incremented when notification routing needs to dismiss
+    /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
+    private(set) var dismissWalkieTalkieToken: UInt = 0
+    /// Lowercased geohash of the Places Chat currently visible on screen
+    /// (`selectedTab == .places`, chat mode, and no DM sheet covering it); `nil`
+    /// whenever another root tab, Place Feed, Places list, or DM is visible.
+    var visibleGeohashChat: String?
 
-    private let chatViewModel: ChatViewModel
-    private let onPanicWipe: () -> Void
-    private var cancellables = Set<AnyCancellable>()
-    /// The composer owns capture state above ChatViewModel. ContentView
-    /// installs this hook so both panic entry points synchronously stop it.
-    private var prepareForPanic: (@MainActor () -> Void)?
+    @ObservationIgnored private let chatViewModel: ChatViewModel
+    @ObservationIgnored private let onPanicWipe: () -> Void
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    /// Per-window panic preparation hooks (voice capture + per-window composer
+    /// draft). Keyed by window ID so closing one macOS window does not clear
+    /// another window's hook.
+    @ObservationIgnored private var panicPreparations: [UUID: @MainActor () -> Void] = [:]
 
     /// Bulletin-board coordinator, created on first use of the board sheet.
-    private(set) lazy var boardManager = BoardManager(transport: chatViewModel.meshService)
+    @ObservationIgnored private(set) lazy var boardManager = BoardManager(transport: chatViewModel.meshService)
 
     init(
         chatViewModel: ChatViewModel,
@@ -78,6 +89,13 @@ final class AppChromeModel: ObservableObject {
         showingFingerprintFor = nil
     }
 
+    func dismissBluetoothAlert() {
+        showBluetoothAlert = false
+        if chatViewModel.showBluetoothAlert {
+            chatViewModel.showBluetoothAlert = false
+        }
+    }
+
     /// Presents the App Info sheet. Pass a pane when the launching control
     /// promises one (e.g., the gateway globe opens settings); nil keeps the
     /// sheet's own sticky last-used pane.
@@ -91,6 +109,19 @@ final class AppChromeModel: ObservableObject {
     func presentNotices(geoTab: Bool = false) {
         noticesSheetPrefersGeoTab = geoTab
         isNoticesSheetPresented = true
+    }
+
+    func requestRootTab(_ tab: AppRootTab) {
+        requestedRootTab = tab
+    }
+
+    func consumeRequestedRootTab() -> AppRootTab? {
+        defer { requestedRootTab = nil }
+        return requestedRootTab
+    }
+
+    func dismissWalkieTalkie() {
+        dismissWalkieTalkieToken &+= 1
     }
 
     /// Builds the mesh topology map model from the transport's gossiped
@@ -135,8 +166,12 @@ final class AppChromeModel: ObservableObject {
         return chatViewModel.acceptFriendInvite(invite)
     }
 
-    func setPanicPreparation(_ preparation: (@MainActor () -> Void)?) {
-        prepareForPanic = preparation
+    func setPanicPreparation(_ preparation: (@MainActor () -> Void)?, id: UUID) {
+        if let preparation {
+            panicPreparations[id] = preparation
+        } else {
+            panicPreparations.removeValue(forKey: id)
+        }
     }
 
     /// Entry point for the header triple-tap: confirm before destroying.
@@ -153,18 +188,24 @@ final class AppChromeModel: ObservableObject {
         // path keeps its sheet presented) would hide the one signal that says
         // whether the wipe worked.
         isAppInfoPresented = false
-        isLocationChannelsSheetPresented = false
         isNoticesSheetPresented = false
         showingFingerprintFor = nil
 
-        prepareForPanic?()
+        for preparation in panicPreparations.values {
+            preparation()
+        }
         onPanicWipe()
         chatViewModel.panicClearAllData()
     }
 
     private func bind(privateInboxModel: PrivateInboxModel) {
-        privateInboxModel.$unreadPeerIDs
-            .map { !$0.isEmpty }
+        privateInboxModel.unreadConversationsPublisher
+            .map { ids in
+                ids.contains { id in
+                    if case .direct = id { return true }
+                    return false
+                }
+            }
             .removeDuplicates()
             .dropFirst()
             .receive(on: DispatchQueue.main)
@@ -175,7 +216,17 @@ final class AppChromeModel: ObservableObject {
             .store(in: &cancellables)
 
         mirror(chatViewModel.$nickname, to: \.nickname)
-        mirror(chatViewModel.$showBluetoothAlert, to: \.showBluetoothAlert)
+        // Omit upstream `.removeDuplicates()` because alert dismissal clears
+        // `showBluetoothAlert` locally; consecutive alertable radio states
+        // (e.g. `.poweredOff` -> `.unauthorized`) must still re-present.
+        chatViewModel.$showBluetoothAlert
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] showAlert in
+                guard let self, self.showBluetoothAlert != showAlert else { return }
+                self.showBluetoothAlert = showAlert
+            }
+            .store(in: &cancellables)
         mirror(chatViewModel.$bluetoothAlertMessage, to: \.bluetoothAlertMessage)
         mirror(chatViewModel.$bluetoothState, to: \.bluetoothState)
         mirror(chatViewModel.$torBlocked, to: \.torBlocked)

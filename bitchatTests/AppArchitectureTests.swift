@@ -1,6 +1,10 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
+#if os(iOS)
+import SwiftUI
+#endif
 import Testing
 @testable import bitchat
 
@@ -317,23 +321,25 @@ struct AppArchitectureTests {
         let backgroundPeerID = PeerID(str: "peer-background")
         store.setSelectedPrivatePeer(selectedPeerID)
 
-        var emissions = 0
-        let cancellable = inboxModel.objectWillChange.sink { _ in emissions += 1 }
-        defer { cancellable.cancel() }
+        let emissions = ObservationCounter()
+        withObservationTracking {
+            _ = inboxModel.messages(for: selectedPeerID)
+        } onChange: {
+            emissions.increment()
+        }
 
-        let baseline = emissions
         store.append(
             makeArchitectureMessage(id: "dm-bg-1", isPrivate: true, senderPeerID: backgroundPeerID),
             to: .directPeer(backgroundPeerID)
         )
-        // An append to a background chat does not republish the model.
-        #expect(emissions == baseline)
+        // An append to a background chat does not invalidate the selected DM timeline.
+        #expect(emissions.value == 0)
 
         store.append(
             makeArchitectureMessage(id: "dm-sel-1", isPrivate: true, senderPeerID: selectedPeerID),
             to: .directPeer(selectedPeerID)
         )
-        #expect(emissions == baseline + 1)
+        #expect(emissions.value == 1)
         #expect(inboxModel.messages(for: selectedPeerID).map(\.id) == ["dm-sel-1"])
     }
 
@@ -362,9 +368,12 @@ struct AppArchitectureTests {
             store.append(message, to: .directPeer(ephemeralPeerID))
             store.upsertByID(message, in: .directPeer(stablePeerID))
 
-            var emissions = 0
-            let cancellable = inboxModel.objectWillChange.sink { _ in emissions += 1 }
-            defer { cancellable.cancel() }
+            let emissions = ObservationCounter()
+            withObservationTracking {
+                _ = inboxModel.messages(for: selectedPeerID)
+            } onChange: {
+                emissions.increment()
+            }
 
             // ID-only intent — the exact call `ChatDeliveryCoordinator`
             // makes when a READ ack arrives.
@@ -372,8 +381,8 @@ struct AppArchitectureTests {
             #expect(store.setDeliveryStatus(read, forMessageID: "dm-read-1"))
 
             // The fan-out emits .statusChanged for both containing
-            // conversations; exactly the selected one republishes the model.
-            #expect(emissions == 1)
+            // conversations; exactly the selected one invalidates the timeline.
+            #expect(emissions.value == 1)
             #expect(inboxModel.messages(for: selectedPeerID).first?.deliveryStatus == read)
         }
     }
@@ -385,23 +394,31 @@ struct AppArchitectureTests {
         store.setActiveChannel(.mesh)
         let model = PublicChatModel(conversations: store)
 
-        var emissions = 0
-        let cancellable = model.objectWillChange.sink { _ in emissions += 1 }
-        defer { cancellable.cancel() }
+        let activeEmissions = ObservationCounter()
+        withObservationTracking {
+            _ = model.messages
+        } onChange: {
+            activeEmissions.increment()
+        }
 
         store.append(makeArchitectureMessage(id: "mesh-1"), to: .mesh)
-        let afterActiveAppend = emissions
-        #expect(afterActiveAppend >= 1)
+        #expect(activeEmissions.value == 1)
         #expect(model.messages.map(\.id) == ["mesh-1"])
 
-        // Appends to a background geohash channel and to a private chat do
-        // not invalidate the observer of the active conversation.
+        // Re-arm observation and verify appends to a background geohash
+        // channel and to a private chat do not invalidate the active timeline.
+        let backgroundEmissions = ObservationCounter()
+        withObservationTracking {
+            _ = model.messages
+        } onChange: {
+            backgroundEmissions.increment()
+        }
         store.append(makeArchitectureMessage(id: "geo-1"), to: .geohash("u4pruyd"))
         store.append(
             makeArchitectureMessage(id: "dm-1", isPrivate: true),
             to: .directPeer(PeerID(str: "peer-1"))
         )
-        #expect(emissions == afterActiveAppend)
+        #expect(backgroundEmissions.value == 0)
         #expect(model.messages.map(\.id) == ["mesh-1"])
 
         // Switching the channel retargets the observation.
@@ -447,7 +464,6 @@ struct AppArchitectureTests {
 
         chromeModel.showFingerprint(for: peerID)
         chromeModel.presentAppInfo()
-        chromeModel.isLocationChannelsSheetPresented = true
         chromeModel.triggerScreenshotPrivacyWarning()
 
         #expect(chromeModel.showingFingerprintFor == peerID)
@@ -537,14 +553,12 @@ struct AppArchitectureTests {
         // timeline, so any sheet left presented would hide the one signal
         // that says whether the wipe worked.
         chromeModel.presentAppInfo()
-        chromeModel.isLocationChannelsSheetPresented = true
         chromeModel.presentNotices()
         chromeModel.showFingerprint(for: PeerID(str: "peer-3"))
 
         chromeModel.panicClearAllData()
 
         #expect(!chromeModel.isAppInfoPresented)
-        #expect(!chromeModel.isLocationChannelsSheetPresented)
         #expect(!chromeModel.isNoticesSheetPresented)
         #expect(chromeModel.showingFingerprintFor == nil)
     }
@@ -776,29 +790,75 @@ struct AppArchitectureTests {
         viewModel.selectedAutocompleteIndex = 1
         await waitUntil { autocompleteModel.selectedAutocompleteIndex == 1 }
 
-        var uiPublishCount = 0
-        let uiCancellable = uiModel.objectWillChange.sink { uiPublishCount += 1 }
-        defer { uiCancellable.cancel() }
+        let uiInvalidations = ObservationCounter()
+        let autocompleteSuggestionsInvalidations = ObservationCounter()
+        let autocompleteShowInvalidations = ObservationCounter()
+        let autocompleteIndexInvalidations = ObservationCounter()
 
-        var autocompletePublishCount = 0
-        let autocompleteCancellable = autocompleteModel.objectWillChange.sink { autocompletePublishCount += 1 }
-        defer { autocompleteCancellable.cancel() }
+        withObservationTracking {
+            _ = uiModel.currentNickname
+            _ = uiModel.canSendMediaInCurrentContext
+            _ = uiModel.canSendVoiceInCurrentContext
+            _ = uiModel.activeLiveVoiceTalker
+            _ = uiModel.activeDirectLiveVoiceTalker
+            _ = uiModel.verifiedRenderRevision
+        } onChange: {
+            uiInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = autocompleteModel.autocompleteSuggestions
+        } onChange: {
+            autocompleteSuggestionsInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = autocompleteModel.showAutocomplete
+        } onChange: {
+            autocompleteShowInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = autocompleteModel.selectedAutocompleteIndex
+        } onChange: {
+            autocompleteIndexInvalidations.increment()
+        }
 
         // Re-sent equal values (what every typing pause used to produce) ...
         viewModel.showAutocomplete = viewModel.showAutocomplete
         viewModel.autocompleteSuggestions = viewModel.autocompleteSuggestions
         viewModel.selectedAutocompleteIndex = 1
         viewModel.activePublicVoiceTalker = viewModel.activePublicVoiceTalker
-        // ... are dropped, and real autocomplete updates only publish on
-        // ComposerAutocompleteModel — never on ConversationUIModel.
+        // ... are dropped, and real autocomplete updates only invalidate
+        // ComposerAutocompleteModel — never ConversationUIModel.
         viewModel.autocompleteSuggestions = ["alice", "bob"]
         viewModel.showAutocomplete = true
         viewModel.selectedAutocompleteIndex = 2
         await waitUntil { autocompleteModel.selectedAutocompleteIndex == 2 }
 
         #expect(autocompleteModel.selectedAutocompleteIndex == 2)
-        #expect(autocompletePublishCount == 3)
-        #expect(uiPublishCount == 0)
+        #expect(autocompleteSuggestionsInvalidations.value == 1)
+        #expect(autocompleteShowInvalidations.value == 1)
+        #expect(autocompleteIndexInvalidations.value == 1)
+        #expect(uiInvalidations.value == 0)
+
+        // Per-property @Observable isolation on ConversationUIModel: live voice
+        // floor changes must not invalidate message rows reading nickname or
+        // verifiedRenderRevision.
+        let rowRenderInvalidations = ObservationCounter()
+        let talkerInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = uiModel.currentNickname
+            _ = uiModel.verifiedRenderRevision
+        } onChange: {
+            rowRenderInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = uiModel.activeLiveVoiceTalker
+        } onChange: {
+            talkerInvalidations.increment()
+        }
+        viewModel.activePublicVoiceTalker = "alice"
+        await waitUntil { uiModel.activeLiveVoiceTalker == "alice" }
+        #expect(talkerInvalidations.value == 1)
+        #expect(rowRenderInvalidations.value == 0)
     }
 
     @Test("PrivateConversationModel skips redundant publishes when selection and header are unchanged")
@@ -815,9 +875,13 @@ struct AppArchitectureTests {
         // Drain initial main-queue Combine deliveries before counting.
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        var publishCount = 0
-        let cancellable = privateConversationModel.objectWillChange.sink { publishCount += 1 }
-        defer { cancellable.cancel() }
+        let publishCount = ObservationCounter()
+        withObservationTracking {
+            _ = privateConversationModel.selectedPeerID
+            _ = privateConversationModel.selectedHeaderState
+        } onChange: {
+            publishCount.increment()
+        }
 
         let peerID = PeerID(str: "0011223344556677")
         viewModel.allPeers = [
@@ -833,8 +897,8 @@ struct AppArchitectureTests {
         NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        // No DM is open, so unrelated peer/status refreshes must not publish.
-        #expect(publishCount == 0)
+        // No DM is open, so unrelated peer/status refreshes must not invalidate.
+        #expect(publishCount.value == 0)
     }
 
     @Test("PeerIdentityStore skips redundant publishes for unchanged encryption and verification state")
@@ -863,6 +927,9 @@ struct AppArchitectureTests {
     @Test("ComposerDraftModel manages mentions, sends, and panic reset")
     @MainActor
     func composerDraftModelBehavior() {
+        ComposerDraftStore.replaceAllForTesting([:])
+        defer { ComposerDraftStore.replaceAllForTesting([:]) }
+
         let draftModel = ComposerDraftModel()
         draftModel.insertMention("alice")
         #expect(draftModel.messageText == "@alice ")
@@ -882,6 +949,243 @@ struct AppArchitectureTests {
         draftModel.resetForPanic()
         #expect(draftModel.messageText.isEmpty)
         #expect(draftModel.activeDraftKey == .mesh)
+    }
+
+    @Test("AppChromeModel runs all per-window panic preparations and survives sibling window close")
+    @MainActor
+    func panicWipeRunsAllWindowPreparationsAndSurvivesSiblingClose() {
+        let viewModel = makeArchitectureViewModel()
+        let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
+        let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
+
+        let hostA = ComposerDraftHost()
+        let hostB = ComposerDraftHost()
+        hostA.model.replaceText("window A sensitive draft")
+        hostB.model.replaceText("window B sensitive draft")
+
+        chromeModel.setPanicPreparation({ [weak draft = hostA.model] in
+            draft?.resetForPanic()
+        }, id: hostA.id)
+        chromeModel.setPanicPreparation({ [weak draft = hostB.model] in
+            draft?.resetForPanic()
+        }, id: hostB.id)
+
+        // Closing window B clears only window B's hook; window A must still wipe.
+        chromeModel.setPanicPreparation(nil, id: hostB.id)
+        chromeModel.panicClearAllData()
+
+        #expect(hostA.model.messageText.isEmpty)
+        #expect(hostA.model.activeDraftKey == .mesh)
+        #expect(hostB.model.messageText == "window B sensitive draft")
+
+        // When both windows remain open, one panic wipe clears both drafts.
+        hostA.model.replaceText("draft A2")
+        hostB.model.replaceText("draft B2")
+        chromeModel.setPanicPreparation({ [weak draft = hostB.model] in
+            draft?.resetForPanic()
+        }, id: hostB.id)
+
+        chromeModel.panicClearAllData()
+
+        #expect(hostA.model.messageText.isEmpty)
+        #expect(hostB.model.messageText.isEmpty)
+    }
+
+    @Test("ComposerDraftHost isolates live drafts per window without observing keystrokes")
+    @MainActor
+    func composerDraftHostIsolatesPerWindowDraftsWithoutObservingKeystrokes() {
+        ComposerDraftStore.replaceAllForTesting([:])
+        defer { ComposerDraftStore.replaceAllForTesting([:]) }
+
+        let hostA = ComposerDraftHost()
+        let hostB = ComposerDraftHost()
+
+        var hostAPublishCount = 0
+        let cancellable = hostA.objectWillChange.sink { hostAPublishCount += 1 }
+        defer { cancellable.cancel() }
+
+        hostA.model.messageText = "unsaved in window A"
+        hostB.model.loadInitialDraft(for: .mesh)
+
+        #expect(hostA.model.messageText == "unsaved in window A")
+        #expect(hostB.model.messageText.isEmpty)
+        #expect(hostAPublishCount == 0)
+
+        // Switching channels in both windows saves each window's draft under its
+        // own scope instead of overwriting the shared `.mesh` key.
+        hostB.model.messageText = "unsaved in window B"
+        hostA.model.switchDraft(to: .location(geohash: "9q8yy"))
+        hostB.model.switchDraft(to: .location(geohash: "9q8yy"))
+
+        hostA.model.replaceText("window A geo")
+        hostA.model.switchDraft(to: .mesh)
+        hostB.model.switchDraft(to: .mesh)
+
+        #expect(hostA.model.messageText == "unsaved in window A")
+        #expect(hostB.model.messageText == "unsaved in window B")
+
+        ComposerDraftStore.reset()
+        hostA.model.loadInitialDraft(for: .mesh)
+        #expect(hostA.model.messageText.isEmpty)
+
+        // Deallocating a scoped draft model purges its window-scoped entries.
+        let orphanedKey = ComposerDraftStore.Key.location(geohash: "u4pruy")
+        var scopedModel: ComposerDraftModel? = ComposerDraftModel()
+        let orphanedID = scopedModel!.id
+        scopedModel?.replaceText("temp window draft")
+        scopedModel?.switchDraft(to: orphanedKey)
+        #expect(ComposerDraftStore.load(.mesh, scope: orphanedID) == "temp window draft")
+        scopedModel = nil
+        #expect(ComposerDraftStore.load(.mesh, scope: orphanedID).isEmpty)
+    }
+
+    @Test("ComposerAutocompleteModel isolates open mention suggestions and completion to the owning window")
+    @MainActor
+    func composerAutocompleteModelIsolatesSuggestionsPerWindow() async {
+        let viewModel = makeArchitectureViewModel()
+        guard let transport = viewModel.meshService as? MockTransport else {
+            Issue.record("Expected ChatViewModel meshService to be a MockTransport in architecture tests")
+            return
+        }
+        let peerID = PeerID(str: "0011223344556689")
+        transport.peerNicknames[peerID] = "alice"
+        transport.updatePeerSnapshots([
+            makeArchitectureSnapshot(
+                peerID: peerID,
+                nickname: "alice",
+                connected: true,
+                noisePublicKey: Data(repeating: 0x23, count: 32)
+            )
+        ])
+
+        let autocompleteModel = ComposerAutocompleteModel(chatViewModel: viewModel)
+        let hostA = ComposerDraftHost()
+        let hostB = ComposerDraftHost()
+
+        hostA.model.replaceText("hi @a")
+        hostB.model.replaceText("unrelated message")
+
+        autocompleteModel.updateAutocomplete(for: hostA.model.messageText, cursorPosition: hostA.model.messageText.count, ownerID: hostA.id)
+        await waitUntil { autocompleteModel.isShowingAutocomplete(for: hostA.id) }
+
+        #expect(autocompleteModel.isShowingAutocomplete(for: hostA.id))
+        #expect(!autocompleteModel.isShowingAutocomplete(for: hostB.id))
+
+        // Unrelated typing or dismissal from window B must not clobber window A.
+        autocompleteModel.updateAutocomplete(for: hostB.model.messageText, cursorPosition: hostB.model.messageText.count, ownerID: hostB.id)
+        autocompleteModel.dismissAutocomplete(ownerID: hostB.id)
+        #expect(autocompleteModel.isShowingAutocomplete(for: hostA.id))
+
+        // Return in window B must not complete window A's range into window B's draft.
+        let completedInB = autocompleteModel.completeSelectedSuggestion(in: &hostB.model.messageText, ownerID: hostB.id)
+        #expect(!completedInB)
+        #expect(hostB.model.messageText == "unrelated message")
+
+        // Accepting in the owning window completes into A and clears ownership.
+        let completedInA = autocompleteModel.completeSelectedSuggestion(in: &hostA.model.messageText, ownerID: hostA.id)
+        #expect(completedInA)
+        #expect(hostA.model.messageText == "hi @alice")
+        #expect(autocompleteModel.activeOwnerID == nil)
+    }
+
+    @Test("AppChromeModel re-presents Bluetooth alert across consecutive alertable states after local dismissal")
+    @MainActor
+    func bluetoothAlertRePresentsAfterLocalDismissal() async {
+        let viewModel = makeArchitectureViewModel()
+        let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
+        let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
+
+        viewModel.updateBluetoothState(.poweredOff)
+        await waitUntil { chromeModel.showBluetoothAlert }
+        #expect(chromeModel.showBluetoothAlert)
+
+        chromeModel.dismissBluetoothAlert()
+        #expect(!chromeModel.showBluetoothAlert)
+        #expect(!viewModel.showBluetoothAlert)
+
+        viewModel.updateBluetoothState(.unauthorized)
+        await waitUntil { chromeModel.showBluetoothAlert }
+        #expect(chromeModel.showBluetoothAlert)
+
+        // Even if the chrome property was cleared locally without touching
+        // ChatViewModel, consecutive alertable transitions must re-present.
+        chromeModel.showBluetoothAlert = false
+        viewModel.updateBluetoothState(.unsupported)
+        await waitUntil { chromeModel.showBluetoothAlert }
+        #expect(chromeModel.showBluetoothAlert)
+    }
+
+    @Test("ComposerDraftModel cancels pending autocomplete debounce across draft lifecycle transitions")
+    @MainActor
+    func composerDraftModelCancelsPendingAutocompleteDebounceOnLifecycleTransitions() async {
+        ComposerDraftStore.replaceAllForTesting([:])
+        defer { ComposerDraftStore.replaceAllForTesting([:]) }
+
+        let viewModel = makeArchitectureViewModel()
+        guard let transport = viewModel.meshService as? MockTransport else {
+            Issue.record("Expected ChatViewModel meshService to be a MockTransport in architecture tests")
+            return
+        }
+        let peerID = PeerID(str: "0011223344556688")
+        transport.peerNicknames[peerID] = "alice"
+        transport.updatePeerSnapshots([
+            makeArchitectureSnapshot(
+                peerID: peerID,
+                nickname: "alice",
+                connected: true,
+                noisePublicKey: Data(repeating: 0x22, count: 32)
+            )
+        ])
+        let autocompleteModel = ComposerAutocompleteModel(chatViewModel: viewModel)
+        let draftModel = ComposerDraftModel(autocompleteDebounceDuration: .milliseconds(30))
+
+        // Baseline sanity check: without cancellation, the 30ms debounce fires.
+        draftModel.replaceText("@a")
+        draftModel.scheduleAutocompleteUpdate(for: "@a", in: autocompleteModel)
+        await waitUntil { autocompleteModel.showAutocomplete }
+        #expect(autocompleteModel.autocompleteSuggestions == ["@alice"])
+        autocompleteModel.dismissAutocomplete()
+        await waitUntil { !autocompleteModel.showAutocomplete }
+
+        func assertDebounceCancelled(after transition: () -> Void) async {
+            draftModel.scheduleAutocompleteUpdate(for: "@a", in: autocompleteModel)
+            transition()
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            #expect(!autocompleteModel.showAutocomplete)
+        }
+
+        draftModel.replaceText("@a")
+        await assertDebounceCancelled {
+            _ = draftModel.takeMessageToSend()
+        }
+
+        draftModel.replaceText("@a")
+        await assertDebounceCancelled {
+            draftModel.switchDraft(to: .location(geohash: "9q8yy"))
+        }
+
+        draftModel.replaceText("@a")
+        await assertDebounceCancelled {
+            draftModel.loadInitialDraft(for: .mesh)
+        }
+
+        draftModel.replaceText("@a")
+        await assertDebounceCancelled {
+            draftModel.replaceText("replaced")
+        }
+    }
+
+    @Test("AppRuntime stores a single identity-equatable AppEnvironmentModels instance")
+    @MainActor
+    func appRuntimeEnvironmentModelsIsStoredAndIdentityEquatable() {
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            sharedContentStore: nil
+        )
+        let first = runtime.environmentModels
+        let second = runtime.environmentModels
+        #expect(first == second)
     }
 
     @Test("VerificationModel bridges selected conversation and fingerprint actions")
@@ -971,15 +1275,16 @@ struct AppArchitectureTests {
         // ChatVouchCoordinator.notifyPeerTrustChanged() signals accepted
         // vouches via "peerStatusUpdated"; an open fingerprint sheet must
         // re-render its vouched badge from that signal alone.
-        var refreshed = false
-        let cancellable = verificationModel.objectWillChange.sink { _ in
-            refreshed = true
+        let refreshes = ObservationCounter()
+        withObservationTracking {
+            _ = verificationModel.fingerprintPresentation(for: PeerID(str: "0011223344556677"))
+        } onChange: {
+            refreshes.increment()
         }
-        defer { cancellable.cancel() }
 
         NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
-        await waitUntil { refreshed }
-        #expect(refreshed)
+        await waitUntil { refreshes.value > 0 }
+        #expect(refreshes.value == 1)
     }
 
     @Test("PeerListModel publishes mesh and geohash directory state")
@@ -1079,9 +1384,12 @@ struct AppArchitectureTests {
         store.setActiveChannel(.mesh)
         let publicChat = PublicChatModel(conversations: store)
 
-        var emissions = 0
-        let cancellable = publicChat.objectWillChange.sink { _ in emissions += 1 }
-        defer { cancellable.cancel() }
+        let emissions = ObservationCounter()
+        withObservationTracking {
+            _ = publicChat.messages
+        } onChange: {
+            emissions.increment()
+        }
 
         let cap = TransportConfig.meshTimelineCap
         let total = cap + 25
@@ -1094,7 +1402,7 @@ struct AppArchitectureTests {
 
         let inserted = store.appendBatch(batch + [duplicate], to: .mesh)
 
-        #expect(emissions == 1)
+        #expect(emissions.value == 1)
         #expect(inserted.count == total)
         #expect(publicChat.messages.count == cap)
         #expect(store.auditInvariants().isEmpty)
@@ -1171,5 +1479,369 @@ struct AppArchitectureTests {
                 torAutoStartAllowed: false
             ) == .none
         )
+    }
+
+    @Test("AppRuntime wires startup and observers through injected AppRuntimeDependencies")
+    @MainActor
+    func appRuntimeUsesInjectedDependenciesWithoutTouchingSingletons() {
+        let locationManager = makeArchitectureLocationManager()
+        let activationSubject = PassthroughSubject<Bool, Never>()
+        let nostrConnectedSubject = PassthroughSubject<Bool, Never>()
+        var prefetchCount = 0
+        var attachCount = 0
+        var configureVerificationCount = 0
+        var startNetworkCount = 0
+        var startPresenceCount = 0
+        var mediaMaintenanceCount = 0
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: { prefetchCount += 1 },
+            attachNotificationDelegate: { _ in attachCount += 1 },
+            configureVerification: { _ in configureVerificationCount += 1 },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: { startNetworkCount += 1 },
+            startGeohashPresence: { startPresenceCount += 1 },
+            activationAllowedPublisher: { activationSubject.eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { nostrConnectedSubject.eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: { mediaMaintenanceCount += 1 }
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+
+        #expect(prefetchCount == 1)
+        #expect(attachCount == 1)
+        #expect(startNetworkCount == 0)
+
+        runtime.start()
+        // Second call is idempotent: services start once.
+        runtime.start()
+
+        #expect(attachCount == 2)
+        #expect(configureVerificationCount == 1)
+        #expect(startNetworkCount == 1)
+        #expect(startPresenceCount == 1)
+        #expect(mediaMaintenanceCount == 1)
+    }
+
+    @Test("PeerListModel invalidates groupInviteCandidates observation when peer state changes")
+    @MainActor
+    func peerListModelGroupInviteCandidatesInvalidatesObservation() async {
+        let viewModel = makeArchitectureViewModel()
+        let peerListModel = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations
+        )
+
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = peerListModel.groupInviteCandidates()
+        } onChange: {
+            invalidations.increment()
+        }
+
+        NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
+        await waitUntil { invalidations.value > 0 }
+
+        #expect(invalidations.value == 1)
+    }
+
+    @Test("PrivateConversationModel invalidates group detail and shared group observation on groupStore updates")
+    @MainActor
+    func privateConversationModelGroupDetailHelpersInvalidateObservation() async {
+        let viewModel = makeArchitectureViewModel()
+        let model = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations
+        )
+
+        let peerID = PeerID(str: "peer-group-member")
+        let groupPeerID = PeerID(str: "group-0123456789abcdef")
+
+        let groupInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = model.group(for: groupPeerID)
+        } onChange: {
+            groupInvalidations.increment()
+        }
+
+        let sharedInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = model.sharedGroups(for: peerID)
+        } onChange: {
+            sharedInvalidations.increment()
+        }
+
+        let creator = GroupMember(
+            fingerprint: String(repeating: "a", count: 64),
+            signingKey: Data(repeating: 0x01, count: 32),
+            nickname: "alice",
+            nostrPubkeyHex: nil
+        )
+        let created = viewModel.groupStore.createGroup(named: "test-group", creator: creator)
+        #expect(created != nil)
+
+        await waitUntil { groupInvalidations.value > 0 && sharedInvalidations.value > 0 }
+
+        #expect(groupInvalidations.value == 1)
+        #expect(sharedInvalidations.value == 1)
+    }
+
+    #if os(iOS)
+    @Test("AppRuntime cancels stale foreground Tor reconnect task across background/lock cycles")
+    @MainActor
+    func appRuntimeCancelsStaleForegroundTorReconnectTask() async {
+        let locationManager = makeArchitectureLocationManager()
+        var rebuildCount = 0
+        var resetCount = 0
+        var pendingContinuations: [CheckedContinuation<Bool, Never>] = []
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { true },
+            torIsAutoStartAllowed: { true },
+            performMediaMaintenance: {},
+            activationAllowed: { true },
+            userTorEnabled: { true },
+            disconnectNostrRelays: {},
+            resetAllNostrConnections: { resetCount += 1 },
+            rebuildTorURLSession: { rebuildCount += 1 },
+            torIsReady: { false },
+            setTorAppForeground: { _ in },
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: {},
+            torAwaitReady: { _ in
+                await withCheckedContinuation { continuation in
+                    pendingContinuations.append(continuation)
+                }
+            },
+            endLocationLiveRefresh: {}
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        #expect(runtime.chatViewModel.networkActivationAllowed)
+
+        // Simulate background -> brief unlock -> lock again -> unlock again
+        // before Tor finishes bootstrapping.
+        runtime.handleScenePhaseChange(.background)
+        runtime.handleScenePhaseChange(.active)
+        await waitUntil { pendingContinuations.count == 1 }
+
+        runtime.handleScenePhaseChange(.background)
+        runtime.handleScenePhaseChange(.active)
+        await waitUntil { pendingContinuations.count == 2 }
+
+        // Even if both Tor readiness waiters resolve `true`, the first task was
+        // cancelled on backgrounding so only the active foreground task reconnects.
+        let continuations = pendingContinuations
+        pendingContinuations.removeAll()
+        for continuation in continuations {
+            continuation.resume(returning: true)
+        }
+
+        await waitUntil { resetCount == 1 }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        #expect(rebuildCount == 1)
+        #expect(resetCount == 1)
+    }
+    #endif
+
+    @Test("AppRuntime routes notification taps, suppresses active foreground views, defers auth during onboarding, and clears threads on read")
+    @MainActor
+    func appRuntimeNotificationRoutingSuppressionAndClearing() async {
+        let locationManager = makeArchitectureLocationManager()
+        var registerCategoriesCount = 0
+        var requestAuthCount = 0
+        var shouldRequestAtStart = false
+        var clearedThreadBatches: [Set<String>] = []
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            registerNotificationCategories: { registerCategoriesCount += 1 },
+            requestNotificationAuthorization: { requestAuthCount += 1 },
+            shouldRequestNotificationsAtStart: { shouldRequestAtStart },
+            clearDeliveredNotifications: { clearedThreadBatches.append($0) }
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+
+        // Categories register early at init; authorization is deferred while onboarding is pending.
+        #expect(registerCategoriesCount == 1)
+        runtime.start()
+        #expect(requestAuthCount == 0)
+
+        // Tap a DM notification -> opens DM, dismisses walkie-talkie token, clears DM thread.
+        let noiseKey = Data(repeating: 0x42, count: 32)
+        let stablePeer = PeerID(hexData: noiseKey)
+        let initialDismissToken = runtime.appChromeModel.dismissWalkieTalkieToken
+        runtime.handleNotificationResponse(
+            identifier: "private-1",
+            userInfo: ["peerID": stablePeer.id]
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == stablePeer)
+        #expect(runtime.appChromeModel.dismissWalkieTalkieToken == initialDismissToken + 1)
+        #expect(clearedThreadBatches.contains { $0.contains(NotificationService.directThreadID(for: stablePeer.id)) })
+
+        // Foreground DM suppression suppresses when actively viewing that peer.
+        let dmOptsWhileViewing = await runtime.presentationOptions(
+            forNotificationIdentifier: "private-2",
+            userInfo: ["peerID": stablePeer.id]
+        )
+        #expect(dmOptsWhileViewing.isEmpty)
+
+        // Offline 64-hex Noise-key mute key resolves to the SHA-256 fingerprint even when absent from UnifiedPeerService,
+        // and toggling mute clears legacy raw-ID mute entries so existing users can always unmute.
+        let fingerprint = noiseKey.sha256Fingerprint()
+        #expect(runtime.chatViewModel.canonicalMuteKey(for: stablePeer) == fingerprint)
+        let isolatedMuteDefaults = UserDefaults(suiteName: "bitchat.tests.mute.\(UUID().uuidString)")!
+        InboxMutedChats.toggle(stablePeer.id, in: isolatedMuteDefaults)
+        #expect(runtime.chatViewModel.isConversationMuted(for: stablePeer, in: isolatedMuteDefaults))
+        let nowMutedAfterToggle = runtime.chatViewModel.toggleConversationMute(for: stablePeer, in: isolatedMuteDefaults)
+        #expect(!nowMutedAfterToggle)
+        #expect(!runtime.chatViewModel.isConversationMuted(for: stablePeer, in: isolatedMuteDefaults))
+        #expect(!InboxMutedChats.isMuted(stablePeer.id, in: isolatedMuteDefaults))
+        #expect(!InboxMutedChats.isMuted(fingerprint, in: isolatedMuteDefaults))
+        // Toggling back on stores under the canonical fingerprint key.
+        let remuted = runtime.chatViewModel.toggleConversationMute(for: stablePeer, in: isolatedMuteDefaults)
+        #expect(remuted)
+        #expect(InboxMutedChats.isMuted(fingerprint, in: isolatedMuteDefaults))
+
+        // Tapping a geohash notification handles the internal deeplink in-process,
+        // dismisses the open DM, teleports to the geohash, and clears its delivered alerts.
+        runtime.handleNotificationResponse(
+            identifier: "geo-activity-u4pru-1",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == nil)
+        await waitUntil {
+            if case .location(let channel) = runtime.locationChannelsModel.selectedChannel {
+                return channel.geohash == "u4pru"
+            }
+            return false
+        }
+        if case .location(let channel) = runtime.locationChannelsModel.selectedChannel {
+            #expect(channel.geohash == "u4pru")
+        } else {
+            Issue.record("Expected geohash notification tap to select location channel u4pru")
+        }
+        #expect(clearedThreadBatches.contains { $0.contains(NotificationService.geohashThreadID(for: "u4pru")) })
+
+        // Foreground geohash suppression: NOT suppressed when selectedChannel is u4pru
+        // but Places Chat isn't visible (e.g. switched to Chats, Settings, or Place Feed).
+        runtime.appChromeModel.visibleGeohashChat = nil
+        let geoHiddenTabMentionOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "mention-geo-hidden",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(geoHiddenTabMentionOpts == [.banner, .sound])
+        let geoHiddenTabActivityOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "geo-activity-u4pru-hidden",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(geoHiddenTabActivityOpts == [.banner, .sound])
+
+        // Suppressed when Places Chat for u4pru is visibly on screen.
+        runtime.appChromeModel.visibleGeohashChat = "u4pru"
+        let geoChatOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "geo-activity-u4pru-2",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(geoChatOpts.isEmpty)
+
+        let geoMentionOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "mention-geo-1",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(geoMentionOpts.isEmpty)
+        runtime.appChromeModel.visibleGeohashChat = nil
+
+        // Tapping Nearby or a mesh mention routes to the Nearby tab and clears nearby/mention threads.
+        runtime.handleNotificationResponse(
+            identifier: "network-available",
+            userInfo: ["target": NotificationService.nearbyTargetValue]
+        )
+        #expect(runtime.appChromeModel.requestedRootTab == .nearby)
+        await waitUntil { runtime.locationChannelsModel.selectedChannel == .mesh }
+        #expect(runtime.locationChannelsModel.selectedChannel == .mesh)
+        #expect(clearedThreadBatches.contains {
+            $0.contains(NotificationService.nearbyThreadID) && $0.contains(NotificationService.meshMentionsThreadID)
+        })
+
+        // Foreground Nearby & Mesh Mention suppression while viewing Nearby.
+        runtime.publicChatModel.setViewingNearbyMesh(true)
+        let nearbyOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "network-available",
+            userInfo: ["target": NotificationService.nearbyTargetValue]
+        )
+        #expect(nearbyOpts.isEmpty)
+        let meshMentionOpts = await runtime.presentationOptions(
+            forNotificationIdentifier: "mention-mesh-1",
+            userInfo: ["target": NotificationService.nearbyTargetValue]
+        )
+        #expect(meshMentionOpts.isEmpty)
+
+        runtime.publicChatModel.setViewingNearbyMesh(false)
+        let nearbyOptsAway = await runtime.presentationOptions(
+            forNotificationIdentifier: "network-available",
+            userInfo: ["target": NotificationService.nearbyTargetValue]
+        )
+        #expect(nearbyOptsAway == [.banner, .sound])
+
+        // Tapping a verification notification opens the peer's chat.
+        runtime.handleNotificationResponse(
+            identifier: "verify-success-1",
+            userInfo: ["peerID": stablePeer.id]
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == stablePeer)
+
+        // Returning users (onboarding already done) request authorization on start().
+        shouldRequestAtStart = true
+        let returningRuntime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        returningRuntime.start()
+        #expect(requestAuthCount == 1)
     }
 }

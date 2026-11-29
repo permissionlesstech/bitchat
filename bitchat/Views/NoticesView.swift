@@ -28,7 +28,7 @@ struct NoticesView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @State private var tab: Tab
     @State private var draft: String = ""
     @State private var urgent = false
@@ -286,17 +286,11 @@ struct NoticesView: View {
             )
         }
 
-        static let relativeFormatter: RelativeDateTimeFormatter = {
-            let f = RelativeDateTimeFormatter()
-            f.unitsStyle = .abbreviated
-            return f
-        }()
-
         static func fades(_ expiresAt: Date) -> String {
             String(
                 format: String(localized: "notices.fades", defaultValue: "fades %@", comment: "Shown on notices with an expiry; placeholder is a localized relative time like 'in 23h'"),
                 locale: .current,
-                relativeFormatter.localizedString(for: expiresAt, relativeTo: Date())
+                PlaceFeedTimestamp.relativeFormatter.localizedString(for: expiresAt, relativeTo: Date())
             )
         }
 
@@ -324,13 +318,14 @@ struct NoticesView: View {
         #endif
         .themedSheetBackground()
         .onAppear {
+            board.pruneExpired()
             if tab == .geo && geoTabNeedsDeviceLocation,
                Self.revealsNearbyNotes(onSwitchingTo: .geo, geoGeohash: geoGeohash) {
                 NearbyNotesCounter.shared.reveal()
             }
             reconcileGeoSession()
         }
-        .onChange(of: tab) { newTab in
+        .onChange(of: tab) { _, newTab in
             if newTab == .geo {
                 if Self.revealsNearbyNotes(onSwitchingTo: newTab, geoGeohash: geoGeohash) {
                     NearbyNotesCounter.shared.reveal()
@@ -344,16 +339,16 @@ struct NoticesView: View {
         }
         // Catches both grant and revocation. Revocation must balance the live
         // refresh and release a device-derived building REQ immediately.
-        .onChange(of: locationChannelsModel.permissionState) { _ in
+        .onChange(of: locationChannelsModel.permissionState) {
             reconcileGeoSession()
         }
-        .onChange(of: geoGeohash) { _ in
+        .onChange(of: geoGeohash) {
             reconcileGeoSession()
         }
-        .onChange(of: geoTabNeedsDeviceLocation) { _ in
+        .onChange(of: geoTabNeedsDeviceLocation) {
             reconcileGeoSession()
         }
-        .onChange(of: scenePhase) { _ in
+        .onChange(of: scenePhase) {
             reconcileGeoSession()
         }
         .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
@@ -404,8 +399,9 @@ struct NoticesView: View {
                     .foregroundColor(palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+            .padding(.top, 2)
+            .padding(.bottom, 10)
             .themedSurface()
         }
     }
@@ -426,6 +422,7 @@ struct NoticesView: View {
             NoticesList(
                 items: UnifiedNotices.merge(posts: board.posts(forGeohash: ""), notes: []),
                 showsSource: false,
+                loadStatus: nil,
                 board: board,
                 notesManager: nil
             )
@@ -636,6 +633,23 @@ struct NoticesView: View {
     }
 }
 
+/// Value snapshot of `LocationNotesManager`'s loading state so `NoticesList`
+/// re-renders when state/initialLoadComplete/errorMessage change even while
+/// `items` is unchanged (e.g. empty geohash finishing EOSE or transitioning to
+/// `.connecting`/`.noRelays`).
+private struct NotesLoadStatus: Equatable {
+    let state: LocationNotesManager.State
+    let initialLoadComplete: Bool
+    let errorMessage: String?
+
+    @MainActor
+    init(_ manager: LocationNotesManager) {
+        self.state = manager.state
+        self.initialLoadComplete = manager.initialLoadComplete
+        self.errorMessage = manager.errorMessage
+    }
+}
+
 /// The geo tab's list: renders the sheet-owned Nostr notes subscription
 /// merged with the board posts for the same geohash. The manager lives on
 /// `NoticesView` so the composer can post through the same instance (∞
@@ -658,6 +672,7 @@ private struct GeoNoticesList: View {
                 notes: notesManager.notes
             ),
             showsSource: true,
+            loadStatus: NotesLoadStatus(notesManager),
             board: board,
             notesManager: notesManager
         )
@@ -669,6 +684,7 @@ private struct GeoNoticesList: View {
 private struct NoticesList: View {
     let items: [NoticeItem]
     let showsSource: Bool
+    let loadStatus: NotesLoadStatus?
     let board: BoardManager
     let notesManager: LocationNotesManager?
 
@@ -680,6 +696,7 @@ private struct NoticesList: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 statusRows
+                    .padding(.horizontal, max(0, ChromeMetrics.sheetHeaderHorizontalPadding - 16))
 
                 if items.isEmpty {
                     if showEmptyState {
@@ -711,6 +728,9 @@ private struct NoticesList: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
+        .refreshable {
+            notesManager?.refresh()
+        }
         .scrollDismissesKeyboard(.interactively)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -718,16 +738,16 @@ private struct NoticesList: View {
     /// Notes may still be loading or unreachable; only claim "no notices yet"
     /// once the sources settled.
     private var showEmptyState: Bool {
-        guard let notesManager else { return true }
-        return notesManager.initialLoadComplete
-            && notesManager.state != .loading
-            && notesManager.state != .connecting
+        guard let loadStatus else { return true }
+        return loadStatus.initialLoadComplete
+            && loadStatus.state != .loading
+            && loadStatus.state != .connecting
     }
 
     @ViewBuilder
     private var statusRows: some View {
-        if let notesManager {
-            if notesManager.state == .loading && !notesManager.initialLoadComplete {
+        if let loadStatus {
+            if loadStatus.state == .loading && !loadStatus.initialLoadComplete {
                 HStack(spacing: 10) {
                     ProgressView()
                     Text(Strings.loadingNotes)
@@ -736,7 +756,7 @@ private struct NoticesList: View {
                     Spacer()
                 }
                 .padding(.vertical, 8)
-            } else if notesManager.state == .connecting {
+            } else if loadStatus.state == .connecting {
                 HStack(spacing: 10) {
                     ProgressView()
                     Text(Strings.connectingRelays)
@@ -745,19 +765,19 @@ private struct NoticesList: View {
                     Spacer()
                 }
                 .padding(.vertical, 8)
-            } else if notesManager.state == .noRelays {
+            } else if loadStatus.state == .noRelays {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(Strings.noRelaysNearby)
                         .bitchatFont(size: 13, weight: .semibold)
                     Text(Strings.relaysRetryHint)
                         .bitchatFont(size: 12)
                         .foregroundColor(palette.secondary)
-                    Button(Strings.retry) { notesManager.refresh() }
+                    Button(Strings.retry) { notesManager?.refresh() }
                         .bitchatFont(size: 12)
                         .buttonStyle(.plain)
                 }
                 .padding(.bottom, 8)
-            } else if let error = notesManager.errorMessage {
+            } else if let error = loadStatus.errorMessage {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -766,7 +786,7 @@ private struct NoticesList: View {
                             .bitchatFont(size: 12)
                         Spacer()
                     }
-                    Button(Strings.dismissError) { notesManager.clearError() }
+                    Button(Strings.dismissError) { notesManager?.clearError() }
                         .bitchatFont(size: 12)
                         .buttonStyle(.plain)
                 }
@@ -789,6 +809,15 @@ private struct NoticesList: View {
         case .board(let post):
             // Tombstones the board post and retracts the bridged Nostr copy.
             board.deletePost(post)
+            // Post-relaunch fallback: if the in-memory bridgedEventIDs map was
+            // lost across restart and our own bridged kind-1 copy is loaded,
+            // delete it too so it does not reappear once the board copy vanishes.
+            if let notesManager,
+               let bridgedNote = notesManager.notes.first(where: {
+                   notesManager.isOwnNote($0) && UnifiedNotices.isBridgedCopy(post: post, note: $0)
+               }) {
+                notesManager.delete(note: bridgedNote)
+            }
         case .nostr(let note):
             notesManager?.delete(note: note)
         }
@@ -815,7 +844,7 @@ private struct NoticesList: View {
                     .bitchatFont(size: 13, weight: .semibold)
                     .foregroundColor(palette.primary)
                     .lineLimit(1)
-                Text(Self.timestampText(for: item.createdAt))
+                Text(PlaceFeedTimestamp.text(for: item.createdAt))
                     .bitchatFont(size: 11)
                     .foregroundColor(palette.secondary)
                 if let expiresAt = item.expiresAt, expiresAt > Date() {
@@ -878,30 +907,4 @@ private struct NoticesList: View {
         .clipShape(Capsule())
         .accessibilityLabel(item.isBoardPost ? Strings.meshSource : Strings.nostrSource)
     }
-
-    // MARK: - Timestamp Formatting
-
-    private static func timestampText(for date: Date) -> String {
-        let now = Date()
-        if let days = Calendar.current.dateComponents([.day], from: date, to: now).day, days < 7 {
-            // The whole "3 hr ago" phrase must come from the formatter —
-            // gluing an English "ago" onto a localized duration ships the
-            // wrong word order to most locales ("hace 3 h", "vor 3 Std").
-            return NoticesView.Strings.relativeFormatter.localizedString(for: date, relativeTo: now)
-        }
-        let sameYear = Calendar.current.isDate(date, equalTo: now, toGranularity: .year)
-        return (sameYear ? absDateFormatter : absDateYearFormatter).string(from: date)
-    }
-
-    private static let absDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d")
-        return f
-    }()
-
-    private static let absDateYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d, y")
-        return f
-    }()
 }

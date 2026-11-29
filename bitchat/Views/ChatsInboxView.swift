@@ -14,10 +14,10 @@ import BitFoundation
 import SwiftUI
 
 struct ChatsInboxView: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var publicChatModel: PublicChatModel
-    @EnvironmentObject private var peerListModel: PeerListModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(PublicChatModel.self) private var publicChatModel
+    @Environment(PeerListModel.self) private var peerListModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
@@ -55,15 +55,8 @@ struct ChatsInboxView: View {
 
         Group {
             if theme.usesGlassChrome {
-                if #available(iOS 17.0, macOS 14.0, *) {
-                    content
-                        .overlay(alignment: .top) { topBar }
-                } else {
-                    VStack(spacing: 0) {
-                        topBar
-                        content
-                    }
-                }
+                content
+                    .overlay(alignment: .top) { topBar }
             } else {
                 VStack(spacing: 0) {
                     topBar
@@ -421,13 +414,9 @@ struct ChatsInboxView: View {
         #endif
 
         if theme.usesGlassChrome {
-            if #available(iOS 17.0, macOS 14.0, *) {
-                list
-                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
-            } else {
-                list
-            }
+            list
+                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
+                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
         } else {
             list
         }

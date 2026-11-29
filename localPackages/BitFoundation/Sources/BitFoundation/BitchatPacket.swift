@@ -12,7 +12,7 @@ import struct Foundation.Data
 /// Encapsulates all data needed for routing through the mesh network,
 /// including TTL for hop limiting and optional encryption.
 /// - Note: Packets larger than BLE MTU (512 bytes) are automatically fragmented
-public struct BitchatPacket: Codable {
+public struct BitchatPacket: Codable, Sendable {
     public let version: UInt8
     public let type: UInt8
     public let senderID: Data

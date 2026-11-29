@@ -63,6 +63,9 @@ final class FavoritesPersistenceService: ObservableObject {
     }
     @Published private(set) var mutualFavorites: Set<Data> = []
     private var noiseKeyByNostrKey: [String: Data] = [:] // npub and lowercase hex -> Noise pubkey
+    private var favoriteByFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
+    private let jsonEncoder = JSONEncoder()
+    private let jsonDecoder = JSONDecoder()
     
     static let shared = FavoritesPersistenceService()
 
@@ -162,9 +165,17 @@ final class FavoritesPersistenceService: ObservableObject {
         noiseKeyByNostrKey[nostrPubkey] ?? noiseKeyByNostrKey[nostrPubkey.lowercased()]
     }
 
+    /// O(1) lookup by SHA-256 Noise identity fingerprint, avoiding per-call
+    /// `sha256Fingerprint()` hashing across all favorites on `@MainActor`.
+    func favorite(forFingerprint fingerprint: String) -> (noiseKey: Data, relationship: FavoriteRelationship)? {
+        favoriteByFingerprint[fingerprint]
+    }
+
     private func rebuildNostrKeyIndex() {
         var index: [String: Data] = [:]
         index.reserveCapacity(favorites.count * 2)
+        var byFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
+        byFingerprint.reserveCapacity(favorites.count)
         // Sort deterministically so mutual favorites and newer updates win
         // consistently if two records ever share a Nostr key.
         let ordered = favorites.sorted { lhs, rhs in
@@ -177,6 +188,7 @@ final class FavoritesPersistenceService: ObservableObject {
             return lhs.key.hexEncodedString() < rhs.key.hexEncodedString()
         }
         for (noiseKey, relationship) in ordered {
+            byFingerprint[noiseKey.sha256Fingerprint()] = (noiseKey, relationship)
             guard let storedKey = relationship.peerNostrPublicKey, !storedKey.isEmpty else { continue }
             index[storedKey] = noiseKey
             index[storedKey.lowercased()] = noiseKey
@@ -188,6 +200,7 @@ final class FavoritesPersistenceService: ObservableObject {
             }
         }
         noiseKeyByNostrKey = index
+        favoriteByFingerprint = byFingerprint
     }
     
     /// Add or update a favorite
@@ -577,8 +590,7 @@ final class FavoritesPersistenceService: ObservableObject {
         // Saving favorite relationships to keychain
         
         do {
-            let encoder = JSONEncoder()
-            let data = try encoder.encode(relationships)
+            let data = try jsonEncoder.encode(relationships)
             
             // Store in keychain for security
             keychain.save(
@@ -626,8 +638,7 @@ final class FavoritesPersistenceService: ObservableObject {
 
     private func decodeAndDeduplicate(_ data: Data) -> (favorites: [Data: FavoriteRelationship], needsCleanup: Bool)? {
         do {
-            let decoder = JSONDecoder()
-            let relationships = try decoder.decode([FavoriteRelationship].self, from: data)
+            let relationships = try jsonDecoder.decode([FavoriteRelationship].self, from: data)
             
             SecureLogger.info("✅ Loaded \(relationships.count) favorite relationships", category: .session)
             

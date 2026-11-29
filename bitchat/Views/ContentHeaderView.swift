@@ -12,13 +12,13 @@
 import SwiftUI
 
 struct ContentHeaderView: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @EnvironmentObject private var peerListModel: PeerListModel
-    @EnvironmentObject private var boardAlertsModel: BoardAlertsModel
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PeerListModel.self) private var peerListModel
+    @Environment(BoardAlertsModel.self) private var boardAlertsModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
     @ObservedObject private var bridgeService = BridgeService.shared
-    @ObservedObject private var pttPreferences = PTTPreferences.shared
+    private let pttPreferences = PTTPreferences.shared
     @ThemedPalette private var palette
 
     @Binding var showSidebar: Bool
@@ -27,6 +27,7 @@ struct ContentHeaderView: View {
     var onSelectTab: ((AppRootTab) -> Void)? = nil
     var onBack: (() -> Void)? = nil
     var placeTitle: String? = nil
+    var placeMode: Binding<PlaceRoomMode>? = nil
     var isSearchActive: Bool = false
     var onToggleSearch: (() -> Void)? = nil
     var onOpenWalkieTalkie: (() -> Void)? = nil
@@ -44,6 +45,7 @@ struct ContentHeaderView: View {
     }
 
     var body: some View {
+        @Bindable var chrome = appChromeModel
         let countAndColor = channelPeopleCountAndColor()
         let headerCountColor = countAndColor.1
         let headerOtherPeersCount: Int = {
@@ -145,6 +147,10 @@ struct ContentHeaderView: View {
                 .modifier(PulsingOpacityModifier(active: someoneSpeaking))
             }
 
+            if let placeMode {
+                placeModeToggle(selection: placeMode)
+            }
+
             if let onToggleSearch {
                 TopBarIconButton(
                     systemImage: "magnifyingglass",
@@ -155,39 +161,76 @@ struct ContentHeaderView: View {
             }
 
             if case .location(let channel) = locationChannelsModel.selectedChannel {
-                TopBarIconButton(
-                    systemImage: locationChannelsModel.isBookmarked(channel.geohash) ? "bookmark.fill" : "bookmark",
-                    accessibilityLabel: String(
-                        format: String(localized: "content.accessibility.toggle_bookmark", comment: "Accessibility label for toggling a geohash bookmark"),
-                        locale: .current,
-                        channel.geohash
-                    ),
-                    color: locationChannelsModel.isBookmarked(channel.geohash) ? palette.locationAccent : palette.secondary,
-                    action: { locationChannelsModel.toggleBookmark(channel.geohash) }
-                )
+                if placeMode != nil {
+                    Menu {
+                        Button {
+                            locationChannelsModel.toggleBookmark(channel.geohash)
+                        } label: {
+                            Label(
+                                String(
+                                    format: String(localized: "content.accessibility.toggle_bookmark", comment: "Accessibility label for toggling a geohash bookmark"),
+                                    locale: .current,
+                                    channel.geohash
+                                ),
+                                systemImage: locationChannelsModel.isBookmarked(channel.geohash) ? "bookmark.fill" : "bookmark"
+                            )
+                        }
+                        Button {
+                            requestHeaderShare(forGeohash: channel.geohash)
+                        } label: {
+                            Label(
+                                String(localized: "channel.share.action", defaultValue: "share channel", comment: "Accessibility label for sharing the active location channel"),
+                                systemImage: "square.and.arrow.up"
+                            )
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: ChromeMetrics.iconSize, weight: .medium))
+                            .foregroundColor(locationChannelsModel.isBookmarked(channel.geohash) ? palette.locationAccent : palette.secondary)
+                            .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .buttonStyle(.plain)
+                } else {
+                    TopBarIconButton(
+                        systemImage: locationChannelsModel.isBookmarked(channel.geohash) ? "bookmark.fill" : "bookmark",
+                        accessibilityLabel: String(
+                            format: String(localized: "content.accessibility.toggle_bookmark", comment: "Accessibility label for toggling a geohash bookmark"),
+                            locale: .current,
+                            channel.geohash
+                        ),
+                        color: locationChannelsModel.isBookmarked(channel.geohash) ? palette.locationAccent : palette.secondary,
+                        action: { locationChannelsModel.toggleBookmark(channel.geohash) }
+                    )
 
-                TopBarIconButton(
-                    systemImage: "square.and.arrow.up",
-                    accessibilityLabel: String(localized: "channel.share.action", defaultValue: "share channel", comment: "Accessibility label for sharing the active location channel"),
-                    color: palette.secondary,
-                    action: { requestHeaderShare(forGeohash: channel.geohash) }
-                )
+                    TopBarIconButton(
+                        systemImage: "square.and.arrow.up",
+                        accessibilityLabel: String(localized: "channel.share.action", defaultValue: "share channel", comment: "Accessibility label for sharing the active location channel"),
+                        color: palette.secondary,
+                        action: { requestHeaderShare(forGeohash: channel.geohash) }
+                    )
+                }
             }
 
-            TopBarIconButton(
-                systemImage: scopeHasNotices || unseenNoticesCount > 0 ? "pin.fill" : "pin",
-                accessibilityLabel: String(localized: "content.accessibility.notices", defaultValue: "Notices", comment: "Accessibility label for the notices button"),
-                color: scopeHasNotices || unseenNoticesCount > 0 ? Color.orange : palette.secondary,
-                badgeCount: unseenNoticesCount,
-                action: {
-                    if case .location(let channel) = locationChannelsModel.selectedChannel {
-                        boardAlertsModel.markSeen(forScopes: [channel.geohash])
-                    } else {
-                        boardAlertsModel.markSeen(forScopes: [""])
+            if placeMode == nil {
+                let hasNotices = scopeHasNotices || unseenNoticesCount > 0
+                TopBarIconButton(
+                    systemImage: hasNotices ? "pin.fill" : "pin",
+                    accessibilityLabel: String(localized: "content.accessibility.notices", defaultValue: "Notices", comment: "Accessibility label for the notices button"),
+                    color: hasNotices ? Color.orange : palette.secondary,
+                    badgeCount: unseenNoticesCount,
+                    action: {
+                        if case .location(let channel) = locationChannelsModel.selectedChannel {
+                            boardAlertsModel.markSeen(forScopes: [channel.geohash])
+                        } else {
+                            boardAlertsModel.markSeen(forScopes: [""])
+                        }
+                        appChromeModel.presentNotices()
                     }
-                    appChromeModel.presentNotices()
-                }
-            )
+                )
+            }
 
             if case .location = locationChannelsModel.selectedChannel {
                 Button {
@@ -221,13 +264,8 @@ struct ContentHeaderView: View {
         .onReceive(BoardStore.shared.$postsSnapshot) { posts in
             boardPosts = posts
         }
-        .sheet(isPresented: $appChromeModel.isLocationChannelsSheetPresented) {
-            LocationChannelsSheet(isPresented: $appChromeModel.isLocationChannelsSheetPresented)
-                .environmentObject(locationChannelsModel)
-                .environmentObject(peerListModel)
-        }
         .sheet(
-            isPresented: $appChromeModel.isNoticesSheetPresented,
+            isPresented: $chrome.isNoticesSheetPresented,
             onDismiss: { appChromeModel.noticesSheetPrefersGeoTab = false }
         ) {
             NoticesView(
@@ -236,18 +274,18 @@ struct ContentHeaderView: View {
                 initialTab: initialNoticesTab,
                 lockedScope: initialNoticesTab
             )
-            .environmentObject(locationChannelsModel)
+            .environment(locationChannelsModel)
         }
         .onAppear {
             locationChannelsModel.refreshMeshChannelsIfNeeded()
         }
-        .onChange(of: locationChannelsModel.selectedChannel) { _ in
+        .onChange(of: locationChannelsModel.selectedChannel) {
             locationChannelsModel.refreshMeshChannelsIfNeeded()
         }
-        .onChange(of: locationChannelsModel.permissionState) { _ in
+        .onChange(of: locationChannelsModel.permissionState) {
             locationChannelsModel.refreshMeshChannelsIfNeeded()
         }
-        .alert(String(localized: "content.alert.screenshot.title"), isPresented: $appChromeModel.showScreenshotPrivacyWarning) {
+        .alert(String(localized: "content.alert.screenshot.title"), isPresented: $chrome.showScreenshotPrivacyWarning) {
             Button(String(localized: "common.ok"), role: .cancel) {}
         } message: {
             Text(String(localized: "content.alert.screenshot.message"))
@@ -277,6 +315,41 @@ struct ContentHeaderView: View {
         }
     }
 
+    private func placeModeToggle(selection: Binding<PlaceRoomMode>) -> some View {
+        HStack(spacing: 2) {
+            ForEach(PlaceRoomMode.allCases) { mode in
+                let isSelected = selection.wrappedValue == mode
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        selection.wrappedValue = mode
+                    }
+                } label: {
+                    Text(
+                        mode == .chat
+                            ? String(localized: "place_feed.mode.chat", defaultValue: "Chat", comment: "Segment label for real-time chat inside a Place room")
+                            : String(localized: "place_feed.mode.feed", defaultValue: "Feed", comment: "Segment label for the persistent Place Feed inside a Place room")
+                    )
+                    .bitchatFont(size: 12, weight: isSelected ? .semibold : .medium)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(isSelected ? palette.accent : Color.clear)
+                    .foregroundColor(isSelected ? palette.accentForeground : palette.secondary)
+                    .clipShape(Capsule())
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(palette.cardBackground)
+        .overlay(
+            Capsule().stroke(palette.cardBorder, lineWidth: 1)
+        )
+        .clipShape(Capsule())
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(String(localized: "place_feed.accessibility.mode_picker", defaultValue: "Place view mode", comment: "Accessibility label for the Chat / Feed mode switcher in a Place room"))
+    }
+
     private func requestHeaderShare(forGeohash geohash: String) {
         if ChannelShare.shouldWarn(forGeohash: geohash) {
             pendingShareGeohash = geohash
@@ -299,12 +372,13 @@ private extension ContentHeaderView {
     }
 
     var scopeHasNotices: Bool {
+        let nowMs = UInt64(max(0, Date().timeIntervalSince1970) * 1000)
         if case .location(let channel) = locationChannelsModel.selectedChannel {
             let isCurrentBuilding = channel.geohash == locationChannelsModel.currentBuildingGeohash
-            return boardPosts.contains { $0.geohash == channel.geohash }
+            return boardPosts.contains { $0.geohash == channel.geohash && $0.expiresAt > nowMs }
                 || (isCurrentBuilding && nearbyNotes.noteCount > 0)
         }
-        return boardPosts.contains { $0.geohash.isEmpty }
+        return boardPosts.contains { $0.geohash.isEmpty && $0.expiresAt > nowMs }
     }
 
     var unseenNoticesCount: Int {

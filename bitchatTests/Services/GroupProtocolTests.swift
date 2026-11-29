@@ -371,4 +371,104 @@ struct GroupProtocolTests {
         )
         #expect(atEpoch1 != atEpoch2)
     }
+
+    @Test func sealedMessageRoundTripsSignedSenderNostrBindingAndRejectsTampering() throws {
+        let aliceNostr = try NostrIdentity.generate()
+        let eveNostr = try NostrIdentity.generate()
+        let validBinding = try #require(GroupCrypto.makeSignedNostrBinding(
+            senderSigningKey: creator.member.signingKey,
+            nostrIdentity: aliceNostr,
+            signWithEd25519: creator.sign
+        ))
+
+        let payloadWithNostr = try GroupCrypto.sealMessage(
+            content: "hello hybrid",
+            messageID: "msg-nostr-1",
+            senderNickname: "alice",
+            senderSigningKey: creator.member.signingKey,
+            senderNostrBinding: validBinding,
+            timestampMs: 1_700_000_000_000,
+            groupID: groupID,
+            epoch: 1,
+            key: key,
+            sign: creator.sign
+        )
+        let envelopeWithNostr = try #require(GroupMessageEnvelope.decode(payloadWithNostr))
+        let openedWithNostr = try GroupCrypto.openMessage(envelopeWithNostr, key: key)
+        #expect(openedWithNostr.content == "hello hybrid")
+        #expect(openedWithNostr.senderNostrPubkeyHex == aliceNostr.publicKeyHex.lowercased())
+
+        // Attack 1 (Codex P1): Eve has the epoch key and splices her own valid
+        // signed binding onto Alice's message -> Ed25519 binding fails against
+        // Alice's senderSigningKey, so senderNostrPubkeyHex MUST be nil.
+        let eveBinding = try #require(GroupCrypto.makeSignedNostrBinding(
+            senderSigningKey: member.member.signingKey,
+            nostrIdentity: eveNostr,
+            signWithEd25519: member.sign
+        ))
+        let splicedPayload = try GroupCrypto.sealMessage(
+            content: "hello hybrid",
+            messageID: "msg-nostr-spliced",
+            senderNickname: "alice",
+            senderSigningKey: creator.member.signingKey,
+            senderNostrBinding: eveBinding,
+            timestampMs: 1_700_000_000_000,
+            groupID: groupID,
+            epoch: 1,
+            key: key,
+            sign: creator.sign
+        )
+        let splicedEnvelope = try #require(GroupMessageEnvelope.decode(splicedPayload))
+        let openedSpliced = try GroupCrypto.openMessage(splicedEnvelope, key: key)
+        #expect(openedSpliced.content == "hello hybrid")
+        #expect(openedSpliced.senderNostrPubkeyHex == nil)
+
+        // Attack 2: Eve signs Ed25519 claiming Alice's Nostr pubkey without
+        // Alice's Schnorr proof -> Schnorr verification fails -> nil.
+        let aliceNostrBytes = try #require(Data(hexString: aliceNostr.publicKeyHex))
+        let forgedEd25519Sig = try #require(member.sign(
+            GroupCrypto.nostrBindingContent(
+                senderSigningKey: member.member.signingKey,
+                nostrPubkey: aliceNostrBytes
+            )
+        ))
+        let forgedBinding = GroupCrypto.SignedNostrBinding(
+            nostrPubkey: aliceNostrBytes,
+            ed25519Signature: forgedEd25519Sig,
+            schnorrSignature: eveBinding.schnorrSignature
+        )
+        let forgedPayload = try GroupCrypto.sealMessage(
+            content: "claiming victim nostr",
+            messageID: "msg-nostr-forged",
+            senderNickname: "eve",
+            senderSigningKey: member.member.signingKey,
+            senderNostrBinding: forgedBinding,
+            timestampMs: 1_700_000_000_002,
+            groupID: groupID,
+            epoch: 1,
+            key: key,
+            sign: member.sign
+        )
+        let forgedEnvelope = try #require(GroupMessageEnvelope.decode(forgedPayload))
+        let openedForged = try GroupCrypto.openMessage(forgedEnvelope, key: key)
+        #expect(openedForged.content == "claiming victim nostr")
+        #expect(openedForged.senderNostrPubkeyHex == nil)
+
+        // Legacy messages without senderNostrBinding still open cleanly with nil.
+        let payloadLegacy = try GroupCrypto.sealMessage(
+            content: "hello legacy",
+            messageID: "msg-legacy-1",
+            senderNickname: "alice",
+            senderSigningKey: creator.member.signingKey,
+            timestampMs: 1_700_000_000_001,
+            groupID: groupID,
+            epoch: 1,
+            key: key,
+            sign: creator.sign
+        )
+        let envelopeLegacy = try #require(GroupMessageEnvelope.decode(payloadLegacy))
+        let openedLegacy = try GroupCrypto.openMessage(envelopeLegacy, key: key)
+        #expect(openedLegacy.content == "hello legacy")
+        #expect(openedLegacy.senderNostrPubkeyHex == nil)
+    }
 }

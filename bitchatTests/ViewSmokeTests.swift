@@ -41,7 +41,6 @@ private struct SmokeFeatureModels {
     let verificationModel: VerificationModel
     let conversationUIModel: ConversationUIModel
     let composerAutocompleteModel: ComposerAutocompleteModel
-    let composerDraftModel: ComposerDraftModel
     let peerListModel: PeerListModel
     let boardAlertsModel: BoardAlertsModel
     let sharedContentImportModel: SharedContentImportModel
@@ -54,7 +53,6 @@ private struct SmokeFeatureModels {
             verificationModel: verificationModel,
             conversationUIModel: conversationUIModel,
             composerAutocompleteModel: composerAutocompleteModel,
-            composerDraftModel: composerDraftModel,
             locationChannelsModel: locationChannelsModel,
             peerListModel: peerListModel,
             appChromeModel: appChromeModel,
@@ -97,7 +95,6 @@ private func makeSmokeFeatureModels(for viewModel: ChatViewModel) -> SmokeFeatur
         conversations: conversations
     )
     let composerAutocompleteModel = ComposerAutocompleteModel(chatViewModel: viewModel)
-    let composerDraftModel = ComposerDraftModel()
     let peerListModel = PeerListModel(
         chatViewModel: viewModel,
         conversations: conversations,
@@ -121,7 +118,6 @@ private func makeSmokeFeatureModels(for viewModel: ChatViewModel) -> SmokeFeatur
         verificationModel: verificationModel,
         conversationUIModel: conversationUIModel,
         composerAutocompleteModel: composerAutocompleteModel,
-        composerDraftModel: composerDraftModel,
         peerListModel: peerListModel,
         boardAlertsModel: boardAlertsModel,
         sharedContentImportModel: SharedContentImportModel(store: nil)
@@ -138,14 +134,14 @@ private func installSmokeEnvironment<V: View>(
 
 @MainActor
 private struct ContentPeopleSheetHarness: View {
-    let draftModel: ComposerDraftModel
+    let draftModel = ComposerDraftModel()
     @State private var showSidebar = true
     @State private var selectedMessageSender: String?
     @State private var selectedMessageSenderID: PeerID?
     @State private var imagePreviewURL: URL?
     @State private var windowCountPrivate: [PeerID: Int] = [:]
     @State private var isAtBottomPrivate = true
-    @StateObject private var voiceRecordingVM = VoiceRecordingViewModel()
+    @State private var voiceRecordingVM = VoiceRecordingViewModel()
     @FocusState private var isTextFieldFocused: Bool
     @State private var mediaPickerMode: MediaPickerMode?
 
@@ -272,9 +268,9 @@ struct ViewSmokeTests {
         viewModel.verifiedFingerprints.insert(verifiedFingerprint)
 
         let verifiedView = FingerprintView(peerID: verifiedPeer)
-            .environmentObject(featureModels.verificationModel)
+            .environment(featureModels.verificationModel)
         let pendingView = FingerprintView(peerID: pendingPeer)
-            .environmentObject(featureModels.verificationModel)
+            .environment(featureModels.verificationModel)
 
         _ = mount(verifiedView)
         _ = mount(pendingView)
@@ -309,7 +305,7 @@ struct ViewSmokeTests {
                     set: { isPresented = $0 }
                 )
             )
-            .environmentObject(featureModels.verificationModel)
+            .environment(featureModels.verificationModel)
         )
     }
 
@@ -324,17 +320,15 @@ struct ViewSmokeTests {
         _ = mount(
             MeshPeerList(
                 onTapPeer: { _ in },
-                onToggleFavorite: { _ in },
                 onShowFingerprint: { _ in }
             )
-            .environmentObject(featureModels.peerListModel)
+            .environment(featureModels.peerListModel)
         )
         _ = MeshPeerList(
             onTapPeer: { _ in },
-            onToggleFavorite: { _ in },
             onShowFingerprint: { _ in }
         )
-        .environmentObject(featureModels.peerListModel)
+        .environment(featureModels.peerListModel)
 
         transport.peerFingerprints[blockedPeer] = blockedFingerprint
         identityManager.setBlocked(blockedFingerprint, isBlocked: true)
@@ -348,10 +342,9 @@ struct ViewSmokeTests {
         _ = mount(
             MeshPeerList(
                 onTapPeer: { _ in },
-                onToggleFavorite: { _ in },
                 onShowFingerprint: { _ in }
             )
-            .environmentObject(featureModels.peerListModel)
+            .environment(featureModels.peerListModel)
         )
 
         #expect(viewModel.hasUnreadMessages(for: blockedPeer))
@@ -373,14 +366,8 @@ struct ViewSmokeTests {
                     set: { messageText = $0 }
                 )
             )
-            .environmentObject(featureModels.privateConversationModel)
-            .environmentObject(featureModels.locationChannelsModel)
-        )
-
-        _ = mount(
-            LocationChannelsSheet(isPresented: .constant(true))
-                .environmentObject(featureModels.locationChannelsModel)
-                .environmentObject(featureModels.peerListModel)
+            .environment(featureModels.privateConversationModel)
+            .environment(featureModels.locationChannelsModel)
         )
 
         #expect(messageText == "/f")
@@ -448,7 +435,7 @@ struct ViewSmokeTests {
                 initialTab: .geo,
                 notesManager: noRelayManager
             )
-            .environmentObject(featureModels.locationChannelsModel)
+            .environment(featureModels.locationChannelsModel)
         )
         _ = mount(
             NoticesView(
@@ -457,7 +444,7 @@ struct ViewSmokeTests {
                 initialTab: .geo,
                 notesManager: loadedManager
             )
-            .environmentObject(featureModels.locationChannelsModel)
+            .environment(featureModels.locationChannelsModel)
         )
         _ = mount(
             NoticesView(
@@ -465,7 +452,7 @@ struct ViewSmokeTests {
                 board: board,
                 initialTab: .mesh
             )
-            .environmentObject(featureModels.locationChannelsModel)
+            .environment(featureModels.locationChannelsModel)
         )
 
         #expect(loadedManager.notes.count == 1)
@@ -483,7 +470,7 @@ struct ViewSmokeTests {
         // AppInfoView's settings pane reads LocationChannelsModel from the
         // environment, so it can only render mounted with one installed.
         let appInfo = AppInfoView()
-            .environmentObject(LocationChannelsModel(manager: makeSmokeLocationManager()))
+            .environment(LocationChannelsModel(manager: makeSmokeLocationManager()))
         let header = SectionHeader("app_info.features.title")
         let featureRow = FeatureRow(info: feature)
         let paymentCashu = PaymentChipView(paymentType: .cashu("cashuA_test-token"))
@@ -525,25 +512,20 @@ struct ViewSmokeTests {
         // set (peerList / publicChat / privateInbox included). Missing any of
         // those crashes the NavigationStack sheet on some iOS versions (#1558).
         _ = mount(installSmokeEnvironment(ContentView(), featureModels: featureModels))
-        _ = mount(installSmokeEnvironment(ContentPeopleSheetHarness(draftModel: featureModels.composerDraftModel), featureModels: featureModels))
+        _ = mount(installSmokeEnvironment(ContentPeopleSheetHarness(), featureModels: featureModels))
 
         featureModels.privateConversationModel.openConversation(for: peerID)
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        _ = mount(installSmokeEnvironment(ContentPeopleSheetHarness(draftModel: featureModels.composerDraftModel), featureModels: featureModels))
+        _ = mount(installSmokeEnvironment(ContentPeopleSheetHarness(), featureModels: featureModels))
 
         #expect(featureModels.privateConversationModel.selectedPeerID == peerID)
         #expect(featureModels.privateConversationModel.selectedHeaderState?.headerPeerID == peerID)
     }
 
-    @Test("Root Bluetooth alert waits for location and notices sheets")
+    @Test("Root Bluetooth alert waits for notices sheet")
     func rootBluetoothAlertGuard_includesHeaderSheets() {
         #expect(!ContentRootModalPresentationState().hasPresentation)
-        #expect(
-            ContentRootModalPresentationState(
-                isLocationChannelsSheetPresented: true
-            ).hasPresentation
-        )
         #expect(
             ContentRootModalPresentationState(
                 isNoticesSheetPresented: true
@@ -661,10 +643,10 @@ struct ViewSmokeTests {
             deliveryStatus: .partiallyDelivered(reached: 1, total: 2)
         )
 
-        _ = mount(geohashPeopleList.environmentObject(featureModels.peerListModel))
-        _ = mount(geohashPeopleList.environmentObject(featureModels.peerListModel))
-        _ = mount(TextMessageView(message: truncatableMessage).environmentObject(featureModels.conversationUIModel))
-        _ = mount(TextMessageView(message: paymentMessage).environmentObject(featureModels.conversationUIModel))
+        _ = mount(geohashPeopleList.environment(featureModels.peerListModel))
+        _ = mount(geohashPeopleList.environment(featureModels.peerListModel))
+        _ = mount(TextMessageView(message: truncatableMessage).environment(featureModels.conversationUIModel))
+        _ = mount(TextMessageView(message: paymentMessage).environment(featureModels.conversationUIModel))
 
         #expect(truncatableMessage.content.count > TransportConfig.uiLongMessageLengthThreshold)
         #expect(paymentMessage.content.contains("lightning:") && paymentMessage.content.contains("cashu"))
@@ -673,11 +655,11 @@ struct ViewSmokeTests {
     @Test
     func voiceAndMediaViews_renderAndWarmCaches() async throws {
         let audioURL = try makeTemporaryAudioURL()
-        // Probed directly below. Deliberately a separate file from `audioURL`:
-        // `WaveformCache.shared` is process-wide and the mounted
-        // `VoiceNoteView` warms it for `audioURL` at the view's default bin
-        // width concurrently, so asserting an exact bin count for that URL
-        // races with the view's own cache write.
+        // Use a dedicated cache instance and separate audio URL for the direct
+        // probe: `WaveformCache.shared` is process-wide, so `VoiceNoteView`
+        // warms `audioURL` concurrently and parallel suites calling
+        // `panicClearAllData()` invoke `WaveformCache.shared.resetForPanic()`.
+        let waveformCache = WaveformCache()
         let waveformProbeURL = try makeTemporaryAudioURL()
         let imageURL = try makeTemporaryImageURL()
         defer {
@@ -685,7 +667,7 @@ struct ViewSmokeTests {
             try? FileManager.default.removeItem(at: waveformProbeURL)
             try? FileManager.default.removeItem(at: imageURL)
             WaveformCache.shared.purge(url: audioURL)
-            WaveformCache.shared.purge(url: waveformProbeURL)
+            waveformCache.purge(url: waveformProbeURL)
         }
 
         let waveformView = WaveformView(
@@ -719,7 +701,7 @@ struct ViewSmokeTests {
         _ = mount(voiceNoteView)
 
         let bins = await withCheckedContinuation { continuation in
-            WaveformCache.shared.waveform(for: waveformProbeURL, bins: 16) { values in
+            waveformCache.waveform(for: waveformProbeURL, bins: 16) { values in
                 continuation.resume(returning: values)
             }
         }
@@ -734,7 +716,7 @@ struct ViewSmokeTests {
         await VoiceRecorder.shared.cancelRecording(owner: VoiceRecorder.RecordingOwner())
 
         #expect(bins.count == 16)
-        #expect(WaveformCache.shared.cachedWaveform(for: waveformProbeURL)?.count == 16)
+        #expect(waveformCache.cachedWaveform(for: waveformProbeURL)?.count == 16)
         #expect(playback.duration > 0)
         #expect(playback.progress == 0)
     }

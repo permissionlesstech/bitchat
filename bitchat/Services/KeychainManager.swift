@@ -521,10 +521,13 @@ final class KeychainManager: KeychainManagerProtocol {
                                context: "Keychain save failed for key: \(key)", category: .keychain)
         }
 
-        // Retry transient errors with exponential backoff
+        // Retry transient errors with exponential backoff off the main thread
+        // (never stall UI rendering with blocking usleep on @MainActor).
         if result.isRecoverableError && retryCount > 0 {
-            let delayMs = UInt32((3 - retryCount) * 100) // 100ms, 200ms backoff
-            usleep(delayMs * 1000)
+            if !Thread.isMainThread {
+                let delayMs = UInt32((3 - retryCount) * 100) // 100ms, 200ms backoff
+                usleep(delayMs * 1000)
+            }
             SecureLogger.debug("Retrying keychain save for key: \(key), attempts remaining: \(retryCount)", category: .keychain)
             return saveDataWithResult(data, forKey: key, retryCount: retryCount - 1)
         }
