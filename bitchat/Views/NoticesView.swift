@@ -324,6 +324,7 @@ struct NoticesView: View {
         #endif
         .themedSheetBackground()
         .onAppear {
+            board.pruneExpired()
             if tab == .geo && geoTabNeedsDeviceLocation,
                Self.revealsNearbyNotes(onSwitchingTo: .geo, geoGeohash: geoGeohash) {
                 NearbyNotesCounter.shared.reveal()
@@ -789,6 +790,15 @@ private struct NoticesList: View {
         case .board(let post):
             // Tombstones the board post and retracts the bridged Nostr copy.
             board.deletePost(post)
+            // Post-relaunch fallback: if the in-memory bridgedEventIDs map was
+            // lost across restart and our own bridged kind-1 copy is loaded,
+            // delete it too so it does not reappear once the board copy vanishes.
+            if let notesManager,
+               let bridgedNote = notesManager.notes.first(where: {
+                   notesManager.isOwnNote($0) && UnifiedNotices.isBridgedCopy(post: post, note: $0)
+               }) {
+                notesManager.delete(note: bridgedNote)
+            }
         case .nostr(let note):
             notesManager?.delete(note: note)
         }

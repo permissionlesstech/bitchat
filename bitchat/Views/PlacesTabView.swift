@@ -17,6 +17,7 @@ struct PlacesTabView<RoomContent: View>: View {
     @EnvironmentObject private var appChromeModel: AppChromeModel
     @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
     @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
@@ -37,6 +38,7 @@ struct PlacesTabView<RoomContent: View>: View {
     @State private var showLocalPlaceNotes = false
     @State private var tabMode: PlacesTabMode = .explore
     @State private var showPublicProfileSheet = false
+    @State private var holdsNotesCounter = false
     @ObservedObject private var nearbyNotes = NearbyNotesCounter.shared
     @ObservedObject private var profileStore = NostrProfileStore.shared
 
@@ -50,9 +52,17 @@ struct PlacesTabView<RoomContent: View>: View {
         }
         .onAppear {
             locationChannelsModel.beginLiveRefresh()
+            if !holdsNotesCounter {
+                holdsNotesCounter = true
+                NearbyNotesCounter.shared.activate()
+            }
         }
         .onDisappear {
             locationChannelsModel.endLiveRefresh()
+            if holdsNotesCounter {
+                holdsNotesCounter = false
+                NearbyNotesCounter.shared.deactivate()
+            }
         }
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .active {
@@ -351,6 +361,9 @@ struct PlacesTabView<RoomContent: View>: View {
             }()
 
             Button {
+                if let building = locationChannelsModel.currentBuildingGeohash {
+                    appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [building])
+                }
                 showLocalPlaceNotes = true
             } label: {
                 ThemedCard {

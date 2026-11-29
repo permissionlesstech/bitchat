@@ -375,12 +375,13 @@ private extension ContentHeaderView {
     }
 
     var scopeHasNotices: Bool {
+        let nowMs = UInt64(max(0, Date().timeIntervalSince1970) * 1000)
         if case .location(let channel) = locationChannelsModel.selectedChannel {
             let isCurrentBuilding = channel.geohash == locationChannelsModel.currentBuildingGeohash
-            return boardPosts.contains { $0.geohash == channel.geohash }
+            return boardPosts.contains { $0.geohash == channel.geohash && $0.expiresAt > nowMs }
                 || (isCurrentBuilding && nearbyNotes.noteCount > 0)
         }
-        return boardPosts.contains { $0.geohash.isEmpty }
+        return boardPosts.contains { $0.geohash.isEmpty && $0.expiresAt > nowMs }
     }
 
     var unseenNoticesCount: Int {

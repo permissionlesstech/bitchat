@@ -27,6 +27,9 @@ struct LocationNotesDependencies {
     /// "loaded, empty" from "still connecting (Tor warming up)" when EOSE
     /// fires without data. Defaults to true so tests keep legacy behavior.
     var anyRelayConnected: @MainActor (_ relayUrls: [String]) -> Bool = { _ in true }
+    /// Whether outbound Nostr network activation is currently permitted.
+    /// Defaults to true so existing unit tests keep legacy behavior.
+    var activationAllowed: @MainActor () -> Bool = { true }
     /// Persistent primary Nostr identity used only when the user opts into
     /// posting with their public handle (`.publicHandle`).
     var publicIdentity: () throws -> NostrIdentity? = { nil }
@@ -90,6 +93,9 @@ struct LocationNotesDependencies {
         },
         anyRelayConnected: { relayUrls in
             NostrRelayManager.shared.isAnyRelayConnected(among: relayUrls)
+        },
+        activationAllowed: {
+            NetworkActivationService.shared.activationAllowed
         },
         publicIdentity: {
             try idBridge.getCurrentNostrIdentity()
@@ -226,8 +232,14 @@ final class LocationNotesManager: ObservableObject {
     private var ownReactionEventIDs: [String: String] = [:]
     /// Maps kind-7 reaction event ID -> (targetID, emoji, actorPubkey) so inbound NIP-09 deletions can retract reactions.
     private var reactionMetaByEventID: [String: (targetID: String, emoji: String, actorPubkey: String)] = [:]
-    /// Event IDs retracted by verified NIP-09 kind-5 deletions (prevents out-of-order replay resurrection).
+    /// Event IDs retracted by verified NIP-09 kind-5 deletions or local deletes
+    /// (prevents out-of-order replay or refresh resurrection).
     private var deletedEventIDs = Set<String>()
+    private var deletedEventOrder: [String] = []
+    /// NIP-09 kind-5 deletions that arrived before their target kind-1/kind-7
+    /// event (normal for descending `created_at` relay backfill): targetID -> deleter pubkeys.
+    private var pendingDeletionsByTargetID: [String: Set<String>] = [:]
+    private var pendingDeletionOrder: [String] = []
 
     private var directoryUpdateCancellable: AnyCancellable?
     private var networkAvailableCancellable: AnyCancellable?
@@ -238,6 +250,7 @@ final class LocationNotesManager: ObservableObject {
     private let maxNotesInMemory = 500 // Defensive cap (relay limit is 200)
     private let maxRepliesPerThread = 200
     private let maxTrackedReactionEvents = 2_000
+    private let maxTrackedDeletions = 2_000
 
     /// Short 4-char hex suffix of our unlinkable per-place pubkey, for composer attribution.
     var ownIdentitySuffix: String? {
@@ -375,6 +388,7 @@ final class LocationNotesManager: ObservableObject {
         reactionActorsByTarget.removeAll()
         reactionEmojiOrderByTarget.removeAll()
         ownReactionEventIDs.removeAll()
+        reactionMetaByEventID.removeAll()
         subscribe()
     }
 
@@ -415,10 +429,10 @@ final class LocationNotesManager: ObservableObject {
         let validGeohashes = Set(allGeohashes.map { $0.lowercased() })
 
         dependencies.subscribe(filter, subID, relays, { [weak self] event in
-            guard let self = self else { return }
+            guard let self, self.subscriptionID == subID else { return }
             self.ingestInboundEvent(event, validGeohashes: validGeohashes, fromGateway: false)
         }, { [weak self] in
-            guard let self = self else { return }
+            guard let self, self.subscriptionID == subID else { return }
             self.initialLoadComplete = true
             guard self.state != .noRelays else { return }
             // EOSE with no data and zero connected target relays means the
@@ -460,7 +474,13 @@ final class LocationNotesManager: ObservableObject {
     @discardableResult
     private func ingestTextNote(_ event: NostrEvent, validGeohashes: Set<String>) -> String? {
         let normalizedID = event.id.lowercased()
+        let authorPubkey = event.pubkey.lowercased()
         guard !noteIDs.contains(normalizedID), !deletedEventIDs.contains(normalizedID) else { return nil }
+        if pendingDeletionsByTargetID[normalizedID]?.contains(authorPubkey) == true {
+            pendingDeletionsByTargetID.removeValue(forKey: normalizedID)
+            recordDeletedEventID(normalizedID)
+            return nil
+        }
 
         // Single pass over tags: match any of our 9 cells + extract nick/expiration/urgent/teleport.
         var matchedGeohash: String?
@@ -548,8 +568,14 @@ final class LocationNotesManager: ObservableObject {
     @discardableResult
     private func ingestReaction(_ event: NostrEvent, validGeohashes: Set<String>) -> String? {
         let normalizedEventID = event.id.lowercased()
+        let authorPubkey = event.pubkey.lowercased()
         guard !reactionEventIDs.contains(normalizedEventID),
               !deletedEventIDs.contains(normalizedEventID) else {
+            return nil
+        }
+        if pendingDeletionsByTargetID[normalizedEventID]?.contains(authorPubkey) == true {
+            pendingDeletionsByTargetID.removeValue(forKey: normalizedEventID)
+            recordDeletedEventID(normalizedEventID)
             return nil
         }
 
@@ -563,7 +589,6 @@ final class LocationNotesManager: ObservableObject {
         guard let parsed = NostrProtocol.parseReactionTarget(from: event) else { return nil }
         recordReactionEventID(normalizedEventID)
 
-        let authorPubkey = event.pubkey.lowercased()
         applyReaction(
             targetID: parsed.targetEventID,
             emoji: parsed.emoji,
@@ -575,7 +600,9 @@ final class LocationNotesManager: ObservableObject {
 
     /// Processes an inbound NIP-09 kind-5 deletion event. Verifies that the
     /// deletion author matches the original reaction or note author before
-    /// retracting the reaction or removing the note.
+    /// retracting the reaction or removing the note. When the target event has
+    /// not yet arrived (common during newest-first relay backfill), records a
+    /// pending author-scoped deletion so the target is suppressed on arrival.
     private func ingestDeletion(_ event: NostrEvent) {
         let deleterPubkey = event.pubkey.lowercased()
         for tag in event.tags where tag.count >= 2 && tag[0].lowercased() == "e" {
@@ -585,7 +612,7 @@ final class LocationNotesManager: ObservableObject {
             // 1. Retract a tracked kind-7 reaction if signed by the same author.
             if let meta = reactionMetaByEventID[targetID] {
                 guard meta.actorPubkey == deleterPubkey else { continue }
-                deletedEventIDs.insert(targetID)
+                recordDeletedEventID(targetID)
                 reactionMetaByEventID.removeValue(forKey: targetID)
                 removeReaction(targetID: meta.targetID, emoji: meta.emoji, actorPubkey: meta.actorPubkey)
                 let ownKey = Self.reactionTargetKey(targetID: meta.targetID, emoji: meta.emoji)
@@ -598,14 +625,16 @@ final class LocationNotesManager: ObservableObject {
             // 2. Remove a top-level note or reply if signed by the same author.
             if let noteIndex = notes.firstIndex(where: { $0.id == targetID }) {
                 guard notes[noteIndex].pubkey.lowercased() == deleterPubkey else { continue }
-                deletedEventIDs.insert(targetID)
+                recordDeletedEventID(targetID)
                 notes.remove(at: noteIndex)
                 continue
             }
+            var matchedReply = false
             for (rootID, replies) in repliesByRootID {
                 if let replyIndex = replies.firstIndex(where: { $0.id == targetID }) {
+                    matchedReply = true
                     guard replies[replyIndex].pubkey.lowercased() == deleterPubkey else { break }
-                    deletedEventIDs.insert(targetID)
+                    recordDeletedEventID(targetID)
                     var updated = replies
                     updated.remove(at: replyIndex)
                     if updated.isEmpty {
@@ -615,6 +644,44 @@ final class LocationNotesManager: ObservableObject {
                     }
                     break
                 }
+            }
+            if matchedReply {
+                continue
+            }
+
+            // 3. Target has not arrived yet (e.g. descending relay backfill):
+            // remember the deleter pubkey so a matching event is dropped on ingest.
+            recordPendingDeletion(targetID: targetID, deleterPubkey: deleterPubkey)
+        }
+    }
+
+    /// Immediately removes a locally known note/reply/reaction by event ID and
+    /// suppresses future replay (used when deleting a bridged board post so its
+    /// echoed kind-1 copy disappears in lockstep).
+    func retractLocalEvent(id eventID: String) {
+        let targetID = eventID.lowercased()
+        recordDeletedEventID(targetID)
+        if let meta = reactionMetaByEventID.removeValue(forKey: targetID) {
+            removeReaction(targetID: meta.targetID, emoji: meta.emoji, actorPubkey: meta.actorPubkey)
+            let ownKey = Self.reactionTargetKey(targetID: meta.targetID, emoji: meta.emoji)
+            if ownReactionEventIDs[ownKey] == targetID {
+                ownReactionEventIDs.removeValue(forKey: ownKey)
+            }
+            return
+        }
+        if notes.contains(where: { $0.id == targetID }) {
+            notes.removeAll { $0.id == targetID }
+            return
+        }
+        for (rootID, replies) in repliesByRootID {
+            if replies.contains(where: { $0.id == targetID }) {
+                let remaining = replies.filter { $0.id != targetID }
+                if remaining.isEmpty {
+                    repliesByRootID.removeValue(forKey: rootID)
+                } else {
+                    repliesByRootID[rootID] = remaining
+                }
+                return
             }
         }
     }
@@ -744,8 +811,36 @@ final class LocationNotesManager: ObservableObject {
             reactionEventIDs = ownIDs.union([id])
             reactionMetaByEventID = reactionMetaByEventID.filter { reactionEventIDs.contains($0.key) }
         }
-        if deletedEventIDs.count > maxTrackedReactionEvents {
-            deletedEventIDs.removeAll(keepingCapacity: false)
+    }
+
+    private func recordDeletedEventID(_ id: String) {
+        if deletedEventIDs.insert(id).inserted {
+            deletedEventOrder.append(id)
+            if deletedEventOrder.count > maxTrackedDeletions {
+                let overflow = deletedEventOrder.count - maxTrackedDeletions
+                for evicted in deletedEventOrder.prefix(overflow) {
+                    deletedEventIDs.remove(evicted)
+                }
+                deletedEventOrder.removeFirst(overflow)
+            }
+        }
+    }
+
+    private func recordPendingDeletion(targetID: String, deleterPubkey: String) {
+        let isNewTarget = pendingDeletionsByTargetID[targetID] == nil
+        var deleters = pendingDeletionsByTargetID[targetID] ?? []
+        guard deleters.count < 8 || deleters.contains(deleterPubkey) else { return }
+        deleters.insert(deleterPubkey)
+        pendingDeletionsByTargetID[targetID] = deleters
+        if isNewTarget {
+            pendingDeletionOrder.append(targetID)
+            if pendingDeletionOrder.count > maxTrackedDeletions {
+                let overflow = pendingDeletionOrder.count - maxTrackedDeletions
+                for evicted in pendingDeletionOrder.prefix(overflow) {
+                    pendingDeletionsByTargetID.removeValue(forKey: evicted)
+                }
+                pendingDeletionOrder.removeFirst(overflow)
+            }
         }
     }
 
@@ -793,10 +888,10 @@ final class LocationNotesManager: ObservableObject {
     ) {
         guard let trimmed = content.trimmedOrNilIfEmpty else { return }
         let relays = dependencies.relayLookup(geohash, TransportConfig.nostrGeoRelayCount)
-        guard !relays.isEmpty else {
-            state = .noRelays
+        guard dependencies.activationAllowed(), !relays.isEmpty else {
+            state = relays.isEmpty ? .noRelays : .connecting
             errorMessage = Strings.noRelays
-            SecureLogger.warning("LocationNotesManager: send blocked, no geo relays for geohash=\(geohash)", category: .session)
+            SecureLogger.warning("LocationNotesManager: send blocked, relays unavailable for geohash=\(geohash)", category: .session)
             return
         }
         do {
@@ -884,19 +979,21 @@ final class LocationNotesManager: ObservableObject {
                 attachments: attachments,
                 createdAt: dependencies.now()
             )
-            let uplinked = !dependencies.anyRelayConnected(relays)
+            let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
+            let hasConnectedRelays = canSendToRelays && dependencies.anyRelayConnected(relays)
+            let uplinked = !hasConnectedRelays
                 && dependencies.uplinkViaMesh(event, geohash)
-            guard !relays.isEmpty || uplinked else {
-                state = .noRelays
+            guard canSendToRelays || uplinked else {
+                state = relays.isEmpty ? .noRelays : .connecting
                 errorMessage = Strings.noRelays
                 return false
             }
-            if mirrorToDefaultRelays {
+            if canSendToRelays && mirrorToDefaultRelays {
                 dependencies.sendToDefaultRelays(event)
             }
             publishAndEcho(
                 event: event,
-                relays: relays,
+                relays: canSendToRelays ? relays : [],
                 content: trimmed,
                 nickname: nickname,
                 expiresAt: expiresAt,
@@ -975,8 +1072,8 @@ final class LocationNotesManager: ObservableObject {
             let actors = byEmoji[normalizedEmoji, default: []]
 
             if actors.contains(ownHex) {
-                guard !relays.isEmpty else {
-                    state = .noRelays
+                guard dependencies.activationAllowed(), !relays.isEmpty else {
+                    state = relays.isEmpty ? .noRelays : .connecting
                     errorMessage = Strings.noRelays
                     return false
                 }
@@ -985,7 +1082,7 @@ final class LocationNotesManager: ObservableObject {
 
                 if let reactionEventID = ownReactionEventIDs.removeValue(forKey: key) {
                     reactionMetaByEventID.removeValue(forKey: reactionEventID)
-                    deletedEventIDs.insert(reactionEventID)
+                    recordDeletedEventID(reactionEventID)
                     let deletion = try NostrProtocol.createDeleteEvent(
                         ofEventID: reactionEventID,
                         senderIdentity: identity,
@@ -1003,14 +1100,15 @@ final class LocationNotesManager: ObservableObject {
                     senderIdentity: identity,
                     createdAt: dependencies.now()
                 )
-                let hasConnectedRelays = !relays.isEmpty && dependencies.anyRelayConnected(relays)
+                let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
+                let hasConnectedRelays = canSendToRelays && dependencies.anyRelayConnected(relays)
                 let uplinked = !hasConnectedRelays && dependencies.uplinkViaMesh(reactionEvent, geohash)
-                guard hasConnectedRelays || uplinked || !relays.isEmpty else {
-                    state = .noRelays
+                guard canSendToRelays || uplinked else {
+                    state = relays.isEmpty ? .noRelays : .connecting
                     errorMessage = Strings.noRelays
                     return false
                 }
-                if !relays.isEmpty {
+                if canSendToRelays {
                     dependencies.sendEvent(reactionEvent, relays)
                 }
                 let reactionID = reactionEvent.id.lowercased()
@@ -1041,8 +1139,8 @@ final class LocationNotesManager: ObservableObject {
     func delete(note: Note) -> Bool {
         guard isOwnNote(note) else { return false }
         let relays = dependencies.relayLookup(geohash, TransportConfig.nostrGeoRelayCount)
-        guard !relays.isEmpty else {
-            state = .noRelays
+        guard dependencies.activationAllowed(), !relays.isEmpty else {
+            state = relays.isEmpty ? .noRelays : .connecting
             errorMessage = Strings.noRelays
             return false
         }
@@ -1054,16 +1152,19 @@ final class LocationNotesManager: ObservableObject {
             } else {
                 identity = try dependencies.deriveIdentity(geohash)
             }
+            let targetGeohash = note.geohash.isEmpty ? geohash : note.geohash
             let deletion = try NostrProtocol.createDeleteEvent(
                 ofEventID: note.id,
                 senderIdentity: identity,
-                geohash: geohash
+                geohash: targetGeohash
             )
             dependencies.sendEvent(deletion, relays)
             if usedPublicHandle {
                 dependencies.sendToDefaultRelays(deletion)
             }
-            // Keep the id in noteIDs so a relay replay can't resurrect it.
+            // Record in deletedEventIDs so neither relay replays nor pull-to-refresh
+            // can resurrect the note before relays finish honoring NIP-09.
+            recordDeletedEventID(note.id.lowercased())
             if let rootID = note.rootEventID {
                 var thread = repliesByRootID[rootID] ?? []
                 thread.removeAll { $0.id == note.id }
@@ -1103,16 +1204,17 @@ final class LocationNotesManager: ObservableObject {
         dependencies: LocationNotesDependencies = .live
     ) -> Bool {
         guard let trimmed = content.trimmedOrNilIfEmpty else { return false }
-        let relays = dependencies.relayLookup(geohash, TransportConfig.nostrGeoRelayCount)
-        guard !relays.isEmpty else {
-            SecureLogger.warning("LocationNotesManager: drop blocked, no geo relays for geohash=\(geohash)", category: .session)
+        let normalizedGeohash = geohash.lowercased()
+        let relays = dependencies.relayLookup(normalizedGeohash, TransportConfig.nostrGeoRelayCount)
+        guard dependencies.activationAllowed(), !relays.isEmpty else {
+            SecureLogger.warning("LocationNotesManager: drop blocked, relays unavailable for geohash=\(normalizedGeohash)", category: .session)
             return false
         }
         do {
-            let identity = try dependencies.deriveIdentity(geohash)
+            let identity = try dependencies.deriveIdentity(normalizedGeohash)
             let event = try NostrProtocol.createGeohashTextNote(
                 content: trimmed,
-                geohash: geohash,
+                geohash: normalizedGeohash,
                 senderIdentity: identity,
                 nickname: nickname,
                 expiresAt: dependencies.now().addingTimeInterval(expiry)
@@ -1158,6 +1260,9 @@ final class LocationNotesManager: ObservableObject {
         ownReactionEventIDs.removeAll(keepingCapacity: false)
         reactionMetaByEventID.removeAll(keepingCapacity: false)
         deletedEventIDs.removeAll(keepingCapacity: false)
+        deletedEventOrder.removeAll(keepingCapacity: false)
+        pendingDeletionsByTargetID.removeAll(keepingCapacity: false)
+        pendingDeletionOrder.removeAll(keepingCapacity: false)
         ownPubkey = nil
         ownPublicPubkey = nil
         initialLoadComplete = false
