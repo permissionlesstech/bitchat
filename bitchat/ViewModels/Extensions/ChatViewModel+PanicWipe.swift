@@ -135,15 +135,8 @@ extension ChatViewModel {
         // Ambient-liveliness bookkeeping: sampled nearby-chat previews and
         // legacy persisted activity keys
         GeohashChatActivityTracker.shared.clear()
-        for legacyKey in [
-            "chat.bitchat.storeAndForwardMetrics",
-            "meshSightings.dayKey",
-            "meshSightings.salt",
-            "meshSightings.hashes",
-            "meshSightings.lastSeenAt"
-        ] {
-            UserDefaults.standard.removeObject(forKey: legacyKey)
-        }
+        UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
+        ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
         MeshEchoSettings.reset()
         NotificationPrivacySettings.reset()
         ComposerDraftStore.reset()
