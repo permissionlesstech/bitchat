@@ -19,6 +19,8 @@ final class BoardManager: ObservableObject {
     @Published private(set) var posts: [BoardPostPacket] = []
 
     private let transport: Transport
+    private let store: BoardStore
+    private let now: () -> Date
     /// Board broadcast rides the mesh only; absent on other transports.
     private var boardTransport: MeshBoardBroadcasting? { transport as? MeshBoardBroadcasting }
     /// Publishes a bridged kind-1 note (expiring with the board post via
@@ -32,14 +34,18 @@ final class BoardManager: ObservableObject {
     /// Nostr copy is left to expire with relay retention.
     private var bridgedEventIDs: [Data: String] = [:]
     private var cancellable: AnyCancellable?
+    private var wipeCancellable: AnyCancellable?
 
     init(
         transport: Transport,
         store: BoardStore = .shared,
+        now: @escaping () -> Date = Date.init,
         publishToNostr: ((String, String, String, UInt64, Bool) -> String?)? = nil,
         deleteFromNostr: ((String, String) -> Void)? = nil
     ) {
         self.transport = transport
+        self.store = store
+        self.now = now
         self.publishToNostr = publishToNostr ?? Self.livePublishToNostr
         self.deleteFromNostr = deleteFromNostr ?? Self.liveDeleteFromNostr
         cancellable = store.$postsSnapshot
@@ -47,12 +53,25 @@ final class BoardManager: ObservableObject {
             .sink { [weak self] snapshot in
                 self?.posts = snapshot
             }
+        wipeCancellable = store.didWipe
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                self?.bridgedEventIDs.removeAll(keepingCapacity: false)
+            }
     }
 
-    /// Posts for one board context, urgent first, then newest first.
+    /// Triggers an expiry sweep in the underlying store so `posts` stays fresh
+    /// even when no new wire packets or gossip sync rounds have arrived.
+    func pruneExpired() {
+        store.pruneExpired()
+    }
+
+    /// Posts for one board context, unexpired only, urgent first, then newest first.
     func posts(forGeohash geohash: String) -> [BoardPostPacket] {
-        posts
-            .filter { $0.geohash == geohash }
+        let normalizedGeohash = geohash.lowercased()
+        let nowMs = UInt64(max(0, now().timeIntervalSince1970) * 1000)
+        return posts
+            .filter { $0.geohash == normalizedGeohash && $0.expiresAt > nowMs }
             .sorted {
                 if $0.isUrgent != $1.isUrgent { return $0.isUrgent }
                 return $0.createdAt > $1.createdAt
@@ -78,6 +97,13 @@ final class BoardManager: ObservableObject {
               trimmed.utf8.count <= BoardWireConstants.contentMaxBytes else {
             return false
         }
+        let normalizedGeohash = geohash.lowercased()
+        guard normalizedGeohash.isEmpty || (
+            normalizedGeohash.count <= BoardWireConstants.geohashMaxLength
+                && Geohash.isValidGeohash(normalizedGeohash)
+        ) else {
+            return false
+        }
         let signingKey = transport.noiseSigningPublicKeyData()
         guard signingKey.count == BoardWireConstants.signingKeyLength else { return false }
 
@@ -85,7 +111,7 @@ final class BoardManager: ObservableObject {
         while cleanNickname.utf8.count > BoardWireConstants.nicknameMaxBytes {
             cleanNickname.removeLast()
         }
-        let createdAt = UInt64(Date().timeIntervalSince1970 * 1000)
+        let createdAt = UInt64(max(0, now().timeIntervalSince1970) * 1000)
         let lifetimeMs = min(
             UInt64(max(1, expiryDays)) * 24 * 60 * 60 * 1000,
             BoardWireConstants.maxLifetimeMs
@@ -101,7 +127,7 @@ final class BoardManager: ObservableObject {
 
         let signingBytes = BoardPostPacket.signingBytes(
             postID: postID,
-            geohash: geohash,
+            geohash: normalizedGeohash,
             content: trimmed,
             authorSigningKey: signingKey,
             authorNickname: cleanNickname,
@@ -115,7 +141,7 @@ final class BoardManager: ObservableObject {
         }
         let post = BoardPostPacket(
             postID: postID,
-            geohash: geohash,
+            geohash: normalizedGeohash,
             content: trimmed,
             authorSigningKey: signingKey,
             authorNickname: cleanNickname,
@@ -128,7 +154,7 @@ final class BoardManager: ObservableObject {
 
         // Nostr bridge: geohash posts also go out as kind-1 location notes so
         // online users see them. Remember the event id for merged deletes.
-        if !geohash.isEmpty, let eventID = publishToNostr(trimmed, geohash, cleanNickname, expiresAt, urgent) {
+        if !normalizedGeohash.isEmpty, let eventID = publishToNostr(trimmed, normalizedGeohash, cleanNickname, expiresAt, urgent) {
             bridgedEventIDs[postID] = eventID
         }
         return true
@@ -138,7 +164,7 @@ final class BoardManager: ObservableObject {
     @discardableResult
     func deletePost(_ post: BoardPostPacket) -> Bool {
         guard isOwnPost(post) else { return false }
-        let deletedAt = UInt64(Date().timeIntervalSince1970 * 1000)
+        let deletedAt = UInt64(max(0, now().timeIntervalSince1970) * 1000)
         let signingBytes = BoardTombstonePacket.signingBytes(postID: post.postID, deletedAt: deletedAt)
         guard let signature = transport.noiseSignData(signingBytes) else {
             SecureLogger.error("Board: failed to sign tombstone", category: .session)
@@ -161,6 +187,9 @@ final class BoardManager: ObservableObject {
     }
 
     private static func livePublishToNostr(content: String, geohash: String, nickname: String, expiresAtMs: UInt64, urgent: Bool) -> String? {
+        guard LocationNotesSettings.enabled, NetworkActivationService.shared.activationAllowed else {
+            return nil
+        }
         let relays = GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: TransportConfig.nostrGeoRelayCount)
         guard !relays.isEmpty else {
             SecureLogger.debug("Board: no geo relays for \(geohash); skipping Nostr bridge", category: .session)
@@ -185,11 +214,18 @@ final class BoardManager: ObservableObject {
     }
 
     private static func liveDeleteFromNostr(eventID: String, geohash: String) {
+        // Retract locally right away so removing the board post doesn't
+        // uncover the echoed kind-1 Nostr copy in UnifiedNotices.merge.
+        LocationNotesPool.shared.retractEvent(id: eventID, geohash: geohash)
         let relays = GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: TransportConfig.nostrGeoRelayCount)
         guard !relays.isEmpty else { return }
         do {
             let identity = try NostrIdentityBridge.shared.deriveIdentity(forGeohash: geohash)
-            let deletion = try NostrProtocol.createDeleteEvent(ofEventID: eventID, senderIdentity: identity)
+            let deletion = try NostrProtocol.createDeleteEvent(
+                ofEventID: eventID,
+                senderIdentity: identity,
+                geohash: geohash
+            )
             NostrRelayManager.shared.sendEvent(deletion, to: relays)
         } catch {
             SecureLogger.error("Board: failed to delete bridged Nostr note: \(error)", category: .session)
