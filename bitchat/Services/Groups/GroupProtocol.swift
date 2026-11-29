@@ -11,8 +11,10 @@
 //
 
 import BitFoundation
+import BitSecp256k1
 import CryptoKit
 import Foundation
+import Security
 
 // MARK: - Models
 
@@ -520,6 +522,24 @@ enum GroupCryptoError: Error, Equatable {
 
 enum GroupCrypto {
     static let messageSigningDomain = Data("bitchat-group-msg-v1".utf8)
+    static let nostrBindingDomain = Data("bitchat-group-nostr-bind-v1".utf8)
+
+    /// Bidirectional cryptographic proof binding a group member's pinned Ed25519
+    /// `senderSigningKey` to their x-only Nostr public key:
+    /// - `ed25519Signature` (by `senderSigningKey`): stops any other group member
+    ///   who knows the shared epoch key from tampering with or injecting a route
+    ///   into a decrypted message.
+    /// - `schnorrSignature` (by `nostrPubkey`): stops a malicious member from
+    ///   claiming another user's Nostr public key under their own signing key.
+    struct SignedNostrBinding: Equatable {
+        let nostrPubkey: Data
+        let ed25519Signature: Data
+        let schnorrSignature: Data
+
+        var nostrPubkeyHex: String {
+            nostrPubkey.hexEncodedString().lowercased()
+        }
+    }
 
     private enum InnerField: UInt8 {
         case messageID = 0x01
@@ -529,7 +549,83 @@ enum GroupCrypto {
         case content = 0x05
         case signature = 0x06
         /// Optional 32-byte raw x-only Nostr public key (ignored by legacy clients).
+        /// Accepted on open only when paired with valid `0x08` + `0x09` proofs.
         case senderNostrPubkey = 0x07
+        /// 64-byte Ed25519 signature by `senderSigningKey` over `nostrBindingContent`.
+        case senderNostrSigningSig = 0x08
+        /// 64-byte BIP-340 Schnorr signature by `senderNostrPubkey` over `SHA256(nostrBindingContent)`.
+        case senderNostrSchnorrSig = 0x09
+    }
+
+    /// Domain-separated preimage proving a bidirectional binding between a
+    /// member's Ed25519 group signing key and their x-only Nostr public key.
+    static func nostrBindingContent(senderSigningKey: Data, nostrPubkey: Data) -> Data {
+        var data = nostrBindingDomain
+        data.append(senderSigningKey)
+        data.append(nostrPubkey)
+        return data
+    }
+
+    /// Creates a bidirectional Ed25519 + BIP-340 Schnorr binding proof for
+    /// embedding in sealed group messages.
+    static func makeSignedNostrBinding(
+        senderSigningKey: Data,
+        nostrIdentity: NostrIdentity,
+        signWithEd25519: (Data) -> Data?
+    ) -> SignedNostrBinding? {
+        guard senderSigningKey.count == 32,
+              let nostrPubkey = Data(hexString: nostrIdentity.publicKeyHex),
+              nostrPubkey.count == 32,
+              let schnorrKey = try? nostrIdentity.schnorrSigningKey() else {
+            return nil
+        }
+        let bindingContent = nostrBindingContent(
+            senderSigningKey: senderSigningKey,
+            nostrPubkey: nostrPubkey
+        )
+        guard let ed25519Sig = signWithEd25519(bindingContent), ed25519Sig.count == 64 else {
+            return nil
+        }
+        var auxRand = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, auxRand.count, &auxRand) == errSecSuccess else {
+            return nil
+        }
+        let digest = Data(SHA256.hash(data: bindingContent))
+        guard let schnorrSig = try? schnorrKey.sign(message: Array(digest), auxiliaryRand: auxRand),
+              schnorrSig.count == 64 else {
+            return nil
+        }
+        return SignedNostrBinding(
+            nostrPubkey: nostrPubkey,
+            ed25519Signature: ed25519Sig,
+            schnorrSignature: schnorrSig
+        )
+    }
+
+    /// Verifies both directions of a group sender's Nostr binding proof.
+    static func verifySignedNostrBinding(
+        _ binding: SignedNostrBinding,
+        senderSigningKey: Data
+    ) -> Bool {
+        guard senderSigningKey.count == 32,
+              binding.nostrPubkey.count == 32,
+              binding.ed25519Signature.count == 64,
+              binding.schnorrSignature.count == 64 else {
+            return false
+        }
+        let bindingContent = nostrBindingContent(
+            senderSigningKey: senderSigningKey,
+            nostrPubkey: binding.nostrPubkey
+        )
+        guard verify(signature: binding.ed25519Signature, for: bindingContent, publicKey: senderSigningKey) else {
+            return false
+        }
+        let digest = Data(SHA256.hash(data: bindingContent))
+        return BitSecp256k1.verifySchnorr(
+            signature: binding.schnorrSignature,
+            message: Array(digest),
+            xonlyPublicKey: binding.nostrPubkey
+        )
     }
 
     /// Bytes the sender signs: domain | groupID | epoch | messageID | timestamp | content.
@@ -560,7 +656,7 @@ enum GroupCrypto {
         messageID: String,
         senderNickname: String,
         senderSigningKey: Data,
-        senderNostrPubkeyHex: String? = nil,
+        senderNostrBinding: SignedNostrBinding? = nil,
         timestampMs: UInt64,
         groupID: Data,
         epoch: UInt32,
@@ -585,11 +681,13 @@ enum GroupCrypto {
         try GroupTLV.put(InnerField.timestamp.rawValue, GroupTLV.timestampData(timestampMs), into: &inner)
         try GroupTLV.put(InnerField.content.rawValue, Data(content.utf8), into: &inner)
         try GroupTLV.put(InnerField.signature.rawValue, signature, into: &inner)
-        if let hex = senderNostrPubkeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           hex.count == 64,
-           let nostrKeyBytes = Data(hexString: hex),
-           nostrKeyBytes.count == 32 {
-            try GroupTLV.put(InnerField.senderNostrPubkey.rawValue, nostrKeyBytes, into: &inner)
+        if let binding = senderNostrBinding,
+           binding.nostrPubkey.count == 32,
+           binding.ed25519Signature.count == 64,
+           binding.schnorrSignature.count == 64 {
+            try GroupTLV.put(InnerField.senderNostrPubkey.rawValue, binding.nostrPubkey, into: &inner)
+            try GroupTLV.put(InnerField.senderNostrSigningSig.rawValue, binding.ed25519Signature, into: &inner)
+            try GroupTLV.put(InnerField.senderNostrSchnorrSig.rawValue, binding.schnorrSignature, into: &inner)
         }
 
         do {
@@ -638,7 +736,9 @@ enum GroupCrypto {
         var timestampMs: UInt64?
         var content: String?
         var signature: Data?
-        var senderNostrPubkeyHex: String?
+        var senderNostrPubkeyBytes: Data?
+        var senderNostrSigningSig: Data?
+        var senderNostrSchnorrSig: Data?
         for (type, value) in fields {
             switch InnerField(rawValue: type) {
             case .messageID:
@@ -654,7 +754,11 @@ enum GroupCrypto {
             case .signature where value.count == 64:
                 signature = value
             case .senderNostrPubkey where value.count == 32:
-                senderNostrPubkeyHex = value.hexEncodedString().lowercased()
+                senderNostrPubkeyBytes = value
+            case .senderNostrSigningSig where value.count == 64:
+                senderNostrSigningSig = value
+            case .senderNostrSchnorrSig where value.count == 64:
+                senderNostrSchnorrSig = value
             default:
                 break
             }
@@ -677,13 +781,32 @@ enum GroupCrypto {
             throw GroupCryptoError.badSenderSignature
         }
 
+        // Only expose a learned Nostr route when backed by a valid bidirectional
+        // Ed25519 + BIP-340 Schnorr proof so another group member who knows the
+        // epoch key cannot inject or substitute a Nostr pubkey.
+        let verifiedNostrPubkeyHex: String?
+        if let nostrBytes = senderNostrPubkeyBytes,
+           let edSig = senderNostrSigningSig,
+           let schnorrSig = senderNostrSchnorrSig {
+            let binding = SignedNostrBinding(
+                nostrPubkey: nostrBytes,
+                ed25519Signature: edSig,
+                schnorrSignature: schnorrSig
+            )
+            verifiedNostrPubkeyHex = verifySignedNostrBinding(binding, senderSigningKey: senderSigningKey)
+                ? binding.nostrPubkeyHex
+                : nil
+        } else {
+            verifiedNostrPubkeyHex = nil
+        }
+
         return GroupMessagePlaintext(
             messageID: messageID,
             senderSigningKey: senderSigningKey,
             senderNickname: senderNickname,
             timestampMs: timestampMs,
             content: content,
-            senderNostrPubkeyHex: senderNostrPubkeyHex
+            senderNostrPubkeyHex: verifiedNostrPubkeyHex
         )
     }
 }

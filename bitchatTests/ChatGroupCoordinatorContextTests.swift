@@ -43,29 +43,36 @@ private final class MockChatGroupContext: ChatGroupContext {
     var fingerprintsByPeerID: [PeerID: String] = [:]
     var senderNostrPubkeysByPeerID: [PeerID: String] = [:]
     var nostrPubkeyHexByFingerprint: [String: String] = [:]
-    var ownNostrPubkeyHex: String?
+    var cryptoIdentitiesByPeerID: [PeerID: (fingerprint: String, signingKey: Data)] = [:]
+    var peerNicknamesByPeerID: [PeerID: String] = [:]
+    var ownNostrIdentity: NostrIdentity?
     var blockedFingerprints: Set<String> = []
     var dmRelayConnected = true
 
     func getPeerIDForNickname(_ nickname: String) -> PeerID? { nil }
     func isPeerConnected(_ peerID: PeerID) -> Bool { false }
-    func peerNickname(for peerID: PeerID) -> String? { nil }
+    func peerNickname(for peerID: PeerID) -> String? { peerNicknamesByPeerID[peerID] }
     func meshFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? { senderNostrPubkeysByPeerID[peerID] }
-    func cryptoIdentity(for peerID: PeerID) -> (fingerprint: String, signingKey: Data)? { nil }
+    func cryptoIdentity(for peerID: PeerID) -> (fingerprint: String, signingKey: Data)? { cryptoIdentitiesByPeerID[peerID] }
     func connectedPeerID(forFingerprint fingerprint: String) -> PeerID? { nil }
-    func myNostrPubkeyHex() -> String? { ownNostrPubkeyHex }
+    func myNostrPubkeyHex() -> String? { ownNostrIdentity?.publicKeyHex }
+    func currentNostrIdentity() -> NostrIdentity? { ownNostrIdentity }
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nostrPubkeyHexByFingerprint[fingerprint] }
     func isFingerprintBlocked(_ fingerprint: String) -> Bool { blockedFingerprints.contains(fingerprint) }
     func isNostrDMRelayConnected() -> Bool { dmRelayConnected }
 
     // Transport
+    private(set) var sentNostrInvitesByPubkey: [(payload: Data, pubkeyHex: String)] = []
     private(set) var confirmedNostrSends: [(payload: Data, pubkeyHex: String)] = []
     var confirmedNostrHandler: ((Data, String, @escaping @MainActor (Bool) -> Void) -> Void)?
 
     func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) {}
     func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID) {}
     func broadcastGroupMessagePayload(_ payload: Data) {}
+    func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        sentNostrInvitesByPubkey.append((payload, pubkeyHex))
+    }
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
@@ -98,7 +105,7 @@ private final class MockChatGroupContext: ChatGroupContext {
     }
     func markPrivateChatUnread(_ peerID: PeerID) { unreadMarkedPeers.append(peerID) }
     func removePrivateChat(_ peerID: PeerID) { removedPrivateChats.append(peerID) }
-    func startPrivateChat(with peerID: PeerID) {}
+    func startPrivateChat(with peerID: PeerID) { selectedPrivateChatPeer = peerID }
     func endPrivateChat() { endPrivateChatCount += 1 }
     func addSystemMessage(_ content: String) { systemMessages.append(content) }
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {}
@@ -430,8 +437,9 @@ struct ChatGroupCoordinatorContextTests {
 
         let creatorNostrHex = String(repeating: "11", count: 32)
         let memberNostrHex = String(repeating: "22", count: 32)
+        let ownNostr = try NostrIdentity.generate()
         let context = MockChatGroupContext(identity: me)
-        context.ownNostrPubkeyHex = String(repeating: "33", count: 32)
+        context.ownNostrIdentity = ownNostr
         context.groupOutboxStore = GroupOutboxStore(keychain: outboxKeychain, persistsToDisk: true, fileURL: outboxURL)
         context.dmRelayConnected = false
 
@@ -472,11 +480,11 @@ struct ChatGroupCoordinatorContextTests {
         #expect(reloadedOutbox.entries.isEmpty)
         #expect(context.deliveryStatusUpdates.contains { $0.messageID == echoed.id && $0.status == .sent })
 
-        // Sealed payload also carries our own Nostr pubkey for automatic discovery.
+        // Sealed payload also carries our bidirectionally signed Nostr binding for automatic discovery.
         let sentPayload = try #require(context.confirmedNostrSends.first?.payload)
         let sentEnvelope = try #require(GroupMessageEnvelope.decode(sentPayload))
         let opened = try GroupCrypto.openMessage(sentEnvelope, key: groupKey)
-        #expect(opened.senderNostrPubkeyHex == context.ownNostrPubkeyHex)
+        #expect(opened.senderNostrPubkeyHex == ownNostr.publicKeyHex.lowercased())
     }
 
     @Test
@@ -490,14 +498,20 @@ struct ChatGroupCoordinatorContextTests {
         #expect(context.confirmedNostrSends.isEmpty)
         #expect(context.groupOutboxStore?.entries.count == 1)
 
-        // Member sends a message containing their Nostr pubkey inside the encrypted group payload.
-        let learnedMemberHex = String(repeating: "aa", count: 32)
+        // Member sends a message containing their bidirectionally signed Nostr binding.
+        let memberNostr = try NostrIdentity.generate()
+        let learnedMemberHex = memberNostr.publicKeyHex.lowercased()
+        let memberBinding = try #require(GroupCrypto.makeSignedNostrBinding(
+            senderSigningKey: member.member.signingKey,
+            nostrIdentity: memberNostr,
+            signWithEd25519: member.sign
+        ))
         let incomingPayload = try GroupCrypto.sealMessage(
             content: "hey!",
             messageID: "member-hello-1",
             senderNickname: member.nickname,
             senderSigningKey: member.member.signingKey,
-            senderNostrPubkeyHex: learnedMemberHex,
+            senderNostrBinding: memberBinding,
             timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
             groupID: joined.groupID,
             epoch: joined.epoch,
@@ -550,5 +564,83 @@ struct ChatGroupCoordinatorContextTests {
         #expect(updated.epoch == 2)
         #expect(context.groupStore.key(forGroupID: groupID) == rotatedKey)
         #expect(updated.members.first(where: { $0.fingerprint == member.fingerprint })?.nostrPubkeyHex == learnedMemberHex)
+    }
+
+    @Test
+    func inviteMember_usesLearnedNostrContactRouteWhenPeerIsOfflineAndNotFavorite() throws {
+        let context = MockChatGroupContext(identity: creator)
+        let coordinator = ChatGroupCoordinator(context: context)
+        let contactNostrHex = String(repeating: "ef", count: 32)
+        let contactPeerID = PeerID(str: String(member.fingerprint.prefix(16)))
+
+        // Contact is offline on BLE and NOT a mutual favorite (`nostrReachablePeerID` is nil),
+        // only known via learned contact route (`nostrPubkeyHex(forFingerprint:)`).
+        context.cryptoIdentitiesByPeerID[contactPeerID] = (member.fingerprint, member.member.signingKey)
+        context.peerNicknamesByPeerID[contactPeerID] = member.nickname
+        context.nostrPubkeyHexByFingerprint[member.fingerprint] = contactNostrHex
+
+        let result = coordinator.createGroup(named: "offline-crew", initialMemberPeerIDs: [contactPeerID])
+        if case .error(let msg) = result {
+            Issue.record("Expected createGroup with learned Nostr contact to succeed, got error: \(msg)")
+        }
+
+        let created = try #require(context.groupStore.groups.first)
+        #expect(created.members.contains { $0.fingerprint == member.fingerprint && $0.nostrPubkeyHex == contactNostrHex })
+        #expect(context.sentNostrInvitesByPubkey.map(\.pubkeyHex) == [contactNostrHex])
+    }
+
+    @Test
+    func groupOutbox_countsFailuresPerRecipientSoLargeGroupSurvivesTransientRelayOutage() throws {
+        let context = MockChatGroupContext(identity: me)
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        context.groupOutboxStore = outbox
+        context.dmRelayConnected = true
+
+        // 10 offline Nostr recipients (> maxSendAttempts == 8).
+        var rosterMembers: [GroupMember] = [me.member]
+        for idx in 1...10 {
+            let fp = String(format: "%064x", idx)
+            let pubkeyHex = String(format: "%064x", 0x100 + idx)
+            let signingKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+            rosterMembers.append(GroupMember(
+                fingerprint: fp,
+                signingKey: signingKey,
+                nickname: "peer\(idx)",
+                nostrPubkeyHex: pubkeyHex
+            ))
+        }
+        let largeGroup = BitchatGroup(
+            groupID: groupID,
+            name: "big-crew",
+            epoch: 1,
+            members: rosterMembers,
+            creatorFingerprint: me.fingerprint
+        )
+        #expect(context.groupStore.upsert(largeGroup, key: groupKey))
+
+        // First fan-out transiently fails for all 10 recipients.
+        var relayAccepts = false
+        context.confirmedNostrHandler = { _, _, completion in
+            completion(relayAccepts)
+        }
+
+        let coordinator = ChatGroupCoordinator(context: context)
+        coordinator.sendGroupMessage("hello all ten!", to: largeGroup.peerID)
+
+        // All 10 attempted once -> NONE dropped (previously the 8th failure dropped the entire entry!).
+        #expect(context.confirmedNostrSends.count == 10)
+        let remaining = try #require(outbox.entries.first)
+        #expect(remaining.pendingMemberFingerprints.count == 10)
+        #expect(remaining.attemptsByMember.values.allSatisfy { $0 == 1 })
+        #expect(!context.deliveryStatusUpdates.contains {
+            if case .failed = $0.status { return true }
+            return false
+        })
+
+        // Next retry succeeds -> all 10 confirm and entry clears cleanly.
+        relayAccepts = true
+        coordinator.flushPendingNostrDeliveries()
+        #expect(outbox.entries.isEmpty)
+        #expect(context.deliveryStatusUpdates.contains { $0.status == .sent })
     }
 }
