@@ -10,7 +10,7 @@ import SwiftUI
 import BitFoundation
 
 struct FingerprintView: View {
-    @EnvironmentObject private var verificationModel: VerificationModel
+    @Environment(VerificationModel.self) private var verificationModel
     let peerID: PeerID
     @Environment(\.dismiss) var dismiss
     @ThemedPalette private var palette

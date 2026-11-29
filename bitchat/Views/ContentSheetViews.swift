@@ -25,9 +25,9 @@ struct ContentPeopleSheetModalPresentationState {
 }
 
 struct ContentPeopleSheetView: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.scenePhase) private var scenePhase
 
@@ -258,10 +258,10 @@ struct ContentPeopleSheetView: View {
 }
 
 private struct ContentPeopleListView: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
@@ -380,7 +380,7 @@ private struct ContentPeopleListView: View {
         .sheet(isPresented: $showVerifySheet) {
             if let verificationModel = appEnvironmentModels.require("ContentPeopleListView.verifySheet")?.verificationModel {
                 VerificationSheetView(isPresented: $showVerifySheet)
-                    .environmentObject(verificationModel)
+                    .environment(verificationModel)
             }
         }
     }
@@ -400,10 +400,10 @@ private extension ContentPeopleListView {
 }
 
 private struct ContentPrivateChatSheetView: View {
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var privateInboxModel: PrivateInboxModel
-    @EnvironmentObject private var peerListModel: PeerListModel
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(PrivateInboxModel.self) private var privateInboxModel
+    @Environment(PeerListModel.self) private var peerListModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @ObservedObject private var pttPreferences = PTTPreferences.shared
 
@@ -610,8 +610,8 @@ private struct ContentPrivateChatSheetView: View {
         .sheet(isPresented: $showGroupInfoSheet) {
             if let peerID = privateConversationModel.selectedPeerID, peerID.isGroup {
                 GroupInfoSheet(groupPeerID: peerID)
-                    .environmentObject(privateConversationModel)
-                    .environmentObject(peerListModel)
+                    .environment(privateConversationModel)
+                    .environment(peerListModel)
             }
         }
         .sheet(isPresented: $showWalkieTalkieSheet) {
@@ -778,7 +778,7 @@ private struct ContentPrivateChatSheetView: View {
 }
 
 private struct ContentPrivateHeaderInfoButton: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
+    @Environment(AppChromeModel.self) private var appChromeModel
     @ThemedPalette private var palette
 
     let headerState: PrivateConversationHeaderState

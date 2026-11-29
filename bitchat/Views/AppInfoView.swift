@@ -9,7 +9,7 @@ struct AppInfoView: View {
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @ObservedObject private var bridgeService = BridgeService.shared
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
@@ -1172,17 +1172,17 @@ struct FeatureRow: View {
 
 #Preview("Default") {
     AppInfoView()
-        .environmentObject(LocationChannelsModel())
+        .environment(LocationChannelsModel())
 }
 
 #Preview("Dynamic Type XXL") {
     AppInfoView()
-        .environmentObject(LocationChannelsModel())
+        .environment(LocationChannelsModel())
         .environment(\.sizeCategory, .accessibilityExtraExtraExtraLarge)
 }
 
 #Preview("Dynamic Type XS") {
     AppInfoView()
-        .environmentObject(LocationChannelsModel())
+        .environment(LocationChannelsModel())
         .environment(\.sizeCategory, .extraSmall)
 }

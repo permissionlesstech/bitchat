@@ -18,9 +18,9 @@ import UIKit
 #endif
 
 struct WalkieTalkieSheetView: View {
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(PeerListModel.self) private var peerListModel
     @ObservedObject var voiceRecordingVM: VoiceRecordingViewModel
     @ObservedObject private var pttPreferences = PTTPreferences.shared
     #if os(iOS)

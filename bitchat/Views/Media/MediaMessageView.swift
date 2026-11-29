@@ -11,7 +11,7 @@ import BitFoundation
 struct MediaMessageView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
     let message: BitchatMessage
     let media: BitchatMessage.Media
     /// Value snapshot of the message's mutable delivery status, captured at

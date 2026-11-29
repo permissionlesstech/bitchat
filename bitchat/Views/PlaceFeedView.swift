@@ -24,7 +24,7 @@ struct PlaceFeedView: View {
     /// Optional injected manager for tests and previews; live use pools via `LocationNotesPool`.
     let injectedNotesManager: LocationNotesManager?
 
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ThemedPalette private var palette

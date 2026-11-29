@@ -1,24 +1,28 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
 
 /// Feature model for private (direct) conversations.
 ///
 /// Reads the single-writer `ConversationStore` directly: `messages(for:)`
 /// returns the peer's conversation backing array (no mirror dictionary), and
-/// the store's typed `changes` subject drives invalidation — a change in the
-/// SELECTED peer's conversation republishes this model, while appends to
-/// other private chats only surface through the unread set. Direct
-/// conversations are keyed by raw routing peer ID; the coordinators'
-/// ephemeral/stable mirroring guarantees the selected peer's key always
-/// holds the full timeline (see `ConversationID.directPeer`).
+/// under `@Observable` per-property tracking isolates `selectedTimelineRevision`
+/// from `unreadPeerIDs` so messages in an open DM don't invalidate unread badges
+/// and background DMs don't invalidate the open DM timeline.
+@Observable
 @MainActor
-final class PrivateInboxModel: ObservableObject {
-    @Published private(set) var selectedPeerID: PeerID?
-    @Published private(set) var unreadPeerIDs: Set<PeerID> = []
+final class PrivateInboxModel {
+    private(set) var selectedPeerID: PeerID?
+    private(set) var unreadPeerIDs: Set<PeerID> = []
+    private(set) var selectedTimelineRevision: UInt64 = 0
 
-    private let conversations: ConversationStore
-    private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private let conversations: ConversationStore
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+
+    var unreadConversationsPublisher: AnyPublisher<Set<ConversationID>, Never> {
+        conversations.$unreadConversations.eraseToAnyPublisher()
+    }
 
     init(conversations: ConversationStore) {
         self.conversations = conversations
@@ -30,6 +34,9 @@ final class PrivateInboxModel: ObservableObject {
 
     func messages(for peerID: PeerID?) -> [BitchatMessage] {
         guard let peerID else { return [] }
+        if peerID == selectedPeerID {
+            _ = selectedTimelineRevision
+        }
         return conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
     }
 
@@ -77,7 +84,7 @@ final class PrivateInboxModel: ObservableObject {
 
     private func republishIfSelected(_ id: ConversationID) {
         guard let selectedPeerID, id == .directPeer(selectedPeerID) else { return }
-        objectWillChange.send()
+        selectedTimelineRevision &+= 1
     }
 
     private func refreshUnreadPeerIDs() {
@@ -118,16 +125,22 @@ struct PrivateConversationHeaderState: Equatable {
     }
 }
 
+@Observable
 @MainActor
-final class PrivateConversationModel: ObservableObject {
-    @Published private(set) var selectedPeerID: PeerID?
-    @Published private(set) var selectedHeaderState: PrivateConversationHeaderState?
+final class PrivateConversationModel {
+    private(set) var selectedPeerID: PeerID?
+    private(set) var selectedHeaderState: PrivateConversationHeaderState?
+    private(set) var settingsRevision: UInt64 = 0
 
-    private let chatViewModel: ChatViewModel
-    private let conversations: ConversationStore
-    private let locationChannelsModel: LocationChannelsModel
-    private let peerIdentityStore: PeerIdentityStore
-    private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private let chatViewModel: ChatViewModel
+    @ObservationIgnored private let conversations: ConversationStore
+    @ObservationIgnored private let locationChannelsModel: LocationChannelsModel
+    @ObservationIgnored private let peerIdentityStore: PeerIdentityStore
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+
+    var selectedPeerIDPublisher: AnyPublisher<PeerID?, Never> {
+        conversations.$selectedPrivatePeerID.eraseToAnyPublisher()
+    }
 
     init(
         chatViewModel: ChatViewModel,
@@ -169,12 +182,13 @@ final class PrivateConversationModel: ObservableObject {
     }
 
     func disappearingTimer(for peerID: PeerID) -> DisappearingTimer {
-        chatViewModel.disappearingTimer(for: peerID)
+        _ = settingsRevision
+        return chatViewModel.disappearingTimer(for: peerID)
     }
 
     func setDisappearingTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
         chatViewModel.setDisappearingTimer(timer, for: peerID)
-        objectWillChange.send()
+        settingsRevision &+= 1
     }
 
     // MARK: - Group Management
@@ -215,13 +229,14 @@ final class PrivateConversationModel: ObservableObject {
     }
 
     func isMuted(for peerID: PeerID) -> Bool {
-        chatViewModel.isConversationMuted(for: peerID)
+        _ = settingsRevision
+        return chatViewModel.isConversationMuted(for: peerID)
     }
 
     func toggleMute(for peerID: PeerID) {
         let key = autoListenPolicyKey(for: peerID)
         InboxMutedChats.toggle(key)
-        objectWillChange.send()
+        settingsRevision &+= 1
     }
 
     func autoListenPolicyKey(for peerID: PeerID) -> String {
@@ -232,15 +247,17 @@ final class PrivateConversationModel: ObservableObject {
     }
 
     func autoListenPolicy(for peerID: PeerID) -> PTTAutoListenPolicy {
-        PTTPreferences.shared.chatAutoListenPolicy(for: autoListenPolicyKey(for: peerID))
+        _ = settingsRevision
+        return PTTPreferences.shared.chatAutoListenPolicy(for: autoListenPolicyKey(for: peerID))
     }
 
     func setAutoListenPolicy(_ policy: PTTAutoListenPolicy, for peerID: PeerID) {
         PTTPreferences.shared.setChatAutoListenPolicy(policy, for: autoListenPolicyKey(for: peerID))
-        objectWillChange.send()
+        settingsRevision &+= 1
     }
 
     func isBlocked(peerID: PeerID) -> Bool {
+        _ = settingsRevision
         if peerID.isGeoDM || peerID.isGeoChat,
            let hex = chatViewModel.fullNostrHex(forSenderPeerID: peerID) {
             return chatViewModel.isGeohashUserBlocked(pubkeyHexLowercased: hex)
@@ -265,13 +282,13 @@ final class PrivateConversationModel: ObservableObject {
             }
         }
         refreshSelectedConversation()
-        objectWillChange.send()
+        settingsRevision &+= 1
     }
 
     func clearHistory(for peerID: PeerID) {
         conversations.clear(.directPeer(peerID))
         chatViewModel.flushPersistedPrivateHistorySynchronously()
-        objectWillChange.send()
+        settingsRevision &+= 1
     }
 
     private func bind() {
@@ -324,7 +341,7 @@ final class PrivateConversationModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        locationChannelsModel.$selectedChannel
+        locationChannelsModel.selectedChannelPublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshSelectedConversation()

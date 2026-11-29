@@ -1,6 +1,7 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
 import Testing
 @testable import bitchat
 
@@ -317,23 +318,25 @@ struct AppArchitectureTests {
         let backgroundPeerID = PeerID(str: "peer-background")
         store.setSelectedPrivatePeer(selectedPeerID)
 
-        var emissions = 0
-        let cancellable = inboxModel.objectWillChange.sink { _ in emissions += 1 }
-        defer { cancellable.cancel() }
+        let emissions = ObservationCounter()
+        withObservationTracking {
+            _ = inboxModel.messages(for: selectedPeerID)
+        } onChange: {
+            emissions.increment()
+        }
 
-        let baseline = emissions
         store.append(
             makeArchitectureMessage(id: "dm-bg-1", isPrivate: true, senderPeerID: backgroundPeerID),
             to: .directPeer(backgroundPeerID)
         )
-        // An append to a background chat does not republish the model.
-        #expect(emissions == baseline)
+        // An append to a background chat does not invalidate the selected DM timeline.
+        #expect(emissions.value == 0)
 
         store.append(
             makeArchitectureMessage(id: "dm-sel-1", isPrivate: true, senderPeerID: selectedPeerID),
             to: .directPeer(selectedPeerID)
         )
-        #expect(emissions == baseline + 1)
+        #expect(emissions.value == 1)
         #expect(inboxModel.messages(for: selectedPeerID).map(\.id) == ["dm-sel-1"])
     }
 
@@ -362,9 +365,12 @@ struct AppArchitectureTests {
             store.append(message, to: .directPeer(ephemeralPeerID))
             store.upsertByID(message, in: .directPeer(stablePeerID))
 
-            var emissions = 0
-            let cancellable = inboxModel.objectWillChange.sink { _ in emissions += 1 }
-            defer { cancellable.cancel() }
+            let emissions = ObservationCounter()
+            withObservationTracking {
+                _ = inboxModel.messages(for: selectedPeerID)
+            } onChange: {
+                emissions.increment()
+            }
 
             // ID-only intent — the exact call `ChatDeliveryCoordinator`
             // makes when a READ ack arrives.
@@ -372,8 +378,8 @@ struct AppArchitectureTests {
             #expect(store.setDeliveryStatus(read, forMessageID: "dm-read-1"))
 
             // The fan-out emits .statusChanged for both containing
-            // conversations; exactly the selected one republishes the model.
-            #expect(emissions == 1)
+            // conversations; exactly the selected one invalidates the timeline.
+            #expect(emissions.value == 1)
             #expect(inboxModel.messages(for: selectedPeerID).first?.deliveryStatus == read)
         }
     }
@@ -385,23 +391,31 @@ struct AppArchitectureTests {
         store.setActiveChannel(.mesh)
         let model = PublicChatModel(conversations: store)
 
-        var emissions = 0
-        let cancellable = model.objectWillChange.sink { _ in emissions += 1 }
-        defer { cancellable.cancel() }
+        let activeEmissions = ObservationCounter()
+        withObservationTracking {
+            _ = model.messages
+        } onChange: {
+            activeEmissions.increment()
+        }
 
         store.append(makeArchitectureMessage(id: "mesh-1"), to: .mesh)
-        let afterActiveAppend = emissions
-        #expect(afterActiveAppend >= 1)
+        #expect(activeEmissions.value == 1)
         #expect(model.messages.map(\.id) == ["mesh-1"])
 
-        // Appends to a background geohash channel and to a private chat do
-        // not invalidate the observer of the active conversation.
+        // Re-arm observation and verify appends to a background geohash
+        // channel and to a private chat do not invalidate the active timeline.
+        let backgroundEmissions = ObservationCounter()
+        withObservationTracking {
+            _ = model.messages
+        } onChange: {
+            backgroundEmissions.increment()
+        }
         store.append(makeArchitectureMessage(id: "geo-1"), to: .geohash("u4pruyd"))
         store.append(
             makeArchitectureMessage(id: "dm-1", isPrivate: true),
             to: .directPeer(PeerID(str: "peer-1"))
         )
-        #expect(emissions == afterActiveAppend)
+        #expect(backgroundEmissions.value == 0)
         #expect(model.messages.map(\.id) == ["mesh-1"])
 
         // Switching the channel retargets the observation.
@@ -776,29 +790,75 @@ struct AppArchitectureTests {
         viewModel.selectedAutocompleteIndex = 1
         await waitUntil { autocompleteModel.selectedAutocompleteIndex == 1 }
 
-        var uiPublishCount = 0
-        let uiCancellable = uiModel.objectWillChange.sink { uiPublishCount += 1 }
-        defer { uiCancellable.cancel() }
+        let uiInvalidations = ObservationCounter()
+        let autocompleteSuggestionsInvalidations = ObservationCounter()
+        let autocompleteShowInvalidations = ObservationCounter()
+        let autocompleteIndexInvalidations = ObservationCounter()
 
-        var autocompletePublishCount = 0
-        let autocompleteCancellable = autocompleteModel.objectWillChange.sink { autocompletePublishCount += 1 }
-        defer { autocompleteCancellable.cancel() }
+        withObservationTracking {
+            _ = uiModel.currentNickname
+            _ = uiModel.canSendMediaInCurrentContext
+            _ = uiModel.canSendVoiceInCurrentContext
+            _ = uiModel.activeLiveVoiceTalker
+            _ = uiModel.activeDirectLiveVoiceTalker
+            _ = uiModel.verifiedRenderRevision
+        } onChange: {
+            uiInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = autocompleteModel.autocompleteSuggestions
+        } onChange: {
+            autocompleteSuggestionsInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = autocompleteModel.showAutocomplete
+        } onChange: {
+            autocompleteShowInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = autocompleteModel.selectedAutocompleteIndex
+        } onChange: {
+            autocompleteIndexInvalidations.increment()
+        }
 
         // Re-sent equal values (what every typing pause used to produce) ...
         viewModel.showAutocomplete = viewModel.showAutocomplete
         viewModel.autocompleteSuggestions = viewModel.autocompleteSuggestions
         viewModel.selectedAutocompleteIndex = 1
         viewModel.activePublicVoiceTalker = viewModel.activePublicVoiceTalker
-        // ... are dropped, and real autocomplete updates only publish on
-        // ComposerAutocompleteModel — never on ConversationUIModel.
+        // ... are dropped, and real autocomplete updates only invalidate
+        // ComposerAutocompleteModel — never ConversationUIModel.
         viewModel.autocompleteSuggestions = ["alice", "bob"]
         viewModel.showAutocomplete = true
         viewModel.selectedAutocompleteIndex = 2
         await waitUntil { autocompleteModel.selectedAutocompleteIndex == 2 }
 
         #expect(autocompleteModel.selectedAutocompleteIndex == 2)
-        #expect(autocompletePublishCount == 3)
-        #expect(uiPublishCount == 0)
+        #expect(autocompleteSuggestionsInvalidations.value == 1)
+        #expect(autocompleteShowInvalidations.value == 1)
+        #expect(autocompleteIndexInvalidations.value == 1)
+        #expect(uiInvalidations.value == 0)
+
+        // Per-property @Observable isolation on ConversationUIModel: live voice
+        // floor changes must not invalidate message rows reading nickname or
+        // verifiedRenderRevision.
+        let rowRenderInvalidations = ObservationCounter()
+        let talkerInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = uiModel.currentNickname
+            _ = uiModel.verifiedRenderRevision
+        } onChange: {
+            rowRenderInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = uiModel.activeLiveVoiceTalker
+        } onChange: {
+            talkerInvalidations.increment()
+        }
+        viewModel.activePublicVoiceTalker = "alice"
+        await waitUntil { uiModel.activeLiveVoiceTalker == "alice" }
+        #expect(talkerInvalidations.value == 1)
+        #expect(rowRenderInvalidations.value == 0)
     }
 
     @Test("PrivateConversationModel skips redundant publishes when selection and header are unchanged")
@@ -815,9 +875,13 @@ struct AppArchitectureTests {
         // Drain initial main-queue Combine deliveries before counting.
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        var publishCount = 0
-        let cancellable = privateConversationModel.objectWillChange.sink { publishCount += 1 }
-        defer { cancellable.cancel() }
+        let publishCount = ObservationCounter()
+        withObservationTracking {
+            _ = privateConversationModel.selectedPeerID
+            _ = privateConversationModel.selectedHeaderState
+        } onChange: {
+            publishCount.increment()
+        }
 
         let peerID = PeerID(str: "0011223344556677")
         viewModel.allPeers = [
@@ -833,8 +897,8 @@ struct AppArchitectureTests {
         NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        // No DM is open, so unrelated peer/status refreshes must not publish.
-        #expect(publishCount == 0)
+        // No DM is open, so unrelated peer/status refreshes must not invalidate.
+        #expect(publishCount.value == 0)
     }
 
     @Test("PeerIdentityStore skips redundant publishes for unchanged encryption and verification state")
@@ -1211,15 +1275,16 @@ struct AppArchitectureTests {
         // ChatVouchCoordinator.notifyPeerTrustChanged() signals accepted
         // vouches via "peerStatusUpdated"; an open fingerprint sheet must
         // re-render its vouched badge from that signal alone.
-        var refreshed = false
-        let cancellable = verificationModel.objectWillChange.sink { _ in
-            refreshed = true
+        let refreshes = ObservationCounter()
+        withObservationTracking {
+            _ = verificationModel.fingerprintPresentation(for: PeerID(str: "0011223344556677"))
+        } onChange: {
+            refreshes.increment()
         }
-        defer { cancellable.cancel() }
 
         NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
-        await waitUntil { refreshed }
-        #expect(refreshed)
+        await waitUntil { refreshes.value > 0 }
+        #expect(refreshes.value == 1)
     }
 
     @Test("PeerListModel publishes mesh and geohash directory state")
@@ -1319,9 +1384,12 @@ struct AppArchitectureTests {
         store.setActiveChannel(.mesh)
         let publicChat = PublicChatModel(conversations: store)
 
-        var emissions = 0
-        let cancellable = publicChat.objectWillChange.sink { _ in emissions += 1 }
-        defer { cancellable.cancel() }
+        let emissions = ObservationCounter()
+        withObservationTracking {
+            _ = publicChat.messages
+        } onChange: {
+            emissions.increment()
+        }
 
         let cap = TransportConfig.meshTimelineCap
         let total = cap + 25
@@ -1334,7 +1402,7 @@ struct AppArchitectureTests {
 
         let inserted = store.appendBatch(batch + [duplicate], to: .mesh)
 
-        #expect(emissions == 1)
+        #expect(emissions.value == 1)
         #expect(inserted.count == total)
         #expect(publicChat.messages.count == cap)
         #expect(store.auditInvariants().isEmpty)

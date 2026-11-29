@@ -1,6 +1,7 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
 
 enum SharedContentDestination: Sendable, Equatable {
     case mesh
@@ -50,11 +51,12 @@ struct SharedContentOffer: Identifiable, Sendable, Equatable {
 /// Holds a pending extension handoff until the user chooses a destination and
 /// explicitly adds it to the composer. This type has no send dependency by
 /// design: confirming an import can never transmit a message.
+@Observable
 @MainActor
-final class SharedContentImportModel: ObservableObject {
-    @Published private(set) var offer: SharedContentOffer?
+final class SharedContentImportModel {
+    private(set) var offer: SharedContentOffer?
 
-    private let store: SharedContentStore?
+    @ObservationIgnored private let store: SharedContentStore?
 
     init(store: SharedContentStore?) {
         self.store = store

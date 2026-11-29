@@ -1,5 +1,6 @@
 import BitFoundation
 import Combine
+import Observation
 import SwiftUI
 
 struct MeshPeerRow: Identifiable, Equatable {
@@ -221,16 +222,17 @@ struct GroupInviteCandidate: Identifiable, Equatable {
     var id: String { fingerprint }
 }
 
+@Observable
 @MainActor
-final class PeerListModel: ObservableObject {
-    @Published private(set) var meshRows: [MeshPeerRow] = []
-    @Published private(set) var geohashPeople: [GeohashPersonRow] = []
-    @Published private(set) var groupRows: [GroupChatRow] = []
-    @Published private(set) var recentChatRows: [RecentChatRow] = []
-    @Published private(set) var inboxRows: [InboxChatRow] = []
-    @Published private(set) var reachableMeshPeerCount = 0
-    @Published private(set) var connectedMeshPeerCount = 0
-    @Published private(set) var visibleGeohashPeerCount = 0
+final class PeerListModel {
+    private(set) var meshRows: [MeshPeerRow] = []
+    private(set) var geohashPeople: [GeohashPersonRow] = []
+    private(set) var groupRows: [GroupChatRow] = []
+    private(set) var recentChatRows: [RecentChatRow] = []
+    private(set) var inboxRows: [InboxChatRow] = []
+    private(set) var reachableMeshPeerCount = 0
+    private(set) var connectedMeshPeerCount = 0
+    private(set) var visibleGeohashPeerCount = 0
 
     private struct RefreshSections: OptionSet {
         let rawValue: UInt8
@@ -250,21 +252,21 @@ final class PeerListModel: ObservableObject {
         static let groupMembersFormat = String(localized: "inbox.group.members", defaultValue: "%lld members · hybrid E2E", comment: "Subtitle for a group with no messages yet")
     }
 
-    private let chatViewModel: ChatViewModel
-    private let conversations: ConversationStore
-    private let locationChannelsModel: LocationChannelsModel
-    private let peerIdentityStore: PeerIdentityStore
-    private let locationPresenceStore: LocationPresenceStore
-    private let favoritesProvider: @MainActor () -> [Data: FavoritesPersistenceService.FavoriteRelationship]
+    @ObservationIgnored private let chatViewModel: ChatViewModel
+    @ObservationIgnored private let conversations: ConversationStore
+    @ObservationIgnored private let locationChannelsModel: LocationChannelsModel
+    @ObservationIgnored private let peerIdentityStore: PeerIdentityStore
+    @ObservationIgnored private let locationPresenceStore: LocationPresenceStore
+    @ObservationIgnored private let favoritesProvider: @MainActor () -> [Data: FavoritesPersistenceService.FavoriteRelationship]
     /// Memoized SHA-256 hex fingerprints for favorite Noise keys so repeated
     /// inbox refreshes don't re-hash the same 32-byte keys.
-    private var fingerprintByNoiseKey: [Data: String] = [:]
-    /// The mesh roster `refresh()` builds rows from. Not published: no view
-    /// reads it, and publishing it would re-render on every mesh snapshot.
-    private var allPeers: [BitchatPeer] = []
-    private var cancellables = Set<AnyCancellable>()
-    private var refreshScheduled = false
-    private var dirtySections: RefreshSections = []
+    @ObservationIgnored private var fingerprintByNoiseKey: [Data: String] = [:]
+    /// The mesh roster `refresh()` builds rows from. Not observed: no view
+    /// reads it directly.
+    @ObservationIgnored private var allPeers: [BitchatPeer] = []
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var refreshScheduled = false
+    @ObservationIgnored private var dirtySections: RefreshSections = []
 
     init(
         chatViewModel: ChatViewModel,
@@ -625,21 +627,21 @@ final class PeerListModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        locationChannelsModel.$selectedChannel
+        locationChannelsModel.selectedChannelPublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.setNeedsRefresh([.geohash, .recent])
             }
             .store(in: &cancellables)
 
-        locationChannelsModel.$teleported
+        locationChannelsModel.teleportedPublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.setNeedsRefresh(.geohash)
             }
             .store(in: &cancellables)
 
-        locationChannelsModel.$availableChannels
+        locationChannelsModel.availableChannelsPublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.setNeedsRefresh(.geohash)

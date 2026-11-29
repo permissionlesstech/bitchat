@@ -189,13 +189,13 @@ enum AppRootTab: String, Hashable {
 }
 
 struct ContentView: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var publicChatModel: PublicChatModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var privateInboxModel: PrivateInboxModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @EnvironmentObject private var peerListModel: PeerListModel
-    @EnvironmentObject private var sharedContentImportModel: SharedContentImportModel
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(PublicChatModel.self) private var publicChatModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(PrivateInboxModel.self) private var privateInboxModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PeerListModel.self) private var peerListModel
+    @Environment(SharedContentImportModel.self) private var sharedContentImportModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
 
     @StateObject private var voiceRecordingVM = VoiceRecordingViewModel()
@@ -333,6 +333,7 @@ struct ContentView: View {
     }
 
     var body: some View {
+        @Bindable var chrome = appChromeModel
         tabRootView
             .environment(\.composerDraftModel, draftModel)
             .onAppear { [appEnvironmentModels, voiceRecordingVM, draftHost] in
@@ -522,7 +523,7 @@ struct ContentView: View {
             AddFriendSheet { _ in
                 selectedTab = .chats
             }
-            .environmentObject(appChromeModel)
+            .environment(appChromeModel)
         }
         .sheet(isPresented: $showOnboardingSheet, onDismiss: {
             OnboardingState.markCompleted()
@@ -534,14 +535,14 @@ struct ContentView: View {
                     }
                 }
             }
-            .environmentObject(appChromeModel)
+            .environment(appChromeModel)
         }
         .sheet(isPresented: $showCreateGroupSheet) {
             CreateGroupSheet(
                 onRequestAddFriend: { showAddFriendSheet = true },
                 onGroupCreated: { selectedTab = .chats }
             )
-            .environmentObject(peerListModel)
+            .environment(peerListModel)
         }
         .sheet(isPresented: $showWalkieTalkieSheet) {
             if let models = appEnvironmentModels.require("ContentView.walkieTalkieSheet") {
@@ -560,7 +561,7 @@ struct ContentView: View {
             if let peerID = appChromeModel.showingFingerprintFor,
                let verificationModel = appEnvironmentModels.require("ContentView.fingerprintSheet")?.verificationModel {
                 FingerprintView(peerID: peerID)
-                    .environmentObject(verificationModel)
+                    .environment(verificationModel)
             }
         }
         .mediaPickerPresentation(
@@ -636,7 +637,7 @@ struct ContentView: View {
             Text(
                 String(localized: "app_info.settings.danger.panic_confirm_title", defaultValue: "wipe all data?", comment: "Title of the confirmation dialog before a panic wipe")
             ),
-            isPresented: $appChromeModel.showPanicConfirmation,
+            isPresented: $chrome.showPanicConfirmation,
             titleVisibility: .visible
         ) {
             Button(role: .destructive) {

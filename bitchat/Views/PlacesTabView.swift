@@ -14,9 +14,9 @@ import CoreLocation
 import SwiftUI
 
 struct PlacesTabView<RoomContent: View>: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appTheme) private var theme
@@ -104,7 +104,7 @@ struct PlacesTabView<RoomContent: View>: View {
                 lockedScope: .geo,
                 prefersDeviceLocation: true
             )
-            .environmentObject(locationChannelsModel)
+            .environment(locationChannelsModel)
         }
         .sheet(isPresented: $showPublicProfileSheet) {
             PublicProfileSheet(defaultNickname: appChromeModel.nickname)

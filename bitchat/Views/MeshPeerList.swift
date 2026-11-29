@@ -2,7 +2,7 @@ import SwiftUI
 import BitFoundation
 
 struct MeshPeerList: View {
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(PeerListModel.self) private var peerListModel
     @ThemedPalette private var palette
     let onTapPeer: (PeerID) -> Void
     let onShowFingerprint: (PeerID) -> Void

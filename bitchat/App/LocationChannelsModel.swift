@@ -1,21 +1,36 @@
 import Combine
 import Foundation
+import Observation
 
+@Observable
 @MainActor
-final class LocationChannelsModel: ObservableObject {
-    @Published private(set) var permissionState: LocationChannelManager.PermissionState
-    @Published private(set) var availableChannels: [GeohashChannel]
-    @Published private(set) var selectedChannel: ChannelID
-    @Published private(set) var teleported: Bool
-    @Published private(set) var bookmarks: [String]
-    @Published private(set) var bookmarkNames: [String: String]
-    @Published private(set) var locationNames: [GeohashChannelLevel: String]
-    @Published private(set) var userTorEnabled: Bool
-    @Published private(set) var gatewayEnabled: Bool
+final class LocationChannelsModel {
+    private(set) var permissionState: LocationChannelManager.PermissionState
+    private(set) var availableChannels: [GeohashChannel]
+    private(set) var selectedChannel: ChannelID
+    private(set) var teleported: Bool
+    private(set) var bookmarks: [String]
+    private(set) var bookmarkNames: [String: String]
+    private(set) var locationNames: [GeohashChannelLevel: String]
+    private(set) var userTorEnabled: Bool
+    private(set) var gatewayEnabled: Bool
 
-    private let manager: LocationChannelManager
-    private let network: NetworkActivationService
-    private let gateway: GatewayService
+    @ObservationIgnored private let manager: LocationChannelManager
+    @ObservationIgnored private let network: NetworkActivationService
+    @ObservationIgnored private let gateway: GatewayService
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+
+    var selectedChannelPublisher: AnyPublisher<ChannelID, Never> {
+        manager.$selectedChannel.eraseToAnyPublisher()
+    }
+
+    var teleportedPublisher: AnyPublisher<Bool, Never> {
+        manager.$teleported.eraseToAnyPublisher()
+    }
+
+    var availableChannelsPublisher: AnyPublisher<[GeohashChannel], Never> {
+        manager.$availableChannels.eraseToAnyPublisher()
+    }
 
     init(
         manager: LocationChannelManager? = nil,
@@ -168,59 +183,30 @@ final class LocationChannelsModel: ObservableObject {
     }
 
     private func bind() {
-        manager.$permissionState
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$permissionState)
+        mirror(manager.$permissionState, to: \.permissionState)
+        mirror(manager.$availableChannels, to: \.availableChannels)
+        mirror(manager.$selectedChannel, to: \.selectedChannel)
+        mirror(manager.$teleported, to: \.teleported)
+        mirror(manager.$bookmarks, to: \.bookmarks)
+        mirror(manager.$bookmarkNames, to: \.bookmarkNames)
+        mirror(manager.$locationNames, to: \.locationNames)
+        mirror(network.$userTorEnabled, to: \.userTorEnabled)
+        mirror(gateway.$isEnabled, to: \.gatewayEnabled)
+    }
 
-        manager.$availableChannels
+    private func mirror<Value: Equatable>(
+        _ publisher: Published<Value>.Publisher,
+        to keyPath: ReferenceWritableKeyPath<LocationChannelsModel, Value>
+    ) {
+        publisher
             .removeDuplicates()
             .dropFirst()
             .receive(on: DispatchQueue.main)
-            .assign(to: &$availableChannels)
-
-        manager.$selectedChannel
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$selectedChannel)
-
-        manager.$teleported
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$teleported)
-
-        manager.$bookmarks
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$bookmarks)
-
-        manager.$bookmarkNames
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$bookmarkNames)
-
-        manager.$locationNames
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$locationNames)
-
-        network.$userTorEnabled
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$userTorEnabled)
-
-        gateway.$isEnabled
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$gatewayEnabled)
+            .sink { [weak self] value in
+                guard let self, self[keyPath: keyPath] != value else { return }
+                self[keyPath: keyPath] = value
+            }
+            .store(in: &cancellables)
     }
 
     private func level(forLength length: Int) -> GeohashChannelLevel {

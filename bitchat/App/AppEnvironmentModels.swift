@@ -83,16 +83,16 @@ extension View {
     func installAppEnvironment(_ models: AppEnvironmentModels) -> some View {
         self
             .environment(\.appEnvironmentModels, models)
-            .environmentObject(models.publicChatModel)
-            .environmentObject(models.privateInboxModel)
-            .environmentObject(models.privateConversationModel)
-            .environmentObject(models.verificationModel)
-            .environmentObject(models.conversationUIModel)
-            .environmentObject(models.composerAutocompleteModel)
-            .environmentObject(models.locationChannelsModel)
-            .environmentObject(models.peerListModel)
-            .environmentObject(models.appChromeModel)
-            .environmentObject(models.boardAlertsModel)
-            .environmentObject(models.sharedContentImportModel)
+            .environment(models.publicChatModel)
+            .environment(models.privateInboxModel)
+            .environment(models.privateConversationModel)
+            .environment(models.verificationModel)
+            .environment(models.conversationUIModel)
+            .environment(models.composerAutocompleteModel)
+            .environment(models.locationChannelsModel)
+            .environment(models.peerListModel)
+            .environment(models.appChromeModel)
+            .environment(models.boardAlertsModel)
+            .environment(models.sharedContentImportModel)
     }
 }

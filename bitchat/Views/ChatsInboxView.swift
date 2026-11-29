@@ -14,10 +14,10 @@ import BitFoundation
 import SwiftUI
 
 struct ChatsInboxView: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var publicChatModel: PublicChatModel
-    @EnvironmentObject private var peerListModel: PeerListModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(PublicChatModel.self) private var publicChatModel
+    @Environment(PeerListModel.self) private var peerListModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette

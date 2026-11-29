@@ -268,9 +268,9 @@ struct ViewSmokeTests {
         viewModel.verifiedFingerprints.insert(verifiedFingerprint)
 
         let verifiedView = FingerprintView(peerID: verifiedPeer)
-            .environmentObject(featureModels.verificationModel)
+            .environment(featureModels.verificationModel)
         let pendingView = FingerprintView(peerID: pendingPeer)
-            .environmentObject(featureModels.verificationModel)
+            .environment(featureModels.verificationModel)
 
         _ = mount(verifiedView)
         _ = mount(pendingView)
@@ -305,7 +305,7 @@ struct ViewSmokeTests {
                     set: { isPresented = $0 }
                 )
             )
-            .environmentObject(featureModels.verificationModel)
+            .environment(featureModels.verificationModel)
         )
     }
 
@@ -322,13 +322,13 @@ struct ViewSmokeTests {
                 onTapPeer: { _ in },
                 onShowFingerprint: { _ in }
             )
-            .environmentObject(featureModels.peerListModel)
+            .environment(featureModels.peerListModel)
         )
         _ = MeshPeerList(
             onTapPeer: { _ in },
             onShowFingerprint: { _ in }
         )
-        .environmentObject(featureModels.peerListModel)
+        .environment(featureModels.peerListModel)
 
         transport.peerFingerprints[blockedPeer] = blockedFingerprint
         identityManager.setBlocked(blockedFingerprint, isBlocked: true)
@@ -344,7 +344,7 @@ struct ViewSmokeTests {
                 onTapPeer: { _ in },
                 onShowFingerprint: { _ in }
             )
-            .environmentObject(featureModels.peerListModel)
+            .environment(featureModels.peerListModel)
         )
 
         #expect(viewModel.hasUnreadMessages(for: blockedPeer))
@@ -366,14 +366,14 @@ struct ViewSmokeTests {
                     set: { messageText = $0 }
                 )
             )
-            .environmentObject(featureModels.privateConversationModel)
-            .environmentObject(featureModels.locationChannelsModel)
+            .environment(featureModels.privateConversationModel)
+            .environment(featureModels.locationChannelsModel)
         )
 
         _ = mount(
             LocationChannelsSheet(isPresented: .constant(true))
-                .environmentObject(featureModels.locationChannelsModel)
-                .environmentObject(featureModels.peerListModel)
+                .environment(featureModels.locationChannelsModel)
+                .environment(featureModels.peerListModel)
         )
 
         #expect(messageText == "/f")
@@ -441,7 +441,7 @@ struct ViewSmokeTests {
                 initialTab: .geo,
                 notesManager: noRelayManager
             )
-            .environmentObject(featureModels.locationChannelsModel)
+            .environment(featureModels.locationChannelsModel)
         )
         _ = mount(
             NoticesView(
@@ -450,7 +450,7 @@ struct ViewSmokeTests {
                 initialTab: .geo,
                 notesManager: loadedManager
             )
-            .environmentObject(featureModels.locationChannelsModel)
+            .environment(featureModels.locationChannelsModel)
         )
         _ = mount(
             NoticesView(
@@ -458,7 +458,7 @@ struct ViewSmokeTests {
                 board: board,
                 initialTab: .mesh
             )
-            .environmentObject(featureModels.locationChannelsModel)
+            .environment(featureModels.locationChannelsModel)
         )
 
         #expect(loadedManager.notes.count == 1)
@@ -476,7 +476,7 @@ struct ViewSmokeTests {
         // AppInfoView's settings pane reads LocationChannelsModel from the
         // environment, so it can only render mounted with one installed.
         let appInfo = AppInfoView()
-            .environmentObject(LocationChannelsModel(manager: makeSmokeLocationManager()))
+            .environment(LocationChannelsModel(manager: makeSmokeLocationManager()))
         let header = SectionHeader("app_info.features.title")
         let featureRow = FeatureRow(info: feature)
         let paymentCashu = PaymentChipView(paymentType: .cashu("cashuA_test-token"))
@@ -654,10 +654,10 @@ struct ViewSmokeTests {
             deliveryStatus: .partiallyDelivered(reached: 1, total: 2)
         )
 
-        _ = mount(geohashPeopleList.environmentObject(featureModels.peerListModel))
-        _ = mount(geohashPeopleList.environmentObject(featureModels.peerListModel))
-        _ = mount(TextMessageView(message: truncatableMessage).environmentObject(featureModels.conversationUIModel))
-        _ = mount(TextMessageView(message: paymentMessage).environmentObject(featureModels.conversationUIModel))
+        _ = mount(geohashPeopleList.environment(featureModels.peerListModel))
+        _ = mount(geohashPeopleList.environment(featureModels.peerListModel))
+        _ = mount(TextMessageView(message: truncatableMessage).environment(featureModels.conversationUIModel))
+        _ = mount(TextMessageView(message: paymentMessage).environment(featureModels.conversationUIModel))
 
         #expect(truncatableMessage.content.count > TransportConfig.uiLongMessageLengthThreshold)
         #expect(paymentMessage.content.contains("lightning:") && paymentMessage.content.contains("cashu"))

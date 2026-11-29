@@ -22,7 +22,7 @@ struct HomeFeedView: View {
     /// Optional injected manager for tests and previews.
     @ObservedObject var feedManager: HomeFeedManager
 
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @ObservedObject private var followsStore = NostrFollowsStore.shared
     @ObservedObject private var profileStore = NostrProfileStore.shared
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize

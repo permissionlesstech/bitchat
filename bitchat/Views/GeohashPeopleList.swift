@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct GeohashPeopleList: View, Equatable {
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(PeerListModel.self) private var peerListModel
     @ThemedPalette private var palette
     let onTapPerson: () -> Void
     @Environment(\.colorScheme) var colorScheme
