@@ -45,7 +45,9 @@ final class NostrFollowsStore: ObservableObject {
 
     private let keychain: KeychainManagerProtocol
     private let favoritesProvider: () -> [FavoritesPersistenceService.FavoriteRelationship]
+    private var contactRoutesProvider: () -> [NostrPeerRouteStore.Route] = { [] }
     private var favoritesCancellable: AnyCancellable?
+    private var contactRoutesCancellable: AnyCancellable?
     #if os(iOS)
     private var unlockObserver: NSObjectProtocol?
     #endif
@@ -210,6 +212,19 @@ final class NostrFollowsStore: ObservableObject {
         return isExplicitlyFollowing(normalized) || favoriteFollowPubkeys.contains(normalized)
     }
 
+    func configureContactRoutesStore(_ store: NostrPeerRouteStore) {
+        contactRoutesCancellable?.cancel()
+        contactRoutesProvider = { [weak store] in
+            Array(store?.routes.values ?? [:].values)
+        }
+        contactRoutesCancellable = store.$routes
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshMergedFollows()
+            }
+        refreshMergedFollows()
+    }
+
     func localAlias(for pubkeyHex: String) -> String? {
         let normalized = pubkeyHex.lowercased()
         if let explicit = explicitFollows.first(where: { $0.pubkeyHex == normalized })?.alias?.trimmedOrNilIfEmpty {
@@ -223,6 +238,13 @@ final class NostrFollowsStore: ObservableObject {
                 return nick
             }
         }
+        for route in contactRoutesProvider() {
+            if route.nostrPubkeyHex == normalized,
+               let nick = route.peerNickname.trimmedOrNilIfEmpty,
+               nick != "Unknown" {
+                return nick
+            }
+        }
         return nil
     }
 
@@ -231,6 +253,11 @@ final class NostrFollowsStore: ObservableObject {
         for rel in favoritesProvider() where rel.isFavorite {
             if let raw = rel.peerNostrPublicKey,
                let hex = NostrProtocol.normalizePubkeyHex(raw) {
+                favSet.insert(hex)
+            }
+        }
+        for route in contactRoutesProvider() {
+            if let hex = NostrProtocol.normalizePubkeyHex(route.nostrPubkeyHex) {
                 favSet.insert(hex)
             }
         }

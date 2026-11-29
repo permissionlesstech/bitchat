@@ -320,14 +320,12 @@ struct ViewSmokeTests {
         _ = mount(
             MeshPeerList(
                 onTapPeer: { _ in },
-                onToggleFavorite: { _ in },
                 onShowFingerprint: { _ in }
             )
             .environmentObject(featureModels.peerListModel)
         )
         _ = MeshPeerList(
             onTapPeer: { _ in },
-            onToggleFavorite: { _ in },
             onShowFingerprint: { _ in }
         )
         .environmentObject(featureModels.peerListModel)
@@ -344,7 +342,6 @@ struct ViewSmokeTests {
         _ = mount(
             MeshPeerList(
                 onTapPeer: { _ in },
-                onToggleFavorite: { _ in },
                 onShowFingerprint: { _ in }
             )
             .environmentObject(featureModels.peerListModel)

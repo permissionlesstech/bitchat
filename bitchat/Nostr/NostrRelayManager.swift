@@ -76,6 +76,7 @@ final class NostrRelayManager: ObservableObject {
     private var allowDefaultRelays: Bool = false
     private var hasMutualFavorites: Bool = false
     private var hasLocationPermission: Bool = false
+    private var hasNostrGroups: Bool = false
     private var connections: [String: NostrRelayConnectionProtocol] = [:]
     private var subscriptions: [String: Set<String>] = [:] // relay URL -> active subscription IDs
     // Not-yet-flushed REQs per relay, bounded by a per-relay cap (oldest by
@@ -224,6 +225,7 @@ final class NostrRelayManager: ObservableObject {
         self.dependencies = dependencies
         hasMutualFavorites = dependencies.hasMutualFavorites()
         hasLocationPermission = dependencies.hasLocationPermission()
+        hasNostrGroups = dependencies.hasNostrGroups()
         reloadDefaultRelays()
         applyDefaultRelayPolicy(force: true)
         // Deterministic JSON shape for outbound requests
@@ -250,6 +252,15 @@ final class NostrRelayManager: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.applyDefaultRelayPolicy()
+            }
+            .store(in: &cancellables)
+        dependencies.hasNostrGroupsPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] hasGroups in
+                guard let self = self else { return }
+                if hasGroups == self.hasNostrGroups { return }
+                self.hasNostrGroups = hasGroups
+                self.applyDefaultRelayPolicy()
             }
             .store(in: &cancellables)
         // Adding or removing a relay by hand changes the target set, so
@@ -786,7 +797,7 @@ final class NostrRelayManager: ObservableObject {
     }
 
     private func applyDefaultRelayPolicy(force: Bool = false) {
-        let shouldAllow = hasMutualFavorites || hasLocationPermission || dependencies.isInLocationChannel()
+        let shouldAllow = hasMutualFavorites || hasLocationPermission || dependencies.isInLocationChannel() || hasNostrGroups
         if !force && shouldAllow == allowDefaultRelays { return }
         allowDefaultRelays = shouldAllow
         if shouldAllow {

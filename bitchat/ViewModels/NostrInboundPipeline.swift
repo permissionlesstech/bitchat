@@ -21,10 +21,13 @@ protocol NostrInboundPipelineContext: AnyObject {
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
     func displayNameForNostrPubkey(_ pubkeyHex: String) -> String
 
-    // MARK: Favorites bridge
+    // MARK: Favorites & hybrid route bridge
     /// Fast reverse lookup from a Nostr pubkey (hex or npub) to a favorite's
     /// Noise static key.
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data?
+    /// Fallback reverse lookup for mutual-DM learned routes or shared private
+    /// group members when the sender is not in `FavoritesPersistenceService`.
+    func hybridAccountDMConversationKey(forNostrPubkey nostrPubkey: String) -> PeerID?
 
     // MARK: Presence & key mapping
     func setGeoNickname(_ nickname: String, forPubkey pubkeyHex: String)
@@ -88,6 +91,7 @@ extension NostrInboundPipelineContext {
     func handleNostrGroupInvite(_ payload: Data, from senderPeerID: PeerID) {}
     func handleNostrGroupKeyUpdate(_ payload: Data, from senderPeerID: PeerID) {}
     func handleNostrGroupMessage(_ payload: Data, timestamp: Date) {}
+    func hybridAccountDMConversationKey(forNostrPubkey nostrPubkey: String) -> PeerID? { nil }
 }
 
 extension ChatViewModel: NostrInboundPipelineContext {
@@ -101,6 +105,31 @@ extension ChatViewModel: NostrInboundPipelineContext {
 
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? {
         FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: nostrPubkey)
+            ?? nostrPeerRouteStore.noisePublicKey(forNostrPubkey: nostrPubkey)
+    }
+
+    func hybridAccountDMConversationKey(forNostrPubkey nostrPubkey: String) -> PeerID? {
+        guard let normalized = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey) else {
+            return nil
+        }
+        if let noiseKey = nostrPeerRouteStore.noisePublicKey(forNostrPubkey: normalized) {
+            return PeerID(hexData: noiseKey)
+        }
+        let myFP = myNoiseFingerprint()
+        for group in groupStore.groups {
+            if let member = group.members.first(where: {
+                $0.fingerprint != myFP
+                    && FavoritesPersistenceService.nostrPubkeyHex(from: $0.nostrPubkeyHex) == normalized
+            }) {
+                let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
+                if let identity = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
+                    .first(where: { $0.fingerprint == member.fingerprint }) {
+                    return PeerID(hexData: identity.publicKey)
+                }
+                return shortID
+            }
+        }
+        return nil
     }
 
     func recordProcessedNostrEvent(_ eventID: String) {
@@ -420,7 +449,13 @@ final class NostrInboundPipeline {
                 }
             } else {
                 let actualSenderNoiseKey = self.findNoiseKey(for: senderPubkey)
-                convKey = PeerID(str: actualSenderNoiseKey?.hexEncodedString()) ?? PeerID(nostr_: senderPubkey)
+                if let actualSenderNoiseKey {
+                    convKey = PeerID(hexData: actualSenderNoiseKey)
+                } else if let hybridKey = context.hybridAccountDMConversationKey(forNostrPubkey: senderPubkey) {
+                    convKey = hybridKey
+                } else {
+                    convKey = PeerID(nostr_: senderPubkey)
+                }
             }
             context.registerNostrKeyMapping(senderPubkey, for: convKey)
 
@@ -446,7 +481,7 @@ final class NostrInboundPipeline {
                 if !isGeohashDM {
                     context.handleNostrGroupKeyUpdate(payload.data, from: convKey)
                 }
-            case .verifyChallenge, .verifyResponse, .vouch, .voiceFrame, .privateFile, .authenticatedPeerState:
+            case .verifyChallenge, .verifyResponse, .vouch, .voiceFrame, .privateFile, .authenticatedPeerState, .nostrRouteExchange:
                 break
             }
         }

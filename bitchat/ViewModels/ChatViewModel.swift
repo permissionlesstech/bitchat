@@ -355,6 +355,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     private var isPanicResetting = false
     /// Private group membership: keys in the keychain, metadata on disk.
     let groupStore: GroupStore
+    let groupOutboxStore: GroupOutboxStore?
+    let nostrPeerRouteStore: NostrPeerRouteStore
     /// Encrypted local persistence for private DMs and group chats, plus
     /// per-chat disappearing message timers.
     let encryptedHistoryStore: EncryptedHistoryStore
@@ -1234,6 +1236,14 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             keychain: keychain,
             loadSynchronously: TestEnvironment.isRunningTests
         )
+        self.groupOutboxStore = GroupOutboxStore(
+            keychain: keychain,
+            persistsToDisk: !TestEnvironment.isRunningTests
+        )
+        self.nostrPeerRouteStore = NostrPeerRouteStore(
+            keychain: keychain,
+            persistsToDisk: !TestEnvironment.isRunningTests
+        )
         self.encryptedHistoryStore = encryptedHistoryStore ?? EncryptedHistoryStore(
             keychain: keychain,
             persistsToDisk: !TestEnvironment.isRunningTests
@@ -1672,6 +1682,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             peerNostrPublicKey: invite.nostrNpub,
             peerNickname: invite.nickname
         )
+        nostrPeerRouteStore.upsert(
+            noisePublicKey: invite.noisePublicKey,
+            nostrPubkey: invite.nostrNpub,
+            nickname: invite.nickname
+        )
+        syncDirectNostrRoutes()
 
         if let (hrp, data) = try? Bech32.decode(invite.nostrNpub), hrp == "npub" {
             registerNostrKeyMapping(data.hexEncodedString(), for: invite.stablePeerID)
@@ -1699,6 +1715,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             signingPublicKey: invite.signingPublicKey,
             claimedNickname: invite.nickname
         )
+        nostrPeerRouteStore.upsert(
+            noisePublicKey: invite.noisePublicKey,
+            nostrPubkey: invite.nostrNpub,
+            nickname: invite.nickname
+        )
+        syncDirectNostrRoutes()
         if let (hrp, data) = try? Bech32.decode(invite.nostrNpub), hrp == "npub" {
             registerNostrKeyMapping(data.hexEncodedString(), for: invite.stablePeerID)
         }
@@ -1838,7 +1860,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     @MainActor
     private func setMeshPeerBlocked(_ peerID: PeerID, blocked: Bool, displayName: String) {
-        guard unifiedPeerService.setBlocked(peerID, blocked: blocked) != nil else {
+        guard let fingerprint = unifiedPeerService.setBlocked(peerID, blocked: blocked) else {
             addCommandOutput(
                 String(
                     format: String(
@@ -1851,6 +1873,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             )
             return
         }
+        if blocked {
+            nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+        }
+        syncDirectNostrRoutes()
         addCommandOutput(
             String(
                 format: String(
@@ -1933,6 +1959,75 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     @objc func handleFavoriteStatusChanged(_ notification: Notification) {
         peerIdentityCoordinator.handleFavoriteStatusChanged(notification)
+        groupCoordinator.refreshMemberNostrRoutingFromFavorites()
+        syncDirectNostrRoutes()
+    }
+
+    /// Rebuilds supplemental 1:1 Nostr DM routes from mutual-DM key exchanges
+    /// (`nostrPeerRouteStore`) and shared encrypted private groups (`groupStore`),
+    /// pushing them to `NostrTransport` and keeping default Nostr relay
+    /// activation alive when any hybrid route exists.
+    func syncDirectNostrRoutes() {
+        var routes: [PeerID: String] = [:]
+        let myFingerprint = myNoiseFingerprint()
+
+        // 1. Learned mutual-DM Nostr routes (cryptographically bound over Noise).
+        for (noiseKey, route) in nostrPeerRouteStore.routes {
+            let fingerprint = noiseKey.sha256Fingerprint()
+            guard !identityManager.isBlocked(fingerprint: fingerprint),
+                  !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
+            routes[PeerID(hexData: noiseKey)] = route.nostrPubkeyHex
+            routes[PeerID(publicKey: noiseKey)] = route.nostrPubkeyHex
+        }
+
+        // 2. Shared encrypted private-group members with known Nostr pubkeys.
+        for group in groupStore.groups {
+            for member in group.members where member.fingerprint != myFingerprint {
+                guard !identityManager.isBlocked(fingerprint: member.fingerprint),
+                      let pubkeyHex = FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex),
+                      !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) else { continue }
+                let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
+                if routes[shortID] == nil {
+                    routes[shortID] = pubkeyHex
+                }
+                if let identity = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
+                    .first(where: { $0.fingerprint == member.fingerprint }) {
+                    let fullID = PeerID(hexData: identity.publicKey)
+                    if routes[fullID] == nil {
+                        routes[fullID] = pubkeyHex
+                    }
+                }
+            }
+        }
+
+        messageRouter.nostrTransport?.updateAdditionalNostrRoutes(routes)
+        let hasHybridNostr = groupStore.hasActiveMultiMemberGroup || !routes.isEmpty
+        if networkActivationAllowed && !TestEnvironment.isRunningTests {
+            NetworkActivationService.shared.setHasNostrGroups(hasHybridNostr)
+        }
+    }
+
+    /// True when `peerID` has a known 1:1 Nostr route via mutual favorite,
+    /// mutual-DM Noise exchange, or shared encrypted group membership.
+    func hasDirectNostrRoute(for peerID: PeerID) -> Bool {
+        if let nostr = messageRouter.nostrTransport, nostr.isPeerReachable(peerID) {
+            return true
+        }
+        if nostrPeerRouteStore.nostrPubkeyHex(forPeerID: peerID) != nil {
+            return true
+        }
+        let short = peerID.toShort()
+        let myFingerprint = myNoiseFingerprint()
+        for group in groupStore.groups {
+            if group.members.contains(where: {
+                $0.fingerprint != myFingerprint
+                    && String($0.fingerprint.prefix(16)) == short.id
+                    && FavoritesPersistenceService.nostrPubkeyHex(from: $0.nostrPubkeyHex) != nil
+            }) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - App Lifecycle
@@ -2119,8 +2214,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         CashuTokenDecoder.resetForPanic()
         Color.clearPeerColorCache()
 
-        // Drop private group keys and rosters (keychain + disk)
+        // Drop private group outbox, keys, and rosters (keychain + disk)
+        groupCoordinator.resetForPanic()
         groupStore.wipe()
+        nostrPeerRouteStore.wipe()
+        privateConversationCoordinator.resetForPanic()
+        messageRouter.nostrTransport?.updateAdditionalNostrRoutes([:])
         // Drop cached peers' prekey bundles (who we could write to is
         // metadata too). Our own prekey privates are keychain-backed and go
         // with deleteAllKeychainData above plus the identity reset below.

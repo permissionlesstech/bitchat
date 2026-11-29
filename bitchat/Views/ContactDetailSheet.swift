@@ -275,34 +275,6 @@ struct ContactDetailSheet: View {
                 }
                 .padding(.vertical, 4)
 
-                if headerState?.supportsFavoriteToggle == true {
-                    Divider().background(palette.divider).padding(.vertical, 8)
-
-                    Button {
-                        privateConversationModel.toggleFavoriteForSelectedConversation()
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: headerState?.isFavorite == true ? "star.fill" : "star")
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundColor(headerState?.isFavorite == true ? .yellow : palette.secondary)
-                                .frame(width: 22)
-
-                            Text(
-                                headerState?.isFavorite == true
-                                    ? String(localized: "content.accessibility.remove_favorite", defaultValue: "Remove from Favorites", comment: "Button to unfavorite a peer")
-                                    : String(localized: "content.accessibility.add_favorite", defaultValue: "Add to Favorites", comment: "Button to favorite a peer")
-                            )
-                            .bitchatFont(size: 14, weight: .medium)
-                            .foregroundColor(palette.primary)
-
-                            Spacer()
-                        }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-
                 Divider().background(palette.divider).padding(.vertical, 8)
 
                 HStack(spacing: 12) {
@@ -678,6 +650,8 @@ struct ContactDetailSheet: View {
             return ("point.3.filled.connected.trianglepath.dotted", palette.accentBlue, String(localized: "inbox.status.mesh_relayed", defaultValue: "Reachable on mesh", comment: "Reachability status"))
         case .nostrAvailable:
             return ("globe", .purple, String(localized: "content.accessibility.available_nostr", defaultValue: "Available via Nostr", comment: "Reachability status"))
+        case .nostrQueued:
+            return ("clock.arrow.circlepath", .purple.opacity(0.85), String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects"))
         case .offline, .none:
             return ("antenna.radiowaves.left.and.right.slash", palette.secondary, String(localized: "mesh_peers.state.offline", defaultValue: "Offline", comment: "Reachability status"))
         }

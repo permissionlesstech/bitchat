@@ -278,6 +278,9 @@ final class AppRuntime: ObservableObject {
 
             chatViewModel.pruneAllExpiredPrivateMessages()
             chatViewModel.handleDidBecomeActive()
+            chatViewModel.messageRouter.retryUnconfirmedNostrMessages()
+            chatViewModel.groupCoordinator.flushPendingNostrDeliveries()
+            chatViewModel.privateConversationCoordinator.flushPendingGeohashDMs()
             checkForSharedContent()
 
         case .inactive:
@@ -345,8 +348,10 @@ private extension AppRuntime {
             .sink { [weak self] allowed in
                 guard allowed, let self, self.chatViewModel.networkActivationAllowed else { return }
                 GeoRelayDirectory.shared.prefetchIfNeeded()
-                // Recover any active location channel whose subscribe() was
-                // dropped while offline or during the teleport activation race.
+                // Recover any active location channel or DM inbox subscription
+                // whose subscribe() was dropped while offline or before default
+                // relays were permitted.
+                self.chatViewModel.ensureNostrMessageHandlingSubscribed()
                 self.chatViewModel.ensureCurrentGeohashSubscribed()
             }
             .store(in: &cancellables)
@@ -446,6 +451,8 @@ private extension AppRuntime {
         if !chatViewModel.nostrHandlersSetup {
             chatViewModel.setupNostrMessageHandling()
             chatViewModel.nostrHandlersSetup = true
+        } else {
+            chatViewModel.ensureNostrMessageHandlingSubscribed()
         }
 
         if isInitialConnection {

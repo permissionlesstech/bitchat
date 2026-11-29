@@ -194,11 +194,6 @@ struct AppInfoView: View {
                 title: "app_info.features.mentions.title",
                 description: "app_info.features.mentions.description"
             )
-            static let favorites = AppInfoFeatureInfo(
-                icon: "star.fill",
-                title: "app_info.features.favorites.title",
-                description: "app_info.features.favorites.description"
-            )
             static let geohash = AppInfoFeatureInfo(
                 icon: "number",
                 title: "app_info.features.geohash.title",
@@ -227,7 +222,6 @@ struct AppInfoView: View {
                 ("lock.fill", nil, String(localized: "app_info.legend.encrypted")),
                 ("lock.slash", nil, String(localized: "app_info.legend.encryption_failed")),
                 ("checkmark.seal.fill", nil, String(localized: "app_info.legend.verified")),
-                ("star.fill", nil, String(localized: "app_info.legend.favorite")),
                 ("envelope.fill", nil, String(localized: "app_info.legend.unread")),
                 ("nosign", nil, String(localized: "app_info.legend.blocked"))
             ]
@@ -1065,8 +1059,6 @@ struct AppInfoView: View {
                 FeatureRow(info: Strings.Features.extendedRange)
 
                 FeatureRow(info: Strings.Features.bridge)
-
-                FeatureRow(info: Strings.Features.favorites)
 
                 FeatureRow(info: Strings.Features.geohash)
 

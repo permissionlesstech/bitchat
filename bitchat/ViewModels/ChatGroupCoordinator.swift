@@ -17,6 +17,7 @@ protocol ChatGroupContext: AnyObject {
     var selectedPrivateChatPeer: PeerID? { get }
     var isAppActive: Bool { get }
     var groupStore: GroupStore { get }
+    var groupOutboxStore: GroupOutboxStore? { get }
 
     /// Fingerprint of our own Noise static identity key.
     func myNoiseFingerprint() -> String
@@ -31,6 +32,8 @@ protocol ChatGroupContext: AnyObject {
     func peerNickname(for peerID: PeerID) -> String?
     /// The peer's Noise fingerprint from the live session/registry.
     func meshFingerprint(for peerID: PeerID) -> String?
+    /// Full 64-hex Nostr sender pubkey recorded for `peerID` (for inbound Nostr key updates).
+    func senderNostrPubkeyHex(for peerID: PeerID) -> String?
     /// The peer's persisted crypto identity (fingerprint + signing key), if
     /// the identity store has a signature-verified announce for them.
     func cryptoIdentity(for peerID: PeerID) -> (fingerprint: String, signingKey: Data)?
@@ -46,17 +49,26 @@ protocol ChatGroupContext: AnyObject {
     func isFingerprintBlocked(_ fingerprint: String) -> Bool
 
     // MARK: Transport
+    func isNostrDMRelayConnected() -> Bool
     func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID)
     func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID)
     func broadcastGroupMessagePayload(_ payload: Data)
     func sendGroupInviteViaNostr(_ payload: Data, to peerID: PeerID)
+    func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String)
     func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID)
+    func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String)
     func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID)
     func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String)
+    func sendGroupMessageViaNostrConfirmed(
+        _ payload: Data,
+        toPubkeyHex pubkeyHex: String,
+        completion: @escaping @MainActor (Bool) -> Void
+    )
 
     // MARK: Conversation intents (group chats are direct-keyed)
     @discardableResult
     func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool
+    func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String)
     func markPrivateChatUnread(_ peerID: PeerID)
     func removePrivateChat(_ peerID: PeerID)
     func startPrivateChat(with peerID: PeerID)
@@ -67,13 +79,27 @@ protocol ChatGroupContext: AnyObject {
 }
 
 extension ChatGroupContext {
+    var groupOutboxStore: GroupOutboxStore? { nil }
+    func senderNostrPubkeyHex(for peerID: PeerID) -> String? { nil }
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? { nil }
     func myNostrPubkeyHex() -> String? { nil }
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nil }
+    func isNostrDMRelayConnected() -> Bool { true }
     func sendGroupInviteViaNostr(_ payload: Data, to peerID: PeerID) {}
+    func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {}
     func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {}
+    func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {}
     func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) {}
     func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {}
+    func sendGroupMessageViaNostrConfirmed(
+        _ payload: Data,
+        toPubkeyHex pubkeyHex: String,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        sendGroupMessageViaNostr(payload, toPubkeyHex: pubkeyHex)
+        completion(true)
+    }
+    func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {}
 }
 
 extension ChatViewModel: ChatGroupContext {
@@ -147,13 +173,39 @@ extension ChatViewModel: ChatGroupContext {
         if fingerprint == myNoiseFingerprint() {
             return myNostrPubkeyHex()
         }
+        // Prefer mutual favorites, then fall back to any stored favorite with
+        // a validated Nostr pubkey (e.g. one-sided favorite / friend invite).
+        var fallbackHex: String?
         for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites {
-            guard rel.isMutual,
-                  noiseKey.sha256Fingerprint() == fingerprint,
+            guard noiseKey.sha256Fingerprint() == fingerprint,
                   let hex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) else { continue }
-            return hex
+            if rel.isMutual {
+                return hex
+            }
+            fallbackHex = fallbackHex ?? hex
         }
-        return nil
+        return fallbackHex
+    }
+
+    /// Resolves the best Nostr x-only pubkey (64-hex) for a group member:
+    /// local favorites first, then creator-distributed or message-learned
+    /// `member.nostrPubkeyHex`. Shared by sending and transport-status UI so
+    /// both always agree on whether a member is Nostr-routable.
+    func resolvedNostrPubkeyHex(for member: GroupMember) -> String? {
+        if let known = nostrPubkeyHex(forFingerprint: member.fingerprint) {
+            return known
+        }
+        return FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex)
+    }
+
+    func senderNostrPubkeyHex(for peerID: PeerID) -> String? {
+        fullNostrHex(forSenderPeerID: peerID)
+    }
+
+    func isNostrDMRelayConnected() -> Bool {
+        networkActivationAllowed
+            && NetworkActivationService.shared.activationAllowed
+            && (messageRouter.nostrTransport?.hasConnectedDMRelay ?? NostrRelayManager.shared.isDMRelayConnected)
     }
 
     func isFingerprintBlocked(_ fingerprint: String) -> Bool {
@@ -179,8 +231,16 @@ extension ChatViewModel: ChatGroupContext {
         messageRouter.nostrTransport?.sendGroupInvite(payload, to: peerID)
     }
 
+    func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        messageRouter.nostrTransport?.sendGroupInvite(payload, toPubkeyHex: pubkeyHex)
+    }
+
     func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {
         messageRouter.nostrTransport?.sendGroupKeyUpdate(payload, to: peerID)
+    }
+
+    func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        messageRouter.nostrTransport?.sendGroupKeyUpdate(payload, toPubkeyHex: pubkeyHex)
     }
 
     func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) {
@@ -189,6 +249,22 @@ extension ChatViewModel: ChatGroupContext {
 
     func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
         messageRouter.nostrTransport?.sendGroupMessage(payload, toPubkeyHex: pubkeyHex)
+    }
+
+    func sendGroupMessageViaNostrConfirmed(
+        _ payload: Data,
+        toPubkeyHex pubkeyHex: String,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        guard let nostrTransport = messageRouter.nostrTransport else {
+            completion(false)
+            return
+        }
+        nostrTransport.sendGroupMessageConfirmed(payload, toPubkeyHex: pubkeyHex, completion: completion)
+    }
+
+    func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {
+        _ = conversations.setDeliveryStatus(status, forMessageID: messageID)
     }
 
     // MARK: CommandContextProvider group commands (parsed by CommandProcessor)
@@ -215,15 +291,35 @@ extension ChatViewModel: ChatGroupContext {
 }
 
 /// Owns the private-groups feature: creating groups, creator-managed invites
-/// and key rotation over Noise, and sealing/opening group message broadcasts.
-/// Delivery is fire-and-flood like public chat — no per-member acks in v1 —
-/// with gossip-sync backfill as the only offline catch-up.
+/// and key rotation over Noise/Nostr, sealing/opening group message broadcasts,
+/// and durable Nostr outbox delivery with automatic Nostr routing discovery.
 @MainActor
 final class ChatGroupCoordinator {
+    private struct DeliveryKey: Hashable {
+        let groupID: Data
+        let messageID: String
+        let memberFingerprint: String
+    }
+
     private unowned let context: any ChatGroupContext
+    private var inFlightDeliveries: Set<DeliveryKey> = []
+    private var retryTask: Task<Void, Never>?
+    private var wipeGeneration: UInt64 = 0
 
     init(context: any ChatGroupContext) {
         self.context = context
+    }
+
+    deinit {
+        retryTask?.cancel()
+    }
+
+    func resetForPanic() {
+        wipeGeneration &+= 1
+        retryTask?.cancel()
+        retryTask = nil
+        inFlightDeliveries.removeAll()
+        context.groupOutboxStore?.wipe()
     }
 
     // MARK: - Commands
@@ -368,7 +464,7 @@ final class ChatGroupCoordinator {
             return .error(message: String(localized: "system.group.cannot_remove_creator", comment: "Error when the creator tries to remove themselves"))
         }
 
-        let remaining = group.members.filter { $0.fingerprint != member.fingerprint }
+        let remaining = enrichedRoutingMembers(group.members.filter { $0.fingerprint != member.fingerprint })
         guard let (rotated, newKey) = context.groupStore.rotateKey(groupID: group.groupID, members: remaining),
               let payload = signedStatePayload(for: rotated, key: newKey) else {
             return .error(message: String(localized: "system.group.rotate_failed", comment: "Error when rotating the group key fails"))
@@ -392,6 +488,7 @@ final class ChatGroupCoordinator {
         // resurrect the conversation we're about to remove.
         context.endPrivateChat()
         context.removePrivateChat(group.peerID)
+        context.groupOutboxStore?.removeGroup(withID: group.groupID)
         context.groupStore.removeGroup(withID: group.groupID)
         return .success(message: String(
             format: String(localized: "system.group.left", comment: "System message after leaving a group; placeholder is the group name"),
@@ -439,6 +536,7 @@ final class ChatGroupCoordinator {
                 messageID: messageID,
                 senderNickname: context.nickname,
                 senderSigningKey: context.mySigningPublicKey(),
+                senderNostrPubkeyHex: context.myNostrPubkeyHex(),
                 timestampMs: UInt64(timestamp.timeIntervalSince1970 * 1000),
                 groupID: group.groupID,
                 epoch: group.epoch,
@@ -454,6 +552,16 @@ final class ChatGroupCoordinator {
             return
         }
 
+        let myFingerprint = context.myNoiseFingerprint()
+        let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
+        let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
+        let anyNostrRoute = otherMembers.contains { resolvedNostrPubkeyHex(for: $0) != nil }
+        let hasDurableOutbox = context.groupOutboxStore != nil
+        // When nobody is on BLE mesh right now and we have a Nostr route, start
+        // in `.sending` so the user sees queued progress until a DM relay
+        // confirms NIP-01 `OK` (either immediately or on reconnect).
+        let initialStatus: DeliveryStatus = (hasDurableOutbox && !anyMeshConnected && anyNostrRoute) ? .sending : .sent
+
         let message = BitchatMessage(
             id: messageID,
             sender: context.nickname,
@@ -465,21 +573,147 @@ final class ChatGroupCoordinator {
             recipientNickname: group.name,
             senderPeerID: context.myPeerID,
             mentions: nil,
-            deliveryStatus: .sent
+            deliveryStatus: initialStatus
         )
         context.appendPrivateMessage(message, to: groupPeerID)
         context.broadcastGroupMessagePayload(payload)
 
-        // Hybrid delivery: also fan out over Nostr to any roster members who
-        // are reachable via local favorites OR via creator-distributed Nostr
-        // routing keys in the group roster (deduped by messageID if they also get BLE).
-        let myFingerprint = context.myNoiseFingerprint()
-        for member in group.members where member.fingerprint != myFingerprint {
-            if let nostrPeerID = context.nostrReachablePeerID(forFingerprint: member.fingerprint) {
-                context.sendGroupMessageViaNostr(payload, to: nostrPeerID)
-            } else if let pubkeyHex = member.nostrPubkeyHex, !pubkeyHex.isEmpty {
-                context.sendGroupMessageViaNostr(payload, toPubkeyHex: pubkeyHex)
+        // Hybrid delivery: enqueue for every other member in the durable Nostr
+        // outbox (confirmed via NIP-01 OK, flushed immediately when online and
+        // retried automatically on relay reconnect or when a member's Nostr
+        // pubkey is learned). Fall back to direct send when no outbox store is
+        // wired (e.g. lightweight unit tests).
+        if let outboxStore = context.groupOutboxStore {
+            let pendingFingerprints = Set(otherMembers.map(\.fingerprint))
+            if !pendingFingerprints.isEmpty {
+                let evicted = outboxStore.enqueue(GroupOutboxStore.Entry(
+                    groupID: group.groupID,
+                    messageID: messageID,
+                    payload: payload,
+                    pendingMemberFingerprints: pendingFingerprints,
+                    hadMeshDeliveryAtSend: anyMeshConnected,
+                    createdAt: timestamp
+                ))
+                for dropped in evicted where !dropped.hadMeshDeliveryAtSend && !dropped.hadAnyNostrConfirmation {
+                    markGroupMessageFailed(dropped.messageID)
+                }
+                flushPendingNostrDeliveries(now: timestamp)
             }
+        } else {
+            for member in otherMembers {
+                if let nostrPeerID = context.nostrReachablePeerID(forFingerprint: member.fingerprint) {
+                    context.sendGroupMessageViaNostr(payload, to: nostrPeerID)
+                } else if let pubkeyHex = resolvedNostrPubkeyHex(for: member) {
+                    context.sendGroupMessageViaNostr(payload, toPubkeyHex: pubkeyHex)
+                }
+            }
+        }
+    }
+
+    /// Flushes any queued group Nostr deliveries over currently connected DM
+    /// relays. Safe to call on launch, relay reconnect, foreground resume,
+    /// periodic sweep, or after learning a member's Nostr pubkey.
+    func flushPendingNostrDeliveries(now: Date = Date()) {
+        guard let outboxStore = context.groupOutboxStore else { return }
+
+        let myFingerprint = context.myNoiseFingerprint()
+        var validMembersByGroupID: [Data: Set<String>] = [:]
+        for group in context.groupStore.groups {
+            validMembersByGroupID[group.groupID] = Set(
+                group.members.filter { $0.fingerprint != myFingerprint }.map(\.fingerprint)
+            )
+        }
+        let expiredFailures = outboxStore.prune(now: now, validMembersByGroupID: validMembersByGroupID)
+        for dropped in expiredFailures {
+            markGroupMessageFailed(dropped.messageID)
+        }
+
+        guard context.isNostrDMRelayConnected() else { return }
+
+        let generation = wipeGeneration
+        let snapshot = outboxStore.entries
+        for entry in snapshot {
+            guard let group = context.groupStore.group(withID: entry.groupID) else { continue }
+            for memberFingerprint in entry.pendingMemberFingerprints {
+                guard let member = group.members.first(where: { $0.fingerprint == memberFingerprint }),
+                      let pubkeyHex = resolvedNostrPubkeyHex(for: member) else {
+                    continue
+                }
+                let deliveryKey = DeliveryKey(
+                    groupID: entry.groupID,
+                    messageID: entry.messageID,
+                    memberFingerprint: memberFingerprint
+                )
+                guard inFlightDeliveries.insert(deliveryKey).inserted else { continue }
+
+                context.sendGroupMessageViaNostrConfirmed(entry.payload, toPubkeyHex: pubkeyHex) { [weak self] succeeded in
+                    guard let self, self.wipeGeneration == generation else { return }
+                    self.inFlightDeliveries.remove(deliveryKey)
+                    guard let outboxStore = self.context.groupOutboxStore else { return }
+                    if succeeded {
+                        let (_, shouldMarkSent) = outboxStore.markDelivered(
+                            messageID: entry.messageID,
+                            groupID: entry.groupID,
+                            memberFingerprint: memberFingerprint
+                        )
+                        if shouldMarkSent {
+                            self.context.setPrivateMessageDeliveryStatus(.sent, forMessageID: entry.messageID)
+                        }
+                    } else if self.context.isNostrDMRelayConnected() {
+                        // Only burn retry budget when a DM relay was still up
+                        // (e.g. relay rejected/timed out); offline drops keep
+                        // the entry intact for reconnect.
+                        if let dropped = outboxStore.recordRelayAttemptFailure(
+                            messageID: entry.messageID,
+                            groupID: entry.groupID
+                        ) {
+                            if !dropped.hadMeshDeliveryAtSend && !dropped.hadAnyNostrConfirmation {
+                                self.markGroupMessageFailed(dropped.messageID)
+                            }
+                        } else {
+                            self.scheduleOutboxRetryIfNeeded()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func scheduleOutboxRetryIfNeeded(delaySeconds: TimeInterval = 15) {
+        guard retryTask == nil,
+              let outboxStore = context.groupOutboxStore,
+              !outboxStore.entries.isEmpty else { return }
+        let generation = wipeGeneration
+        retryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.wipeGeneration == generation else { return }
+            self.retryTask = nil
+            self.flushPendingNostrDeliveries()
+        }
+    }
+
+    /// Refreshes all stored group rosters with any Nostr pubkeys now known via
+    /// local favorites or our own Nostr identity, then flushes any queued
+    /// group deliveries that just became Nostr-routable.
+    func refreshMemberNostrRoutingFromFavorites() {
+        var anyUpdated = false
+        for group in context.groupStore.groups {
+            var updates: [String: String] = [:]
+            for member in group.members {
+                if let hex = context.nostrPubkeyHex(forFingerprint: member.fingerprint) {
+                    updates[member.fingerprint] = hex
+                }
+            }
+            if context.groupStore.updateMemberNostrPubkeys(
+                groupID: group.groupID,
+                updates: updates,
+                overwriteExisting: true
+            ) {
+                anyUpdated = true
+            }
+        }
+        if anyUpdated {
+            flushPendingNostrDeliveries()
         }
     }
 
@@ -576,7 +810,7 @@ final class ChatGroupCoordinator {
         guard member.fingerprint != group.creatorFingerprint else {
             return .error(message: String(localized: "system.group.cannot_remove_creator", comment: "Error when the creator tries to remove themselves"))
         }
-        let remaining = group.members.filter { $0.fingerprint != member.fingerprint }
+        let remaining = enrichedRoutingMembers(group.members.filter { $0.fingerprint != member.fingerprint })
         guard let (rotated, newKey) = context.groupStore.rotateKey(groupID: group.groupID, members: remaining),
               let payload = signedStatePayload(for: rotated, key: newKey) else {
             return .error(message: String(localized: "system.group.rotate_failed", comment: "Error when rotating the group key fails"))
@@ -598,6 +832,7 @@ final class ChatGroupCoordinator {
             context.endPrivateChat()
         }
         context.removePrivateChat(group.peerID)
+        context.groupOutboxStore?.removeGroup(withID: group.groupID)
         context.groupStore.removeGroup(withID: group.groupID)
         return .success(message: String(
             format: String(localized: "system.group.left", comment: "System message after leaving a group; placeholder is the group name"),
@@ -641,6 +876,18 @@ final class ChatGroupCoordinator {
         guard !context.isFingerprintBlocked(member.fingerprint) else {
             SecureLogger.debug("Dropping group message from blocked member", category: .security)
             return
+        }
+
+        // Learn the sender's Nostr pubkey from inside the encrypted group
+        // envelope so BLE-formed groups seamlessly gain Nostr delivery without
+        // requiring manual 1:1 mutual favoriting.
+        if let learnedNostrHex = plaintext.senderNostrPubkeyHex,
+           context.groupStore.updateMemberNostrPubkeys(
+               groupID: group.groupID,
+               updates: [member.fingerprint: learnedNostrHex],
+               overwriteExisting: false
+           ) {
+            flushPendingNostrDeliveries()
         }
 
         let groupPeerID = group.peerID
@@ -705,15 +952,37 @@ private extension ChatGroupCoordinator {
         return trimmed.hasPrefix("@") ? String(trimmed.dropFirst()) : trimmed
     }
 
-    func enrichedRoutingMembers(_ members: [GroupMember]) -> [GroupMember] {
+    func resolvedNostrPubkeyHex(for member: GroupMember) -> String? {
+        if let known = context.nostrPubkeyHex(forFingerprint: member.fingerprint) {
+            return known
+        }
+        return FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex)
+    }
+
+    func markGroupMessageFailed(_ messageID: String) {
+        context.setPrivateMessageDeliveryStatus(
+            .failed(reason: String(localized: "content.delivery.reason.not_delivered", comment: "Failure reason shown when the router gave up delivering a message")),
+            forMessageID: messageID
+        )
+    }
+
+    func enrichedRoutingMembers(_ members: [GroupMember], preserving existing: [GroupMember] = []) -> [GroupMember] {
         let myFingerprint = context.myNoiseFingerprint()
+        let existingPubkeys = Dictionary(
+            existing.compactMap { member -> (String, String)? in
+                guard let hex = FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex) else { return nil }
+                return (member.fingerprint, hex)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
         return members.map { member in
-            guard member.nostrPubkeyHex == nil else { return member }
             var copy = member
             if member.fingerprint == myFingerprint {
-                copy.nostrPubkeyHex = context.myNostrPubkeyHex()
-            } else {
-                copy.nostrPubkeyHex = context.nostrPubkeyHex(forFingerprint: member.fingerprint)
+                copy.nostrPubkeyHex = context.myNostrPubkeyHex() ?? copy.nostrPubkeyHex ?? existingPubkeys[member.fingerprint]
+            } else if let known = context.nostrPubkeyHex(forFingerprint: member.fingerprint) {
+                copy.nostrPubkeyHex = known
+            } else if copy.nostrPubkeyHex == nil, let preserved = existingPubkeys[member.fingerprint] {
+                copy.nostrPubkeyHex = preserved
             }
             return copy
         }
@@ -752,6 +1021,13 @@ private extension ChatGroupCoordinator {
                 case .keyUpdate:
                     context.sendGroupKeyUpdateViaNostr(payload, to: nostrPeerID)
                 }
+            } else if let pubkeyHex = resolvedNostrPubkeyHex(for: member) {
+                switch type {
+                case .invite:
+                    context.sendGroupInviteViaNostr(payload, toPubkeyHex: pubkeyHex)
+                case .keyUpdate:
+                    context.sendGroupKeyUpdateViaNostr(payload, toPubkeyHex: pubkeyHex)
+                }
             }
         }
     }
@@ -764,6 +1040,8 @@ private extension ChatGroupCoordinator {
         }
         if let nostrPeerID = context.nostrReachablePeerID(forFingerprint: removed.fingerprint) {
             context.sendGroupKeyUpdateViaNostr(payload, to: nostrPeerID)
+        } else if let pubkeyHex = resolvedNostrPubkeyHex(for: removed) {
+            context.sendGroupKeyUpdateViaNostr(payload, toPubkeyHex: pubkeyHex)
         }
     }
 
@@ -772,10 +1050,27 @@ private extension ChatGroupCoordinator {
             SecureLogger.warning("Malformed group state payload from \(peerID.id.prefix(8))…", category: .security)
             return
         }
-        // The Noise session already authenticated `peerID`; require that the
+        let existing = context.groupStore.group(withID: state.groupID)
+        // The Noise/Nostr session authenticated `peerID`; require that the
         // authenticated peer IS the creator whose key signed the state, so a
-        // member can't re-invite or rotate on the creator's behalf.
-        guard let senderFingerprint = context.meshFingerprint(for: peerID),
+        // member can't re-invite or rotate on the creator's behalf. For an
+        // existing group receiving a Nostr key update from a non-favorite
+        // creator, match the full Nostr sender pubkey against the pinned
+        // creator's `nostrPubkeyHex` (the creator's Ed25519 signature and
+        // stored-creator pin are still enforced below).
+        let senderFingerprint: String? = {
+            if let direct = context.meshFingerprint(for: peerID) {
+                return direct
+            }
+            if let existing,
+               let senderNostrHex = context.senderNostrPubkeyHex(for: peerID)?.lowercased(),
+               let creatorNostrHex = existing.creator?.nostrPubkeyHex?.lowercased(),
+               senderNostrHex == creatorNostrHex {
+                return existing.creatorFingerprint
+            }
+            return nil
+        }()
+        guard let senderFingerprint,
               senderFingerprint == state.creatorFingerprint else {
             SecureLogger.warning("Dropping group state from non-creator \(peerID.id.prefix(8))…", category: .security)
             return
@@ -797,7 +1092,6 @@ private extension ChatGroupCoordinator {
         }
 
         let myFingerprint = context.myNoiseFingerprint()
-        let existing = context.groupStore.group(withID: state.groupID)
 
         if let existing {
             // A group keeps the creator it was created with. The checks above
@@ -830,6 +1124,7 @@ private extension ChatGroupCoordinator {
                     context.endPrivateChat()
                 }
                 context.removePrivateChat(existing.peerID)
+                context.groupOutboxStore?.removeGroup(withID: existing.groupID)
                 context.groupStore.removeGroup(withID: existing.groupID)
                 context.addSystemMessage(String(
                     format: String(localized: "system.group.removed_from", comment: "System message when removed from a group; placeholder is the group name"),
@@ -843,6 +1138,10 @@ private extension ChatGroupCoordinator {
         let isNewMembership = existing == nil
         var sanitizedGroup = state.asGroup
         sanitizedGroup.name = trimmedName
+        sanitizedGroup.members = enrichedRoutingMembers(
+            sanitizedGroup.members,
+            preserving: existing?.members ?? []
+        )
         guard context.groupStore.upsert(sanitizedGroup, key: state.key) else {
             SecureLogger.error("Failed to store group state for \(trimmedName)", category: .session)
             return

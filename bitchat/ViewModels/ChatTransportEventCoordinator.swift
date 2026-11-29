@@ -88,6 +88,7 @@ protocol ChatTransportEventContext: AnyObject {
     // MARK: Group payloads (creator-signed state over Noise)
     func handleGroupInvitePayload(from peerID: PeerID, payload: Data)
     func handleGroupKeyUpdatePayload(from peerID: PeerID, payload: Data)
+    func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data)
     func handleVouchPayload(from peerID: PeerID, payload: Data)
 }
 
@@ -171,6 +172,10 @@ extension ChatViewModel: ChatTransportEventContext {
 
     func handleGroupKeyUpdatePayload(from peerID: PeerID, payload: Data) {
         groupCoordinator.handleGroupKeyUpdatePayload(from: peerID, payload: payload)
+    }
+
+    func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data) {
+        privateConversationCoordinator.handleNostrRouteExchangePayload(from: peerID, payload: payload)
     }
 
     func handleVouchPayload(from peerID: PeerID, payload: Data) {
@@ -473,6 +478,9 @@ private extension ChatTransportEventCoordinator {
             // state inside the transport. Neither payload crosses this
             // UI-facing typed-payload fallback.
             break
+
+        case .nostrRouteExchange:
+            context.handleNostrRouteExchangePayload(from: peerID, payload: payload)
         }
     }
 

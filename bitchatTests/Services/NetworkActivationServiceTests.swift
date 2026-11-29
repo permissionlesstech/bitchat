@@ -213,6 +213,21 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertEqual(context.relayController.connectCallCount, 1)
     }
 
+    func test_hasNostrGroups_enablesNetworkWithoutPermissionOrMutualFavorites() {
+        let context = makeService(permission: .denied, favorites: [], torEnabled: true)
+
+        context.service.start()
+        XCTAssertFalse(context.service.activationAllowed)
+
+        context.service.setHasNostrGroups(true)
+        XCTAssertTrue(context.service.activationAllowed)
+        XCTAssertEqual(context.torController.startIfNeededCallCount, 1)
+        XCTAssertEqual(context.relayController.connectCallCount, 1)
+
+        context.service.stopForPanic()
+        XCTAssertFalse(context.service.hasNostrGroups)
+    }
+
     func test_selectedChannelPublisher_activatesOnEnteringALocationChannel() async {
         let channelSubject = CurrentValueSubject<ChannelID, Never>(.mesh)
         let context = makeService(

@@ -371,4 +371,41 @@ struct GroupProtocolTests {
         )
         #expect(atEpoch1 != atEpoch2)
     }
+
+    @Test func sealedMessageRoundTripsOptionalSenderNostrPubkey() throws {
+        let nostrHex = String(repeating: "ab", count: 32)
+        let payloadWithNostr = try GroupCrypto.sealMessage(
+            content: "hello hybrid",
+            messageID: "msg-nostr-1",
+            senderNickname: "alice",
+            senderSigningKey: creator.member.signingKey,
+            senderNostrPubkeyHex: nostrHex,
+            timestampMs: 1_700_000_000_000,
+            groupID: groupID,
+            epoch: 1,
+            key: key,
+            sign: creator.sign
+        )
+        let envelopeWithNostr = try #require(GroupMessageEnvelope.decode(payloadWithNostr))
+        let openedWithNostr = try GroupCrypto.openMessage(envelopeWithNostr, key: key)
+        #expect(openedWithNostr.content == "hello hybrid")
+        #expect(openedWithNostr.senderNostrPubkeyHex == nostrHex)
+
+        // Legacy messages without senderNostrPubkey still open cleanly with nil.
+        let payloadLegacy = try GroupCrypto.sealMessage(
+            content: "hello legacy",
+            messageID: "msg-legacy-1",
+            senderNickname: "alice",
+            senderSigningKey: creator.member.signingKey,
+            timestampMs: 1_700_000_000_001,
+            groupID: groupID,
+            epoch: 1,
+            key: key,
+            sign: creator.sign
+        )
+        let envelopeLegacy = try #require(GroupMessageEnvelope.decode(payloadLegacy))
+        let openedLegacy = try GroupCrypto.openMessage(envelopeLegacy, key: key)
+        #expect(openedLegacy.content == "hello legacy")
+        #expect(openedLegacy.senderNostrPubkeyHex == nil)
+    }
 }
