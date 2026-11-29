@@ -151,6 +151,23 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     // Nostr identity
     var blockedNostrPubkeys: Set<String> = []
     var displayNamesByPubkey: [String: String] = [:]
+    var geohashesByGeoDM: [PeerID: String] = [:]
+    var nostrRelayConnected = true
+    var myNostrIdentityOverride: NostrIdentity?
+    var mySigningKeyOverride = Data(repeating: 0x55, count: 32)
+    private(set) var sentNostrRouteExchanges: [(payload: Data, peerID: PeerID)] = []
+    private(set) var storedNostrPeerRoutes: [(noiseKey: Data, nostrPubkey: String, nickname: String)] = []
+
+    var isNostrRelayConnected: Bool { nostrRelayConnected }
+    func currentNostrIdentity() -> NostrIdentity? { myNostrIdentityOverride }
+    func geohashForGeoDM(_ peerID: PeerID) -> String? { geohashesByGeoDM[peerID] }
+    func mySigningPublicKey() -> Data { mySigningKeyOverride }
+    func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {
+        sentNostrRouteExchanges.append((payload, peerID))
+    }
+    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String) {
+        storedNostrPeerRoutes.append((noiseKey, nostrPubkey, nickname))
+    }
 
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         blockedNostrPubkeys.contains(pubkeyHexLowercased)
@@ -252,12 +269,6 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     }
 
     // System messages
-    private(set) var meshOnlySystemMessages: [String] = []
-
-    func addMeshOnlySystemMessage(_ content: String) {
-        meshOnlySystemMessages.append(content)
-    }
-
     private(set) var privateSystemMessages: [(content: String, peerID: PeerID)] = []
 
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {
@@ -1491,27 +1502,26 @@ struct ChatPrivateConversationCoordinatorContextTests {
         ))
         let signedPayload = signedInvite.favoriteAcceptancePayload()
 
-        // First signed mesh [FAVORITED] flips theyFavoritedUs and binds the verified npub.
+        // First signed mesh [FAVORITED] silently flips theyFavoritedUs, binds the
+        // verified npub, and stores the contact route without noisy chat banners.
         coordinator.handleFavoriteNotification(signedPayload, from: peerID, senderNickname: "alice")
         #expect(context.peerFavoritedUsUpdates.count == 1)
         #expect(context.peerFavoritedUsUpdates.first?.noiseKey == noiseKey)
         #expect(context.peerFavoritedUsUpdates.first?.favorited == true)
         #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == aliceIdentity.npub)
-        #expect(context.meshOnlySystemMessages == ["alice favorited you"])
+        #expect(context.storedNostrPeerRoutes.count == 1)
+        #expect(context.storedNostrPeerRoutes.first?.nostrPubkey == aliceIdentity.npub)
 
-        // Same state again: store write still happens, but no repeat announcement.
+        // Repeat state and [UNFAVORITED] update silently without system message spam.
         context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
             noiseKey: noiseKey,
             theyFavoritedUs: true
         )
         coordinator.handleFavoriteNotification(signedPayload, from: peerID, senderNickname: "alice")
         #expect(context.peerFavoritedUsUpdates.count == 2)
-        #expect(context.meshOnlySystemMessages == ["alice favorited you"])
 
-        // [UNFAVORITED] transition announces again.
         coordinator.handleFavoriteNotification("[UNFAVORITED]", from: peerID, senderNickname: "alice")
         #expect(context.peerFavoritedUsUpdates.last?.favorited == false)
-        #expect(context.meshOnlySystemMessages == ["alice favorited you", "alice unfavorited you"])
     }
 
     @Test @MainActor
@@ -1610,7 +1620,6 @@ struct ChatPrivateConversationCoordinatorContextTests {
 
         #expect(context.registeredFriendInvites.isEmpty)
         #expect(context.peerFavoritedUsUpdates.isEmpty)
-        #expect(context.meshOnlySystemMessages.isEmpty)
     }
 
     @Test @MainActor
@@ -1696,8 +1705,8 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.peerFavoritedUsUpdates.first?.noiseKey == noiseKey)
         #expect(context.peerFavoritedUsUpdates.first?.favorited == true)
         #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == aliceIdentity.npub)
+        #expect(context.storedNostrPeerRoutes.count == 1)
         #expect(context.privateChats[convKey, default: []].isEmpty)
-        #expect(context.meshOnlySystemMessages == ["alice#1234 favorited you"])
     }
 
     @Test @MainActor
@@ -1798,5 +1807,119 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.privateChats[peerID]?.last?.deliveryStatus == (isGeohash ? .sent : .sending))
         #expect(context.routedPrivateMessages.map(\.content) == (isGeohash ? [] : [boundaryContent]))
         #expect(context.geoPrivateMessages.map(\.content) == (isGeohash ? [boundaryContent] : []))
+    }
+
+    @Test @MainActor
+    func sendGeohashDM_usesBoundGeohashFromMeshAndQueuesWhileOffline() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let recipientHex = String(repeating: "b", count: 64)
+        let convKey = PeerID(nostr_: recipientHex)
+
+        // Active public tab is `#mesh`, but this GeoDM thread already knows its geohash.
+        context.activeChannel = .mesh
+        context.geohashesByGeoDM[convKey] = "u4pruydq"
+        context.nostrKeyMapping[convKey] = recipientHex
+        context.nostrRelayConnected = false
+
+        coordinator.sendGeohashDM("still works from mesh!", to: convKey)
+
+        // Queued (stays `.sending`) instead of failing with "not in location channel" or dropping.
+        #expect(context.privateChats[convKey]?.count == 1)
+        #expect(context.privateChats[convKey]?.first?.content == "still works from mesh!")
+        #expect(context.privateChats[convKey]?.first?.deliveryStatus == .sending)
+        #expect(context.geoPrivateMessages.isEmpty)
+
+        // Relays come online -> flushes queued GeoDM and advances `.sending` -> `.sent`.
+        context.nostrRelayConnected = true
+        coordinator.flushPendingGeohashDMs()
+
+        #expect(context.geoPrivateMessages.map(\.content) == ["still works from mesh!"])
+        #expect(context.privateChats[convKey]?.first?.deliveryStatus == .sent)
+    }
+
+    @Test @MainActor
+    func mutualBLEDM_autoExchangesSignedNostrRouteAndVerifiesInboundProof() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let myNostr = try NostrIdentity.generate()
+        let bobNostr = try NostrIdentity.generate()
+        let bobNoiseKey = Data(repeating: 0x77, count: 32)
+        let bobSigningKey = Data(repeating: 0x88, count: 32)
+        let bobShortID = PeerID(publicKey: bobNoiseKey)
+
+        context.myNostrIdentityOverride = myNostr
+        context.connectedPeers.insert(bobShortID)
+        context.noiseKeysByPeerID[bobShortID] = bobNoiseKey
+        context.nicknamesByPeerID[bobShortID] = "bob"
+
+        // 1. Unilateral DM from us -> no route exchange yet (no spam to one-way contacts).
+        coordinator.sendPrivateMessage("hey bob", to: bobShortID)
+        #expect(context.sentNostrRouteExchanges.isEmpty)
+
+        // 2. Bob replies over BLE -> mutual conversation consent exists -> we emit signed route exchange.
+        let bobReply = BitchatMessage(
+            id: "bob-reply-1",
+            sender: "bob",
+            content: "yo!",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: bobShortID
+        )
+        coordinator.handlePrivateMessage(bobReply)
+        #expect(context.sentNostrRouteExchanges.count == 1)
+        #expect(context.sentNostrRouteExchanges.first?.peerID == bobShortID)
+
+        // 3. Valid signed route exchange from Bob is accepted and stored.
+        let bobSigned = try #require(FriendInvite.makeSigned(
+            nickname: "bob",
+            noisePublicKey: bobNoiseKey,
+            signingPublicKey: bobSigningKey,
+            nostrIdentity: bobNostr
+        ))
+        let bobPayload = try #require(bobSigned.favoriteAcceptancePayload().data(using: .utf8))
+        coordinator.handleNostrRouteExchangePayload(from: bobShortID, payload: bobPayload)
+        #expect(context.storedNostrPeerRoutes.count == 1)
+        #expect(context.storedNostrPeerRoutes.first?.noiseKey == bobNoiseKey)
+        #expect(context.storedNostrPeerRoutes.first?.nostrPubkey == bobNostr.npub)
+
+        // 4. Forged route exchange claiming a mismatched Noise key is rejected.
+        let wrongNoiseSigned = try #require(FriendInvite.makeSigned(
+            nickname: "evil",
+            noisePublicKey: Data(repeating: 0x99, count: 32),
+            signingPublicKey: bobSigningKey,
+            nostrIdentity: try NostrIdentity.generate()
+        ))
+        let wrongPayload = try #require(wrongNoiseSigned.favoriteAcceptancePayload().data(using: .utf8))
+        coordinator.handleNostrRouteExchangePayload(from: bobShortID, payload: wrongPayload)
+        #expect(context.storedNostrPeerRoutes.count == 1)
+    }
+
+    @Test @MainActor
+    func nostrPeerRouteStore_persistsEncryptedAcrossRestartAndBlocksHijack() throws {
+        let keychain = MockKeychain()
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nostr-peer-routes-\(UUID().uuidString).sealed")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let aliceNoise = Data(repeating: 0x11, count: 32)
+        let bobNoise = Data(repeating: 0x22, count: 32)
+        let aliceNostrHex = String(repeating: "aa", count: 32)
+
+        let store = NostrPeerRouteStore(keychain: keychain, persistsToDisk: true, fileURL: fileURL)
+        #expect(store.upsert(noisePublicKey: aliceNoise, nostrPubkey: aliceNostrHex, nickname: "alice"))
+        // Another peer cannot claim Alice's Nostr pubkey.
+        #expect(!store.upsert(noisePublicKey: bobNoise, nostrPubkey: aliceNostrHex, nickname: "bob"))
+
+        let reloaded = NostrPeerRouteStore(keychain: keychain, persistsToDisk: true, fileURL: fileURL)
+        #expect(reloaded.nostrPubkeyHex(forNoiseKey: aliceNoise) == aliceNostrHex)
+        #expect(reloaded.noisePublicKey(forNostrPubkey: aliceNostrHex) == aliceNoise)
+        #expect(reloaded.nickname(forNoiseKey: aliceNoise) == "alice")
+
+        reloaded.wipe()
+        #expect(reloaded.routes.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
     }
 }

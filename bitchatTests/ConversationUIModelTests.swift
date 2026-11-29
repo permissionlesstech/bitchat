@@ -417,8 +417,9 @@ struct ConversationUIModelTests {
         uiModel.sendMessage("hi stranger")
 
         let sent = try #require(Self.privateRow("hi stranger", with: conversation, of: viewModel))
-        // Handed to the Nostr transport, not failed on the way there.
-        #expect(sent.deliveryStatus == .sent)
+        // Queued for confirmed Nostr relay delivery while offline in tests,
+        // not failed on the way there.
+        #expect(sent.deliveryStatus == .sending)
         #expect(uiModel.isSentByCurrentUser(sent))
     }
 

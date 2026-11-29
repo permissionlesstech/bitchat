@@ -61,6 +61,11 @@ extension ChatViewModel {
     }
 
     @MainActor
+    func ensureNostrMessageHandlingSubscribed() {
+        nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
+    }
+
+    @MainActor
     func findNoiseKey(for nostrPubkey: String) -> Data? {
         nostrCoordinator.inbound.findNoiseKey(for: nostrPubkey)
     }

@@ -420,4 +420,15 @@ final class GeohashSubscriptionManager {
             }
         }
     }
+
+    /// Re-registers the account DM / group gift-wrap subscription when
+    /// `chat-messages` was previously skipped or registered against an empty
+    /// relay list (e.g. before default relays opened for a new hybrid group).
+    @MainActor
+    func ensureNostrMessageHandlingSubscribed() {
+        guard let context else { return }
+        let relayManager = context.nostrRelayManager ?? NostrRelayManager.shared
+        guard !relayManager.hasRegisteredSubscription(id: "chat-messages") else { return }
+        setupNostrMessageHandling()
+    }
 }

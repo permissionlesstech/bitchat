@@ -53,6 +53,10 @@ final class NetworkActivationService: ObservableObject {
     /// Coarse, debounced network reachability. `false` only when the OS reports
     /// no usable interface at all. Surfaced for UI ("offline" vs "connecting").
     @Published private(set) var isNetworkReachable: Bool = true
+    /// True while the user belongs to at least one multi-member encrypted group
+    /// or has verified direct Nostr routes so default Nostr relays stay active
+    /// even without 1:1 mutual favorites or location permission.
+    @Published private(set) var hasNostrGroups: Bool = false
 
     private var cancellables = Set<AnyCancellable>()
     private var started = false
@@ -65,9 +69,11 @@ final class NetworkActivationService: ObservableObject {
     private let locationPermissionPublisher: AnyPublisher<LocationChannelManager.PermissionState, Never>
     private let mutualFavoritesPublisher: AnyPublisher<Set<Data>, Never>
     private let selectedChannelPublisher: AnyPublisher<ChannelID, Never>
+    private let hasNostrGroupsPublisher: AnyPublisher<Bool, Never>
     private let permissionProvider: () -> LocationChannelManager.PermissionState
     private let mutualFavoritesProvider: () -> Set<Data>
     private let locationChannelSelectedProvider: () -> Bool
+    private let externalHasNostrGroupsProvider: () -> Bool
     private let reachabilityMonitor: NetworkReachabilityMonitoring
     private let torController: NetworkActivationTorControlling
     // Resolved lazily: NostrRelayManager.init() reads NetworkActivationService.shared
@@ -83,12 +89,14 @@ final class NetworkActivationService: ObservableObject {
         locationPermissionPublisher = LocationChannelManager.shared.$permissionState.eraseToAnyPublisher()
         mutualFavoritesPublisher = FavoritesPersistenceService.shared.$mutualFavorites.eraseToAnyPublisher()
         selectedChannelPublisher = LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher()
+        hasNostrGroupsPublisher = Empty().eraseToAnyPublisher()
         permissionProvider = { LocationChannelManager.shared.permissionState }
         mutualFavoritesProvider = { FavoritesPersistenceService.shared.mutualFavorites }
         locationChannelSelectedProvider = {
             if case .location = LocationChannelManager.shared.selectedChannel { return true }
             return false
         }
+        externalHasNostrGroupsProvider = { false }
         reachabilityMonitor = NWPathReachabilityMonitor()
         torController = TorManager.shared
         relayControllerProvider = { NostrRelayManager.shared }
@@ -104,6 +112,8 @@ final class NetworkActivationService: ObservableObject {
         mutualFavoritesProvider: @escaping () -> Set<Data>,
         selectedChannelPublisher: AnyPublisher<ChannelID, Never> = Empty().eraseToAnyPublisher(),
         locationChannelSelectedProvider: @escaping () -> Bool = { false },
+        hasNostrGroupsPublisher: AnyPublisher<Bool, Never> = Empty().eraseToAnyPublisher(),
+        hasNostrGroupsProvider: @escaping () -> Bool = { false },
         reachabilityMonitor: NetworkReachabilityMonitoring,
         torController: NetworkActivationTorControlling,
         relayController: NetworkActivationRelayControlling,
@@ -117,6 +127,9 @@ final class NetworkActivationService: ObservableObject {
         self.mutualFavoritesProvider = mutualFavoritesProvider
         self.selectedChannelPublisher = selectedChannelPublisher
         self.locationChannelSelectedProvider = locationChannelSelectedProvider
+        self.hasNostrGroupsPublisher = hasNostrGroupsPublisher
+        self.externalHasNostrGroupsProvider = hasNostrGroupsProvider
+        self.hasNostrGroups = hasNostrGroupsProvider()
         self.reachabilityMonitor = reachabilityMonitor
         self.torController = torController
         self.relayControllerProvider = { relayController }
@@ -196,6 +209,14 @@ final class NetworkActivationService: ObservableObject {
             }
             .store(in: &cancellables)
 
+        // React to multi-member hybrid group / contact Nostr route changes.
+        hasNostrGroupsPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] hasGroups in
+                self?.setHasNostrGroups(hasGroups)
+            }
+            .store(in: &cancellables)
+
         // React to network reachability changes (debounced, unsatisfied-only).
         reachabilityMonitor.reachabilityPublisher
             .receive(on: DispatchQueue.main)
@@ -223,6 +244,12 @@ final class NetworkActivationService: ObservableObject {
             .store(in: &cancellables)
     }
 
+    func setHasNostrGroups(_ hasGroups: Bool) {
+        guard hasGroups != hasNostrGroups else { return }
+        hasNostrGroups = hasGroups
+        reevaluate()
+    }
+
     /// Stops all internet-facing work at the synchronous panic boundary and
     /// restores the default Tor-enabled posture so a wiped device never stays
     /// on clearnet after recovery. `start()` may be called again only after
@@ -232,6 +259,7 @@ final class NetworkActivationService: ObservableObject {
         started = false
         reachabilityMonitor.stop()
         activationAllowed = false
+        hasNostrGroups = false
         torAutoStartDesired = false
         userTorEnabled = true
         storage.removeObject(forKey: Self.torPreferenceKey)
@@ -310,7 +338,8 @@ final class NetworkActivationService: ObservableObject {
         // is itself an internet feature in active use, which is exactly what
         // this gate is meant to detect.
         let inLocationChannel = locationChannelSelectedProvider()
-        return permOK || hasMutual || inLocationChannel
+        let inHybridGroup = hasNostrGroups || externalHasNostrGroupsProvider()
+        return permOK || hasMutual || inLocationChannel || inHybridGroup
     }
 
     /// Effective gate: base policy AND a usable network path. When there is

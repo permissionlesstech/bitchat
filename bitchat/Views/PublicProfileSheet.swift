@@ -190,7 +190,7 @@ struct PublicProfileSheet: View {
             )
 
             ThemedCard(spacing: 12) {
-                Text(String(localized: "public_profile.following.privacy_note", defaultValue: "Stored only in your device Keychain and never published as a public follow list. Mutual mesh favorites with Nostr keys are included automatically.", comment: "Privacy explanation for local-only following list"))
+                Text(String(localized: "public_profile.following.privacy_note", defaultValue: "Stored only in your device Keychain and never published as a public follow list. Contacts with Nostr keys are included automatically.", comment: "Privacy explanation for local-only following list"))
                     .bitchatFont(size: 12)
                     .foregroundColor(palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -249,7 +249,7 @@ struct PublicProfileSheet: View {
                 if !followsStore.favoriteFollowPubkeys.isEmpty {
                     Text(
                         String(
-                            format: String(localized: "public_profile.following.favorites_included", defaultValue: "+ %lld favorited mesh peers with Nostr keys", comment: "Caption showing count of favorited mesh peers automatically included in Following"),
+                            format: String(localized: "public_profile.following.favorites_included", defaultValue: "+ %lld contacts with Nostr keys", comment: "Caption showing count of contacts automatically included in Following"),
                             locale: .current,
                             followsStore.favoriteFollowPubkeys.count
                         )

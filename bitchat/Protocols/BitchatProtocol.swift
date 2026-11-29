@@ -91,6 +91,10 @@ enum NoisePayloadType: UInt8 {
     // capabilities are discovery hints, while this payload proves possession
     // of the advertised Noise static key before downgrade state is pinned.
     case authenticatedPeerState = 0x21
+    // Signed Nostr routing key exchange sent automatically over an established
+    // Noise session once both sides have exchanged a 1:1 DM (mutual consent),
+    // enabling seamless mesh ↔ Nostr 1:1 DM handoff without manual starring.
+    case nostrRouteExchange = 0x22
     // Verification (QR-based OOB binding)
     case verifyChallenge = 0x10     // Verification challenge
     case verifyResponse  = 0x11     // Verification response
@@ -121,6 +125,7 @@ enum NoisePayloadType: UInt8 {
         case .voiceFrame: return "voiceFrame"
         case .privateFile: return "privateFile"
         case .authenticatedPeerState: return "authenticatedPeerState"
+        case .nostrRouteExchange: return "nostrRouteExchange"
         case .verifyChallenge: return "verifyChallenge"
         case .verifyResponse: return "verifyResponse"
         case .vouch: return "vouch"

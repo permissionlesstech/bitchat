@@ -33737,181 +33737,181 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "الأوامر:\n/msg @name [message] — بدء محادثة خاصة\n/who — عرض من هنا\n/clear — مسح هذه المحادثة\n/hug @name — إرسال عناق\n/slap @name — صفعة بسمكة تراوت ضخمة\n/block @name · /unblock @name\n/fav @name · /unfav @name — المفضلة (mesh فقط)\n/group create <name> — إنشاء مجموعة مشفّرة\n/group invite @name · /group remove @name — إدارة الأعضاء (المنشئ)\n/group leave · /group list — مغادرة مجموعاتك أو عرضها\n/ping @name — قياس زمن الذهاب والإياب (mesh فقط)\n/trace @name — مسار mesh المقدّر (mesh فقط)\n/pay <token> — إرسال رمز cashu (ecash) في هذه المحادثة\n/drop <message> — تثبيت ملاحظة في هذا المكان لمدة 24 ساعة (يحتاج إلى الموقع)\n/help — هذه القائمة"
+            "value" : "الأوامر:\n/msg @name [message] — بدء محادثة خاصة\n/who — عرض من هنا\n/clear — مسح هذه المحادثة\n/hug @name — إرسال عناق\n/slap @name — صفعة بسمكة تراوت ضخمة\n/block @name · /unblock @name\n/group create <name> — إنشاء مجموعة مشفّرة\n/group invite @name · /group remove @name — إدارة الأعضاء (المنشئ)\n/group leave · /group list — مغادرة مجموعاتك أو عرضها\n/ping @name — قياس زمن الذهاب والإياب (mesh فقط)\n/trace @name — مسار mesh المقدّر (mesh فقط)\n/pay <token> — إرسال رمز cashu (ecash) في هذه المحادثة\n/drop <message> — تثبيت ملاحظة في هذا المكان لمدة 24 ساعة (يحتاج إلى الموقع)\n/help — هذه القائمة"
           }
         },
         "bn" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "কমান্ড:\n/msg @name [message] — প্রাইভেট চ্যাট শুরু করো\n/who — কে কে আছে দেখো\n/clear — এই চ্যাট মুছে ফেলো\n/hug @name — একটা আলিঙ্গন পাঠাও\n/slap @name — বিশাল এক ট্রাউট মাছ দিয়ে চড় মারো\n/block @name · /unblock @name\n/fav @name · /unfav @name — প্রিয় তালিকা (শুধু mesh)\n/group create <name> — এনক্রিপ্ট করা গ্রুপ শুরু করো\n/group invite @name · /group remove @name — সদস্য ব্যবস্থাপনা (নির্মাতা)\n/group leave · /group list — গ্রুপ ছাড়ো বা তালিকা দেখো\n/ping @name — রাউন্ড-ট্রিপ সময় মাপো (শুধু mesh)\n/trace @name — আনুমানিক mesh পথ (শুধু mesh)\n/pay <token> — এই চ্যাটে একটি cashu ecash টোকেন পাঠাও\n/drop <message> — এই জায়গায় ২৪ ঘণ্টার জন্য একটা নোট আটকে দাও (লোকেশন লাগবে)\n/help — এই তালিকা"
+            "value" : "কমান্ড:\n/msg @name [message] — প্রাইভেট চ্যাট শুরু করো\n/who — কে কে আছে দেখো\n/clear — এই চ্যাট মুছে ফেলো\n/hug @name — একটা আলিঙ্গন পাঠাও\n/slap @name — বিশাল এক ট্রাউট মাছ দিয়ে চড় মারো\n/block @name · /unblock @name\n/group create <name> — এনক্রিপ্ট করা গ্রুপ শুরু করো\n/group invite @name · /group remove @name — সদস্য ব্যবস্থাপনা (নির্মাতা)\n/group leave · /group list — গ্রুপ ছাড়ো বা তালিকা দেখো\n/ping @name — রাউন্ড-ট্রিপ সময় মাপো (শুধু mesh)\n/trace @name — আনুমানিক mesh পথ (শুধু mesh)\n/pay <token> — এই চ্যাটে একটি cashu ecash টোকেন পাঠাও\n/drop <message> — এই জায়গায় ২৪ ঘণ্টার জন্য একটা নোট আটকে দাও (লোকেশন লাগবে)\n/help — এই তালিকা"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "befehle:\n/msg @name [message] — privaten chat starten\n/who — zeigen, wer hier ist\n/clear — diesen chat leeren\n/hug @name — eine umarmung senden\n/slap @name — mit einer großen forelle ohrfeigen\n/block @name · /unblock @name\n/fav @name · /unfav @name — favoriten (nur mesh)\n/group create <name> — eine verschlüsselte gruppe starten\n/group invite @name · /group remove @name — mitglieder verwalten (ersteller)\n/group leave · /group list — gruppen verlassen oder auflisten\n/ping @name — round-trip-zeit messen (nur mesh)\n/trace @name — geschätzter mesh-pfad (nur mesh)\n/pay <token> — einen cashu-ecash-token in diesem chat senden\n/drop <message> — eine notiz für 24h an diesem ort anpinnen (braucht standort)\n/help — diese liste"
+            "value" : "befehle:\n/msg @name [message] — privaten chat starten\n/who — zeigen, wer hier ist\n/clear — diesen chat leeren\n/hug @name — eine umarmung senden\n/slap @name — mit einer großen forelle ohrfeigen\n/block @name · /unblock @name\n/group create <name> — eine verschlüsselte gruppe starten\n/group invite @name · /group remove @name — mitglieder verwalten (ersteller)\n/group leave · /group list — gruppen verlassen oder auflisten\n/ping @name — round-trip-zeit messen (nur mesh)\n/trace @name — geschätzter mesh-pfad (nur mesh)\n/pay <token> — einen cashu-ecash-token in diesem chat senden\n/drop <message> — eine notiz für 24h an diesem ort anpinnen (braucht standort)\n/help — diese liste"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "commands:\n/msg @name [message] — start a private chat\n/who — list who's here\n/clear — clear this chat\n/hug @name — send a hug\n/slap @name — slap with a large trout\n/block @name · /unblock @name\n/fav @name · /unfav @name — favorites (mesh only)\n/group create <name> — start an encrypted group\n/group invite @name · /group remove @name — manage members (creator)\n/group leave · /group list — leave or list your groups\n/ping @name — measure round-trip time (mesh only)\n/trace @name — estimated mesh path (mesh only)\n/pay <token> — send a cashu ecash token in this chat\n/drop <message> — pin a note to this place for 24h (needs location)\n/help — this list"
+            "value" : "commands:\n/msg @name [message] — start a private chat\n/who — list who's here\n/clear — clear this chat\n/hug @name — send a hug\n/slap @name — slap with a large trout\n/block @name · /unblock @name\n/group create <name> — start an encrypted group\n/group invite @name · /group remove @name — manage members (creator)\n/group leave · /group list — leave or list your groups\n/ping @name — measure round-trip time (mesh only)\n/trace @name — estimated mesh path (mesh only)\n/pay <token> — send a cashu ecash token in this chat\n/drop <message> — pin a note to this place for 24h (needs location)\n/help — this list"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "comandos:\n/msg @name [message] — iniciar un chat privado\n/who — listar quién está aquí\n/clear — limpiar este chat\n/hug @name — enviar un abrazo\n/slap @name — dar un golpe con una trucha enorme\n/block @name · /unblock @name\n/fav @name · /unfav @name — favoritos (solo mesh)\n/group create <name> — iniciar un grupo cifrado\n/group invite @name · /group remove @name — gestionar miembros (creador)\n/group leave · /group list — salir o listar tus grupos\n/ping @name — medir el tiempo de ida y vuelta (solo mesh)\n/trace @name — ruta estimada por la mesh (solo mesh)\n/pay <token> — enviar un token ecash de cashu en este chat\n/drop <message> — fijar una nota en este lugar por 24h (necesita ubicación)\n/help — esta lista"
+            "value" : "comandos:\n/msg @name [message] — iniciar un chat privado\n/who — listar quién está aquí\n/clear — limpiar este chat\n/hug @name — enviar un abrazo\n/slap @name — dar un golpe con una trucha enorme\n/block @name · /unblock @name\n/group create <name> — iniciar un grupo cifrado\n/group invite @name · /group remove @name — gestionar miembros (creador)\n/group leave · /group list — salir o listar tus grupos\n/ping @name — medir el tiempo de ida y vuelta (solo mesh)\n/trace @name — ruta estimada por la mesh (solo mesh)\n/pay <token> — enviar un token ecash de cashu en este chat\n/drop <message> — fijar una nota en este lugar por 24h (necesita ubicación)\n/help — esta lista"
           }
         },
         "fa" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "دستورها:\n/msg @name [message] — شروع چت خصوصی\n/who — فهرست کسانی که اینجا هستند\n/clear — پاک کردن این چت\n/hug @name — فرستادن یک بغل\n/slap @name — سیلی با یک قزل‌آلای گنده\n/block @name · /unblock @name\n/fav @name · /unfav @name — موردعلاقه‌ها (فقط mesh)\n/group create <name> — شروع یک گروه رمزگذاری‌شده\n/group invite @name · /group remove @name — مدیریت اعضا (سازنده)\n/group leave · /group list — ترک گروه‌هایت یا فهرست‌شان\n/ping @name — اندازه‌گیری زمان رفت‌وبرگشت (فقط mesh)\n/trace @name — مسیر تخمینی mesh (فقط mesh)\n/pay <token> — ارسال توکن ecash از cashu در این چت\n/drop <message> — سنجاق کردن یادداشت به این مکان برای ۲۴ ساعت (به موقعیت نیاز دارد)\n/help — همین فهرست"
+            "value" : "دستورها:\n/msg @name [message] — شروع چت خصوصی\n/who — فهرست کسانی که اینجا هستند\n/clear — پاک کردن این چت\n/hug @name — فرستادن یک بغل\n/slap @name — سیلی با یک قزل‌آلای گنده\n/block @name · /unblock @name\n/group create <name> — شروع یک گروه رمزگذاری‌شده\n/group invite @name · /group remove @name — مدیریت اعضا (سازنده)\n/group leave · /group list — ترک گروه‌هایت یا فهرست‌شان\n/ping @name — اندازه‌گیری زمان رفت‌وبرگشت (فقط mesh)\n/trace @name — مسیر تخمینی mesh (فقط mesh)\n/pay <token> — ارسال توکن ecash از cashu در این چت\n/drop <message> — سنجاق کردن یادداشت به این مکان برای ۲۴ ساعت (به موقعیت نیاز دارد)\n/help — همین فهرست"
           }
         },
         "fil" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "mga command:\n/msg @name [message] — magsimula ng pribadong chat\n/who — ilista kung sino ang narito\n/clear — i-clear ang chat na ito\n/hug @name — magpadala ng yakap\n/slap @name — sampalin gamit ang malaking trout\n/block @name · /unblock @name\n/fav @name · /unfav @name — mga favorite (mesh lang)\n/group create <name> — magsimula ng encrypted na group\n/group invite @name · /group remove @name — pamahalaan ang mga miyembro (creator)\n/group leave · /group list — umalis o ilista ang mga group mo\n/ping @name — sukatin ang round-trip time (mesh lang)\n/trace @name — tinatayang mesh path (mesh lang)\n/pay <token> — magpadala ng cashu ecash token sa chat na ito\n/drop <message> — mag-pin ng note sa lugar na ito nang 24h (kailangan ng location)\n/help — ang listahang ito"
+            "value" : "mga command:\n/msg @name [message] — magsimula ng pribadong chat\n/who — ilista kung sino ang narito\n/clear — i-clear ang chat na ito\n/hug @name — magpadala ng yakap\n/slap @name — sampalin gamit ang malaking trout\n/block @name · /unblock @name\n/group create <name> — magsimula ng encrypted na group\n/group invite @name · /group remove @name — pamahalaan ang mga miyembro (creator)\n/group leave · /group list — umalis o ilista ang mga group mo\n/ping @name — sukatin ang round-trip time (mesh lang)\n/trace @name — tinatayang mesh path (mesh lang)\n/pay <token> — magpadala ng cashu ecash token sa chat na ito\n/drop <message> — mag-pin ng note sa lugar na ito nang 24h (kailangan ng location)\n/help — ang listahang ito"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "commandes :\n/msg @name [message] — démarrer un chat privé\n/who — lister qui est là\n/clear — effacer ce chat\n/hug @name — envoyer un câlin\n/slap @name — mettre une claque avec une grosse truite\n/block @name · /unblock @name\n/fav @name · /unfav @name — favoris (mesh uniquement)\n/group create <name> — démarrer un groupe chiffré\n/group invite @name · /group remove @name — gérer les membres (créateur)\n/group leave · /group list — quitter ou lister tes groupes\n/ping @name — mesurer le temps aller-retour (mesh uniquement)\n/trace @name — chemin mesh estimé (mesh uniquement)\n/pay <token> — envoyer un token ecash cashu dans ce chat\n/drop <message> — épingler une note à cet endroit pour 24h (nécessite la localisation)\n/help — cette liste"
+            "value" : "commandes :\n/msg @name [message] — démarrer un chat privé\n/who — lister qui est là\n/clear — effacer ce chat\n/hug @name — envoyer un câlin\n/slap @name — mettre une claque avec une grosse truite\n/block @name · /unblock @name\n/group create <name> — démarrer un groupe chiffré\n/group invite @name · /group remove @name — gérer les membres (créateur)\n/group leave · /group list — quitter ou lister tes groupes\n/ping @name — mesurer le temps aller-retour (mesh uniquement)\n/trace @name — chemin mesh estimé (mesh uniquement)\n/pay <token> — envoyer un token ecash cashu dans ce chat\n/drop <message> — épingler une note à cet endroit pour 24h (nécessite la localisation)\n/help — cette liste"
           }
         },
         "he" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "פקודות:\n/msg @name [message] — פתיחת צ'אט פרטי\n/who — מי נמצא כאן\n/clear — ניקוי הצ'אט הזה\n/hug @name — שליחת חיבוק\n/slap @name — סטירה עם פורל ענק\n/block @name · /unblock @name\n/fav @name · /unfav @name — מועדפים (mesh בלבד)\n/group create <name> — פתיחת קבוצה מוצפנת\n/group invite @name · /group remove @name — ניהול חברים (יוצר הקבוצה)\n/group leave · /group list — עזיבה או הצגת הקבוצות שלכם\n/ping @name — מדידת זמן הלוך-חזור (mesh בלבד)\n/trace @name — נתיב mesh משוער (mesh בלבד)\n/pay <token> — שליחת טוקן ecash של cashu בצ'אט הזה\n/drop <message> — הצמדת הערה למקום הזה ל-24 שעות (דורש מיקום)\n/help — הרשימה הזאת"
+            "value" : "פקודות:\n/msg @name [message] — פתיחת צ'אט פרטי\n/who — מי נמצא כאן\n/clear — ניקוי הצ'אט הזה\n/hug @name — שליחת חיבוק\n/slap @name — סטירה עם פורל ענק\n/block @name · /unblock @name\n/group create <name> — פתיחת קבוצה מוצפנת\n/group invite @name · /group remove @name — ניהול חברים (יוצר הקבוצה)\n/group leave · /group list — עזיבה או הצגת הקבוצות שלכם\n/ping @name — מדידת זמן הלוך-חזור (mesh בלבד)\n/trace @name — נתיב mesh משוער (mesh בלבד)\n/pay <token> — שליחת טוקן ecash של cashu בצ'אט הזה\n/drop <message> — הצמדת הערה למקום הזה ל-24 שעות (דורש מיקום)\n/help — הרשימה הזאת"
           }
         },
         "hi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "कमांड:\n/msg @name [message] — निजी चैट शुरू करो\n/who — देखो यहाँ कौन-कौन है\n/clear — यह चैट साफ़ करो\n/hug @name — झप्पी भेजो\n/slap @name — एक बड़ी ट्राउट मछली से थप्पड़ मारो\n/block @name · /unblock @name\n/fav @name · /unfav @name — पसंदीदा (सिर्फ mesh)\n/group create <name> — एक एन्क्रिप्टेड ग्रुप शुरू करो\n/group invite @name · /group remove @name — सदस्य प्रबंधन (निर्माता)\n/group leave · /group list — ग्रुप छोड़ो या अपने ग्रुप की सूची देखो\n/ping @name — राउंड-ट्रिप समय मापो (सिर्फ mesh)\n/trace @name — अनुमानित mesh रास्ता (सिर्फ mesh)\n/pay <token> — इस चैट में cashu ecash टोकन भेजो\n/drop <message> — इस जगह 24 घंटे के लिए नोट पिन करो (लोकेशन चाहिए)\n/help — यही सूची"
+            "value" : "कमांड:\n/msg @name [message] — निजी चैट शुरू करो\n/who — देखो यहाँ कौन-कौन है\n/clear — यह चैट साफ़ करो\n/hug @name — झप्पी भेजो\n/slap @name — एक बड़ी ट्राउट मछली से थप्पड़ मारो\n/block @name · /unblock @name\n/group create <name> — एक एन्क्रिप्टेड ग्रुप शुरू करो\n/group invite @name · /group remove @name — सदस्य प्रबंधन (निर्माता)\n/group leave · /group list — ग्रुप छोड़ो या अपने ग्रुप की सूची देखो\n/ping @name — राउंड-ट्रिप समय मापो (सिर्फ mesh)\n/trace @name — अनुमानित mesh रास्ता (सिर्फ mesh)\n/pay <token> — इस चैट में cashu ecash टोकन भेजो\n/drop <message> — इस जगह 24 घंटे के लिए नोट पिन करो (लोकेशन चाहिए)\n/help — यही सूची"
           }
         },
         "id" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "perintah:\n/msg @name [message] — mulai chat pribadi\n/who — daftar siapa saja yang ada di sini\n/clear — bersihkan chat ini\n/hug @name — kirim pelukan\n/slap @name — tampar dengan ikan trout besar\n/block @name · /unblock @name\n/fav @name · /unfav @name — favorit (khusus mesh)\n/group create <name> — mulai grup terenkripsi\n/group invite @name · /group remove @name — kelola anggota (pembuat)\n/group leave · /group list — keluar dari grup atau lihat daftar grupmu\n/ping @name — ukur waktu bolak-balik (khusus mesh)\n/trace @name — perkiraan jalur mesh (khusus mesh)\n/pay <token> — kirim token ecash cashu di chat ini\n/drop <message> — sematkan catatan di tempat ini selama 24 jam (butuh lokasi)\n/help — daftar ini"
+            "value" : "perintah:\n/msg @name [message] — mulai chat pribadi\n/who — daftar siapa saja yang ada di sini\n/clear — bersihkan chat ini\n/hug @name — kirim pelukan\n/slap @name — tampar dengan ikan trout besar\n/block @name · /unblock @name\n/group create <name> — mulai grup terenkripsi\n/group invite @name · /group remove @name — kelola anggota (pembuat)\n/group leave · /group list — keluar dari grup atau lihat daftar grupmu\n/ping @name — ukur waktu bolak-balik (khusus mesh)\n/trace @name — perkiraan jalur mesh (khusus mesh)\n/pay <token> — kirim token ecash cashu di chat ini\n/drop <message> — sematkan catatan di tempat ini selama 24 jam (butuh lokasi)\n/help — daftar ini"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "comandi:\n/msg @name [messaggio] — avvia una chat privata\n/who — elenca chi c'è\n/clear — pulisci questa chat\n/hug @name — manda un abbraccio\n/slap @name — schiaffeggia con una grossa trota\n/block @name · /unblock @name\n/fav @name · /unfav @name — preferiti (solo mesh)\n/group create <nome> — avvia un gruppo cifrato\n/group invite @name · /group remove @name — gestisci i membri (creatore)\n/group leave · /group list — esci dai tuoi gruppi o elencali\n/ping @name — misura il tempo di andata e ritorno (solo mesh)\n/trace @name — percorso mesh stimato (solo mesh)\n/pay <token> — invia un token ecash cashu in questa chat\n/drop <messaggio> — appunta una nota in questo posto per 24h (serve la posizione)\n/help — questa lista"
+            "value" : "comandi:\n/msg @name [messaggio] — avvia una chat privata\n/who — elenca chi c'è\n/clear — pulisci questa chat\n/hug @name — manda un abbraccio\n/slap @name — schiaffeggia con una grossa trota\n/block @name · /unblock @name\n/group create <nome> — avvia un gruppo cifrato\n/group invite @name · /group remove @name — gestisci i membri (creatore)\n/group leave · /group list — esci dai tuoi gruppi o elencali\n/ping @name — misura il tempo di andata e ritorno (solo mesh)\n/trace @name — percorso mesh stimato (solo mesh)\n/pay <token> — invia un token ecash cashu in questa chat\n/drop <messaggio> — appunta una nota in questo posto per 24h (serve la posizione)\n/help — questa lista"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "コマンド:\n/msg @name [メッセージ] — プライベートチャットを開始\n/who — 誰がいるか一覧表示\n/clear — このチャットをクリア\n/hug @name — ハグを送る\n/slap @name — 大きなマスでひっぱたく\n/block @name · /unblock @name\n/fav @name · /unfav @name — お気に入り (メッシュのみ)\n/group create <名前> — 暗号化グループを開始\n/group invite @name · /group remove @name — メンバー管理 (作成者)\n/group leave · /group list — グループから抜ける・一覧表示\n/ping @name — 往復時間を測定 (メッシュのみ)\n/trace @name — 推定メッシュ経路 (メッシュのみ)\n/pay <トークン> — このチャットで cashu ecash トークンを送る\n/drop <メッセージ> — この場所に24時間ノートをピン留め (位置情報が必要)\n/help — この一覧"
+            "value" : "コマンド:\n/msg @name [メッセージ] — プライベートチャットを開始\n/who — 誰がいるか一覧表示\n/clear — このチャットをクリア\n/hug @name — ハグを送る\n/slap @name — 大きなマスでひっぱたく\n/block @name · /unblock @name\n/group create <名前> — 暗号化グループを開始\n/group invite @name · /group remove @name — メンバー管理 (作成者)\n/group leave · /group list — グループから抜ける・一覧表示\n/ping @name — 往復時間を測定 (メッシュのみ)\n/trace @name — 推定メッシュ経路 (メッシュのみ)\n/pay <トークン> — このチャットで cashu ecash トークンを送る\n/drop <メッセージ> — この場所に24時間ノートをピン留め (位置情報が必要)\n/help — この一覧"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "명령어:\n/msg @name [메시지] — 개인 채팅 시작\n/who — 여기 누가 있는지 보기\n/clear — 이 채팅 지우기\n/hug @name — 포옹 보내기\n/slap @name — 큰 송어로 찰싹 때리기\n/block @name · /unblock @name\n/fav @name · /unfav @name — 즐겨찾기 (메시 전용)\n/group create <이름> — 암호화 그룹 만들기\n/group invite @name · /group remove @name — 멤버 관리 (만든 사람)\n/group leave · /group list — 그룹 나가기 또는 목록 보기\n/ping @name — 왕복 시간 측정 (메시 전용)\n/trace @name — 예상 메시 경로 (메시 전용)\n/pay <토큰> — 이 채팅에서 cashu ecash 토큰 보내기\n/drop <메시지> — 이 장소에 24시간 노트 고정 (위치 정보 필요)\n/help — 이 목록"
+            "value" : "명령어:\n/msg @name [메시지] — 개인 채팅 시작\n/who — 여기 누가 있는지 보기\n/clear — 이 채팅 지우기\n/hug @name — 포옹 보내기\n/slap @name — 큰 송어로 찰싹 때리기\n/block @name · /unblock @name\n/group create <이름> — 암호화 그룹 만들기\n/group invite @name · /group remove @name — 멤버 관리 (만든 사람)\n/group leave · /group list — 그룹 나가기 또는 목록 보기\n/ping @name — 왕복 시간 측정 (메시 전용)\n/trace @name — 예상 메시 경로 (메시 전용)\n/pay <토큰> — 이 채팅에서 cashu ecash 토큰 보내기\n/drop <메시지> — 이 장소에 24시간 노트 고정 (위치 정보 필요)\n/help — 이 목록"
           }
         },
         "ms" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "arahan:\n/msg @name [mesej] — mulakan sembang peribadi\n/who — senaraikan siapa yang ada di sini\n/clear — kosongkan sembang ini\n/hug @name — hantar pelukan\n/slap @name — tampar dengan ikan trout besar\n/block @name · /unblock @name\n/fav @name · /unfav @name — kegemaran (mesh sahaja)\n/group create <nama> — mulakan kumpulan tersulit\n/group invite @name · /group remove @name — urus ahli (pencipta)\n/group leave · /group list — keluar atau senaraikan kumpulan anda\n/ping @name — ukur masa pergi balik (mesh sahaja)\n/trace @name — laluan mesh anggaran (mesh sahaja)\n/pay <token> — hantar token ecash cashu dalam sembang ini\n/drop <mesej> — sematkan nota di tempat ini selama 24 jam (perlukan lokasi)\n/help — senarai ini"
+            "value" : "arahan:\n/msg @name [mesej] — mulakan sembang peribadi\n/who — senaraikan siapa yang ada di sini\n/clear — kosongkan sembang ini\n/hug @name — hantar pelukan\n/slap @name — tampar dengan ikan trout besar\n/block @name · /unblock @name\n/group create <nama> — mulakan kumpulan tersulit\n/group invite @name · /group remove @name — urus ahli (pencipta)\n/group leave · /group list — keluar atau senaraikan kumpulan anda\n/ping @name — ukur masa pergi balik (mesh sahaja)\n/trace @name — laluan mesh anggaran (mesh sahaja)\n/pay <token> — hantar token ecash cashu dalam sembang ini\n/drop <mesej> — sematkan nota di tempat ini selama 24 jam (perlukan lokasi)\n/help — senarai ini"
           }
         },
         "ne" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "कमाण्डहरू:\n/msg @name [सन्देश] — निजी च्याट सुरु गर्नुहोस्\n/who — यहाँ को छ भनेर हेर्नुहोस्\n/clear — यो च्याट खाली गर्नुहोस्\n/hug @name — अँगालो पठाउनुहोस्\n/slap @name — ठूलो ट्राउट माछाले हिर्काउनुहोस्\n/block @name · /unblock @name\n/fav @name · /unfav @name — मनपर्नेहरू (मेस मात्र)\n/group create <नाम> — इन्क्रिप्टेड समूह सुरु गर्नुहोस्\n/group invite @name · /group remove @name — सदस्य व्यवस्थापन (सर्जक)\n/group leave · /group list — समूह छोड्नुहोस् वा सूची हेर्नुहोस्\n/ping @name — राउन्ड-ट्रिप समय नाप्नुहोस् (मेस मात्र)\n/trace @name — अनुमानित मेस बाटो (मेस मात्र)\n/pay <टोकन> — यो च्याटमा cashu ecash टोकन पठाउनुहोस्\n/drop <सन्देश> — यो ठाउँमा 24 घण्टाका लागि नोट राख्नुहोस् (स्थान चाहिन्छ)\n/help — यो सूची"
+            "value" : "कमाण्डहरू:\n/msg @name [सन्देश] — निजी च्याट सुरु गर्नुहोस्\n/who — यहाँ को छ भनेर हेर्नुहोस्\n/clear — यो च्याट खाली गर्नुहोस्\n/hug @name — अँगालो पठाउनुहोस्\n/slap @name — ठूलो ट्राउट माछाले हिर्काउनुहोस्\n/block @name · /unblock @name\n/group create <नाम> — इन्क्रिप्टेड समूह सुरु गर्नुहोस्\n/group invite @name · /group remove @name — सदस्य व्यवस्थापन (सर्जक)\n/group leave · /group list — समूह छोड्नुहोस् वा सूची हेर्नुहोस्\n/ping @name — राउन्ड-ट्रिप समय नाप्नुहोस् (मेस मात्र)\n/trace @name — अनुमानित मेस बाटो (मेस मात्र)\n/pay <टोकन> — यो च्याटमा cashu ecash टोकन पठाउनुहोस्\n/drop <सन्देश> — यो ठाउँमा 24 घण्टाका लागि नोट राख्नुहोस् (स्थान चाहिन्छ)\n/help — यो सूची"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "commando's:\n/msg @name [bericht] — start een privéchat\n/who — toon wie er is\n/clear — wis deze chat\n/hug @name — stuur een knuffel\n/slap @name — sla met een grote forel\n/block @name · /unblock @name\n/fav @name · /unfav @name — favorieten (alleen mesh)\n/group create <naam> — start een versleutelde groep\n/group invite @name · /group remove @name — beheer leden (maker)\n/group leave · /group list — verlaat of toon je groepen\n/ping @name — meet de rondreistijd (alleen mesh)\n/trace @name — geschat mesh-pad (alleen mesh)\n/pay <token> — stuur een cashu-ecash-token in deze chat\n/drop <bericht> — pin 24 uur lang een notitie op deze plek (vereist locatie)\n/help — deze lijst"
+            "value" : "commando's:\n/msg @name [bericht] — start een privéchat\n/who — toon wie er is\n/clear — wis deze chat\n/hug @name — stuur een knuffel\n/slap @name — sla met een grote forel\n/block @name · /unblock @name\n/group create <naam> — start een versleutelde groep\n/group invite @name · /group remove @name — beheer leden (maker)\n/group leave · /group list — verlaat of toon je groepen\n/ping @name — meet de rondreistijd (alleen mesh)\n/trace @name — geschat mesh-pad (alleen mesh)\n/pay <token> — stuur een cashu-ecash-token in deze chat\n/drop <bericht> — pin 24 uur lang een notitie op deze plek (vereist locatie)\n/help — deze lijst"
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "polecenia:\n/msg @name [wiadomość] — rozpocznij prywatny czat\n/who — pokaż, kto tu jest\n/clear — wyczyść ten czat\n/hug @name — wyślij przytulasa\n/slap @name — trzaśnij wielkim pstrągiem\n/block @name · /unblock @name\n/fav @name · /unfav @name — ulubione (tylko mesh)\n/group create <nazwa> — załóż szyfrowaną grupę\n/group invite @name · /group remove @name — zarządzaj członkami (założyciel)\n/group leave · /group list — opuść grupę lub pokaż swoje grupy\n/ping @name — zmierz czas podróży w obie strony (tylko mesh)\n/trace @name — szacowana ścieżka mesh (tylko mesh)\n/pay <token> — wyślij token ecash cashu na tym czacie\n/drop <wiadomość> — przypnij notkę w tym miejscu na 24 h (wymaga lokalizacji)\n/help — ta lista"
+            "value" : "polecenia:\n/msg @name [wiadomość] — rozpocznij prywatny czat\n/who — pokaż, kto tu jest\n/clear — wyczyść ten czat\n/hug @name — wyślij przytulasa\n/slap @name — trzaśnij wielkim pstrągiem\n/block @name · /unblock @name\n/group create <nazwa> — załóż szyfrowaną grupę\n/group invite @name · /group remove @name — zarządzaj członkami (założyciel)\n/group leave · /group list — opuść grupę lub pokaż swoje grupy\n/ping @name — zmierz czas podróży w obie strony (tylko mesh)\n/trace @name — szacowana ścieżka mesh (tylko mesh)\n/pay <token> — wyślij token ecash cashu na tym czacie\n/drop <wiadomość> — przypnij notkę w tym miejscu na 24 h (wymaga lokalizacji)\n/help — ta lista"
           }
         },
         "pt" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "comandos:\n/msg @name [mensagem] — inicia uma conversa privada\n/who — lista quem está aqui\n/clear — limpa esta conversa\n/hug @name — envia um abraço\n/slap @name — dá uma chapada com uma truta enorme\n/block @name · /unblock @name\n/fav @name · /unfav @name — favoritos (só mesh)\n/group create <nome> — cria um grupo encriptado\n/group invite @name · /group remove @name — gere os membros (criador)\n/group leave · /group list — sai dos teus grupos ou lista-os\n/ping @name — mede o tempo de ida e volta (só mesh)\n/trace @name — caminho mesh estimado (só mesh)\n/pay <token> — envia um token ecash cashu nesta conversa\n/drop <mensagem> — fixa uma nota neste sítio por 24h (precisa de localização)\n/help — esta lista"
+            "value" : "comandos:\n/msg @name [mensagem] — inicia uma conversa privada\n/who — lista quem está aqui\n/clear — limpa esta conversa\n/hug @name — envia um abraço\n/slap @name — dá uma chapada com uma truta enorme\n/block @name · /unblock @name\n/group create <nome> — cria um grupo encriptado\n/group invite @name · /group remove @name — gere os membros (criador)\n/group leave · /group list — sai dos teus grupos ou lista-os\n/ping @name — mede o tempo de ida e volta (só mesh)\n/trace @name — caminho mesh estimado (só mesh)\n/pay <token> — envia um token ecash cashu nesta conversa\n/drop <mensagem> — fixa uma nota neste sítio por 24h (precisa de localização)\n/help — esta lista"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "comandos:\n/msg @name [mensagem] — comece um chat privado\n/who — veja quem está aqui\n/clear — limpe este chat\n/hug @name — mande um abraço\n/slap @name — dê um tapa com uma truta gigante\n/block @name · /unblock @name\n/fav @name · /unfav @name — favoritos (só mesh)\n/group create <nome> — crie um grupo criptografado\n/group invite @name · /group remove @name — gerencie os membros (criador)\n/group leave · /group list — saia dos seus grupos ou liste-os\n/ping @name — meça o tempo de ida e volta (só mesh)\n/trace @name — caminho mesh estimado (só mesh)\n/pay <token> — envie um token ecash cashu neste chat\n/drop <mensagem> — fixe uma nota neste lugar por 24h (precisa de localização)\n/help — esta lista"
+            "value" : "comandos:\n/msg @name [mensagem] — comece um chat privado\n/who — veja quem está aqui\n/clear — limpe este chat\n/hug @name — mande um abraço\n/slap @name — dê um tapa com uma truta gigante\n/block @name · /unblock @name\n/group create <nome> — crie um grupo criptografado\n/group invite @name · /group remove @name — gerencie os membros (criador)\n/group leave · /group list — saia dos seus grupos ou liste-os\n/ping @name — meça o tempo de ida e volta (só mesh)\n/trace @name — caminho mesh estimado (só mesh)\n/pay <token> — envie um token ecash cashu neste chat\n/drop <mensagem> — fixe uma nota neste lugar por 24h (precisa de localização)\n/help — esta lista"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "команды:\n/msg @name [сообщение] — начать личный чат\n/who — показать, кто здесь\n/clear — очистить этот чат\n/hug @name — отправить обнимашку\n/slap @name — шлёпнуть большой форелью\n/block @name · /unblock @name\n/fav @name · /unfav @name — избранное (только mesh)\n/group create <название> — создать зашифрованную группу\n/group invite @name · /group remove @name — управление участниками (создатель)\n/group leave · /group list — выйти из групп или показать их список\n/ping @name — измерить время туда-обратно (только mesh)\n/trace @name — примерный путь по mesh (только mesh)\n/pay <токен> — отправить cashu-токен (ecash) в этот чат\n/drop <сообщение> — закрепить заметку в этом месте на 24 ч (нужна геолокация)\n/help — этот список"
+            "value" : "команды:\n/msg @name [сообщение] — начать личный чат\n/who — показать, кто здесь\n/clear — очистить этот чат\n/hug @name — отправить обнимашку\n/slap @name — шлёпнуть большой форелью\n/block @name · /unblock @name\n/group create <название> — создать зашифрованную группу\n/group invite @name · /group remove @name — управление участниками (создатель)\n/group leave · /group list — выйти из групп или показать их список\n/ping @name — измерить время туда-обратно (только mesh)\n/trace @name — примерный путь по mesh (только mesh)\n/pay <токен> — отправить cashu-токен (ecash) в этот чат\n/drop <сообщение> — закрепить заметку в этом месте на 24 ч (нужна геолокация)\n/help — этот список"
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "kommandon:\n/msg @name [message] — starta en privat chatt\n/who — lista vilka som är här\n/clear — rensa den här chatten\n/hug @name — skicka en kram\n/slap @name — daska till med en stor forell\n/block @name · /unblock @name\n/fav @name · /unfav @name — favoriter (endast mesh)\n/group create <name> — starta en krypterad grupp\n/group invite @name · /group remove @name — hantera medlemmar (skapare)\n/group leave · /group list — lämna eller lista dina grupper\n/ping @name — mät tur- och returtid (endast mesh)\n/trace @name — uppskattad mesh-väg (endast mesh)\n/pay <token> — skicka en cashu ecash-token i den här chatten\n/drop <message> — fäst en anteckning på den här platsen i 24h (kräver plats)\n/help — den här listan"
+            "value" : "kommandon:\n/msg @name [message] — starta en privat chatt\n/who — lista vilka som är här\n/clear — rensa den här chatten\n/hug @name — skicka en kram\n/slap @name — daska till med en stor forell\n/block @name · /unblock @name\n/group create <name> — starta en krypterad grupp\n/group invite @name · /group remove @name — hantera medlemmar (skapare)\n/group leave · /group list — lämna eller lista dina grupper\n/ping @name — mät tur- och returtid (endast mesh)\n/trace @name — uppskattad mesh-väg (endast mesh)\n/pay <token> — skicka en cashu ecash-token i den här chatten\n/drop <message> — fäst en anteckning på den här platsen i 24h (kräver plats)\n/help — den här listan"
           }
         },
         "ta" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "கட்டளைகள்:\n/msg @name [message] — தனி அரட்டையைத் தொடங்கு\n/who — இங்கு யார் இருக்கிறார்கள் என்று பட்டியலிடு\n/clear — இந்த அரட்டையை அழி\n/hug @name — ஒரு அணைப்பை அனுப்பு\n/slap @name — ஒரு பெரிய ட்ரவுட் மீனால் அறை\n/block @name · /unblock @name\n/fav @name · /unfav @name — பிடித்தவை (mesh மட்டும்)\n/group create <name> — மறைகுறியாக்கப்பட்ட குழுவைத் தொடங்கு\n/group invite @name · /group remove @name — உறுப்பினர்களை நிர்வகி (உருவாக்கியவர்)\n/group leave · /group list — உங்கள் குழுக்களிலிருந்து வெளியேறு அல்லது பட்டியலிடு\n/ping @name — சுற்றுப்பயண நேரத்தை அளவிடு (mesh மட்டும்)\n/trace @name — மதிப்பிடப்பட்ட mesh பாதை (mesh மட்டும்)\n/pay <token> — இந்த அரட்டையில் cashu ecash டோக்கனை அனுப்பு\n/drop <message> — இந்த இடத்தில் 24 மணி நேரத்திற்கு ஒரு குறிப்பை பொருத்து (இருப்பிடம் தேவை)\n/help — இந்த பட்டியல்"
+            "value" : "கட்டளைகள்:\n/msg @name [message] — தனி அரட்டையைத் தொடங்கு\n/who — இங்கு யார் இருக்கிறார்கள் என்று பட்டியலிடு\n/clear — இந்த அரட்டையை அழி\n/hug @name — ஒரு அணைப்பை அனுப்பு\n/slap @name — ஒரு பெரிய ட்ரவுட் மீனால் அறை\n/block @name · /unblock @name\n/group create <name> — மறைகுறியாக்கப்பட்ட குழுவைத் தொடங்கு\n/group invite @name · /group remove @name — உறுப்பினர்களை நிர்வகி (உருவாக்கியவர்)\n/group leave · /group list — உங்கள் குழுக்களிலிருந்து வெளியேறு அல்லது பட்டியலிடு\n/ping @name — சுற்றுப்பயண நேரத்தை அளவிடு (mesh மட்டும்)\n/trace @name — மதிப்பிடப்பட்ட mesh பாதை (mesh மட்டும்)\n/pay <token> — இந்த அரட்டையில் cashu ecash டோக்கனை அனுப்பு\n/drop <message> — இந்த இடத்தில் 24 மணி நேரத்திற்கு ஒரு குறிப்பை பொருத்து (இருப்பிடம் தேவை)\n/help — இந்த பட்டியல்"
           }
         },
         "th" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "คำสั่ง:\n/msg @name [message] — เริ่มแชทส่วนตัว\n/who — ดูว่าใครอยู่ที่นี่บ้าง\n/clear — ล้างแชทนี้\n/hug @name — ส่งอ้อมกอด\n/slap @name — ตบด้วยปลาเทราต์ตัวใหญ่\n/block @name · /unblock @name\n/fav @name · /unfav @name — รายการโปรด (เฉพาะ mesh)\n/group create <name> — เริ่มกลุ่มที่เข้ารหัส\n/group invite @name · /group remove @name — จัดการสมาชิก (ผู้สร้าง)\n/group leave · /group list — ออกจากกลุ่มหรือดูรายชื่อกลุ่มของคุณ\n/ping @name — วัดเวลาไปกลับ (เฉพาะ mesh)\n/trace @name — เส้นทาง mesh โดยประมาณ (เฉพาะ mesh)\n/pay <token> — ส่งโทเคน ecash ของ cashu ในแชทนี้\n/drop <message> — ปักโน้ตไว้ที่นี่นาน 24 ชม. (ต้องใช้ตำแหน่งที่ตั้ง)\n/help — รายการนี้"
+            "value" : "คำสั่ง:\n/msg @name [message] — เริ่มแชทส่วนตัว\n/who — ดูว่าใครอยู่ที่นี่บ้าง\n/clear — ล้างแชทนี้\n/hug @name — ส่งอ้อมกอด\n/slap @name — ตบด้วยปลาเทราต์ตัวใหญ่\n/block @name · /unblock @name\n/group create <name> — เริ่มกลุ่มที่เข้ารหัส\n/group invite @name · /group remove @name — จัดการสมาชิก (ผู้สร้าง)\n/group leave · /group list — ออกจากกลุ่มหรือดูรายชื่อกลุ่มของคุณ\n/ping @name — วัดเวลาไปกลับ (เฉพาะ mesh)\n/trace @name — เส้นทาง mesh โดยประมาณ (เฉพาะ mesh)\n/pay <token> — ส่งโทเคน ecash ของ cashu ในแชทนี้\n/drop <message> — ปักโน้ตไว้ที่นี่นาน 24 ชม. (ต้องใช้ตำแหน่งที่ตั้ง)\n/help — รายการนี้"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "komutlar:\n/msg @name [message] — özel sohbet başlat\n/who — burada kimler var, listele\n/clear — bu sohbeti temizle\n/hug @name — sarılma gönder\n/slap @name — koca bir alabalıkla tokat at\n/block @name · /unblock @name\n/fav @name · /unfav @name — favoriler (sadece mesh)\n/group create <name> — şifreli bir grup başlat\n/group invite @name · /group remove @name — üyeleri yönet (kurucu)\n/group leave · /group list — gruplarından ayrıl veya listele\n/ping @name — gidiş-dönüş süresini ölç (sadece mesh)\n/trace @name — tahmini mesh yolu (sadece mesh)\n/pay <token> — bu sohbette cashu ecash token'ı gönder\n/drop <message> — buraya 24 saatliğine not sabitle (konum gerekli)\n/help — bu liste"
+            "value" : "komutlar:\n/msg @name [message] — özel sohbet başlat\n/who — burada kimler var, listele\n/clear — bu sohbeti temizle\n/hug @name — sarılma gönder\n/slap @name — koca bir alabalıkla tokat at\n/block @name · /unblock @name\n/group create <name> — şifreli bir grup başlat\n/group invite @name · /group remove @name — üyeleri yönet (kurucu)\n/group leave · /group list — gruplarından ayrıl veya listele\n/ping @name — gidiş-dönüş süresini ölç (sadece mesh)\n/trace @name — tahmini mesh yolu (sadece mesh)\n/pay <token> — bu sohbette cashu ecash token'ı gönder\n/drop <message> — buraya 24 saatliğine not sabitle (konum gerekli)\n/help — bu liste"
           }
         },
         "uk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "команди:\n/msg @name [message] — почати приватний чат\n/who — показати, хто тут є\n/clear — очистити цей чат\n/hug @name — надіслати обійми\n/slap @name — ляснути великою фореллю\n/block @name · /unblock @name\n/fav @name · /unfav @name — обране (лише mesh)\n/group create <name> — створити зашифровану групу\n/group invite @name · /group remove @name — керувати учасниками (творець)\n/group leave · /group list — вийти з груп або показати список\n/ping @name — виміряти час проходження туди й назад (лише mesh)\n/trace @name — орієнтовний шлях у mesh (лише mesh)\n/pay <token> — надіслати cashu ecash-токен у цей чат\n/drop <message> — закріпити нотатку в цьому місці на 24 год (потрібна геолокація)\n/help — цей список"
+            "value" : "команди:\n/msg @name [message] — почати приватний чат\n/who — показати, хто тут є\n/clear — очистити цей чат\n/hug @name — надіслати обійми\n/slap @name — ляснути великою фореллю\n/block @name · /unblock @name\n/group create <name> — створити зашифровану групу\n/group invite @name · /group remove @name — керувати учасниками (творець)\n/group leave · /group list — вийти з груп або показати список\n/ping @name — виміряти час проходження туди й назад (лише mesh)\n/trace @name — орієнтовний шлях у mesh (лише mesh)\n/pay <token> — надіслати cashu ecash-токен у цей чат\n/drop <message> — закріпити нотатку в цьому місці на 24 год (потрібна геолокація)\n/help — цей список"
           }
         },
         "ur" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "کمانڈز:\n/msg @name [message] — نجی چیٹ شروع کریں\n/who — دیکھیں یہاں کون کون ہے\n/clear — یہ چیٹ صاف کریں\n/hug @name — جھپی بھیجیں\n/slap @name — ایک بڑی ٹراؤٹ مچھلی سے تھپڑ ماریں\n/block @name · /unblock @name\n/fav @name · /unfav @name — پسندیدہ (صرف mesh)\n/group create <name> — ایک انکرپٹڈ گروپ بنائیں\n/group invite @name · /group remove @name — اراکین کا انتظام کریں (بنانے والا)\n/group leave · /group list — اپنے گروپ چھوڑیں یا فہرست دیکھیں\n/ping @name — راؤنڈ ٹرپ وقت ناپیں (صرف mesh)\n/trace @name — تخمینی mesh راستہ (صرف mesh)\n/pay <token> — اس چیٹ میں cashu ای کیش ٹوکن بھیجیں\n/drop <message> — اس جگہ 24 گھنٹے کے لیے نوٹ لگائیں (مقام درکار)\n/help — یہ فہرست"
+            "value" : "کمانڈز:\n/msg @name [message] — نجی چیٹ شروع کریں\n/who — دیکھیں یہاں کون کون ہے\n/clear — یہ چیٹ صاف کریں\n/hug @name — جھپی بھیجیں\n/slap @name — ایک بڑی ٹراؤٹ مچھلی سے تھپڑ ماریں\n/block @name · /unblock @name\n/group create <name> — ایک انکرپٹڈ گروپ بنائیں\n/group invite @name · /group remove @name — اراکین کا انتظام کریں (بنانے والا)\n/group leave · /group list — اپنے گروپ چھوڑیں یا فہرست دیکھیں\n/ping @name — راؤنڈ ٹرپ وقت ناپیں (صرف mesh)\n/trace @name — تخمینی mesh راستہ (صرف mesh)\n/pay <token> — اس چیٹ میں cashu ای کیش ٹوکن بھیجیں\n/drop <message> — اس جگہ 24 گھنٹے کے لیے نوٹ لگائیں (مقام درکار)\n/help — یہ فہرست"
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "các lệnh:\n/msg @name [message] — bắt đầu trò chuyện riêng\n/who — xem ai đang ở đây\n/clear — xóa cuộc trò chuyện này\n/hug @name — gửi một cái ôm\n/slap @name — tát bằng một con cá hồi vân to\n/block @name · /unblock @name\n/fav @name · /unfav @name — mục yêu thích (chỉ mesh)\n/group create <name> — tạo nhóm mã hóa\n/group invite @name · /group remove @name — quản lý thành viên (người tạo)\n/group leave · /group list — rời hoặc xem danh sách nhóm của bạn\n/ping @name — đo thời gian khứ hồi (chỉ mesh)\n/trace @name — đường đi mesh ước tính (chỉ mesh)\n/pay <token> — gửi token ecash cashu trong cuộc trò chuyện này\n/drop <message> — ghim ghi chú tại nơi này trong 24 giờ (cần vị trí)\n/help — danh sách này"
+            "value" : "các lệnh:\n/msg @name [message] — bắt đầu trò chuyện riêng\n/who — xem ai đang ở đây\n/clear — xóa cuộc trò chuyện này\n/hug @name — gửi một cái ôm\n/slap @name — tát bằng một con cá hồi vân to\n/block @name · /unblock @name\n/group create <name> — tạo nhóm mã hóa\n/group invite @name · /group remove @name — quản lý thành viên (người tạo)\n/group leave · /group list — rời hoặc xem danh sách nhóm của bạn\n/ping @name — đo thời gian khứ hồi (chỉ mesh)\n/trace @name — đường đi mesh ước tính (chỉ mesh)\n/pay <token> — gửi token ecash cashu trong cuộc trò chuyện này\n/drop <message> — ghim ghi chú tại nơi này trong 24 giờ (cần vị trí)\n/help — danh sách này"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "命令：\n/msg @name [message] — 开始私聊\n/who — 列出谁在这里\n/clear — 清空当前聊天\n/hug @name — 送出一个拥抱\n/slap @name — 用一条大鳟鱼拍过去\n/block @name · /unblock @name\n/fav @name · /unfav @name — 收藏（仅 mesh）\n/group create <name> — 创建加密群组\n/group invite @name · /group remove @name — 管理成员（创建者）\n/group leave · /group list — 退出或列出你的群组\n/ping @name — 测量往返时间（仅 mesh）\n/trace @name — 估计的 mesh 路径（仅 mesh）\n/pay <token> — 在当前聊天发送 cashu ecash 代币\n/drop <message> — 在这个地方钉一条便签，保留 24 小时（需要位置）\n/help — 本列表"
+            "value" : "命令：\n/msg @name [message] — 开始私聊\n/who — 列出谁在这里\n/clear — 清空当前聊天\n/hug @name — 送出一个拥抱\n/slap @name — 用一条大鳟鱼拍过去\n/block @name · /unblock @name\n/group create <name> — 创建加密群组\n/group invite @name · /group remove @name — 管理成员（创建者）\n/group leave · /group list — 退出或列出你的群组\n/ping @name — 测量往返时间（仅 mesh）\n/trace @name — 估计的 mesh 路径（仅 mesh）\n/pay <token> — 在当前聊天发送 cashu ecash 代币\n/drop <message> — 在这个地方钉一条便签，保留 24 小时（需要位置）\n/help — 本列表"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "指令：\n/msg @name [message] — 開始私人聊天\n/who — 列出誰在這裡\n/clear — 清除這個聊天\n/hug @name — 送出一個擁抱\n/slap @name — 用一條大鱒魚巴下去\n/block @name · /unblock @name\n/fav @name · /unfav @name — 最愛（僅限 mesh）\n/group create <name> — 建立加密群組\n/group invite @name · /group remove @name — 管理成員（建立者）\n/group leave · /group list — 離開或列出你的群組\n/ping @name — 測量來回時間（僅限 mesh）\n/trace @name — 估計的 mesh 路徑（僅限 mesh）\n/pay <token> — 在這個聊天中傳送 cashu ecash 代幣\n/drop <message> — 在這個地方釘一張便箋 24 小時（需要位置）\n/help — 這份清單"
+            "value" : "指令：\n/msg @name [message] — 開始私人聊天\n/who — 列出誰在這裡\n/clear — 清除這個聊天\n/hug @name — 送出一個擁抱\n/slap @name — 用一條大鱒魚巴下去\n/block @name · /unblock @name\n/group create <name> — 建立加密群組\n/group invite @name · /group remove @name — 管理成員（建立者）\n/group leave · /group list — 離開或列出你的群組\n/ping @name — 測量來回時間（僅限 mesh）\n/trace @name — 估計的 mesh 路徑（僅限 mesh）\n/pay <token> — 在這個聊天中傳送 cashu ecash 代幣\n/drop <message> — 在這個地方釘一張便箋 24 小時（需要位置）\n/help — 這份清單"
           }
         }
       }
@@ -147387,181 +147387,181 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld من أصدقاء الشبكة المفضلين بمفاتيح Nostr"
+            "value" : "+ %lld جهات اتصال بمفاتيح Nostr"
           }
         },
         "bn" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld জন Nostr কী সহ পছন্দের মেশ বন্ধু"
+            "value" : "+ Nostr কী সহ %lld জন কন্টাক্ট"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld favorisierte Mesh-Kontakte mit Nostr-Schlüsseln"
+            "value" : "+ %lld Kontakte mit Nostr-Schlüsseln"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld favorited mesh peers with Nostr keys"
+            "value" : "+ %lld contacts with Nostr keys"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld favoritos de malla con claves Nostr"
+            "value" : "+ %lld contactos con claves Nostr"
           }
         },
         "fa" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld دوست منتخب مش با کلید Nostr"
+            "value" : "+ %lld مخاطب با کلید Nostr"
           }
         },
         "fil" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld paboritong mesh peer na may Nostr key"
+            "value" : "+ %lld contact na may Nostr key"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld favoris mesh avec clés Nostr"
+            "value" : "+ %lld contacts avec clés Nostr"
           }
         },
         "he" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld מועדפי רשת עם מפתחות Nostr"
+            "value" : "+ %lld אנשי קשר עם מפתחות Nostr"
           }
         },
         "hi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld Nostr कुंजी वाले पसंदीदा मेश साथी"
+            "value" : "+ Nostr कुंजी वाले %lld संपर्क"
           }
         },
         "id" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld favorit mesh dengan kunci Nostr"
+            "value" : "+ %lld kontak dengan kunci Nostr"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld preferiti mesh con chiavi Nostr"
+            "value" : "+ %lld contatti con chiavi Nostr"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ Nostr鍵を持つお気に入りメッシュ %lld 人"
+            "value" : "+ Nostrキーを持つ連絡先 %lld件"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ Nostr 키가 있는 즐겨찾기 메시 %lld명"
+            "value" : "+ Nostr 키가 있는 연락처 %lld명"
           }
         },
         "ms" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld rakan mesh kegemaran dengan kunci Nostr"
+            "value" : "+ %lld kenalan dengan kunci Nostr"
           }
         },
         "ne" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld Nostr कुञ्जी भएका मनपर्ने मेश साथी"
+            "value" : "+ Nostr कुञ्जी भएका %lld सम्पर्क"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld favoriete mesh-contacten met Nostr-sleutels"
+            "value" : "+ %lld contacten met Nostr-sleutels"
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld ulubionych z sieci mesh z kluczami Nostr"
+            "value" : "+ %lld kontaktów z kluczami Nostr"
           }
         },
         "pt" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld favoritos mesh com chaves Nostr"
+            "value" : "+ %lld contactos com chaves Nostr"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld favoritos mesh com chaves Nostr"
+            "value" : "+ %lld contatos com chaves Nostr"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld избранных из mesh с ключами Nostr"
+            "value" : "+ %lld контактов с ключами Nostr"
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld favoritmarkerade mesh-kontakter med Nostr-nycklar"
+            "value" : "+ %lld kontakter med Nostr-nycklar"
           }
         },
         "ta" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld Nostr விசையுள்ள பிடித்த மெஷ் நண்பர்கள்"
+            "value" : "+ Nostr விசைகளுடன் %lld தொடர்புகள்"
           }
         },
         "th" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ เพื่อนเมชคนโปรดที่มีคีย์ Nostr อีก %lld คน"
+            "value" : "+ รายชื่อติดต่อที่มีคีย์ Nostr %lld ราย"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ Nostr anahtarlı %lld favori mesh kişi"
+            "value" : "+ Nostr anahtarlı %lld kişi"
           }
         },
         "uk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld улюблених з mesh із ключами Nostr"
+            "value" : "+ %lld контактів із ключами Nostr"
           }
         },
         "ur" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld Nostr کلید والے پسندیدہ میش دوست"
+            "value" : "+ Nostr کلیدوں والے %lld رابطے"
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld bạn mesh yêu thích có khóa Nostr"
+            "value" : "+ %lld liên hệ có khóa Nostr"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld 位已交换 Nostr 密钥的 Mesh 好友"
+            "value" : "+ %lld 位带有 Nostr 密钥的联系人"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+ %lld 位已交換 Nostr 金鑰的 Mesh 好友"
+            "value" : "+ %lld 位擁有 Nostr 金鑰的聯絡人"
           }
         }
       }
@@ -147942,181 +147942,181 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "تُحفظ فقط في سلسلة مفاتيح جهازك ولا تُنشر أبدًا كقائمة متابعة عامة. تُدرج المفضلات المتبادلة ذات مفاتيح Nostr تلقائيًا."
+            "value" : "تُخزَّن فقط في سلسلة مفاتيح جهازك ولا تُنشر أبدًا كقائمة متابعة عامة. تُضمَّن جهات الاتصال التي لديها مفاتيح Nostr تلقائيًا."
           }
         },
         "bn" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "শুধুমাত্র আপনার ডিভাইসের কীচেইনে সংরক্ষিত, কখনোই প্রকাশ্যে প্রকাশিত হয় না। Nostr কী সহ পছন্দের মেশ বন্ধুরা স্বয়ংক্রিয়ভাবে যুক্ত হয়।"
+            "value" : "শুধু তোমার ডিভাইসের Keychain-এ সংরক্ষিত থাকে এবং কখনো পাবলিক ফলো তালিকা হিসেবে প্রকাশিত হয় না। Nostr কী থাকা কন্টাক্টগুলো স্বয়ংক্রিয়ভাবে যুক্ত হয়।"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wird nur im Geräte-Schlüsselbund gespeichert und nie öffentlich geteilt. Mesh-Favoriten mit Nostr-Schlüsseln werden automatisch einbezogen."
+            "value" : "Wird nur im Schlüsselbund deines Geräts gespeichert und niemals als öffentliche Follower-Liste veröffentlicht. Kontakte mit Nostr-Schlüsseln werden automatisch einbezogen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Stored only in your device Keychain and never published as a public follow list. Mutual mesh favorites with Nostr keys are included automatically."
+            "value" : "Stored only in your device Keychain and never published as a public follow list. Contacts with Nostr keys are included automatically."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Guardado solo en el llavero de tu dispositivo y nunca publicado. Los favoritos de malla con claves Nostr se incluyen automáticamente."
+            "value" : "Se guarda solo en el llavero de tu dispositivo y nunca se publica como lista pública. Los contactos con claves Nostr se incluyen automáticamente."
           }
         },
         "fa" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "فقط در Keychain دستگاه ذخیره می‌شود و هرگز عمومی منتشر نمی‌شود. دوستان منتخب مش با کلید Nostr خودکار اضافه می‌شوند."
+            "value" : "فقط در Keychain دستگاه شما ذخیره می‌شود و هرگز به‌عنوان فهرست دنبال‌شوندگان عمومی منتشر نمی‌شود. مخاطبان دارای کلید Nostr به‌طور خودکار اضافه می‌شوند."
           }
         },
         "fil" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Naka-save lang sa Keychain ng iyong device at hindi kailanman inilalathala. Awtomatikong kasama ang mga mesh favorite na may Nostr key."
+            "value" : "Naka-store lang sa Keychain ng device mo at hindi kailanman inilalathala bilang pampublikong listahan. Awtomatikong kasama ang mga contact na may Nostr key."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Stocké uniquement dans le trousseau de votre appareil et jamais publié. Les favoris mesh dotés de clés Nostr sont inclus automatiquement."
+            "value" : "Stockée uniquement dans le trousseau de votre appareil et jamais publiée comme liste publique. Les contacts disposant d’une clé Nostr sont inclus automatiquement."
           }
         },
         "he" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "נשמר רק ב-Keychain של המכשיר ולא מפורסם לעולם. מועדפי רשת עם מפתחות Nostr נכללים אוטומטית."
+            "value" : "נשמר רק במחזיק המפתחות של המכשיר ולא מתפרסם לעולם כרשימת מעקב ציבורית. אנשי קשר עם מפתחות Nostr נכללים אוטומטית."
           }
         },
         "hi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "केवल आपके डिवाइस के कीचेन में सहेजा जाता है और कभी सार्वजनिक नहीं किया जाता। Nostr कुंजी वाले पसंदीदा मेश मित्र स्वतः जुड़ जाते हैं।"
+            "value" : "केवल आपके डिवाइस के Keychain में संग्रहीत होता है और कभी सार्वजनिक फॉलो सूची के रूप में प्रकाशित नहीं होता। Nostr कुंजी वाले संपर्क अपने आप शामिल हो जाते हैं।"
           }
         },
         "id" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hanya disimpan di Keychain perangkat dan tidak pernah dipublikasikan. Favorit mesh dengan kunci Nostr otomatis disertakan."
+            "value" : "Hanya disimpan di Keychain perangkat Anda dan tidak pernah dipublikasikan sebagai daftar ikuti publik. Kontak dengan kunci Nostr otomatis disertakan."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Salvato solo nel portachiavi del dispositivo e mai pubblicato. I preferiti mesh con chiavi Nostr sono inclusi automaticamente."
+            "value" : "Salvata solo nel portachiavi del dispositivo e mai pubblicata come elenco pubblico. I contatti con chiavi Nostr vengono inclusi automaticamente."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "端末のキーチェーンのみに保存され、公開されることはありません。Nostr鍵を持つメッシュのお気に入りは自動で含まれます。"
+            "value" : "デバイスのキーチェーンにのみ保存され、公開フォローリストとして公開されることはありません。Nostrキーを持つ連絡先は自動的に含まれます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "기기 키체인에만 저장되며 공개되지 않습니다. Nostr 키가 있는 메시 즐겨찾기는 자동으로 포함됩니다."
+            "value" : "기기 키체인에만 저장되며 공개 팔로우 목록으로 게시되지 않습니다. Nostr 키가 있는 연락처는 자동으로 포함됩니다."
           }
         },
         "ms" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Disimpan hanya dalam Keychain peranti dan tidak pernah diterbitkan. Kegemaran mesh dengan kunci Nostr disertakan secara automatik."
+            "value" : "Disimpan hanya dalam Keychain peranti anda dan tidak pernah diterbitkan sebagai senarai ikutan awam. Kenalan dengan kunci Nostr disertakan secara automatik."
           }
         },
         "ne" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "केवल तपाईंको उपकरणको कीचेनमा सुरक्षित रहन्छ र कहिल्यै सार्वजनिक गरिँदैन। Nostr कुञ्जी भएका मनपर्ने मेश साथीहरू स्वतः समावेश हुन्छन्।"
+            "value" : "तपाईंको डिभाइसको Keychain मा मात्र भण्डारण हुन्छ र सार्वजनिक फलो सूचीको रूपमा कहिल्यै प्रकाशित हुँदैन। Nostr कुञ्जी भएका सम्पर्कहरू स्वतः समावेश हुन्छन्।"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Alleen opgeslagen in je sleutelhanger en nooit openbaar gepubliceerd. Mesh-favorieten met Nostr-sleutels worden automatisch opgenomen."
+            "value" : "Alleen opgeslagen in de sleutelhanger van je apparaat en nooit gepubliceerd als openbare volglijst. Contacten met Nostr-sleutels worden automatisch opgenomen."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Przechowywane wyłącznie w pęku kluczy urządzenia i nigdy nie publikowane. Ulubieni z sieci mesh z kluczami Nostr są dodawani automatycznie."
+            "value" : "Przechowywana wyłącznie w pęku kluczy urządzenia i nigdy nie publikowana jako publiczna lista obserwowanych. Kontakty z kluczami Nostr są dodawane automatycznie."
           }
         },
         "pt" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Guardado apenas no Porta-chaves do dispositivo e nunca publicado. Favoritos mesh com chaves Nostr são incluídos automaticamente."
+            "value" : "Guardada apenas no Porta-chaves do dispositivo e nunca publicada como lista pública. Contactos com chaves Nostr são incluídos automaticamente."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Salvo apenas no Keychain do aparelho e nunca publicado. Favoritos mesh com chaves Nostr são incluídos automaticamente."
+            "value" : "Armazenada apenas nas Chaves do dispositivo e nunca publicada como lista pública. Contatos com chaves Nostr são incluídos automaticamente."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Хранится только в Keychain устройства и никогда не публикуется. Избранные контакты mesh с ключами Nostr добавляются автоматически."
+            "value" : "Хранится только в связке ключей вашего устройства и никогда не публикуется как публичный список подписок. Контакты с ключами Nostr включаются автоматически."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Lagras endast i enhetens nyckelring och publiceras aldrig. Mesh-favoriter med Nostr-nycklar inkluderas automatiskt."
+            "value" : "Lagras endast i enhetens nyckelring och publiceras aldrig som en offentlig följlista. Kontakter med Nostr-nycklar inkluderas automatiskt."
           }
         },
         "ta" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "உங்கள் சாதன கீசெயினில் மட்டுமே சேமிக்கப்படும்; ஒருபோதும் பொதுவில் வெளியிடப்படாது. Nostr விசையுள்ள பிடித்தவர்கள் தானாக சேர்க்கப்படுவர்."
+            "value" : "உங்கள் சாதன Keychain-இல் மட்டுமே சேமிக்கப்படும்; பொது பின்தொடர்பு பட்டியலாக ஒருபோதும் வெளியிடப்படாது. Nostr விசைகள் கொண்ட தொடர்புகள் தானாகவே சேர்க்கப்படும்."
           }
         },
         "th" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "เก็บไว้ใน Keychain ของอุปกรณ์เท่านั้นและไม่เคยเผยแพร่สาธารณะ เพื่อนโปรดในเมชที่มีคีย์ Nostr จะถูกรวมให้อัตโนมัติ"
+            "value" : "จัดเก็บไว้ในพวงกุญแจของอุปกรณ์เท่านั้นและจะไม่เผยแพร่เป็นรายการติดตามสาธารณะ รายชื่อติดต่อที่มีคีย์ Nostr จะถูกรวมไว้โดยอัตโนมัติ"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Yalnızca cihaz Anahtar Zincirinde saklanır ve asla herkese açık yayınlanmaz. Nostr anahtarlı mesh favorileri otomatik eklenir."
+            "value" : "Yalnızca cihazınızın Anahtar Zinciri’nde saklanır ve hiçbir zaman herkese açık takip listesi olarak yayınlanmaz. Nostr anahtarına sahip kişiler otomatik olarak eklenir."
           }
         },
         "uk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Зберігається лише в Keychain пристрою й ніколи не публікується. Улюблені mesh-контакти з ключами Nostr додаються автоматично."
+            "value" : "Зберігається лише у в’язці ключів вашого пристрою й ніколи не публікується як публічний список підписок. Контакти з ключами Nostr додаються автоматично."
           }
         },
         "ur" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "صرف آپ کے آلے کے کی چین میں محفوظ رہتا ہے اور کبھی عوامی نہیں ہوتا۔ Nostr کلید والے پسندیدہ میش دوست خودکار شامل ہو جاتے ہیں۔"
+            "value" : "صرف آپ کے آلے کے Keychain میں محفوظ ہوتی ہے اور کبھی عوامی فالو فہرست کے طور پر شائع نہیں ہوتی۔ Nostr کلیدوں والے رابطے خودکار طور پر شامل ہو جاتے ہیں۔"
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Chỉ lưu trong Keychain trên thiết bị và không bao giờ công khai. Bạn bè mesh yêu thích có khóa Nostr được tự động thêm vào."
+            "value" : "Chỉ lưu trong Keychain của thiết bị và không bao giờ được công khai như danh sách theo dõi. Các liên hệ có khóa Nostr sẽ tự động được thêm vào."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅保存在本机钥匙串中，绝不公开广播。已交换 Nostr 密钥的 Mesh 好友会自动包含在内。"
+            "value" : "仅保存在设备的钥匙串中，绝不会作为公开关注列表发布。带有 Nostr 密钥的联系人会自动包含在内。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "僅儲存在本機鑰匙圈中，絕不公開廣播。已交換 Nostr 金鑰的 Mesh 好友會自動包含在內。"
+            "value" : "僅儲存在裝置的鑰匙圈中，絕不會作為公開追蹤名單發布。擁有 Nostr 金鑰的聯絡人會自動包含在內。"
           }
         }
       }
@@ -149967,6 +149967,191 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@ 回應了 %@"
+          }
+        }
+      }
+    },
+    "content.private.transport.group_nostr_queued" : {
+      "comment" : "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "مشفر · في انتظار مرحّل Nostr"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "এনক্রিপ্টেড · Nostr রিলের জন্য অপেক্ষমাণ"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verschlüsselt · Wartet auf Nostr-Relay"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Encrypted · Queued for Nostr relay"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cifrado · En cola para relay de Nostr"
+          }
+        },
+        "fa" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "رمزگذاری‌شده · در صف رله Nostr"
+          }
+        },
+        "fil" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Naka-encrypt · Nakapila para sa Nostr relay"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chiffré · En attente d'un relais Nostr"
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "מוצפן · בתור לממסר Nostr"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "एन्क्रिप्टेड · Nostr रिले के लिए कतारबद्ध"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Terenkripsi · Diantrekan untuk relay Nostr"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Crittografato · In coda per il relay Nostr"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暗号化済み · Nostrリレーへの送信待機中"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "암호화됨 · Nostr 릴레이 전송 대기 중"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disulitkan · Beratur untuk geganti Nostr"
+          }
+        },
+        "ne" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "इन्क्रिप्ट · Nostr रिलेका लागि लामबद्ध"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Versleuteld · In wachtrij voor Nostr-relay"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Szyfrowane · W kolejce do przekaźnika Nostr"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Encriptado · Em fila para o relay Nostr"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Criptografado · Na fila para relay Nostr"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Зашифровано · В очереди на реле Nostr"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Krypterat · I kö för Nostr-relä"
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "குறியாக்கப்பட்டது · Nostr ரிலேக்காக வரிசையில்"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "เข้ารหัส · รอส่งผ่านรีเลย์ Nostr"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Şifreli · Nostr rölesi için sırada"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Зашифровано · У черзі для реле Nostr"
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "انکرپٹڈ · Nostr ریلے کے لیے قطار میں"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Đã mã hóa · Đang chờ relay Nostr"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已加密 · 等待 Nostr 中继发送"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已加密 · 等待 Nostr 中繼傳送"
           }
         }
       }

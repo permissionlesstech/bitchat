@@ -157,6 +157,50 @@ final class GroupStore: ObservableObject {
         return updated
     }
 
+    /// Records learned Nostr x-only public keys (64-hex) for roster members
+    /// without rotating the epoch. Existing keys are preserved unless
+    /// `overwriteExisting` is true (used when authoritative favorite records
+    /// supply a newer key). Returns true if any member changed.
+    @discardableResult
+    func updateMemberNostrPubkeys(
+        groupID: Data,
+        updates: [String: String],
+        overwriteExisting: Bool = false
+    ) -> Bool {
+        guard !updates.isEmpty,
+              let index = groups.firstIndex(where: { $0.groupID == groupID }) else { return false }
+        var updated = groups[index]
+        var changed = false
+        for memberIndex in updated.members.indices {
+            let fp = updated.members[memberIndex].fingerprint
+            guard let rawHex = updates[fp],
+                  let normalized = Self.validatedNostrPubkeyHex(rawHex) else { continue }
+            if updated.members[memberIndex].nostrPubkeyHex == nil || overwriteExisting {
+                if updated.members[memberIndex].nostrPubkeyHex != normalized {
+                    updated.members[memberIndex].nostrPubkeyHex = normalized
+                    changed = true
+                }
+            }
+        }
+        guard changed else { return false }
+        groups[index] = updated
+        persist()
+        return true
+    }
+
+    /// True when the user belongs to any multi-member group (so default Nostr
+    /// relays and the account gift-wrap subscription stay active for both
+    /// outbound and inbound hybrid group traffic).
+    var hasActiveMultiMemberGroup: Bool {
+        groups.contains { $0.members.count > 1 }
+    }
+
+    private static func validatedNostrPubkeyHex(_ raw: String) -> String? {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lower.count == 64, Data(hexString: lower)?.count == 32 else { return nil }
+        return lower
+    }
+
     /// Rotates the group key (creator-side removal/rotation): new random key,
     /// epoch + 1, and the given roster. Returns the updated group and new key.
     func rotateKey(groupID: Data, members: [GroupMember]) -> (group: BitchatGroup, key: Data)? {

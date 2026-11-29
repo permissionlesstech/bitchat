@@ -3032,6 +3032,12 @@ final class BLEService: NSObject {
         sendNoisePayload(NoisePayload(type: .groupKeyUpdate, data: statePayload).encode(), to: peerID)
     }
 
+    /// Sends a signed Nostr route binding payload over the Noise session once
+    /// mutual 1:1 DM consent exists, enabling seamless Nostr fallback.
+    func sendNostrRouteExchange(_ payload: Data, to peerID: PeerID) {
+        sendNoisePayload(NoisePayload(type: .nostrRouteExchange, data: payload).encode(), to: peerID)
+    }
+
     /// Broadcasts a sealed group message (MessageType 0x25) like a public
     /// message: fire-and-flood with gossip-sync backfill. The outer packet is
     /// intentionally unsigned — receivers authenticate the sender's Ed25519

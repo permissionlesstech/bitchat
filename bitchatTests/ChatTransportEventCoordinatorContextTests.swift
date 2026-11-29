@@ -186,6 +186,13 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
     func handleVoiceFramePayload(from peerID: PeerID, payload: Data, timestamp: Date) {
         voiceFramePayloads.append((peerID, payload, timestamp))
     }
+
+    // Nostr route exchange payloads
+    private(set) var nostrRouteExchangePayloads: [(peerID: PeerID, payload: Data)] = []
+
+    func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data) {
+        nostrRouteExchangePayloads.append((peerID, payload))
+    }
 }
 
 // MARK: - Helpers
@@ -464,11 +471,15 @@ struct ChatTransportEventCoordinatorContextTests {
             Issue.record("expected .read status")
         }
 
-        // Verification payloads are forwarded untouched.
+        // Verification and Nostr route exchange payloads are forwarded untouched.
         coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .verifyChallenge, payload: Data([0x01]), timestamp: Date())
         coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .verifyResponse, payload: Data([0x02]), timestamp: Date())
+        coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .nostrRouteExchange, payload: Data([0x03]), timestamp: Date())
         #expect(context.verifyChallengePayloads.count == 1)
         #expect(context.verifyResponsePayloads.count == 1)
+        #expect(context.nostrRouteExchangePayloads.count == 1)
+        #expect(context.nostrRouteExchangePayloads.first?.peerID == peerID)
+        #expect(context.nostrRouteExchangePayloads.first?.payload == Data([0x03]))
 
         // Blocked peers' private messages are dropped (no handling, no ack).
         context.blockedPeers = [peerID]

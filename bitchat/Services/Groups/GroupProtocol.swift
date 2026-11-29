@@ -486,6 +486,26 @@ struct GroupMessagePlaintext: Equatable {
     let senderNickname: String
     let timestampMs: UInt64
     let content: String
+    /// Optional 64-char lowercase hex x-only Nostr public key attached by the
+    /// sender inside the encrypted group envelope so BLE-formed groups learn
+    /// each member's Nostr route automatically.
+    let senderNostrPubkeyHex: String?
+
+    init(
+        messageID: String,
+        senderSigningKey: Data,
+        senderNickname: String,
+        timestampMs: UInt64,
+        content: String,
+        senderNostrPubkeyHex: String? = nil
+    ) {
+        self.messageID = messageID
+        self.senderSigningKey = senderSigningKey
+        self.senderNickname = senderNickname
+        self.timestampMs = timestampMs
+        self.content = content
+        self.senderNostrPubkeyHex = senderNostrPubkeyHex
+    }
 }
 
 // MARK: - Crypto
@@ -508,6 +528,8 @@ enum GroupCrypto {
         case timestamp = 0x04
         case content = 0x05
         case signature = 0x06
+        /// Optional 32-byte raw x-only Nostr public key (ignored by legacy clients).
+        case senderNostrPubkey = 0x07
     }
 
     /// Bytes the sender signs: domain | groupID | epoch | messageID | timestamp | content.
@@ -538,6 +560,7 @@ enum GroupCrypto {
         messageID: String,
         senderNickname: String,
         senderSigningKey: Data,
+        senderNostrPubkeyHex: String? = nil,
         timestampMs: UInt64,
         groupID: Data,
         epoch: UInt32,
@@ -562,6 +585,12 @@ enum GroupCrypto {
         try GroupTLV.put(InnerField.timestamp.rawValue, GroupTLV.timestampData(timestampMs), into: &inner)
         try GroupTLV.put(InnerField.content.rawValue, Data(content.utf8), into: &inner)
         try GroupTLV.put(InnerField.signature.rawValue, signature, into: &inner)
+        if let hex = senderNostrPubkeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           hex.count == 64,
+           let nostrKeyBytes = Data(hexString: hex),
+           nostrKeyBytes.count == 32 {
+            try GroupTLV.put(InnerField.senderNostrPubkey.rawValue, nostrKeyBytes, into: &inner)
+        }
 
         do {
             let symmetricKey = SymmetricKey(data: key)
@@ -609,6 +638,7 @@ enum GroupCrypto {
         var timestampMs: UInt64?
         var content: String?
         var signature: Data?
+        var senderNostrPubkeyHex: String?
         for (type, value) in fields {
             switch InnerField(rawValue: type) {
             case .messageID:
@@ -623,6 +653,8 @@ enum GroupCrypto {
                 content = String(data: value, encoding: .utf8)
             case .signature where value.count == 64:
                 signature = value
+            case .senderNostrPubkey where value.count == 32:
+                senderNostrPubkeyHex = value.hexEncodedString().lowercased()
             default:
                 break
             }
@@ -650,7 +682,8 @@ enum GroupCrypto {
             senderSigningKey: senderSigningKey,
             senderNickname: senderNickname,
             timestampMs: timestampMs,
-            content: content
+            content: content,
+            senderNostrPubkeyHex: senderNostrPubkeyHex
         )
     }
 }
