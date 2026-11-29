@@ -1480,4 +1480,66 @@ struct AppArchitectureTests {
             ) == .none
         )
     }
+
+    @Test("AppRuntime wires startup and observers through injected AppRuntimeDependencies")
+    @MainActor
+    func appRuntimeUsesInjectedDependenciesWithoutTouchingSingletons() {
+        let locationManager = makeArchitectureLocationManager()
+        let activationSubject = PassthroughSubject<Bool, Never>()
+        let nostrConnectedSubject = PassthroughSubject<Bool, Never>()
+        var prefetchCount = 0
+        var attachCount = 0
+        var configureVerificationCount = 0
+        var startNetworkCount = 0
+        var startPresenceCount = 0
+        var mediaMaintenanceCount = 0
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: { prefetchCount += 1 },
+            attachNotificationDelegate: { _ in attachCount += 1 },
+            configureVerification: { _ in configureVerificationCount += 1 },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: { startNetworkCount += 1 },
+            startGeohashPresence: { startPresenceCount += 1 },
+            activationAllowed: { false },
+            userTorEnabled: { false },
+            activationAllowedPublisher: { activationSubject.eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { nostrConnectedSubject.eraseToAnyPublisher() },
+            disconnectNostrRelays: {},
+            resetAllNostrConnections: {},
+            rebuildTorURLSession: {},
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            torIsReady: { false },
+            setTorAppForeground: { _ in },
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: {},
+            torAwaitReady: { _ in false },
+            endLocationLiveRefresh: {},
+            performMediaMaintenance: { mediaMaintenanceCount += 1 }
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+
+        #expect(prefetchCount == 1)
+        #expect(attachCount == 1)
+        #expect(startNetworkCount == 0)
+
+        runtime.start()
+        // Second call is idempotent: services start once.
+        runtime.start()
+
+        #expect(attachCount == 2)
+        #expect(configureVerificationCount == 1)
+        #expect(startNetworkCount == 1)
+        #expect(startPresenceCount == 1)
+        #expect(mediaMaintenanceCount == 1)
+    }
 }
