@@ -93,8 +93,8 @@ struct ContentComposerView: View {
                 .focused(isTextFieldFocused)
                 .autocorrectionDisabled(
                     Self.shouldDisableAutocorrection(
-                        for: messageText,
-                        isAutocompleting: conversationUIModel.showAutocomplete
+                        for: draftModel.messageText,
+                        isAutocompleting: autocompleteModel.isShowingAutocomplete(for: draftModel.id)
                     )
                 )
                 #if os(iOS)
