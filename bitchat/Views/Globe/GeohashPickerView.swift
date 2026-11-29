@@ -106,7 +106,7 @@ struct GeohashPickerView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         } trailing: {
-            SheetCloseButton(action: onCancel)
+            SheetCloseButton(style: .plain, action: onCancel)
                 .foregroundColor(palette.primary)
         }
     }

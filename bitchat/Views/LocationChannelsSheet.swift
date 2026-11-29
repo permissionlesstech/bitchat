@@ -123,58 +123,60 @@ struct LocationChannelsSheet: View {
 
     var body: some View {
         NavigationView {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    Text(Strings.title)
-                        .bitchatFont(size: 18)
-                    Spacer()
-                    closeButton
-                }
-                Text(Strings.description)
-                    .bitchatFont(size: 12)
-                    .foregroundColor(palette.secondary)
+            VStack(spacing: 0) {
+                ThemedSheetHeader(
+                    title: Strings.title,
+                    onClose: { isPresented = false }
+                )
 
-                // The description's tor claim is only true while tor is on;
-                // when it's off, say what that exposes right where the person
-                // is about to join a channel, not just in settings.
-                if !locationChannelsModel.userTorEnabled {
-                    Text(verbatim: Strings.torOffWarning)
-                        .bitchatFont(size: 11)
-                        .foregroundColor(palette.alertRed)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(Strings.description)
+                        .bitchatFont(size: 12)
+                        .foregroundColor(palette.secondary)
 
-                Group {
-                    switch locationChannelsModel.permissionState {
-                    case .notDetermined:
-                        Button(action: { locationChannelsModel.enableLocationChannels() }) {
-                            Text(Strings.requestPermissions)
-                                .bitchatFont(size: 12)
-                                .foregroundColor(palette.primary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(palette.primary.opacity(0.12))
-                                .cornerRadius(6)
-                        }
-                        .buttonStyle(.plain)
-                    case .denied, .restricted:
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(Strings.permissionDenied)
-                                .bitchatFont(size: 12)
-                                .foregroundColor(palette.secondary)
-                            Button(Strings.openSettings, action: SystemSettings.location.open)
-                            .buttonStyle(.plain)
-                        }
-                    case .authorized:
-                        EmptyView()
+                    // The description's tor claim is only true while tor is on;
+                    // when it's off, say what that exposes right where the person
+                    // is about to join a channel, not just in settings.
+                    if !locationChannelsModel.userTorEnabled {
+                        Text(verbatim: Strings.torOffWarning)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(palette.alertRed)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                }
 
-                channelList
-                Spacer()
+                    Group {
+                        switch locationChannelsModel.permissionState {
+                        case .notDetermined:
+                            Button(action: { locationChannelsModel.enableLocationChannels() }) {
+                                Text(Strings.requestPermissions)
+                                    .bitchatFont(size: 12)
+                                    .foregroundColor(palette.primary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .background(palette.primary.opacity(0.12))
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        case .denied, .restricted:
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(Strings.permissionDenied)
+                                    .bitchatFont(size: 12)
+                                    .foregroundColor(palette.secondary)
+                                Button(Strings.openSettings, action: SystemSettings.location.open)
+                                    .buttonStyle(.plain)
+                            }
+                        case .authorized:
+                            EmptyView()
+                        }
+                    }
+
+                    channelList
+                    Spacer()
+                }
+                .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+                .padding(.top, 4)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
             .themedSurface()
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -282,10 +284,6 @@ struct LocationChannelsSheet: View {
 
     private func presentShare(forGeohash geohash: String) {
         activeSharePayload = ChannelSharePayload(text: ChannelShare.payload(forGeohash: geohash))
-    }
-
-    private var closeButton: some View {
-        SheetCloseButton { isPresented = false }
     }
 
     /// Participant counts mean "active in the last five minutes": they change
