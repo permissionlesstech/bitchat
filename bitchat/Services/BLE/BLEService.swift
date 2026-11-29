@@ -782,6 +782,9 @@ final class BLEService: NSObject {
             pendingDirectedRelays.removeAll()
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
+            // Bundles deferred before the wipe name pre-panic peers. A later
+            // Noise authentication must not ingest them into the fresh store.
+            pendingPrekeyBundles.removeAll()
             recentTrafficTracker.removeAll()
             scheduledRelays.cancelAll()
             // Proofs and revalidation epochs die with the identity; the
@@ -911,7 +914,7 @@ final class BLEService: NSObject {
     }
 
     private func markSelfBroadcastProcessed(_ packet: BitchatPacket) {
-        messageDeduplicator.markProcessed(BLESelfBroadcastTracker.dedupID(for: packet))
+        messageDeduplicator.markProcessed(BLEIngressLinkRegistry.messageID(for: packet))
     }
     
     // MARK: - Transport Protocol Conformance
@@ -1411,7 +1414,12 @@ final class BLEService: NSObject {
         )
         guard expiration.expired else { return }
         let policy = privateMediaSendPolicy(to: peerID)
-        if !expiration.deferredOutbound {
+        // The drain encrypts under the current session and never re-queues.
+        // With the handshake still in flight past this deadline, every
+        // encryption would fail and each parked ack, receipt or payload would
+        // be dropped; leave them for the handshake-completion drain instead.
+        if !expiration.deferredOutbound,
+           noiseService.hasEstablishedSession(with: peerID) {
             sendPendingNoisePayloadsAfterHandshake(for: peerID)
         }
         completePrivateMediaPolicyResolution(expiration.completions, with: policy)
@@ -1810,7 +1818,7 @@ final class BLEService: NSObject {
                 }
                 let queued = onEngine {
                     self.privateMediaTransferAdmissions.withActive(transferId) {
-                        self.pendingNoiseSessionQueues.appendTypedPayload(
+                        self.enqueuePendingTypedPayload(
                             typedPayload,
                             transferId: transferId,
                             for: targetID
@@ -2032,7 +2040,9 @@ final class BLEService: NSObject {
         _ packet: BitchatPacket,
         transferId: String? = nil,
         requiresPrivateMediaAdmission: Bool = false,
-        precomputedMessageID: String? = nil
+        precomputedMessageID: String? = nil,
+        extraExcludedPeerID: PeerID? = nil,
+        spoolEnqueuedAt: Date? = nil
     ) {
         guard !isPanicSuspended else {
             if requiresPrivateMediaAdmission, let transferId {
@@ -2056,6 +2066,9 @@ final class BLEService: NSObject {
         } else {
             packetToSend = packet
         }
+        let originatedFirstHop: PeerID? = (packetToSend.senderID == myPeerIDData)
+            ? packetToSend.route?.first.flatMap(routingPeer(from:))
+            : nil
 
         // Encode once using a small per-type padding policy, then delegate by type
         let padForBLE = BLEOutboundPacketPolicy.padsBLEFrame(for: packetToSend.type)
@@ -2129,7 +2142,7 @@ final class BLEService: NSObject {
                 packetToSend,
                 pad: padForBLE,
                 maxChunk: nil,
-                directedOnlyPeer: nil,
+                directedOnlyPeer: originatedFirstHop,
                 transferId: transferId,
                 requiresPrivateMediaAdmission: requiresPrivateMediaAdmission
             )
@@ -2145,7 +2158,7 @@ final class BLEService: NSObject {
                 packetToSend,
                 pad: padForBLE,
                 maxChunk: nil,
-                directedOnlyPeer: recipientPeerID,
+                directedOnlyPeer: originatedFirstHop ?? recipientPeerID,
                 transferId: transferId,
                 requiresPrivateMediaAdmission: requiresPrivateMediaAdmission
             )
@@ -2166,33 +2179,58 @@ final class BLEService: NSObject {
             return
         }
         if packetToSend.type == MessageType.noiseEncrypted.rawValue {
-            sendEncrypted(packetToSend, data: data, pad: padForBLE, precomputedMessageID: precomputedMessageID)
+            sendEncrypted(
+                packetToSend,
+                data: data,
+                pad: padForBLE,
+                originatedFirstHop: originatedFirstHop,
+                precomputedMessageID: precomputedMessageID,
+                extraExcludedPeerID: extraExcludedPeerID,
+                spoolEnqueuedAt: spoolEnqueuedAt
+            )
             return
         }
-        sendGenericBroadcast(packetToSend, data: data, pad: padForBLE, precomputedMessageID: precomputedMessageID)
+        sendGenericBroadcast(
+            packetToSend,
+            data: data,
+            pad: padForBLE,
+            directedOnlyPeer: originatedFirstHop,
+            precomputedMessageID: precomputedMessageID,
+            extraExcludedPeerID: extraExcludedPeerID,
+            spoolEnqueuedAt: spoolEnqueuedAt
+        )
     }
 
-    private func sendEncrypted(_ packet: BitchatPacket, data: Data, pad: Bool, precomputedMessageID: String? = nil) {
+    private func sendEncrypted(
+        _ packet: BitchatPacket,
+        data: Data,
+        pad: Bool,
+        originatedFirstHop: PeerID? = nil,
+        precomputedMessageID: String? = nil,
+        extraExcludedPeerID: PeerID? = nil,
+        spoolEnqueuedAt: Date? = nil
+    ) {
         guard let recipientPeerID = PeerID(hexData: packet.recipientID) else { return }
+        let linkTargetPeerID = originatedFirstHop ?? recipientPeerID
         var sentEncrypted = false
 
         let outboundPriority = BLEOutboundPacketPolicy.priority(for: packet, data: data)
 
         // Per-link limits for the specific peer (single bleQueue.sync hop)
-        let directLinks = snapshotDirectLinks(for: recipientPeerID)
+        let directLinks = snapshotDirectLinks(for: linkTargetPeerID)
         let directPeripheralState = directLinks.peripheralState
         let recipientCentral = directLinks.central
 
         if let peripheralMaxLen = directPeripheralState?.peripheral.maximumWriteValueLength(for: .withoutResponse),
            data.count > peripheralMaxLen {
             let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: peripheralMaxLen)
-            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: recipientPeerID)
+            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
             return
         }
         if let centralMaxLen = recipientCentral?.maximumUpdateValueLength,
            data.count > centralMaxLen {
             let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: centralMaxLen)
-            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: recipientPeerID)
+            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
             return
         }
 
@@ -2226,19 +2264,31 @@ final class BLEService: NSObject {
                 packet: packet,
                 data: data,
                 pad: pad,
-                directedOnlyPeer: recipientPeerID,
-                precomputedMessageID: precomputedMessageID
+                directedOnlyPeer: linkTargetPeerID,
+                precomputedMessageID: precomputedMessageID,
+                extraExcludedPeerID: extraExcludedPeerID,
+                spoolEnqueuedAt: spoolEnqueuedAt
             )
         }
     }
 
-    private func sendGenericBroadcast(_ packet: BitchatPacket, data: Data, pad: Bool, precomputedMessageID: String? = nil) {
+    private func sendGenericBroadcast(
+        _ packet: BitchatPacket,
+        data: Data,
+        pad: Bool,
+        directedOnlyPeer: PeerID? = nil,
+        precomputedMessageID: String? = nil,
+        extraExcludedPeerID: PeerID? = nil,
+        spoolEnqueuedAt: Date? = nil
+    ) {
         sendOnAllLinks(
             packet: packet,
             data: data,
             pad: pad,
-            directedOnlyPeer: nil,
-            precomputedMessageID: precomputedMessageID
+            directedOnlyPeer: directedOnlyPeer,
+            precomputedMessageID: precomputedMessageID,
+            extraExcludedPeerID: extraExcludedPeerID,
+            spoolEnqueuedAt: spoolEnqueuedAt
         )
     }
 
@@ -2367,7 +2417,9 @@ final class BLEService: NSObject {
         directedOnlyPeer: PeerID?,
         requireDirectPeerLink: Bool = false,
         requireNoiseAuthenticatedPeerLink: Bool = false,
-        precomputedMessageID: String? = nil
+        precomputedMessageID: String? = nil,
+        extraExcludedPeerID: PeerID? = nil,
+        spoolEnqueuedAt: Date? = nil
     ) -> Bool {
         guard !isPanicSuspended else { return false }
 
@@ -2395,21 +2447,41 @@ final class BLEService: NSObject {
                        selectedLinks: emptySelection,
                        packetType: packet.type
                    ) {
-                    spoolDirectedPacket(packet, recipientPeerID: only, precomputedMessageID: precomputedMessageID)
+                    spoolDirectedPacket(
+                        packet,
+                        recipientPeerID: only,
+                        precomputedMessageID: precomputedMessageID,
+                        enqueuedAt: spoolEnqueuedAt ?? Date(),
+                        ingressPeerID: extraExcludedPeerID
+                    )
                 }
             }
             return false
         }
 
         let ingressRecord: BLEIngressLinkRecord?
+        let allIngressLinks: Set<BLEIngressLinkID>
+        let allIngressPeers: Set<PeerID>
         if ingressLinks.isEmpty {
             ingressRecord = nil
+            allIngressLinks = []
+            allIngressPeers = []
         } else if let precomputedMessageID {
             ingressRecord = ingressLinks.record(forMessageID: precomputedMessageID)
+            allIngressLinks = ingressLinks.allLinks(forMessageID: precomputedMessageID)
+            allIngressPeers = ingressLinks.allPeerIDs(forMessageID: precomputedMessageID)
         } else {
             ingressRecord = ingressLinks.record(for: packet)
+            allIngressLinks = ingressLinks.allLinks(for: packet)
+            allIngressPeers = ingressLinks.allPeerIDs(for: packet)
         }
-        var excludedPeerLinks = links(to: ingressRecord?.peerID)
+        var excludedPeerLinks = allIngressLinks
+        for ingressPeer in allIngressPeers {
+            excludedPeerLinks.formUnion(links(to: ingressPeer))
+        }
+        if let extraExcludedPeerID {
+            excludedPeerLinks.formUnion(links(to: extraExcludedPeerID))
+        }
         if requireNoiseAuthenticatedPeerLink {
             guard let directedOnlyPeer else { return false }
             let boundLinks = links(to: directedOnlyPeer)
@@ -2460,7 +2532,13 @@ final class BLEService: NSObject {
         // If directed and we currently have no links to forward on, spool for a short window
         if let only = plan.directedPeerHint,
            plan.shouldSpoolDirectedPacket {
-            spoolDirectedPacket(packet, recipientPeerID: only, precomputedMessageID: precomputedMessageID)
+            spoolDirectedPacket(
+                packet,
+                recipientPeerID: only,
+                precomputedMessageID: precomputedMessageID,
+                enqueuedAt: spoolEnqueuedAt ?? Date(),
+                ingressPeerID: extraExcludedPeerID ?? ingressRecord?.peerID
+            )
         }
 
         var acceptedByPhysicalLink = false
@@ -2533,14 +2611,21 @@ final class BLEService: NSObject {
     }
 
     // MARK: - Directed store-and-forward
-    private func spoolDirectedPacket(_ packet: BitchatPacket, recipientPeerID: PeerID, precomputedMessageID: String? = nil) {
+    private func spoolDirectedPacket(
+        _ packet: BitchatPacket,
+        recipientPeerID: PeerID,
+        precomputedMessageID: String? = nil,
+        enqueuedAt: Date = Date(),
+        ingressPeerID: PeerID? = nil
+    ) {
         let msgID = precomputedMessageID ?? BLEOutboundPacketPolicy.messageID(for: packet)
         onEngine {
             if self.pendingDirectedRelays.enqueue(
                 packet: packet,
                 recipient: recipientPeerID,
                 messageID: msgID,
-                enqueuedAt: Date()
+                enqueuedAt: enqueuedAt,
+                ingressPeerID: ingressPeerID
             ) {
                 SecureLogger.debug("🧳 Spooling directed packet for \(recipientPeerID) mid=\(msgID.prefix(8))…", category: .session)
             }
@@ -2551,7 +2636,8 @@ final class BLEService: NSObject {
         guard !isPanicSuspended else { return }
         // Runs from bleQueue maintenance: hop to the engine asynchronously
         // (bleQueue must never sync-wait on the engine). Move items out and
-        // attempt broadcast; if still no links, they'll be re-spooled.
+        // attempt broadcast; if still no links, they'll be re-spooled with
+        // their original timestamp and ingress peer preserved.
         messageQueue.async { [weak self] in
             guard let self, !self.isPanicSuspended else { return }
             let toSend = self.pendingDirectedRelays.drainUnexpired(
@@ -2559,7 +2645,11 @@ final class BLEService: NSObject {
                 window: TransportConfig.bleDirectedSpoolWindowSeconds
             )
             for entry in toSend {
-                self.broadcastPacket(entry.packet)
+                self.broadcastPacket(
+                    entry.packet,
+                    extraExcludedPeerID: entry.ingressPeerID,
+                    spoolEnqueuedAt: entry.enqueuedAt
+                )
             }
         }
     }
@@ -2766,13 +2856,24 @@ final class BLEService: NSObject {
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
         SecureLogger.debug("🔔 sendFavoriteNotification peer=\(peerID.id.prefix(8))… isFavorite=\(isFavorite)", category: .session)
         
-        // Include Nostr public key in the notification
+        // Include a cryptographically bound Nostr identity bundle on [FAVORITED]
+        // so the mesh peer can verify our npub belongs to our Noise static key
+        // (backwards-compatible with 1.x parsers reading parts[1]).
         var content = isFavorite ? "[FAVORITED]" : "[UNFAVORITED]"
         var includesNostrIdentity = false
         
-        // Add our Nostr public key if available
         if let myNostrIdentity = try? idBridge.getCurrentNostrIdentity() {
-            content += ":" + myNostrIdentity.npub
+            if isFavorite,
+               let signedInvite = FriendInvite.makeSigned(
+                   nickname: myNickname,
+                   noisePublicKey: noiseStaticPublicKeyData(),
+                   signingPublicKey: noiseSigningPublicKeyData(),
+                   nostrIdentity: myNostrIdentity
+               ) {
+                content = signedInvite.favoriteAcceptancePayload()
+            } else {
+                content += ":" + myNostrIdentity.npub
+            }
             includesNostrIdentity = true
             SecureLogger.debug("📝 Favorite notification includes Nostr npub=\(myNostrIdentity.npub.prefix(16))…", category: .session)
         }
@@ -4013,6 +4114,9 @@ extension BLEService {
                     requireNoiseAuthenticatedPeerLink: request.requireNoiseAuthenticatedPeerLink
                 )
             }
+            if let route = request.packet.route, !route.isEmpty, let nextHop = request.directedPeer {
+                return self.sendPacketDirected(fragmentPacket, to: nextHop)
+            }
             self.broadcastPacket(fragmentPacket)
             return true
         }
@@ -4114,12 +4218,12 @@ extension BLEService {
         }
     }
     
-    private func handleFragment(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
+    private func handleFragment(_ packet: BitchatPacket, from peerID: PeerID, receivedFrom: PeerID? = nil) -> Bool {
         if DispatchQueue.getSpecific(key: messageQueueKey) != nil {
-            return fragmentHandler.handle(packet, from: peerID)
+            return fragmentHandler.handle(packet, from: peerID, receivedFrom: receivedFrom)
         } else {
             return onEngine {
-                fragmentHandler.handle(packet, from: peerID)
+                fragmentHandler.handle(packet, from: peerID, receivedFrom: receivedFrom)
             }
         }
     }
@@ -4302,6 +4406,7 @@ extension BLEService {
         }
 
         let messageID = BLEIngressLinkRegistry.messageID(for: packet)
+        let priorIngressPeers = ingressLinks.allPeerIDs(forMessageID: messageID)
         guard recordIngressIfNew(messageID: messageID, link: link, peerID: context.receivedFromPeerID) else {
             // A duplicate copy of an already signature-verified direct announce
             // arriving on a second unbound link (e.g. dual links to one phone)
@@ -4312,6 +4417,18 @@ extension BLEService {
                linkBindings.boundPeer(for: link) == nil,
                verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) == claimedSenderID {
                 bindUnboundLinkAfterVerifiedDirectAnnounce(link, to: claimedSenderID)
+            }
+            // Broadcast duplicate suppression: if a distinct neighbor already
+            // relayed this broadcast while our own relay is waiting in its
+            // jitter window, cancel our scheduled relay in dense graphs.
+            // Fragments, live voice frames (not gossip-synced), and directed
+            // packets are excluded.
+            if packet.type != MessageType.fragment.rawValue,
+               packet.type != MessageType.voiceFrame.rawValue,
+               BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
+               !priorIngressPeers.contains(context.receivedFromPeerID),
+               BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount) {
+                scheduledRelays.cancel(messageID: messageID)
             }
             return
         }
@@ -4389,7 +4506,11 @@ extension BLEService {
             SecureLogger.debug("📦 Handling packet type \(packet.type) from \(senderID.id.prefix(8))…, messageID: \(messageID.prefix(24))…", category: .session)
         }
         
-        if dropDuplicatePacketIfNeeded(context: context, messageID: messageID) { return }
+        if dropDuplicatePacketIfNeeded(
+            context: context,
+            messageID: messageID,
+            isBroadcast: BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
+        ) { return }
         
         // Update peer info without verbose logging - update the peer we received from, not the original sender
         updatePeerLastSeen(peerID)
@@ -4444,7 +4565,7 @@ extension BLEService {
             handleNoiseEncrypted(packet, from: senderID)
             
         case .fragment:
-            guard handleFragment(packet, from: senderID) else { return }
+            guard handleFragment(packet, from: senderID, receivedFrom: peerID) else { return }
             
         case .fileTransfer:
             // Broadcast files that fail sender authentication must not spread
@@ -4500,7 +4621,11 @@ extension BLEService {
         scheduleRelayIfNeeded(packet, senderID: senderID, messageID: messageID)
     }
 
-    private func dropDuplicatePacketIfNeeded(context: BLEReceivedPacketContext, messageID: String) -> Bool {
+    private func dropDuplicatePacketIfNeeded(
+        context: BLEReceivedPacketContext,
+        messageID: String,
+        isBroadcast: Bool
+    ) -> Bool {
         guard context.shouldDeduplicate, messageDeduplicator.isDuplicate(messageID) else {
             return false
         }
@@ -4510,7 +4635,8 @@ extension BLEService {
         }
 
         let connectedCount = peerRegistry.connectedCount
-        if BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: connectedCount) {
+        if isBroadcast,
+           BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: connectedCount) {
             scheduledRelays.cancel(messageID: messageID)
         }
 
@@ -4546,6 +4672,14 @@ extension BLEService {
         guard let result = announceHandler.handle(packet, from: peerID),
               result.isVerified else {
             return false
+        }
+
+        // Peers advertising PeerCapabilities (TLV 0x05) necessarily speak v2
+        // BinaryProtocol (capabilities shipped after v2 framing). Recording v2
+        // here lets source routing activate on verified announces without
+        // switching announce packets to v2 (which v1-only clients would drop).
+        if result.announcement.capabilities != nil {
+            meshTopology.recordObservedVersion(2, for: result.peerID.routingData)
         }
 
         // A verified direct announce proves the sender owns the link it came
@@ -5386,7 +5520,7 @@ extension BLEService {
                     // exact payload back until authenticated 0x21 state
                     // arrives; that handler calls this drain again.
                     onEngine {
-                        pendingNoiseSessionQueues.appendTypedPayload(
+                        enqueuePendingTypedPayload(
                             pending.payload,
                             transferId: pending.transferId,
                             for: peerID
