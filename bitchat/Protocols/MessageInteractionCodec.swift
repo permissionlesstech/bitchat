@@ -46,21 +46,144 @@ enum MessageInteractionCodec {
     static let maxSnippetLength = 80
     static let reactionTargetPrefixLength = 8
 
+    // MARK: - Message Previews
+
+    /// Formats a raw wire/storage message into clean, single-line human-readable
+    /// preview text suitable for inbox rows, banners, notifications, and snippets.
+    ///
+    /// - Media markers (`[voice] <uuid>`, `[image] <uuid>`, `[file] <name>`) become
+    ///   localized labels (`"Voice message"`, `"Photo"`, `"File"`).
+    /// - Quoted replies (`> @sender: snippet\nbody`) are unwrapped to their body.
+    /// - Reaction control payloads (`[react:<id8>:<emoji>]`) become `"<sender> reacted <emoji>"`
+    ///   when a non-system `sender` is supplied, or `"Reacted <emoji>"` otherwise.
+    static func formattedPreview(for content: String, sender: String? = nil) -> String {
+        let cleanSender: String? = {
+            guard let raw = sender?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  raw != "system" else {
+                return nil
+            }
+            return raw
+        }()
+
+        if let reaction = parseReaction(from: content) {
+            if let cleanSender {
+                return String(
+                    format: String(
+                        localized: "message.preview.reacted_with_sender",
+                        defaultValue: "%@ reacted %@",
+                        comment: "Chat preview when a group member reacted to a message"
+                    ),
+                    locale: .current,
+                    cleanSender,
+                    reaction.emoji
+                )
+            }
+            return String(
+                format: String(
+                    localized: "message.preview.reacted",
+                    defaultValue: "Reacted %@",
+                    comment: "Chat preview when someone reacted to a message"
+                ),
+                locale: .current,
+                reaction.emoji
+            )
+        }
+
+        let body = parseReply(from: content)?.body ?? content
+        let formattedBody: String
+        if body.hasPrefix(MimeType.Category.audio.messagePrefix) {
+            formattedBody = String(
+                localized: "chats.nearby_banner.voice_preview",
+                defaultValue: "Voice message",
+                comment: "Preview text for a voice message"
+            )
+        } else if body.hasPrefix(MimeType.Category.image.messagePrefix) {
+            formattedBody = String(
+                localized: "chats.nearby_banner.photo_preview",
+                defaultValue: "Photo",
+                comment: "Preview text for a photo message"
+            )
+        } else if body.hasPrefix(MimeType.Category.file.messagePrefix) {
+            formattedBody = String(
+                localized: "message.preview.file",
+                defaultValue: "File",
+                comment: "Preview text for a file attachment message"
+            )
+        } else {
+            formattedBody = body
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if let cleanSender {
+            return "\(cleanSender): \(formattedBody)"
+        }
+        return formattedBody
+    }
+
+    /// Returns the latest message suitable for a conversation list preview.
+    /// Reaction control messages that toggled off (an even number of occurrences
+    /// for the same actor, target, and emoji) are skipped so removing a reaction
+    /// falls back to the previous message rather than advertising the removed one.
+    static func latestPreviewMessage(
+        in messages: [BitchatMessage],
+        isCurrentUser: ((BitchatMessage) -> Bool)? = nil
+    ) -> BitchatMessage? {
+        guard let last = messages.last else { return nil }
+        if parseReaction(from: last.content) == nil {
+            return last
+        }
+
+        struct ReactionKey: Hashable {
+            let actor: String
+            let targetShortID: String
+            let emoji: String
+        }
+
+        func actorKey(for message: BitchatMessage) -> String {
+            if let isCurrentUser, isCurrentUser(message) {
+                return "__me__"
+            }
+            return message.senderPeerID?.id ?? "name:\(message.sender)"
+        }
+
+        var counts: [ReactionKey: Int] = [:]
+        for message in messages where message.sender != "system" {
+            guard let parsed = parseReaction(from: message.content) else { continue }
+            let key = ReactionKey(
+                actor: actorKey(for: message),
+                targetShortID: parsed.targetShortID,
+                emoji: parsed.emoji
+            )
+            counts[key, default: 0] += 1
+        }
+
+        for message in messages.reversed() {
+            if let parsed = parseReaction(from: message.content) {
+                guard message.sender != "system" else { continue }
+                let key = ReactionKey(
+                    actor: actorKey(for: message),
+                    targetShortID: parsed.targetShortID,
+                    emoji: parsed.emoji
+                )
+                if (counts[key] ?? 0) % 2 == 1 {
+                    return message
+                }
+                continue
+            }
+            return message
+        }
+        return nil
+    }
+
     // MARK: - Quoted Replies
 
     /// Condenses a message into a single-line bounded preview suitable for reply quotes.
     static func makeSnippet(from content: String) -> String {
-        let stripped: String
-        if let parsed = parseReply(from: content) {
-            stripped = parsed.body
-        } else {
-            stripped = content
-        }
-        let collapsed = stripped
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let collapsed = formattedPreview(for: content)
         if collapsed.count <= maxSnippetLength {
             return collapsed
         }
@@ -243,7 +366,7 @@ enum MessageInteractionCodec {
                   parseReaction(from: message.content) == nil else {
                 return nil
             }
-            let searchableBody = parseReply(from: message.content)?.body ?? message.content
+            let searchableBody = formattedPreview(for: message.content)
             if searchableBody.localizedCaseInsensitiveContains(trimmed)
                 || message.sender.localizedCaseInsensitiveContains(trimmed) {
                 return message.id

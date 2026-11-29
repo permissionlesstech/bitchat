@@ -925,4 +925,109 @@ final class InboxPinnedChatsTests: XCTestCase {
         XCTAssertEqual(parsed?.quotedSnippet, "Original body: with colon")
         XCTAssertEqual(parsed?.body, "Got it!")
     }
+
+    func test_formattedPreviewCleansMediaRepliesAndReactions() {
+        XCTAssertEqual(
+            MessageInteractionCodec.formattedPreview(for: "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a"),
+            "Voice message"
+        )
+        XCTAssertEqual(
+            MessageInteractionCodec.formattedPreview(for: "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a", sender: "jack"),
+            "jack: Voice message"
+        )
+        XCTAssertEqual(
+            MessageInteractionCodec.formattedPreview(for: "[image] 12345678-ABCD.jpg"),
+            "Photo"
+        )
+        XCTAssertEqual(
+            MessageInteractionCodec.formattedPreview(for: "[image] 12345678-ABCD.jpg", sender: "jack"),
+            "jack: Photo"
+        )
+        XCTAssertEqual(
+            MessageInteractionCodec.formattedPreview(for: "[file] document.pdf"),
+            "File"
+        )
+        XCTAssertEqual(
+            MessageInteractionCodec.formattedPreview(for: "[react:7831339C:❤️]"),
+            "Reacted ❤️"
+        )
+        XCTAssertEqual(
+            MessageInteractionCodec.formattedPreview(for: "[react:7831339C:❤️]", sender: "jack"),
+            "jack reacted ❤️"
+        )
+        XCTAssertEqual(
+            MessageInteractionCodec.formattedPreview(for: "> @alice: hi\nOn my way", sender: "jack"),
+            "jack: On my way"
+        )
+        XCTAssertEqual(
+            MessageInteractionCodec.formattedPreview(for: "Alice joined", sender: "system"),
+            "Alice joined"
+        )
+
+        // Reply targets for media messages quote clean labels rather than raw filenames.
+        let voiceTarget = MessageReplyTarget(
+            messageID: "v1",
+            sender: "Lulose",
+            content: "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a"
+        )
+        XCTAssertEqual(voiceTarget.snippet, "Voice message")
+    }
+
+    func test_latestPreviewMessageSkipsToggledOffReactions() {
+        let alice = PeerID(str: "1111111111111111")
+        let bob = PeerID(str: "2222222222222222")
+        let msg = BitchatMessage(
+            id: "7831339C-1111-2222",
+            sender: "alice",
+            content: "See you soon",
+            timestamp: Date(timeIntervalSince1970: 100),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: alice
+        )
+        let reactAdd = BitchatMessage(
+            id: "r1",
+            sender: "bob",
+            content: "[react:7831339C:❤️]",
+            timestamp: Date(timeIntervalSince1970: 101),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: bob
+        )
+        let reactRemove = BitchatMessage(
+            id: "r2",
+            sender: "bob",
+            content: "[react:7831339C:❤️]",
+            timestamp: Date(timeIntervalSince1970: 102),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: bob
+        )
+        let reactReadd = BitchatMessage(
+            id: "r3",
+            sender: "bob",
+            content: "[react:7831339C:❤️]",
+            timestamp: Date(timeIntervalSince1970: 103),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: bob
+        )
+
+        XCTAssertEqual(MessageInteractionCodec.latestPreviewMessage(in: [msg, reactAdd])?.id, "r1")
+        XCTAssertEqual(MessageInteractionCodec.latestPreviewMessage(in: [msg, reactAdd, reactRemove])?.id, msg.id)
+        XCTAssertEqual(MessageInteractionCodec.latestPreviewMessage(in: [msg, reactAdd, reactRemove, reactReadd])?.id, "r3")
+    }
+
+    func test_inChatSearchMatchesFriendlyMediaLabelsInsteadOfUUIDs() {
+        let voice = BitchatMessage(
+            id: "v1",
+            sender: "Lulose",
+            content: "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true
+        )
+        XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: [voice], query: "0D84B302"), [])
+        XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: [voice], query: "voice"), ["v1"])
+    }
 }
