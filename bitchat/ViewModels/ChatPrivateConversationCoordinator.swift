@@ -10,9 +10,8 @@ final class ChatPrivateConversationCoordinator {
     // relay-level event-ID dedup can't catch them; track inbound GeoDM
     // message IDs so each copy past the first costs one (already-deduped)
     // ack check and nothing else.
-    private var seenInboundGeoDMIDs: Set<String> = []
-    private var seenInboundGeoDMOrder: [String] = []
     private static let seenInboundGeoDMCap = 512
+    private var seenInboundGeoDMIDs = BoundedCache<String, Void>(capacity: seenInboundGeoDMCap)
 
     private struct PendingGeoDM {
         let messageID: String
@@ -47,18 +46,11 @@ final class ChatPrivateConversationCoordinator {
         inFlightGeoDMIDs.removeAll()
         sentNostrRouteExchanges.removeAll()
         seenInboundGeoDMIDs.removeAll()
-        seenInboundGeoDMOrder.removeAll()
     }
 
     /// Returns `false` if this GeoDM message ID was already handled.
     private func markInboundGeoDMSeen(_ messageId: String) -> Bool {
-        guard !seenInboundGeoDMIDs.contains(messageId) else { return false }
-        seenInboundGeoDMIDs.insert(messageId)
-        seenInboundGeoDMOrder.append(messageId)
-        if seenInboundGeoDMOrder.count > Self.seenInboundGeoDMCap {
-            seenInboundGeoDMIDs.remove(seenInboundGeoDMOrder.removeFirst())
-        }
-        return true
+        seenInboundGeoDMIDs.set(messageId, value: (), refreshOrder: false)
     }
 
     /// Account DMs can arrive under the authenticated peer's full Noise key

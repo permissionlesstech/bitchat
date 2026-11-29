@@ -65,8 +65,9 @@ extension ChatViewModel: GeoPresenceContext {
 /// per-geohash notification cooldown for sampled activity.
 final class GeoPresenceTracker {
     private weak var context: (any GeoPresenceContext)?
-    private var recentGeoSamplingEventIDs = Set<String>()
-    private var recentGeoSamplingEventIDOrder: [String] = []
+    private var recentGeoSamplingEventIDs = BoundedCache<String, Void>(
+        capacity: max(1, TransportConfig.geoSamplingEventLRUCap)
+    )
 
     init(context: any GeoPresenceContext) {
         self.context = context
@@ -204,28 +205,14 @@ final class GeoPresenceTracker {
         }
     }
 
-    /// First-seen check for sampled geohash events with LRU eviction so the
-    /// dedup set stays bounded across long sampling sessions.
+    /// First-seen check for sampled geohash events with bounded FIFO eviction so
+    /// the dedup set stays bounded across long sampling sessions.
     func shouldProcessGeoSamplingEvent(_ eventID: String) -> Bool {
         guard !eventID.isEmpty else { return true }
-        guard recentGeoSamplingEventIDs.insert(eventID).inserted else {
-            return false
-        }
-        recentGeoSamplingEventIDOrder.append(eventID)
-
-        let cap = TransportConfig.geoSamplingEventLRUCap
-        if recentGeoSamplingEventIDOrder.count > cap {
-            let removeCount = recentGeoSamplingEventIDOrder.count - cap
-            for staleID in recentGeoSamplingEventIDOrder.prefix(removeCount) {
-                recentGeoSamplingEventIDs.remove(staleID)
-            }
-            recentGeoSamplingEventIDOrder.removeFirst(removeCount)
-        }
-        return true
+        return recentGeoSamplingEventIDs.set(eventID, value: (), refreshOrder: false)
     }
 
     func clearGeoSamplingEventDedup() {
         recentGeoSamplingEventIDs.removeAll()
-        recentGeoSamplingEventIDOrder.removeAll()
     }
 }

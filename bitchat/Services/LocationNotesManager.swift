@@ -234,12 +234,10 @@ final class LocationNotesManager: ObservableObject {
     private var reactionMetaByEventID: [String: (targetID: String, emoji: String, actorPubkey: String)] = [:]
     /// Event IDs retracted by verified NIP-09 kind-5 deletions or local deletes
     /// (prevents out-of-order replay or refresh resurrection).
-    private var deletedEventIDs = Set<String>()
-    private var deletedEventOrder: [String] = []
+    private var deletedEventIDs = BoundedCache<String, Void>(capacity: maxTrackedDeletions)
     /// NIP-09 kind-5 deletions that arrived before their target kind-1/kind-7
     /// event (normal for descending `created_at` relay backfill): targetID -> deleter pubkeys.
-    private var pendingDeletionsByTargetID: [String: Set<String>] = [:]
-    private var pendingDeletionOrder: [String] = []
+    private var pendingDeletionsByTargetID = BoundedCache<String, Set<String>>(capacity: maxTrackedDeletions)
 
     private var directoryUpdateCancellable: AnyCancellable?
     private var networkAvailableCancellable: AnyCancellable?
@@ -250,7 +248,7 @@ final class LocationNotesManager: ObservableObject {
     private let maxNotesInMemory = 500 // Defensive cap (relay limit is 200)
     private let maxRepliesPerThread = 200
     private let maxTrackedReactionEvents = 2_000
-    private let maxTrackedDeletions = 2_000
+    private static let maxTrackedDeletions = 2_000
 
     /// Short 4-char hex suffix of our unlinkable per-place pubkey, for composer attribution.
     var ownIdentitySuffix: String? {
@@ -476,8 +474,8 @@ final class LocationNotesManager: ObservableObject {
         let normalizedID = event.id.lowercased()
         let authorPubkey = event.pubkey.lowercased()
         guard !noteIDs.contains(normalizedID), !deletedEventIDs.contains(normalizedID) else { return nil }
-        if pendingDeletionsByTargetID[normalizedID]?.contains(authorPubkey) == true {
-            pendingDeletionsByTargetID.removeValue(forKey: normalizedID)
+        if pendingDeletionsByTargetID.value(for: normalizedID)?.contains(authorPubkey) == true {
+            pendingDeletionsByTargetID.remove(normalizedID)
             recordDeletedEventID(normalizedID)
             return nil
         }
@@ -573,8 +571,8 @@ final class LocationNotesManager: ObservableObject {
               !deletedEventIDs.contains(normalizedEventID) else {
             return nil
         }
-        if pendingDeletionsByTargetID[normalizedEventID]?.contains(authorPubkey) == true {
-            pendingDeletionsByTargetID.removeValue(forKey: normalizedEventID)
+        if pendingDeletionsByTargetID.value(for: normalizedEventID)?.contains(authorPubkey) == true {
+            pendingDeletionsByTargetID.remove(normalizedEventID)
             recordDeletedEventID(normalizedEventID)
             return nil
         }
@@ -814,34 +812,14 @@ final class LocationNotesManager: ObservableObject {
     }
 
     private func recordDeletedEventID(_ id: String) {
-        if deletedEventIDs.insert(id).inserted {
-            deletedEventOrder.append(id)
-            if deletedEventOrder.count > maxTrackedDeletions {
-                let overflow = deletedEventOrder.count - maxTrackedDeletions
-                for evicted in deletedEventOrder.prefix(overflow) {
-                    deletedEventIDs.remove(evicted)
-                }
-                deletedEventOrder.removeFirst(overflow)
-            }
-        }
+        deletedEventIDs.set(id, value: (), refreshOrder: false)
     }
 
     private func recordPendingDeletion(targetID: String, deleterPubkey: String) {
-        let isNewTarget = pendingDeletionsByTargetID[targetID] == nil
-        var deleters = pendingDeletionsByTargetID[targetID] ?? []
+        var deleters = pendingDeletionsByTargetID.value(for: targetID) ?? []
         guard deleters.count < 8 || deleters.contains(deleterPubkey) else { return }
         deleters.insert(deleterPubkey)
-        pendingDeletionsByTargetID[targetID] = deleters
-        if isNewTarget {
-            pendingDeletionOrder.append(targetID)
-            if pendingDeletionOrder.count > maxTrackedDeletions {
-                let overflow = pendingDeletionOrder.count - maxTrackedDeletions
-                for evicted in pendingDeletionOrder.prefix(overflow) {
-                    pendingDeletionsByTargetID.removeValue(forKey: evicted)
-                }
-                pendingDeletionOrder.removeFirst(overflow)
-            }
-        }
+        pendingDeletionsByTargetID.set(targetID, value: deleters, refreshOrder: false)
     }
 
     /// While `.connecting`, poll for a live target relay and re-subscribe as
@@ -1260,9 +1238,7 @@ final class LocationNotesManager: ObservableObject {
         ownReactionEventIDs.removeAll(keepingCapacity: false)
         reactionMetaByEventID.removeAll(keepingCapacity: false)
         deletedEventIDs.removeAll(keepingCapacity: false)
-        deletedEventOrder.removeAll(keepingCapacity: false)
         pendingDeletionsByTargetID.removeAll(keepingCapacity: false)
-        pendingDeletionOrder.removeAll(keepingCapacity: false)
         ownPubkey = nil
         ownPublicPubkey = nil
         initialLoadComplete = false
