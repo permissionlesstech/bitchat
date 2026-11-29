@@ -441,6 +441,16 @@ struct PlaceFeedManagerTests {
         // Search query matches content or author case-insensitively
         let search = PlaceFeedOrganizer.organize(items: items, sort: .latest, filter: .all, query: "CAROL")
         #expect(search.map(\.id) == ["c3"])
+
+        // Blocked Nostr pubkeys are excluded case-insensitively
+        let unblocked = PlaceFeedOrganizer.organize(
+            items: items,
+            sort: .latest,
+            filter: .all,
+            blockedPubkeys: [items[1].nostrNote!.pubkey.lowercased()]
+        )
+        #expect(unblocked.count == items.count - 1)
+        #expect(!unblocked.contains(where: { $0.id == items[1].id }))
     }
 
     @Test

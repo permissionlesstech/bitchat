@@ -29,6 +29,9 @@ final class GroupStore: ObservableObject {
     /// (such as locked background boot). Prevents `persist()` from overwriting
     /// durable group metadata on disk with a truncated in-memory roster.
     private var loadUnavailable = false
+    /// Group IDs explicitly removed while `loadUnavailable` was true so a
+    /// subsequent retry load does not resurrect them.
+    private var removedGroupIDsWhileUnavailable: Set<Data> = []
 
     /// - Parameters:
     ///   - fileURL: Overrides the on-disk location (tests). Ignored when `persistsToDisk` is false.
@@ -105,6 +108,10 @@ final class GroupStore: ObservableObject {
     func upsert(_ group: BitchatGroup, key: Data) -> Bool {
         guard key.count == BitchatGroup.keyLength,
               Self.isWellFormed(group) else { return false }
+        if loadUnavailable {
+            removedGroupIDsWhileUnavailable.remove(group.groupID)
+            loadFromDisk()
+        }
         let existingIndex = groups.firstIndex(where: { $0.groupID == group.groupID })
         if let existingIndex {
             let existing = groups[existingIndex]
@@ -163,6 +170,12 @@ final class GroupStore: ObservableObject {
     }
 
     func removeGroup(withID groupID: Data) {
+        if loadUnavailable {
+            loadFromDisk()
+        }
+        if loadUnavailable {
+            removedGroupIDsWhileUnavailable.insert(groupID)
+        }
         groups.removeAll { $0.groupID == groupID }
         keyCache.removeValue(forKey: groupID)
         _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: groupID))
@@ -175,6 +188,7 @@ final class GroupStore: ObservableObject {
     func wipe() {
         lifecycleGeneration &+= 1
         loadUnavailable = false
+        removedGroupIDsWhileUnavailable.removeAll()
         for group in groups {
             _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: group.groupID))
         }
@@ -213,6 +227,9 @@ final class GroupStore: ObservableObject {
     }
 
     private func persist() {
+        if loadUnavailable {
+            loadFromDisk()
+        }
         guard !loadUnavailable else {
             SecureLogger.warning("⚠️ Skipping group store save while prior disk/keychain load was unavailable", category: .security)
             return
@@ -235,6 +252,7 @@ final class GroupStore: ObservableObject {
         }
         guard let stored else {
             loadUnavailable = false
+            removedGroupIDsWhileUnavailable.removeAll()
             return
         }
         applyLoadedGroups(stored)
@@ -272,6 +290,7 @@ final class GroupStore: ObservableObject {
         var loaded: [BitchatGroup] = []
         for group in stored {
             guard Self.isWellFormed(group),
+                  !removedGroupIDsWhileUnavailable.contains(group.groupID),
                   seenGroupIDs.insert(group.groupID).inserted else { continue }
             switch keychain.getIdentityKeyWithResult(forKey: Self.keychainKey(for: group.groupID)) {
             case .success(let keyData):
@@ -286,6 +305,7 @@ final class GroupStore: ObservableObject {
             }
         }
         loadUnavailable = false
+        removedGroupIDsWhileUnavailable.removeAll()
         guard !loaded.isEmpty else { return }
         groups = loaded + groups
     }

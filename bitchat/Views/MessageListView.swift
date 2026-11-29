@@ -906,15 +906,13 @@ private extension MessageListContentView {
         let all = liveMessages(privatePeer)
         let searchLimit = all.firstIndex(where: { $0.id == beforeMessageID }) ?? all.count
         let prefix = all.prefix(searchLimit)
-        let needle = snippet.hasSuffix("…") ? String(snippet.dropLast()) : snippet
         guard let match = prefix.last(where: { candidate in
             guard candidate.sender != "system",
                   MessageInteractionCodec.parseReaction(from: candidate.content) == nil else {
                 return false
             }
-            let candidateBody = MessageInteractionCodec.parseReply(from: candidate.content)?.body ?? candidate.content
             return candidate.sender.caseInsensitiveCompare(sender) == .orderedSame
-                && candidateBody.localizedCaseInsensitiveContains(needle)
+                && MessageInteractionCodec.matchesQuotedSnippet(snippet, in: candidate.content)
         }) else { return }
 
         quoteHighlightTask?.cancel()

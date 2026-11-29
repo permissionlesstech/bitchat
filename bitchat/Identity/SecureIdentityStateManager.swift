@@ -507,6 +507,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     }
 
     // MARK: - Geohash (Nostr) Blocking
+
+    static let blockedUsersDidChangeNotification = Notification.Name("bitchat.blockedUsersDidChange")
     
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         queue.sync {
@@ -516,6 +518,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     
     func setNostrBlocked(_ pubkeyHexLowercased: String, isBlocked: Bool) {
         let key = pubkeyHexLowercased.lowercased()
+        var didChange = false
         queue.sync(flags: .barrier) {
             var changed: Bool
             if isBlocked {
@@ -531,13 +534,20 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                     }
                 }
             }
+            didChange = changed
             guard changed || self.pendingSave else { return }
             self.saveIdentityCache()
+        }
+        if didChange {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
+            }
         }
     }
 
     func setAssociatedNostrBlock(forFingerprint fingerprint: String, nostrPubkeyHex: String) {
         let key = nostrPubkeyHex.lowercased()
+        var didChange = false
         queue.sync(flags: .barrier) {
             var changed = self.cache.blockedNostrPubkeys.insert(key).inserted
             var mapping = self.cache.blockedNostrPubkeysByFingerprint ?? [:]
@@ -546,8 +556,14 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                 self.cache.blockedNostrPubkeysByFingerprint = mapping
                 changed = true
             }
+            didChange = changed
             guard changed || self.pendingSave else { return }
             self.saveIdentityCache()
+        }
+        if didChange {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
+            }
         }
     }
     
@@ -579,6 +595,9 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             self.encryptionKey = freshKey
             self.encryptionKeyIsEphemeral = !saved
             SecureLogger.logKeyOperation(.generate, keyType: "identity cache encryption key", success: saved)
+        }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
         }
     }
     

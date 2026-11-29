@@ -82,6 +82,7 @@ enum PlaceFeedOrganizer {
         sort: PlaceFeedSort,
         filter: PlaceFeedFilter,
         query: String = "",
+        blockedPubkeys: Set<String> = [],
         replyCount: (String) -> Int = { _ in 0 },
         reactionCount: (String) -> Int = { _ in 0 },
         isVouched: (NoticeItem) -> Bool = { _ in false }
@@ -89,6 +90,12 @@ enum PlaceFeedOrganizer {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let filtered = items.filter { item in
+            if !blockedPubkeys.isEmpty,
+               let pubkey = item.nostrNote?.pubkey.lowercased(),
+               blockedPubkeys.contains(pubkey) {
+                return false
+            }
+
             switch filter {
             case .all:
                 break

@@ -179,6 +179,21 @@ enum MessageInteractionCodec {
         return nil
     }
 
+    /// Matches a quoted reply snippet against a candidate message's content.
+    /// Checks the formatted preview first (so localized media labels like
+    /// `"Voice message"`, `"Photo"`, and `"File"` match their source media
+    /// messages) and falls back to the raw unwrapped body for compatibility
+    /// with older quotes captured before media previews were formatted.
+    static func matchesQuotedSnippet(_ snippet: String, in content: String) -> Bool {
+        let needle = snippet.hasSuffix("…") ? String(snippet.dropLast()) : snippet
+        guard !needle.isEmpty else { return false }
+        if formattedPreview(for: content).localizedCaseInsensitiveContains(needle) {
+            return true
+        }
+        let rawBody = parseReply(from: content)?.body ?? content
+        return rawBody.localizedCaseInsensitiveContains(needle)
+    }
+
     // MARK: - Quoted Replies
 
     /// Condenses a message into a single-line bounded preview suitable for reply quotes.
