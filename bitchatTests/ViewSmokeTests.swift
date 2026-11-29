@@ -370,12 +370,6 @@ struct ViewSmokeTests {
             .environment(featureModels.locationChannelsModel)
         )
 
-        _ = mount(
-            LocationChannelsSheet(isPresented: .constant(true))
-                .environment(featureModels.locationChannelsModel)
-                .environment(featureModels.peerListModel)
-        )
-
         #expect(messageText == "/f")
         featureModels.locationChannelsModel.select(.mesh)
         featureModels.locationChannelsModel.endLiveRefresh()
@@ -529,14 +523,9 @@ struct ViewSmokeTests {
         #expect(featureModels.privateConversationModel.selectedHeaderState?.headerPeerID == peerID)
     }
 
-    @Test("Root Bluetooth alert waits for location and notices sheets")
+    @Test("Root Bluetooth alert waits for notices sheet")
     func rootBluetoothAlertGuard_includesHeaderSheets() {
         #expect(!ContentRootModalPresentationState().hasPresentation)
-        #expect(
-            ContentRootModalPresentationState(
-                isLocationChannelsSheetPresented: true
-            ).hasPresentation
-        )
         #expect(
             ContentRootModalPresentationState(
                 isNoticesSheetPresented: true

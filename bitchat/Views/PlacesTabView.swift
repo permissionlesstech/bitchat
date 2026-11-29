@@ -10,7 +10,6 @@
 // For more information, see <https://unlicense.org>
 //
 
-import CoreLocation
 import SwiftUI
 
 struct PlacesTabView<RoomContent: View>: View {

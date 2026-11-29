@@ -129,31 +129,24 @@ struct HomeFeedView: View {
     @ViewBuilder
     private var contentLayout: some View {
         if usesOverlayChrome {
-            if #available(iOS 17.0, macOS 14.0, *) {
-                scrollList
-                    .contentMargins(.top, topContentInset, for: .scrollContent)
-                    .contentMargins(.top, topContentInset, for: .scrollIndicators)
-                    .contentMargins(.bottom, max(bottomComposerHeight, 84), for: .scrollContent)
-                    .contentMargins(.bottom, max(bottomComposerHeight, 84), for: .scrollIndicators)
-                    .overlay(alignment: .bottom) {
-                        composerBar
-                            .background(
-                                GeometryReader { proxy in
-                                    Color.clear.preference(key: HomeComposerHeightKey.self, value: proxy.size.height)
-                                }
-                            )
+            scrollList
+                .contentMargins(.top, topContentInset, for: .scrollContent)
+                .contentMargins(.top, topContentInset, for: .scrollIndicators)
+                .contentMargins(.bottom, max(bottomComposerHeight, 84), for: .scrollContent)
+                .contentMargins(.bottom, max(bottomComposerHeight, 84), for: .scrollIndicators)
+                .overlay(alignment: .bottom) {
+                    composerBar
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: HomeComposerHeightKey.self, value: proxy.size.height)
+                            }
+                        )
+                }
+                .onPreferenceChange(HomeComposerHeightKey.self) { height in
+                    if abs(bottomComposerHeight - height) > 0.5 {
+                        bottomComposerHeight = height
                     }
-                    .onPreferenceChange(HomeComposerHeightKey.self) { height in
-                        if abs(bottomComposerHeight - height) > 0.5 {
-                            bottomComposerHeight = height
-                        }
-                    }
-            } else {
-                scrollList
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        composerBar
-                    }
-            }
+                }
         } else {
             VStack(spacing: 0) {
                 scrollList

@@ -464,7 +464,6 @@ struct AppArchitectureTests {
 
         chromeModel.showFingerprint(for: peerID)
         chromeModel.presentAppInfo()
-        chromeModel.isLocationChannelsSheetPresented = true
         chromeModel.triggerScreenshotPrivacyWarning()
 
         #expect(chromeModel.showingFingerprintFor == peerID)
@@ -554,14 +553,12 @@ struct AppArchitectureTests {
         // timeline, so any sheet left presented would hide the one signal
         // that says whether the wipe worked.
         chromeModel.presentAppInfo()
-        chromeModel.isLocationChannelsSheetPresented = true
         chromeModel.presentNotices()
         chromeModel.showFingerprint(for: PeerID(str: "peer-3"))
 
         chromeModel.panicClearAllData()
 
         #expect(!chromeModel.isAppInfoPresented)
-        #expect(!chromeModel.isLocationChannelsSheetPresented)
         #expect(!chromeModel.isNoticesSheetPresented)
         #expect(chromeModel.showingFingerprintFor == nil)
     }

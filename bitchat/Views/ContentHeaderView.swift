@@ -264,11 +264,6 @@ struct ContentHeaderView: View {
         .onReceive(BoardStore.shared.$postsSnapshot) { posts in
             boardPosts = posts
         }
-        .sheet(isPresented: $chrome.isLocationChannelsSheetPresented) {
-            LocationChannelsSheet(isPresented: $chrome.isLocationChannelsSheetPresented)
-                .environment(locationChannelsModel)
-                .environment(peerListModel)
-        }
         .sheet(
             isPresented: $chrome.isNoticesSheetPresented,
             onDismiss: { appChromeModel.noticesSheetPrefersGeoTab = false }

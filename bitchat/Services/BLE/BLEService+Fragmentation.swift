@@ -237,8 +237,6 @@ extension BLEService {
         return true
     }
     
-    // MARK: - Fragmentation (Required for messages > BLE MTU)
-
     func markFragmentSent(transferId: String) {
         messageQueue.async { [weak self] in
             guard let self = self else { return }

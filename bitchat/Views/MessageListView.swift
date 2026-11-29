@@ -6,7 +6,6 @@
 //
 
 import BitFoundation
-import CoreBluetooth
 import SwiftUI
 
 private struct MessageDisplayItem: Identifiable {

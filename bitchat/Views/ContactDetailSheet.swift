@@ -696,15 +696,9 @@ private struct ContactMediaThumbnail: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color.secondary.opacity(0.15))
                 if let image {
-                    #if os(iOS)
-                    Image(uiImage: image)
+                    Image(platformImage: image)
                         .resizable()
                         .scaledToFill()
-                    #else
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFill()
-                    #endif
                 } else {
                     Image(systemName: "photo")
                         .font(.system(size: 16))

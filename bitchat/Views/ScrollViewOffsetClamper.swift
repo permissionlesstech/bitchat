@@ -7,17 +7,12 @@ struct ScrollChromeInsetsModifier: ViewModifier {
     let top: CGFloat
     let bottom: CGFloat
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 17.0, macOS 14.0, *) {
-            content
-                .contentMargins(.top, top, for: .scrollContent)
-                .contentMargins(.bottom, bottom, for: .scrollContent)
-                .contentMargins(.top, top, for: .scrollIndicators)
-                .contentMargins(.bottom, bottom, for: .scrollIndicators)
-        } else {
-            content
-        }
+        content
+            .contentMargins(.top, top, for: .scrollContent)
+            .contentMargins(.bottom, bottom, for: .scrollContent)
+            .contentMargins(.top, top, for: .scrollIndicators)
+            .contentMargins(.bottom, bottom, for: .scrollIndicators)
     }
 }
 

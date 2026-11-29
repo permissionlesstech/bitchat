@@ -1,7 +1,4 @@
 import SwiftUI
-#if os(iOS)
-import UIKit
-#endif
 #if os(macOS)
 import AppKit
 #endif
@@ -156,8 +153,7 @@ struct ContentComposerView: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.top, theme.usesGlassChrome ? 6 : 6)
-        .padding(.bottom, 6)
+        .padding(.vertical, 6)
         .themedChromePanel(edge: .bottom)
         .onDisappear {
             draftModel.cancelAutocompleteDebounce()
@@ -668,30 +664,26 @@ private struct AutocompleteKeyboardNavigationModifier: ViewModifier {
             .onAppear { installKeyMonitor() }
             .onDisappear { removeKeyMonitor() }
         #else
-        if #available(iOS 17.0, *) {
-            content
-                .onKeyPress(.upArrow) {
-                    guard isActive() else { return .ignored }
-                    onMove(-1)
-                    return .handled
-                }
-                .onKeyPress(.downArrow) {
-                    guard isActive() else { return .ignored }
-                    onMove(1)
-                    return .handled
-                }
-                .onKeyPress(.tab) {
-                    guard isActive() else { return .ignored }
-                    return onAccept() ? .handled : .ignored
-                }
-                .onKeyPress(.escape) {
-                    guard isActive() else { return .ignored }
-                    onDismiss()
-                    return .handled
-                }
-        } else {
-            content
-        }
+        content
+            .onKeyPress(.upArrow) {
+                guard isActive() else { return .ignored }
+                onMove(-1)
+                return .handled
+            }
+            .onKeyPress(.downArrow) {
+                guard isActive() else { return .ignored }
+                onMove(1)
+                return .handled
+            }
+            .onKeyPress(.tab) {
+                guard isActive() else { return .ignored }
+                return onAccept() ? .handled : .ignored
+            }
+            .onKeyPress(.escape) {
+                guard isActive() else { return .ignored }
+                onDismiss()
+                return .handled
+            }
         #endif
     }
 
