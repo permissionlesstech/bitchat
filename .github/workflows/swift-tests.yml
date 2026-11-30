@@ -19,8 +19,11 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run. Every other run gets
+# its own group (run_id): in one shared main group, GitHub cancels each
+# pending run, and that commit gets no result.
 concurrency:
-  group: swift-tests-${{ github.event.pull_request.number || github.ref }}
+  group: swift-tests-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
