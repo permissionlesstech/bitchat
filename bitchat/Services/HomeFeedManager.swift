@@ -96,6 +96,7 @@ final class HomeFeedManager: ObservableObject {
     private var followingNoteIDs = Set<String>()
     private var deletedFollowingIDs = Set<String>()
     private var followingSubscriptionID: String?
+    private var requestedBookmarks: [String] = []
     private var subscribedBookmarks: [String] = []
     private var subscribedFollows: [String] = []
     private var expiryPruneTimer: Timer?
@@ -114,6 +115,10 @@ final class HomeFeedManager: ObservableObject {
                 if !notesEnabled {
                     self.releaseAllPlaceManagers()
                     self.subscribedBookmarks = []
+                    self.rebuildItems()
+                } else if self.requestedBookmarks != self.subscribedBookmarks {
+                    self.reconcilePlaceManagers(targetBookmarks: self.requestedBookmarks)
+                    self.subscribedBookmarks = self.requestedBookmarks
                     self.rebuildItems()
                 }
             }
@@ -148,14 +153,17 @@ final class HomeFeedManager: ObservableObject {
     func updateSources(bookmarks: [String], followedPubkeys: [String]) {
         guard isActive else { return }
 
+        let validBookmarks = Array(
+            NSOrderedSet(array: bookmarks.map { $0.lowercased() }.filter { Geohash.isValidGeohash($0) })
+                .compactMap { $0 as? String }
+                .prefix(Self.maxSubscribedPlaces)
+        )
+        requestedBookmarks = validBookmarks
+
         // Respect the Location Notes privacy kill switch: when disabled, do
         // not acquire or maintain pooled place subscriptions.
         let normalizedBookmarks: [String] = dependencies.isLocationNotesEnabled()
-            ? Array(
-                NSOrderedSet(array: bookmarks.map { $0.lowercased() }.filter { Geohash.isValidGeohash($0) })
-                    .compactMap { $0 as? String }
-                    .prefix(Self.maxSubscribedPlaces)
-            )
+            ? validBookmarks
             : []
         let normalizedFollows = Array(
             NSOrderedSet(array: followedPubkeys.compactMap { NostrProtocol.normalizePubkeyHex($0) })
@@ -181,14 +189,26 @@ final class HomeFeedManager: ObservableObject {
         stopExpiryPruneTimer()
         releaseAllPlaceManagers()
         closeFollowingSubscription()
+        requestedBookmarks = []
         subscribedBookmarks = []
         subscribedFollows = []
         requestedProfilePubkeys.removeAll(keepingCapacity: false)
     }
 
     func refresh() {
-        for manager in placeManagers.values {
-            manager.refresh()
+        guard isActive else { return }
+        if !dependencies.isLocationNotesEnabled() {
+            if !placeManagers.isEmpty || !subscribedBookmarks.isEmpty {
+                releaseAllPlaceManagers()
+                subscribedBookmarks = []
+            }
+        } else if requestedBookmarks != subscribedBookmarks {
+            reconcilePlaceManagers(targetBookmarks: requestedBookmarks)
+            subscribedBookmarks = requestedBookmarks
+        } else {
+            for manager in placeManagers.values {
+                manager.refresh()
+            }
         }
         resubscribeFollowing(pubkeys: subscribedFollows)
         rebuildItems()
@@ -360,6 +380,7 @@ final class HomeFeedManager: ObservableObject {
         followingRepliesByRootID.removeAll(keepingCapacity: false)
         followingNoteIDs.removeAll(keepingCapacity: false)
         deletedFollowingIDs.removeAll(keepingCapacity: false)
+        requestedBookmarks = []
         subscribedBookmarks = []
         subscribedFollows = []
         requestedProfilePubkeys.removeAll(keepingCapacity: false)
