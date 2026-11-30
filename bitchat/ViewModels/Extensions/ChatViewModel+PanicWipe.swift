@@ -72,6 +72,11 @@ extension ChatViewModel {
         // the legacy mirror empty with it)
         conversations.clearAll()
         clearPendingGeohashSystemMessages()
+        torStatusAnnounced = false
+        torInitialReadyAnnounced = false
+        torRestartPending = false
+        torStallAnnounced = false
+        torBlocked = false
         NostrProtocol.clearCachedSharedKeys()
         InboxPinnedChats.clear()
         InboxMutedChats.clear()

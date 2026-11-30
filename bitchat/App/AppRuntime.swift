@@ -43,7 +43,6 @@ struct AppRuntimeDependencies {
             nostrPrivateKey: nostrPrivateKey
         )
     }
-    #if os(iOS)
     var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
     var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
     var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
@@ -56,6 +55,7 @@ struct AppRuntimeDependencies {
     var torAwaitReady: (_ timeout: TimeInterval) async -> Bool = { timeout in
         await TorManager.shared.awaitReady(timeout: timeout)
     }
+    #if os(iOS)
     var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh() }
     #endif
 
@@ -125,8 +125,8 @@ final class AppRuntime: ObservableObject {
     #if os(iOS)
     private var didHandleInitialActive = false
     private var didEnterBackground = false
-    private var foregroundTorReconnectTask: Task<Void, Never>?
     #endif
+    private var foregroundTorReconnectTask: Task<Void, Never>?
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
@@ -263,7 +263,6 @@ final class AppRuntime: ObservableObject {
             dependencies.requestNotificationAuthorization()
         }
         dependencies.configureVerification(chatViewModel.meshService)
-        announceInitialTorStatusIfNeeded()
 
         let buildQR = dependencies.buildMyQRString
         Task(priority: .utility) { [weak self] in
@@ -278,6 +277,7 @@ final class AppRuntime: ObservableObject {
         }
 
         dependencies.startNetworkActivation()
+        announceInitialTorStatusIfNeeded()
         dependencies.startGeohashPresence()
         checkForSharedContent()
         dependencies.performMediaMaintenance()
@@ -402,18 +402,23 @@ final class AppRuntime: ObservableObject {
 
         case .active:
             chatViewModel.setAppActive(true)
-            guard chatViewModel.networkActivationAllowed else { return }
-            chatViewModel.meshService.startServices()
+            // Always restore foreground state and BLE mesh before checking the
+            // internet activation gate: returning from background while offline
+            // must never trap `TorManager.isAppForeground == false` or leave
+            // offline BLE mesh stopped.
             dependencies.setTorAppForeground(true)
+            chatViewModel.meshService.startServices()
+            let wasInBackground = didEnterBackground
+            didHandleInitialActive = true
+            didEnterBackground = false
+            guard chatViewModel.networkActivationAllowed else { return }
 
             let reconnectAction = Self.resolveForegroundNostrReconnectAction(
-                didEnterBackground: didEnterBackground,
+                didEnterBackground: wasInBackground,
                 activationAllowed: dependencies.activationAllowed(),
                 userTorEnabled: dependencies.userTorEnabled(),
                 torAutoStartAllowed: dependencies.torIsAutoStartAllowed()
             )
-            didHandleInitialActive = true
-            didEnterBackground = false
 
             foregroundTorReconnectTask?.cancel()
             foregroundTorReconnectTask = nil
@@ -430,7 +435,7 @@ final class AppRuntime: ObservableObject {
                 }
                 foregroundTorReconnectTask = Task { @MainActor [weak self] in
                     guard let self else { return }
-                    let ready = await self.dependencies.torAwaitReady(60)
+                    let ready = await self.dependencies.torAwaitReady(TorManager.defaultBootstrapTimeout)
                     guard !Task.isCancelled,
                           ready,
                           !self.didEnterBackground,
@@ -460,10 +465,8 @@ final class AppRuntime: ObservableObject {
     #endif
 
     func applicationWillTerminate() {
-        #if os(iOS)
         foregroundTorReconnectTask?.cancel()
         foregroundTorReconnectTask = nil
-        #endif
         chatViewModel.flushPersistedPrivateHistorySynchronously()
         chatViewModel.applicationWillTerminate()
     }
@@ -733,8 +736,44 @@ private extension AppRuntime {
                 self?.chatViewModel.setAppActive(false)
             }
             .store(in: &cancellables)
+
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.handleMacSystemWake()
+            }
+            .store(in: &cancellables)
         #endif
     }
+
+    #if os(macOS)
+    private func handleMacSystemWake() {
+        guard chatViewModel.networkActivationAllowed,
+              dependencies.activationAllowed() else { return }
+        foregroundTorReconnectTask?.cancel()
+        foregroundTorReconnectTask = nil
+        dependencies.disconnectNostrRelays()
+        if dependencies.userTorEnabled() && dependencies.torIsAutoStartAllowed() {
+            dependencies.torGoDormantOnBackground()
+            dependencies.torEnsureRunningOnForeground()
+            foregroundTorReconnectTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let ready = await self.dependencies.torAwaitReady(TorManager.defaultBootstrapTimeout)
+                guard !Task.isCancelled,
+                      ready,
+                      self.chatViewModel.networkActivationAllowed,
+                      self.dependencies.activationAllowed(),
+                      self.dependencies.userTorEnabled() else { return }
+                self.foregroundTorReconnectTask = nil
+                self.dependencies.rebuildTorURLSession()
+                self.dependencies.resetAllNostrConnections()
+            }
+        } else {
+            dependencies.rebuildTorURLSession()
+            dependencies.resetAllNostrConnections()
+        }
+    }
+    #endif
 
     func checkForSharedContent() {
         _ = sharedContentImportModel.refresh(destination: currentSharedContentDestination)
@@ -771,12 +810,16 @@ private extension AppRuntime {
             return
         }
 
-        chatViewModel.resubscribeCurrentGeohash()
+        // `NostrRelayManager.disconnect()` preserves durable subscriptions and
+        // replays them automatically on reconnect; only re-subscribe if absent
+        // so foreground resume does not send redundant CLOSE + REQ frames.
+        chatViewModel.ensureCurrentGeohashSubscribed()
         chatViewModel.geoChannelCoordinator?.refreshSampling()
     }
 
     func announceInitialTorStatusIfNeeded() {
         if dependencies.torEnforced() &&
+            dependencies.userTorEnabled() &&
             !chatViewModel.torStatusAnnounced &&
             dependencies.torIsAutoStartAllowed() {
             chatViewModel.torStatusAnnounced = true

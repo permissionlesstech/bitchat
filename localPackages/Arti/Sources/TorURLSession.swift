@@ -11,33 +11,40 @@ public final class TorURLSession: @unchecked Sendable {
 
     private let lock = NSLock()
 
-    // Ephemeral (no proxy) session for direct Nostr access when Tor is explicitly disabled.
-    private var defaultSession: URLSession = TorURLSession.makeDefaultSession()
-
-    // Proxied (SOCKS5) session that routes through Tor.
-    private var torSession: URLSession = TorURLSession.makeTorSession()
+    // Lazily instantiated so an unused clearnet (or Tor) session is never
+    // allocated until that mode is actually active.
+    private var defaultSession: URLSession?
+    private var torSession: URLSession?
     private var useTorProxy: Bool = true
 
     public var session: URLSession {
         lock.lock()
         defer { lock.unlock() }
-        return useTorProxy ? torSession : defaultSession
+        if useTorProxy {
+            if let existing = torSession { return existing }
+            let created = Self.makeTorSession()
+            torSession = created
+            return created
+        } else {
+            if let existing = defaultSession { return existing }
+            let created = Self.makeDefaultSession()
+            defaultSession = created
+            return created
+        }
     }
 
-    // Recreate sessions so new clients bind to the fresh SOCKS/control ports after a Tor restart.
+    // Invalidate existing sessions so new clients bind cleanly after a Tor restart
+    // or proxy mode transition without eagerly creating unused sessions.
     public func rebuild() {
-        let newDefault = TorURLSession.makeDefaultSession()
-        let newTor = TorURLSession.makeTorSession()
-
         lock.lock()
         let oldDefault = defaultSession
         let oldTor = torSession
-        defaultSession = newDefault
-        torSession = newTor
+        defaultSession = nil
+        torSession = nil
         lock.unlock()
 
-        oldDefault.finishTasksAndInvalidate()
-        oldTor.finishTasksAndInvalidate()
+        oldDefault?.finishTasksAndInvalidate()
+        oldTor?.finishTasksAndInvalidate()
     }
 
     public func setProxyMode(useTor: Bool) {
@@ -54,9 +61,8 @@ public final class TorURLSession: @unchecked Sendable {
     private static func makeTorSession() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.waitsForConnectivity = true
-        // Keep in sync with TorManager defaults
-        let host = "127.0.0.1"
-        let port = 39050
+        let host = TorProxyDefaults.host
+        let port = TorProxyDefaults.port
         #if os(macOS)
         cfg.connectionProxyDictionary = [
             kCFNetworkProxiesSOCKSEnable as String: 1,
