@@ -1065,6 +1065,20 @@ private extension ChatGroupCoordinator {
                 SecureLogger.warning("Dropping stale group state (epoch \(state.epoch) < \(existing.epoch))", category: .security)
                 return
             }
+            // Concurrent co-admin rotations at the same epoch generate distinct
+            // keys. Break equal-epoch ties deterministically by lexicographically
+            // smaller key so every admin and member converges to the exact same
+            // key and roster regardless of message arrival order.
+            if state.epoch == existing.epoch,
+               let existingKey = context.groupStore.key(forGroupID: existing.groupID),
+               state.key != existingKey,
+               !state.key.lexicographicallyPrecedes(existingKey) {
+                SecureLogger.info(
+                    "Dropping losing concurrent group rotation at epoch \(state.epoch) (deterministic tie-breaker)",
+                    category: .security
+                )
+                return
+            }
         }
 
         // A creator-signed roster that no longer includes us is a removal.
