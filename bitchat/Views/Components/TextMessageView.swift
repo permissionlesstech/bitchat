@@ -25,6 +25,7 @@ struct TextMessageView: View, Equatable {
     /// would be skipped even though the parent list re-rendered. Snapshotting
     /// the enum makes the change visible to SwiftUI's structural diff.
     private let deliveryStatus: DeliveryStatus
+    private let privatePeer: PeerID?
     private let reactions: [AggregatedReaction]
     private let isHighlighted: Bool
     private let onToggleReaction: ((String) -> Void)?
@@ -34,6 +35,7 @@ struct TextMessageView: View, Equatable {
 
     init(
         message: BitchatMessage,
+        privatePeer: PeerID? = nil,
         reactions: [AggregatedReaction] = [],
         isHighlighted: Bool = false,
         onToggleReaction: ((String) -> Void)? = nil,
@@ -42,6 +44,7 @@ struct TextMessageView: View, Equatable {
         self.message = message
         self.messageIdentity = ObjectIdentifier(message)
         self.deliveryStatus = message.deliveryStatus
+        self.privatePeer = privatePeer
         self.reactions = reactions
         self.isHighlighted = isHighlighted
         self.onToggleReaction = onToggleReaction
@@ -51,11 +54,184 @@ struct TextMessageView: View, Equatable {
     nonisolated static func == (lhs: TextMessageView, rhs: TextMessageView) -> Bool {
         lhs.messageIdentity == rhs.messageIdentity
             && lhs.deliveryStatus == rhs.deliveryStatus
+            && lhs.privatePeer == rhs.privatePeer
             && lhs.reactions == rhs.reactions
             && lhs.isHighlighted == rhs.isHighlighted
     }
 
     var body: some View {
+        Group {
+            if theme.usesGlassChrome {
+                modernGlassBody
+            } else {
+                matrixBody
+            }
+        }
+        .padding(.vertical, isHighlighted ? 4 : 0)
+        .padding(.horizontal, isHighlighted ? 6 : 0)
+        .background(
+            isHighlighted
+                ? RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(palette.accent.opacity(0.16))
+                : nil
+        )
+        // Collapse the revealed caption when the status advances (e.g.
+        // sending → sent → delivered) so a detail opened for one state
+        // doesn't linger and silently morph into another. Guarded write:
+        // under a message storm many rows change status within one frame,
+        // and an unconditional state write per change trips SwiftUI's
+        // "tried to update multiple times per frame" re-entrancy warning.
+        .onChange(of: deliveryStatus) {
+            if showDeliveryDetail {
+                showDeliveryDetail = false
+            }
+        }
+    }
+
+    /// Modern Liquid Glass chat bubble layout (no IRC `<@name>` brackets).
+    /// Own messages sit right-aligned in accent bubbles; incoming messages sit
+    /// left-aligned in crisp card bubbles with a clean sender label above in
+    /// group and public rooms (omitted in 1:1 DMs where the header names them).
+    private var modernGlassBody: some View {
+        let scan = message.contentScan
+        let parsedReply = MessageInteractionCodec.parseReply(from: message.content)
+        let showsDeliveryStatus = conversationUIModel.showsDeliveryStatus(for: message, status: deliveryStatus)
+        let isSelf = conversationUIModel.isSentByCurrentUser(message)
+        let isExpanded = expandedMessageIDs.contains(message.id)
+        let isOneToOneDM = (privatePeer != nil) && (privatePeer?.isGroup == false)
+        let showSenderLabel = !isSelf && !isOneToOneDM
+
+        return HStack(alignment: .bottom, spacing: 0) {
+            if isSelf {
+                Spacer(minLength: 44)
+            }
+
+            VStack(alignment: isSelf ? .trailing : .leading, spacing: 3) {
+                if showSenderLabel {
+                    HStack(spacing: 4) {
+                        MessageLeadingBadges(isBridged: message.isBridged)
+                        Text(conversationUIModel.formatModernSenderName(message, colorScheme: colorScheme, theme: theme))
+                            .lineLimit(1)
+                    }
+                    .padding(.leading, 4)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if let parsedReply {
+                        let quoteTint = isSelf
+                            ? palette.accentForeground
+                            : conversationUIModel.colorForSenderName(
+                                parsedReply.quotedSender,
+                                isDark: colorScheme == .dark
+                            )
+                        Button {
+                            onTapQuote?(parsedReply.quotedSender, parsedReply.quotedSnippet)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Capsule()
+                                    .fill(quoteTint.opacity(isSelf ? 0.8 : 0.85))
+                                    .frame(width: 2.5)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(verbatim: parsedReply.quotedSender)
+                                        .bitchatFont(size: 11, weight: .semibold)
+                                        .foregroundColor(isSelf ? palette.accentForeground.opacity(0.95) : quoteTint)
+                                        .lineLimit(1)
+                                    Text(verbatim: parsedReply.quotedSnippet)
+                                        .bitchatFont(size: 11)
+                                        .foregroundColor(isSelf ? palette.accentForeground.opacity(0.8) : palette.secondary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(
+                                isSelf
+                                    ? Color.white.opacity(0.16)
+                                    : quoteTint.opacity(0.09)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Text(conversationUIModel.formatMessageBody(message, colorScheme: colorScheme, theme: theme))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(scan.isLongForDisplay && !isExpanded ? TransportConfig.uiLongMessageLineLimit : nil)
+
+                    if scan.isLongForDisplay {
+                        let labelKey = isExpanded
+                            ? String(localized: "content.message.show_less")
+                            : String(localized: "content.message.show_more")
+                        Button(labelKey) {
+                            if isExpanded { expandedMessageIDs.remove(message.id) }
+                            else { expandedMessageIDs.insert(message.id) }
+                        }
+                        .bitchatFont(size: 12, weight: .semibold)
+                        .foregroundColor(isSelf ? palette.accentForeground.opacity(0.9) : palette.accentBlue)
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(isSelf ? palette.accent : palette.cardBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(isSelf ? Color.clear : palette.cardBorder, lineWidth: 1)
+                )
+
+                // Payment chips (Lightning / Cashu)
+                if !scan.lightningLinks.isEmpty || !scan.cashuLinks.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(scan.lightningLinks, id: \.self) { link in
+                            PaymentChipView(paymentType: .lightning(link))
+                        }
+                        ForEach(scan.cashuLinks, id: \.self) { link in
+                            PaymentChipView(paymentType: .cashu(link))
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+
+                // Compact metadata row (timestamp + delivery status)
+                HStack(spacing: 4) {
+                    if !isSelf && isOneToOneDM && message.isBridged {
+                        MessageLeadingBadges(isBridged: true)
+                    }
+                    Text(verbatim: message.formattedTimestamp)
+                        .bitchatFont(size: 10)
+                        .foregroundColor(palette.secondary.opacity(0.75))
+                    if showsDeliveryStatus {
+                        MessageDeliveryStatusButton(status: deliveryStatus, showDetail: $showDeliveryDetail)
+                    }
+                }
+                .padding(.horizontal, 4)
+
+                if showsDeliveryStatus {
+                    MessageDeliveryDetailCaption(status: deliveryStatus, showDetail: showDeliveryDetail)
+                }
+
+                if !reactions.isEmpty {
+                    MessageReactionChipsView(
+                        reactions: reactions,
+                        onToggleReaction: onToggleReaction
+                    )
+                    .padding(.top, 1)
+                }
+            }
+
+            if !isSelf {
+                Spacer(minLength: 44)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    /// Classic Matrix terminal layout preserving inline `<@name> message [HH:mm]`.
+    private var matrixBody: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Heavy token scans run once per message, not once per render
             let scan = message.contentScan
@@ -148,25 +324,6 @@ struct TextMessageView: View, Equatable {
                     onToggleReaction: onToggleReaction
                 )
                 .padding(.top, 4)
-            }
-        }
-        .padding(.vertical, isHighlighted ? 4 : 0)
-        .padding(.horizontal, isHighlighted ? 6 : 0)
-        .background(
-            isHighlighted
-                ? RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(palette.accent.opacity(0.16))
-                : nil
-        )
-        // Collapse the revealed caption when the status advances (e.g.
-        // sending → sent → delivered) so a detail opened for one state
-        // doesn't linger and silently morph into another. Guarded write:
-        // under a message storm many rows change status within one frame,
-        // and an unconditional state write per change trips SwiftUI's
-        // "tried to update multiple times per frame" re-entrancy warning.
-        .onChange(of: deliveryStatus) {
-            if showDeliveryDetail {
-                showDeliveryDetail = false
             }
         }
     }

@@ -1,0 +1,171 @@
+//
+// ProductPolishTests.swift
+// bitchatTests
+//
+// Coverage for mesh reaction cross-device ID matching, encrypted remote Blossom
+// media sealing/opening/tamper checks/previews, and Universal Link invites.
+//
+
+import BitFoundation
+import Foundation
+import Testing
+@testable import bitchat
+
+struct ProductPolishTests {
+
+    // MARK: - Mesh Reactions
+
+    @Test func meshReactionsMatchAcrossSenderAndReceiverStableIDs() {
+        let senderPeer = PeerID(str: "0102030405060708")
+        let responderPeer = PeerID(str: "a1b2c3d4e5f60718")
+        let ts = Date(timeIntervalSince1970: 1_730_000_000.250)
+        let stableID = MeshMessageIdentity.stableID(
+            senderIDHex: senderPeer.toShort().id,
+            timestampMs: MeshMessageIdentity.millisecondTimestamp(ts),
+            content: "hello mesh"
+        )
+
+        // Sender's local echo uses deterministic stableID (or even an archived echo ID)
+        let localEcho = BitchatMessage(
+            id: stableID,
+            sender: "alice",
+            content: "hello mesh",
+            timestamp: ts,
+            isRelay: false,
+            senderPeerID: senderPeer
+        )
+
+        // Receiver reacts using the same MeshMessageIdentity short ID
+        let reactionPayload = MessageInteractionCodec.encodeReaction(
+            emoji: "🔥",
+            toMessageID: stableID
+        )
+        let reactionMsg = BitchatMessage(
+            id: UUID().uuidString,
+            sender: "bob",
+            content: reactionPayload,
+            timestamp: ts.addingTimeInterval(2),
+            isRelay: false,
+            senderPeerID: responderPeer
+        )
+
+        let summary = MessageInteractionCodec.aggregateReactions(
+            in: [localEcho, reactionMsg],
+            isCurrentUser: { $0.senderPeerID == senderPeer }
+        )
+
+        #expect(summary.consumedControlMessageIDs.contains(reactionMsg.id))
+        let reactions = summary.reactionsByMessageID[localEcho.id]
+        #expect(reactions?.count == 1)
+        #expect(reactions?.first?.emoji == "🔥")
+        #expect(reactions?.first?.count == 1)
+        #expect(reactions?.first?.includesCurrentUser == false)
+    }
+
+    @Test func meshReactionsMatchArchivedEchoMessages() {
+        let senderPeer = PeerID(str: "0102030405060708")
+        let ts = Date(timeIntervalSince1970: 1_730_000_100.500)
+        let archivedEcho = BitchatMessage(
+            id: "echo-local-1234",
+            sender: "alice",
+            content: "earlier message",
+            timestamp: ts,
+            isRelay: false,
+            senderPeerID: senderPeer
+        )
+
+        let targetID = MessageInteractionCodec.reactionTargetID(for: archivedEcho)
+        #expect(!targetID.hasPrefix("echo-"))
+
+        let reactionPayload = MessageInteractionCodec.encodeReaction(
+            emoji: "👍",
+            toMessageID: targetID
+        )
+        let reactionMsg = BitchatMessage(
+            id: UUID().uuidString,
+            sender: "bob",
+            content: reactionPayload,
+            timestamp: ts.addingTimeInterval(5),
+            isRelay: false,
+            senderPeerID: PeerID(str: "1122334455667788")
+        )
+
+        let summary = MessageInteractionCodec.aggregateReactions(
+            in: [archivedEcho, reactionMsg],
+            isCurrentUser: { _ in false }
+        )
+
+        #expect(summary.reactionsByMessageID[archivedEcho.id]?.first?.emoji == "👍")
+    }
+
+    // MARK: - Encrypted Remote Media
+
+    @Test func encryptedRemoteMediaRoundTripAndTamperRejection() throws {
+        let plaintext = Data("fake-jpeg-bytes-for-e2ee-test-1234567890".utf8)
+        let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+
+        #expect(sealed.ciphertext != plaintext)
+        #expect(sealed.keyData.count == 32)
+        #expect(sealed.cipherSha256Hex.count == 64)
+        #expect(sealed.plainSha256Hex.count == 64)
+
+        let descriptor = EncryptedRemoteMediaDescriptor(
+            v: EncryptedRemoteMediaDescriptor.currentVersion,
+            u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
+            k: Base64URLCoding.encode(sealed.keyData),
+            h: sealed.cipherSha256Hex,
+            p: sealed.plainSha256Hex,
+            m: "image/jpeg",
+            n: "photo.jpg",
+            s: plaintext.count
+        )
+
+        let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
+        #expect(marker.hasPrefix(EncryptedRemoteMedia.markerPrefix))
+        let parsed = try #require(EncryptedRemoteMedia.parseMarker(from: marker))
+        #expect(parsed == descriptor)
+
+        let decrypted = try EncryptedRemoteMedia.open(ciphertext: sealed.ciphertext, descriptor: parsed)
+        #expect(decrypted == plaintext)
+
+        // Flipping a byte in ciphertext must fail SHA-256 verification
+        var tampered = sealed.ciphertext
+        tampered[0] ^= 0xFF
+        #expect(throws: EncryptedRemoteMediaError.cipherHashMismatch) {
+            _ = try EncryptedRemoteMedia.open(ciphertext: tampered, descriptor: parsed)
+        }
+
+        // Preview formatting never leaks raw marker syntax
+        let photoPreview = MessageInteractionCodec.formattedPreview(for: marker, sender: "alice")
+        #expect(!photoPreview.contains("[bitchat-media:"))
+        #expect(photoPreview.contains("alice:"))
+    }
+
+    // MARK: - Universal Links
+
+    @Test func friendInviteSharesUniversalHTTPSLinkAndParsesWWWHost() throws {
+        let nostrIdentity = try NostrIdentity.generate()
+        let noisePub = Data(repeating: 0x11, count: 32)
+        let signPub = Data(repeating: 0x22, count: 32)
+
+        let invite = try #require(
+            FriendInvite.makeSigned(
+                nickname: "jack",
+                noisePublicKey: noisePub,
+                signingPublicKey: signPub,
+                nostrIdentity: nostrIdentity
+            )
+        )
+
+        #expect(invite.sharePayloadText.contains("https://bitchat.free/invite?"))
+        let universal = try #require(invite.universalURL)
+        #expect(FriendInvite.parse(url: universal) == invite)
+
+        let wwwString = universal.absoluteString.replacingOccurrences(
+            of: "https://bitchat.free/",
+            with: "https://www.bitchat.free/"
+        )
+        let wwwURL = try #require(URL(string: wwwString))
+        #expect(FriendInvite.parse(url: wwwURL) == invite)
+    }
+}

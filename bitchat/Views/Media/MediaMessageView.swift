@@ -11,9 +11,11 @@ import BitFoundation
 struct MediaMessageView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
+    @ThemedPalette private var palette
     @Environment(ConversationUIModel.self) private var conversationUIModel
     let message: BitchatMessage
     let media: BitchatMessage.Media
+    let privatePeer: PeerID?
     /// Value snapshot of the message's mutable delivery status, captured at
     /// construction (see `TextMessageView.deliveryStatus`): `BitchatMessage`
     /// is a reference type mutated in place, and SwiftUI compares reference
@@ -24,9 +26,15 @@ struct MediaMessageView: View {
 
     @Binding var imagePreviewURL: URL?
 
-    init(message: BitchatMessage, media: BitchatMessage.Media, imagePreviewURL: Binding<URL?>) {
+    init(
+        message: BitchatMessage,
+        media: BitchatMessage.Media,
+        privatePeer: PeerID? = nil,
+        imagePreviewURL: Binding<URL?>
+    ) {
         self.message = message
         self.media = media
+        self.privatePeer = privatePeer
         self.deliveryStatus = message.deliveryStatus
         self._imagePreviewURL = imagePreviewURL
     }
@@ -36,46 +44,59 @@ struct MediaMessageView: View {
         let state = mediaSendState(for: deliveryStatus, isFromMe: isFromMe)
         let cancelAction: (() -> Void)? = state.canCancel ? { conversationUIModel.cancelMediaSend(messageID: message.id) } : nil
         let showsDeliveryStatus = conversationUIModel.showsDeliveryStatus(for: message, status: deliveryStatus)
+        let isOneToOneDM = (privatePeer != nil) && (privatePeer?.isGroup == false)
 
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .center, spacing: 4) {
-                Text(conversationUIModel.formatMessageHeader(message, colorScheme: colorScheme, theme: theme))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if showsDeliveryStatus {
-                    MessageDeliveryStatusButton(status: deliveryStatus, showDetail: $showDeliveryDetail)
-                }
-            }
+        Group {
+            if theme.usesGlassChrome {
+                HStack(alignment: .bottom, spacing: 0) {
+                    if isFromMe {
+                        Spacer(minLength: 44)
+                    }
 
-            if showsDeliveryStatus {
-                MessageDeliveryDetailCaption(status: deliveryStatus, showDetail: showDeliveryDetail)
-            }
+                    VStack(alignment: isFromMe ? .trailing : .leading, spacing: 4) {
+                        if !isFromMe && !isOneToOneDM {
+                            Text(conversationUIModel.formatModernSenderName(message, colorScheme: colorScheme, theme: theme))
+                                .lineLimit(1)
+                                .padding(.leading, 4)
+                        }
 
-            Group {
-                switch media {
-                case .voice(let url):
-                    VoiceNoteView(
-                        url: url,
-                        isSending: state.isSending,
-                        sendProgress: state.progress,
-                        isLive: conversationUIModel.isLiveVoiceMessage(message),
-                        onCancel: cancelAction
-                    )
-                case .image(let url):
-                    BlockRevealImageView(
-                        url: url,
-                        revealProgress: state.progress,
-                        isSending: state.isSending,
-                        onCancel: cancelAction,
-                        initiallyBlurred: !isFromMe,
-                        onOpen: {
-                            if !state.isSending {
-                                imagePreviewURL = url
+                        mediaContent(isFromMe: isFromMe, state: state, cancelAction: cancelAction)
+
+                        HStack(spacing: 4) {
+                            Text(verbatim: message.formattedTimestamp)
+                                .bitchatFont(size: 10)
+                                .foregroundColor(palette.secondary.opacity(0.75))
+                            if showsDeliveryStatus {
+                                MessageDeliveryStatusButton(status: deliveryStatus, showDetail: $showDeliveryDetail)
                             }
-                        },
-                        onDelete: !isFromMe ? { conversationUIModel.deleteMediaMessage(messageID: message.id) } : nil
-                    )
-                    .frame(maxWidth: 280)
+                        }
+                        .padding(.horizontal, 4)
+
+                        if showsDeliveryStatus {
+                            MessageDeliveryDetailCaption(status: deliveryStatus, showDetail: showDeliveryDetail)
+                        }
+                    }
+
+                    if !isFromMe {
+                        Spacer(minLength: 44)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .center, spacing: 4) {
+                        Text(conversationUIModel.formatMessageHeader(message, colorScheme: colorScheme, theme: theme))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if showsDeliveryStatus {
+                            MessageDeliveryStatusButton(status: deliveryStatus, showDetail: $showDeliveryDetail)
+                        }
+                    }
+
+                    if showsDeliveryStatus {
+                        MessageDeliveryDetailCaption(status: deliveryStatus, showDetail: showDeliveryDetail)
+                    }
+
+                    mediaContent(isFromMe: isFromMe, state: state, cancelAction: cancelAction)
                 }
             }
         }
@@ -90,6 +111,39 @@ struct MediaMessageView: View {
             if showDeliveryDetail {
                 showDeliveryDetail = false
             }
+        }
+    }
+
+    @ViewBuilder
+    private func mediaContent(
+        isFromMe: Bool,
+        state: (isSending: Bool, progress: Double?, canCancel: Bool),
+        cancelAction: (() -> Void)?
+    ) -> some View {
+        switch media {
+        case .voice(let url):
+            VoiceNoteView(
+                url: url,
+                isSending: state.isSending,
+                sendProgress: state.progress,
+                isLive: conversationUIModel.isLiveVoiceMessage(message),
+                onCancel: cancelAction
+            )
+        case .image(let url):
+            BlockRevealImageView(
+                url: url,
+                revealProgress: state.progress,
+                isSending: state.isSending,
+                onCancel: cancelAction,
+                initiallyBlurred: !isFromMe,
+                onOpen: {
+                    if !state.isSending {
+                        imagePreviewURL = url
+                    }
+                },
+                onDelete: !isFromMe ? { conversationUIModel.deleteMediaMessage(messageID: message.id) } : nil
+            )
+            .frame(maxWidth: 280)
         }
     }
 

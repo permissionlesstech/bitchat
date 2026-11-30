@@ -519,7 +519,7 @@ private struct MessageListContentView: View {
                                         onReact: { emoji in
                                             let payload = MessageInteractionCodec.encodeReaction(
                                                 emoji: emoji,
-                                                toMessageID: message.id
+                                                toMessageID: MessageInteractionCodec.reactionTargetID(for: message)
                                             )
                                             conversationUIModel.sendMessage(payload)
                                         },
