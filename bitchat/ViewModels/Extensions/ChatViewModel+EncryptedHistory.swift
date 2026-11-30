@@ -309,8 +309,14 @@ extension ChatViewModel {
             return
         }
         encryptedHistoryStore.loadAsync { [weak self] snapshot in
-            guard let self, let snapshot, !self.isPanicResetting else { return }
-            self.applyRestoredPrivateHistory(snapshot)
+            guard let self, !self.isPanicResetting else { return }
+            let hadDeferredSave = self.encryptedHistoryStore.consumeDeferredSaveDuringLoad()
+            if let snapshot {
+                self.applyRestoredPrivateHistory(snapshot)
+            }
+            if hadDeferredSave {
+                self.schedulePersistPrivateHistory()
+            }
         }
     }
 

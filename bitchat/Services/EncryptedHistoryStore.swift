@@ -206,6 +206,10 @@ final class EncryptedHistoryStore: ObservableObject {
     /// True while a cold-launch `loadAsync` is in flight so early saves never
     /// overwrite unread durable history before restoration completes.
     private var isLoadInFlight = false
+    /// Set when a `save(...)` arrives while `isLoadInFlight` is true so the
+    /// caller can flush the merged/new state once `loadAsync` settles (even
+    /// when the disk file did not exist yet).
+    private var deferredSaveDuringLoad = false
     /// Lifecycle gate bumped on wipe/clear to cancel in-flight loads & writes.
     private let generationGate = GenerationGate()
     /// Write-only coalescing gate bumped on each save so newer off-main
@@ -482,8 +486,13 @@ final class EncryptedHistoryStore: ObservableObject {
             clearDiskFileOnly()
             return
         }
-        guard !loadUnavailable, !isLoadInFlight else {
-            SecureLogger.warning("Skipping private history save while initial load is pending or unavailable", category: .security)
+        guard !loadUnavailable else {
+            SecureLogger.warning("Skipping private history save while prior load was unavailable", category: .security)
+            return
+        }
+        guard !isLoadInFlight else {
+            deferredSaveDuringLoad = true
+            SecureLogger.warning("Deferring private history save while initial load is in flight", category: .security)
             return
         }
         guard fileStore.fileURL != nil else { return }
@@ -572,11 +581,19 @@ final class EncryptedHistoryStore: ObservableObject {
         persistSnapshot(snapshot, synchronous: synchronous)
     }
 
+    /// Returns and clears whether a save was deferred while `loadAsync` was in flight.
+    func consumeDeferredSaveDuringLoad() -> Bool {
+        let wasDeferred = deferredSaveDuringLoad
+        deferredSaveDuringLoad = false
+        return wasDeferred && !loadUnavailable
+    }
+
     /// Removes persisted history from disk while leaving the encryption key
     /// untouched (e.g., when switching to Stealth Mode).
     func clearPersistedHistory() {
         generationGate.bump()
         isLoadInFlight = false
+        deferredSaveDuringLoad = false
         deletedMessageIDs.removeAll()
         deletedMessageIDSet.removeAll()
         deletedBeforeByKey.removeAll()
@@ -587,6 +604,7 @@ final class EncryptedHistoryStore: ObservableObject {
     func wipe() {
         generationGate.bump()
         isLoadInFlight = false
+        deferredSaveDuringLoad = false
         loadUnavailable = false
         cachedKey = nil
         timers.removeAll()
