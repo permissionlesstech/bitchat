@@ -63,6 +63,8 @@ let teamID = env["APNS_TEAM_ID"] ?? "L3N5LHJD5Y"
 let bundleID = env["APNS_BUNDLE_ID"] ?? "chat.bitchat"
 let port = UInt16(env["PORT"] ?? "8787") ?? 8787
 let dataPath = env["PUSH_DATA_PATH"] ?? "./data/registrations.json"
+let ttlDays = max(1, Int(env["PUSH_TTL_DAYS"] ?? "30") ?? 30)
+let registrationTTL = TimeInterval(ttlDays) * 24 * 60 * 60
 let relays = (env["NOSTR_RELAYS"]?
     .split(separator: ",")
     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -96,7 +98,10 @@ do {
     fail("APNs init failed: \(error.localizedDescription)")
 }
 
-let store = RegistrationStore(persistenceURL: URL(fileURLWithPath: dataPath))
+let store = RegistrationStore(
+    persistenceURL: URL(fileURLWithPath: dataPath),
+    registrationTTL: registrationTTL
+)
 let watcher = RelayWatcher(relayURLs: relays, store: store, apns: apns)
 let router = PushGatewayRouter(
     store: store,
@@ -112,6 +117,7 @@ print("  APNs Key ID : \(resolvedKeyID)")
 print("  Team ID     : \(teamID)")
 print("  Bundle ID   : \(bundleID)")
 print("  Relays      : \(relays.joined(separator: ", "))")
+print("  TTL         : \(ttlDays) day(s)")
 print("  Registered  : \(store.pubkeyCount) pubkey(s)")
 
 let server = POSIXHTTPServer(port: port, router: router)

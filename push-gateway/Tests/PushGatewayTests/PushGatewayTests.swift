@@ -262,6 +262,99 @@ struct PushGatewayTests {
         try await Task.sleep(for: .milliseconds(80))
         #expect(deliveredURLs.snapshot.count == 2) // 1 from test-push + 1 from deduplicated relay event
     }
+
+    @Test func registrationsExpireAfterInactivityTTLAndRefreshExtendsLifetime() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedValue(baseDate)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-ttl-\(UUID().uuidString)", isDirectory: true)
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = RegistrationStore(
+            persistenceURL: persistURL,
+            registrationTTL: RegistrationStore.defaultRegistrationTTL,
+            now: { clock.value }
+        )
+
+        let pubkeyA = String(repeating: "a", count: 64)
+        let pubkeyB = String(repeating: "b", count: 64)
+        store.register(
+            pubkeyHex: pubkeyA,
+            device: DeviceRegistration(
+                token: "aaaa1111",
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate
+            ),
+            now: baseDate
+        )
+        store.register(
+            pubkeyHex: pubkeyB,
+            device: DeviceRegistration(
+                token: "bbbb2222",
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate
+            ),
+            now: baseDate
+        )
+        #expect(store.pubkeyCount == 2)
+
+        // Day 20: pubkeyA refreshes its registration; pubkeyB stays inactive.
+        let day20 = baseDate.addingTimeInterval(20 * 24 * 60 * 60)
+        clock.value = day20
+        store.register(
+            pubkeyHex: pubkeyA,
+            device: DeviceRegistration(
+                token: "aaaa1111",
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: day20
+            ),
+            now: day20
+        )
+
+        // Day 29: both are still active.
+        let day29 = baseDate.addingTimeInterval(29 * 24 * 60 * 60)
+        clock.value = day29
+        #expect(store.pubkeyCount == 2)
+
+        // Day 30: pubkeyB hits the 30-day inactivity TTL and is pruned; pubkeyA survives.
+        let day30 = baseDate.addingTimeInterval(30 * 24 * 60 * 60)
+        clock.value = day30
+        let removed = store.pruneExpired(now: day30)
+        #expect(removed == 1)
+        #expect(store.pubkeyCount == 1)
+        #expect(store.devices(forPubkeyHex: pubkeyB, now: day30).isEmpty)
+        #expect(store.devices(forPubkeyHex: pubkeyA, now: day30).count == 1)
+
+        // Reloading from disk at Day 50 (30 days after Day 20) prunes pubkeyA as well.
+        let day50 = day20.addingTimeInterval(30 * 24 * 60 * 60)
+        let reloaded = RegistrationStore(
+            persistenceURL: persistURL,
+            registrationTTL: RegistrationStore.defaultRegistrationTTL,
+            now: { day50 }
+        )
+        #expect(reloaded.pubkeyCount == 0)
+        #expect(reloaded.allRegisteredPubkeys.isEmpty)
+    }
+}
+
+private final class LockedValue<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: T
+    init(_ initial: T) { self.storage = initial }
+    var value: T {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
+    }
 }
 
 private final class LockedList<T: Sendable>: @unchecked Sendable {

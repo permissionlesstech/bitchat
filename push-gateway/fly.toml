@@ -18,6 +18,7 @@ primary_region = "sjc"
   APNS_TEAM_ID = "L3N5LHJD5Y"
   APNS_BUNDLE_ID = "chat.bitchat"
   PUSH_DATA_PATH = "/data/registrations.json"
+  PUSH_TTL_DAYS = "30"
   PUBLIC_ORIGINS = "https://bitchat-push.fly.dev"
 
 [mounts]

@@ -30,7 +30,9 @@ public final class RelayWatcher: @unchecked Sendable {
     private let apns: APNSClient
     private let lock = NSLock()
     private var isRunning = false
+    private var sweepTimer: DispatchSourceTimer?
     private let subscriptionID = "bitchat-push-1059"
+    private static let expirySweepIntervalSeconds: TimeInterval = 3600
 
     #if os(Linux)
     private let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
@@ -58,7 +60,10 @@ public final class RelayWatcher: @unchecked Sendable {
     public var relayCount: Int { relayURLs.count }
 
     public func start() {
-        lock.withLock { isRunning = true }
+        lock.withLock {
+            isRunning = true
+            startExpirySweepTimerLocked()
+        }
         for url in relayURLs {
             connect(url: url)
         }
@@ -66,26 +71,47 @@ public final class RelayWatcher: @unchecked Sendable {
 
     public func stop() {
         #if os(Linux)
-        let sockets: [WebSocket] = lock.withLock {
+        let (sockets, timer): ([WebSocket], DispatchSourceTimer?) = lock.withLock {
             isRunning = false
+            let t = sweepTimer
+            sweepTimer = nil
             let all = Array(socketsByURL.values)
             socketsByURL.removeAll()
-            return all
+            return (all, t)
         }
+        timer?.cancel()
         for ws in sockets {
             _ = ws.close(code: .goingAway)
         }
         #else
-        let tasks: [URLSessionWebSocketTask] = lock.withLock {
+        let (tasks, timer): ([URLSessionWebSocketTask], DispatchSourceTimer?) = lock.withLock {
             isRunning = false
+            let t = sweepTimer
+            sweepTimer = nil
             let all = Array(tasksByURL.values)
             tasksByURL.removeAll()
-            return all
+            return (all, t)
         }
+        timer?.cancel()
         for task in tasks {
             task.cancel(with: .goingAway, reason: nil)
         }
         #endif
+    }
+
+    private func startExpirySweepTimerLocked() {
+        sweepTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let interval = Int(Self.expirySweepIntervalSeconds)
+        timer.schedule(deadline: .now() + .seconds(interval), repeating: .seconds(interval))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            if self.store.pruneExpired() > 0 {
+                self.refreshSubscriptions()
+            }
+        }
+        timer.resume()
+        sweepTimer = timer
     }
 
     /// Re-sends the kind-1059 `#p` filter across all connected relays whenever the

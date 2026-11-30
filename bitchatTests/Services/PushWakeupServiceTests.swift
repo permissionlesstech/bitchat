@@ -691,6 +691,64 @@ struct PushWakeupServiceTests {
         let messages = runtime.conversations.conversationsByID[.directPeer(expectedPeerID)]?.messages ?? []
         #expect(messages.contains(where: { $0.id == "verified-rumor-1" && $0.content == "authentic NIP-17 message" }))
     }
+
+    @Test func effectiveGatewayURLPinsDefaultWhenCustomOverridesDisallowed() throws {
+        let suiteName = "push-pin-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PushWakeupSettings.setGatewayURL("https://custom.example.com", in: defaults)
+        #expect(PushWakeupSettings.effectiveGatewayURL(in: defaults, allowCustom: true) == "https://custom.example.com")
+        #expect(PushWakeupSettings.effectiveGatewayURL(in: defaults, allowCustom: false) == PushWakeupSettings.defaultGatewayURL)
+    }
+
+    @Test @MainActor func refreshRegistrationIfNeededRefreshesOnlyAfterInterval() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-refresh-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = MutableBox<Date>(baseDate)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { true },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { clock.value }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xAA, 0xBB, 0xCC, 0xDD]))
+        await service.configure(enabled: true, gatewayURL: PushWakeupSettings.defaultGatewayURL)
+        #expect(requestBox.all.count == 1)
+        #expect(PushWakeupSettings.lastSyncedAt(in: defaults) == baseDate)
+
+        // Day 3: still fresh, refresh should be a no-op.
+        clock.value = baseDate.addingTimeInterval(3 * 24 * 60 * 60)
+        await service.refreshRegistrationIfNeeded()
+        #expect(requestBox.all.count == 1)
+
+        // Day 7: refresh interval elapsed, should re-register and update lastSyncedAt.
+        let day7 = baseDate.addingTimeInterval(PushWakeupSettings.registrationRefreshInterval)
+        clock.value = day7
+        await service.refreshRegistrationIfNeeded()
+        #expect(requestBox.all.count == 2)
+        #expect(PushWakeupSettings.lastSyncedAt(in: defaults) == day7)
+    }
 }
 
 private actor AsyncGate {

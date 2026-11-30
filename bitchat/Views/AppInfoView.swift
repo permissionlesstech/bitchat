@@ -46,7 +46,9 @@ struct AppInfoView: View {
     @State private var showCashuWalletSheet = false
     @State private var showIdentitySyncSheet = false
     @State private var pushWakeupEnabled = PushWakeupSettings.isEnabled()
+    #if DEBUG
     @State private var pushGatewayInput = PushWakeupSettings.effectiveGatewayURL()
+    #endif
     @State private var privacyMode = PrivacyModeSettings.mode
     @State private var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
     @State private var sendReadReceipts = PrivacyModeSettings.sendReadReceipts
@@ -889,13 +891,17 @@ struct AppInfoView: View {
                 settingsCard {
                     settingToggle(
                         title: Text(String(localized: "push.wakeup.title", defaultValue: "Background Push Wake-Ups", comment: "Settings toggle title for opt-in blinded background push wake-ups")),
-                        subtitle: Text(String(localized: "push.wakeup.subtitle", defaultValue: "Receives silent wake pings over Tor so Nostr DMs arrive while backgrounded. Always off in Stealth Mode.", comment: "Settings toggle subtitle for blinded background push wake-ups")),
+                        subtitle: Text(String(localized: "push.wakeup.subtitle", defaultValue: "Receives encrypted push alerts (registered over Tor unless disabled) so Nostr DMs arrive while backgrounded. Always off in Stealth Mode.", comment: "Settings toggle subtitle for blinded background push wake-ups")),
                         isOn: Binding(
                             get: { pushWakeupEnabled && privacyMode == .everyday },
                             set: { newValue in
                                 pushWakeupEnabled = newValue
                                 Task {
+                                    #if DEBUG
                                     await pushWakeupService.configure(enabled: newValue, gatewayURL: pushGatewayInput)
+                                    #else
+                                    await pushWakeupService.configure(enabled: newValue)
+                                    #endif
                                 }
                             }
                         )
@@ -904,6 +910,7 @@ struct AppInfoView: View {
 
                     if pushWakeupEnabled && privacyMode == .everyday {
                         VStack(alignment: .leading, spacing: 6) {
+                            #if DEBUG
                             HStack(spacing: 8) {
                                 TextField(
                                     String(localized: "push.wakeup.gateway_placeholder", defaultValue: "https://bitchat-push.fly.dev", comment: "Placeholder for the optional push wakeup gateway URL"),
@@ -926,6 +933,7 @@ struct AppInfoView: View {
                                 }
                                 .buttonStyle(.plain)
                             }
+                            #endif
 
                             pushWakeupStatusLabel
                         }
