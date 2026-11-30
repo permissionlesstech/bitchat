@@ -50,6 +50,9 @@ struct AppInfoView: View {
     @State private var privacyMode = PrivacyModeSettings.mode
     @State private var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
     @State private var sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+    #if os(iOS)
+    @State private var hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+    #endif
     private let pttPreferences = PTTPreferences.shared
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
@@ -179,6 +182,11 @@ struct AppInfoView: View {
             static let privacyTitle = String(localized: "app_info.settings.privacy.title", defaultValue: "PRIVACY", comment: "Section header (uppercase) for privacy settings such as hiding notification previews")
             static let hidePreviewsTitle = String(localized: "app_info.settings.hide_previews.title", defaultValue: "Hide Message Previews", comment: "Title of the setting that keeps message text, sender names, and geohashes out of lock-screen notifications")
             static let hidePreviewsSubtitle = String(localized: "app_info.settings.hide_previews.subtitle", defaultValue: "Notifications say something arrived without showing the message, sender, or place. Anyone holding your locked phone learns nothing from the lock screen. On by default.", comment: "Subtitle explaining what hiding notification message previews does")
+            #if os(iOS)
+            static let hideAppSwitcherTitle = String(localized: "app_info.settings.hide_app_switcher.title", defaultValue: "Hide Screen in App Switcher", comment: "Title of the iOS setting that covers the screen with a placeholder when backgrounded")
+            static let hideAppSwitcherSubtitle = String(localized: "app_info.settings.hide_app_switcher.subtitle", defaultValue: "Covers the screen when you leave bitchat so iOS doesn't save a snapshot of your open chat. Off by default in Everyday Mode for faster app switching; always on in Stealth Mode or when chat history is off.", comment: "Subtitle explaining what hiding the screen in the iOS app switcher does")
+            static let ramOnlyAlwaysOnNote = String(localized: "app_info.settings.ram_only.always_on", defaultValue: "Always on while chat history is off.", comment: "Caption shown under app-switcher privacy when forced on because local chat history is disabled")
+            #endif
 
             static let dangerTitle = String(localized: "app_info.settings.danger.title", defaultValue: "DANGER ZONE", comment: "Section header (uppercase) for destructive actions in settings")
             static let panicButton = String(localized: "app_info.settings.danger.panic_button", defaultValue: "Panic Wipe", comment: "Button in the settings danger zone that erases all local data after confirmation")
@@ -356,6 +364,9 @@ struct AppInfoView: View {
             privacyMode = PrivacyModeSettings.mode
             persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
             sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+            #if os(iOS)
+            hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+            #endif
             hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -481,6 +492,9 @@ struct AppInfoView: View {
                                 )
                                 persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
                                 sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+                                #if os(iOS)
+                                hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+                                #endif
                                 hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
                             }
                         )
@@ -748,6 +762,9 @@ struct AppInfoView: View {
                             set: { newValue in
                                 persistPrivateHistory = newValue
                                 PrivacyModeSettings.setPersistPrivateHistory(newValue)
+                                #if os(iOS)
+                                hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+                                #endif
                                 if !newValue {
                                     onClearPersistedHistory?()
                                 }
@@ -792,6 +809,33 @@ struct AppInfoView: View {
                             .foregroundColor(secondaryTextColor)
                     }
                 }
+
+                #if os(iOS)
+                settingsCard {
+                    let forcedOn = privacyMode == .stealth || !persistPrivateHistory
+                    settingToggle(
+                        title: Text(verbatim: Strings.Settings.hideAppSwitcherTitle),
+                        subtitle: Text(verbatim: Strings.Settings.hideAppSwitcherSubtitle),
+                        isOn: Binding(
+                            get: { hideAppSwitcherScreen || forcedOn },
+                            set: { newValue in
+                                hideAppSwitcherScreen = newValue
+                                PrivacyModeSettings.setHideAppSwitcherScreen(newValue)
+                            }
+                        )
+                    )
+                    .disabled(forcedOn)
+                    if privacyMode == .stealth {
+                        Text(verbatim: Strings.Settings.stealthAlwaysOnNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    } else if !persistPrivateHistory {
+                        Text(verbatim: Strings.Settings.ramOnlyAlwaysOnNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    }
+                }
+                #endif
             }
 
             // Wallet, Backup & Multi-Device, and Background Push Wake-Ups
