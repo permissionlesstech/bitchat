@@ -365,6 +365,7 @@ final class NostrInboundPipeline {
         // @MainActor right here — eliminates a redundant pre-decrypt MainActor.run
         // hop while keeping `recordProcessedNostrEvent` gated behind `wipeGeneration`.
         let wipeGeneration = self.wipeGeneration
+        let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
         let resolvedGeohash = geohash ?? context.currentGeohash
         Task.detached(priority: .userInitiated) { [weak self] in
             await self?.decryptAndDeliverGiftWrap(
@@ -373,6 +374,7 @@ final class NostrInboundPipeline {
                 isGeohashDM: true,
                 geohash: resolvedGeohash,
                 wipeGeneration: wipeGeneration,
+                keyCacheGeneration: keyCacheGeneration,
                 outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
             )
         }
@@ -389,6 +391,7 @@ final class NostrInboundPipeline {
         }
 
         let wipeGeneration = self.wipeGeneration
+        let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
         Task.detached(priority: .userInitiated) { [weak self] in
             await self?.decryptAndDeliverGiftWrap(
                 giftWrap,
@@ -396,6 +399,7 @@ final class NostrInboundPipeline {
                 isGeohashDM: false,
                 geohash: nil,
                 wipeGeneration: wipeGeneration,
+                keyCacheGeneration: keyCacheGeneration,
                 outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
             )
         }
@@ -406,22 +410,23 @@ final class NostrInboundPipeline {
         outerSignatureAlreadyVerified: Bool = false
     ) async {
         guard let context else { return }
-        let preDecrypt: (identity: NostrIdentity, wipeGeneration: UInt64)? = await MainActor.run {
+        let preDecrypt: (identity: NostrIdentity, wipeGeneration: UInt64, keyCacheGeneration: UInt64)? = await MainActor.run {
             guard !context.hasProcessedNostrEvent(giftWrap.id),
                   self.inFlightGiftWrapIDs.insert(giftWrap.id).inserted else { return nil }
             guard let identity = context.currentNostrIdentity() else {
                 self.inFlightGiftWrapIDs.remove(giftWrap.id)
                 return nil
             }
-            return (identity, self.wipeGeneration)
+            return (identity, self.wipeGeneration, NostrProtocol.currentSharedKeyCacheGeneration())
         }
-        guard let (recipientIdentity, wipeGeneration) = preDecrypt else { return }
+        guard let (recipientIdentity, wipeGeneration, keyCacheGeneration) = preDecrypt else { return }
         await decryptAndDeliverGiftWrap(
             giftWrap,
             recipientIdentity: recipientIdentity,
             isGeohashDM: false,
             geohash: nil,
             wipeGeneration: wipeGeneration,
+            keyCacheGeneration: keyCacheGeneration,
             outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
         )
     }
@@ -434,6 +439,7 @@ final class NostrInboundPipeline {
         isGeohashDM: Bool,
         geohash: String?,
         wipeGeneration: UInt64,
+        keyCacheGeneration: UInt64,
         outerSignatureAlreadyVerified: Bool
     ) async {
         guard let context else { return }
@@ -452,7 +458,8 @@ final class NostrInboundPipeline {
             decrypted = try NostrProtocol.decryptPrivateMessageDetailed(
                 giftWrap: giftWrap,
                 recipientIdentity: recipientIdentity,
-                outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
+                outerSignatureAlreadyVerified: outerSignatureAlreadyVerified,
+                sharedKeyCacheGeneration: keyCacheGeneration
             )
         } catch {
             _ = await finishRecordingIfValid()

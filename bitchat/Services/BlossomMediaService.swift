@@ -374,28 +374,66 @@ final class BlossomMediaService {
 /// `Data` appends while enforcing `maximumBytes` before allocation and rejecting
 /// non-HTTPS / private-host redirects.
 final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    typealias RedirectPolicy = @Sendable (_ originalRequest: URLRequest, _ newRequest: URLRequest) -> Bool
+
+    /// Default redirect policy for clearnet Blossom transfers: only follow
+    /// validated remote HTTPS redirects, refusing downgrades and private hosts.
+    static let httpsOnlyRedirectPolicy: RedirectPolicy = { _, newRequest in
+        guard let urlString = newRequest.url?.absoluteString else { return false }
+        return NostrProtocol.validatedRemoteHTTPSURL(urlString) != nil
+    }
+
+    /// Tor-aware redirect policy for Cashu mints and Push gateways: permits
+    /// validated remote HTTPS redirects as well as same-host HTTP `.onion`
+    /// canonicalization redirects when Tor is enabled.
+    static let torAwareRedirectPolicy: RedirectPolicy = { originalRequest, newRequest in
+        guard let newURL = newRequest.url,
+              let newHost = newURL.host?.lowercased(),
+              !newHost.isEmpty else {
+            return false
+        }
+        let allowOnion = NetworkActivationService.persistedTorPreference()
+        guard CashuMintClient.validatedMintBaseURL(newURL.absoluteString, allowOnion: allowOnion) != nil else {
+            return false
+        }
+        if newURL.scheme?.lowercased() == "http" {
+            return newHost.hasSuffix(".onion")
+                && originalRequest.url?.host?.lowercased() == newHost
+        }
+        return true
+    }
+
     private let maximumBytes: Int
+    private let originalRequest: URLRequest
+    private let redirectPolicy: RedirectPolicy
     private let lock = NSLock()
     private var buffer = Data()
-    private var statusCode = 0
     private var httpResponse: HTTPURLResponse?
     private var continuation: CheckedContinuation<(Data, HTTPURLResponse?), Error>?
     private var settled = false
     private weak var task: URLSessionDataTask?
 
-    private init(maximumBytes: Int) {
+    private init(
+        originalRequest: URLRequest,
+        maximumBytes: Int,
+        redirectPolicy: @escaping RedirectPolicy
+    ) {
+        self.originalRequest = originalRequest
         self.maximumBytes = maximumBytes
+        self.redirectPolicy = redirectPolicy
     }
 
     static func fetch(
         request: URLRequest,
         using session: URLSession,
-        maximumBytes: Int
+        maximumBytes: Int,
+        redirectPolicy: @escaping RedirectPolicy = BlossomChunkedHTTPReader.httpsOnlyRedirectPolicy
     ) async throws -> (Data, Int) {
         let (data, http) = try await fetchOptionalResponse(
             request: request,
             using: session,
-            maximumBytes: maximumBytes
+            maximumBytes: maximumBytes,
+            redirectPolicy: redirectPolicy
         )
         return (data, http?.statusCode ?? 0)
     }
@@ -403,12 +441,14 @@ final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, @uncheck
     static func fetchHTTPResponse(
         request: URLRequest,
         using session: URLSession,
-        maximumBytes: Int
+        maximumBytes: Int,
+        redirectPolicy: @escaping RedirectPolicy = BlossomChunkedHTTPReader.httpsOnlyRedirectPolicy
     ) async throws -> (Data, HTTPURLResponse) {
         let (data, http) = try await fetchOptionalResponse(
             request: request,
             using: session,
-            maximumBytes: maximumBytes
+            maximumBytes: maximumBytes,
+            redirectPolicy: redirectPolicy
         )
         guard let http else {
             throw URLError(.badServerResponse)
@@ -419,9 +459,14 @@ final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, @uncheck
     private static func fetchOptionalResponse(
         request: URLRequest,
         using session: URLSession,
-        maximumBytes: Int
+        maximumBytes: Int,
+        redirectPolicy: @escaping RedirectPolicy
     ) async throws -> (Data, HTTPURLResponse?) {
-        let reader = BlossomChunkedHTTPReader(maximumBytes: maximumBytes)
+        let reader = BlossomChunkedHTTPReader(
+            originalRequest: request,
+            maximumBytes: maximumBytes,
+            redirectPolicy: redirectPolicy
+        )
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let dataTask = session.dataTask(with: request)
@@ -491,9 +536,7 @@ final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, @uncheck
         _ = session
         _ = task
         _ = response
-        // Only follow validated remote HTTPS redirects; refuse downgrades or private hosts.
-        if let urlString = request.url?.absoluteString,
-           NostrProtocol.validatedRemoteHTTPSURL(urlString) != nil {
+        if redirectPolicy(originalRequest, request) {
             completionHandler(request)
         } else {
             completionHandler(nil)
@@ -508,7 +551,6 @@ final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, @uncheck
     ) {
         _ = session
         let http = response as? HTTPURLResponse
-        let code = http?.statusCode ?? 0
         let expected = http?.expectedContentLength ?? -1
         if expected > Int64(maximumBytes) {
             completionHandler(.cancel)
@@ -516,7 +558,6 @@ final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, @uncheck
             return
         }
         lock.lock()
-        statusCode = code
         httpResponse = http
         if expected > 0 {
             buffer.reserveCapacity(Int(expected))

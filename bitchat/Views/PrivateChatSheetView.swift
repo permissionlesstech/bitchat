@@ -40,7 +40,7 @@ struct ContentPrivateChatSheetView: View {
         return privateSearchMatches[idx]
     }
 
-    private func schedulePrivateSearch(for query: String) {
+    private func schedulePrivateSearch(for query: String, jumpToLatest: Bool = true) {
         searchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isSearchPresented, !trimmed.isEmpty, let peer = privateConversationModel.selectedPeerID else {
@@ -48,6 +48,7 @@ struct ContentPrivateChatSheetView: View {
             searchMatchIndex = nil
             return
         }
+        let previousActiveID = activePrivateSearchMessageID
         searchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 80_000_000)
             guard !Task.isCancelled, isSearchPresented else { return }
@@ -56,8 +57,16 @@ struct ContentPrivateChatSheetView: View {
                 query: query
             )
             privateSearchMatches = latest
-            searchMatchIndex = latest.isEmpty ? nil : latest.count - 1
-            searchJumpNonce &+= 1
+            if latest.isEmpty {
+                searchMatchIndex = nil
+            } else if jumpToLatest {
+                searchMatchIndex = latest.count - 1
+                searchJumpNonce &+= 1
+            } else if let previousActiveID, let keptIndex = latest.firstIndex(of: previousActiveID) {
+                searchMatchIndex = keptIndex
+            } else {
+                searchMatchIndex = min(searchMatchIndex ?? (latest.count - 1), latest.count - 1)
+            }
         }
     }
 
@@ -167,6 +176,8 @@ struct ContentPrivateChatSheetView: View {
 
             if isSearchPresented {
                 let matches = privateSearchMatches
+                let peerMessages = privateConversationModel.selectedPeerID.map { privateInboxModel.messages(for: $0) } ?? []
+                let timelineToken = "\(privateConversationModel.selectedPeerID?.id ?? "")|\(peerMessages.count)|\(peerMessages.first?.id ?? "")|\(peerMessages.last?.id ?? "")|\(peerMessages.last?.content.utf8.count ?? 0)"
                 ChatSearchBar(
                     query: $searchQuery,
                     matchCount: matches.count,
@@ -200,7 +211,10 @@ struct ContentPrivateChatSheetView: View {
                     }
                 )
                 .onChange(of: searchQuery) { _, newQuery in
-                    schedulePrivateSearch(for: newQuery)
+                    schedulePrivateSearch(for: newQuery, jumpToLatest: true)
+                }
+                .onChange(of: timelineToken) { _, _ in
+                    schedulePrivateSearch(for: searchQuery, jumpToLatest: false)
                 }
             }
 

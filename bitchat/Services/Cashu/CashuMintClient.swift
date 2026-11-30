@@ -112,7 +112,8 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
                     return try await BlossomChunkedHTTPReader.fetchHTTPResponse(
                         request: request,
                         using: session,
-                        maximumBytes: CashuMintClient.maxResponseBytes
+                        maximumBytes: CashuMintClient.maxResponseBytes,
+                        redirectPolicy: BlossomChunkedHTTPReader.torAwareRedirectPolicy
                     )
                 } catch BlossomMediaError.payloadTooLarge {
                     throw CashuMintError.responseTooLarge

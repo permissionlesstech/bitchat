@@ -240,6 +240,7 @@ private struct MessageListContentView: View {
         private var lastTailContentCount = 0
 
         private var targetIDByShortID: [String: String] = [:]
+        private var unresolvedTargetShortIDs: Set<String> = []
         private var actorsByTargetAndEmoji: [String: [String: Set<String>]] = [:]
         private var emojiOrderByTarget: [String: [String]] = [:]
         private var reactionsByMessageID: [String: [AggregatedReaction]] = [:]
@@ -274,17 +275,23 @@ private struct MessageListContentView: View {
                firstID == lastFirstID,
                messages[lastCount - 1].id == lastTailID,
                messages[lastCount - 1].content.utf8.count == lastTailContentCount {
+                var needsRebuild = false
                 for index in lastCount..<count {
-                    applyAppendedMessage(messages[index], isCurrentUser: isCurrentUser)
+                    if applyAppendedMessage(messages[index], isCurrentUser: isCurrentUser) {
+                        needsRebuild = true
+                        break
+                    }
                 }
-                return publish(
-                    contextKey: contextKey,
-                    count: count,
-                    firstID: firstID,
-                    secondID: secondID,
-                    tailID: tailID,
-                    tailContentCount: tailContentCount
-                )
+                if !needsRebuild {
+                    return publish(
+                        contextKey: contextKey,
+                        count: count,
+                        firstID: firstID,
+                        secondID: secondID,
+                        tailID: tailID,
+                        tailContentCount: tailContentCount
+                    )
+                }
             }
 
             // Fast incremental path 2: steady-state single eviction from front + single append at tail.
@@ -301,15 +308,16 @@ private struct MessageListContentView: View {
                 if targetIDByShortID[evictedShort] == evictedID {
                     targetIDByShortID.removeValue(forKey: evictedShort)
                 }
-                applyAppendedMessage(messages[count - 1], isCurrentUser: isCurrentUser)
-                return publish(
-                    contextKey: contextKey,
-                    count: count,
-                    firstID: firstID,
-                    secondID: secondID,
-                    tailID: tailID,
-                    tailContentCount: tailContentCount
-                )
+                if !applyAppendedMessage(messages[count - 1], isCurrentUser: isCurrentUser) {
+                    return publish(
+                        contextKey: contextKey,
+                        count: count,
+                        firstID: firstID,
+                        secondID: secondID,
+                        tailID: tailID,
+                        tailContentCount: tailContentCount
+                    )
+                }
             }
 
             // Full rebuild for context switch, cap jump, edit, or deletion.
@@ -351,6 +359,7 @@ private struct MessageListContentView: View {
             isCurrentUser: (BitchatMessage) -> Bool
         ) {
             targetIDByShortID.removeAll(keepingCapacity: true)
+            unresolvedTargetShortIDs.removeAll(keepingCapacity: true)
             actorsByTargetAndEmoji.removeAll(keepingCapacity: true)
             emojiOrderByTarget.removeAll(keepingCapacity: true)
             reactionsByMessageID.removeAll(keepingCapacity: true)
@@ -368,15 +377,23 @@ private struct MessageListContentView: View {
             }
         }
 
+        /// Returns `true` when an appended target message resolves an earlier
+        /// out-of-order reaction, signaling the caller to fall back to `rebuild`.
         private func applyAppendedMessage(
             _ message: BitchatMessage,
             isCurrentUser: (BitchatMessage) -> Bool
-        ) {
-            guard message.sender != "system" else { return }
+        ) -> Bool {
+            guard message.sender != "system" else { return false }
             if let parsed = MessageInteractionCodec.parseReaction(from: message.content) {
                 applyReaction(parsed, from: message, isCurrentUser: isCurrentUser)
+                return false
             } else {
-                targetIDByShortID[MessageInteractionCodec.shortID(for: message.id)] = message.id
+                let shortID = MessageInteractionCodec.shortID(for: message.id)
+                if unresolvedTargetShortIDs.contains(shortID) {
+                    return true
+                }
+                targetIDByShortID[shortID] = message.id
+                return false
             }
         }
 
@@ -387,6 +404,7 @@ private struct MessageListContentView: View {
         ) {
             consumedControlMessageIDs.insert(message.id)
             guard let targetMessageID = targetIDByShortID[parsed.targetShortID] else {
+                unresolvedTargetShortIDs.insert(parsed.targetShortID)
                 return
             }
 

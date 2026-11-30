@@ -893,7 +893,7 @@ struct ContentView: View {
         return publicSearchMatches[idx]
     }
 
-    private func schedulePublicSearch(for query: String) {
+    private func schedulePublicSearch(for query: String, jumpToLatest: Bool = true) {
         publicSearchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isPublicSearchPresented, !trimmed.isEmpty else {
@@ -901,6 +901,7 @@ struct ContentView: View {
             publicSearchMatchIndex = nil
             return
         }
+        let previousActiveID = activePublicSearchMessageID
         publicSearchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 80_000_000)
             guard !Task.isCancelled, isPublicSearchPresented else { return }
@@ -908,8 +909,16 @@ struct ContentView: View {
                 MessageInteractionCodec.matchingMessageIDs(in: $0.publicChatModel.messages, query: query)
             } ?? []
             publicSearchMatches = latest
-            publicSearchMatchIndex = latest.isEmpty ? nil : latest.count - 1
-            publicSearchJumpNonce &+= 1
+            if latest.isEmpty {
+                publicSearchMatchIndex = nil
+            } else if jumpToLatest {
+                publicSearchMatchIndex = latest.count - 1
+                publicSearchJumpNonce &+= 1
+            } else if let previousActiveID, let keptIndex = latest.firstIndex(of: previousActiveID) {
+                publicSearchMatchIndex = keptIndex
+            } else {
+                publicSearchMatchIndex = min(publicSearchMatchIndex ?? (latest.count - 1), latest.count - 1)
+            }
         }
     }
 
@@ -946,6 +955,8 @@ struct ContentView: View {
             )
 
             if isPublicSearchPresented {
+                let publicMessages = appEnvironmentModels.require("ContentView.publicSearchQuery")?.publicChatModel.messages ?? []
+                let timelineToken = "\(String(describing: locationChannelsModel.selectedChannel))|\(publicMessages.count)|\(publicMessages.first?.id ?? "")|\(publicMessages.last?.id ?? "")|\(publicMessages.last?.content.utf8.count ?? 0)"
                 ChatSearchBar(
                     query: $publicSearchQuery,
                     matchCount: matches.count,
@@ -979,7 +990,10 @@ struct ContentView: View {
                     }
                 )
                 .onChange(of: publicSearchQuery) { _, newQuery in
-                    schedulePublicSearch(for: newQuery)
+                    schedulePublicSearch(for: newQuery, jumpToLatest: true)
+                }
+                .onChange(of: timelineToken) { _, _ in
+                    schedulePublicSearch(for: publicSearchQuery, jumpToLatest: false)
                 }
             }
 

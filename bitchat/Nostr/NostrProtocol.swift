@@ -276,8 +276,10 @@ struct NostrProtocol {
     static func decryptPrivateMessageDetailed(
         giftWrap: NostrEvent,
         recipientIdentity: NostrIdentity,
-        outerSignatureAlreadyVerified: Bool = false
+        outerSignatureAlreadyVerified: Bool = false,
+        sharedKeyCacheGeneration: UInt64? = nil
     ) throws -> DecryptedPrivateMessage {
+        let expectedCacheGeneration = sharedKeyCacheGeneration ?? sharedKeyCache.currentGeneration()
 
         // 0. Validate the untrusted outer envelope before any decryption work.
         guard giftWrap.content.utf8.count <= maximumPrivateEnvelopeCiphertextBytes else {
@@ -334,7 +336,8 @@ struct NostrProtocol {
                 seal: seal,
                 recipientPrivateKey: recipientIdentity.privateKey,
                 recipientPubkeyHex: recipientIdentity.publicKeyHex,
-                format: innerFormat
+                format: innerFormat,
+                expectedCacheGeneration: expectedCacheGeneration
             )
         } catch {
             SecureLogger.error("❌ Failed to open seal: \(error)", category: .session)
@@ -665,7 +668,8 @@ struct NostrProtocol {
         seal: NostrEvent,
         recipientPrivateKey: Data,
         recipientPubkeyHex: String,
-        format: EnvelopeFormat
+        format: EnvelopeFormat,
+        expectedCacheGeneration: UInt64
     ) throws -> NostrEvent {
         let plaintext: Data
         switch format {
@@ -675,7 +679,8 @@ struct NostrProtocol {
                 senderPubkey: seal.pubkey,
                 recipientPrivateKey: recipientPrivateKey,
                 recipientPubkeyHex: recipientPubkeyHex,
-                cacheKey: true // Static-static conversation key: cache across DMs!
+                cacheKey: true, // Static-static conversation key: cache across DMs!
+                expectedCacheGeneration: expectedCacheGeneration
             )
         case .nip44v2:
             let decrypted = try decryptNIP44(
@@ -683,7 +688,8 @@ struct NostrProtocol {
                 senderPubkey: seal.pubkey,
                 recipientPrivateKey: recipientPrivateKey,
                 recipientPubkeyHex: recipientPubkeyHex,
-                cacheKey: true // Static-static NIP-44 conversation key: cache across DMs!
+                cacheKey: true, // Static-static NIP-44 conversation key: cache across DMs!
+                expectedCacheGeneration: expectedCacheGeneration
             )
             plaintext = Data(decrypted.utf8)
         }
@@ -740,6 +746,7 @@ struct NostrProtocol {
         do {
             let convKey: Data
             if cacheKey {
+                let expectedGen = sharedKeyCache.currentGeneration()
                 let pairKey = SharedKeyCache.PairKey(
                     localPubkeyHex: senderKey.xonlyPublicKey.hexEncodedString(),
                     peerPubkeyHex: recipientPubkey
@@ -751,9 +758,9 @@ struct NostrProtocol {
                         privateKey: senderKey.dataRepresentation,
                         peerXOnlyPublicKey: recipientData
                     )
-                    var entry = sharedKeyCache.entry(for: pairKey) ?? SharedKeyCache.Entry()
-                    entry.nip44ConversationKey = convKey
-                    sharedKeyCache.store(entry, for: pairKey)
+                    sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { entry in
+                        entry.nip44ConversationKey = convKey
+                    }
                 }
             } else {
                 convKey = try NIP44v2.conversationKey(
@@ -772,7 +779,8 @@ struct NostrProtocol {
         senderPubkey: String,
         recipientPrivateKey: Data,
         recipientPubkeyHex: String,
-        cacheKey: Bool
+        cacheKey: Bool,
+        expectedCacheGeneration: UInt64? = nil
     ) throws -> String {
         guard ciphertext.utf8.count <= maximumPrivateEnvelopeCiphertextBytes,
               NIP44v2.isLikelyNIP44v2Payload(ciphertext),
@@ -783,6 +791,7 @@ struct NostrProtocol {
         do {
             let convKey: Data
             if cacheKey {
+                let expectedGen = expectedCacheGeneration ?? sharedKeyCache.currentGeneration()
                 let pairKey = SharedKeyCache.PairKey(
                     localPubkeyHex: recipientPubkeyHex,
                     peerPubkeyHex: senderPubkey
@@ -794,9 +803,9 @@ struct NostrProtocol {
                         privateKey: recipientPrivateKey,
                         peerXOnlyPublicKey: senderData
                     )
-                    var entry = sharedKeyCache.entry(for: pairKey) ?? SharedKeyCache.Entry()
-                    entry.nip44ConversationKey = convKey
-                    sharedKeyCache.store(entry, for: pairKey)
+                    sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { entry in
+                        entry.nip44ConversationKey = convKey
+                    }
                 }
             } else {
                 convKey = try NIP44v2.conversationKey(
@@ -840,24 +849,44 @@ struct NostrProtocol {
             var nip44ConversationKey: Data?
         }
         private var cache = BoundedCache<PairKey, Entry>(capacity: 256)
+        private var generation: UInt64 = 0
         private let lock = NSLock()
+
+        func currentGeneration() -> UInt64 {
+            lock.withLock { generation }
+        }
 
         func entry(for pair: PairKey) -> Entry? {
             lock.withLock { cache.value(for: pair) }
         }
 
-        func store(_ entry: Entry, for pair: PairKey) {
-            lock.withLock { _ = cache.set(pair, value: entry, refreshOrder: true) }
+        func update(for pair: PairKey, expectedGeneration: UInt64, mutate: (inout Entry) -> Void) {
+            lock.withLock {
+                guard generation == expectedGeneration else { return }
+                var entry = cache.value(for: pair) ?? Entry()
+                mutate(&entry)
+                _ = cache.set(pair, value: entry, refreshOrder: true)
+            }
         }
 
         func clear() {
-            lock.withLock { cache.removeAll(keepingCapacity: false) }
+            lock.withLock {
+                generation &+= 1
+                cache.removeAll(keepingCapacity: false)
+            }
         }
     }
 
     private static let sharedKeyCache = SharedKeyCache()
 
-    /// Panic-wipe hook: drops all cached ECDH-derived symmetric keys from memory.
+    /// Captures the current shared-key cache generation so off-main DM decrypt
+    /// work started before a panic wipe cannot re-populate the cache afterwards.
+    static func currentSharedKeyCacheGeneration() -> UInt64 {
+        sharedKeyCache.currentGeneration()
+    }
+
+    /// Panic-wipe hook: drops all cached ECDH-derived symmetric keys from memory
+    /// and advances the cache generation to reject stale in-flight writes.
     static func clearCachedSharedKeys() {
         sharedKeyCache.clear()
     }
@@ -872,6 +901,7 @@ struct NostrProtocol {
         }
 
         let key: Data
+        let expectedGen = sharedKeyCache.currentGeneration()
         let senderPubkeyHex = senderKey.xonlyPublicKey.hexEncodedString()
         let pairKey = SharedKeyCache.PairKey(localPubkeyHex: senderPubkeyHex, peerPubkeyHex: recipientPubkey)
         if recipientPubkeyData.count == 32,
@@ -884,9 +914,9 @@ struct NostrProtocol {
             )
             key = try derivePrivateEnvelopeKey(from: sharedSecret)
             if recipientPubkeyData.count == 32 {
-                var entry = sharedKeyCache.entry(for: pairKey) ?? SharedKeyCache.Entry()
-                entry.evenKey = key
-                sharedKeyCache.store(entry, for: pairKey)
+                sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { entry in
+                    entry.evenKey = key
+                }
             }
         }
 
@@ -917,7 +947,8 @@ struct NostrProtocol {
         senderPubkey: String,
         recipientPrivateKey: Data,
         recipientPubkeyHex: String,
-        cacheKey: Bool
+        cacheKey: Bool,
+        expectedCacheGeneration: UInt64? = nil
     ) throws -> Data {
         // Expect BitChat's historical `v2:` private-envelope framing, and
         // bound work before Base64 decoding attacker-sized input.
@@ -943,6 +974,7 @@ struct NostrProtocol {
         }
 
         if senderPubkeyData.count == 32 {
+            let expectedGen = expectedCacheGeneration ?? sharedKeyCache.currentGeneration()
             let pairKey = SharedKeyCache.PairKey(localPubkeyHex: recipientPubkeyHex, peerPubkeyHex: senderPubkey)
             var entry = cacheKey ? (sharedKeyCache.entry(for: pairKey) ?? SharedKeyCache.Entry()) : SharedKeyCache.Entry()
             let tryOddFirst = entry.preferredParity == 0x03
@@ -965,8 +997,13 @@ struct NostrProtocol {
             if let firstKey = try? keyFor(parity: firstParity),
                let pt = try? XChaCha20Poly1305Compat.open(ciphertext: ct, tag: tag, key: firstKey, nonce24: nonce24) {
                 if cacheKey && entry.preferredParity != firstParity {
-                    entry.preferredParity = firstParity
-                    sharedKeyCache.store(entry, for: pairKey)
+                    let evenKey = entry.evenKey
+                    let oddKey = entry.oddKey
+                    sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { stored in
+                        if let evenKey { stored.evenKey = evenKey }
+                        if let oddKey { stored.oddKey = oddKey }
+                        stored.preferredParity = firstParity
+                    }
                 }
                 return pt
             }
@@ -974,8 +1011,13 @@ struct NostrProtocol {
             let secondKey = try keyFor(parity: secondParity)
             let pt = try XChaCha20Poly1305Compat.open(ciphertext: ct, tag: tag, key: secondKey, nonce24: nonce24)
             if cacheKey {
-                entry.preferredParity = secondParity
-                sharedKeyCache.store(entry, for: pairKey)
+                let evenKey = entry.evenKey
+                let oddKey = entry.oddKey
+                sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { stored in
+                    if let evenKey { stored.evenKey = evenKey }
+                    if let oddKey { stored.oddKey = oddKey }
+                    stored.preferredParity = secondParity
+                }
             }
             return pt
         } else {

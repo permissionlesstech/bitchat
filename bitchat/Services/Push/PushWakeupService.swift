@@ -372,7 +372,8 @@ final class PushWakeupService: ObservableObject {
                     return try await BlossomChunkedHTTPReader.fetchHTTPResponse(
                         request: request,
                         using: session,
-                        maximumBytes: PushWakeupService.maxResponseBytes
+                        maximumBytes: PushWakeupService.maxResponseBytes,
+                        redirectPolicy: BlossomChunkedHTTPReader.torAwareRedirectPolicy
                     )
                 } catch BlossomMediaError.payloadTooLarge {
                     throw URLError(.dataLengthExceedsMaximum)
