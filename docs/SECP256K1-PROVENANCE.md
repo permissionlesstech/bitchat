@@ -22,7 +22,7 @@ Every file under `include/` and `src/`, and `COPYING`, is byte-identical to the 
 |---|---|
 | `src/precomputed_ecmult.c` | Cut down to the tables for `ECMULT_WINDOW_SIZE` 8: upstream lines 1–92, 8235–8312 and 16455–16456. Line 9 changes the guard from `> 15` to `> 8`. |
 | `src/precomputed_ecmult_gen.c` | Cut down to the `COMB_BLOCKS == 2`, `COMB_TEETH == 5` table: upstream lines 1–44 and 1775–1779. |
-| `secp256k1_wrapper.c` | Not from upstream. It includes `src/secp256k1.c` and silences one clang warning (#1927). |
+| `secp256k1_wrapper.c` | Local wrapper for `src/secp256k1.c` that suppresses Clang's `-Wshorten-64-to-32` diagnostic in that translation unit. [BitChat #1927](https://github.com/permissionlesstech/bitchat/pull/1927) · [Upstream diagnostic log](https://github.com/bitcoin-core/secp256k1/pull/1801) |
 
 Only the `ecdh`, `extrakeys` and `schnorrsig` modules are vendored and enabled. `Package.swift` sets `ECMULT_WINDOW_SIZE=8`, `COMB_BLOCKS=2` and `COMB_TEETH=5` to match the cut-down tables. A larger window or other `COMB_*` values stop the build with an `#error`.
 
@@ -62,4 +62,15 @@ curl -sL https://raw.githubusercontent.com/bitcoin-core/secp256k1/1a53f4961f337b
 1. Read the release notes of the new upstream tag, and look for security fixes.
 2. Copy the same files from the new tag, and cut the two tables down again for the settings in `Package.swift`.
 3. Update the tag, the commit and the line ranges in this note.
-4. Run `swift test --package-path localPackages/BitSecp256k1` and the app tests.
+4. Compare the narrowing diagnostics from the old and new pins using the check below.
+5. Run `swift test --package-path localPackages/BitSecp256k1` and the app tests.
+
+### Check narrowing diagnostics
+
+Make a temporary copy of `localPackages/BitSecp256k1` at each pin, omitting any `.build` directory. In each copy, comment out the `#pragma clang diagnostic ignored "-Wshorten-64-to-32"` line in `Sources/CLibSecp256k1/secp256k1_wrapper.c`. Run the following command from each copy with the same toolchain.
+
+```sh
+swift build -Xcc -Wshorten-64-to-32
+```
+
+Compare the reported warning sites and inspect any new ones before adopting the new pin. If the candidate build reports zero warnings in this category from the vendored entry point on the affected configuration, reassess whether the wrapper is still needed.
