@@ -71,11 +71,16 @@ struct BlossomMediaDependencies {
         },
         performRequest: { request, maxBytes in
             let session = await MainActor.run { TorURLSession.shared.session }
-            return try await BlossomChunkedHTTPReader.fetch(
-                request: request,
-                using: session,
-                maximumBytes: maxBytes
-            )
+            do {
+                let (data, http) = try await BoundedHTTPDataReader.fetchResponse(
+                    request: request,
+                    using: session,
+                    maximumBytes: maxBytes
+                )
+                return (data, http.statusCode)
+            } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
+                throw BlossomMediaError.payloadTooLarge
+            }
         },
         now: Date.init
     )
@@ -124,6 +129,8 @@ final class BlossomMediaService {
     }
 
     private let cache = VerifiedImageCache()
+    private var panicGeneration: UInt64 = 0
+    private var cacheInvalidationGenerationByHash: [String: UInt64] = [:]
     private let defaults: UserDefaults
     private let dependencies: BlossomMediaDependencies
 
@@ -361,238 +368,235 @@ final class BlossomMediaService {
         return (cgImage, cost)
     }
 
-    /// Panic-wipe hook: clears cached decrypted/verified remote images and
-    /// resets any custom Blossom server preference.
+    /// Panic-wipe hook: clears cached decrypted/verified remote images,
+    /// invalidates in-flight remote-media cache writes, and resets any custom
+    /// Blossom server preference.
     func resetForPanic() {
+        panicGeneration &+= 1
+        cacheInvalidationGenerationByHash.removeAll()
         cache.reset()
         defaults.removeObject(forKey: Self.serverURLKey)
-    }
-}
-
-/// Chunked, byte-bounded `URLSessionDataDelegate` reader for Blossom, Cashu, and
-/// Push HTTP transfers. Replaces byte-by-byte `AsyncBytes` iteration with chunked
-/// `Data` appends while enforcing `maximumBytes` before allocation and rejecting
-/// non-HTTPS / private-host redirects.
-final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    typealias RedirectPolicy = @Sendable (_ originalRequest: URLRequest, _ newRequest: URLRequest) -> Bool
-
-    /// Default redirect policy for clearnet Blossom transfers: only follow
-    /// validated remote HTTPS redirects, refusing downgrades and private hosts.
-    static let httpsOnlyRedirectPolicy: RedirectPolicy = { _, newRequest in
-        guard let urlString = newRequest.url?.absoluteString else { return false }
-        return NostrProtocol.validatedRemoteHTTPSURL(urlString) != nil
+        Self.clearEncryptedRemoteMediaCache()
     }
 
-    /// Tor-aware redirect policy for Cashu mints and Push gateways: permits
-    /// validated remote HTTPS redirects as well as same-host HTTP `.onion`
-    /// canonicalization redirects when Tor is enabled.
-    static let torAwareRedirectPolicy: RedirectPolicy = { originalRequest, newRequest in
-        guard let newURL = newRequest.url,
-              let newHost = newURL.host?.lowercased(),
-              !newHost.isEmpty else {
-            return false
-        }
-        let allowOnion = NetworkActivationService.persistedTorPreference()
-        guard CashuMintClient.validatedMintBaseURL(newURL.absoluteString, allowOnion: allowOnion) != nil else {
-            return false
-        }
-        if newURL.scheme?.lowercased() == "http" {
-            return newHost.hasSuffix(".onion")
-                && originalRequest.url?.host?.lowercased() == newHost
-        }
-        return true
-    }
+    // MARK: - End-to-End Encrypted Remote Media (1:1 DMs & Groups)
 
-    private let maximumBytes: Int
-    private let originalRequest: URLRequest
-    private let redirectPolicy: RedirectPolicy
-    private let lock = NSLock()
-    private var buffer = Data()
-    private var httpResponse: HTTPURLResponse?
-    private var continuation: CheckedContinuation<(Data, HTTPURLResponse?), Error>?
-    private var settled = false
-    private weak var task: URLSessionDataTask?
+    nonisolated static let maxEncryptedMediaBytes = 2 * 1024 * 1024
 
-    private init(
-        originalRequest: URLRequest,
-        maximumBytes: Int,
-        redirectPolicy: @escaping RedirectPolicy
-    ) {
-        self.originalRequest = originalRequest
-        self.maximumBytes = maximumBytes
-        self.redirectPolicy = redirectPolicy
-    }
-
-    static func fetch(
-        request: URLRequest,
-        using session: URLSession,
-        maximumBytes: Int,
-        redirectPolicy: @escaping RedirectPolicy = BlossomChunkedHTTPReader.httpsOnlyRedirectPolicy
-    ) async throws -> (Data, Int) {
-        let (data, http) = try await fetchOptionalResponse(
-            request: request,
-            using: session,
-            maximumBytes: maximumBytes,
-            redirectPolicy: redirectPolicy
+    nonisolated static func encryptedMediaCacheDirectory(create: Bool = false) throws -> URL {
+        let base = try FileManager.default.url(
+            for: .cachesDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: create
         )
-        return (data, http?.statusCode ?? 0)
-    }
-
-    static func fetchHTTPResponse(
-        request: URLRequest,
-        using session: URLSession,
-        maximumBytes: Int,
-        redirectPolicy: @escaping RedirectPolicy = BlossomChunkedHTTPReader.httpsOnlyRedirectPolicy
-    ) async throws -> (Data, HTTPURLResponse) {
-        let (data, http) = try await fetchOptionalResponse(
-            request: request,
-            using: session,
-            maximumBytes: maximumBytes,
-            redirectPolicy: redirectPolicy
-        )
-        guard let http else {
-            throw URLError(.badServerResponse)
+        let dir = base.appendingPathComponent("bitchat-encrypted-media", isDirectory: true)
+        if create {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        return (data, http)
+        return dir
     }
 
-    private static func fetchOptionalResponse(
-        request: URLRequest,
-        using session: URLSession,
-        maximumBytes: Int,
-        redirectPolicy: @escaping RedirectPolicy
-    ) async throws -> (Data, HTTPURLResponse?) {
-        let reader = BlossomChunkedHTTPReader(
-            originalRequest: request,
-            maximumBytes: maximumBytes,
-            redirectPolicy: redirectPolicy
+    nonisolated static func cachedDecryptedFileURL(for descriptor: EncryptedRemoteMediaDescriptor) -> URL? {
+        guard let dir = try? encryptedMediaCacheDirectory(create: false) else { return nil }
+        let safeHash = descriptor.p.lowercased().filter { $0.isHexDigit }
+        guard safeHash.count == 64 else { return nil }
+        let url = dir.appendingPathComponent("\(safeHash).\(descriptor.safeFileExtension)")
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    nonisolated static func precacheDecryptedFile(
+        plaintext: Data,
+        descriptor: EncryptedRemoteMediaDescriptor
+    ) -> URL? {
+        guard let dir = try? encryptedMediaCacheDirectory(create: true) else { return nil }
+        let safeHash = descriptor.p.lowercased().filter { $0.isHexDigit }
+        guard safeHash.count == 64 else { return nil }
+        let target = dir.appendingPathComponent("\(safeHash).\(descriptor.safeFileExtension)")
+        do {
+            #if os(iOS)
+            try plaintext.write(to: target, options: [.atomic, .completeFileProtection])
+            #else
+            try plaintext.write(to: target, options: [.atomic])
+            #endif
+            return target
+        } catch {
+            return nil
+        }
+    }
+
+    nonisolated static func clearEncryptedRemoteMediaCache() {
+        guard let dir = try? encryptedMediaCacheDirectory(create: false) else { return }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    /// Invalidates any in-flight download for `descriptor`'s plaintext hash
+    /// (so a pending `/clear` or message deletion cannot write stale plaintext
+    /// after removal) and deletes any file already cached on disk.
+    func invalidateEncryptedMediaCache(for descriptor: EncryptedRemoteMediaDescriptor) {
+        let hashKey = descriptor.p.lowercased()
+        cacheInvalidationGenerationByHash[hashKey, default: 0] &+= 1
+        Self.removeCachedDecryptedFile(for: descriptor)
+    }
+
+    private func isDownloadValid(panicGen: UInt64, hashKey: String, hashGen: UInt64) -> Bool {
+        !Task.isCancelled
+            && panicGeneration == panicGen
+            && (cacheInvalidationGenerationByHash[hashKey] ?? 0) == hashGen
+    }
+
+    /// Removes the decrypted local cache file for a single encrypted remote
+    /// media attachment and purges decoded image/waveform caches.
+    static func removeCachedDecryptedFile(for descriptor: EncryptedRemoteMediaDescriptor) {
+        guard let url = cachedDecryptedFileURL(for: descriptor) else { return }
+        ImageDownsampler.purge(url: url)
+        WaveformCache.shared.purge(url: url)
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Encrypts `plaintext` locally with AES-256-GCM and uploads ONLY the opaque
+    /// ciphertext blob to the configured Blossom server.
+    func uploadEncryptedBlob(
+        plaintext: Data,
+        mimeType: String,
+        fileName: String,
+        senderIdentity: NostrIdentity
+    ) async throws -> EncryptedRemoteMediaDescriptor {
+        let generation = panicGeneration
+        guard !plaintext.isEmpty, plaintext.count <= Self.maxEncryptedMediaBytes else {
+            throw BlossomMediaError.payloadTooLarge
+        }
+        guard dependencies.isNetworkActivationAllowed() else {
+            throw BlossomMediaError.networkDisabled
+        }
+        guard await dependencies.awaitTorReady() else {
+            throw BlossomMediaError.torNotReady
+        }
+        guard panicGeneration == generation else {
+            throw CancellationError()
+        }
+        guard let baseURL = NostrProtocol.validatedRemoteHTTPSURL(serverURLString) else {
+            throw BlossomMediaError.invalidServerURL
+        }
+
+        let sealed = try await Task.detached(priority: .userInitiated) {
+            try EncryptedRemoteMedia.seal(plaintext: plaintext)
+        }.value
+        guard panicGeneration == generation else {
+            throw CancellationError()
+        }
+
+        let now = dependencies.now()
+        let authEvent = try NostrProtocol.createBlossomUploadAuthEvent(
+            sha256Hex: sealed.cipherSha256Hex,
+            expiration: now.addingTimeInterval(Self.authExpirySeconds),
+            senderIdentity: senderIdentity,
+            createdAt: now
         )
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let dataTask = session.dataTask(with: request)
-                reader.start(task: dataTask, continuation: continuation)
+        let authJSON = try authEvent.jsonString()
+        let authHeader = "Nostr " + Data(authJSON.utf8).base64EncodedString()
+
+        let uploadURL = baseURL.appendingPathComponent("upload")
+        var request = URLRequest(url: uploadURL)
+        request.httpMethod = "PUT"
+        request.httpBody = sealed.ciphertext
+        request.timeoutInterval = 45
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+
+        let (responseData, statusCode) = try await dependencies.performRequest(request, 64 * 1024)
+        guard panicGeneration == generation else {
+            throw CancellationError()
+        }
+        guard (200...299).contains(statusCode) else {
+            throw BlossomMediaError.uploadFailed(statusCode)
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any],
+              let returnedURLString = json["url"] as? String,
+              let returnedURL = NostrProtocol.validatedRemoteHTTPSURL(returnedURLString) else {
+            throw BlossomMediaError.invalidResponse
+        }
+        let returnedHash = (json["sha256"] as? String)?.lowercased() ?? sealed.cipherSha256Hex
+        guard returnedHash == sealed.cipherSha256Hex else {
+            throw BlossomMediaError.hashMismatch
+        }
+
+        let cleanName = URL(fileURLWithPath: fileName).lastPathComponent
+        return EncryptedRemoteMediaDescriptor(
+            v: EncryptedRemoteMediaDescriptor.currentVersion,
+            u: returnedURL.absoluteString,
+            k: Base64URLCoding.encode(sealed.keyData),
+            h: sealed.cipherSha256Hex,
+            p: sealed.plainSha256Hex,
+            m: mimeType,
+            n: cleanName.isEmpty ? "media.\(mimeType.hasPrefix("audio/") ? "m4a" : "jpg")" : cleanName,
+            s: plaintext.count
+        )
+    }
+
+    /// Downloads an encrypted Blossom blob, verifies its ciphertext SHA-256,
+    /// decrypts locally with AES-256-GCM, verifies its plaintext SHA-256, and
+    /// caches the decrypted file for instant image preview or audio playback.
+    func downloadAndDecryptBlob(
+        _ descriptor: EncryptedRemoteMediaDescriptor
+    ) async throws -> URL {
+        let generation = panicGeneration
+        let hashKey = descriptor.p.lowercased()
+        let hashGeneration = cacheInvalidationGenerationByHash[hashKey] ?? 0
+        if let cached = Self.cachedDecryptedFileURL(for: descriptor) {
+            return cached
+        }
+        guard dependencies.isNetworkActivationAllowed() else {
+            throw BlossomMediaError.networkDisabled
+        }
+        guard await dependencies.awaitTorReady() else {
+            throw BlossomMediaError.torNotReady
+        }
+        guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
+            throw CancellationError()
+        }
+        guard let url = NostrProtocol.validatedRemoteHTTPSURL(descriptor.u) else {
+            throw BlossomMediaError.invalidServerURL
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 45
+
+        let (ciphertext, statusCode) = try await dependencies.performRequest(request, Self.maxDownloadBytes)
+        guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
+            throw CancellationError()
+        }
+        guard (200...299).contains(statusCode) else {
+            throw BlossomMediaError.uploadFailed(statusCode)
+        }
+
+        let plaintext = try await Task.detached(priority: .userInitiated) {
+            try EncryptedRemoteMedia.open(ciphertext: ciphertext, descriptor: descriptor)
+        }.value
+        guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
+            throw CancellationError()
+        }
+
+        if descriptor.isImage {
+            let validImage = await Task.detached(priority: .userInitiated) {
+                let options = [kCGImageSourceShouldCache: false] as CFDictionary
+                guard let source = CGImageSourceCreateWithData(plaintext as CFData, options) else {
+                    return false
+                }
+                return ImageContainerValidator.validateDimensions(of: source) == nil
+            }.value
+            guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
+                throw CancellationError()
             }
-        } onCancel: {
-            reader.cancel()
+            guard validImage else {
+                throw BlossomMediaError.invalidImage
+            }
         }
-    }
 
-    private func start(task: URLSessionDataTask, continuation: CheckedContinuation<(Data, HTTPURLResponse?), Error>) {
-        lock.lock()
-        if settled {
-            lock.unlock()
-            task.cancel()
-            continuation.resume(throwing: CancellationError())
-            return
+        guard let localURL = Self.precacheDecryptedFile(plaintext: plaintext, descriptor: descriptor) else {
+            throw BlossomMediaError.invalidResponse
         }
-        self.task = task
-        self.continuation = continuation
-        lock.unlock()
-
-        task.delegate = self
-        task.resume()
-    }
-
-    private func cancel() {
-        let activeTask: URLSessionDataTask?
-        let pendingContinuation: CheckedContinuation<(Data, HTTPURLResponse?), Error>?
-        lock.lock()
-        activeTask = task
-        if !settled {
-            settled = true
-            pendingContinuation = continuation
-            continuation = nil
-        } else {
-            pendingContinuation = nil
-        }
-        lock.unlock()
-
-        activeTask?.cancel()
-        pendingContinuation?.resume(throwing: CancellationError())
-    }
-
-    private func finish(with result: Result<(Data, HTTPURLResponse?), Error>) {
-        let pendingContinuation: CheckedContinuation<(Data, HTTPURLResponse?), Error>?
-        lock.lock()
-        guard !settled else {
-            lock.unlock()
-            return
-        }
-        settled = true
-        pendingContinuation = continuation
-        continuation = nil
-        lock.unlock()
-
-        pendingContinuation?.resume(with: result)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        _ = session
-        _ = task
-        _ = response
-        if redirectPolicy(originalRequest, request) {
-            completionHandler(request)
-        } else {
-            completionHandler(nil)
-        }
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        _ = session
-        let http = response as? HTTPURLResponse
-        let expected = http?.expectedContentLength ?? -1
-        if expected > Int64(maximumBytes) {
-            completionHandler(.cancel)
-            finish(with: .failure(BlossomMediaError.payloadTooLarge))
-            return
-        }
-        lock.lock()
-        httpResponse = http
-        if expected > 0 {
-            buffer.reserveCapacity(Int(expected))
-        }
-        lock.unlock()
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        _ = session
-        lock.lock()
-        guard !settled else {
-            lock.unlock()
-            return
-        }
-        if buffer.count + data.count > maximumBytes {
-            lock.unlock()
-            dataTask.cancel()
-            finish(with: .failure(BlossomMediaError.payloadTooLarge))
-            return
-        }
-        buffer.append(data)
-        lock.unlock()
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        _ = session
-        _ = task
-        if let error {
-            finish(with: .failure(error))
-            return
-        }
-        lock.lock()
-        let result = (buffer, httpResponse)
-        lock.unlock()
-        finish(with: .success(result))
+        return localURL
     }
 }

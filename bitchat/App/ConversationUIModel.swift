@@ -130,6 +130,16 @@ final class ConversationUIModel {
         return chatViewModel.formatMessageHeader(message, colorScheme: colorScheme, theme: theme)
     }
 
+    func formatMessageBody(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme? = nil) -> AttributedString {
+        _ = verifiedRenderRevision
+        return chatViewModel.formatMessageBody(message, colorScheme: colorScheme, theme: theme)
+    }
+
+    func formatModernSenderName(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme? = nil) -> AttributedString {
+        _ = verifiedRenderRevision
+        return chatViewModel.formatModernSenderName(message, colorScheme: colorScheme, theme: theme)
+    }
+
     func colorForSenderName(_ senderName: String, isDark: Bool) -> Color {
         chatViewModel.colorForSenderName(senderName, isDark: isDark)
     }

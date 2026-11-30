@@ -536,6 +536,12 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     /// protection class, leaving stronger classes untouched.
     @discardableResult
     func migrateFileProtectionIfNeeded() -> Int {
+        if baseDirectory == nil {
+            AppSupportFileStore.excludeApplicationSupportRootFromBackup()
+        }
+        if let filesDir = try? filesDirectory() {
+            AppSupportFileStore.excludeFromBackup(filesDir)
+        }
         #if os(iOS)
         guard let attributes = Self.mediaProtectionAttributes else { return 0 }
         var stamped = 0
@@ -614,8 +620,11 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     }
 
     private func filesDirectory() throws -> URL {
-        let filesDir = try rootDirectory().appendingPathComponent("files", isDirectory: true)
+        let root = try rootDirectory()
+        AppSupportFileStore.excludeFromBackup(root)
+        let filesDir = root.appendingPathComponent("files", isDirectory: true)
         try fileManager.createDirectory(at: filesDir, withIntermediateDirectories: true, attributes: Self.mediaProtectionAttributes)
+        AppSupportFileStore.excludeFromBackup(filesDir)
         return filesDir
     }
 

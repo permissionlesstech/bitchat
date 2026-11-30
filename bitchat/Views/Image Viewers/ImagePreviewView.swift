@@ -183,7 +183,7 @@ struct ImagePreviewView: View {
             let panel = NSSavePanel()
             panel.canCreateDirectories = true
             panel.nameFieldStringValue = url.lastPathComponent
-            panel.prompt = "Save"
+            panel.prompt = String(localized: "save", defaultValue: "Save", comment: "Save button label")
             if panel.runModal() == .OK, let destination = panel.url {
                 do {
                     if FileManager.default.fileExists(atPath: destination.path) {

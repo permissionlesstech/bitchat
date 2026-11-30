@@ -63,6 +63,15 @@ protocol NostrInboundPipelineContext: AnyObject {
         messageTimestamp: Date,
         isGeohashDM: Bool
     )
+    func handlePrivateMessage(
+        _ payload: NoisePayload,
+        senderPubkey: String,
+        convKey: PeerID,
+        id: NostrIdentity,
+        messageTimestamp: Date,
+        isGeohashDM: Bool,
+        giftWrapID: String?
+    )
     func handleDelivered(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID)
     func handleReadReceipt(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID)
     func handleNostrGroupInvite(_ payload: Data, from senderPeerID: PeerID)
@@ -76,6 +85,16 @@ protocol NostrInboundPipelineContext: AnyObject {
         id: NostrIdentity,
         messageTimestamp: Date,
         isSelfCopy: Bool
+    )
+    func handleStandardNIP17Message(
+        messageID: String,
+        content: String,
+        senderPubkey: String,
+        convKey: PeerID,
+        id: NostrIdentity,
+        messageTimestamp: Date,
+        isSelfCopy: Bool,
+        giftWrapID: String?
     )
 }
 
@@ -95,6 +114,46 @@ extension NostrInboundPipelineContext {
             convKey: convKey,
             id: id,
             messageTimestamp: messageTimestamp
+        )
+    }
+
+    func handlePrivateMessage(
+        _ payload: NoisePayload,
+        senderPubkey: String,
+        convKey: PeerID,
+        id: NostrIdentity,
+        messageTimestamp: Date,
+        isGeohashDM: Bool,
+        giftWrapID _: String?
+    ) {
+        handlePrivateMessage(
+            payload,
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            id: id,
+            messageTimestamp: messageTimestamp,
+            isGeohashDM: isGeohashDM
+        )
+    }
+
+    func handleStandardNIP17Message(
+        messageID: String,
+        content: String,
+        senderPubkey: String,
+        convKey: PeerID,
+        id: NostrIdentity,
+        messageTimestamp: Date,
+        isSelfCopy: Bool,
+        giftWrapID _: String?
+    ) {
+        handleStandardNIP17Message(
+            messageID: messageID,
+            content: content,
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            id: id,
+            messageTimestamp: messageTimestamp,
+            isSelfCopy: isSelfCopy
         )
     }
 
@@ -202,7 +261,8 @@ extension ChatViewModel: NostrInboundPipelineContext {
         convKey: PeerID,
         id _: NostrIdentity,
         messageTimestamp: Date,
-        isSelfCopy: Bool
+        isSelfCopy: Bool,
+        giftWrapID: String? = nil
     ) {
         privateConversationCoordinator.handleStandardNIP17Message(
             messageID: messageID,
@@ -210,7 +270,8 @@ extension ChatViewModel: NostrInboundPipelineContext {
             senderPubkey: senderPubkey,
             convKey: convKey,
             messageTimestamp: messageTimestamp,
-            isSelfCopy: isSelfCopy
+            isSelfCopy: isSelfCopy,
+            giftWrapID: giftWrapID
         )
     }
 }
@@ -550,7 +611,8 @@ final class NostrInboundPipeline {
                         convKey: convKey,
                         id: recipientIdentity,
                         messageTimestamp: messageTimestamp,
-                        isSelfCopy: isSelfCopy
+                        isSelfCopy: isSelfCopy,
+                        giftWrapID: giftWrap.id
                     )
                 }
                 return
@@ -619,7 +681,8 @@ final class NostrInboundPipeline {
                     convKey: convKey,
                     id: recipientIdentity,
                     messageTimestamp: messageTimestamp,
-                    isGeohashDM: isGeohashDM
+                    isGeohashDM: isGeohashDM,
+                    giftWrapID: giftWrap.id
                 )
             case .delivered:
                 context.handleDelivered(payload, senderPubkey: senderPubkey, convKey: convKey)

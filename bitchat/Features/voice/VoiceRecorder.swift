@@ -316,6 +316,7 @@ actor VoiceRecorder {
             withIntermediateDirectories: true,
             attributes: BLEIncomingFileStore.mediaProtectionAttributes
         )
+        AppSupportFileStore.excludeFromBackup(baseDirectory)
         return baseDirectory.appendingPathComponent(fileName)
     }
 

@@ -157,13 +157,16 @@ enum PushNotificationExtensionBridge {
     #endif
 
     static let hidePreviewsKey = "pushExt.hideMessagePreviews"
+    static let persistHistoryKey = "pushExt.persistPrivateHistory"
     static let peerNamesKey = "pushExt.peerNames"
     static let peerIDsKey = "pushExt.peerIDs"
     static let blockedPubkeysKey = "pushExt.blockedPubkeys"
     static let mutedPubkeysKey = "pushExt.mutedPubkeys"
     static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
+    static let seenEventIDsKey = "pushExt.seenEventIDs"
     static let pendingHandoffsKey = "pushExt.pendingHandoffs"
-    private static let handoffTTLSeconds = 7 * 24 * 60 * 60
+    private static let handoffTTLSeconds = 24 * 60 * 60
+    private static let maxSeenEventIDs = 256
 
     private static var sharedDefaults: UserDefaults? {
         #if DEBUG
@@ -185,33 +188,75 @@ enum PushNotificationExtensionBridge {
     static func sync(
         nostrPrivateKey: Data,
         hideMessagePreviews: Bool = NotificationPrivacySettings.hideMessagePreviews,
+        persistPrivateHistory: Bool = PrivacyModeSettings.persistPrivateHistory,
         peerNames: [String: String]? = nil,
         peerIDs: [String: String]? = nil,
         blockedPubkeys: [String]? = nil,
-        mutedPubkeys: [String]? = nil
+        mutedPubkeys: [String]? = nil,
+        in defaults: UserDefaults? = nil
     ) {
-        #if DEBUG
-        if TestEnvironment.isRunningTests { return }
-        #endif
-        savePrivateKeyToSharedKeychain(nostrPrivateKey)
-        guard let defaults = sharedDefaults else { return }
-        defaults.set(hideMessagePreviews, forKey: hidePreviewsKey)
+        if defaults == nil {
+            #if DEBUG
+            if TestEnvironment.isRunningTests { return }
+            #endif
+            savePrivateKeyToSharedKeychain(nostrPrivateKey)
+        }
+        guard let store = defaults ?? sharedDefaults else { return }
+        store.set(hideMessagePreviews, forKey: hidePreviewsKey)
+        store.set(persistPrivateHistory, forKey: persistHistoryKey)
+        if !persistPrivateHistory {
+            pruneContentBearingHandoffs(in: store, nostrPrivateKey: nostrPrivateKey)
+        }
         if let peerNames {
-            defaults.set(peerNames, forKey: peerNamesKey)
+            store.set(peerNames, forKey: peerNamesKey)
         }
         if let peerIDs {
-            defaults.set(peerIDs, forKey: peerIDsKey)
+            store.set(peerIDs, forKey: peerIDsKey)
         }
         if let blockedPubkeys {
-            defaults.set(blockedPubkeys, forKey: blockedPubkeysKey)
+            store.set(blockedPubkeys, forKey: blockedPubkeysKey)
         }
         if let mutedPubkeys {
-            defaults.set(mutedPubkeys, forKey: mutedPubkeysKey)
+            store.set(mutedPubkeys, forKey: mutedPubkeysKey)
+        }
+    }
+
+    private static func pruneContentBearingHandoffs(in store: UserDefaults, nostrPrivateKey: Data) {
+        guard let raw = store.data(forKey: pendingHandoffsKey) else { return }
+        guard nostrPrivateKey.count == 32,
+              let box = try? ChaChaPoly.SealedBox(combined: raw),
+              let plaintext = try? ChaChaPoly.open(
+                  box,
+                  using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
+              ),
+              let handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
+            store.removeObject(forKey: pendingHandoffsKey)
+            return
+        }
+        guard handoffs.contains(where: { $0.decryptedContent != nil }) else {
+            // Preserve metadata-only handoffs so cold-launch notification taps still route in RAM-only mode.
+            return
+        }
+        let metadataOnly = handoffs.filter { $0.decryptedContent == nil }
+        if metadataOnly.isEmpty {
+            store.removeObject(forKey: pendingHandoffsKey)
+        } else if let resealed = sealAuthenticatedHandoffs(metadataOnly, nostrPrivateKey: nostrPrivateKey) {
+            store.set(resealed, forKey: pendingHandoffsKey)
+        } else {
+            store.removeObject(forKey: pendingHandoffsKey)
         }
     }
 
     static func syncHideMessagePreviews(_ hide: Bool) {
         sharedDefaults?.set(hide, forKey: hidePreviewsKey)
+    }
+
+    static func syncPersistPrivateHistory(_ persist: Bool, in defaults: UserDefaults? = nil) {
+        guard let store = defaults ?? sharedDefaults else { return }
+        store.set(persist, forKey: persistHistoryKey)
+        if !persist {
+            store.removeObject(forKey: pendingHandoffsKey)
+        }
     }
 
     static func clearAll(in defaults: UserDefaults? = nil) {
@@ -223,29 +268,67 @@ enum PushNotificationExtensionBridge {
         }
         guard let store = defaults ?? sharedDefaults else { return }
         store.removeObject(forKey: hidePreviewsKey)
+        store.removeObject(forKey: persistHistoryKey)
         store.removeObject(forKey: peerNamesKey)
         store.removeObject(forKey: peerIDsKey)
         store.removeObject(forKey: blockedPubkeysKey)
         store.removeObject(forKey: mutedPubkeysKey)
         store.removeObject(forKey: deliveredEventIDsKey)
+        store.removeObject(forKey: seenEventIDsKey)
         store.removeObject(forKey: pendingHandoffsKey)
     }
 
-    /// Consumes a one-time authenticated push handoff stored by
-    /// `bitchatNotificationServiceExtension` inside the app-owned App Group
-    /// container after verifying the kind-13 Seal's Schnorr signature.
+    /// Derives the ChaCha20-Poly1305 sealing key for `pendingHandoffs` from the
+    /// user's 32-byte Nostr private key (matching `NotificationService`).
+    static func handoffSealingKey(nostrPrivateKey: Data) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: nostrPrivateKey),
+            salt: Data("bitchat-push-handoff-v1".utf8),
+            info: Data("pending-handoffs".utf8),
+            outputByteCount: 32
+        )
+    }
+
+    /// Seals an array of authenticated handoffs with ChaCha20-Poly1305 so no
+    /// decrypted DM content ever lands unencrypted in App Group `UserDefaults`.
+    static func sealAuthenticatedHandoffs(
+        _ handoffs: [PushAuthenticatedHandoff],
+        nostrPrivateKey: Data
+    ) -> Data? {
+        guard nostrPrivateKey.count == 32,
+              let encoded = try? JSONEncoder().encode(handoffs),
+              let sealed = try? ChaChaPoly.seal(
+                  encoded,
+                  using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
+              ) else {
+            return nil
+        }
+        return sealed.combined
+    }
+
+    /// Consumes a one-time ChaCha20-Poly1305-sealed authenticated push handoff
+    /// stored by `bitchatNotificationServiceExtension` inside the app-owned App
+    /// Group container after verifying the kind-13 Seal's Schnorr signature.
     static func consumeAuthenticatedHandoff(
         id: String,
         expectedRecipientPubkeyHex: String,
+        nostrPrivateKey: Data,
         now: Date = Date(),
         in defaults: UserDefaults? = nil
     ) -> PushAuthenticatedHandoff? {
         let normalizedRecipient = expectedRecipientPubkeyHex.lowercased()
         guard !id.isEmpty,
               normalizedRecipient.count == 64,
+              nostrPrivateKey.count == 32,
               let store = defaults ?? sharedDefaults,
-              let raw = store.data(forKey: pendingHandoffsKey),
-              var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: raw) else {
+              let raw = store.data(forKey: pendingHandoffsKey) else {
+            return nil
+        }
+
+        let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
+        guard let box = try? ChaChaPoly.SealedBox(combined: raw),
+              let plaintext = try? ChaChaPoly.open(box, using: sealingKey),
+              var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
             return nil
         }
 
@@ -268,22 +351,49 @@ enum PushNotificationExtensionBridge {
         if matched != nil || handoffs.count != originalCount {
             if handoffs.isEmpty {
                 store.removeObject(forKey: pendingHandoffsKey)
-            } else if let encoded = try? JSONEncoder().encode(handoffs) {
-                store.set(encoded, forKey: pendingHandoffsKey)
+            } else if let sealed = sealAuthenticatedHandoffs(handoffs, nostrPrivateKey: nostrPrivateKey) {
+                store.set(sealed, forKey: pendingHandoffsKey)
             }
         }
         return matched
     }
 
-    /// Returns `true` (and consumes the marker) if `bitchatNotificationServiceExtension`
-    /// already decrypted and displayed a notification for this gift-wrap event ID.
-    static func consumeDeliveredEventID(_ eventID: String, in defaults: UserDefaults? = nil) -> Bool {
-        guard !eventID.isEmpty, let store = defaults ?? sharedDefaults else { return false }
+    /// Returns `true` (and consumes all matching markers) if
+    /// `bitchatNotificationServiceExtension` already decrypted and displayed a
+    /// notification for any of the given IDs (outer gift-wrap ID, rumor ID, or
+    /// embedded BitChat message ID).
+    static func consumeDeliveredEventIDs(_ eventIDs: [String], in defaults: UserDefaults? = nil) -> Bool {
+        let candidates = Set(eventIDs.filter { !$0.isEmpty })
+        guard !candidates.isEmpty, let store = defaults ?? sharedDefaults else { return false }
         var ids = store.stringArray(forKey: deliveredEventIDsKey) ?? []
-        guard let idx = ids.firstIndex(of: eventID) else { return false }
-        ids.remove(at: idx)
+        let originalCount = ids.count
+        ids.removeAll { candidates.contains($0) }
+        guard ids.count != originalCount else { return false }
         store.set(ids, forKey: deliveredEventIDsKey)
         return true
+    }
+
+    /// Records event/message IDs already processed by the main app into the shared
+    /// App Group ring buffer so `bitchatNotificationServiceExtension` suppresses
+    /// duplicate alerts if a relay/gateway delivers the same DM late.
+    static func recordSeenEventIDs(_ eventIDs: [String], in defaults: UserDefaults? = nil) {
+        let nonEmpty = eventIDs.filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { return }
+        if defaults == nil {
+            guard PushWakeupSettings.isEnabled() else { return }
+        }
+        guard let store = defaults ?? sharedDefaults else { return }
+        var seen = store.stringArray(forKey: seenEventIDsKey) ?? []
+        var mutated = false
+        for id in nonEmpty where !seen.contains(id) {
+            seen.append(id)
+            mutated = true
+        }
+        guard mutated else { return }
+        if seen.count > maxSeenEventIDs {
+            seen.removeFirst(seen.count - maxSeenEventIDs)
+        }
+        store.set(seen, forKey: seenEventIDsKey)
     }
 
     private static func savePrivateKeyToSharedKeychain(_ keyData: Data) {
@@ -357,8 +467,10 @@ final class PushWakeupService: ObservableObject {
         var isNetworkActivationAllowed: @Sendable () async -> Bool
         var isTorEnabled: @Sendable () -> Bool
         var awaitTorReady: @Sendable () async -> Bool
+        var awaitTorReadyForPanic: @Sendable () async -> Bool
         var isStealthMode: @Sendable () -> Bool
         var performRequest: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+        var performPanicRevocationRequest: (@Sendable (URLRequest, Bool) async throws -> (Data, HTTPURLResponse))?
         var currentNostrIdentity: @Sendable () -> NostrIdentity?
         var requestSystemPushRegistration: @MainActor @Sendable () -> Void
         var unregisterSystemPushRegistration: @MainActor @Sendable () -> Void
@@ -368,8 +480,10 @@ final class PushWakeupService: ObservableObject {
             isNetworkActivationAllowed: @escaping @Sendable () async -> Bool,
             isTorEnabled: @escaping @Sendable () -> Bool,
             awaitTorReady: @escaping @Sendable () async -> Bool,
+            awaitTorReadyForPanic: (@Sendable () async -> Bool)? = nil,
             isStealthMode: @escaping @Sendable () -> Bool,
             performRequest: @escaping @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse),
+            performPanicRevocationRequest: (@Sendable (URLRequest, Bool) async throws -> (Data, HTTPURLResponse))? = nil,
             currentNostrIdentity: @escaping @Sendable () -> NostrIdentity?,
             requestSystemPushRegistration: @escaping @MainActor @Sendable () -> Void,
             unregisterSystemPushRegistration: @escaping @MainActor @Sendable () -> Void = {},
@@ -378,8 +492,10 @@ final class PushWakeupService: ObservableObject {
             self.isNetworkActivationAllowed = isNetworkActivationAllowed
             self.isTorEnabled = isTorEnabled
             self.awaitTorReady = awaitTorReady
+            self.awaitTorReadyForPanic = awaitTorReadyForPanic ?? awaitTorReady
             self.isStealthMode = isStealthMode
             self.performRequest = performRequest
+            self.performPanicRevocationRequest = performPanicRevocationRequest
             self.currentNostrIdentity = currentNostrIdentity
             self.requestSystemPushRegistration = requestSystemPushRegistration
             self.unregisterSystemPushRegistration = unregisterSystemPushRegistration
@@ -396,21 +512,48 @@ final class PushWakeupService: ObservableObject {
             awaitTorReady: {
                 await TorManager.shared.awaitReady()
             },
+            awaitTorReadyForPanic: {
+                // Non-blocking check: never register a 75s Tor waiter that pins
+                // pre-wipe pubkey + APNs token in RAM after panic wipe returns.
+                await TorManager.shared.awaitReady(timeout: 0)
+            },
             isStealthMode: {
                 PrivacyModeSettings.mode == .stealth
             },
             performRequest: { request in
                 let session = TorURLSession.shared.session
-                do {
-                    return try await BlossomChunkedHTTPReader.fetchHTTPResponse(
-                        request: request,
-                        using: session,
-                        maximumBytes: PushWakeupService.maxResponseBytes,
-                        redirectPolicy: BlossomChunkedHTTPReader.torAwareRedirectPolicy
-                    )
-                } catch BlossomMediaError.payloadTooLarge {
-                    throw URLError(.dataLengthExceedsMaximum)
+                return try await BoundedHTTPDataReader.fetchResponse(
+                    request: request,
+                    using: session,
+                    maximumBytes: PushWakeupService.maxResponseBytes
+                )
+            },
+            performPanicRevocationRequest: { request, torEnabled in
+                let session: URLSession
+                let shouldInvalidate: Bool
+                if torEnabled {
+                    // Strictly fail-closed over Tor; never fall back to clearnet.
+                    session = TorURLSession.shared.session
+                    shouldInvalidate = false
+                } else {
+                    // `NetworkActivationService.stopForPanic()` synchronously switches
+                    // `TorURLSession.shared` back to Tor-only mode before `resetForPanic`
+                    // runs, so use an ephemeral direct session when Tor was explicitly off.
+                    let cfg = URLSessionConfiguration.ephemeral
+                    cfg.timeoutIntervalForRequest = 15
+                    session = URLSession(configuration: cfg)
+                    shouldInvalidate = true
                 }
+                defer {
+                    if shouldInvalidate {
+                        session.finishTasksAndInvalidate()
+                    }
+                }
+                return try await BoundedHTTPDataReader.fetchResponse(
+                    request: request,
+                    using: session,
+                    maximumBytes: PushWakeupService.maxResponseBytes
+                )
             },
             currentNostrIdentity: {
                 try? NostrIdentityBridge.shared.getCurrentNostrIdentity()
@@ -717,9 +860,13 @@ final class PushWakeupService: ObservableObject {
             let deps = dependencies
             Task.detached(priority: .utility) {
                 if plan.torEnabled {
-                    guard await deps.awaitTorReady() else { return }
+                    guard await deps.awaitTorReadyForPanic() else { return }
                 }
-                _ = try? await deps.performRequest(plan.request)
+                if let performPanic = deps.performPanicRevocationRequest {
+                    _ = try? await performPanic(plan.request, plan.torEnabled)
+                } else {
+                    _ = try? await deps.performRequest(plan.request)
+                }
             }
         }
     }
@@ -793,6 +940,7 @@ final class PushWakeupService: ObservableObject {
         PushNotificationExtensionBridge.sync(
             nostrPrivateKey: identity.privateKey,
             hideMessagePreviews: NotificationPrivacySettings.hideMessagePreviews,
+            persistPrivateHistory: PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults),
             peerNames: names,
             peerIDs: peerIDs,
             blockedPubkeys: Array(blockedPubkeys),

@@ -6,6 +6,12 @@
 #     APNS_KEY_ID=<10-char Key ID> \
 #     APNS_KEY_BASE64="$(base64 -i ~/Downloads/AuthKey_<KEYID>.p8 | tr -d '\n')"
 #   fly deploy . --app bitchat-push --config push-gateway/fly.toml --dockerfile push-gateway/Dockerfile
+#
+# Scale globally across regions (6PN peer sync + Rendezvous pubkey sharding is automatic):
+#   fly machine list --app bitchat-push
+#   for r in iad fra sin gru syd; do
+#     fly machine clone <MACHINE_ID> --app bitchat-push --region "$r"
+#   done
 
 app = "bitchat-push"
 primary_region = "sjc"
@@ -20,6 +26,7 @@ primary_region = "sjc"
   PUSH_DATA_PATH = "/data/registrations.json"
   PUSH_TTL_DAYS = "30"
   PUBLIC_ORIGINS = "https://bitchat-push.fly.dev"
+  CLUSTER_SYNC_INTERVAL_SECONDS = "15"
 
 [mounts]
   source = "bitchat_push_data"
@@ -28,7 +35,7 @@ primary_region = "sjc"
 [http_service]
   internal_port = 8787
   force_https = true
-  # Keep 1 machine always running so RelayWatcher stays subscribed to Nostr DM relays 24/7.
+  # Keep every regional machine running 24/7 so RelayWatcher stays subscribed to Nostr DM relays.
   auto_stop_machines = "off"
   auto_start_machines = true
   min_machines_running = 1

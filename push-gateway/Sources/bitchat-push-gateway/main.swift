@@ -65,6 +65,7 @@ let port = UInt16(env["PORT"] ?? "8787") ?? 8787
 let dataPath = env["PUSH_DATA_PATH"] ?? "./data/registrations.json"
 let ttlDays = max(1, Int(env["PUSH_TTL_DAYS"] ?? "30") ?? 30)
 let registrationTTL = TimeInterval(ttlDays) * 24 * 60 * 60
+let region = env["FLY_REGION"]?.trimmingCharacters(in: .whitespacesAndNewlines)
 let relays = (env["NOSTR_RELAYS"]?
     .split(separator: ",")
     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -102,15 +103,111 @@ let store = RegistrationStore(
     persistenceURL: URL(fileURLWithPath: dataPath),
     registrationTTL: registrationTTL
 )
-let watcher = RelayWatcher(relayURLs: relays, store: store, apns: apns)
+
+// Optional Fly.io 6PN (or static peer) multi-region clustering
+let clusterEnabled = env["CLUSTER_ENABLED"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "false"
+let clusterSyncInterval = TimeInterval(max(2, Int(env["CLUSTER_SYNC_INTERVAL_SECONDS"] ?? "15") ?? 15))
+let clusterAuthToken: String = {
+    if let explicit = env["CLUSTER_SECRET"]?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+        return explicit
+    }
+    return ClusterAuth.deriveToken(fromPrivateKeyPEM: pem)
+}()
+
+let clusterConfig: ClusterConfiguration? = {
+    guard clusterEnabled else { return nil }
+    if let rawSelf = env["CLUSTER_SELF_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       let selfURL = URL(string: rawSelf),
+       let rawPeers = env["CLUSTER_PEERS"] {
+        let peerURLs = rawPeers
+            .split(separator: ",")
+            .compactMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return ClusterConfiguration.staticPeers(
+            selfURL: selfURL,
+            peerURLs: peerURLs,
+            authToken: clusterAuthToken,
+            syncIntervalSeconds: clusterSyncInterval
+        )
+    }
+    if let flyApp = env["FLY_APP_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !flyApp.isEmpty {
+        return ClusterConfiguration.fly6PN(
+            appName: flyApp,
+            port: port,
+            authToken: clusterAuthToken,
+            privateIPOverride: env["FLY_PRIVATE_IP"],
+            syncIntervalSeconds: clusterSyncInterval
+        )
+    }
+    return nil
+}()
+
+final class WatcherBox: @unchecked Sendable {
+    var watcher: RelayWatcher?
+}
+let watcherBox = WatcherBox()
+
+let cluster: ClusterCoordinator? = clusterConfig.map { cfg in
+    ClusterCoordinator(
+        config: cfg,
+        store: store,
+        onTopologyOrStateChanged: {
+            watcherBox.watcher?.refreshSubscriptionsIfNeeded()
+        }
+    )
+}
+
+let ownedPubkeysFilter: (@Sendable ([String]) -> [String])? = cluster.map { coord in
+    { @Sendable pubkeys in coord.ownedPubkeys(from: pubkeys) }
+}
+let onTokenInvalidated: (@Sendable (String, String, Date) -> Void)? = cluster.map { coord in
+    { @Sendable pubkey, token, deletedAt in
+        Task {
+            await coord.replicateUnregister(pubkeyHex: pubkey, token: token, deletedAt: deletedAt)
+        }
+    }
+}
+let ownedPubkeyCountProvider: (@Sendable () -> Int)? = cluster.map { coord in
+    { @Sendable in coord.ownedPubkeys(from: store.allRegisteredPubkeys).count }
+}
+let onRegisterReplicated: (@Sendable (String, DeviceRegistration) -> Void)? = cluster.map { coord in
+    { @Sendable pubkey, device in
+        Task {
+            await coord.replicateRegister(pubkeyHex: pubkey, device: device)
+        }
+    }
+}
+let onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = cluster.map { coord in
+    { @Sendable pubkey, token, deletedAt in
+        Task {
+            await coord.replicateUnregister(pubkeyHex: pubkey, token: token, deletedAt: deletedAt)
+        }
+    }
+}
+
+let watcher = RelayWatcher(
+    relayURLs: relays,
+    store: store,
+    apns: apns,
+    ownedPubkeysFilter: ownedPubkeysFilter,
+    onTokenInvalidated: onTokenInvalidated
+)
+watcherBox.watcher = watcher
+
 let router = PushGatewayRouter(
     store: store,
     apns: apns,
     allowedOrigins: configuredOrigins,
     relayCountProvider: { watcher.relayCount },
-    onSubscriptionsChanged: { watcher.refreshSubscriptions() }
+    onSubscriptionsChanged: { watcher.refreshSubscriptionsIfNeeded() },
+    clusterAuthToken: cluster != nil ? clusterAuthToken : nil,
+    clusterPeerCountProvider: { cluster?.peerCount ?? 1 },
+    ownedPubkeyCountProvider: ownedPubkeyCountProvider,
+    region: region,
+    onRegisterReplicated: onRegisterReplicated,
+    onUnregisterReplicated: onUnregisterReplicated
 )
 
+cluster?.start()
 watcher.start()
 print("bitchat-push-gateway listening on :\(port)")
 print("  APNs Key ID : \(resolvedKeyID)")
@@ -119,6 +216,12 @@ print("  Bundle ID   : \(bundleID)")
 print("  Relays      : \(relays.joined(separator: ", "))")
 print("  TTL         : \(ttlDays) day(s)")
 print("  Registered  : \(store.pubkeyCount) pubkey(s)")
+if let region, !region.isEmpty {
+    print("  Region      : \(region)")
+}
+if let cluster {
+    print("  Cluster     : enabled (node=\(cluster.selfNodeID), sync=\(Int(clusterSyncInterval))s)")
+}
 
 let server = POSIXHTTPServer(port: port, router: router)
 do {
