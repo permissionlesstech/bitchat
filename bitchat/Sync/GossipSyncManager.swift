@@ -406,6 +406,7 @@ final class GossipSyncManager {
             messages.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.seenCapacity), byteBudget: config.messageByteBudget)
             archiveDirty = true
         case .fragment:
+            guard BLEFragmentHeader.originalType(in: packet.payload) != MessageType.requestSync.rawValue else { return }
             let (idHex, entry) = Self.makeEntry(packet)
             fragments.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.fragmentCapacity), byteBudget: config.fragmentByteBudget)
         case .fileTransfer:
@@ -497,12 +498,7 @@ final class GossipSyncManager {
         // Register the request for RSR validation
         requestSyncManager.registerRequest(to: peerID)
 
-        let recipient: Data
-        if let decoded = Data(hexString: peerID.id) {
-            recipient = decoded.count > 8 ? Data(decoded.prefix(8)) : decoded
-        } else {
-            recipient = Data()
-        }
+        let recipient = peerID.routingData ?? Data()
         let pkt = BitchatPacket(
             type: MessageType.requestSync.rawValue,
             senderID: mySenderIDData,

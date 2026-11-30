@@ -37,11 +37,14 @@ final class BLEFragmentHandler {
         let rsrResponder = packet.isRSR ? (receivedFrom ?? peerID) : nil
         guard let header = BLEFragmentHeader(packet: packet, rsrResponder: rsrResponder) else { return false }
 
-        // REQUEST_SYNC is strictly link-local (ttl == 0) and never fragmented.
-        // Rejecting it here stops a relayed fragment from zeroing TTL on
-        // reassembly and triggering a mesh-wide gossip store replay.
-        if header.originalType == MessageType.requestSync.rawValue {
-            SecureLogger.warning("🚫 Dropping fragmented REQUEST_SYNC from \(peerID.id.prefix(8))…", category: .security)
+        let isRequestSync = header.originalType == MessageType.requestSync.rawValue
+
+        // REQUEST_SYNC is strictly link-local (ttl == 0, never RSR). Reject
+        // relayed or RSR fragments before assembly so a multi-hop relay cannot
+        // zero TTL on reassembly and trigger a gossip replay, while preserving
+        // legitimate link-local fragmented REQUEST_SYNC packets.
+        if isRequestSync && (packet.ttl != 0 || packet.isRSR) {
+            SecureLogger.warning("🚫 Dropping relayed/RSR fragmented REQUEST_SYNC (ttl=\(packet.ttl), isRSR=\(packet.isRSR)) from \(peerID.id.prefix(8))…", category: .security)
             return false
         }
 
@@ -52,7 +55,7 @@ final class BLEFragmentHandler {
         // them and the redelivery stops — but skip assembly: we authored
         // the original, there is nothing to reassemble.
         if peerID == env.localPeerID() {
-            if header.isBroadcastFragment {
+            if header.isBroadcastFragment && !isRequestSync {
                 env.trackPacketSeen(packet)
             }
             return true
@@ -61,7 +64,7 @@ final class BLEFragmentHandler {
         // Keep broadcast sync tracking and mesh relay independent of local
         // first-wins storage rejection so an injected conflicting fragment
         // cannot suppress honest downstream copies or REQUEST_SYNC recovery.
-        if header.isBroadcastFragment {
+        if header.isBroadcastFragment && !isRequestSync {
             env.trackPacketSeen(packet)
         }
 
@@ -97,8 +100,13 @@ final class BLEFragmentHandler {
                         category: .security
                     )
                     return false
-                } else if originalPacket.type == MessageType.requestSync.rawValue {
-                    SecureLogger.warning("🚫 Dropping reassembled REQUEST_SYNC from \(peerID.id.prefix(8))…", category: .security)
+                } else if originalPacket.type == MessageType.requestSync.rawValue,
+                          !isAcceptedReassembledRequestSync(
+                              originalPacket,
+                              from: receivedFrom ?? peerID,
+                              localPeerID: env.localPeerID()
+                          ) {
+                    SecureLogger.warning("🚫 Dropping invalid reassembled REQUEST_SYNC from \(peerID.id.prefix(8))…", category: .security)
                     return false
                 } else if !env.isAcceptedIngressPayload(originalPacket, validationPeer) {
                     return false
@@ -113,6 +121,24 @@ final class BLEFragmentHandler {
                 return false
             }
         }
+    }
+
+    private func isAcceptedReassembledRequestSync(
+        _ packet: BitchatPacket,
+        from directPeerID: PeerID,
+        localPeerID: PeerID
+    ) -> Bool {
+        guard packet.ttl == 0,
+              !packet.isRSR,
+              PeerID(hexData: packet.senderID) == directPeerID else {
+            return false
+        }
+        if let recipientID = packet.recipientID,
+           !BLEPacketFreshnessPolicy.isBroadcastRecipient(recipientID),
+           PeerID(hexData: recipientID) != localPeerID {
+            return false
+        }
+        return true
     }
 
     private func logFragmentAssemblyResult(_ result: BLEFragmentAssemblyBuffer.AppendResult) {
