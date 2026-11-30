@@ -498,7 +498,7 @@ final class ChatMessageFormatter {
     }
 
     private func ensureSenderNameIndexes() {
-        let meshRev = viewModel.meshPeerMembershipRevision
+        let meshRev = viewModel.meshPeerDisplayNameRevision
         if meshNameIndexRevision != meshRev {
             meshNameIndexRevision = meshRev
             meshPeerByExactName.removeAll(keepingCapacity: true)
@@ -514,7 +514,7 @@ final class ChatMessageFormatter {
             }
         }
         let tracker = viewModel.participantTracker
-        let nostrRev = tracker.visibleMembershipRevision
+        let nostrRev = tracker.visibleDisplayNameRevision
         if nostrNameIndexRevision != nostrRev {
             nostrNameIndexRevision = nostrRev
             nostrHexByExactName.removeAll(keepingCapacity: true)

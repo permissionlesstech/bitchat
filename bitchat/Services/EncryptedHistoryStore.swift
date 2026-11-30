@@ -507,10 +507,31 @@ final class EncryptedHistoryStore: ObservableObject {
             let bounded = retained.count > Self.maxMessagesPerConversation
                 ? Array(retained.suffix(Self.maxMessagesPerConversation))
                 : retained
-            messagesByPeerID[rawPeerID] = bounded
+            // Capture independent message snapshots on @MainActor so off-main
+            // JSONEncoder never races with concurrent `deliveryStatus` writes
+            // on the live reference-typed `BitchatMessage` instances.
+            var detached: [BitchatMessage] = []
+            detached.reserveCapacity(bounded.count)
             for message in bounded {
                 persistedMessageIDs.insert(message.id)
+                detached.append(
+                    BitchatMessage(
+                        id: message.id,
+                        sender: message.sender,
+                        content: message.content,
+                        timestamp: message.timestamp,
+                        isRelay: message.isRelay,
+                        originalSender: message.originalSender,
+                        isPrivate: message.isPrivate,
+                        recipientNickname: message.recipientNickname,
+                        senderPeerID: message.senderPeerID,
+                        mentions: message.mentions,
+                        deliveryStatus: message.deliveryStatus,
+                        isBridged: message.isBridged
+                    )
+                )
             }
+            messagesByPeerID[rawPeerID] = detached
 
             if conversation.isUnread {
                 unreadPeerIDs.append(rawPeerID)

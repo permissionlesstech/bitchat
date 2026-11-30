@@ -47,7 +47,11 @@ final class GeohashParticipantTracker: ObservableObject {
     /// per-roster state (the sender color palette) is rebuilt only when
     /// membership changes — not on every activity timestamp update.
     private(set) var visibleMembershipRevision: UInt64 = 0
+    /// Bumps whenever `visiblePeople` membership OR any participant's display
+    /// name changes, so sender-name lookup indexes never retain stale nicknames.
+    private(set) var visibleDisplayNameRevision: UInt64 = 0
     private var visibleMemberIDs: Set<String> = []
+    private var visibleDisplayNameByID: [String: String] = [:]
 
     /// The currently active geohash (if any)
     private var activeGeohash: String?
@@ -198,10 +202,21 @@ final class GeohashParticipantTracker: ObservableObject {
     }
 
     private func publishVisiblePeople(_ people: [GeoPerson]) {
-        let ids = Set(people.map(\.id))
+        var ids = Set<String>()
+        ids.reserveCapacity(people.count)
+        var namesByID: [String: String] = [:]
+        namesByID.reserveCapacity(people.count)
+        for person in people {
+            ids.insert(person.id)
+            namesByID[person.id] = person.displayName
+        }
         if ids != visibleMemberIDs {
             visibleMemberIDs = ids
             visibleMembershipRevision &+= 1
+        }
+        if namesByID != visibleDisplayNameByID {
+            visibleDisplayNameByID = namesByID
+            visibleDisplayNameRevision &+= 1
         }
         visiblePeople = people
     }

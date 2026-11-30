@@ -221,13 +221,19 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// changes, allowing `ChatMessageFormatter` to skip O(N) mesh palette
     /// seed rebuilds on every row lookup.
     private(set) var meshPeerMembershipRevision: UInt64 = 0
+    /// Monotonic counter incremented when either peer-ID membership OR any
+    /// peer's display nickname changes, so sender-name lookup indexes stay fresh.
+    private(set) var meshPeerDisplayNameRevision: UInt64 = 0
     @Published var allPeers: [BitchatPeer] = [] {
         didSet {
-            guard oldValue.count != allPeers.count
-                || zip(oldValue, allPeers).contains(where: { $0.peerID != $1.peerID }) else {
-                return
+            let membershipChanged = oldValue.count != allPeers.count
+                || zip(oldValue, allPeers).contains(where: { $0.peerID != $1.peerID })
+            if membershipChanged {
+                meshPeerMembershipRevision &+= 1
+                meshPeerDisplayNameRevision &+= 1
+            } else if zip(oldValue, allPeers).contains(where: { $0.nickname != $1.nickname }) {
+                meshPeerDisplayNameRevision &+= 1
             }
-            meshPeerMembershipRevision &+= 1
         }
     }
     /// Nickname of whoever is talking live in the public mesh channel right
