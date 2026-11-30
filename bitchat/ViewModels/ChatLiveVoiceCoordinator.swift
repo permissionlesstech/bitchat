@@ -468,7 +468,8 @@ final class ChatLiveVoiceCoordinator {
         if message.content.hasPrefix(prefix) {
             burstID = Self.burstID(fromVoiceFileName: String(message.content.dropFirst(prefix.count)))
             remoteDescriptor = nil
-        } else if let remoteMedia = EncryptedRemoteMedia.parseMarker(from: message.content),
+        } else if message.isPrivate,
+                  let remoteMedia = EncryptedRemoteMedia.parseMarker(from: message.content),
                   remoteMedia.isAudio {
             burstID = Self.burstID(fromVoiceFileName: remoteMedia.n)
             remoteDescriptor = remoteMedia
@@ -621,6 +622,7 @@ final class ChatLiveVoiceCoordinator {
         peerID: PeerID,
         liveFileURL: URL
     ) {
+        guard scope != .publicMesh, upgradedMessage.isPrivate else { return }
         let messageID = upgradedMessage.id
         let gen = panicGeneration
         pendingRemoteUpgradeTasks[messageID]?.cancel()
