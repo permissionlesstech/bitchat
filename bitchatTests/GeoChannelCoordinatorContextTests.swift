@@ -331,4 +331,42 @@ struct GeoChannelCoordinatorContextTests {
         try? await Task.sleep(nanoseconds: 50_000_000)
         #expect(context.switchedChannels == [initial])
     }
+
+    @Test @MainActor
+    func channelSwitch_reconcilesSamplingForBookmarkedChannelWithoutLocationPermission() async {
+        TorManager.shared.setAppForeground(true)
+        let locationManager = makeLocationManager(authorizationStatus: .denied)
+        let context = MockGeoChannelContext()
+        let coordinator = GeoChannelCoordinator(
+            locationManager: locationManager,
+            bookmarksStore: locationManager,
+            torManager: TorManager.shared,
+            context: context
+        )
+        defer { withExtendedLifetime(coordinator) {} }
+
+        #expect(await waitUntil { context.switchedChannels.contains(.mesh) })
+
+        locationManager.addBookmark("u4pru")
+        #expect(await waitUntil { context.beginSamplingCalls.last == ["u4pru"] })
+
+        let callsBeforeOpen = context.beginSamplingCalls.count
+        let bookmarked = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pru"))
+        locationManager.select(bookmarked)
+        #expect(await waitUntil {
+            context.switchedChannels.last == bookmarked &&
+            context.beginSamplingCalls.count > callsBeforeOpen
+        })
+
+        // Leaving the bookmarked channel back to Mesh must reconcile sampling
+        // immediately so the departed bookmark resumes background sampling
+        // even without location permission or GPS updates.
+        let callsBeforeReturn = context.beginSamplingCalls.count
+        locationManager.select(.mesh)
+        #expect(await waitUntil {
+            context.switchedChannels.last == .mesh &&
+            context.beginSamplingCalls.count > callsBeforeReturn &&
+            context.beginSamplingCalls.last == ["u4pru"]
+        })
+    }
 }

@@ -85,7 +85,9 @@ final class GeoChannelCoordinator {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] channel in
                 MainActor.assumeIsolated {
-                    self?.context?.switchLocationChannel(to: channel)
+                    guard let self else { return }
+                    self.context?.switchLocationChannel(to: channel)
+                    self.updateSampling()
                 }
             }
             .store(in: &cancellables)

@@ -131,6 +131,11 @@ final class GeohashSubscriptionManager {
     /// Tor is still bootstrapping), and history arriving after it counts as
     /// live activity. See `NostrInboundPipeline`'s `isHistoryReplay`.
     private var replayingGeoSubscriptionID: String?
+    /// Normalized geohashes requested for background sampling (before
+    /// excluding `context.currentGeohash`). Retained so active-channel
+    /// transitions can drop the newly active geohash and restore the departed
+    /// geohash without waiting for an external sampling trigger.
+    private var desiredSamplingGeohashes = Set<String>()
 
     init(context: any GeohashSubscriptionContext, inbound: NostrInboundPipeline, presence: GeoPresenceTracker) {
         self.context = context
@@ -230,17 +235,16 @@ final class GeohashSubscriptionManager {
         context.setActiveParticipantGeohash(nil)
         context.clearGeoNicknames()
 
-        guard case .location(let channel) = channel else { return }
+        guard case .location(let channel) = channel else {
+            reconcileGeohashSamplingIfNeeded()
+            return
+        }
         context.currentGeohash = channel.geohash
         context.setActiveParticipantGeohash(channel.geohash)
 
         // Drop any duplicate background sampling subscription for the now-active
-        // geohash so events aren't delivered and verified twice over Tor.
-        let activeLower = channel.geohash.lowercased()
-        for (sampleSubID, sampledGH) in context.geoSamplingSubs where sampledGH.lowercased() == activeLower {
-            relayManager.unsubscribe(id: sampleSubID)
-            context.removeGeoSamplingSub(sampleSubID)
-        }
+        // geohash and restore sampling for any previously active desired geohash.
+        reconcileGeohashSamplingIfNeeded()
 
         if let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) {
             context.recordGeoParticipant(pubkeyHex: identity.publicKeyHex, seenAt: Date())
@@ -391,9 +395,39 @@ final class GeohashSubscriptionManager {
 
     @MainActor
     func beginGeohashSampling(for geohashes: [String]) {
-        guard let context else { return }
+        guard context != nil else { return }
         if !TorManager.shared.isForeground() {
             endGeohashSampling()
+            return
+        }
+
+        desiredSamplingGeohashes = Set(geohashes.map { $0.lowercased() })
+        reconcileGeohashSampling()
+    }
+
+    @MainActor
+    private func reconcileGeohashSamplingIfNeeded() {
+        guard let context else { return }
+        if !desiredSamplingGeohashes.isEmpty {
+            reconcileGeohashSampling()
+            return
+        }
+        // Even if no desired set was recorded via `beginGeohashSampling`,
+        // ensure the newly active geohash never keeps a duplicate sampling sub.
+        guard let activeLower = context.currentGeohash?.lowercased(),
+              !context.geoSamplingSubs.isEmpty else { return }
+        let relayManager = context.nostrRelayManager ?? NostrRelayManager.shared
+        for (sampleSubID, sampledGH) in context.geoSamplingSubs where sampledGH.lowercased() == activeLower {
+            relayManager.unsubscribe(id: sampleSubID)
+            context.removeGeoSamplingSub(sampleSubID)
+        }
+    }
+
+    @MainActor
+    private func reconcileGeohashSampling() {
+        guard let context else { return }
+        if !TorManager.shared.isForeground() {
+            clearActiveSamplingSubscriptions()
             return
         }
 
@@ -402,7 +436,7 @@ final class GeohashSubscriptionManager {
         // subscription on the same relays, so sampling it simultaneously doubles
         // Tor traffic and verification work.
         let activeLower = context.currentGeohash?.lowercased()
-        let desired = Set(geohashes.map { $0.lowercased() }.filter { $0 != activeLower })
+        let desired = desiredSamplingGeohashes.filter { $0 != activeLower }
 
         var registeredCurrent = Set<String>()
         for (subID, gh) in context.geoSamplingSubs {
@@ -451,6 +485,12 @@ final class GeohashSubscriptionManager {
 
     @MainActor
     func endGeohashSampling() {
+        desiredSamplingGeohashes.removeAll()
+        clearActiveSamplingSubscriptions()
+    }
+
+    @MainActor
+    private func clearActiveSamplingSubscriptions() {
         guard let context else { return }
         let relayManager = context.nostrRelayManager ?? NostrRelayManager.shared
         for subID in context.clearGeoSamplingSubs() {
