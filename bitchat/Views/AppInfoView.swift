@@ -1,4 +1,7 @@
 import SwiftUI
+#if DEBUG
+import BitLogger
+#endif
 
 /// The sheet behind the "bitchat/" logo: a segmented Settings/Info surface.
 /// Settings gathers every user preference (appearance, voice, connectivity
@@ -35,6 +38,11 @@ struct AppInfoView: View {
     var onTripleTapPanic: (() -> Void)? = nil
 
     @State private var showTopology = false
+    #if DEBUG
+    @State private var showDebugLogsSheet = false
+    @State private var debugLogLevel: SecureLogger.LogLevel = SecureLogger.minimumLevel
+    @State private var debugLogCount: Int = SecureLogger.bufferedEntryCount
+    #endif
     @State private var showCashuWalletSheet = false
     @State private var showIdentitySyncSheet = false
     @State private var pushWakeupEnabled = PushWakeupSettings.isEnabled()
@@ -896,6 +904,90 @@ struct AppInfoView: View {
                     }
                 )
             }
+
+            #if DEBUG
+            // Debug logging controls (untethered level override + ring-buffer export)
+            VStack(alignment: .leading, spacing: 12) {
+                SectionHeader(verbatim: "DEBUG LOGS")
+
+                settingsCard {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(verbatim: "Capture Level")
+                                .bitchatFont(size: 12, weight: .semibold)
+                                .foregroundColor(textColor)
+                            Spacer()
+                            Text(verbatim: "\(debugLogCount) buffered")
+                                .bitchatFont(size: 11)
+                                .foregroundColor(secondaryTextColor)
+                        }
+
+                        Picker(selection: $debugLogLevel) {
+                            Text(verbatim: "Debug").tag(SecureLogger.LogLevel.debug)
+                            Text(verbatim: "Info").tag(SecureLogger.LogLevel.info)
+                            Text(verbatim: "Warn").tag(SecureLogger.LogLevel.warning)
+                            Text(verbatim: "Error").tag(SecureLogger.LogLevel.error)
+                        } label: {
+                            Text(verbatim: "Capture Level")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .onChange(of: debugLogLevel) { _, newValue in
+                            SecureLogger.setPersistedMinimumLevel(newValue)
+                            SecureLogger.info("Debug log level set to \(newValue.rawValue)", category: .session)
+                            debugLogCount = SecureLogger.bufferedEntryCount
+                        }
+
+                        Text(
+                            verbatim: SecureLogger.hasEnvironmentLevelOverride
+                                ? "Launch env BITCHAT_LOG_LEVEL is active; changes here apply immediately and persist for untethered launches."
+                                : "Persists across untethered launches on this device. Compiled out of Release builds."
+                        )
+                        .bitchatFont(size: 11)
+                        .foregroundColor(secondaryTextColor)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 12) {
+                            Button {
+                                debugLogCount = SecureLogger.bufferedEntryCount
+                                showDebugLogsSheet = true
+                            } label: {
+                                Label {
+                                    Text(verbatim: "View & Export Logs")
+                                } icon: {
+                                    Image(systemName: "doc.text.magnifyingglass")
+                                }
+                                .bitchatFont(size: 12, weight: .semibold)
+                                .foregroundColor(palette.accent)
+                            }
+                            .buttonStyle(.plain)
+
+                            Spacer()
+
+                            Button {
+                                SecureLogger.clearBuffer()
+                                debugLogCount = SecureLogger.bufferedEntryCount
+                            } label: {
+                                Text(verbatim: "Clear")
+                                    .bitchatFont(size: 12)
+                                    .foregroundColor(palette.alertRed)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+            }
+            .onAppear {
+                debugLogLevel = SecureLogger.minimumLevel
+                debugLogCount = SecureLogger.bufferedEntryCount
+            }
+            .sheet(isPresented: $showDebugLogsSheet, onDismiss: {
+                debugLogCount = SecureLogger.bufferedEntryCount
+            }) {
+                DebugLogSheetView()
+            }
+            #endif
 
             // Danger zone
             if onPanicWipe != nil {

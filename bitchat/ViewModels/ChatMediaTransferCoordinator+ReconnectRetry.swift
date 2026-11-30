@@ -181,7 +181,7 @@ extension ChatMediaTransferCoordinator {
                 <= reconnectRetryLimits.maxRetainedBytes else {
             SecureLogger.debug(
                 "Private media retry retention full; sending once id=\(messageID.prefix(12))…",
-                category: .session
+                category: .media
             )
             return
         }
@@ -344,7 +344,7 @@ extension ChatMediaTransferCoordinator {
 
         SecureLogger.debug(
             "🔄 Retrying private media after reconnect id=\(messageID.prefix(12))… attempt=\(record.retryCount)",
-            category: .session
+            category: .media
         )
         context.sendFilePrivateReceiptRetry(
             record.packet,
@@ -395,7 +395,7 @@ extension ChatMediaTransferCoordinator {
         if let rejectionReason {
             SecureLogger.debug(
                 "Private media retry rejected id=\(messageID.prefix(12))…: \(rejectionReason)",
-                category: .session
+                category: .media
             )
         }
     }

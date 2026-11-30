@@ -63,7 +63,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
                     self.duration = loadedDuration
                 }
             } catch {
-                SecureLogger.error("Failed to load audio duration: \(error)", category: .session)
+                SecureLogger.error("Failed to load audio duration: \(error)", category: .voice)
             }
         }
     }
@@ -160,7 +160,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
             currentTime = player.currentTime
             progress = duration > 0 ? currentTime / duration : 0
         } catch {
-            SecureLogger.error("Voice note playback failed for \(url.lastPathComponent): \(error)", category: .session)
+            SecureLogger.error("Voice note playback failed for \(url.lastPathComponent): \(error)", category: .voice)
             player = nil
             duration = 0
             currentTime = 0
@@ -197,7 +197,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
                     self?.pause()
                 }
             } catch {
-                SecureLogger.error("Failed to activate audio session: \(error)", category: .session)
+                SecureLogger.error("Failed to activate audio session: \(error)", category: .voice)
             }
             guard let self else {
                 // The row was discarded while acquiring; deinit had no token
@@ -226,7 +226,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
               player.prepareToPlay(),
               player.play()
         else {
-            SecureLogger.error("Voice note player refused to start " + url.lastPathComponent, category: .session)
+            SecureLogger.error("Voice note player refused to start " + url.lastPathComponent, category: .voice)
             failPlaybackStart()
             return false
         }

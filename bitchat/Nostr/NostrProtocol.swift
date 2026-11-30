@@ -281,7 +281,7 @@ struct NostrProtocol {
 
         // 0. Validate the untrusted outer envelope before any decryption work.
         guard giftWrap.content.utf8.count <= maximumPrivateEnvelopeCiphertextBytes else {
-            SecureLogger.error("❌ Rejecting DM: oversized outer envelope ciphertext", category: .session)
+            SecureLogger.error("❌ Rejecting DM: oversized outer envelope ciphertext", category: .nostr)
             throw NostrError.invalidCiphertext
         }
         let outerFormat: EnvelopeFormat = giftWrap.content.hasPrefix("v2:") ? .legacyV2 : .nip44v2
@@ -295,7 +295,7 @@ struct NostrProtocol {
         guard giftWrap.kind == EventKind.giftWrap.rawValue,
               validOuterTags,
               (outerSignatureAlreadyVerified || giftWrap.isValidSignature()) else {
-            SecureLogger.error("❌ Rejecting DM: malformed or misbound outer envelope", category: .session)
+            SecureLogger.error("❌ Rejecting DM: malformed or misbound outer envelope", category: .nostr)
             throw NostrError.invalidEvent
         }
 
@@ -310,7 +310,7 @@ struct NostrProtocol {
                 format: outerFormat
             )
         } catch {
-            SecureLogger.error("❌ Failed to unwrap gift wrap: \(error)", category: .session)
+            SecureLogger.error("❌ Failed to unwrap gift wrap: \(error)", category: .nostr)
             throw error
         }
 
@@ -319,7 +319,7 @@ struct NostrProtocol {
         guard seal.kind == EventKind.seal.rawValue,
               seal.tags.isEmpty,
               seal.isValidSignature() else {
-            SecureLogger.error("❌ Rejecting DM: seal is malformed or its signature is missing/invalid", category: .session)
+            SecureLogger.error("❌ Rejecting DM: seal is malformed or its signature is missing/invalid", category: .nostr)
             throw NostrError.invalidEvent
         }
 
@@ -336,7 +336,7 @@ struct NostrProtocol {
                 format: innerFormat
             )
         } catch {
-            SecureLogger.error("❌ Failed to open seal: \(error)", category: .session)
+            SecureLogger.error("❌ Failed to open seal: \(error)", category: .nostr)
             throw error
         }
 
@@ -356,7 +356,7 @@ struct NostrProtocol {
               validInnerTags,
               rumor.sig == nil,
               seal.pubkey == rumor.pubkey else {
-            SecureLogger.error("❌ Rejecting DM: rumor is malformed or does not match seal signer", category: .session)
+            SecureLogger.error("❌ Rejecting DM: rumor is malformed or does not match seal signer", category: .nostr)
             throw NostrError.invalidEvent
         }
 

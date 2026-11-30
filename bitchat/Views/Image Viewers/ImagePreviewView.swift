@@ -191,7 +191,7 @@ struct ImagePreviewView: View {
                     }
                     try FileManager.default.copyItem(at: url, to: destination)
                 } catch {
-                    SecureLogger.error("Failed to save image preview copy: \(error)", category: .session)
+                    SecureLogger.error("Failed to save image preview copy: \(error)", category: .media)
                 }
             }
         }

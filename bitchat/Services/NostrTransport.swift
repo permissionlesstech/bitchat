@@ -401,7 +401,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 onPrivateMessageSendResult?(messageID, peerID, false)
                 return
             }
-            SecureLogger.debug("NostrTransport: preparing PM to \(recipientNpub.prefix(16))… id=\(messageID.prefix(8))…", category: .session)
+            SecureLogger.debug("NostrTransport: preparing PM to \(recipientNpub.prefix(16))… id=\(messageID.prefix(8))…", category: .nostr)
             let wireMode = NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)
             if wireMode == .standardNIP17Plaintext {
                 sendNIP17PlaintextConfirmed(
@@ -416,7 +416,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 return
             }
             guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: content, messageID: messageID, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
-                SecureLogger.error("NostrTransport: failed to embed PM packet", category: .session)
+                SecureLogger.error("NostrTransport: failed to embed PM packet", category: .nostr)
                 onPrivateMessageSendResult?(messageID, peerID, false)
                 return
             }
@@ -469,9 +469,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
                   let recipientHex = npubToHex(recipientNpub),
                   let senderIdentity = try? dependencies.currentIdentity() else { return }
             let content = isFavorite ? "[FAVORITED]:\(senderIdentity.npub)" : "[UNFAVORITED]:\(senderIdentity.npub)"
-            SecureLogger.debug("NostrTransport: preparing FAVORITE(\(isFavorite)) to \(recipientNpub.prefix(16))…", category: .session)
+            SecureLogger.debug("NostrTransport: preparing FAVORITE(\(isFavorite)) to \(recipientNpub.prefix(16))…", category: .nostr)
             guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: content, messageID: UUID().uuidString, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
-                SecureLogger.error("NostrTransport: failed to embed favorite notification", category: .session)
+                SecureLogger.error("NostrTransport: failed to embed favorite notification", category: .nostr)
                 return
             }
             sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: senderIdentity, expectedGeneration: generation)
@@ -489,9 +489,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
             guard let recipientNpub = resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
                   let senderIdentity = try? dependencies.currentIdentity() else { return }
-            SecureLogger.debug("NostrTransport: preparing signed invite acceptance to \(recipientNpub.prefix(16))…", category: .session)
+            SecureLogger.debug("NostrTransport: preparing signed invite acceptance to \(recipientNpub.prefix(16))…", category: .nostr)
             guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: payload, messageID: UUID().uuidString, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
-                SecureLogger.error("NostrTransport: failed to embed invite acceptance", category: .session)
+                SecureLogger.error("NostrTransport: failed to embed invite acceptance", category: .nostr)
                 return
             }
             sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: senderIdentity, expectedGeneration: generation)
@@ -574,7 +574,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 recipientPeerID: recipientPeerID,
                 senderPeerID: senderPeerID
             ) else {
-                SecureLogger.error("NostrTransport: failed to embed confirmed group message packet", category: .session)
+                SecureLogger.error("NostrTransport: failed to embed confirmed group message packet", category: .nostr)
                 completion(false)
                 return
             }
@@ -601,7 +601,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             recipientPeerID: recipientPeerID,
             senderPeerID: senderPeerID
         ) else {
-            SecureLogger.error("NostrTransport: failed to embed group message packet", category: .session)
+            SecureLogger.error("NostrTransport: failed to embed group message packet", category: .nostr)
             return
         }
         sendWrappedMessage(
@@ -655,7 +655,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             recipientPeerID: recipientPeerID,
             senderPeerID: senderPeerID
         ) else {
-            SecureLogger.error("NostrTransport: failed to embed group state packet", category: .session)
+            SecureLogger.error("NostrTransport: failed to embed group state packet", category: .nostr)
             return
         }
         sendWrappedMessage(
@@ -687,9 +687,9 @@ extension NostrTransport {
             guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard !recipientHex.isEmpty else { return }
-            SecureLogger.debug("GeoDM: send PM mid=\(messageID.prefix(8))…", category: .session)
+            SecureLogger.debug("GeoDM: send PM mid=\(messageID.prefix(8))…", category: .nostr)
             guard let embedded = NostrEmbeddedBitChat.encodePMForNostrNoRecipient(content: content, messageID: messageID) else {
-                SecureLogger.error("NostrTransport: failed to embed geohash PM packet", category: .session)
+                SecureLogger.error("NostrTransport: failed to embed geohash PM packet", category: .nostr)
                 return
             }
             sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, expectedGeneration: generation)
@@ -713,9 +713,9 @@ extension NostrTransport {
                 completion(false)
                 return
             }
-            SecureLogger.debug("GeoDM: send confirmed PM mid=\(messageID.prefix(8))…", category: .session)
+            SecureLogger.debug("GeoDM: send confirmed PM mid=\(messageID.prefix(8))…", category: .nostr)
             guard let embedded = NostrEmbeddedBitChat.encodePMForNostrNoRecipient(content: content, messageID: messageID) else {
-                SecureLogger.error("NostrTransport: failed to embed geohash PM packet", category: .session)
+                SecureLogger.error("NostrTransport: failed to embed geohash PM packet", category: .nostr)
                 completion(false)
                 return
             }
@@ -740,7 +740,7 @@ extension NostrTransport {
         if let hex = FavoritesPersistenceService.nostrPubkeyHex(from: npub) {
             return hex
         }
-        SecureLogger.error("NostrTransport: failed to decode npub -> hex", category: .session)
+        SecureLogger.error("NostrTransport: failed to decode npub -> hex", category: .nostr)
         return nil
     }
 
@@ -764,7 +764,7 @@ extension NostrTransport {
                 recipientPubkey: recipientHex,
                 senderIdentity: senderIdentity
             ) else {
-                SecureLogger.error("NostrTransport: failed to build \(confirmedCompletion != nil ? "confirmed " : "")Nostr event", category: .session)
+                SecureLogger.error("NostrTransport: failed to build \(confirmedCompletion != nil ? "confirmed " : "")Nostr event", category: .nostr)
                 if let confirmedCompletion {
                     await MainActor.run { confirmedCompletion(false) }
                 }
@@ -912,9 +912,9 @@ extension NostrTransport {
                       let recipientHex = npubToHex(recipientNpub),
                       NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
                       let senderIdentity = try? dependencies.currentIdentity() else { return }
-                SecureLogger.debug("NostrTransport: preparing READ ack id=\(receipt.originalMessageID.prefix(8))…", category: .session)
+                SecureLogger.debug("NostrTransport: preparing READ ack id=\(receipt.originalMessageID.prefix(8))…", category: .nostr)
                 guard let ack = NostrEmbeddedBitChat.encodeAckForNostr(type: .readReceipt, messageID: receipt.originalMessageID, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
-                    SecureLogger.error("NostrTransport: failed to embed READ ack", category: .session)
+                    SecureLogger.error("NostrTransport: failed to embed READ ack", category: .nostr)
                     return
                 }
                 sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, expectedGeneration: generation)
@@ -924,20 +924,20 @@ extension NostrTransport {
                       let recipientHex = npubToHex(recipientNpub),
                       NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
                       let senderIdentity = try? dependencies.currentIdentity() else { return }
-                SecureLogger.debug("NostrTransport: preparing DELIVERED ack id=\(messageID.prefix(8))…", category: .session)
+                SecureLogger.debug("NostrTransport: preparing DELIVERED ack id=\(messageID.prefix(8))…", category: .nostr)
                 guard let ack = NostrEmbeddedBitChat.encodeAckForNostr(type: .delivered, messageID: messageID, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
-                    SecureLogger.error("NostrTransport: failed to embed DELIVERED ack", category: .session)
+                    SecureLogger.error("NostrTransport: failed to embed DELIVERED ack", category: .nostr)
                     return
                 }
                 sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, expectedGeneration: generation)
 
             case .deliveredGeohash(let messageID, let recipientHex, let identity):
-                SecureLogger.debug("GeoDM: send DELIVERED mid=\(messageID.prefix(8))…", category: .session)
+                SecureLogger.debug("GeoDM: send DELIVERED mid=\(messageID.prefix(8))…", category: .nostr)
                 guard let embedded = NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .delivered, messageID: messageID) else { return }
                 sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, expectedGeneration: generation)
 
             case .readGeohash(let messageID, let recipientHex, let identity):
-                SecureLogger.debug("GeoDM: send READ mid=\(messageID.prefix(8))…", category: .session)
+                SecureLogger.debug("GeoDM: send READ mid=\(messageID.prefix(8))…", category: .nostr)
                 guard let embedded = NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .readReceipt, messageID: messageID) else { return }
                 sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, expectedGeneration: generation)
             }

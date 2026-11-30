@@ -353,12 +353,12 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
                 let data = try dataReader?(ledgerURL) ?? Data(contentsOf: ledgerURL)
                 let decoded = try JSONDecoder().decode(LedgerSnapshot.self, from: data)
                 guard isStructurallyValid(decoded) else {
-                    SecureLogger.error("❌ Invalid private-media receipt ledger", category: .session)
+                    SecureLogger.error("❌ Invalid private-media receipt ledger", category: .media)
                     return false
                 }
                 snapshot = decoded
             } catch {
-                SecureLogger.error("❌ Failed to read private-media receipt ledger: \(error)", category: .session)
+                SecureLogger.error("❌ Failed to read private-media receipt ledger: \(error)", category: .media)
                 return false
             }
         } else if let legacyDirectory = resolvedLegacyReceiptDirectory(),
@@ -402,7 +402,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
                 options: []
             )
         } catch {
-            SecureLogger.error("❌ Failed to enumerate legacy private-media receipts: \(error)", category: .session)
+            SecureLogger.error("❌ Failed to enumerate legacy private-media receipts: \(error)", category: .media)
             return nil
         }
 
@@ -482,7 +482,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
                               && Set(entry.relativePaths).count == entry.relativePaths.count
                               && entry.relativePaths.allSatisfy { candidatePayload(relativePath: $0) != nil }
                       }) else {
-                    SecureLogger.error("❌ Invalid legacy private-media deletion journal", category: .session)
+                    SecureLogger.error("❌ Invalid legacy private-media deletion journal", category: .media)
                     return nil
                 }
                 for (messageID, entry) in journal.entries {
@@ -496,7 +496,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
                     )
                 }
             } catch {
-                SecureLogger.error("❌ Failed to read legacy private-media deletion journal: \(error)", category: .session)
+                SecureLogger.error("❌ Failed to read legacy private-media deletion journal: \(error)", category: .media)
                 return nil
             }
         }
@@ -631,7 +631,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
             try dataWriter(data, ledgerURL, options)
             return true
         } catch {
-            SecureLogger.error("❌ Failed to persist private-media receipt ledger: \(error)", category: .session)
+            SecureLogger.error("❌ Failed to persist private-media receipt ledger: \(error)", category: .media)
             return false
         }
     }
@@ -645,14 +645,14 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
             return true
         }
         guard (try? payload.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
-            SecureLogger.warning("⚠️ Refusing to remove non-file private-media payload", category: .session)
+            SecureLogger.warning("⚠️ Refusing to remove non-file private-media payload", category: .media)
             return false
         }
         do {
             try payloadRemover(payload)
             return !fileManager.fileExists(atPath: payload.path)
         } catch {
-            SecureLogger.warning("⚠️ Failed to remove explicitly deleted private media: \(error)", category: .session)
+            SecureLogger.warning("⚠️ Failed to remove explicitly deleted private media: \(error)", category: .media)
             return false
         }
     }

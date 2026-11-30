@@ -33,8 +33,8 @@ extension String {
             "<base64-data>"
         }
         
-        // Remove potential passwords (assuming they're in quotes or after "password:")
-        let passwordPattern = #/password["\s:=]+["']?[^"'\s]+["']?/#
+        // Remove potential passwords (case-insensitive, after "password:" / "password=")
+        let passwordPattern = #/(?i)password["\s:=]+["']?[^"'\s]+["']?/#
         sanitized = sanitized.replacing(passwordPattern) { _ in
             "password: <redacted>"
         }

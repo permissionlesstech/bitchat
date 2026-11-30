@@ -120,8 +120,16 @@ extension BLEService {
                 return
             }
             bindPeripheralLink(peripheralUUID, to: peerID)
+            SecureLogger.info(
+                "🔗 Link bound link=p:\(peripheralUUID.prefix(8))… peer=\(peerID.id.prefix(8))…",
+                category: .ble
+            )
         case .central(let centralUUID):
             linkBindings.bindCentral(centralUUID, to: peerID)
+            SecureLogger.info(
+                "🔗 Link bound link=c:\(centralUUID.prefix(8))… peer=\(peerID.id.prefix(8))…",
+                category: .ble
+            )
         }
         refreshLocalTopology()
     }
@@ -192,7 +200,10 @@ extension BLEService {
             link: link,
             peerID: peerID
         )
-        SecureLogger.debug("🔄 Rebinding link after peer-ID rotation: \(previousPeerID.id.prefix(8))… → \(peerID.id.prefix(8))…", category: .session)
+        SecureLogger.info(
+            "🔄 Link rebound link=\(linkUUID.prefix(8))… peer=\(previousPeerID.id.prefix(8))… → \(peerID.id.prefix(8))…",
+            category: .ble
+        )
         refreshLocalTopology()
         // The announce that triggered this rebind was upserted as
         // disconnected: the registry ran while the link still belonged
@@ -317,7 +328,7 @@ extension BLEService {
             retirePeripheralLinkIdentity(uuid)
             SecureLogger.info(
                 "🔗 Retiring redundant link \(uuid.prefix(8))… bound to \(peerID.id.prefix(8))…\(keptUUID.map { " (keeping \($0.prefix(8))…)" } ?? "")",
-                category: .session
+                category: .ble
             )
             bleQueue.async { [weak self] in
                 guard let self,

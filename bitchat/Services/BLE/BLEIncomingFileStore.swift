@@ -319,7 +319,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
             try data.write(to: destination, options: options)
             return destination
         } catch {
-            SecureLogger.error("❌ Failed to persist incoming media: \(error)", category: .session)
+            SecureLogger.error("❌ Failed to persist incoming media: \(error)", category: .media)
             return nil
         }
     }
@@ -377,7 +377,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         } catch {
             SecureLogger.warning(
                 "⚠️ Failed to remove explicitly deleted legacy media: \(error)",
-                category: .session
+                category: .media
             )
             return false
         }
@@ -392,7 +392,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         } catch {
             SecureLogger.warning(
                 "⚠️ Failed to roll back uncommitted incoming media: \(error)",
-                category: .session
+                category: .media
             )
         }
     }

@@ -67,23 +67,23 @@ extension BLEService {
 
         case let .queued(_, transferId, _):
             if let transferId {
-                SecureLogger.debug("🚦 Queued media transfer \(transferId.prefix(8))… waiting for slot", category: .session)
+                SecureLogger.debug("🚦 Queued media transfer \(transferId.prefix(8))… waiting for slot", category: .ble)
             } else {
-                SecureLogger.debug("🚦 Queued fragment transfer waiting for slot", category: .session)
+                SecureLogger.debug("🚦 Queued fragment transfer waiting for slot", category: .ble)
             }
             return false
 
         case let .rejectedStrict(_, transferId):
             SecureLogger.debug(
                 "🚫 Strict directed fragment transfer \(transferId?.prefix(8) ?? "?")… rejected while scheduler busy",
-                category: .session
+                category: .ble
             )
             return false
 
         case let .droppedDuplicate(_, activeTransferId):
             SecureLogger.debug(
                 "🔁 Skipping duplicate outbound transfer — same content already in flight as \(activeTransferId?.prefix(8) ?? "?")…",
-                category: .session
+                category: .ble
             )
             return false
         }

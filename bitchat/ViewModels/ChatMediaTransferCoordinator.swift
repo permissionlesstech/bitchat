@@ -161,7 +161,7 @@ final class ChatMediaTransferCoordinator {
                 return
             }
             guard !peerID.isGeoDM, !peerID.isGeoChat else {
-                SecureLogger.info("Voice note blocked outside mesh/private context", category: .session)
+                SecureLogger.info("Voice note blocked outside mesh/private context", category: .media)
                 try? FileManager.default.removeItem(at: url)
                 context.addSystemMessage(String(localized: "Voice notes are only available in mesh chats.", comment: "System message when a voice note is attempted outside mesh chats"))
                 return
@@ -180,7 +180,7 @@ final class ChatMediaTransferCoordinator {
                 return
             }
             guard context.canSendMediaInCurrentContext else {
-                SecureLogger.info("Voice note blocked outside mesh/private context", category: .session)
+                SecureLogger.info("Voice note blocked outside mesh/private context", category: .media)
                 try? FileManager.default.removeItem(at: url)
                 context.addSystemMessage(String(localized: "Voice notes are only available in mesh chats.", comment: "System message when a voice note is attempted outside mesh chats"))
                 return
@@ -234,7 +234,7 @@ final class ChatMediaTransferCoordinator {
                     }
                 }
             } catch ChatMediaPreparationError.voiceNoteTooLarge(let size) {
-                SecureLogger.warning("Voice note exceeds size limit (\(size) bytes)", category: .session)
+                SecureLogger.warning("Voice note exceeds size limit (\(size) bytes)", category: .media)
                 try? FileManager.default.removeItem(at: url)
                 await MainActor.run { [weak self, barrier] in
                     guard let self,
@@ -245,7 +245,7 @@ final class ChatMediaTransferCoordinator {
                     self.handleMediaSendFailure(messageID: messageID, reason: String(localized: "content.delivery.reason.voice_too_large", comment: "Failure reason shown when a voice note exceeds the size limit"))
                 }
             } catch {
-                SecureLogger.error("Voice note send failed: \(error)", category: .session)
+                SecureLogger.error("Voice note send failed: \(error)", category: .media)
                 await MainActor.run { [weak self, barrier] in
                     guard let self,
                           barrier.isCurrent(generation),
@@ -287,7 +287,7 @@ final class ChatMediaTransferCoordinator {
         work: @escaping @Sendable () throws -> ChatPreparedImage
     ) {
         guard context.canSendMediaInCurrentContext else {
-            SecureLogger.info("Image send blocked outside mesh/private context", category: .session)
+            SecureLogger.info("Image send blocked outside mesh/private context", category: .media)
             cleanup?()
             context.addSystemMessage(String(localized: "Images are only available in mesh chats.", comment: "System message when an image send is attempted outside mesh chats"))
             return
@@ -315,13 +315,13 @@ final class ChatMediaTransferCoordinator {
                     self.enqueuePreparedImage(prepared, targetPeer: targetPeer)
                 }
             } catch ChatMediaPreparationError.imageTooLarge(let size) {
-                SecureLogger.warning("Processed image exceeds size limit (\(size) bytes)", category: .session)
+                SecureLogger.warning("Processed image exceeds size limit (\(size) bytes)", category: .media)
                 await MainActor.run { [weak self, barrier] in
                     guard let self, barrier.isCurrent(generation) else { return }
                     self.context.addSystemMessage("Image is too large to send.")
                 }
             } catch {
-                SecureLogger.error("\(logContext) failed: \(error)", category: .session)
+                SecureLogger.error("\(logContext) failed: \(error)", category: .media)
                 await MainActor.run { [weak self, barrier] in
                     guard let self, barrier.isCurrent(generation) else { return }
                     self.context.addSystemMessage("Failed to prepare image for sending.")
@@ -723,7 +723,7 @@ final class ChatMediaTransferCoordinator {
             values.isRegularFile == true else {
                 SecureLogger.warning(
                     "Refusing to cleanup non-file media target \(safeFilename)",
-                    category: .session
+                    category: .media
                 )
                 continue
             }
@@ -732,7 +732,7 @@ final class ChatMediaTransferCoordinator {
             } catch CocoaError.fileNoSuchFile {
                 continue
             } catch {
-                SecureLogger.error("Failed to cleanup \(safeFilename): \(error)", category: .session)
+                SecureLogger.error("Failed to cleanup \(safeFilename): \(error)", category: .media)
             }
         }
     }
@@ -775,7 +775,7 @@ final class ChatMediaTransferCoordinator {
             guard persisted else {
                 SecureLogger.error(
                     "Refusing to delete private media without a durable tombstone id=\(messageID.prefix(12))…",
-                    category: .session
+                    category: .media
                 )
                 self.context.notifyMediaDeletionRefused(
                     messageID: messageID

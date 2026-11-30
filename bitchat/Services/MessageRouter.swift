@@ -227,7 +227,7 @@ final class MessageRouter {
             // receivers deduplicate.
             enqueue(message, for: peerID)
             secureTransmissions.insert(PeerMessageKey(peerID: peerID, messageID: messageID))
-            SecureLogger.debug("Routing PM via \(type(of: transport)) (connected) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .session)
+            SecureLogger.info("Routing PM via \(type(of: transport)) (connected) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
             transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
             return
         }
@@ -248,7 +248,7 @@ final class MessageRouter {
             // the envelope is opaque). Accepted for delivery robustness; the
             // deposit is cleared on ack. Don't "optimize" the courier call
             // away.
-            SecureLogger.debug("Routing PM via \(type(of: transport)) (connected, no secure session) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .session)
+            SecureLogger.info("Routing PM via \(type(of: transport)) (connected, no secure session) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
             enqueue(message, for: peerID)
             secureTransmissions.remove(PeerMessageKey(peerID: peerID, messageID: messageID))
             transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
@@ -268,7 +268,7 @@ final class MessageRouter {
             // reaching offline multi-hop mesh peers; receivers dedup by ID.
             enqueue(message, for: peerID)
             for transport in promptTransports {
-                SecureLogger.debug("Routing PM via \(type(of: transport)) (reachable/prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .session)
+                SecureLogger.info("Routing PM via \(type(of: transport)) (reachable/prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
                 transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
             }
             return
@@ -284,14 +284,14 @@ final class MessageRouter {
             var unsent = message
             unsent.sendAttempts = 0
             enqueue(unsent, for: peerID)
-            SecureLogger.debug("Routing PM via \(type(of: transport)) (reachable, not prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .session)
+            SecureLogger.info("Routing PM via \(type(of: transport)) (reachable, not prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
             transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
             attemptCourierDeposit(messageID: messageID, for: peerID)
         } else {
             var unsent = message
             unsent.sendAttempts = 0
             enqueue(unsent, for: peerID)
-            SecureLogger.debug("Queued PM for \(peerID.id.prefix(8))… (no reachable transport) id=\(messageID.prefix(8))… queue=\(outbox[peerID]?.count ?? 0)", category: .session)
+            SecureLogger.info("Queued PM for \(peerID.id.prefix(8))… (no reachable transport) id=\(messageID.prefix(8))… queue=\(outbox[peerID]?.count ?? 0)", category: .routing)
             attemptCourierDeposit(messageID: messageID, for: peerID)
         }
     }
@@ -325,7 +325,7 @@ final class MessageRouter {
             )
             guard !couriers.isEmpty else { continue }
             if courierTransport.sendCourierMessage(entry.content, messageID: messageID, recipientNoiseKey: recipientKey, via: couriers.map(\.peerID)) {
-                SecureLogger.debug("📦 PM \(messageID.prefix(8))… handed to \(couriers.count) courier(s) for \(peerID.id.prefix(8))…", category: .session)
+                SecureLogger.info("📦 PM \(messageID.prefix(8))… handed to \(couriers.count) courier(s) for \(peerID.id.prefix(8))…", category: .routing)
                 recordCourierDeposit(messageID: messageID, for: peerID, courierKeys: couriers.map(\.noiseKey))
                 onMessageCarried?(messageID, peerID)
                 return
@@ -358,7 +358,7 @@ final class MessageRouter {
                           !message.depositedCourierKeys.contains(courierKey),
                           currentDate.timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds else { continue }
                     if courierTransport.sendCourierMessage(message.content, messageID: message.messageID, recipientNoiseKey: recipientKey, via: [peerID]) {
-                        SecureLogger.debug("📦 Deposit retry: PM \(message.messageID.prefix(8))… handed to \(peerID.id.prefix(8))… for \(recipient.id.prefix(8))…", category: .session)
+                        SecureLogger.debug("📦 Deposit retry: PM \(message.messageID.prefix(8))… handed to \(peerID.id.prefix(8))… for \(recipient.id.prefix(8))…", category: .routing)
                         recordCourierDeposit(messageID: message.messageID, for: recipient, courierKeys: [courierKey], persist: false)
                         depositedAny = true
                         onMessageCarried?(message.messageID, recipient)
@@ -507,7 +507,7 @@ final class MessageRouter {
         // Enforce per-peer size limit with FIFO eviction
         if queue.count > Self.maxMessagesPerPeer {
             let evicted = queue.removeFirst()
-            SecureLogger.warning("📤 Outbox overflow for \(peerID.id.prefix(8))… - evicted oldest message: \(evicted.messageID.prefix(8))…", category: .session)
+            SecureLogger.warning("📤 Outbox overflow for \(peerID.id.prefix(8))… - evicted oldest message: \(evicted.messageID.prefix(8))…", category: .routing)
             dropMessage(evicted.messageID, for: peerID)
         }
         outbox[peerID] = queue
@@ -617,11 +617,11 @@ final class MessageRouter {
             ?? connectedTransport(for: peerID)
             ?? transports.first { $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID) }
         if let transport {
-            SecureLogger.debug("Routing READ ack via \(type(of: transport)) to \(peerID.id.prefix(8))… id=\(receipt.originalMessageID.prefix(8))…", category: .session)
+            SecureLogger.debug("Routing READ ack via \(type(of: transport)) to \(peerID.id.prefix(8))… id=\(receipt.originalMessageID.prefix(8))…", category: .routing)
             transport.sendReadReceipt(receipt, to: peerID)
             return true
         } else if !transports.isEmpty {
-            SecureLogger.debug("No reachable transport for READ ack to \(peerID.id.prefix(8))… — leaving unsent for retry", category: .session)
+            SecureLogger.debug("No reachable transport for READ ack to \(peerID.id.prefix(8))… — leaving unsent for retry", category: .routing)
         }
         return false
     }
@@ -636,7 +636,7 @@ final class MessageRouter {
         // of silently leaving the relationship stuck one-sided.
         clearPendingFavoriteNotification(for: peerID)
         pendingFavoriteNotifications[peerID] = isFavorite
-        SecureLogger.debug("Queued FAVORITE(\(isFavorite)) for \(peerID.id.prefix(8))… until reconnect", category: .session)
+        SecureLogger.debug("Queued FAVORITE(\(isFavorite)) for \(peerID.id.prefix(8))… until reconnect", category: .routing)
     }
 
     private func deliverFavoriteNotificationIfLive(to peerID: PeerID, isFavorite: Bool) -> Bool {
@@ -679,7 +679,7 @@ final class MessageRouter {
                 : (deliverFavoriteNotificationIfLive(to: storedPeerID, isFavorite: isFavorite) ? storedPeerID : nil)
             if deliveryPeerID != nil {
                 clearPendingFavoriteNotification(for: storedPeerID)
-                SecureLogger.debug("Flushed queued FAVORITE(\(isFavorite)) for \(storedPeerID.id.prefix(8))…", category: .session)
+                SecureLogger.debug("Flushed queued FAVORITE(\(isFavorite)) for \(storedPeerID.id.prefix(8))…", category: .routing)
             }
         }
     }
@@ -725,7 +725,7 @@ final class MessageRouter {
                 }
                 SecureLogger.debug(
                     "Retry unconfirmed Nostr PM for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…",
-                    category: .session
+                    category: .routing
                 )
                 nostr.sendPrivateMessage(
                     message.content,
@@ -851,7 +851,7 @@ final class MessageRouter {
 
             SecureLogger.debug(
                 "Auth retry -> \(type(of: transport)) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…",
-                category: .session
+                category: .routing
             )
             secureTransmissions.insert(key)
             transport.sendPrivateMessage(
@@ -924,7 +924,7 @@ final class MessageRouter {
 
     private func flushOutbox(for peerID: PeerID, fallbackPeerID: PeerID? = nil, persist: Bool) -> Bool {
         guard let queued = outbox[peerID], !queued.isEmpty else { return false }
-        SecureLogger.debug("Flushing outbox for \(peerID.id.prefix(8))… count=\(queued.count)", category: .session)
+        SecureLogger.debug("Flushing outbox for \(peerID.id.prefix(8))… count=\(queued.count)", category: .routing)
 
         let currentDate = now()
         var outboxChanged = false
@@ -963,7 +963,7 @@ final class MessageRouter {
             if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: now, enforceAttemptCap: true) {
                 return true
             }
-            SecureLogger.debug("Outbox -> \(type(of: transport)) (connected) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .session)
+            SecureLogger.debug("Outbox -> \(type(of: transport)) (connected) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
             secureTransmissions.insert(key)
             transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
             onMessageSent?(message.messageID, peerID)
@@ -975,7 +975,7 @@ final class MessageRouter {
             // without burning the attempt cap (bounded by 24h TTL + FIFO cap).
             // Mark an unsent (0-attempt) entry as handed off to BLE so the
             // subsequent authentication callback does not duplicate it.
-            SecureLogger.debug("Outbox -> \(type(of: transport)) (connected, no secure session) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .session)
+            SecureLogger.debug("Outbox -> \(type(of: transport)) (connected, no secure session) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
             secureTransmissions.remove(key)
             transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
             onMessageSent?(message.messageID, peerID)
@@ -993,7 +993,7 @@ final class MessageRouter {
         }
         let nonNostrDelivered = promptTargets.contains { !($0.0 is NostrTransport) }
         for (transport, sendPeerID) in promptTargets {
-            SecureLogger.debug("Outbox -> \(type(of: transport)) (reachable/prompt) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .session)
+            SecureLogger.debug("Outbox -> \(type(of: transport)) (reachable/prompt) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
             transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
         }
         // Nostr-only sends advance `.sending` → `.sent` when NIP-01 `OK` arrives
@@ -1041,7 +1041,7 @@ final class MessageRouter {
             for (transport, sendPeerID) in targets {
                 SecureLogger.debug(
                     "Failover -> \(type(of: transport)) after disconnect for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…",
-                    category: .session
+                    category: .routing
                 )
                 transport.sendPrivateMessage(
                     message.content,
@@ -1136,7 +1136,7 @@ final class MessageRouter {
         attemptLogSuffix: String = "attempts"
     ) -> Bool {
         if now.timeIntervalSince(message.timestamp) > Self.messageTTLSeconds {
-            SecureLogger.debug("⏰ Expired queued message for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))… (age: \(Int(now.timeIntervalSince(message.timestamp)))s)", category: .session)
+            SecureLogger.debug("⏰ Expired queued message for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))… (age: \(Int(now.timeIntervalSince(message.timestamp)))s)", category: .routing)
             if removeQueuedMessage(message.messageID, for: peerID) {
                 dropMessage(message.messageID, for: peerID)
                 return true
@@ -1148,7 +1148,7 @@ final class MessageRouter {
         }
         SecureLogger.warning(
             "📤 Dropping unacked PM for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))… after \(message.sendAttempts) \(attemptLogSuffix)",
-            category: .session
+            category: .routing
         )
         if removeQueuedMessage(message.messageID, for: peerID) {
             dropMessage(message.messageID, for: peerID)
@@ -1185,7 +1185,7 @@ final class MessageRouter {
                 outbox.removeValue(forKey: peerID)
             }
             for messageID in expiredMessageIDs {
-                SecureLogger.debug("⏰ Expired queued message for \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .session)
+                SecureLogger.debug("⏰ Expired queued message for \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
                 dropMessage(messageID, for: peerID)
                 droppedAny = true
             }
