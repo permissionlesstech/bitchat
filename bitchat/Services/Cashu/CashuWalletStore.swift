@@ -835,50 +835,70 @@ final class CashuWalletStore: ObservableObject {
         await recoverPendingSwaps(generation: gen)
         guard wipeGeneration == gen else { return }
 
-        // 1. Swap pending offline claims per (mintURL, unit)
+        // 1. Swap pending offline claims per (mintURL, unit), isolating spent or
+        //    rejected proofs first so one double-spent bearer token never blocks
+        //    legitimate offline claims from settling.
         let lockedIDs = pendingSwapInputIDs
         let pendingClaims = proofs.filter { $0.status == .pendingClaim && !lockedIDs.contains($0.id) }
         let groupedClaims = Dictionary(grouping: pendingClaims) { "\($0.mintURL)|\($0.unit)" }
         for (_, entries) in groupedClaims {
             guard wipeGeneration == gen, let first = entries.first else { return }
-            let inputProofs = entries.map(\.proof)
-            let total = inputProofs.reduce(0) { $0 + $1.amount }
-            do {
-                let swapped = try await swapProofsWithMint(
-                    mintURL: first.mintURL,
-                    unit: first.unit,
-                    inputProofs: inputProofs,
-                    generation: gen
-                ) { fee in
-                    let netAmount = total - fee
-                    guard netAmount > 0 else {
-                        throw CashuWalletError.mintSwapFailed(
-                            "Pending proofs (\(total) \(first.unit)) do not cover mint fee (\(fee) \(first.unit))."
-                        )
-                    }
-                    return CashuProtocol.splitAmountToDenominations(netAmount)
+
+            // Pre-check states via NUT-07 so already-spent offline proofs are quarantined
+            // before constructing the batch swap.
+            var candidates = entries
+            var yToEntryID: [String: String] = [:]
+            for entry in entries {
+                if let y = try? CashuProtocol.secretPointY(for: entry.proof.secret) {
+                    yToEntryID[y.hexEncodedString().lowercased()] = entry.id
                 }
+            }
+            if !yToEntryID.isEmpty,
+               let states = try? await mintClient.checkStates(mintURL: first.mintURL, ys: Array(yToEntryID.keys)) {
                 guard wipeGeneration == gen else { return }
-                let consumedIDs = Set(entries.map(\.id))
-                proofs.removeAll { consumedIDs.contains($0.id) }
-                recordClaimedInputProofs(inputProofs, mintURL: first.mintURL)
-                proofs.append(contentsOf: swapped.map {
-                    StoredCashuProof(
-                        mintURL: first.mintURL,
-                        unit: first.unit,
-                        proof: $0,
-                        status: .unspent,
-                        dleqVerifiedOffline: true,
-                        addedAt: now(),
-                        sentTokenID: nil
-                    )
-                })
-                for i in transactions.indices where transactions[i].mintURL == first.mintURL && transactions[i].state == .pendingOffline {
-                    transactions[i].state = .confirmed
+                var spentIDs = Set<String>()
+                var pendingAtMintIDs = Set<String>()
+                for (yHex, state) in states {
+                    guard let pid = yToEntryID[yHex.lowercased()] else { continue }
+                    if state == .spent {
+                        spentIDs.insert(pid)
+                    } else if state == .pending {
+                        pendingAtMintIDs.insert(pid)
+                    }
                 }
-                persistToDisk()
-            } catch {
-                lastSyncError = error.localizedDescription
+                if !spentIDs.isEmpty {
+                    for i in proofs.indices where spentIDs.contains(proofs[i].id) {
+                        proofs[i].status = .spent
+                    }
+                    persistToDisk()
+                }
+                candidates = entries.filter { !spentIDs.contains($0.id) && !pendingAtMintIDs.contains($0.id) }
+                if candidates.isEmpty {
+                    if !spentIDs.isEmpty {
+                        for i in transactions.indices where transactions[i].mintURL == first.mintURL && transactions[i].state == .pendingOffline {
+                            transactions[i].state = .failed
+                        }
+                        persistToDisk()
+                    }
+                    continue
+                }
+            }
+
+            let swappedBatch = await swapPendingClaimEntries(
+                candidates,
+                mintURL: first.mintURL,
+                unit: first.unit,
+                generation: gen,
+                quarantineOnDefinitiveRejection: candidates.count == 1
+            )
+            guard wipeGeneration == gen else { return }
+            if !swappedBatch, candidates.count > 1 {
+                // Batch was definitively rejected (e.g. an invalid/forged proof signature or race spend);
+                // retry entries individually so valid claims settle and bad ones are quarantined.
+                for single in candidates {
+                    guard wipeGeneration == gen else { return }
+                    _ = await swapPendingClaimEntries([single], mintURL: first.mintURL, unit: first.unit, generation: gen, quarantineOnDefinitiveRejection: true)
+                }
             }
         }
 
@@ -997,6 +1017,72 @@ final class CashuWalletStore: ObservableObject {
     }
 
     // MARK: - Internal Swap Pipeline & Recovery
+
+    /// Attempts to swap a set of `.pendingClaim` entries into fresh `.unspent` proofs.
+    /// Returns `true` if the swap succeeded or hit a transient/non-definitive error
+    /// (meaning individual fallback would not help); returns `false` on a definitive
+    /// mint rejection so a multi-entry batch can be split and isolated per entry.
+    private func swapPendingClaimEntries(
+        _ entries: [StoredCashuProof],
+        mintURL: String,
+        unit: String,
+        generation gen: UInt64,
+        quarantineOnDefinitiveRejection: Bool = false
+    ) async -> Bool {
+        let inputProofs = entries.map(\.proof)
+        let total = inputProofs.reduce(0) { $0 + $1.amount }
+        do {
+            let swapped = try await swapProofsWithMint(
+                mintURL: mintURL,
+                unit: unit,
+                inputProofs: inputProofs,
+                generation: gen
+            ) { fee in
+                let netAmount = total - fee
+                guard netAmount > 0 else {
+                    throw CashuWalletError.mintSwapFailed(
+                        "Pending proofs (\(total) \(unit)) do not cover mint fee (\(fee) \(unit))."
+                    )
+                }
+                return CashuProtocol.splitAmountToDenominations(netAmount)
+            }
+            guard wipeGeneration == gen else { return true }
+            let consumedIDs = Set(entries.map(\.id))
+            proofs.removeAll { consumedIDs.contains($0.id) }
+            recordClaimedInputProofs(inputProofs, mintURL: mintURL)
+            proofs.append(contentsOf: swapped.map {
+                StoredCashuProof(
+                    mintURL: mintURL,
+                    unit: unit,
+                    proof: $0,
+                    status: .unspent,
+                    dleqVerifiedOffline: true,
+                    addedAt: now(),
+                    sentTokenID: nil
+                )
+            })
+            for i in transactions.indices where transactions[i].mintURL == mintURL && transactions[i].state == .pendingOffline {
+                transactions[i].state = .confirmed
+            }
+            persistToDisk()
+            return true
+        } catch let error as CashuMintError where isDefinitiveRejection(error) {
+            guard wipeGeneration == gen else { return true }
+            lastSyncError = error.localizedDescription
+            if quarantineOnDefinitiveRejection {
+                let badIDs = Set(entries.map(\.id))
+                for i in proofs.indices where badIDs.contains(proofs[i].id) {
+                    proofs[i].status = .spent
+                }
+                persistToDisk()
+            }
+            return false
+        } catch {
+            guard wipeGeneration == gen else { return true }
+            lastSyncError = error.localizedDescription
+            return true
+        }
+    }
 
     private func isIntentActive(_ intent: PendingSwapIntent) -> Bool {
         if activeSwapIntentIDs.contains(intent.id) {

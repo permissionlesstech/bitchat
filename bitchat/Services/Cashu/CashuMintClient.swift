@@ -302,7 +302,11 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         let (data, response) = try await dependencies.performRequest(request)
 
         guard (200..<300).contains(response.statusCode) else {
-            if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            // Only classify 4xx client rejections with a JSON `detail` as `.mintRejected`.
+            // 5xx server failures are ambiguous (the mint may have committed the swap before
+            // failing) and must preserve their HTTP status so NUT-09 recovery intents stay intact.
+            if (400..<500).contains(response.statusCode),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let detail = dict["detail"] as? String, !detail.isEmpty {
                 throw CashuMintError.mintRejected(detail)
             }

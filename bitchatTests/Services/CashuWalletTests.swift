@@ -46,6 +46,12 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         pubKeysByAmount
     }
 
+    func markSpentElsewhere(secret: String) {
+        lock.withLock {
+            _ = spentSecrets.insert(secret)
+        }
+    }
+
     func mintProof(amount: Int, secret: String = UUID().uuidString, withDLEQ: Bool = true) throws -> CashuProof {
         let mintPriv = try #require(privKeysByAmount[amount])
         let mintPub = try BitSecp256k1.publicKeyFromPrivateKey(mintPriv)
@@ -977,6 +983,76 @@ struct CashuWalletTests {
         #expect(store.proofs.isEmpty)
         #expect(store.transactions.isEmpty)
         #expect(!store.isTokenClaimed(encoded))
+    }
+
+    @Test func serverError500WithJSONDetailPreservesHTTPStatusInsteadOfMintRejected() async throws {
+        // 500 with JSON detail MUST stay .httpError(500) so NUT-09 recovery intents are never deleted
+        let client500 = CashuMintClient(dependencies: .init(
+            isNetworkActivationAllowed: { true },
+            isTorEnabled: { false },
+            awaitTorReady: { true },
+            performRequest: { req in
+                let body = Data(#"{"detail":"internal database error","code":50000}"#.utf8)
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+                return (body, resp)
+            }
+        ))
+        await #expect(throws: CashuMintError.httpError(500)) {
+            _ = try await client500.swap(mintURL: "https://mint.example.com", inputs: [], outputs: [])
+        }
+
+        // 400 with JSON detail IS a definitive client rejection
+        let client400 = CashuMintClient(dependencies: .init(
+            isNetworkActivationAllowed: { true },
+            isTorEnabled: { false },
+            awaitTorReady: { true },
+            performRequest: { req in
+                let body = Data(#"{"detail":"Token already spent"}"#.utf8)
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                return (body, resp)
+            }
+        ))
+        await #expect(throws: CashuMintError.mintRejected("Token already spent")) {
+            _ = try await client400.swap(mintURL: "https://mint.example.com", inputs: [], outputs: [])
+        }
+    }
+
+    @Test @MainActor func spentOfflineClaimIsQuarantinedSoValidPendingClaimsStillSync() async throws {
+        let mint = try MockCashuMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-spent-quarantine-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+
+        // Receive two offline claims from the same mint
+        let spentProof = try mint.mintProof(amount: 8, secret: "spent-elsewhere-secret")
+        let validProof = try mint.mintProof(amount: 16, secret: "still-valid-secret")
+        _ = try await store.claimToken(
+            try CashuProtocol.encodeV4Token(CashuToken(mintURL: "https://mint.example.com", unit: "sat", memo: nil, proofs: [spentProof])),
+            attemptOnlineSwap: false
+        )
+        _ = try await store.claimToken(
+            try CashuProtocol.encodeV4Token(CashuToken(mintURL: "https://mint.example.com", unit: "sat", memo: nil, proofs: [validProof])),
+            attemptOnlineSwap: false
+        )
+        #expect(store.pendingClaimBalancesByUnit["sat"] == 24)
+
+        // First proof gets redeemed elsewhere before this device comes back online
+        mint.markSpentElsewhere(secret: spentProof.secret)
+
+        // Syncing MUST quarantine the spent proof and still settle the valid 16-sat proof!
+        await store.syncPendingWithMints()
+        #expect(store.pendingClaimBalancesByUnit["sat"] == nil)
+        #expect(store.spendableBalance(unit: "sat") == 16)
+        #expect(store.proofs.contains { $0.proof.secret == spentProof.secret && $0.status == .spent })
     }
 
     @Test func onionMintURLAllowedOnlyWhenTorEnabled() {
