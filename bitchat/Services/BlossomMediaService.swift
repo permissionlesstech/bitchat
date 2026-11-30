@@ -124,6 +124,7 @@ final class BlossomMediaService {
     }
 
     private let cache = VerifiedImageCache()
+    private var panicGeneration: UInt64 = 0
     private let defaults: UserDefaults
     private let dependencies: BlossomMediaDependencies
 
@@ -361,9 +362,11 @@ final class BlossomMediaService {
         return (cgImage, cost)
     }
 
-    /// Panic-wipe hook: clears cached decrypted/verified remote images and
-    /// resets any custom Blossom server preference.
+    /// Panic-wipe hook: clears cached decrypted/verified remote images,
+    /// invalidates in-flight remote-media cache writes, and resets any custom
+    /// Blossom server preference.
     func resetForPanic() {
+        panicGeneration &+= 1
         cache.reset()
         defaults.removeObject(forKey: Self.serverURLKey)
         Self.clearEncryptedRemoteMediaCache()
@@ -373,20 +376,22 @@ final class BlossomMediaService {
 
     nonisolated static let maxEncryptedMediaBytes = 2 * 1024 * 1024
 
-    nonisolated static func encryptedMediaCacheDirectory() throws -> URL {
+    nonisolated static func encryptedMediaCacheDirectory(create: Bool = false) throws -> URL {
         let base = try FileManager.default.url(
             for: .cachesDirectory,
             in: .userDomainMask,
             appropriateFor: nil,
-            create: true
+            create: create
         )
         let dir = base.appendingPathComponent("bitchat-encrypted-media", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if create {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         return dir
     }
 
     nonisolated static func cachedDecryptedFileURL(for descriptor: EncryptedRemoteMediaDescriptor) -> URL? {
-        guard let dir = try? encryptedMediaCacheDirectory() else { return nil }
+        guard let dir = try? encryptedMediaCacheDirectory(create: false) else { return nil }
         let safeHash = descriptor.p.lowercased().filter { $0.isHexDigit }
         guard safeHash.count == 64 else { return nil }
         let url = dir.appendingPathComponent("\(safeHash).\(descriptor.safeFileExtension)")
@@ -397,7 +402,7 @@ final class BlossomMediaService {
         plaintext: Data,
         descriptor: EncryptedRemoteMediaDescriptor
     ) -> URL? {
-        guard let dir = try? encryptedMediaCacheDirectory() else { return nil }
+        guard let dir = try? encryptedMediaCacheDirectory(create: true) else { return nil }
         let safeHash = descriptor.p.lowercased().filter { $0.isHexDigit }
         guard safeHash.count == 64 else { return nil }
         let target = dir.appendingPathComponent("\(safeHash).\(descriptor.safeFileExtension)")
@@ -414,7 +419,7 @@ final class BlossomMediaService {
     }
 
     nonisolated static func clearEncryptedRemoteMediaCache() {
-        guard let dir = try? encryptedMediaCacheDirectory() else { return }
+        guard let dir = try? encryptedMediaCacheDirectory(create: false) else { return }
         try? FileManager.default.removeItem(at: dir)
     }
 
@@ -426,6 +431,7 @@ final class BlossomMediaService {
         fileName: String,
         senderIdentity: NostrIdentity
     ) async throws -> EncryptedRemoteMediaDescriptor {
+        let generation = panicGeneration
         guard !plaintext.isEmpty, plaintext.count <= Self.maxEncryptedMediaBytes else {
             throw BlossomMediaError.payloadTooLarge
         }
@@ -435,6 +441,9 @@ final class BlossomMediaService {
         guard await dependencies.awaitTorReady() else {
             throw BlossomMediaError.torNotReady
         }
+        guard panicGeneration == generation else {
+            throw CancellationError()
+        }
         guard let baseURL = NostrProtocol.validatedRemoteHTTPSURL(serverURLString) else {
             throw BlossomMediaError.invalidServerURL
         }
@@ -442,6 +451,9 @@ final class BlossomMediaService {
         let sealed = try await Task.detached(priority: .userInitiated) {
             try EncryptedRemoteMedia.seal(plaintext: plaintext)
         }.value
+        guard panicGeneration == generation else {
+            throw CancellationError()
+        }
 
         let now = dependencies.now()
         let authEvent = try NostrProtocol.createBlossomUploadAuthEvent(
@@ -462,6 +474,9 @@ final class BlossomMediaService {
         request.setValue(authHeader, forHTTPHeaderField: "Authorization")
 
         let (responseData, statusCode) = try await dependencies.performRequest(request, 64 * 1024)
+        guard panicGeneration == generation else {
+            throw CancellationError()
+        }
         guard (200...299).contains(statusCode) else {
             throw BlossomMediaError.uploadFailed(statusCode)
         }
@@ -496,6 +511,7 @@ final class BlossomMediaService {
     func downloadAndDecryptBlob(
         _ descriptor: EncryptedRemoteMediaDescriptor
     ) async throws -> URL {
+        let generation = panicGeneration
         if let cached = Self.cachedDecryptedFileURL(for: descriptor) {
             return cached
         }
@@ -504,6 +520,9 @@ final class BlossomMediaService {
         }
         guard await dependencies.awaitTorReady() else {
             throw BlossomMediaError.torNotReady
+        }
+        guard panicGeneration == generation else {
+            throw CancellationError()
         }
         guard let url = NostrProtocol.validatedRemoteHTTPSURL(descriptor.u) else {
             throw BlossomMediaError.invalidServerURL
@@ -514,6 +533,9 @@ final class BlossomMediaService {
         request.timeoutInterval = 45
 
         let (ciphertext, statusCode) = try await dependencies.performRequest(request, Self.maxDownloadBytes)
+        guard panicGeneration == generation else {
+            throw CancellationError()
+        }
         guard (200...299).contains(statusCode) else {
             throw BlossomMediaError.uploadFailed(statusCode)
         }
@@ -521,6 +543,9 @@ final class BlossomMediaService {
         let plaintext = try await Task.detached(priority: .userInitiated) {
             try EncryptedRemoteMedia.open(ciphertext: ciphertext, descriptor: descriptor)
         }.value
+        guard panicGeneration == generation else {
+            throw CancellationError()
+        }
 
         if descriptor.isImage {
             let validImage = await Task.detached(priority: .userInitiated) {
@@ -530,6 +555,9 @@ final class BlossomMediaService {
                 }
                 return ImageContainerValidator.validateDimensions(of: source) == nil
             }.value
+            guard panicGeneration == generation else {
+                throw CancellationError()
+            }
             guard validImage else {
                 throw BlossomMediaError.invalidImage
             }

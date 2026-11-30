@@ -103,6 +103,9 @@ struct EncryptedRemoteMediaMessageView: View {
         }
         .padding(.vertical, 4)
         .task(id: descriptor.h) {
+            guard EncryptedRemoteMedia.allowsAutomaticFetch(message: message, privatePeer: privatePeer) else {
+                return
+            }
             await loadIfNeeded()
         }
         .onChange(of: deliveryStatus) {

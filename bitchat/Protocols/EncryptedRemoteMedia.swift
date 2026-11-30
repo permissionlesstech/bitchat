@@ -177,4 +177,15 @@ enum EncryptedRemoteMedia {
         }
         return descriptor
     }
+
+    /// Remote encrypted media markers may only render and auto-fetch inside
+    /// private 1:1 DMs and encrypted groups — never in public BLE mesh or
+    /// public Places timelines where an untrusted sender could inject a remote
+    /// URL to probe viewers' IP addresses.
+    static func allowsAutomaticFetch(message: BitchatMessage, privatePeer: PeerID?) -> Bool {
+        guard message.isPrivate, let peer = privatePeer, !peer.isGeoChat else {
+            return false
+        }
+        return true
+    }
 }

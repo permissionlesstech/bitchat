@@ -141,6 +141,84 @@ struct ProductPolishTests {
         #expect(photoPreview.contains("alice:"))
     }
 
+    @Test func encryptedRemoteMediaAutoFetchRestrictedToPrivateContexts() {
+        let publicMsg = BitchatMessage(
+            sender: "stranger",
+            content: "[bitchat-media:v1:abc]",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: false
+        )
+        let privateMsg = BitchatMessage(
+            sender: "alice",
+            content: "[bitchat-media:v1:abc]",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true
+        )
+        let dmPeer = PeerID(str: "0102030405060708")
+        let groupPeer = PeerID(str: "group_0102030405060708")
+        let geoChatPeer = PeerID(str: "nostr:9q8yy")
+
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: publicMsg, privatePeer: nil))
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: publicMsg, privatePeer: dmPeer))
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: nil))
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: geoChatPeer))
+        #expect(EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: dmPeer))
+        #expect(EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: groupPeer))
+    }
+
+    @Test @MainActor func panicWipeInvalidatesInFlightEncryptedMediaWrites() async throws {
+        let plaintext = Data("secret-voice-note-bytes-before-panic".utf8)
+        let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+        let descriptor = EncryptedRemoteMediaDescriptor(
+            v: EncryptedRemoteMediaDescriptor.currentVersion,
+            u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
+            k: Base64URLCoding.encode(sealed.keyData),
+            h: sealed.cipherSha256Hex,
+            p: sealed.plainSha256Hex,
+            m: "audio/mp4",
+            n: "voice.m4a",
+            s: plaintext.count
+        )
+
+        BlossomMediaService.clearEncryptedRemoteMediaCache()
+        let suite = "ProductPolishTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            BlossomMediaService.clearEncryptedRemoteMediaCache()
+        }
+
+        // Trigger panic wipe while performRequest is suspended on download.
+        var serviceRef: BlossomMediaService?
+        let service = BlossomMediaService(
+            defaults: defaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: { true },
+                isNetworkActivationAllowed: { true },
+                performRequest: { _, _ in
+                    await MainActor.run {
+                        serviceRef?.resetForPanic()
+                    }
+                    return (sealed.ciphertext, 200)
+                },
+                now: Date.init
+            )
+        )
+        serviceRef = service
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await service.downloadAndDecryptBlob(descriptor)
+        }
+        #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
+    }
+
+    @Test @MainActor func classicGroupVoiceNoteIsNotMistakenForLiveBurst() {
+        #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_20261129_201500_ABCDEF.m4a") == nil)
+        #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_0102030405060708.m4a") != nil)
+    }
+
     // MARK: - Universal Links
 
     @Test func friendInviteSharesUniversalHTTPSLinkAndParsesWWWHost() throws {

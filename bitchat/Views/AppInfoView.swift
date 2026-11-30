@@ -195,26 +195,10 @@ struct AppInfoView: View {
         }
 
         enum Features {
-            static let title = String(localized: "app_info.features.title")
             static let encryption = AppInfoFeatureInfo(
                 icon: "lock.shield",
                 title: "app_info.features.encryption.title",
                 description: "app_info.features.encryption.description"
-            )
-            static let mentions = AppInfoFeatureInfo(
-                icon: "at",
-                title: "app_info.features.mentions.title",
-                description: "app_info.features.mentions.description"
-            )
-            static let geohash = AppInfoFeatureInfo(
-                icon: "number",
-                title: "app_info.features.geohash.title",
-                description: "app_info.features.geohash.description"
-            )
-            static let bridge = AppInfoFeatureInfo(
-                icon: "network",
-                resolvedTitle: String(localized: "app_info.features.bridge.title", defaultValue: "mesh bridging", comment: "Feature row title for the mesh bridge in the app info sheet"),
-                resolvedDescription: String(localized: "app_info.features.bridge.description", defaultValue: "links nearby mesh islands through the internet so one crowd isn't split by radio range", comment: "Feature row description for the mesh bridge in the app info sheet")
             )
         }
 
@@ -254,7 +238,6 @@ struct AppInfoView: View {
         }
 
         enum Network {
-            static let title = String(localized: "app_info.network.title")
             static let topology = AppInfoFeatureInfo(
                 icon: "point.3.connected.trianglepath.dotted",
                 title: "app_info.network.topology.title",
@@ -269,34 +252,11 @@ struct AppInfoView: View {
                 title: "app_info.privacy.no_tracking.title",
                 description: "app_info.privacy.no_tracking.description"
             )
-            static let ephemeral = AppInfoFeatureInfo(
-                icon: "shuffle",
-                title: "app_info.privacy.ephemeral.title",
-                description: "app_info.privacy.ephemeral.description"
-            )
             static let panic = AppInfoFeatureInfo(
                 icon: "hand.raised.fill",
                 title: "app_info.privacy.panic.title",
                 description: "app_info.privacy.panic.description"
             )
-        }
-
-        enum HowToUse {
-            static let title = String(localized: "app_info.how_to_use.title")
-            /// The instruction strings flowed into one comma-separated
-            /// paragraph. The translations carry their legacy bullet-list
-            /// prefix ("• "), so it is stripped here.
-            static var paragraph: String {
-                [
-                    String(localized: "app_info.how_to_use.set_nickname"),
-                    String(localized: "app_info.how_to_use.change_channels"),
-                    String(localized: "app_info.how_to_use.open_sidebar"),
-                    String(localized: "app_info.how_to_use.start_dm"),
-                    String(localized: "app_info.how_to_use.clear_chat"),
-                    String(localized: "app_info.how_to_use.commands")
-                ]
-                .joined(separator: "\n")
-            }
         }
 
     }
@@ -1471,14 +1431,6 @@ struct AppInfoFeatureInfo {
         self.icon = icon
         self.title = Text(String(localized: title))
         self.description = Text(String(localized: description))
-    }
-
-    /// Pre-resolved strings — new keys that carry their English defaultValue
-    /// inline until the i18n pass adds them to the catalog.
-    init(icon: String, resolvedTitle: String, resolvedDescription: String) {
-        self.icon = icon
-        self.title = Text(resolvedTitle)
-        self.description = Text(resolvedDescription)
     }
 }
 

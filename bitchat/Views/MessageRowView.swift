@@ -155,7 +155,8 @@ struct MessageRowView: View, Equatable {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-        } else if let remoteMedia = EncryptedRemoteMedia.parseMarker(from: message.content) {
+        } else if EncryptedRemoteMedia.allowsAutomaticFetch(message: message, privatePeer: privatePeer),
+                  let remoteMedia = EncryptedRemoteMedia.parseMarker(from: message.content) {
             let isFromMe = conversationUIModel.isSentByCurrentUser(message)
             VStack(alignment: theme.usesGlassChrome && isFromMe ? .trailing : .leading, spacing: 4) {
                 EncryptedRemoteMediaMessageView(

@@ -408,18 +408,26 @@ final class ChatMediaTransferCoordinator {
         }
 
         if peerID.isGroup {
-            // Offline/no-Nostr group: keep local voice burst replayable without
-            // attempting a 1:1 BLE file transfer to a virtual group peer.
-            if (packet.mimeType ?? "").lowercased().hasPrefix("audio/") {
+            // Offline/no-Nostr group: only mark sent when a live BLE PTT burst
+            // actually streamed to reachable group members; classic recordings
+            // and photos must surface an honest failure instead of `.sent`.
+            let isAudio = (packet.mimeType ?? "").lowercased().hasPrefix("audio/")
+            let streamedLive = ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: packet.fileName ?? "") != nil
+            if isAudio, streamedLive {
                 context.updateMessageDeliveryStatus(messageID, status: .sent)
             } else {
                 handleMediaSendFailure(
                     messageID: messageID,
-                    reason: String(
-                        localized: "content.delivery.reason.group_media_offline",
-                        defaultValue: "Connect to the internet to send photos in groups",
-                        comment: "Failure reason when sending a photo to a group without internet"
-                    )
+                    reason: isAudio
+                        ? String(
+                            localized: "content.delivery.reason.voice_send_failed",
+                            comment: "Failure reason shown when a voice note could not be sent"
+                        )
+                        : String(
+                            localized: "content.delivery.reason.group_media_offline",
+                            defaultValue: "Connect to the internet to send photos in groups",
+                            comment: "Failure reason when sending a photo to a group without internet"
+                        )
                 )
             }
             return
@@ -475,8 +483,9 @@ final class ChatMediaTransferCoordinator {
                       self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
                     return
                 }
-                if peerID.isGroup, mimeType.lowercased().hasPrefix("audio/") {
-                    // Live mesh voice already streamed locally; keep replayable.
+                let streamedLive = ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: fileName) != nil
+                if peerID.isGroup, mimeType.lowercased().hasPrefix("audio/"), streamedLive {
+                    // Live mesh voice burst already streamed to nearby group members; keep replayable.
                     self.context.updateMessageDeliveryStatus(placeholderMessageID, status: .sent)
                     return
                 }
