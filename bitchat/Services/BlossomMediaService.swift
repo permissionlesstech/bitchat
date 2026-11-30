@@ -500,7 +500,7 @@ final class BlossomMediaService {
         }
 
         let cleanName = URL(fileURLWithPath: fileName).lastPathComponent
-        let descriptor = EncryptedRemoteMediaDescriptor(
+        return EncryptedRemoteMediaDescriptor(
             v: EncryptedRemoteMediaDescriptor.currentVersion,
             u: returnedURL.absoluteString,
             k: Base64URLCoding.encode(sealed.keyData),
@@ -510,8 +510,6 @@ final class BlossomMediaService {
             n: cleanName.isEmpty ? "media.\(mimeType.hasPrefix("audio/") ? "m4a" : "jpg")" : cleanName,
             s: plaintext.count
         )
-        _ = Self.precacheDecryptedFile(plaintext: plaintext, descriptor: descriptor)
-        return descriptor
     }
 
     /// Downloads an encrypted Blossom blob, verifies its ciphertext SHA-256,

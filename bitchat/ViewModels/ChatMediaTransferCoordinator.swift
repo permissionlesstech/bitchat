@@ -473,6 +473,13 @@ final class ChatMediaTransferCoordinator {
                     return
                 }
                 let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
+                // Only cache the decrypted plaintext once transfer ownership is
+                // still live and the marker is about to enter the timeline, so
+                // canceled uploads or `/clear` never leave orphaned files.
+                _ = BlossomMediaService.precacheDecryptedFile(
+                    plaintext: plaintext,
+                    descriptor: descriptor
+                )
                 // Swap out the temporary local placeholder with the real
                 // encrypted marker message so it travels through NIP-17 /
                 // GroupCrypto, durable outbox, encrypted history, and linked devices.
