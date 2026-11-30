@@ -76,7 +76,6 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func noisePublicKey(for peerID: PeerID) -> Data?
     /// Resolves the ephemeral (short) peer ID for a known Noise public key, if connected.
     func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID?
-    func getPeerIDForNickname(_ nickname: String) -> PeerID?
     func getFingerprint(for peerID: PeerID) -> String?
     func storedFingerprint(for peerID: PeerID) -> String?
     func clearStoredFingerprint(for peerID: PeerID)
