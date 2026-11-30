@@ -405,6 +405,591 @@ struct PushGatewayTests {
         watcher.sweepExpiredAndRefreshIfNeeded()
         #expect(sentFrames.snapshot.count == 2)
     }
+
+    @Test func apnsCollapseIDHeaderIsSetForNostrEventsAndBoundedTo64Bytes() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let capturedRequests = LockedList<URLRequest>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                capturedRequests.append(req)
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+
+        let nostrEventID = String(repeating: "f", count: 64)
+        _ = try await apns.sendWakeup(
+            deviceToken: "deadbeef01020304",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            eventID: nostrEventID
+        )
+        let oversizedEventID = String(repeating: "x", count: 120)
+        _ = try await apns.sendWakeup(
+            deviceToken: "deadbeef01020304",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            eventID: oversizedEventID
+        )
+        _ = try await apns.sendWakeup(
+            deviceToken: "deadbeef01020304",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            eventID: "test-push"
+        )
+
+        let requests = capturedRequests.snapshot
+        #expect(requests.count == 3)
+        #expect(requests[0].value(forHTTPHeaderField: "apns-collapse-id") == nostrEventID)
+        let hashedCollapseID = try #require(requests[1].value(forHTTPHeaderField: "apns-collapse-id"))
+        #expect(hashedCollapseID.utf8.count == 64)
+        #expect(hashedCollapseID != oversizedEventID)
+        #expect(requests[2].value(forHTTPHeaderField: "apns-collapse-id") == nil)
+    }
+
+    @Test func registrationStoreTombstonesPreventResurrectionAndMigrateLegacyFormat() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-legacy-\(UUID().uuidString)", isDirectory: true)
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        // Write legacy pre-cluster `[String: [DeviceRegistration]]` JSON format to disk.
+        let pubkey = String(repeating: "d", count: 64)
+        let initialDevice = DeviceRegistration(
+            token: "dddd4444",
+            platform: "ios",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            updatedAt: baseDate
+        )
+        let legacyData = try JSONEncoder().encode([pubkey: [initialDevice]])
+        try legacyData.write(to: persistURL)
+
+        // Store A loads legacy file seamlessly.
+        let storeA = RegistrationStore(persistenceURL: persistURL, now: { baseDate.addingTimeInterval(60) })
+        #expect(storeA.devices(forPubkeyHex: pubkey).count == 1)
+
+        // Store B receives snapshot from A, then unregisters at t+120s.
+        let tUnreg = baseDate.addingTimeInterval(120)
+        let storeB = RegistrationStore(now: { tUnreg })
+        #expect(storeB.merge(snapshot: storeA.snapshot(now: baseDate.addingTimeInterval(60)), now: tUnreg))
+        #expect(storeB.unregister(pubkeyHex: pubkey, token: "dddd4444", now: tUnreg))
+        #expect(storeB.pubkeyCount == 0)
+
+        // Merging stale snapshot from Store A MUST NOT resurrect the deleted device on Store B.
+        #expect(!storeB.merge(snapshot: storeA.snapshot(now: tUnreg), now: tUnreg))
+        #expect(storeB.pubkeyCount == 0)
+
+        // Merging Store B's tombstone snapshot into Store A deletes the device on Store A.
+        #expect(storeA.merge(snapshot: storeB.snapshot(now: tUnreg), now: tUnreg))
+        #expect(storeA.pubkeyCount == 0)
+
+        // A newer re-registration at t+240s beats the t+120s tombstone on both stores.
+        let tRereg = baseDate.addingTimeInterval(240)
+        let refreshedDevice = DeviceRegistration(
+            token: "dddd4444",
+            platform: "ios",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            updatedAt: tRereg
+        )
+        #expect(storeA.register(pubkeyHex: pubkey, device: refreshedDevice, now: tRereg))
+        #expect(storeB.merge(snapshot: storeA.snapshot(now: tRereg), now: tRereg))
+        #expect(storeB.devices(forPubkeyHex: pubkey, now: tRereg).count == 1)
+    }
+
+    @Test func rendezvousHashPartitionsPubkeysDeterministicallyWithMinimalMovement() throws {
+        let nodes = ["fdaa:0:1::1", "fdaa:0:2::2", "fdaa:0:3::3"]
+        let reversed = Array(nodes.reversed())
+        let pubkeys = (0..<60).map { i in
+            String(format: "%064x", i + 1)
+        }
+
+        var assignments: [String: String] = [:]
+        var counts: [String: Int] = [:]
+        for pk in pubkeys {
+            let ownerA = try #require(RendezvousHash.owner(forPubkeyHex: pk, nodes: nodes))
+            let ownerB = try #require(RendezvousHash.owner(forPubkeyHex: pk, nodes: reversed))
+            #expect(ownerA == ownerB)
+            assignments[pk] = ownerA
+            counts[ownerA, default: 0] += 1
+        }
+        // Every node should receive a non-trivial share of the 60 pubkeys.
+        for node in nodes {
+            #expect((counts[node] ?? 0) > 5)
+        }
+
+        // Remove node 2: keys previously owned by nodes 1 and 3 MUST stay pinned to them.
+        let survivors = [nodes[0], nodes[2]]
+        for pk in pubkeys {
+            let newOwner = try #require(RendezvousHash.owner(forPubkeyHex: pk, nodes: survivors))
+            let oldOwner = assignments[pk]!
+            if oldOwner != nodes[1] {
+                #expect(newOwner == oldOwner)
+            } else {
+                #expect(survivors.contains(newOwner))
+            }
+        }
+    }
+
+    @Test func internalEndpointsEnforceClusterAuthAndRejectPublicProxyHeaders() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let store = RegistrationStore()
+        let secret = ClusterAuth.deriveToken(fromPrivateKeyPEM: p256.pemRepresentation)
+        let router = PushGatewayRouter(
+            store: store,
+            apns: apns,
+            clusterAuthToken: secret,
+            region: "sjc"
+        )
+
+        // Missing auth -> 401
+        let unauthed = await router.handle(HTTPRequest(method: "POST", path: "/internal/sync", headers: [:], body: Data()))
+        #expect(unauthed.statusCode == 401)
+
+        // Wrong auth -> 401
+        let wrongAuth = await router.handle(HTTPRequest(
+            method: "POST",
+            path: "/internal/sync",
+            headers: [ClusterAuth.headerName: "wrong-secret"],
+            body: Data()
+        ))
+        #expect(wrongAuth.statusCode == 401)
+
+        // Valid auth BUT arrived via Fly's public edge proxy (`Fly-Client-IP`) -> 403
+        let viaPublicProxy = await router.handle(HTTPRequest(
+            method: "POST",
+            path: "/internal/sync",
+            headers: [
+                ClusterAuth.headerName: secret,
+                "fly-client-ip": "203.0.113.10"
+            ],
+            body: Data()
+        ))
+        #expect(viaPublicProxy.statusCode == 403)
+
+        // Valid auth on private 6PN (no Fly-Client-IP) -> 200 with snapshot
+        let valid = await router.handle(HTTPRequest(
+            method: "POST",
+            path: "/internal/sync",
+            headers: [ClusterAuth.headerName: secret],
+            body: Data()
+        ))
+        #expect(valid.statusCode == 200)
+        let decoded = try JSONDecoder().decode(RegistrationSnapshot.self, from: valid.body)
+        #expect(decoded.devicesByPubkey.isEmpty)
+
+        // Disabled cluster mode -> 404
+        let standaloneRouter = PushGatewayRouter(store: store, apns: apns)
+        let disabled = await standaloneRouter.handle(HTTPRequest(
+            method: "POST",
+            path: "/internal/sync",
+            headers: [ClusterAuth.headerName: secret],
+            body: Data()
+        ))
+        #expect(disabled.statusCode == 404)
+    }
+
+    @Test func multiRegionClusterReplicationShardingAndFailover() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let clusterSecret = ClusterAuth.deriveToken(fromPrivateKeyPEM: p256.pemRepresentation)
+        let deliveredPushes = LockedList<(region: String, eventID: String?, collapseID: String?)>()
+
+        final class MockRegionNode: @unchecked Sendable {
+            let region: String
+            let peer: ClusterPeer
+            let store: RegistrationStore
+            let apns: APNSClient
+            let cluster: ClusterCoordinator
+            let watcher: RelayWatcher
+            let router: PushGatewayRouter
+            let frames = LockedList<String>()
+
+            init(
+                region: String,
+                nodeIP: String,
+                p256PEM: String,
+                clusterSecret: String,
+                livePeers: LockedValue<[ClusterPeer]>,
+                deliveredPushes: LockedList<(region: String, eventID: String?, collapseID: String?)>,
+                routerLookup: @escaping @Sendable (String) -> PushGatewayRouter?
+            ) throws {
+                self.region = region
+                self.peer = ClusterPeer(nodeID: nodeIP, baseURL: URL(string: "http://[\(nodeIP)]:8787")!)
+                let localStore = RegistrationStore()
+                self.store = localStore
+                self.apns = try APNSClient(
+                    config: APNSConfiguration(
+                        keyID: "KEY1234567",
+                        teamID: "L3N5LHJD5Y",
+                        defaultBundleID: "chat.bitchat",
+                        privateKeyPEM: p256PEM
+                    ),
+                    sendRequest: { req in
+                        let eventID: String?
+                        if let body = req.httpBody,
+                           let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                            eventID = json["event_id"] as? String
+                        } else {
+                            eventID = nil
+                        }
+                        deliveredPushes.append((region, eventID, req.value(forHTTPHeaderField: "apns-collapse-id")))
+                        let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                        return (Data(), resp)
+                    }
+                )
+
+                final class Box: @unchecked Sendable { var watcher: RelayWatcher? }
+                let box = Box()
+                let config = ClusterConfiguration(
+                    selfPeer: peer,
+                    authToken: clusterSecret,
+                    syncIntervalSeconds: 60,
+                    peerDiscovery: { livePeers.value }
+                )
+                let coord = ClusterCoordinator(
+                    config: config,
+                    store: localStore,
+                    sendRequest: { request in
+                        guard let host = request.url?.host else { throw URLError(.badURL) }
+                        let canonicalHost = ClusterDNS.canonicalizeIPv6(host) ?? host
+                        guard let targetRouter = routerLookup(canonicalHost) else {
+                            throw URLError(.cannotConnectToHost)
+                        }
+                        var headers: [String: String] = [:]
+                        for (k, v) in request.allHTTPHeaderFields ?? [:] {
+                            headers[k.lowercased()] = v
+                        }
+                        let httpReq = HTTPRequest(
+                            method: request.httpMethod ?? "POST",
+                            path: request.url?.path ?? "/",
+                            headers: headers,
+                            body: request.httpBody ?? Data()
+                        )
+                        let resp = await targetRouter.handle(httpReq)
+                        return (resp.body, resp.statusCode)
+                    },
+                    onTopologyOrStateChanged: {
+                        box.watcher?.refreshSubscriptionsIfNeeded()
+                    }
+                )
+                self.cluster = coord
+                let relayWatcher = RelayWatcher(
+                    relayURLs: [],
+                    store: localStore,
+                    apns: apns,
+                    frameSender: { [frames] frame in frames.append(frame) },
+                    ownedPubkeysFilter: { pubkeys in coord.ownedPubkeys(from: pubkeys) }
+                )
+                box.watcher = relayWatcher
+                self.watcher = relayWatcher
+                self.router = PushGatewayRouter(
+                    store: localStore,
+                    apns: apns,
+                    allowedOrigins: ["https://bitchat-push.fly.dev"],
+                    onSubscriptionsChanged: { relayWatcher.refreshSubscriptionsIfNeeded() },
+                    clusterAuthToken: clusterSecret,
+                    clusterPeerCountProvider: { coord.peerCount },
+                    ownedPubkeyCountProvider: { coord.ownedPubkeys(from: localStore.allRegisteredPubkeys).count },
+                    region: region,
+                    onRegisterReplicated: { pubkey, device in
+                        Task { await coord.replicateRegister(pubkeyHex: pubkey, device: device) }
+                    },
+                    onUnregisterReplicated: { pubkey, token, deletedAt in
+                        Task { await coord.replicateUnregister(pubkeyHex: pubkey, token: token, deletedAt: deletedAt) }
+                    }
+                )
+            }
+        }
+
+        let livePeers = LockedValue<[ClusterPeer]>([])
+        let routerRegistry = LockedValue<[String: PushGatewayRouter]>([:])
+        let lookup: @Sendable (String) -> PushGatewayRouter? = { host in routerRegistry.value[host] }
+
+        let sjc = try MockRegionNode(
+            region: "sjc",
+            nodeIP: "fdaa:0:1::1",
+            p256PEM: p256.pemRepresentation,
+            clusterSecret: clusterSecret,
+            livePeers: livePeers,
+            deliveredPushes: deliveredPushes,
+            routerLookup: lookup
+        )
+        let fra = try MockRegionNode(
+            region: "fra",
+            nodeIP: "fdaa:0:2::2",
+            p256PEM: p256.pemRepresentation,
+            clusterSecret: clusterSecret,
+            livePeers: livePeers,
+            deliveredPushes: deliveredPushes,
+            routerLookup: lookup
+        )
+        let sin = try MockRegionNode(
+            region: "sin",
+            nodeIP: "fdaa:0:3::3",
+            p256PEM: p256.pemRepresentation,
+            clusterSecret: clusterSecret,
+            livePeers: livePeers,
+            deliveredPushes: deliveredPushes,
+            routerLookup: lookup
+        )
+        routerRegistry.value = [
+            sjc.peer.nodeID: sjc.router,
+            fra.peer.nodeID: fra.router,
+            sin.peer.nodeID: sin.router
+        ]
+        livePeers.value = [sjc.peer, fra.peer, sin.peer]
+
+        // Discover the 3-region mesh.
+        await sjc.cluster.refreshDiscoveryAndSync(syncAllPeers: true)
+        await fra.cluster.refreshDiscoveryAndSync(syncAllPeers: true)
+        await sin.cluster.refreshDiscoveryAndSync(syncAllPeers: true)
+
+        // Register 12 users on `sjc`.
+        var keysByPubkey: [String: BitSecp256k1.SchnorrPrivateKey] = [:]
+        var pubkeys: [String] = []
+        for idx in 0..<12 {
+            let key = try BitSecp256k1.SchnorrPrivateKey()
+            let pubkeyHex = key.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+            keysByPubkey[pubkeyHex] = key
+            pubkeys.append(pubkeyHex)
+
+            let body = try JSONSerialization.data(withJSONObject: [
+                "platform": "ios",
+                "token": String(format: "aa%014x", idx + 1),
+                "pubkey": pubkeyHex,
+                "bundle_id": "chat.bitchat",
+                "sandbox": false,
+                "silent_only": false
+            ])
+            let auth = try makeSignedNIP98Header(
+                key: key,
+                url: "https://bitchat-push.fly.dev/v1/register",
+                method: "POST",
+                body: body
+            )
+            let resp = await sjc.router.handle(HTTPRequest(
+                method: "POST",
+                path: "/v1/register",
+                headers: ["authorization": auth],
+                body: body
+            ))
+            #expect(resp.statusCode == 200)
+        }
+
+        // Wait briefly for async 6PN replication tasks to land on `fra` and `sin`.
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(sjc.store.pubkeyCount == 12)
+        #expect(fra.store.pubkeyCount == 12)
+        #expect(sin.store.pubkeyCount == 12)
+
+        // Cross-region `/v1/test-push` works on `fra` for a user that registered on `sjc`!
+        let samplePubkey = pubkeys[0]
+        let sampleKey = keysByPubkey[samplePubkey]!
+        let testAuth = try makeSignedNIP98Header(
+            key: sampleKey,
+            url: "https://bitchat-push.fly.dev/v1/test-push",
+            method: "POST"
+        )
+        let testResp = await fra.router.handle(HTTPRequest(
+            method: "POST",
+            path: "/v1/test-push",
+            headers: ["authorization": testAuth],
+            body: Data()
+        ))
+        #expect(testResp.statusCode == 200)
+
+        // Pubkeys are cleanly partitioned across the 3 regions with zero overlap.
+        let sjcOwned = Set(sjc.cluster.ownedPubkeys(from: pubkeys))
+        let fraOwned = Set(fra.cluster.ownedPubkeys(from: pubkeys))
+        let sinOwned = Set(sin.cluster.ownedPubkeys(from: pubkeys))
+        #expect(sjcOwned.count + fraOwned.count + sinOwned.count == 12)
+        #expect(sjcOwned.isDisjoint(with: fraOwned))
+        #expect(sjcOwned.isDisjoint(with: sinOwned))
+        #expect(fraOwned.isDisjoint(with: sinOwned))
+
+        // Deliver a kind-1059 event to ALL 3 regions simultaneously -> ONLY the Rendezvous owner pushes!
+        let beforeCount = deliveredPushes.snapshot.count
+        let event1 = String(repeating: "1", count: 64)
+        let targetPubkey = fraOwned.first ?? pubkeys[0]
+        let frame1 = #"["EVENT","sub",{"id":"\#(event1)","kind":1059,"tags":[["p","\#(targetPubkey)"]]}]"#
+        sjc.watcher.handleRelayMessage(frame1)
+        fra.watcher.handleRelayMessage(frame1)
+        sin.watcher.handleRelayMessage(frame1)
+        try await Task.sleep(for: .milliseconds(80))
+
+        let event1Pushes = deliveredPushes.snapshot.dropFirst(beforeCount)
+        #expect(event1Pushes.count == 1)
+        #expect(event1Pushes.first?.collapseID == event1)
+        if fraOwned.contains(targetPubkey) {
+            #expect(event1Pushes.first?.region == "fra")
+        }
+
+        // Simulate `fra` going down: surviving regions (`sjc`, `sin`) take over `fra`'s pubkeys automatically.
+        var remainingRouters = routerRegistry.value
+        remainingRouters.removeValue(forKey: fra.peer.nodeID)
+        routerRegistry.value = remainingRouters
+        livePeers.value = [sjc.peer, sin.peer]
+
+        await sjc.cluster.refreshDiscoveryAndSync(syncAllPeers: false)
+        await sin.cluster.refreshDiscoveryAndSync(syncAllPeers: false)
+
+        let beforeFailover = deliveredPushes.snapshot.count
+        let event2 = String(repeating: "2", count: 64)
+        let frame2 = #"["EVENT","sub",{"id":"\#(event2)","kind":1059,"tags":[["p","\#(targetPubkey)"]]}]"#
+        sjc.watcher.handleRelayMessage(frame2)
+        sin.watcher.handleRelayMessage(frame2)
+        try await Task.sleep(for: .milliseconds(80))
+
+        let failoverPushes = deliveredPushes.snapshot.dropFirst(beforeFailover)
+        #expect(failoverPushes.count == 1)
+        #expect(failoverPushes.first?.region != "fra")
+        #expect(failoverPushes.first?.collapseID == event2)
+
+        // Clone a brand-new 4th region `syd` with an empty volume -> boot sync catches up all 12 pubkeys!
+        let syd = try MockRegionNode(
+            region: "syd",
+            nodeIP: "fdaa:0:4::4",
+            p256PEM: p256.pemRepresentation,
+            clusterSecret: clusterSecret,
+            livePeers: livePeers,
+            deliveredPushes: deliveredPushes,
+            routerLookup: lookup
+        )
+        var withSyd = routerRegistry.value
+        withSyd[syd.peer.nodeID] = syd.router
+        routerRegistry.value = withSyd
+        livePeers.value = [sjc.peer, sin.peer, syd.peer]
+
+        #expect(syd.store.pubkeyCount == 0)
+        await syd.cluster.refreshDiscoveryAndSync(syncAllPeers: true)
+        #expect(syd.store.pubkeyCount == 12)
+
+        // Unregister on `sin` BEFORE `sin` refreshes DNS to see `syd`:
+        // - `sjc` receives the tombstone immediately via real-time fan-out.
+        // - `syd` heals automatically on its next anti-entropy sync.
+        let unregBody = try JSONSerialization.data(withJSONObject: [
+            "token": String(format: "aa%014x", 1),
+            "pubkey": samplePubkey
+        ])
+        let unregAuth = try makeSignedNIP98Header(
+            key: sampleKey,
+            url: "https://bitchat-push.fly.dev/v1/unregister",
+            method: "POST",
+            body: unregBody
+        )
+        let unregResp = await sin.router.handle(HTTPRequest(
+            method: "POST",
+            path: "/v1/unregister",
+            headers: ["authorization": unregAuth],
+            body: unregBody
+        ))
+        #expect(unregResp.statusCode == 200)
+        try await Task.sleep(for: .milliseconds(80))
+
+        #expect(sin.store.pubkeyCount == 11)
+        #expect(sjc.store.pubkeyCount == 11)
+
+        // Anti-entropy sync heals `syd` even though `sin` hadn't yet discovered `syd`.
+        await syd.cluster.refreshDiscoveryAndSync(syncAllPeers: true)
+        #expect(syd.store.pubkeyCount == 11)
+
+        // Once `sin` discovers `syd`, subsequent unregisters fan out in real time to both `sjc` and `syd`.
+        await sin.cluster.refreshDiscoveryAndSync(syncAllPeers: false)
+        await sjc.cluster.refreshDiscoveryAndSync(syncAllPeers: false)
+        let secondPubkey = pubkeys[1]
+        let secondKey = keysByPubkey[secondPubkey]!
+        let unregBody2 = try JSONSerialization.data(withJSONObject: [
+            "token": String(format: "aa%014x", 2),
+            "pubkey": secondPubkey
+        ])
+        let unregAuth2 = try makeSignedNIP98Header(
+            key: secondKey,
+            url: "https://bitchat-push.fly.dev/v1/unregister",
+            method: "POST",
+            body: unregBody2
+        )
+        let unregResp2 = await sin.router.handle(HTTPRequest(
+            method: "POST",
+            path: "/v1/unregister",
+            headers: ["authorization": unregAuth2],
+            body: unregBody2
+        ))
+        #expect(unregResp2.statusCode == 200)
+        try await Task.sleep(for: .milliseconds(80))
+
+        #expect(sin.store.pubkeyCount == 10)
+        #expect(sjc.store.pubkeyCount == 10)
+        #expect(syd.store.pubkeyCount == 10)
+    }
+
+    @Test func clusterEvictsUnreachablePeerStillInDNSAndRestoresOnRecovery() async throws {
+        let store = RegistrationStore()
+        let selfPeer = ClusterPeer(nodeID: "fdaa:0:1::1", baseURL: URL(string: "http://[fdaa:0:1::1]:8787")!)
+        let flakyPeer = ClusterPeer(nodeID: "fdaa:0:2::2", baseURL: URL(string: "http://[fdaa:0:2::2]:8787")!)
+        let isHealthy = LockedValue(true)
+
+        let config = ClusterConfiguration(
+            selfPeer: selfPeer,
+            authToken: "secret-token",
+            syncIntervalSeconds: 60,
+            maxConsecutiveFailures: 2,
+            peerDiscovery: { [selfPeer, flakyPeer] }
+        )
+        let coordinator = ClusterCoordinator(
+            config: config,
+            store: store,
+            sendRequest: { _ in
+                if isHealthy.value {
+                    let empty = try JSONEncoder().encode(RegistrationSnapshot())
+                    return (empty, 200)
+                }
+                throw URLError(.timedOut)
+            }
+        )
+
+        // Both peers healthy -> cluster has 2 active nodes.
+        await coordinator.refreshDiscoveryAndSync(syncAllPeers: true)
+        #expect(coordinator.peerCount == 2)
+
+        // Peer hangs while still present in DNS -> evicted after 2 consecutive failures.
+        isHealthy.value = false
+        await coordinator.refreshDiscoveryAndSync(syncAllPeers: true)
+        #expect(coordinator.peerCount == 2)
+        await coordinator.refreshDiscoveryAndSync(syncAllPeers: true)
+        #expect(coordinator.peerCount == 1)
+        #expect(coordinator.activeNodeIDs == [selfPeer.nodeID])
+
+        // Peer recovers -> immediately rejoins active ring on next probe.
+        isHealthy.value = true
+        await coordinator.refreshDiscoveryAndSync(syncAllPeers: false)
+        #expect(coordinator.peerCount == 2)
+    }
 }
 
 private final class LockedValue<T: Sendable>: @unchecked Sendable {
