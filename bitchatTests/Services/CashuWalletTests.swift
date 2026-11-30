@@ -1055,6 +1055,51 @@ struct CashuWalletTests {
         #expect(store.proofs.contains { $0.proof.secret == spentProof.secret && $0.status == .spent })
     }
 
+    @Test @MainActor func partiallyRedeemedTransferRemainsReclaimableForUnspentRemainder() async throws {
+        let mint = try MockCashuMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-partial-redeem-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+
+        // Fund wallet with [4, 8] (12 sat) and send 12 sat (2 proofs in one outgoing transfer)
+        _ = try await store.claimToken(
+            try CashuProtocol.encodeV4Token(CashuToken(
+                mintURL: "https://mint.example.com",
+                unit: "sat",
+                memo: nil,
+                proofs: [try mint.mintProof(amount: 4), try mint.mintProof(amount: 8)]
+            )),
+            attemptOnlineSwap: true
+        )
+        let outbound = try await store.prepareSendToken(amount: 12, unit: "sat", allowOnlineSplit: false)
+        let sentToken = try #require(try CashuProtocol.decodeTokens(from: outbound).first)
+        #expect(sentToken.proofs.count == 2)
+        let txID = try #require(store.transactions.first(where: { $0.direction == .sent })?.id)
+
+        // Recipient redeems ONLY the 4-sat proof, leaving the 8-sat proof unspent
+        let fourProof = try #require(sentToken.proofs.first(where: { $0.amount == 4 }))
+        mint.markSpentElsewhere(secret: fourProof.secret)
+
+        // Sync MUST keep the transaction `.pendingRecipient` (NOT `.confirmed`) so the user can reclaim the 8-sat remainder!
+        await store.syncPendingWithMints()
+        let txAfterPartial = try #require(store.transactions.first(where: { $0.id == txID }))
+        #expect(txAfterPartial.state == .pendingRecipient)
+
+        // Reclaiming recovers the remaining 8 sat cleanly
+        let reclaimed = try await store.reclaimSentTransaction(id: txID)
+        #expect(reclaimed == 8)
+        #expect(store.spendableBalance(unit: "sat") == 8)
+    }
+
     @Test func onionMintURLAllowedOnlyWhenTorEnabled() {
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: true) != nil)
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: false) == nil)

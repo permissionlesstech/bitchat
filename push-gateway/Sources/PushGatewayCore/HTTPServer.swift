@@ -61,17 +61,20 @@ public struct HTTPResponse: Equatable, Sendable {
 public final class PushGatewayRouter: @unchecked Sendable {
     private let store: RegistrationStore
     private let apns: APNSClient
+    private let allowedOrigins: Set<String>
     private let onSubscriptionsChanged: @Sendable () -> Void
     private let relayCountProvider: @Sendable () -> Int
 
     public init(
         store: RegistrationStore,
         apns: APNSClient,
+        allowedOrigins: Set<String> = [],
         relayCountProvider: @escaping @Sendable () -> Int = { 0 },
         onSubscriptionsChanged: @escaping @Sendable () -> Void = {}
     ) {
         self.store = store
         self.apns = apns
+        self.allowedOrigins = Set(allowedOrigins.compactMap { NIP98Verifier.normalizedOrigin(from: $0) })
         self.relayCountProvider = relayCountProvider
         self.onSubscriptionsChanged = onSubscriptionsChanged
     }
@@ -106,6 +109,10 @@ public final class PushGatewayRouter: @unchecked Sendable {
                 authorizationHeader: request.header("authorization"),
                 expectedMethod: "POST",
                 expectedPath: "/v1/register",
+                allowedOrigins: allowedOrigins,
+                requestHost: request.header("host"),
+                requestBody: request.body,
+                requirePayloadHash: true,
                 now: now
             )
         } catch {
@@ -150,6 +157,10 @@ public final class PushGatewayRouter: @unchecked Sendable {
                 authorizationHeader: request.header("authorization"),
                 expectedMethod: "POST",
                 expectedPath: "/v1/unregister",
+                allowedOrigins: allowedOrigins,
+                requestHost: request.header("host"),
+                requestBody: request.body,
+                requirePayloadHash: true,
                 now: now
             )
         } catch {
@@ -178,6 +189,9 @@ public final class PushGatewayRouter: @unchecked Sendable {
                 authorizationHeader: request.header("authorization"),
                 expectedMethod: "POST",
                 expectedPath: "/v1/test-push",
+                allowedOrigins: allowedOrigins,
+                requestHost: request.header("host"),
+                requestBody: request.body,
                 now: now
             )
         } catch {

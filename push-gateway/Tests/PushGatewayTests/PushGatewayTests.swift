@@ -22,10 +22,15 @@ struct PushGatewayTests {
         key: BitSecp256k1.SchnorrPrivateKey,
         url: String,
         method: String,
+        body: Data? = nil,
         createdAt: Int = Int(Date().timeIntervalSince1970)
     ) throws -> String {
         let pubkeyHex = key.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
-        let tags: [[String]] = [["u", url], ["method", method]]
+        var tags: [[String]] = [["u", url], ["method", method]]
+        if let body, !body.isEmpty {
+            let hashHex = Data(SHA256.hash(data: body)).map { String(format: "%02x", $0) }.joined()
+            tags.append(["payload", hashHex])
+        }
         let serialized: [Any] = [0, pubkeyHex, createdAt, 27235, tags, ""]
         let jsonBytes = try JSONSerialization.data(withJSONObject: serialized, options: [.withoutEscapingSlashes])
         let digest = Data(SHA256.hash(data: jsonBytes))
@@ -84,16 +89,48 @@ struct PushGatewayTests {
         let authed = try NIP98Verifier.verify(
             authorizationHeader: header,
             expectedMethod: "POST",
-            expectedPath: "/v1/register"
+            expectedPath: "/v1/register",
+            allowedOrigins: ["https://push.bitchat.free"]
         )
         #expect(authed == expectedPubkey)
+
+        // Wrong origin rejected (prevents cross-gateway replay attacks)
+        #expect(throws: NIP98Error.urlMismatch) {
+            _ = try NIP98Verifier.verify(
+                authorizationHeader: header,
+                expectedMethod: "POST",
+                expectedPath: "/v1/register",
+                allowedOrigins: ["https://bitchat-push.fly.dev"]
+            )
+        }
 
         // Wrong path rejected
         #expect(throws: NIP98Error.urlMismatch) {
             _ = try NIP98Verifier.verify(
                 authorizationHeader: header,
                 expectedMethod: "POST",
-                expectedPath: "/v1/unregister"
+                expectedPath: "/v1/unregister",
+                allowedOrigins: ["https://push.bitchat.free"]
+            )
+        }
+
+        // Payload hash mismatch rejected (prevents body substitution)
+        let originalBody = Data(#"{"token":"legit","pubkey":"abc"}"#.utf8)
+        let tamperedBody = Data(#"{"token":"attacker","pubkey":"abc"}"#.utf8)
+        let boundHeader = try makeSignedNIP98Header(
+            key: key,
+            url: "https://push.bitchat.free/v1/register",
+            method: "POST",
+            body: originalBody
+        )
+        #expect(throws: NIP98Error.payloadMismatch) {
+            _ = try NIP98Verifier.verify(
+                authorizationHeader: boundHeader,
+                expectedMethod: "POST",
+                expectedPath: "/v1/register",
+                allowedOrigins: ["https://push.bitchat.free"],
+                requestBody: tamperedBody,
+                requirePayloadHash: true
             )
         }
 
@@ -108,7 +145,8 @@ struct PushGatewayTests {
             _ = try NIP98Verifier.verify(
                 authorizationHeader: oldHeader,
                 expectedMethod: "POST",
-                expectedPath: "/v1/register"
+                expectedPath: "/v1/register",
+                allowedOrigins: ["https://push.bitchat.free"]
             )
         }
 
@@ -153,7 +191,11 @@ struct PushGatewayTests {
         )
 
         let store = RegistrationStore()
-        let router = PushGatewayRouter(store: store, apns: apns)
+        let router = PushGatewayRouter(
+            store: store,
+            apns: apns,
+            allowedOrigins: ["https://push.bitchat.free"]
+        )
         let userKey = try BitSecp256k1.SchnorrPrivateKey()
         let pubkeyHex = userKey.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
 
@@ -168,8 +210,25 @@ struct PushGatewayTests {
         let authHeader = try makeSignedNIP98Header(
             key: userKey,
             url: "https://push.bitchat.free/v1/register",
-            method: "POST"
+            method: "POST",
+            body: regBody
         )
+
+        // Replaying an auth header signed for another gateway MUST fail with 401
+        let foreignHeader = try makeSignedNIP98Header(
+            key: userKey,
+            url: "https://evil-gateway.example/v1/register",
+            method: "POST",
+            body: regBody
+        )
+        let foreignResp = await router.handle(HTTPRequest(
+            method: "POST",
+            path: "/v1/register",
+            headers: ["authorization": foreignHeader],
+            body: regBody
+        ))
+        #expect(foreignResp.statusCode == 401)
+        #expect(store.pubkeyCount == 0)
 
         let regResp = await router.handle(HTTPRequest(
             method: "POST",

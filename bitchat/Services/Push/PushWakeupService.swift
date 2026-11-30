@@ -416,17 +416,23 @@ final class PushWakeupService: ObservableObject {
     }
 
     /// Creates a NIP-98 HTTP auth header (`Nostr <base64(signed kind 27235 event)>`)
-    /// proving ownership of the Nostr pubkey registering with the push gateway.
+    /// proving ownership of the Nostr pubkey and binding the request URL, method,
+    /// and (when non-empty) SHA-256 payload hash.
     nonisolated static func makeNIP98AuthHeader(
         url: URL,
         method: String,
+        body: Data? = nil,
         identity: NostrIdentity,
         now: Date = Date()
     ) throws -> String {
-        let tags: [[String]] = [
+        var tags: [[String]] = [
             ["u", url.absoluteString],
             ["method", method.uppercased()]
         ]
+        if let body, !body.isEmpty {
+            let hashHex = Data(SHA256.hash(data: body)).hexEncodedString()
+            tags.append(["payload", hashHex])
+        }
         let event = NostrEvent(
             pubkey: identity.publicKeyHex,
             createdAt: now,
@@ -567,27 +573,29 @@ final class PushWakeupService: ObservableObject {
         guard let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: torEnabled) else {
             return nil
         }
+        struct UnregisterBody: Encodable {
+            let token: String
+            let pubkey: String
+        }
         let endpointString = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/unregister"
         guard let endpointURL = URL(string: endpointString),
+              let bodyData = try? JSONEncoder().encode(UnregisterBody(token: tokenHex, pubkey: identity.publicKeyHex)),
               let auth = try? Self.makeNIP98AuthHeader(
                   url: endpointURL,
                   method: "POST",
+                  body: bodyData,
                   identity: identity,
                   now: dependencies.now()
               ) else {
             return nil
         }
 
-        struct UnregisterBody: Encodable {
-            let token: String
-            let pubkey: String
-        }
         var request = URLRequest(url: endpointURL)
         request.httpMethod = "POST"
         request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(auth, forHTTPHeaderField: "Authorization")
-        request.httpBody = try? JSONEncoder().encode(UnregisterBody(token: tokenHex, pubkey: identity.publicKeyHex))
+        request.httpBody = bodyData
         return PanicRevocationPlan(request: request, torEnabled: torEnabled)
     }
 
@@ -789,13 +797,7 @@ final class PushWakeupService: ObservableObject {
             guard isRegistrationStillValid(generation: gen) else { return }
             do {
                 let attemptTime = dependencies.now()
-                var request = URLRequest(url: endpointURL)
-                request.httpMethod = "POST"
-                request.timeoutInterval = 20
-                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                let auth = try Self.makeNIP98AuthHeader(url: endpointURL, method: "POST", identity: identity, now: attemptTime)
-                request.setValue(auth, forHTTPHeaderField: "Authorization")
-                request.httpBody = try JSONEncoder().encode(RegisterBody(
+                let bodyData = try JSONEncoder().encode(RegisterBody(
                     platform: DeviceLinkingService.currentPlatformName.lowercased(),
                     token: tokenHex,
                     pubkey: identity.publicKeyHex,
@@ -804,6 +806,19 @@ final class PushWakeupService: ObservableObject {
                     sandbox: isSandbox,
                     silent_only: false
                 ))
+                var request = URLRequest(url: endpointURL)
+                request.httpMethod = "POST"
+                request.timeoutInterval = 20
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                let auth = try Self.makeNIP98AuthHeader(
+                    url: endpointURL,
+                    method: "POST",
+                    body: bodyData,
+                    identity: identity,
+                    now: attemptTime
+                )
+                request.setValue(auth, forHTTPHeaderField: "Authorization")
+                request.httpBody = bodyData
 
                 let (respData, response) = try await dependencies.performRequest(request)
                 guard isRegistrationStillValid(generation: gen) else { return }
@@ -860,14 +875,23 @@ final class PushWakeupService: ObservableObject {
             let token: String
             let pubkey: String
         }
+        guard let bodyData = try? JSONEncoder().encode(UnregisterBody(token: tokenHex, pubkey: identity.publicKeyHex)) else {
+            return
+        }
         var request = URLRequest(url: endpointURL)
         request.httpMethod = "POST"
         request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let auth = try? Self.makeNIP98AuthHeader(url: endpointURL, method: "POST", identity: identity, now: dependencies.now()) {
+        if let auth = try? Self.makeNIP98AuthHeader(
+            url: endpointURL,
+            method: "POST",
+            body: bodyData,
+            identity: identity,
+            now: dependencies.now()
+        ) {
             request.setValue(auth, forHTTPHeaderField: "Authorization")
         }
-        request.httpBody = try? JSONEncoder().encode(UnregisterBody(token: tokenHex, pubkey: identity.publicKeyHex))
+        request.httpBody = bodyData
         _ = try? await dependencies.performRequest(request)
     }
 

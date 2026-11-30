@@ -918,15 +918,27 @@ final class CashuWalletStore: ObservableObject {
                 let states = try await mintClient.checkStates(mintURL: mintURL, ys: Array(yToProofID.keys))
                 guard wipeGeneration == gen else { return }
                 var changed = false
+                var touchedTxIDs = Set<String>()
                 for (yHex, state) in states where state == .spent {
                     if let pid = yToProofID[yHex],
                        let idx = proofs.firstIndex(where: { $0.id == pid }) {
                         proofs[idx].status = .spent
-                        if let txID = proofs[idx].sentTokenID,
-                           let txIdx = transactions.firstIndex(where: { $0.id == txID }) {
-                            transactions[txIdx].state = .confirmed
+                        if let txID = proofs[idx].sentTokenID {
+                            touchedTxIDs.insert(txID)
                         }
                         changed = true
+                    }
+                }
+                // Only mark an outgoing transfer confirmed once ALL of its proofs
+                // are spent; partially redeemed transfers stay `.pendingRecipient`
+                // so the user can still reclaim the unredeemed remainder.
+                for txID in touchedTxIDs {
+                    let hasRemainingPending = proofs.contains {
+                        $0.sentTokenID == txID && $0.status == .pendingSend
+                    }
+                    if !hasRemainingPending,
+                       let txIdx = transactions.firstIndex(where: { $0.id == txID }) {
+                        transactions[txIdx].state = .confirmed
                     }
                 }
                 if changed { persistToDisk() }

@@ -67,6 +67,19 @@ let relays = (env["NOSTR_RELAYS"]?
     .split(separator: ",")
     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
     .filter { $0.hasPrefix("wss://") }) ?? RelayWatcher.defaultRelays
+let configuredOrigins: Set<String> = {
+    let raw = env["PUBLIC_ORIGINS"] ?? env["PUBLIC_ORIGIN"] ?? ""
+    var origins = Set(
+        raw.split(separator: ",")
+            .compactMap { NIP98Verifier.normalizedOrigin(from: String($0)) }
+    )
+    if origins.isEmpty, let flyApp = env["FLY_APP_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !flyApp.isEmpty {
+        if let origin = NIP98Verifier.normalizedOrigin(from: "https://\(flyApp).fly.dev") {
+            origins.insert(origin)
+        }
+    }
+    return origins
+}()
 
 let config = APNSConfiguration(
     keyID: resolvedKeyID,
@@ -88,6 +101,7 @@ let watcher = RelayWatcher(relayURLs: relays, store: store, apns: apns)
 let router = PushGatewayRouter(
     store: store,
     apns: apns,
+    allowedOrigins: configuredOrigins,
     relayCountProvider: { watcher.relayCount },
     onSubscriptionsChanged: { watcher.refreshSubscriptions() }
 )
