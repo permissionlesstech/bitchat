@@ -64,6 +64,9 @@ protocol ChatLiveVoiceContext: AnyObject {
     func autoListenPolicyKey(for peerID: PeerID) -> String
     /// Whether notifications/audio are muted for this conversation.
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool
+    /// Whether `peerID`'s conversation still contains a message with `messageID`
+    /// (used to avoid resurrecting rows cleared while a remote upgrade downloaded).
+    func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool
 }
 
 extension ChatLiveVoiceContext {
@@ -79,6 +82,7 @@ extension ChatLiveVoiceContext {
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {}
     func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool { false }
+    func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool { true }
 }
 
 extension ChatViewModel: ChatLiveVoiceContext {
@@ -140,6 +144,10 @@ extension ChatViewModel: ChatLiveVoiceContext {
 
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool {
         isConversationMuted(for: peerID)
+    }
+
+    func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool {
+        privateMessages(for: peerID).contains { $0.id == messageID }
     }
 }
 
@@ -280,6 +288,8 @@ final class ChatLiveVoiceCoordinator {
     /// through the store's (injectable) file manager.
     private var fileManager: FileManager { fileStore.fileManager }
     private var assemblies: [AssemblyKey: Assembly] = [:]
+    private var panicGeneration: UInt64 = 0
+    private var pendingRemoteUpgradeTasks: [String: Task<Void, Never>] = [:]
     private var finishedBursts: [AssemblyKey: FinishedBurst] = [:]
     /// Live capture filenames created by *this* coordinator instance so an
     /// asynchronous startup sweep launched during lazy initialization can never
@@ -426,6 +436,11 @@ final class ChatLiveVoiceCoordinator {
     /// removed. This prevents an in-flight assembly from continuing to write
     /// through an unlinked file after the wipe returns.
     func resetForPanic() {
+        panicGeneration &+= 1
+        for task in pendingRemoteUpgradeTasks.values {
+            task.cancel()
+        }
+        pendingRemoteUpgradeTasks.removeAll(keepingCapacity: false)
         for assembly in Array(assemblies.values) {
             cancelAssembly(assembly)
         }
@@ -572,11 +587,76 @@ final class ChatLiveVoiceCoordinator {
         if !preserveLocalCapture {
             WaveformCache.shared.purge(url: finished.fileURL)
             try? fileManager.removeItem(at: finished.fileURL)
+        } else if let remoteDescriptor {
+            scheduleRemoteAudioUpgrade(
+                descriptor: remoteDescriptor,
+                upgradedMessage: BitchatMessage(
+                    id: replacementID,
+                    sender: message.sender,
+                    content: message.content,
+                    timestamp: finished.messageTimestamp,
+                    isRelay: false,
+                    originalSender: nil,
+                    isPrivate: isPrivateScope,
+                    recipientNickname: replacement.recipientNickname,
+                    senderPeerID: finished.peerID,
+                    mentions: nil,
+                    deliveryStatus: message.deliveryStatus
+                ),
+                scope: finished.scope,
+                peerID: finished.peerID,
+                liveFileURL: finished.fileURL
+            )
         }
         finishedBursts.removeValue(forKey: entry.key)
 
         SecureLogger.debug("PTT: absorbed finalized note for burst \(burstID.hexEncodedString())", category: .voice)
         return true
+    }
+
+    private func scheduleRemoteAudioUpgrade(
+        descriptor: EncryptedRemoteMediaDescriptor,
+        upgradedMessage: BitchatMessage,
+        scope: VoiceBurstScope,
+        peerID: PeerID,
+        liveFileURL: URL
+    ) {
+        let messageID = upgradedMessage.id
+        let gen = panicGeneration
+        pendingRemoteUpgradeTasks[messageID]?.cancel()
+        pendingRemoteUpgradeTasks[messageID] = Task { @MainActor [weak self] in
+            defer { self?.pendingRemoteUpgradeTasks.removeValue(forKey: messageID) }
+            do {
+                _ = try await BlossomMediaService.shared.downloadAndDecryptBlob(descriptor)
+            } catch {
+                // Offline or unreachable Blossom: keep the replayable local live capture.
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.panicGeneration == gen else {
+                BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+                return
+            }
+            switch scope {
+            case .directMessage:
+                guard self.context.containsPrivateMessage(withID: messageID, in: peerID) else {
+                    BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+                    return
+                }
+                self.context.upsertPrivateMessage(upgradedMessage, in: peerID)
+            case .group(let targetGroupPeerID):
+                guard self.context.containsPrivateMessage(withID: messageID, in: targetGroupPeerID) else {
+                    BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+                    return
+                }
+                self.context.upsertPrivateMessage(upgradedMessage, in: targetGroupPeerID)
+            case .publicMesh:
+                return
+            }
+            WaveformCache.shared.purge(url: liveFileURL)
+            try? self.fileManager.removeItem(at: liveFileURL)
+        }
     }
 
     // MARK: - Assembly lifecycle
