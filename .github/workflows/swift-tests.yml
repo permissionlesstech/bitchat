@@ -9,12 +9,10 @@ on:
       - "docs/**"
       - "plans/**"
       - "LICENSE"
+  # Required checks must report for documentation-only pull requests too.
   pull_request:
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "plans/**"
-      - "LICENSE"
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
