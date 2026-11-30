@@ -61,7 +61,7 @@ final class ChatNostrCoordinator {
         guard let context else { return }
         guard let relationship = context.favoriteRelationship(forNoiseKey: noisePublicKey),
               relationship.peerNostrPublicKey != nil else {
-            SecureLogger.warning("⚠️ Cannot send favorite notification - no Nostr key for peer", category: .session)
+            SecureLogger.warning("⚠️ Cannot send favorite notification - no Nostr key for peer", category: .nostr)
             return
         }
 
@@ -86,6 +86,9 @@ final class ChatNostrCoordinator {
         guard let context else { return }
         let convKey = PeerID(nostr_: hex)
         context.registerNostrKeyMapping(hex, for: convKey)
+        if let geohash = context.currentGeohash {
+            context.registerGeoDMGeohash(geohash, for: convKey)
+        }
         context.startPrivateChat(with: convKey)
     }
 

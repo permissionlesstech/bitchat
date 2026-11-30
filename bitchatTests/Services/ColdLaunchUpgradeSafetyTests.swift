@@ -1,0 +1,283 @@
+//
+// ColdLaunchUpgradeSafetyTests.swift
+// bitchatTests
+//
+// Regression tests verifying upgrade format compatibility and cold-launch
+// async load / early mutation / panic-wipe ordering across persisted stores.
+//
+
+import BitFoundation
+import Foundation
+import XCTest
+@testable import bitchat
+
+@MainActor
+final class ColdLaunchUpgradeSafetyTests: XCTestCase {
+    private func makeTempDir() -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bitchat-upgrade-safety-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func test_encryptedHistoryStore_saveWhileAsyncLoadInFlightPreservesExistingHistory() async {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("private-chats.sealed")
+
+        let peerID = PeerID(str: "0123456789abcdef")
+        let seededStore = ConversationStore()
+        let message = BitchatMessage(
+            id: "msg-upgrade-1",
+            sender: "alice",
+            content: "persisted before upgrade",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "bob",
+            senderPeerID: peerID
+        )
+        _ = seededStore.append(message, to: .directPeer(peerID))
+
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        writer.save(from: seededStore, nostrKeyMapping: [:], synchronous: true)
+
+        // Simulate cold launch: start loadAsync and immediately fire an early empty save
+        // before loadAsync finishes delivering its snapshot.
+        let reader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let exp = expectation(description: "loadAsync returns existing history")
+        var restored: EncryptedHistoryStore.Snapshot?
+        reader.loadAsync { snapshot in
+            restored = snapshot
+            exp.fulfill()
+        }
+        // Early save while initial load is still in flight must neither cancel loadAsync
+        // nor overwrite durable history on disk.
+        reader.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: false)
+
+        await fulfillment(of: [exp], timeout: TestConstants.settleTimeout)
+        XCTAssertEqual(restored?.messagesByPeerID[peerID.id]?.first?.content, "persisted before upgrade")
+
+        // Verify disk file is still intact on a subsequent synchronous load.
+        let verifier = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let onDisk = verifier.load()
+        XCTAssertEqual(onDisk?.messagesByPeerID[peerID.id]?.first?.content, "persisted before upgrade")
+    }
+
+    func test_nostrPeerRouteStore_asyncLoadPreservesDiskRoutesAndBlocksWipeResurrection() async {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("peer_routes.sealed")
+
+        let key1 = Data(repeating: 0x11, count: 32)
+        let key2 = Data(repeating: 0x22, count: 32)
+        let nostr1 = String(repeating: "a", count: 64)
+        let nostr2 = String(repeating: "b", count: 64)
+
+        let seeder = NostrPeerRouteStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: true
+        )
+        XCTAssertTrue(seeder.upsert(noisePublicKey: key1, nostrPubkey: nostr1, nickname: "alice"))
+        AppSupportFileStore.drainPendingWrites()
+
+        // Cold launch async load + immediate mutation before load completes must merge AND flush both.
+        let upgraded = NostrPeerRouteStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: false
+        )
+        XCTAssertTrue(upgraded.upsert(noisePublicKey: key2, nostrPubkey: nostr2, nickname: "bob"))
+        AppSupportFileStore.drainPendingWrites()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        AppSupportFileStore.drainPendingWrites()
+
+        XCTAssertEqual(upgraded.nostrPubkeyHex(forNoiseKey: key1), nostr1)
+        XCTAssertEqual(upgraded.nostrPubkeyHex(forNoiseKey: key2), nostr2)
+
+        // Confirm both survived on disk.
+        let reloaded = NostrPeerRouteStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: true
+        )
+        XCTAssertEqual(reloaded.nostrPubkeyHex(forNoiseKey: key1), nostr1)
+        XCTAssertEqual(reloaded.nostrPubkeyHex(forNoiseKey: key2), nostr2)
+
+        // Panic wipe while async load is in flight must never resurrect routes.
+        let wiped = NostrPeerRouteStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: false
+        )
+        wiped.wipe()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(wiped.routes.isEmpty)
+    }
+
+    func test_groupOutboxStore_asyncLoadPreservesDiskEntriesAndBlocksWipeResurrection() async {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("group_outbox.sealed")
+
+        let groupID = Data(repeating: 0x33, count: 16)
+        let now = Date()
+        let entry1 = GroupOutboxStore.Entry(
+            groupID: groupID,
+            messageID: "m1",
+            payload: Data([1, 2, 3]),
+            pendingMemberFingerprints: ["fp1"],
+            hadMeshDeliveryAtSend: false,
+            createdAt: now
+        )
+        let entry2 = GroupOutboxStore.Entry(
+            groupID: groupID,
+            messageID: "m2",
+            payload: Data([4, 5, 6]),
+            pendingMemberFingerprints: ["fp2"],
+            hadMeshDeliveryAtSend: false,
+            createdAt: now
+        )
+
+        let seeder = GroupOutboxStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: true
+        )
+        _ = seeder.enqueue(entry1)
+        AppSupportFileStore.drainPendingWrites()
+
+        let upgraded = GroupOutboxStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: false
+        )
+        _ = upgraded.enqueue(entry2)
+        AppSupportFileStore.drainPendingWrites()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        AppSupportFileStore.drainPendingWrites()
+
+        XCTAssertEqual(Set(upgraded.entries.map(\.messageID)), ["m1", "m2"])
+
+        let reloaded = GroupOutboxStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: true
+        )
+        XCTAssertEqual(Set(reloaded.entries.map(\.messageID)), ["m1", "m2"])
+
+        let wiped = GroupOutboxStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: false
+        )
+        wiped.wipe()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(wiped.entries.isEmpty)
+    }
+
+    func test_groupOutboxStore_asyncLoadInvokesRestorationCallbackForDeliveryRecovery() async {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("group_outbox_recovery.sealed")
+
+        let groupID = Data(repeating: 0x44, count: 16)
+        let seeder = GroupOutboxStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: true
+        )
+        _ = seeder.enqueue(GroupOutboxStore.Entry(
+            groupID: groupID,
+            messageID: "m-recover",
+            payload: Data([7, 8, 9]),
+            pendingMemberFingerprints: ["fp-member"],
+            hadMeshDeliveryAtSend: false,
+            createdAt: Date()
+        ))
+        AppSupportFileStore.drainPendingWrites()
+
+        // Cold launch async load: callback registered while load is still in flight
+        // must fire once persisted entries are restored on @MainActor.
+        let coldLaunchStore = GroupOutboxStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: false
+        )
+        let exp = expectation(description: "onEntriesRestored fires after async outbox load")
+        var restoredIDs: [String] = []
+        coldLaunchStore.setOnEntriesRestored {
+            restoredIDs = coldLaunchStore.entries.map(\.messageID)
+            exp.fulfill()
+        }
+
+        await fulfillment(of: [exp], timeout: TestConstants.settleTimeout)
+        XCTAssertEqual(restoredIDs, ["m-recover"])
+    }
+
+    func test_gossipMessageArchive_readsLegacyJSONAndRoundTripsBinaryFormat() throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("gossip_archive.json")
+
+        let packets = [Data([0x01, 0x02, 0x03]), Data([0xAA, 0xBB, 0xCC, 0xDD])]
+        // Write legacy JSON+Base64 archive produced by older BitChat versions.
+        let legacyJSON = try JSONEncoder().encode(packets)
+        try legacyJSON.write(to: fileURL, options: .atomic)
+
+        let archive = GossipMessageArchive(fileURL: fileURL)
+        XCTAssertEqual(archive.load(), packets)
+
+        // Saving upgrades transparently to BGMA binary format and still loads identically.
+        archive.save(packets)
+        let savedBytes = try Data(contentsOf: fileURL)
+        XCTAssertEqual(Array(savedBytes.prefix(4)), Array("BGMA".utf8))
+        XCTAssertEqual(archive.load(), packets)
+    }
+
+    func test_compressedLocalizations_readsLegacySingleBlobPayload() throws {
+        struct LegacyPayload: Encodable {
+            let k: [String]
+            let l: [String: [String]]
+        }
+        let payload = LegacyPayload(
+            k: ["hello.key"],
+            l: ["en": ["Hello"], "es": ["Hola"]]
+        )
+        let raw = try JSONEncoder().encode(payload)
+        let compressed = try (raw as NSData).compressed(using: .zlib) as Data
+
+        let esLoc = CompressedLocalizations(compressedData: compressed, preferredLanguages: ["es"])
+        XCTAssertEqual(esLoc.lookup("hello.key"), "Hola")
+    }
+}

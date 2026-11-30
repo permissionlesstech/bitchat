@@ -16,6 +16,11 @@ extension ChatViewModel {
     }
 
     @MainActor
+    func ensureCurrentGeohashSubscribed() {
+        nostrCoordinator.subscriptions.ensureCurrentGeohashSubscribed()
+    }
+
+    @MainActor
     func switchLocationChannel(to channel: ChannelID) {
         nostrCoordinator.subscriptions.switchLocationChannel(to: channel)
     }
@@ -53,6 +58,11 @@ extension ChatViewModel {
     @MainActor
     func setupNostrMessageHandling() {
         nostrCoordinator.subscriptions.setupNostrMessageHandling()
+    }
+
+    @MainActor
+    func ensureNostrMessageHandlingSubscribed() {
+        nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
     }
 
     @MainActor

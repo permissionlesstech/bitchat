@@ -1,25 +1,22 @@
 import SwiftUI
-#if os(iOS)
-import UIKit
-#endif
 #if os(macOS)
 import AppKit
 #endif
 
 struct ContentComposerView: View {
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
-    @EnvironmentObject private var autocompleteModel: ComposerAutocompleteModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(ComposerAutocompleteModel.self) private var autocompleteModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @ObservedObject private var bridgeService = BridgeService.shared
-    @ObservedObject private var pttPreferences = PTTPreferences.shared
+    private let pttPreferences = PTTPreferences.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
-    @ObservedObject var draftModel: ComposerDraftModel
+    @Bindable var draftModel: ComposerDraftModel
     var isTextFieldFocused: FocusState<Bool>.Binding
-    @ObservedObject var voiceRecordingVM: VoiceRecordingViewModel
+    var voiceRecordingVM: VoiceRecordingViewModel
 
     let onSendMessage: () -> Void
     @Binding var mediaPickerMode: MediaPickerMode?
@@ -29,11 +26,15 @@ struct ContentComposerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if autocompleteModel.showAutocomplete && !autocompleteModel.autocompleteSuggestions.isEmpty {
+            if autocompleteModel.isShowingAutocomplete(for: draftModel.id) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(autocompleteModel.autocompleteSuggestions.prefix(4).enumerated()), id: \.element) { index, suggestion in
                         Button(action: {
-                            _ = autocompleteModel.completeNickname(suggestion, in: &draftModel.messageText)
+                            _ = autocompleteModel.completeNickname(
+                                suggestion,
+                                in: &draftModel.messageText,
+                                ownerID: draftModel.id
+                            )
                         }) {
                             HStack {
                                 Text(suggestion)
@@ -87,31 +88,39 @@ struct ContentComposerView: View {
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
                 .focused(isTextFieldFocused)
-                .autocorrectionDisabled(true)
+                .autocorrectionDisabled(
+                    Self.shouldDisableAutocorrection(
+                        for: draftModel.messageText,
+                        isAutocompleting: autocompleteModel.isShowingAutocomplete(for: draftModel.id)
+                    )
+                )
                 #if os(iOS)
                 .textInputAutocapitalization(.sentences)
                 #endif
                 .submitLabel(.send)
                 .modifier(AutocompleteKeyboardNavigationModifier(
-                    isActive: { autocompleteModel.showAutocomplete
-                        && !autocompleteModel.autocompleteSuggestions.isEmpty },
+                    isActive: { autocompleteModel.isShowingAutocomplete(for: draftModel.id) },
                     onMove: { delta in
-                        autocompleteModel.moveAutocompleteSelection(by: delta)
+                        autocompleteModel.moveAutocompleteSelection(by: delta, ownerID: draftModel.id)
                     },
                     onAccept: {
-                        autocompleteModel.completeSelectedSuggestion(in: &draftModel.messageText)
+                        autocompleteModel.completeSelectedSuggestion(
+                            in: &draftModel.messageText,
+                            ownerID: draftModel.id
+                        )
                     },
                     onDismiss: {
-                        autocompleteModel.dismissAutocomplete()
+                        autocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
                     }
                 ))
                 // Return while the mention panel is open completes the
                 // highlight instead of sending — matches command suggestions
                 // (#1504) and keeps Tab/Return/Escape on one convention.
                 .onSubmit {
-                    if autocompleteModel.showAutocomplete,
-                       !autocompleteModel.autocompleteSuggestions.isEmpty,
-                       autocompleteModel.completeSelectedSuggestion(in: &draftModel.messageText) {
+                    if autocompleteModel.completeSelectedSuggestion(
+                        in: &draftModel.messageText,
+                        ownerID: draftModel.id
+                    ) {
                         return
                     }
                     onSendMessage()
@@ -126,7 +135,7 @@ struct ContentComposerView: View {
                 .themedInputBackground()
                 .modifier(FocusEffectDisabledModifier())
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .onChange(of: draftModel.messageText) { newValue in
+                .onChange(of: draftModel.messageText) { _, newValue in
                     draftModel.scheduleAutocompleteUpdate(for: newValue, in: autocompleteModel)
                 }
 
@@ -144,12 +153,18 @@ struct ContentComposerView: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.top, theme.usesGlassChrome ? 6 : 6)
-        .padding(.bottom, 6)
+        .padding(.vertical, 6)
         .themedChromePanel(edge: .bottom)
         .onDisappear {
             draftModel.cancelAutocompleteDebounce()
+            autocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
         }
+    }
+}
+
+extension ContentComposerView {
+    static func shouldDisableAutocorrection(for text: String, isAutocompleting: Bool) -> Bool {
+        isAutocompleting || text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
     }
 }
 
@@ -400,17 +415,19 @@ private extension ContentComposerView {
                     // Live streaming means audio is heard as you speak — the HUD
                     // must make that unmistakable, not just show a timer.
                     if voiceRecordingVM.isLiveStreaming {
-                        Text(
-                            "live \(voiceRecordingVM.formattedDuration(for: context.date))",
-                            comment: "Recording HUD label while a voice message streams live to the recipient"
-                        )
+                        Text(String(
+                            format: String(localized: "live %@", defaultValue: "live %@", comment: "Recording HUD label while a voice message streams live to the recipient"),
+                            locale: .current,
+                            voiceRecordingVM.formattedDuration(for: context.date)
+                        ))
                         .bitchatFont(size: 13, weight: .bold)
                         .foregroundColor(.red)
                     } else {
-                        Text(
-                            "recording \(voiceRecordingVM.formattedDuration(for: context.date))",
-                            comment: "Voice note recording duration indicator"
-                        )
+                        Text(String(
+                            format: String(localized: "recording %@", defaultValue: "recording %@", comment: "Voice note recording duration indicator"),
+                            locale: .current,
+                            voiceRecordingVM.formattedDuration(for: context.date)
+                        ))
                         .bitchatFont(size: 13)
                         .foregroundColor(.red)
                     }
@@ -647,30 +664,26 @@ private struct AutocompleteKeyboardNavigationModifier: ViewModifier {
             .onAppear { installKeyMonitor() }
             .onDisappear { removeKeyMonitor() }
         #else
-        if #available(iOS 17.0, *) {
-            content
-                .onKeyPress(.upArrow) {
-                    guard isActive() else { return .ignored }
-                    onMove(-1)
-                    return .handled
-                }
-                .onKeyPress(.downArrow) {
-                    guard isActive() else { return .ignored }
-                    onMove(1)
-                    return .handled
-                }
-                .onKeyPress(.tab) {
-                    guard isActive() else { return .ignored }
-                    return onAccept() ? .handled : .ignored
-                }
-                .onKeyPress(.escape) {
-                    guard isActive() else { return .ignored }
-                    onDismiss()
-                    return .handled
-                }
-        } else {
-            content
-        }
+        content
+            .onKeyPress(.upArrow) {
+                guard isActive() else { return .ignored }
+                onMove(-1)
+                return .handled
+            }
+            .onKeyPress(.downArrow) {
+                guard isActive() else { return .ignored }
+                onMove(1)
+                return .handled
+            }
+            .onKeyPress(.tab) {
+                guard isActive() else { return .ignored }
+                return onAccept() ? .handled : .ignored
+            }
+            .onKeyPress(.escape) {
+                guard isActive() else { return .ignored }
+                onDismiss()
+                return .handled
+            }
         #endif
     }
 

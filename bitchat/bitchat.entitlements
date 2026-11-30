@@ -6,11 +6,18 @@
 	<string>development</string>
 	<key>com.apple.developer.push-to-talk</key>
 	<true/>
+	<key>com.apple.developer.usernotifications.time-sensitive</key>
+	<true/>
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>$(APP_GROUP_ID)</string>
+	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+		<string>$(AppIdentifierPrefix)chat.bitchat.push</string>
 	</array>
 	<key>com.apple.security.device.bluetooth</key>
 	<true/>

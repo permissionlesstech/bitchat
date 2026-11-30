@@ -87,63 +87,6 @@ import BitFoundation
 import Foundation
 import CryptoKit
 
-// MARK: - Encryption Status
-
-/// Represents the current encryption status of a peer connection.
-/// Used for UI indicators and decision-making about message handling.
-enum EncryptionStatus: Equatable {
-    case none                // Failed or incompatible
-    case noHandshake        // No handshake attempted yet
-    case noiseHandshaking   // Currently establishing
-    case noiseSecured       // Established but not verified
-    case noiseVerified      // Established and verified
-
-    var icon: String? {  // Made optional to hide icon when no handshake
-        switch self {
-        case .none:
-            return "lock.slash"  // Failed handshake
-        case .noHandshake:
-            return nil  // No icon when no handshake attempted
-        case .noiseHandshaking:
-            return "lock.rotation"
-        case .noiseSecured:
-            return "lock.fill"  // Changed from "lock" to "lock.fill" for filled lock
-        case .noiseVerified:
-            return "checkmark.seal.fill"  // Verified badge
-        }
-    }
-    
-    var description: String {
-        switch self {
-        case .none:
-            return String(localized: "encryption.status.failed", comment: "Status text when encryption failed")
-        case .noHandshake:
-            return String(localized: "encryption.status.not_encrypted", comment: "Status text when no encryption handshake happened")
-        case .noiseHandshaking:
-            return String(localized: "encryption.status.establishing", comment: "Status text when encryption is being established")
-        case .noiseSecured:
-            return String(localized: "encryption.status.secured", comment: "Status text when encryption is secured but not verified")
-        case .noiseVerified:
-            return String(localized: "encryption.status.verified", comment: "Status text when encryption is verified")
-        }
-    }
-
-    var accessibilityDescription: String {
-        switch self {
-        case .none:
-            return String(localized: "encryption.accessibility.failed", comment: "Accessibility text when encryption failed")
-        case .noHandshake:
-            return String(localized: "encryption.accessibility.not_encrypted", comment: "Accessibility text when encryption is not established")
-        case .noiseHandshaking:
-            return String(localized: "encryption.accessibility.establishing", comment: "Accessibility text when encryption is being established")
-        case .noiseSecured:
-            return String(localized: "encryption.accessibility.secured", comment: "Accessibility text when encryption is secured")
-        case .noiseVerified:
-            return String(localized: "encryption.accessibility.verified", comment: "Accessibility text when encryption is verified")
-        }
-    }
-}
-
 // MARK: - Noise Encryption Service
 
 /// Manages end-to-end encryption for BitChat using the Noise Protocol Framework.
@@ -175,8 +118,9 @@ final class NoiseEncryptionService {
     // inside the store; the batch is minted on first bundle build).
     private let localPrekeys: LocalPrekeyStore
     
-    // Session maintenance
-    private var rekeyTimer: Timer?
+    // Session maintenance (DispatchSourceTimer works regardless of constructing thread)
+    private var rekeyTimer: DispatchSourceTimer?
+    private let rekeyTimerQueue = DispatchQueue(label: "chat.bitchat.noise.rekey-timer", qos: .utility)
     private let rekeyCheckInterval: TimeInterval = 60.0 // Check every minute
     
     // Callbacks
@@ -926,16 +870,24 @@ final class NoiseEncryptionService {
     // MARK: - Session Maintenance
     
     private func startRekeyTimer() {
-        let timer = Timer.scheduledTimer(withTimeInterval: rekeyCheckInterval, repeats: true) { [weak self] _ in
-            self?.checkSessionsForRekey()
+        serviceQueue.sync(flags: .barrier) {
+            rekeyTimer?.cancel()
+            let timer = DispatchSource.makeTimerSource(queue: rekeyTimerQueue)
+            let leeway = DispatchTimeInterval.milliseconds(Int(min(15.0, rekeyCheckInterval * 0.25) * 1000))
+            timer.schedule(deadline: .now() + rekeyCheckInterval, repeating: rekeyCheckInterval, leeway: leeway)
+            timer.setEventHandler { [weak self] in
+                self?.checkSessionsForRekey()
+            }
+            rekeyTimer = timer
+            timer.resume()
         }
-        timer.tolerance = min(15.0, rekeyCheckInterval * 0.25)
-        rekeyTimer = timer
     }
     
     private func stopRekeyTimer() {
-        rekeyTimer?.invalidate()
-        rekeyTimer = nil
+        serviceQueue.sync(flags: .barrier) {
+            rekeyTimer?.cancel()
+            rekeyTimer = nil
+        }
     }
     
     private func checkSessionsForRekey() {
@@ -964,6 +916,22 @@ final class NoiseEncryptionService {
 
     func _test_fireSuppressedInitiationRecovery(for peerID: PeerID) {
         sessionManager._test_fireSuppressedInitiationRecovery(for: peerID)
+    }
+
+    func _test_fireOrdinaryInitiatorTimeout(for peerID: PeerID) -> Bool {
+        sessionManager._test_fireOrdinaryInitiatorTimeout(for: peerID)
+    }
+
+    func _test_fireOrdinaryResponderTimeout(for peerID: PeerID) -> Bool {
+        sessionManager._test_fireOrdinaryResponderTimeout(for: peerID)
+    }
+
+    func _test_ordinaryResponderDeadline(for peerID: PeerID) -> DispatchTime? {
+        sessionManager._test_ordinaryResponderDeadline(for: peerID)
+    }
+
+    func _test_hasPendingHandshakeRecovery(for peerID: PeerID) -> Bool {
+        sessionManager._test_hasPendingHandshakeRecovery(for: peerID)
     }
     #endif
     

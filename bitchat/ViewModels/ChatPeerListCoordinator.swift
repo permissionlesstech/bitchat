@@ -67,7 +67,8 @@ extension ChatViewModel: ChatPeerListContext {
     }
 }
 
-final class ChatPeerListCoordinator: @unchecked Sendable {
+@MainActor
+final class ChatPeerListCoordinator {
     private unowned let context: any ChatPeerListContext
     private var recentlySeenPeers: Set<PeerID> = []
     // The "bitchatters nearby" notification only fires on the transition from
@@ -94,13 +95,12 @@ final class ChatPeerListCoordinator: @unchecked Sendable {
         networkEmptyTimer?.invalidate()
     }
 
-    func didUpdatePeerList(_ peers: [PeerID]) {
+    nonisolated func didUpdatePeerList(_ peers: [PeerID]) {
         Task { @MainActor [weak self] in
             self?.didUpdatePeerListSynchronously(peers)
         }
     }
 
-    @MainActor
     func didUpdatePeerListSynchronously(_ peers: [PeerID]) {
         handlePeerListUpdate(peers)
     }

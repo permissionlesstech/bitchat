@@ -83,6 +83,10 @@ TestResult.xcresult/
 build.log
 *.log
 
-# Local configs
+# Local configs & secrets
 Local.xcconfig
+*.p8
 *.profraw
+push-gateway/.env
+push-gateway/data/
+push-gateway/.build/

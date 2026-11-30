@@ -11,7 +11,7 @@ import BitFoundation
 struct MediaMessageView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
     let message: BitchatMessage
     let media: BitchatMessage.Media
     /// Value snapshot of the message's mutable delivery status, captured at
@@ -35,58 +35,47 @@ struct MediaMessageView: View {
         let isFromMe = conversationUIModel.isMediaMessageFromCurrentUser(message)
         let state = mediaSendState(for: deliveryStatus, isFromMe: isFromMe)
         let cancelAction: (() -> Void)? = state.canCancel ? { conversationUIModel.cancelMediaSend(messageID: message.id) } : nil
-        let showsDeliveryStatus = message.isPrivate
-            && conversationUIModel.isSentByCurrentUser(message)
-            && deliveryStatus != .notSentYet
+        let showsDeliveryStatus = conversationUIModel.showsDeliveryStatus(for: message, status: deliveryStatus)
 
-        // Baseline alignment (via the header text inside the VStack) keeps the
-        // lock on the header line; a fixed top padding left its solid body
-        // hanging below the line's visual center.
-        HStack(alignment: .firstTextBaseline, spacing: 0) {
-            MessageLeadingBadges(
-                isPrivate: message.isPrivate,
-                showsVerifiedSeal: conversationUIModel.showsVerifiedSeal(for: message)
-            )
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .center, spacing: 4) {
-                    Text(conversationUIModel.formatMessageHeader(message, colorScheme: colorScheme, theme: theme))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if showsDeliveryStatus {
-                        MessageDeliveryStatusButton(status: deliveryStatus, showDetail: $showDeliveryDetail)
-                    }
-                }
-
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .center, spacing: 4) {
+                Text(conversationUIModel.formatMessageHeader(message, colorScheme: colorScheme, theme: theme))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if showsDeliveryStatus {
-                    MessageDeliveryDetailCaption(status: deliveryStatus, showDetail: showDeliveryDetail)
+                    MessageDeliveryStatusButton(status: deliveryStatus, showDetail: $showDeliveryDetail)
                 }
+            }
 
-                Group {
-                    switch media {
-                    case .voice(let url):
-                        VoiceNoteView(
-                            url: url,
-                            isSending: state.isSending,
-                            sendProgress: state.progress,
-                            isLive: conversationUIModel.isLiveVoiceMessage(message),
-                            onCancel: cancelAction
-                        )
-                    case .image(let url):
-                        BlockRevealImageView(
-                            url: url,
-                            revealProgress: state.progress,
-                            isSending: state.isSending,
-                            onCancel: cancelAction,
-                            initiallyBlurred: !isFromMe,
-                            onOpen: {
-                                if !state.isSending {
-                                    imagePreviewURL = url
-                                }
-                            },
-                            onDelete: !isFromMe ? { conversationUIModel.deleteMediaMessage(messageID: message.id) } : nil
-                        )
-                        .frame(maxWidth: 280)
-                    }
+            if showsDeliveryStatus {
+                MessageDeliveryDetailCaption(status: deliveryStatus, showDetail: showDeliveryDetail)
+            }
+
+            Group {
+                switch media {
+                case .voice(let url):
+                    VoiceNoteView(
+                        url: url,
+                        isSending: state.isSending,
+                        sendProgress: state.progress,
+                        isLive: conversationUIModel.isLiveVoiceMessage(message),
+                        onCancel: cancelAction
+                    )
+                case .image(let url):
+                    BlockRevealImageView(
+                        url: url,
+                        revealProgress: state.progress,
+                        isSending: state.isSending,
+                        onCancel: cancelAction,
+                        initiallyBlurred: !isFromMe,
+                        onOpen: {
+                            if !state.isSending {
+                                imagePreviewURL = url
+                            }
+                        },
+                        onDelete: !isFromMe ? { conversationUIModel.deleteMediaMessage(messageID: message.id) } : nil
+                    )
+                    .frame(maxWidth: 280)
                 }
             }
         }
@@ -97,7 +86,7 @@ struct MediaMessageView: View {
         // under a message storm many rows change status within one frame,
         // and an unconditional state write per change trips SwiftUI's
         // "tried to update multiple times per frame" re-entrancy warning.
-        .onChange(of: deliveryStatus) { _ in
+        .onChange(of: deliveryStatus) {
             if showDeliveryDetail {
                 showDeliveryDetail = false
             }

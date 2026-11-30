@@ -41,6 +41,7 @@ private func writeSourcePNG(size: CGSize, to directory: URL) throws -> URL {
     return url
 }
 
+@Suite(.serialized)
 struct ImageUtilsTests {
     @Test
     func processImage_rejectsOversizedSourceFile() throws {
@@ -129,13 +130,180 @@ struct ImageUtilsTests {
             try? FileManager.default.removeItem(at: dir)
         }
 
+        let cache = ImageDownsampler.DownsampledCache()
         let sourceURL = try writeSourcePNG(size: CGSize(width: 128, height: 128), to: sourceDir)
         let fileURL = try ImageUtils.processImage(at: sourceURL, maxDimension: 128, outputDirectory: dir)
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
-        let decoded = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
-        let cached = try #require(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64))
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        let decoded = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        let cached = try #require(cache.cachedImage(for: fileURL, maxPixelSize: 64))
         #expect(decoded === cached)
 
+        cache.reset()
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+
+        // Exercise the static facade monotonically without positive cache-hit assertions
+        // that could race against parallel panic-wipe suites.
+        _ = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        ImageDownsampler.resetForPanic()
+        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+    }
+
+    @Test
+    func imageDownsampler_purgeRemovesAllSizesForURLWhilePreservingOtherURLs() throws {
+        let dir = makeTemporaryDirectoryURL("image-purge-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cache = ImageDownsampler.DownsampledCache()
+        let firstURL = try writeSourcePNG(size: CGSize(width: 256, height: 256), to: dir)
+        let secondURL = try writeSourcePNG(size: CGSize(width: 256, height: 256), to: dir)
+
+        let firstSmall = try #require(cache.loadDownsampledImage(from: firstURL, maxPixelSize: 64))
+        let firstLarge = try #require(cache.loadDownsampledImage(from: firstURL, maxPixelSize: 256))
+        let secondSmall = try #require(cache.loadDownsampledImage(from: secondURL, maxPixelSize: 64))
+
+        #expect(cache.cachedImage(for: firstURL, maxPixelSize: 64) === firstSmall)
+        #expect(cache.cachedImage(for: firstURL, maxPixelSize: 256) === firstLarge)
+        #expect(cache.cachedImage(for: secondURL, maxPixelSize: 64) === secondSmall)
+
+        let nonStandardFirstURL = dir
+            .appendingPathComponent("nested", isDirectory: true)
+            .appendingPathComponent("..")
+            .appendingPathComponent(firstURL.lastPathComponent)
+        cache.purge(url: nonStandardFirstURL)
+
+        #expect(cache.cachedImage(for: firstURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: firstURL, maxPixelSize: 256) == nil)
+        #expect(cache.cachedImage(for: secondURL, maxPixelSize: 64) === secondSmall)
+
+        _ = try #require(ImageDownsampler.loadDownsampledImage(from: firstURL, maxPixelSize: 64))
+        ImageDownsampler.purge(url: nonStandardFirstURL)
+        #expect(ImageDownsampler.cachedImage(for: firstURL, maxPixelSize: 64) == nil)
+    }
+
+    @Test
+    func imageDownsampler_modifyingFileInvalidatesStaleCacheAndDecodesUpdatedContent() throws {
+        let dir = makeTemporaryDirectoryURL("image-modify-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let cache = ImageDownsampler.DownsampledCache()
+        let fileURL = dir.appendingPathComponent("mutable.png")
+        let initialData = TestImageFixtures.makePNG(width: 120, height: 60)
+        try initialData.write(to: fileURL, options: .atomic)
+        let initialDate = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: initialDate], ofItemAtPath: fileURL.path)
+
+        let firstLarge = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 256))
+        let firstSmall = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        #expect(firstLarge.size.width > firstLarge.size.height)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 256) === firstLarge)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) === firstSmall)
+
+        // Same byte length but newer modification date must also invalidate.
+        let sameSizeDate = Date(timeIntervalSince1970: 1_700_000_010)
+        try FileManager.default.setAttributes([.modificationDate: sameSizeDate], ofItemAtPath: fileURL.path)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 256) == nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+
+        // Re-warm then overwrite with different dimensions.
+        _ = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 256))
+        _ = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        let updatedData = TestImageFixtures.makePNG(width: 60, height: 120)
+        try updatedData.write(to: fileURL, options: .atomic)
+        let updatedDate = Date(timeIntervalSince1970: 1_700_000_020)
+        try FileManager.default.setAttributes([.modificationDate: updatedDate], ofItemAtPath: fileURL.path)
+
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 256) == nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+
+        let reloaded = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 256))
+        #expect(reloaded.size.height > reloaded.size.width)
+        #expect(reloaded !== firstLarge)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 256) === reloaded)
+    }
+
+    @Test
+    func imageDownsampler_deletingFileInvalidatesCachedAndLoadedImage() throws {
+        let dir = makeTemporaryDirectoryURL("image-delete-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cache = ImageDownsampler.DownsampledCache()
+        let fileURL = try writeSourcePNG(size: CGSize(width: 128, height: 128), to: dir)
+        let small = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        let large = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 256))
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) === small)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 256) === large)
+
+        try FileManager.default.removeItem(at: fileURL)
+
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 256) == nil)
+        #expect(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64) == nil)
+    }
+
+    @Test
+    func imageDownsampler_evictionCleansUpTrackedKeysWithoutOrphans() throws {
+        let dir = makeTemporaryDirectoryURL("image-evict-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageDownsampler.DownsampledCache(countLimit: 2, totalCostLimit: 32 * 1024 * 1024)
+
+        let urls = try (0..<4).map { _ in
+            try writeSourcePNG(size: CGSize(width: 64, height: 64), to: dir)
+        }
+        for url in urls {
+            _ = try #require(cache.loadDownsampledImage(from: url, maxPixelSize: 64))
+        }
+
+        #expect(cache._test_trackedPathCount <= 2)
+        #expect(cache._test_trackedKeyCount <= 2)
+
+        for url in urls {
+            cache.purge(url: url)
+        }
+        #expect(cache._test_trackedPathCount == 0)
+        #expect(cache._test_trackedKeyCount == 0)
+    }
+
+    @Test
+    func imageDownsampler_concurrentLoadRacingResetForPanicLeavesZeroPreWipeEntries() throws {
+        let dir = makeTemporaryDirectoryURL("image-panic-race-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = try writeSourcePNG(size: CGSize(width: 128, height: 128), to: dir)
+
+        // Deterministic pre-wipe decode vs reset race: decode captures pre-wipe
+        // generation, panic reset advances generation before store completes.
+        let isolatedCache = ImageDownsampler.DownsampledCache()
+        let decodeReachedStoreGate = DispatchSemaphore(value: 0)
+        let allowStoreAfterPanic = DispatchSemaphore(value: 0)
+        let decodeFinished = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = isolatedCache.loadDownsampledImage(from: fileURL, maxPixelSize: 64) {
+                decodeReachedStoreGate.signal()
+                allowStoreAfterPanic.wait()
+            }
+            decodeFinished.signal()
+        }
+
+        #expect(decodeReachedStoreGate.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+        isolatedCache.reset()
+        allowStoreAfterPanic.signal()
+        #expect(decodeFinished.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+
+        #expect(isolatedCache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        #expect(isolatedCache._test_trackedKeyCount == 0)
+
+        // Concurrent contention on the shared ImageDownsampler static cache.
+        let group = DispatchGroup()
+        for _ in 0..<8 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                _ = ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64)
+            }
+        }
+        ImageDownsampler.resetForPanic()
+        #expect(group.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
         ImageDownsampler.resetForPanic()
         #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
     }
@@ -175,5 +343,69 @@ struct ImageUtilsTests {
         #expect(throws: ImageUtilsError.self) {
             try ImageUtils.processImage(at: bombURL)
         }
+    }
+
+    @Test
+    func validateImageSource_acceptsValidImageAndRejectsInvalidOrEmptyFiles() throws {
+        let dir = makeTemporaryDirectoryURL("image-validate-source-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let validURL = try writeSourcePNG(size: CGSize(width: 32, height: 32), to: dir)
+        try ImageUtils.validateImageSource(at: validURL)
+
+        let emptyURL = dir.appendingPathComponent("empty.png")
+        try Data().write(to: emptyURL, options: .atomic)
+        #expect(throws: ImageUtilsError.invalidImage) {
+            try ImageUtils.validateImageSource(at: emptyURL)
+        }
+
+        let invalidURL = dir.appendingPathComponent("invalid.jpg")
+        try Data("not-an-image".utf8).write(to: invalidURL, options: .atomic)
+        #expect(throws: ImageUtilsError.invalidImage) {
+            try ImageUtils.validateImageSource(at: invalidURL)
+        }
+    }
+
+    @Test
+    func validateDimensions_enforcesDefaultAndCustomBounds() throws {
+        let validData = TestImageFixtures.makePNG(width: 64, height: 32)
+        let validSource = try #require(CGImageSourceCreateWithData(validData as CFData, nil))
+        #expect(ImageUtils.validateDimensions(of: validSource) == nil)
+        #expect(ImageUtils.validateDimensions(of: validSource, maxDimensionPixels: 32) != nil)
+
+        let largeData = TestImageFixtures.makePNG(width: 4_200, height: 64)
+        let largeSource = try #require(CGImageSourceCreateWithData(largeData as CFData, nil))
+        #expect(ImageUtils.validateDimensions(of: largeSource) != nil)
+        #expect(ImageUtils.validateDimensions(
+            of: largeSource,
+            maxDimensionPixels: ImageUtils.maxSourceDimensionPixels,
+            maxTotalPixels: ImageUtils.maxSourceTotalPixels
+        ) == nil)
+
+        let bombData = TestImageFixtures.makePNGBomb(width: 20_000, height: 20_000)
+        let bombSource = try #require(CGImageSourceCreateWithData(bombData as CFData, nil))
+        #expect(ImageUtils.validateDimensions(
+            of: bombSource,
+            maxDimensionPixels: ImageUtils.maxSourceDimensionPixels,
+            maxTotalPixels: ImageUtils.maxSourceTotalPixels
+        ) != nil)
+    }
+
+    @Test
+    func processImage_usesTimestampedFilenameFormatWithoutLockContention() throws {
+        let sourceDir = makeTemporaryDirectoryURL("image-ts-src-\(UUID().uuidString)")
+        let outputDir = makeTemporaryDirectoryURL("image-ts-out-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: sourceDir)
+            try? FileManager.default.removeItem(at: outputDir)
+        }
+
+        let sourceURL = try writeSourcePNG(size: CGSize(width: 64, height: 64), to: sourceDir)
+        let outputURL = try ImageUtils.processImage(at: sourceURL, maxDimension: 64, outputDirectory: outputDir)
+
+        let pattern = #"^img_\d{8}_\d{6}_[0-9A-Fa-f-]+\.jpg$"#
+        let matches = outputURL.lastPathComponent.range(of: pattern, options: .regularExpression) != nil
+        #expect(matches)
     }
 }

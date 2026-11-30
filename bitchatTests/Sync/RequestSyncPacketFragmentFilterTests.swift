@@ -73,4 +73,14 @@ struct RequestSyncPacketFragmentFilterTests {
         let decoded = try #require(RequestSyncPacket.decode(from: payload))
         #expect(decoded.fragmentIdFilter == nil)
     }
+
+    @Test func decoderIgnoresATrailingByte() throws {
+        let packet = RequestSyncPacket(p: 7, m: 128, data: Data([0x01]))
+        // A lone byte after the last TLV is shorter than a TLV header; this
+        // decoder stops there instead of failing.
+        let decoded = try #require(RequestSyncPacket.decode(from: packet.encode() + Data([0x7F])))
+        #expect(decoded.p == 7)
+        #expect(decoded.m == 128)
+        #expect(decoded.data == Data([0x01]))
+    }
 }

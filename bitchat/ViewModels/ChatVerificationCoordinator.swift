@@ -61,12 +61,24 @@ protocol ChatVerificationContext: AnyObject {
     /// session and still pending an ack. Both ephemeral and stable aliases
     /// are supplied because either can own the outbox entry.
     func retrySecurePrivateMessagesAfterAuthentication(for peerIDAliases: [PeerID])
+    /// Re-runs the read-receipt scan if the user is actively viewing one of
+    /// the newly authenticated peer's conversation aliases (recovering any
+    /// receipts evicted from the pre-handshake queue).
+    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID])
     func sendVerifyChallenge(to peerID: PeerID, noiseKeyHex: String, nonceA: Data)
     func sendVerifyResponse(to peerID: PeerID, noiseKeyHex: String, nonceA: Data)
 
     // MARK: Notifications (shared with `ChatNostrContext`)
     /// Posts a generic local user notification.
     func postLocalNotification(title: String, body: String, identifier: String)
+    /// Posts a peer-routable verification notification.
+    func postLocalNotification(title: String, body: String, identifier: String, peerID: PeerID?)
+}
+
+extension ChatVerificationContext {
+    func postLocalNotification(title: String, body: String, identifier: String, peerID: PeerID?) {
+        postLocalNotification(title: title, body: body, identifier: identifier)
+    }
 }
 
 extension ChatViewModel: ChatVerificationContext {
@@ -127,6 +139,9 @@ extension ChatViewModel: ChatVerificationContext {
         messageRouter.retrySecurePrivateMessagesAfterAuthentication(for: peerIDAliases)
     }
 
+    // `retryPendingReadReceiptsIfViewing(peerIDAliases:)` is shared with
+    // `ChatTransportEventContext` and implemented in `ChatTransportEventCoordinator.swift`.
+
     /// QR verification rides the mesh's Noise sessions only.
     private var verifyTransport: MeshVerifying? { meshService as? MeshVerifying }
 
@@ -140,6 +155,15 @@ extension ChatViewModel: ChatVerificationContext {
 
     func postLocalNotification(title: String, body: String, identifier: String) {
         NotificationService.shared.sendVerificationNotification(title: title, body: body, identifier: identifier)
+    }
+
+    func postLocalNotification(title: String, body: String, identifier: String, peerID: PeerID?) {
+        NotificationService.shared.sendVerificationNotification(
+            title: title,
+            body: body,
+            identifier: identifier,
+            peerID: peerID
+        )
     }
 }
 
@@ -261,6 +285,7 @@ final class ChatVerificationCoordinator {
                         peerIDAliases.append(stablePeerID)
                     }
                     self.context.retrySecurePrivateMessagesAfterAuthentication(for: peerIDAliases)
+                    self.context.retryPendingReadReceiptsIfViewing(peerIDAliases: peerIDAliases)
 
                     if var pending = self.pendingQRVerifications[peerID], pending.sent == false {
                         self.context.sendVerifyChallenge(
@@ -337,7 +362,11 @@ final class ChatVerificationCoordinator {
                 maybeSendMutualVerificationNotification(
                     fingerprint: fingerprint,
                     peerID: peerID,
-                    title: "Mutual verification",
+                    title: String(
+                        localized: "notification.verification.mutual.title",
+                        defaultValue: "Mutual verification",
+                        comment: "Notification title when both peers have verified each other"
+                    ),
                     bodyName: context.unifiedPeer(for: peerID)?.nickname
                         ?? context.resolveNickname(for: peerID),
                     notificationPrefix: "verify-mutual"
@@ -379,9 +408,22 @@ final class ChatVerificationCoordinator {
         let peerName = context.unifiedPeer(for: peerID)?.nickname
             ?? context.resolveNickname(for: peerID)
         context.postLocalNotification(
-            title: "Verified",
-            body: "You verified \(peerName)",
-            identifier: "verify-success-\(peerID)-\(UUID().uuidString)"
+            title: String(
+                localized: "notification.verification.verified.title",
+                defaultValue: "Verified",
+                comment: "Notification title when you verify a peer"
+            ),
+            body: String(
+                format: String(
+                    localized: "notification.verification.verified.body",
+                    defaultValue: "You verified %@",
+                    comment: "Notification body when you verify a peer; placeholder is the peer nickname"
+                ),
+                locale: .current,
+                peerName
+            ),
+            identifier: "verify-success-\(peerID)-\(UUID().uuidString)",
+            peerID: peerID
         )
 
         if let challengeTime = lastInboundVerifyChallengeAt[fingerprint],
@@ -389,7 +431,11 @@ final class ChatVerificationCoordinator {
             maybeSendMutualVerificationNotification(
                 fingerprint: fingerprint,
                 peerID: peerID,
-                title: "Mutual verification",
+                title: String(
+                    localized: "notification.verification.mutual.title",
+                    defaultValue: "Mutual verification",
+                    comment: "Notification title when both peers have verified each other"
+                ),
                 bodyName: peerName,
                 notificationPrefix: "verify-mutual"
             )
@@ -416,8 +462,17 @@ private extension ChatVerificationCoordinator {
         lastMutualToastAt[fingerprint] = now
         context.postLocalNotification(
             title: title,
-            body: "You and \(bodyName) verified each other",
-            identifier: "\(notificationPrefix)-\(peerID)-\(UUID().uuidString)"
+            body: String(
+                format: String(
+                    localized: "notification.verification.mutual.body",
+                    defaultValue: "You and %@ verified each other",
+                    comment: "Notification body when both peers verified each other; placeholder is the peer nickname"
+                ),
+                locale: .current,
+                bodyName
+            ),
+            identifier: "\(notificationPrefix)-\(peerID)-\(UUID().uuidString)",
+            peerID: peerID
         )
     }
 }

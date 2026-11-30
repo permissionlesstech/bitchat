@@ -61,7 +61,6 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
 
     // Private chat session lifecycle
     private(set) var consolidatedPeers: [PeerID] = []
-    private(set) var syncedReadReceiptPeers: [PeerID] = []
     private(set) var begunChatSessions: [PeerID] = []
     private(set) var markedReadPeers: [PeerID] = []
 
@@ -69,10 +68,6 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     func consolidatePrivateMessages(for peerID: PeerID) -> Bool {
         consolidatedPeers.append(peerID)
         return false
-    }
-
-    func syncReadReceiptsForSentMessages(for peerID: PeerID) {
-        syncedReadReceiptPeers.append(peerID)
     }
 
     func beginPrivateChatSession(with peerID: PeerID) {
@@ -88,7 +83,7 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     var fingerprintsByPeerID: [PeerID: String] = [:]
     var peerIDsByNickname: [String: PeerID] = [:]
     var ephemeralPeerIDsByNoiseKey: [Data: PeerID] = [:]
-    var knownNoiseKeysByShortPeerID: [PeerID: Data] = [:]
+    var knownNoiseKeyResolutionsByShortPeerID: [PeerID: ShortPeerNoiseKeyResolution] = [:]
     private(set) var toggledFavoritePeers: [PeerID] = []
     private(set) var favoriteEventLog: [String] = []
 
@@ -102,7 +97,9 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     func unifiedFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
     func unifiedPeerID(forNickname nickname: String) -> PeerID? { peerIDsByNickname[nickname] }
     func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID? { ephemeralPeerIDsByNoiseKey[noiseKey] }
-    func knownNoiseKey(forShortPeerID peerID: PeerID) -> Data? { knownNoiseKeysByShortPeerID[peerID] }
+    func resolveKnownNoiseKey(forShortPeerID peerID: PeerID) -> ShortPeerNoiseKeyResolution {
+        knownNoiseKeyResolutionsByShortPeerID[peerID] ?? .notFound
+    }
 
     // Mesh & Noise sessions
     var nicknamesByPeerID: [PeerID: String] = [:]
@@ -275,7 +272,6 @@ struct ChatPeerIdentityCoordinatorContextTests {
         #expect(context.consolidatedPeers == [peerID])
         // No Noise session yet -> handshake triggered.
         #expect(context.triggeredHandshakes == [peerID])
-        #expect(context.syncedReadReceiptPeers == [peerID])
         #expect(context.storedFingerprints.map(\.fingerprint) == ["fp-alice"])
         #expect(context.selectedPrivateChatFingerprint == "fp-alice")
         #expect(context.begunChatSessions == [peerID])
@@ -328,6 +324,37 @@ struct ChatPeerIdentityCoordinatorContextTests {
         #expect(context.selectedPrivateChatPeer == newPeerID)
         // Unread moved to the new peer, then cleared for the now-open chat.
         #expect(context.unreadPrivateMessages.isEmpty)
+        #expect(context.markedReadPeers == [newPeerID])
+    }
+
+    @Test @MainActor
+    func startPrivateChat_offlineNoiseKeyPeerRetainsFingerprintAndMigratesOnBLEConnect() async {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let noiseKey = Data((1...32).map(UInt8.init))
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let bleShortPeerID = stablePeerID.toShort()
+        let expectedFingerprint = noiseKey.sha256Fingerprint()
+
+        context.privateChats[stablePeerID] = [
+            makePrivateMessage(id: "offline-1", timestamp: Date(timeIntervalSince1970: 10))
+        ]
+
+        // Opening an offline 64-hex non-favorite chat retains its fingerprint
+        // even though no live BLE/favorite mapping exists yet.
+        coordinator.startPrivateChat(with: stablePeerID)
+        #expect(context.selectedPrivateChatFingerprint == expectedFingerprint)
+        context.selectedPrivateChatPeer = stablePeerID
+
+        // Peer reconnects on BLE with the matching fingerprint.
+        context.connectedPeers = [bleShortPeerID]
+        context.fingerprintsByPeerID[bleShortPeerID] = expectedFingerprint
+        coordinator.updatePrivateChatPeerIfNeeded()
+
+        #expect(context.selectedPrivateChatPeer == bleShortPeerID)
+        #expect(context.privateChats[stablePeerID] == nil)
+        #expect(context.privateChats[bleShortPeerID]?.map(\.id) == ["offline-1"])
+        #expect(context.markedReadPeers.last == bleShortPeerID)
     }
 
     @Test @MainActor
@@ -499,14 +526,14 @@ struct ChatPeerIdentityCoordinatorContextTests {
         )
         #expect(coordinator.isFavorite(peerID: peerID) == true)
         let removed = coordinator.toggleFavorite(peerID: peerID)
-        #expect(removed == true)
+        #expect(removed == .toggled)
         #expect(context.removedFavorites == [noiseKey])
         #expect(context.nostrFavoriteNotifications.map(\.isFavorite) == [true, false])
         #expect(context.favoriteEventLog.suffix(2) == ["notify:false", "remove"])
     }
 
     @Test @MainActor
-    func toggleFavorite_offlineShortPeerID_resolvesFavoriteAndKnownNoiseKey() async {
+    func toggleFavorite_offlineShortPeerID_resolvesFavoriteKnownKeyAndSurfacesAmbiguity() async {
         let context = MockChatPeerIdentityContext()
         let coordinator = ChatPeerIdentityCoordinator(context: context)
         let noiseKey = Data(repeating: 0xCD, count: 32)
@@ -518,23 +545,28 @@ struct ChatPeerIdentityCoordinatorContextTests {
         context.favoriteRelationshipsByPeerID[shortPeerID] = rel
 
         #expect(coordinator.isFavorite(peerID: shortPeerID) == true)
-        #expect(coordinator.toggleFavorite(peerID: shortPeerID) == true)
+        #expect(coordinator.toggleFavorite(peerID: shortPeerID) == .toggled)
         #expect(context.removedFavorites == [noiseKey])
         #expect(context.favoriteEventLog == ["notify:false", "remove"])
 
         // Offline passerby not in favorites or unifiedPeerService, resolved via persisted crypto identity.
         let strangerKey = Data(repeating: 0xEF, count: 32)
         let strangerShortID = PeerID(publicKey: strangerKey)
-        context.knownNoiseKeysByShortPeerID[strangerShortID] = strangerKey
+        context.knownNoiseKeyResolutionsByShortPeerID[strangerShortID] = .resolved(strangerKey)
         context.nicknamesByPeerID[strangerShortID] = "carol"
 
         #expect(coordinator.isFavorite(peerID: strangerShortID) == false)
-        #expect(coordinator.toggleFavorite(peerID: strangerShortID) == true)
+        #expect(coordinator.toggleFavorite(peerID: strangerShortID) == .toggled)
         #expect(context.addedFavorites.last?.noiseKey == strangerKey)
         #expect(context.addedFavorites.last?.nickname == "carol")
 
-        // Completely unknown short ID returns false cleanly.
-        #expect(coordinator.toggleFavorite(peerID: PeerID(str: "0123456789abcdef")) == false)
+        // Prefix collision surfaces explicit ambiguity instead of pretending not found.
+        let ambiguousID = PeerID(str: "deadbeefdeadbeef")
+        context.knownNoiseKeyResolutionsByShortPeerID[ambiguousID] = .ambiguous
+        #expect(coordinator.toggleFavorite(peerID: ambiguousID) == .ambiguous)
+
+        // Completely unknown short ID returns .notFound cleanly.
+        #expect(coordinator.toggleFavorite(peerID: PeerID(str: "0123456789abcdef")) == .notFound)
     }
 
 }

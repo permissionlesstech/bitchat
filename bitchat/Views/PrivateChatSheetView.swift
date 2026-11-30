@@ -1,0 +1,548 @@
+import BitFoundation
+import SwiftUI
+
+struct ContentPrivateChatSheetView: View {
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(PrivateInboxModel.self) private var privateInboxModel
+    @Environment(PeerListModel.self) private var peerListModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
+    private let pttPreferences = PTTPreferences.shared
+
+    @Binding var showSidebar: Bool
+    let draftModel: ComposerDraftModel
+    @Binding var selectedMessageSender: String?
+    @Binding var selectedMessageSenderID: PeerID?
+    @Binding var imagePreviewURL: URL?
+    @Binding var windowCountPrivate: [PeerID: Int]
+    @Binding var isAtBottomPrivate: Bool
+    var isTextFieldFocused: FocusState<Bool>.Binding
+    var voiceRecordingVM: VoiceRecordingViewModel
+    @Binding var showWalkieTalkieSheet: Bool
+    @ThemedPalette private var palette
+    @State private var showGroupInfoSheet = false
+    @State private var showCrewRadarSheet = false
+    @State private var isSearchPresented = false
+    @State private var searchQuery = ""
+    @State private var privateSearchMatches: [String] = []
+    @State private var searchMatchIndex: Int? = nil
+    @State private var searchJumpNonce = 0
+    @State private var searchTask: Task<Void, Never>?
+
+    let headerHeight: CGFloat
+    let onSendMessage: () -> Void
+    @Binding var mediaPickerMode: MediaPickerMode?
+
+    private var activePrivateSearchMessageID: String? {
+        guard isSearchPresented,
+              let idx = searchMatchIndex,
+              privateSearchMatches.indices.contains(idx) else { return nil }
+        return privateSearchMatches[idx]
+    }
+
+    private func schedulePrivateSearch(for query: String, jumpToLatest: Bool = true) {
+        searchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSearchPresented, !trimmed.isEmpty, let peer = privateConversationModel.selectedPeerID else {
+            privateSearchMatches = []
+            searchMatchIndex = nil
+            return
+        }
+        let previousActiveID = activePrivateSearchMessageID
+        searchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled, isSearchPresented else { return }
+            let latest = MessageInteractionCodec.matchingMessageIDs(
+                in: privateInboxModel.messages(for: peer),
+                query: query
+            )
+            privateSearchMatches = latest
+            if latest.isEmpty {
+                searchMatchIndex = nil
+            } else if jumpToLatest {
+                searchMatchIndex = latest.count - 1
+                searchJumpNonce &+= 1
+            } else if let previousActiveID, let keptIndex = latest.firstIndex(of: previousActiveID) {
+                searchMatchIndex = keptIndex
+            } else {
+                searchMatchIndex = min(searchMatchIndex ?? (latest.count - 1), latest.count - 1)
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let headerState = privateConversationModel.selectedHeaderState {
+                AppTopBar(style: .sheet) {
+                    HStack(spacing: 6) {
+                        Button(action: {
+                            withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                                privateConversationModel.endConversation()
+                            }
+                        }) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: ChromeMetrics.backChevronSize, weight: .semibold))
+                                .foregroundColor(palette.primary)
+                                .frame(width: 28, height: ChromeMetrics.iconTapSize)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(
+                            String(localized: "content.accessibility.back_to_main_chat", comment: "Accessibility label for returning to main chat")
+                        )
+
+                        ContentPrivateHeaderInfoButton(
+                            headerState: headerState,
+                            headerHeight: headerHeight,
+                            onShowGroupInfo: { showGroupInfoSheet = true }
+                        )
+                    }
+                } trailing: {
+                    if headerState.isGroupConversation {
+                        TopBarIconButton(
+                            systemImage: "location.north.line.fill",
+                            accessibilityLabel: String(localized: "crew.radar.title", defaultValue: "Crew Radar", comment: "Title of the Offline Crew Mode radar sheet"),
+                            color: palette.accent,
+                            action: {
+                                isTextFieldFocused.wrappedValue = false
+                                showCrewRadarSheet = true
+                            }
+                        )
+                    }
+
+                    if !headerState.conversationPeerID.isGeoDM {
+                        let someoneSpeaking = conversationUIModel.activeTalkerInCurrentContext(
+                            selectedPeerID: headerState.conversationPeerID
+                        ) != nil
+                        TopBarIconButton(
+                            systemImage: "radio",
+                            accessibilityLabel: String(localized: "walkie.accessibility.open", defaultValue: "Open walkie-talkie", comment: "Accessibility label for the header walkie-talkie button"),
+                            color: someoneSpeaking ? Color.red : (pttPreferences.liveVoiceEnabled ? palette.accent : palette.secondary),
+                            action: {
+                                isTextFieldFocused.wrappedValue = false
+                                showWalkieTalkieSheet = true
+                            }
+                        )
+                        .modifier(PulsingOpacityModifier(active: someoneSpeaking))
+                    }
+
+                    TopBarIconButton(
+                        systemImage: "magnifyingglass",
+                        accessibilityLabel: String(localized: "chat.search.accessibility", defaultValue: "Search in chat", comment: "Accessibility label for in-chat search toggle button"),
+                        color: isSearchPresented ? palette.accent : palette.secondary,
+                        action: {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isSearchPresented.toggle()
+                                if !isSearchPresented {
+                                    searchTask?.cancel()
+                                    searchQuery = ""
+                                    privateSearchMatches = []
+                                    searchMatchIndex = nil
+                                }
+                            }
+                        }
+                    )
+
+                    let activeTimer = privateConversationModel.disappearingTimer(for: headerState.conversationPeerID)
+                    Menu {
+                        ForEach(DisappearingTimer.allCases) { option in
+                            Button {
+                                privateConversationModel.setDisappearingTimer(
+                                    option,
+                                    for: headerState.conversationPeerID
+                                )
+                            } label: {
+                                HStack {
+                                    Text(option.displayName)
+                                    if activeTimer == option {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: activeTimer.iconName)
+                            .font(.system(size: ChromeMetrics.iconSize, weight: .medium))
+                            .foregroundColor(activeTimer == .off ? palette.secondary : Color.orange)
+                            .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .accessibilityLabel(
+                        String(localized: "chat.timer.label", defaultValue: "Disappearing messages", comment: "Accessibility label for disappearing messages menu")
+                    )
+                }
+            }
+
+            if isSearchPresented {
+                let matches = privateSearchMatches
+                let peerMessages = privateConversationModel.selectedPeerID.map { privateInboxModel.messages(for: $0) } ?? []
+                let timelineToken = "\(privateConversationModel.selectedPeerID?.id ?? "")|\(peerMessages.count)|\(peerMessages.first?.id ?? "")|\(peerMessages.last?.id ?? "")|\(peerMessages.last?.content.utf8.count ?? 0)"
+                ChatSearchBar(
+                    query: $searchQuery,
+                    matchCount: matches.count,
+                    activeMatchIndex: searchMatchIndex,
+                    onPrevious: {
+                        guard !matches.isEmpty else { return }
+                        if let current = searchMatchIndex {
+                            searchMatchIndex = (current - 1 + matches.count) % matches.count
+                        } else {
+                            searchMatchIndex = matches.count - 1
+                        }
+                        searchJumpNonce &+= 1
+                    },
+                    onNext: {
+                        guard !matches.isEmpty else { return }
+                        if let current = searchMatchIndex {
+                            searchMatchIndex = (current + 1) % matches.count
+                        } else {
+                            searchMatchIndex = 0
+                        }
+                        searchJumpNonce &+= 1
+                    },
+                    onClose: {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            searchTask?.cancel()
+                            isSearchPresented = false
+                            searchQuery = ""
+                            privateSearchMatches = []
+                            searchMatchIndex = nil
+                        }
+                    }
+                )
+                .onChange(of: searchQuery) { _, newQuery in
+                    schedulePrivateSearch(for: newQuery, jumpToLatest: true)
+                }
+                .onChange(of: timelineToken) { _, _ in
+                    schedulePrivateSearch(for: searchQuery, jumpToLatest: false)
+                }
+            }
+
+            PrivateMessageListView(
+                privatePeer: privateConversationModel.selectedPeerID,
+                isAtBottom: $isAtBottomPrivate,
+                selectedMessageSender: $selectedMessageSender,
+                selectedMessageSenderID: $selectedMessageSenderID,
+                imagePreviewURL: $imagePreviewURL,
+                windowCountPrivate: $windowCountPrivate,
+                showSidebar: $showSidebar,
+                isTextFieldFocused: isTextFieldFocused,
+                highlightedMessageID: activePrivateSearchMessageID,
+                jumpRequestID: searchJumpNonce
+            )
+            .themedSurface()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Swipe-right-to-leave lives on the message list only. On the
+            // whole sheet it preempted the composer's press-and-hold mic
+            // gesture (a high-priority ancestor drag cancels child gestures
+            // within milliseconds — same starvation as the image-reveal bug).
+            .highPriorityGesture(swipeToLeaveGesture)
+
+            privacyCaption
+
+            ContentComposerView(
+                draftModel: draftModel,
+                isTextFieldFocused: isTextFieldFocused,
+                voiceRecordingVM: voiceRecordingVM,
+                onSendMessage: onSendMessage,
+                mediaPickerMode: $mediaPickerMode
+            )
+        }
+        .themedSheetBackground()
+        .foregroundColor(palette.primary)
+        .sheet(isPresented: $showGroupInfoSheet) {
+            if let peerID = privateConversationModel.selectedPeerID, peerID.isGroup {
+                GroupInfoSheet(groupPeerID: peerID)
+                    .environment(privateConversationModel)
+                    .environment(peerListModel)
+            }
+        }
+        .sheet(isPresented: $showCrewRadarSheet) {
+            if let peerID = privateConversationModel.selectedPeerID,
+               peerID.isGroup,
+               let group = privateConversationModel.group(for: peerID) {
+                CrewRadarSheetView(
+                    group: group,
+                    crewInviteURL: privateConversationModel.crewInviteURL(for: group),
+                    onSendLocationBeacon: { beacon in
+                        privateConversationModel.sendCrewLocationBeacon(beacon, to: peerID)
+                    },
+                    onSendCheckIn: { status, beacon in
+                        privateConversationModel.sendCrewCheckIn(status, location: beacon, to: peerID)
+                    },
+                    onOpenWalkieTalkie: {
+                        showWalkieTalkieSheet = true
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: $showWalkieTalkieSheet) {
+            if let models = appEnvironmentModels.require("ContentPrivateChatSheetView.walkieTalkieSheet") {
+                WalkieTalkieSheetView(
+                    voiceRecordingVM: voiceRecordingVM,
+                    allowsChannelSwitching: false
+                )
+                .installAppEnvironment(models)
+                #if os(iOS)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                #endif
+            }
+        }
+        .onChange(of: privateConversationModel.selectedPeerID) {
+            isSearchPresented = false
+            searchQuery = ""
+            searchMatchIndex = nil
+        }
+    }
+
+    private var swipeToLeaveGesture: some Gesture {
+        DragGesture(minimumDistance: 25, coordinateSpace: .local)
+            .onEnded { value in
+                let horizontal = value.translation.width
+                let vertical = abs(value.translation.height)
+                guard horizontal > 80, vertical < 60 else { return }
+                withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                    privateConversationModel.endConversation()
+                }
+            }
+    }
+
+    /// Persistent one-line indicator above the private composer showing both
+    /// encryption posture and how the next message will move (Bluetooth mesh,
+    /// Nostr relay, hybrid group split, or queued offline for reconnect/courier).
+    private var privacyCaption: some View {
+        let info = transportCaptionInfo
+        return HStack(spacing: 5) {
+            Image(systemName: info.icon)
+                .font(.bitchatSystem(size: 10, weight: .medium))
+                .foregroundColor(info.tint)
+                .offset(y: info.icon == "lock.fill" ? -0.5 : 0)
+            Text(verbatim: info.text)
+                .bitchatFont(size: 11, weight: .medium)
+                .foregroundColor(palette.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .themedSurface()
+        .accessibilityElement(children: .combine)
+    }
+
+    private var transportCaptionInfo: (icon: String, tint: Color, text: String) {
+        guard let header = privateConversationModel.selectedHeaderState else {
+            return (
+                "lock.fill",
+                Color.orange.opacity(0.85),
+                String(localized: "content.private.caption", comment: "Caption above the private chat composer before encryption is established")
+            )
+        }
+
+        if header.isGroupConversation {
+            let mesh = header.groupMeshReachableCount
+            let nostr = header.groupNostrReachableCount
+            let nostrQueued = header.groupNostrQueuedCount
+            if mesh > 0 && nostr > 0 {
+                return (
+                    "lock.fill",
+                    palette.accent,
+                    String(
+                        format: String(localized: "content.private.transport.group_hybrid", defaultValue: "Encrypted · %lld on mesh, %lld via Nostr", comment: "Group transport caption when members span Bluetooth mesh and Nostr"),
+                        locale: .current,
+                        mesh,
+                        nostr
+                    )
+                )
+            } else if mesh > 0 {
+                return (
+                    "antenna.radiowaves.left.and.right",
+                    palette.accentBlue,
+                    String(
+                        format: String(localized: "content.private.transport.group_mesh", defaultValue: "Encrypted · %lld on Bluetooth mesh", comment: "Group transport caption when members are reachable over Bluetooth mesh"),
+                        locale: .current,
+                        mesh
+                    )
+                )
+            } else if nostr > 0 {
+                return (
+                    "globe",
+                    .purple,
+                    String(
+                        format: String(localized: "content.private.transport.group_nostr", defaultValue: "Encrypted · %lld via Nostr relay", comment: "Group transport caption when members are reachable via Nostr"),
+                        locale: .current,
+                        nostr
+                    )
+                )
+            } else if nostrQueued > 0 {
+                return (
+                    "clock.arrow.circlepath",
+                    .purple.opacity(0.85),
+                    String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects")
+                )
+            } else if header.groupOtherMemberCount > 0 {
+                return (
+                    "clock.arrow.circlepath",
+                    Color.orange.opacity(0.9),
+                    String(localized: "content.private.transport.group_offline", defaultValue: "Encrypted · Members offline, sends on reconnect", comment: "Group transport caption when all other members are offline")
+                )
+            }
+            return (
+                "lock.fill",
+                Color.orange.opacity(0.85),
+                String(localized: "content.private.caption_group", comment: "Caption above the group chat composer noting messages are encrypted to group members")
+            )
+        }
+
+        let isGeoDM = header.conversationPeerID.isGeoDM
+        let noiseSecured: Bool = {
+            switch header.encryptionStatus {
+            case .noiseSecured, .noiseVerified: return true
+            default: return false
+            }
+        }()
+
+        switch header.availability {
+        case .bluetoothConnected:
+            let text = noiseSecured
+                ? String(localized: "content.private.transport.ble_encrypted", defaultValue: "Encrypted · Direct Bluetooth", comment: "DM transport caption for secured direct Bluetooth connection")
+                : String(localized: "content.private.transport.ble_securing", defaultValue: "Direct Bluetooth · Securing session", comment: "DM transport caption while Bluetooth Noise handshake is pending")
+            return ("dot.radiowaves.left.and.right", palette.accentBlue, text)
+
+        case .meshReachable:
+            let text = noiseSecured
+                ? String(localized: "content.private.transport.mesh_encrypted", defaultValue: "Encrypted · Relayed on mesh", comment: "DM transport caption for secured multi-hop mesh path")
+                : String(localized: "content.private.transport.mesh_securing", defaultValue: "Mesh relay · Securing session", comment: "DM transport caption while multi-hop mesh Noise handshake is pending")
+            return ("point.3.filled.connected.trianglepath.dotted", palette.accentBlue, text)
+
+        case .nostrAvailable:
+            let text = isGeoDM
+                ? String(localized: "content.private.transport.nostr_geo", defaultValue: "Encrypted · Nostr location DM", comment: "DM transport caption for a geohash Nostr DM")
+                : String(localized: "content.private.transport.nostr_relay", defaultValue: "Encrypted · Nostr relay", comment: "DM transport caption for a Nostr-routed DM")
+            return ("globe", .purple, text)
+
+        case .nostrQueued:
+            return (
+                "clock.arrow.circlepath",
+                .purple.opacity(0.85),
+                String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects")
+            )
+
+        case .offline:
+            return (
+                "clock.arrow.circlepath",
+                Color.orange.opacity(0.9),
+                String(localized: "content.private.transport.offline_queue", defaultValue: "Offline · Messages queue until reconnect or courier", comment: "DM transport caption when peer is currently offline")
+            )
+        }
+    }
+}
+
+private struct ContentPrivateHeaderInfoButton: View {
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @ThemedPalette private var palette
+
+    let headerState: PrivateConversationHeaderState
+    let headerHeight: CGFloat
+    var onShowGroupInfo: () -> Void = {}
+
+    var body: some View {
+        Button(action: {
+            if headerState.isGroupConversation {
+                onShowGroupInfo()
+                return
+            }
+            appChromeModel.showFingerprint(for: headerState.headerPeerID)
+        }) {
+            HStack(spacing: 6) {
+                if headerState.isGroupConversation {
+                    Image(systemName: "person.3.fill")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(palette.primary)
+                        .accessibilityLabel(String(localized: "content.accessibility.group_chat", comment: "Accessibility label for the group chat indicator"))
+                } else {
+                    switch headerState.availability {
+                    case .bluetoothConnected:
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(palette.primary)
+                            .accessibilityLabel(String(localized: "content.accessibility.connected_mesh", comment: "Accessibility label for mesh-connected peer indicator"))
+                    case .meshReachable:
+                        Image(systemName: "point.3.filled.connected.trianglepath.dotted")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(palette.primary)
+                            .accessibilityLabel(String(localized: "content.accessibility.reachable_mesh", comment: "Accessibility label for mesh-reachable peer indicator"))
+                    case .nostrAvailable:
+                        Image(systemName: "globe")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(.purple)
+                            .accessibilityLabel(String(localized: "content.accessibility.available_nostr", comment: "Accessibility label for Nostr-available peer indicator"))
+                    case .nostrQueued:
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(.purple.opacity(0.85))
+                            .accessibilityLabel(String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects"))
+                    case .offline:
+                        Image(systemName: "antenna.radiowaves.left.and.right.slash")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(palette.secondary)
+                            .accessibilityLabel(String(localized: "mesh_peers.state.offline", comment: "State label for a peer that is not currently reachable"))
+                    }
+                }
+
+                Text(headerState.displayName)
+                    .bitchatFont(size: 17, weight: .bold)
+                    .foregroundColor(palette.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if let encryptionStatus = headerState.encryptionStatus,
+                   let icon = encryptionStatus.icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 13, weight: .medium))
+                        .offset(y: icon.hasPrefix("lock") ? -0.5 : 0)
+                        .foregroundColor(
+                            encryptionStatus == .noiseVerified || encryptionStatus == .noiseSecured
+                            ? palette.secondary
+                            : palette.alertRed
+                        )
+                        .accessibilityLabel(
+                            String(
+                                format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
+                                locale: .current,
+                                encryptionStatus.accessibilityDescription
+                            )
+                        )
+                } else if headerState.isGroupConversation {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .offset(y: -0.5)
+                        .foregroundColor(palette.secondary)
+                        .accessibilityLabel(
+                            String(
+                                format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
+                                locale: .current,
+                                EncryptionStatus.noiseSecured.accessibilityDescription
+                            )
+                        )
+                }
+
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            String(
+                format: String(localized: "content.accessibility.private_chat_header", comment: "Accessibility label describing the private chat header"),
+                locale: .current,
+                headerState.displayName
+            )
+        )
+        .accessibilityHint(
+            headerState.isGroupConversation
+            ? ""
+            : String(localized: "content.accessibility.view_fingerprint_hint", comment: "Accessibility hint for viewing encryption fingerprint")
+        )
+        .frame(minHeight: headerHeight)
+    }
+}

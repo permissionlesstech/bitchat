@@ -18,11 +18,11 @@ import UIKit
 #endif
 
 struct WalkieTalkieSheetView: View {
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var peerListModel: PeerListModel
-    @ObservedObject var voiceRecordingVM: VoiceRecordingViewModel
-    @ObservedObject private var pttPreferences = PTTPreferences.shared
+    @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(PeerListModel.self) private var peerListModel
+    var voiceRecordingVM: VoiceRecordingViewModel
+    private let pttPreferences = PTTPreferences.shared
     #if os(iOS)
     @ObservedObject private var systemPTT = SystemPTTChannelManager.shared
     #endif
@@ -201,8 +201,8 @@ struct WalkieTalkieSheetView: View {
 
             bottomControlsRow
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 16)
+        .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+        .padding(.top, ChromeMetrics.sheetHeaderTopPadding)
         .padding(.bottom, 20)
         .themedSheetBackground()
         .foregroundColor(palette.primary)
@@ -357,17 +357,10 @@ struct WalkieTalkieSheetView: View {
 
             Spacer(minLength: 8)
 
-            Button {
+            SheetCloseButton {
                 dismiss()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 24))
-                    .foregroundColor(palette.secondary.opacity(0.75))
-                    .frame(width: 34, height: 34)
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(String(localized: "common.close", defaultValue: "Close", comment: "Close button"))
+            .foregroundColor(palette.primary)
         }
     }
 
@@ -544,23 +537,16 @@ struct WalkieTalkieSheetView: View {
         return isLiveReady ? palette.accent : palette.secondary.opacity(0.85)
     }
 
-    private var padOuterHaloScale: CGFloat {
-        guard voiceRecordingVM.state.isActive else { return 1.0 }
-        // Base active pulse + live microphone loudness boost.
-        return 1.08 + CGFloat(voiceRecordingVM.audioLevel) * 0.28
-    }
-
     private var pttCenterPad: some View {
         let canTalk = conversationUIModel.canSendVoiceInCurrentContext && availability != .unsupported
         return VStack(spacing: 14) {
             ZStack {
-                // Voice-reactive outer halo ring
-                Circle()
-                    .fill(padFillColor.opacity(voiceRecordingVM.state.isActive ? 0.22 : 0.08))
-                    .frame(width: 196, height: 196)
-                    .scaleEffect(padOuterHaloScale)
-                    .animation(.easeOut(duration: 0.08), value: voiceRecordingVM.audioLevel)
-                    .animation(.easeOut(duration: 0.16), value: voiceRecordingVM.state.isActive)
+                // Voice-reactive outer halo ring isolated in its own view so
+                // 60Hz `audioLevel` metering only redraws the halo circle.
+                PTTAudioHaloView(
+                    voiceRecordingVM: voiceRecordingVM,
+                    fillColor: padFillColor
+                )
 
                 // Secondary crisp guide ring
                 Circle()
@@ -879,4 +865,25 @@ struct WalkieTalkieSheetView: View {
         }
     }
     #endif
+}
+
+/// Isolates 60Hz `voiceRecordingVM.audioLevel` observation so live mic metering
+/// only invalidates this 196pt halo instead of the full walkie-talkie sheet.
+private struct PTTAudioHaloView: View {
+    var voiceRecordingVM: VoiceRecordingViewModel
+    let fillColor: Color
+
+    private var outerHaloScale: CGFloat {
+        guard voiceRecordingVM.state.isActive else { return 1.0 }
+        return 1.08 + CGFloat(voiceRecordingVM.audioLevel) * 0.28
+    }
+
+    var body: some View {
+        Circle()
+            .fill(fillColor.opacity(voiceRecordingVM.state.isActive ? 0.22 : 0.08))
+            .frame(width: 196, height: 196)
+            .scaleEffect(outerHaloScale)
+            .animation(.easeOut(duration: 0.08), value: voiceRecordingVM.audioLevel)
+            .animation(.easeOut(duration: 0.16), value: voiceRecordingVM.state.isActive)
+    }
 }

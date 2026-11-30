@@ -19,6 +19,15 @@ enum ChromeMetrics {
     static let iconTapSize: CGFloat = 36
     static let backChevronSize: CGFloat = 15
     static let rowChevronSize: CGFloat = 12
+    #if os(iOS)
+    static let sheetHeaderHorizontalPadding: CGFloat = 20
+    static let sheetHeaderTopPadding: CGFloat = 18
+    static let sheetHeaderBottomPadding: CGFloat = 8
+    #else
+    static let sheetHeaderHorizontalPadding: CGFloat = 18
+    static let sheetHeaderTopPadding: CGFloat = 14
+    static let sheetHeaderBottomPadding: CGFloat = 6
+    #endif
 }
 
 /// Descriptor for one destination in the top-left section dropdown menu.
@@ -133,14 +142,17 @@ struct AppTopBar<Leading: View, Trailing: View>: View {
             .layoutPriority(3)
         }
         .frame(height: barHeight)
-        .padding(.horizontal, 14)
 
         switch style {
         case .floating:
-            bar.themedChromePanel(edge: .top)
+            bar
+                .padding(.horizontal, 14)
+                .themedChromePanel(edge: .top)
         case .sheet:
             bar
-                .padding(.top, 4)
+                .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+                .padding(.top, ChromeMetrics.sheetHeaderTopPadding)
+                .padding(.bottom, ChromeMetrics.sheetHeaderBottomPadding)
                 .themedSurface()
         }
     }
@@ -237,9 +249,9 @@ struct ThemedSheetHeader<Trailing: View>: View {
                 .foregroundColor(palette.primary)
         }
         .frame(minHeight: barHeight)
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
+        .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+        .padding(.top, ChromeMetrics.sheetHeaderTopPadding)
+        .padding(.bottom, ChromeMetrics.sheetHeaderBottomPadding)
         .themedSurface()
     }
 }

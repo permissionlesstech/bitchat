@@ -102,26 +102,16 @@ private extension GeoRelayDirectoryDependencies {
             },
             readData: { try? Data(contentsOf: $0) },
             writeData: { data, url in
-                try data.write(to: url, options: .atomic)
+                GeoRelayDirectory.cacheIOQueue.async {
+                    do {
+                        try data.write(to: url, options: .atomic)
+                    } catch {
+                        SecureLogger.warning("GeoRelayDirectory: background cache write failed: \(error)", category: .nostr)
+                    }
+                }
             },
             cacheURL: {
-                do {
-                    let base = try FileManager.default.url(
-                        for: .applicationSupportDirectory,
-                        in: .userDomainMask,
-                        appropriateFor: nil,
-                        create: true
-                    )
-                    let dir = base.appendingPathComponent("bitchat", isDirectory: true)
-                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    // v2 ignores caches populated from the old direct-upstream
-                    // trust path and subjects every load to strict validation.
-                    let legacyCache = dir.appendingPathComponent("georelays_cache.csv")
-                    try? FileManager.default.removeItem(at: legacyCache)
-                    return dir.appendingPathComponent("georelays_cache_v2.csv")
-                } catch {
-                    return nil
-                }
+                GeoRelayDirectory.resolvedLiveCacheURL
             },
             bundledCSVURLs: {
                 [
@@ -166,10 +156,68 @@ final class GeoRelayDirectory {
         }
     }
 
+    /// Serializes background cache writes with synchronous panic-wipe removal
+    /// so an in-flight write can never recreate the CSV after `resetForPanic()`.
+    nonisolated fileprivate static let cacheIOQueue = DispatchQueue(
+        label: "chat.bitchat.georelay.cache-io",
+        qos: .utility
+    )
+
+    /// Lazily resolves the live cache directory once per process instead of
+    /// calling `FileManager.createDirectory` + legacy removal on `@MainActor`
+    /// every time `cacheURL()` is invoked.
+    fileprivate static let resolvedLiveCacheURL: URL? = {
+        do {
+            let base = try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            )
+            let dir = base.appendingPathComponent("bitchat", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            // v2 ignores caches populated from the old direct-upstream
+            // trust path and subjects every load to strict validation.
+            let legacyCache = dir.appendingPathComponent("georelays_cache.csv")
+            try? FileManager.default.removeItem(at: legacyCache)
+            return dir.appendingPathComponent("georelays_cache_v2.csv")
+        } catch {
+            return nil
+        }
+    }()
+
     struct Entry: Hashable, Sendable {
         let host: String
         let lat: Double
         let lon: Double
+        // Precomputed 3D unit-sphere coordinates so `closestRelays` ranks by
+        // 3-MAC dot product (zero `sin()`/`cos()` calls in the inner loop).
+        let ux: Double
+        let uy: Double
+        let uz: Double
+
+        init(host: String, lat: Double, lon: Double) {
+            let rad = Double.pi / 180.0
+            self.host = host
+            self.lat = lat
+            self.lon = lon
+            let lr = lat * rad
+            let nr = lon * rad
+            let cl = cos(lr)
+            self.ux = cl * cos(nr)
+            self.uy = cl * sin(nr)
+            self.uz = sin(lr)
+        }
+
+        static func == (lhs: Entry, rhs: Entry) -> Bool {
+            lhs.host == rhs.host && lhs.lat == rhs.lat && lhs.lon == rhs.lon
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(host)
+            hasher.combine(lat)
+            hasher.combine(lon)
+        }
     }
 
     private enum DetachedFetchOutcome: Sendable {
@@ -302,22 +350,46 @@ final class GeoRelayDirectory {
 
         let rad = Double.pi / 180.0
         let lat1Rad = lat * rad
+        let lon1Rad = lon * rad
         let cosLat1 = cos(lat1Rad)
+        let qx = cosLat1 * cos(lon1Rad)
+        let qy = cosLat1 * sin(lon1Rad)
+        let qz = sin(lat1Rad)
+        let targetCount = min(count, entries.count)
 
-        // Haversine distance is strictly monotonic in `a`, so ranking by `a`
-        // preserves exact order while avoiding `sqrt` + `atan2` for every relay.
-        return entries
-            .map { entry -> (entry: Entry, score: Double) in
-                let dLat = (entry.lat - lat) * rad * 0.5
-                let dLon = (entry.lon - lon) * rad * 0.5
-                let sinDLat = sin(dLat)
-                let sinDLon = sin(dLon)
-                let score = sinDLat * sinDLat + cosLat1 * cos(entry.lat * rad) * sinDLon * sinDLon
-                return (entry: entry, score: score)
+        // O(N * K) top-K selection using 3D unit-sphere dot product:
+        // `1 - dot(u1, u2)` is strictly monotonic with great-circle distance
+        // and uses 3 multiplies + 2 adds instead of 2 `sin()` calls per relay.
+        // Ties break by host so publishers and subscribers always agree.
+        var top: [(host: String, score: Double)] = []
+        top.reserveCapacity(targetCount + 1)
+
+        for entry in entries {
+            let score = 1.0 - (qx * entry.ux + qy * entry.uy + qz * entry.uz)
+
+            if top.count == targetCount {
+                let worst = top[targetCount - 1]
+                if score > worst.score || (score == worst.score && entry.host >= worst.host) {
+                    continue
+                }
             }
-            .sorted { ($0.score, $0.entry.host) < ($1.score, $1.entry.host) }
-            .prefix(count)
-            .map { "wss://\($0.entry.host)" }
+
+            var insertAt = top.count
+            while insertAt > 0 {
+                let prev = top[insertAt - 1]
+                if score < prev.score || (score == prev.score && entry.host < prev.host) {
+                    insertAt -= 1
+                } else {
+                    break
+                }
+            }
+            top.insert((host: entry.host, score: score), at: insertAt)
+            if top.count > targetCount {
+                top.removeLast()
+            }
+        }
+
+        return top.map { "wss://\($0.host)" }
     }
 
     // MARK: - Remote Fetch
@@ -417,7 +489,7 @@ final class GeoRelayDirectory {
         let fetchData = await makeFetchData()
         guard !Task.isCancelled else { return .cancelled }
 
-        return await Task.detached(priority: .utility) {
+        let fetchTask = Task.detached(priority: .utility) {
             guard !Task.isCancelled else { return DetachedFetchOutcome.cancelled }
             do {
                 let data = try await fetchData(request)
@@ -436,7 +508,15 @@ final class GeoRelayDirectory {
                 if Task.isCancelled { return .cancelled }
                 return .network(error.localizedDescription)
             }
-        }.value
+        }
+        // A detached task does not inherit cancellation. Forward the caller's
+        // cancel (panic wipe, a newer fetch) so the checks above and the HTTP
+        // reader's own cancellation handler can stop a request in flight.
+        return await withTaskCancellationHandler {
+            await fetchTask.value
+        } onCancel: {
+            fetchTask.cancel()
+        }
     }
 
     private enum FetchFailure {
@@ -450,7 +530,7 @@ final class GeoRelayDirectory {
         entries = parsed
         persistCache(csv)
         dependencies.userDefaults.set(dependencies.now(), forKey: lastFetchKey)
-        SecureLogger.info("GeoRelayDirectory: refreshed \(parsed.count) relays from remote", category: .session)
+        SecureLogger.info("GeoRelayDirectory: refreshed \(parsed.count) relays from remote", category: .nostr)
         isFetching = false
         retryAttempt = 0
         cancelRetry()
@@ -462,11 +542,11 @@ final class GeoRelayDirectory {
     private func handleFetchFailure(_ reason: FetchFailure) {
         switch reason {
         case .torNotReady:
-            SecureLogger.warning("GeoRelayDirectory: Tor not ready; scheduling retry", category: .session)
+            SecureLogger.warning("GeoRelayDirectory: Tor not ready; scheduling retry", category: .nostr)
         case .invalidData:
-            SecureLogger.warning("GeoRelayDirectory: remote fetch returned invalid data; scheduling retry", category: .session)
+            SecureLogger.warning("GeoRelayDirectory: remote fetch returned invalid data; scheduling retry", category: .nostr)
         case .network(let errorDescription):
-            SecureLogger.warning("GeoRelayDirectory: remote fetch failed with error: \(errorDescription)", category: .session)
+            SecureLogger.warning("GeoRelayDirectory: remote fetch failed with error: \(errorDescription)", category: .nostr)
         }
         isFetching = false
         scheduleRetry()
@@ -503,7 +583,7 @@ final class GeoRelayDirectory {
         do {
             try dependencies.writeData(data, url)
         } catch {
-            SecureLogger.warning("GeoRelayDirectory: failed to write cache: \(error)", category: .session)
+            SecureLogger.warning("GeoRelayDirectory: failed to write cache: \(error)", category: .nostr)
         }
     }
 
@@ -545,7 +625,7 @@ final class GeoRelayDirectory {
             return entries
         }
 
-        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .session)
+        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .nostr)
         return []
     }
 
@@ -574,7 +654,7 @@ final class GeoRelayDirectory {
             return entries
         }
 
-        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .session)
+        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .nostr)
         return []
     }
 
@@ -796,7 +876,9 @@ final class GeoRelayDirectory {
         closestRelaysCache.removeAll(keepingCapacity: false)
         dependencies.userDefaults.removeObject(forKey: lastFetchKey)
         if let cacheURL = dependencies.cacheURL() {
-            try? FileManager.default.removeItem(at: cacheURL)
+            Self.cacheIOQueue.sync {
+                try? FileManager.default.removeItem(at: cacheURL)
+            }
         }
     }
 
@@ -804,145 +886,4 @@ final class GeoRelayDirectory {
     var debugHasRetryTask: Bool { cleanupState.retryTask != nil }
     var debugObserverCount: Int { cleanupState.observers.count }
     var debugClosestRelaysCacheCount: Int { closestRelaysCache.count }
-}
-
-/// Chunked, strictly byte-bounded HTTP body reader for `GeoRelayDirectory`.
-/// Replaces byte-by-byte `AsyncBytes` iteration (~50k async suspensions for
-/// the relay CSV) while still enforcing `maximumBytes` before unbounded memory
-/// allocation and rejecting HTTP errors or unexpected redirect URLs.
-private final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let expectedURL: URL?
-    private let maximumBytes: Int
-    private let lock = NSLock()
-    private var buffer = Data()
-    private var continuation: CheckedContinuation<Data, Error>?
-    private var settled = false
-    private weak var task: URLSessionDataTask?
-
-    private init(expectedURL: URL?, maximumBytes: Int) {
-        self.expectedURL = expectedURL
-        self.maximumBytes = maximumBytes
-    }
-
-    static func fetch(
-        request: URLRequest,
-        using session: URLSession,
-        maximumBytes: Int
-    ) async throws -> Data {
-        let reader = BoundedHTTPDataReader(expectedURL: request.url, maximumBytes: maximumBytes)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let dataTask = session.dataTask(with: request)
-                reader.start(task: dataTask, continuation: continuation)
-            }
-        } onCancel: {
-            reader.cancel()
-        }
-    }
-
-    private func start(task: URLSessionDataTask, continuation: CheckedContinuation<Data, Error>) {
-        lock.lock()
-        if settled {
-            lock.unlock()
-            task.cancel()
-            continuation.resume(throwing: CancellationError())
-            return
-        }
-        self.task = task
-        self.continuation = continuation
-        lock.unlock()
-
-        task.delegate = self
-        task.resume()
-    }
-
-    private func cancel() {
-        let activeTask: URLSessionDataTask?
-        let pendingContinuation: CheckedContinuation<Data, Error>?
-        lock.lock()
-        activeTask = task
-        if !settled {
-            settled = true
-            pendingContinuation = continuation
-            continuation = nil
-        } else {
-            pendingContinuation = nil
-        }
-        lock.unlock()
-
-        activeTask?.cancel()
-        pendingContinuation?.resume(throwing: CancellationError())
-    }
-
-    private func finish(with result: Result<Data, Error>) {
-        let pendingContinuation: CheckedContinuation<Data, Error>?
-        lock.lock()
-        guard !settled else {
-            lock.unlock()
-            return
-        }
-        settled = true
-        pendingContinuation = continuation
-        continuation = nil
-        lock.unlock()
-
-        pendingContinuation?.resume(with: result)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        _ = session
-        guard let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              http.url == expectedURL else {
-            completionHandler(.cancel)
-            finish(with: .failure(URLError(.badServerResponse)))
-            return
-        }
-        guard http.expectedContentLength <= Int64(maximumBytes) else {
-            completionHandler(.cancel)
-            finish(with: .failure(URLError(.dataLengthExceedsMaximum)))
-            return
-        }
-        if http.expectedContentLength > 0 {
-            lock.lock()
-            buffer.reserveCapacity(Int(http.expectedContentLength))
-            lock.unlock()
-        }
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        _ = session
-        lock.lock()
-        guard !settled else {
-            lock.unlock()
-            return
-        }
-        if buffer.count + data.count > maximumBytes {
-            lock.unlock()
-            dataTask.cancel()
-            finish(with: .failure(URLError(.dataLengthExceedsMaximum)))
-            return
-        }
-        buffer.append(data)
-        lock.unlock()
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        _ = session
-        _ = task
-        if let error {
-            finish(with: .failure(error))
-            return
-        }
-        lock.lock()
-        let resultData = buffer
-        lock.unlock()
-        finish(with: .success(resultData))
-    }
 }

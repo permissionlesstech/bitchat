@@ -33,15 +33,9 @@ struct ImagePreviewView: View {
 
             Group {
                 if let image = platformImage {
-                    #if os(iOS)
-                    Image(uiImage: image)
+                    Image(platformImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
-                    #else
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                    #endif
                 } else {
                     ProgressView()
                         .progressViewStyle(.circular)
@@ -197,7 +191,7 @@ struct ImagePreviewView: View {
                     }
                     try FileManager.default.copyItem(at: url, to: destination)
                 } catch {
-                    SecureLogger.error("Failed to save image preview copy: \(error)", category: .session)
+                    SecureLogger.error("Failed to save image preview copy: \(error)", category: .media)
                 }
             }
         }

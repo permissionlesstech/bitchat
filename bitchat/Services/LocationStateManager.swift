@@ -73,6 +73,39 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     // MARK: - Published State (Channel)
 
     @Published private(set) var permissionState: PermissionState = .notDetermined
+    /// Opt-in coordinate, accuracy, and fix timestamp published ONLY while Offline Crew
+    /// Mode location sharing is active. Always nil by default and cleared on
+    /// stop, revocation, Stealth Mode, or panic wipe.
+    static let maxCrewFixAgeSeconds: TimeInterval = 120
+    @Published private(set) var latestCrewCoordinate: CLLocationCoordinate2D?
+    @Published private(set) var latestCrewAccuracyMeters: Double?
+    @Published private(set) var latestCrewFixTimestamp: Date?
+    private var crewCoordinateCaptureEnabled = false
+
+    func setCrewCoordinateCaptureEnabled(_ enabled: Bool) {
+        crewCoordinateCaptureEnabled = enabled && PrivacyModeSettings.currentMode(in: storage) != .stealth
+        if !crewCoordinateCaptureEnabled {
+            Task { @MainActor in
+                self.latestCrewCoordinate = nil
+                self.latestCrewAccuracyMeters = nil
+                self.latestCrewFixTimestamp = nil
+            }
+        }
+    }
+
+    /// Returns the latest Crew GPS coordinate only when its fix timestamp is within
+    /// `maxAge`, preventing stale coordinates from being re-broadcast as fresh.
+    func freshCrewCoordinate(
+        maxAge: TimeInterval = maxCrewFixAgeSeconds,
+        now: Date = Date()
+    ) -> (coordinate: CLLocationCoordinate2D, accuracyMeters: Double)? {
+        guard let coord = latestCrewCoordinate,
+              let fixTime = latestCrewFixTimestamp,
+              now.timeIntervalSince(fixTime) <= maxAge else {
+            return nil
+        }
+        return (coord, latestCrewAccuracyMeters ?? 15)
+    }
     @Published private(set) var availableChannels: [GeohashChannel] = []
     @Published private(set) var selectedChannel: ChannelID = .mesh
     @Published var teleported: Bool = false
@@ -352,6 +385,16 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         // after it. It must not refill the channels the revocation cleared,
         // nor go out for geocoding.
         guard isAuthorizedNow, let loc = locations.last else { return }
+        if crewCoordinateCaptureEnabled && PrivacyModeSettings.currentMode(in: storage) != .stealth {
+            let coord = loc.coordinate
+            let accuracy = loc.horizontalAccuracy > 0 ? loc.horizontalAccuracy : 15
+            let fixTimestamp = loc.timestamp
+            Task { @MainActor in
+                self.latestCrewCoordinate = coord
+                self.latestCrewAccuracyMeters = accuracy
+                self.latestCrewFixTimestamp = fixTimestamp
+            }
+        }
         computeChannels(from: loc.coordinate)
         reverseGeocodeLocation(loc)
     }
@@ -398,6 +441,9 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             if newState != .authorized {
                 if !self.availableChannels.isEmpty { self.availableChannels = [] }
                 if !self.locationNames.isEmpty { self.locationNames = [:] }
+                self.latestCrewCoordinate = nil
+                self.latestCrewAccuracyMeters = nil
+                self.latestCrewFixTimestamp = nil
             }
             self.permissionState = newState
         }

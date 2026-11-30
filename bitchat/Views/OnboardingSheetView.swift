@@ -33,7 +33,7 @@ enum OnboardingState {
 }
 
 struct OnboardingSheetView: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
+    @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
 
@@ -186,7 +186,7 @@ struct OnboardingSheetView: View {
                     icon: "bolt.shield.fill",
                     tint: palette.accent,
                     title: String(localized: "settings.privacy_mode.everyday", defaultValue: "Everyday", comment: "Everyday privacy mode label"),
-                    detail: String(localized: "onboarding.mode.everyday.detail", defaultValue: "Fast direct Nostr relays and encrypted local chat history on this device.", comment: "Description of Everyday mode during onboarding")
+                    detail: String(localized: "onboarding.mode.everyday.detail", defaultValue: "Encrypted local chat history on this device, with Tor routing and end-to-end encryption on by default.", comment: "Description of Everyday mode during onboarding")
                 )
 
                 modeOptionRow(
@@ -194,7 +194,7 @@ struct OnboardingSheetView: View {
                     icon: "eye.slash.fill",
                     tint: .orange,
                     title: String(localized: "settings.privacy_mode.stealth", defaultValue: "Stealth", comment: "Stealth privacy mode label"),
-                    detail: String(localized: "onboarding.mode.stealth.detail", defaultValue: "Tor routing, RAM-only chats that clear on close, and hidden lock-screen previews.", comment: "Description of Stealth mode during onboarding")
+                    detail: String(localized: "onboarding.mode.stealth.detail", defaultValue: "RAM-only chats that clear on close, enforced Tor, hidden lock-screen previews, and top-bar triple-tap panic wipe.", comment: "Description of Stealth mode during onboarding")
                 )
             }
         }

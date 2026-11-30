@@ -7,58 +7,201 @@
 //
 
 #if os(iOS)
+import BitLogger
 import UIKit
 
-/// Covers the window while the app is not frontmost, so the snapshot iOS takes
-/// for the app switcher shows a placeholder instead of the open conversation.
+/// Covers the window while the app is backgrounded when app-switcher privacy
+/// is active (always in Stealth Mode or RAM-only history mode, opt-in in
+/// Everyday Mode), so the snapshot iOS writes to disk for the app switcher
+/// shows a placeholder instead of an open conversation.
 ///
-/// The cover is added on `willResignActive` and removed on `didBecomeActive`.
-/// Both are deliberately UIKit notifications rather than SwiftUI's `scenePhase`:
-/// the snapshot is captured shortly after `willResignActive`, and adding an
-/// opaque subview to the window synchronously in that callback is the only way
-/// to guarantee it is in the render tree before the capture. A SwiftUI overlay
-/// driven by state may not have been laid out yet.
+/// The cover is added synchronously on `didEnterBackground` (scene and app
+/// notifications) rather than `willResignActive`, and removed synchronously on
+/// `willEnterForeground` (with `didBecomeActive` as fallback):
+/// - UIKit captures the persisted app-switcher snapshot *after*
+///   `didEnterBackground` returns; calling `layoutIfNeeded()` synchronously
+///   guarantees the placeholder is laid out in the render tree before capture.
+/// - Avoiding `willResignActive` prevents Control Center, Notification Center,
+///   Face ID, and system alerts from flashing the placeholder over the chat.
+/// - Removing on `willEnterForeground` clears the cover before the foreground
+///   transition settles so returning to bitchat does not stall on the cover.
 ///
-/// Panic wipe separately deletes any snapshots already on disk; this keeps new
-/// ones from containing anything worth deleting.
+/// Panic wipe and privacy-tightening transitions also delete snapshots already
+/// stored on disk; this keeps new ones from containing anything worth deleting.
 final class PrivacyScreen {
     static let shared = PrivacyScreen()
 
+    private let notificationCenter: NotificationCenter
+    private let shouldCover: () -> Bool
+    private let windowsProvider: () -> [UIWindow]
+    private let onClearSnapshots: () -> Void
+
     private var covers: [ObjectIdentifier: UIView] = [:]
     private var observers: [NSObjectProtocol] = []
+    private var lastShouldCover = false
 
-    private init() {}
+    init(
+        notificationCenter: NotificationCenter = .default,
+        shouldCover: @escaping () -> Bool = { PrivacyModeSettings.shouldHideAppSwitcherScreen() },
+        windowsProvider: @escaping () -> [UIWindow] = { PrivacyScreen.allWindows() },
+        onClearSnapshots: @escaping () -> Void = {
+            if !TestEnvironment.isRunningTests {
+                PrivacyScreen.clearCachedSnapshots()
+            }
+        }
+    ) {
+        self.notificationCenter = notificationCenter
+        self.shouldCover = shouldCover
+        self.windowsProvider = windowsProvider
+        self.onClearSnapshots = onClearSnapshots
+    }
+
+    deinit {
+        for observer in observers {
+            notificationCenter.removeObserver(observer)
+        }
+    }
+
+    var coveredWindowCount: Int {
+        covers.count
+    }
 
     /// Idempotent: repeated calls do not stack observers.
     ///
     /// `queue: nil` is required, not incidental. Passing an `OperationQueue`
     /// would enqueue the handler to run in a later runloop turn, which the
     /// snapshot can beat; with no queue the block runs synchronously on the
-    /// thread that posted the notification — the main thread, for UIApplication
+    /// thread that posted the notification — the main thread, for UIKit
     /// lifecycle notifications.
     func install() {
         guard observers.isEmpty else { return }
-        let center = NotificationCenter.default
+        lastShouldCover = shouldCover()
         observers = [
-            center.addObserver(
-                forName: UIApplication.willResignActiveNotification,
+            notificationCenter.addObserver(
+                forName: UIScene.didEnterBackgroundNotification,
                 object: nil,
                 queue: nil
-            ) { _ in
-                PrivacyScreen.shared.show()
+            ) { [weak self] notification in
+                guard let self else { return }
+                let windows = (notification.object as? UIWindowScene)?.windows ?? self.windowsProvider()
+                self.showIfEnabled(windows: windows)
             },
-            center.addObserver(
+            notificationCenter.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.showIfEnabled(windows: self.windowsProvider())
+            },
+            notificationCenter.addObserver(
+                forName: UIScene.willEnterForegroundNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                guard let self else { return }
+                if let scene = notification.object as? UIWindowScene {
+                    self.hide(windows: scene.windows)
+                } else {
+                    self.hideAll()
+                }
+            },
+            notificationCenter.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.hideAll()
+            },
+            notificationCenter.addObserver(
                 forName: UIApplication.didBecomeActiveNotification,
                 object: nil,
                 queue: nil
-            ) { _ in
-                PrivacyScreen.shared.hide()
+            ) { [weak self] _ in
+                self?.hideAll()
+            },
+            notificationCenter.addObserver(
+                forName: PrivacyModeSettings.didChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                if Thread.isMainThread {
+                    self.handlePrivacySettingsChanged()
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.handlePrivacySettingsChanged()
+                    }
+                }
             }
         ]
     }
 
-    private func show() {
-        for window in Self.allWindows() {
+    /// Deletes iOS app-switcher snapshot images stored inside the app's
+    /// container (`Library/SplashBoard/Snapshots` on modern iOS and the legacy
+    /// `Library/Caches/Snapshots` directory).
+    nonisolated static func clearCachedSnapshots(
+        libraryDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) {
+        let resolvedLibraryDir: URL
+        if let libraryDirectory {
+            resolvedLibraryDir = libraryDirectory
+        } else {
+            do {
+                resolvedLibraryDir = try fileManager.url(
+                    for: .libraryDirectory,
+                    in: .userDomainMask,
+                    appropriateFor: nil,
+                    create: false
+                )
+            } catch {
+                SecureLogger.error("Failed to locate Library directory for snapshot cleanup: \(error)", category: .session)
+                return
+            }
+        }
+
+        let snapshotDirs = [
+            resolvedLibraryDir.appendingPathComponent("SplashBoard/Snapshots", isDirectory: true),
+            resolvedLibraryDir.appendingPathComponent("Caches/Snapshots", isDirectory: true)
+        ]
+
+        var removedAny = false
+        for snapshotsDir in snapshotDirs {
+            guard fileManager.fileExists(atPath: snapshotsDir.path) else { continue }
+            do {
+                let contents = try fileManager.contentsOfDirectory(at: snapshotsDir, includingPropertiesForKeys: nil)
+                for item in contents {
+                    try fileManager.removeItem(at: item)
+                    removedAny = true
+                }
+            } catch {
+                SecureLogger.error("Failed to clear app switcher snapshots in \(snapshotsDir.path): \(error)", category: .session)
+            }
+        }
+
+        if removedAny {
+            SecureLogger.info("🗑️ Cleared app switcher snapshots", category: .session)
+        }
+    }
+
+    private func handlePrivacySettingsChanged() {
+        let nowCovering = shouldCover()
+        if !nowCovering {
+            hideAll()
+        } else if !lastShouldCover {
+            onClearSnapshots()
+        }
+        lastShouldCover = nowCovering
+    }
+
+    private func showIfEnabled(windows: [UIWindow]) {
+        guard shouldCover() else { return }
+        show(windows: windows)
+    }
+
+    private func show(windows: [UIWindow]) {
+        for window in windows {
             let key = ObjectIdentifier(window)
             guard covers[key] == nil else { continue }
 
@@ -80,11 +223,21 @@ final class PrivacyScreen {
             ])
 
             window.addSubview(view)
+            view.layoutIfNeeded()
             covers[key] = view
         }
     }
 
-    private func hide() {
+    private func hide(windows: [UIWindow]) {
+        for window in windows {
+            let key = ObjectIdentifier(window)
+            if let view = covers.removeValue(forKey: key) {
+                view.removeFromSuperview()
+            }
+        }
+    }
+
+    private func hideAll() {
         for view in covers.values {
             view.removeFromSuperview()
         }

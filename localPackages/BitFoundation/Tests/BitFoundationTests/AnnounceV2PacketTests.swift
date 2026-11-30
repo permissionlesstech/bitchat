@@ -156,4 +156,12 @@ struct AnnounceV2PacketTests {
         #expect(decoded.epoch == 100)
         #expect(decoded.tagBlock == block)
     }
+
+    @Test func decodeRejectsATrailingByte() throws {
+        let packet = AnnounceV2Packet(epoch: 100, tagBlock: block)
+        let encoded = try #require(packet.encode())
+        #expect(AnnounceV2Packet.decode(from: encoded) == packet)
+        // A lone byte after the last TLV is shorter than a TLV header.
+        #expect(AnnounceV2Packet.decode(from: encoded + Data([0x7F])) == nil)
+    }
 }

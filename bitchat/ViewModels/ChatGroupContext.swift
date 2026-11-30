@@ -1,0 +1,343 @@
+import BitFoundation
+import BitLogger
+import Foundation
+
+/// The narrow surface `ChatGroupCoordinator` needs from its owner.
+///
+/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
+/// minimal context it actually uses instead of holding an `unowned` back-ref
+/// to the whole `ChatViewModel`. Group chats are keyed like direct chats
+/// (virtual "group_" peer IDs), so the conversation intents below reuse the
+/// private-chat store operations.
+@MainActor
+protocol ChatGroupContext: AnyObject {
+    // MARK: Identity & state
+    var nickname: String { get }
+    var myPeerID: PeerID { get }
+    var selectedPrivateChatPeer: PeerID? { get }
+    var isAppActive: Bool { get }
+    var groupStore: GroupStore { get }
+    var groupOutboxStore: GroupOutboxStore? { get }
+
+    /// Fingerprint of our own Noise static identity key.
+    func myNoiseFingerprint() -> String
+    /// Our Ed25519 signing public key.
+    func mySigningPublicKey() -> Data
+    /// Signs `data` with our Noise signing key.
+    func signWithNoiseKey(_ data: Data) -> Data?
+
+    // MARK: Peers
+    func getPeerIDForNickname(_ nickname: String) -> PeerID?
+    func isPeerConnected(_ peerID: PeerID) -> Bool
+    func peerNickname(for peerID: PeerID) -> String?
+    /// The peer's Noise fingerprint from the live session/registry.
+    func meshFingerprint(for peerID: PeerID) -> String?
+    /// Full 64-hex Nostr sender pubkey recorded for `peerID` (for inbound Nostr key updates).
+    func senderNostrPubkeyHex(for peerID: PeerID) -> String?
+    /// The peer's persisted crypto identity (fingerprint + signing key), if
+    /// the identity store has a signature-verified announce for them.
+    func cryptoIdentity(for peerID: PeerID) -> (fingerprint: String, signingKey: Data)?
+    /// The connected short peer ID whose fingerprint matches, if any.
+    func connectedPeerID(forFingerprint fingerprint: String) -> PeerID?
+    /// A Nostr-reachable peer ID (full 64-hex Noise key) whose fingerprint matches, if any.
+    func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID?
+    /// Our own 64-hex x-only Nostr public key, if initialized.
+    func myNostrPubkeyHex() -> String?
+    /// Our own Nostr identity (used to sign bidirectional group Nostr route proofs).
+    func currentNostrIdentity() -> NostrIdentity?
+    /// Known 64-hex x-only Nostr public key for a peer fingerprint, if any.
+    func nostrPubkeyHex(forFingerprint fingerprint: String) -> String?
+    /// Whether the user has blocked the identity with this Noise fingerprint.
+    func isFingerprintBlocked(_ fingerprint: String) -> Bool
+
+    // MARK: Transport
+    func isNostrDMRelayConnected() -> Bool
+    func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID)
+    func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID)
+    func broadcastGroupMessagePayload(_ payload: Data)
+    func sendGroupInviteViaNostr(_ payload: Data, to peerID: PeerID)
+    func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String)
+    func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID)
+    func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String)
+    func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID)
+    func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String)
+    func sendGroupMessageViaNostrConfirmed(
+        _ payload: Data,
+        toPubkeyHex pubkeyHex: String,
+        completion: @escaping @MainActor (Bool) -> Void
+    )
+
+    // MARK: Conversation intents (group chats are direct-keyed)
+    func privateMessages(for peerID: PeerID) -> [BitchatMessage]
+    @discardableResult
+    func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool
+    func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String)
+    func markPrivateChatUnread(_ peerID: PeerID)
+    func removePrivateChat(_ peerID: PeerID)
+    func startPrivateChat(with peerID: PeerID)
+    func endPrivateChat()
+    func addSystemMessage(_ content: String)
+    func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID)
+    func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID)
+    func notifyGroupMessage(from senderName: String, groupName: String, message: String, groupPeerID: PeerID, isCatchUp: Bool)
+    func notifyGroupInvite(from inviterName: String, groupName: String, notice: String, groupPeerID: PeerID)
+}
+
+extension ChatGroupContext {
+    func privateMessages(for peerID: PeerID) -> [BitchatMessage] { [] }
+    func notifyGroupMessage(from senderName: String, groupName: String, message: String, groupPeerID: PeerID, isCatchUp: Bool) {
+        notifyPrivateMessage(from: "\(senderName) @ \(groupName)", message: message, peerID: groupPeerID)
+    }
+    func notifyGroupInvite(from inviterName: String, groupName: String, notice: String, groupPeerID: PeerID) {
+        notifyPrivateMessage(from: inviterName, message: notice, peerID: groupPeerID)
+    }
+    var groupOutboxStore: GroupOutboxStore? { nil }
+    func senderNostrPubkeyHex(for peerID: PeerID) -> String? { nil }
+    func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? { nil }
+    func myNostrPubkeyHex() -> String? { nil }
+    func currentNostrIdentity() -> NostrIdentity? { nil }
+    func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nil }
+    func isNostrDMRelayConnected() -> Bool { true }
+    func sendGroupInviteViaNostr(_ payload: Data, to peerID: PeerID) {}
+    func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {}
+    func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {}
+    func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {}
+    func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) {}
+    func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {}
+    func sendGroupMessageViaNostrConfirmed(
+        _ payload: Data,
+        toPubkeyHex pubkeyHex: String,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        sendGroupMessageViaNostr(payload, toPubkeyHex: pubkeyHex)
+        completion(true)
+    }
+    func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {}
+}
+
+extension ChatViewModel: ChatGroupContext {
+    // `nickname`, `myPeerID`, `selectedPrivateChatPeer`, `groupStore`,
+    // `getPeerIDForNickname(_:)`, `isPeerConnected(_:)`, `peerNickname(for:)`,
+    // `appendPrivateMessage(_:to:)`, `markPrivateChatUnread(_:)`,
+    // `removePrivateChat(_:)`, `startPrivateChat(with:)`,
+    // `addSystemMessage(_:)`, `addLocalPrivateSystemMessage(_:to:)`,
+    // `notifyUIChanged()`, and `notifyPrivateMessage(from:message:peerID:)`
+    // are shared requirements with the other contexts or satisfied by
+    // existing `ChatViewModel` members. The members below flatten nested
+    // service accesses into intent-named calls.
+
+    func myNoiseFingerprint() -> String {
+        meshService.noiseIdentityFingerprint()
+    }
+
+    func notifyGroupMessage(
+        from senderName: String,
+        groupName: String,
+        message: String,
+        groupPeerID: PeerID,
+        isCatchUp: Bool
+    ) {
+        guard !isConversationMuted(for: groupPeerID) else { return }
+        NotificationService.shared.sendGroupMessageNotification(
+            from: senderName,
+            groupName: groupName,
+            message: message,
+            groupPeerID: groupPeerID,
+            isCatchUp: isCatchUp
+        )
+    }
+
+    func notifyGroupInvite(
+        from _: String,
+        groupName: String,
+        notice: String,
+        groupPeerID: PeerID
+    ) {
+        guard !isConversationMuted(for: groupPeerID) else { return }
+        NotificationService.shared.sendGroupInviteNotification(
+            groupName: groupName,
+            notice: notice,
+            groupPeerID: groupPeerID
+        )
+    }
+
+    func mySigningPublicKey() -> Data {
+        meshService.noiseSigningPublicKeyData()
+    }
+
+    func signWithNoiseKey(_ data: Data) -> Data? {
+        meshService.noiseSignData(data)
+    }
+
+    func meshFingerprint(for peerID: PeerID) -> String? {
+        if let live = meshService.getFingerprint(for: peerID) {
+            return live
+        }
+        // Full 64-hex Noise key (used by Nostr-delivered group state and offline favorites)
+        if let noiseKey = peerID.noiseKey {
+            return noiseKey.sha256Fingerprint()
+        }
+        return nil
+    }
+
+    /// The persisted, signature-verified identity behind a short mesh peer
+    /// ID or a full 64-hex Noise key (for Nostr/invited contacts).
+    func cryptoIdentity(for peerID: PeerID) -> (fingerprint: String, signingKey: Data)? {
+        guard let fingerprint = meshFingerprint(for: peerID) else { return nil }
+        let lookupPeerID = peerID.noiseKey != nil
+            ? PeerID(str: String(fingerprint.prefix(16)))
+            : peerID
+        let candidates = identityManager.getCryptoIdentitiesByPeerIDPrefix(lookupPeerID)
+        guard let identity = candidates.first(where: { $0.fingerprint == fingerprint }),
+              let signingKey = identity.signingPublicKey else { return nil }
+        return (fingerprint, signingKey)
+    }
+
+    /// Short mesh peer IDs are the fingerprint's first 16 hex chars, so the
+    /// connected peer for a roster fingerprint is a direct derivation.
+    func connectedPeerID(forFingerprint fingerprint: String) -> PeerID? {
+        let shortID = PeerID(str: String(fingerprint.prefix(16)))
+        return meshService.isPeerConnected(shortID) ? shortID : nil
+    }
+
+    func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? {
+        if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
+           entry.relationship.isMutual && entry.relationship.hasValidNostrPublicKey {
+            return PeerID(hexData: entry.noiseKey)
+        }
+        if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
+           !identityManager.isBlocked(fingerprint: fingerprint),
+           !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) {
+            return PeerID(hexData: route.peerNoisePublicKey)
+        }
+        return nil
+    }
+
+    func myNostrPubkeyHex() -> String? {
+        try? idBridge.getCurrentNostrIdentity()?.publicKeyHex
+    }
+
+    func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? {
+        if fingerprint == myNoiseFingerprint() {
+            return myNostrPubkeyHex()
+        }
+        // Prefer mutual favorites, then verified mutual-DM contact routes, then
+        // any stored favorite with a validated Nostr pubkey (e.g. friend invite).
+        var fallbackHex: String?
+        if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
+           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: entry.relationship.peerNostrPublicKey) {
+            if entry.relationship.isMutual {
+                return hex
+            }
+            fallbackHex = hex
+        }
+        if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
+           !identityManager.isBlocked(fingerprint: fingerprint),
+           !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) {
+            return route.nostrPubkeyHex
+        }
+        return fallbackHex
+    }
+
+    /// Resolves the best Nostr x-only pubkey (64-hex) for a group member:
+    /// local favorites first, then creator-distributed or message-learned
+    /// `member.nostrPubkeyHex`. Shared by sending and transport-status UI so
+    /// both always agree on whether a member is Nostr-routable.
+    func resolvedNostrPubkeyHex(for member: GroupMember) -> String? {
+        if let known = nostrPubkeyHex(forFingerprint: member.fingerprint) {
+            return known
+        }
+        return FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex)
+    }
+
+    func senderNostrPubkeyHex(for peerID: PeerID) -> String? {
+        fullNostrHex(forSenderPeerID: peerID)
+    }
+
+    func isNostrDMRelayConnected() -> Bool {
+        networkActivationAllowed
+            && NetworkActivationService.shared.activationAllowed
+            && (messageRouter.nostrTransport?.hasConnectedDMRelay ?? NostrRelayManager.shared.isDMRelayConnected)
+    }
+
+    func isFingerprintBlocked(_ fingerprint: String) -> Bool {
+        identityManager.isBlocked(fingerprint: fingerprint)
+    }
+
+    /// Group state rides both the mesh's Noise sessions and Nostr gift-wraps.
+    private var groupTransport: MeshGroupMessaging? { meshService as? MeshGroupMessaging }
+
+    func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) {
+        groupTransport?.sendGroupInvite(payload, to: peerID)
+    }
+
+    func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID) {
+        groupTransport?.sendGroupKeyUpdate(payload, to: peerID)
+    }
+
+    func broadcastGroupMessagePayload(_ payload: Data) {
+        groupTransport?.broadcastGroupMessage(payload)
+    }
+
+    func sendGroupInviteViaNostr(_ payload: Data, to peerID: PeerID) {
+        messageRouter.nostrTransport?.sendGroupInvite(payload, to: peerID)
+    }
+
+    func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        messageRouter.nostrTransport?.sendGroupInvite(payload, toPubkeyHex: pubkeyHex)
+    }
+
+    func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {
+        messageRouter.nostrTransport?.sendGroupKeyUpdate(payload, to: peerID)
+    }
+
+    func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        messageRouter.nostrTransport?.sendGroupKeyUpdate(payload, toPubkeyHex: pubkeyHex)
+    }
+
+    func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) {
+        messageRouter.nostrTransport?.sendGroupMessage(payload, to: peerID)
+    }
+
+    func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        messageRouter.nostrTransport?.sendGroupMessage(payload, toPubkeyHex: pubkeyHex)
+    }
+
+    func sendGroupMessageViaNostrConfirmed(
+        _ payload: Data,
+        toPubkeyHex pubkeyHex: String,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        guard let nostrTransport = messageRouter.nostrTransport else {
+            completion(false)
+            return
+        }
+        nostrTransport.sendGroupMessageConfirmed(payload, toPubkeyHex: pubkeyHex, completion: completion)
+    }
+
+    func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {
+        _ = conversations.setDeliveryStatus(status, forMessageID: messageID)
+    }
+
+    // MARK: CommandContextProvider group commands (parsed by CommandProcessor)
+
+    func groupCreate(named name: String) -> CommandResult {
+        groupCoordinator.createGroup(named: name)
+    }
+
+    func groupInvite(nickname: String) -> CommandResult {
+        groupCoordinator.inviteMember(nickname: nickname)
+    }
+
+    func groupRemove(nickname: String) -> CommandResult {
+        groupCoordinator.removeMember(nickname: nickname)
+    }
+
+    func groupLeave() -> CommandResult {
+        groupCoordinator.leaveGroup()
+    }
+
+    func groupList() -> CommandResult {
+        groupCoordinator.listGroups()
+    }
+}

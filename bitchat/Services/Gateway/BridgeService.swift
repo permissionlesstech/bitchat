@@ -153,6 +153,10 @@ final class BridgeService: ObservableObject {
     var openSubscription: (@MainActor ([String]) -> Void)?
     /// Closes the rendezvous subscription.
     var closeSubscription: (@MainActor () -> Void)?
+    /// Whether the rendezvous subscription is currently registered on the
+    /// relay manager. When `false` after an offline → online transition,
+    /// `ensureSubscriptionOpen()` re-opens it.
+    var isSubscriptionRegistered: (@MainActor () -> Bool)?
     /// Whether any Nostr relay connection is currently working.
     var relaysConnected: (@MainActor () -> Bool)?
     /// The local neighborhood cell from CoreLocation, if permitted.
@@ -213,6 +217,7 @@ final class BridgeService: ObservableObject {
     /// dedup; this bounded reverse index is used only to replace bridge rows
     /// after the genuine radio packet has authenticated successfully.
     private var injectedRadioAliases: [String: String] = [:]
+    private var injectedEventIDsByRadioID: [String: Set<String>] = [:]
     private var injectedRadioAliasOrder: [String] = []
 
     /// Cells the rendezvous subscription covers (own + neighbor ring).
@@ -222,6 +227,7 @@ final class BridgeService: ObservableObject {
     private var signatureVerificationTokens = Double(Limits.signatureVerificationAttemptsPerMinute)
     private var signatureVerificationLastRefillAt: Date?
     private var presenceTimerArmed = false
+    private var presenceTimerTask: Task<Void, Never>?
     private var lastPresenceAt = Date.distantPast
 
     /// pubkey -> (lastSeen, last known nickname).
@@ -230,21 +236,30 @@ final class BridgeService: ObservableObject {
     private let defaults: UserDefaults
     private let now: () -> Date
     private let verifyEventSignature: (NostrEvent) -> Bool
+    private var privacyModeCancellable: AnyCancellable?
     private static let enabledKey = "bridge.userEnabled"
 
     var queuedUplinks: [CarrierRelayEngine.QueuedUplink] {
         relayEngine.queuedUplinks
     }
 
+    private static func effectiveEnabled(in defaults: UserDefaults) -> Bool {
+        if PrivacyModeSettings.currentMode(in: defaults) == .stealth {
+            return false
+        }
+        return defaults.bool(forKey: enabledKey)
+    }
+
     init(
         defaults: UserDefaults = .standard,
         now: @escaping () -> Date = Date.init,
-        verifyEventSignature: @escaping (NostrEvent) -> Bool = { $0.isValidSignature() }
+        verifyEventSignature: @escaping (NostrEvent) -> Bool = { $0.isValidSignature() },
+        notificationCenter: NotificationCenter = .default
     ) {
         self.defaults = defaults
         self.now = now
         self.verifyEventSignature = verifyEventSignature
-        self.isEnabled = defaults.bool(forKey: Self.enabledKey)
+        self.isEnabled = Self.effectiveEnabled(in: defaults)
         self.relayEngine = CarrierRelayEngine(
             config: .init(
                 maxQueuedUplinks: Limits.maxQueuedUplinks,
@@ -260,15 +275,48 @@ final class BridgeService: ObservableObject {
         self.injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+        self.privacyModeCancellable = notificationCenter
+            .publisher(for: PrivacyModeSettings.didChangeNotification)
+            .sink { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.syncWithPrivacyMode()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.syncWithPrivacyMode()
+                    }
+                }
+            }
+    }
+
+    deinit {
+        presenceTimerTask?.cancel()
     }
 
     // MARK: - Toggle & lifecycle
 
     func setEnabled(_ enabled: Bool) {
+        // Stealth Mode disables Mesh Bridge so the device does not advertise
+        // rendezvous geohash cells or carry internet traffic for nearby peers.
+        if enabled && PrivacyModeSettings.currentMode(in: defaults) == .stealth {
+            return
+        }
+        defaults.set(enabled, forKey: Self.enabledKey)
+        applyEnabledState(enabled)
+    }
+
+    private func syncWithPrivacyMode() {
+        applyEnabledState(Self.effectiveEnabled(in: defaults))
+    }
+
+    private func applyEnabledState(_ enabled: Bool) {
         guard enabled != isEnabled else { return }
         isEnabled = enabled
-        defaults.set(enabled, forKey: Self.enabledKey)
         if !enabled {
+            presenceTimerTask?.cancel()
+            presenceTimerTask = nil
+            presenceTimerArmed = false
             relayEngine.clearQueuesOnDisable()
             inboundEventTimes.removeAll()
             inboundEventTimesBySigner.removeAll()
@@ -276,7 +324,7 @@ final class BridgeService: ObservableObject {
             bridgedPeerCount = 0
             bridgedParticipants = []
         }
-        SecureLogger.info("🌉 Bridge mode \(enabled ? "enabled" : "disabled")", category: .session)
+        SecureLogger.info("🌉 Bridge mode \(enabled ? "enabled" : "disabled")", category: .courier)
         refreshRendezvous()
         onEnabledChanged?(enabled)
     }
@@ -294,6 +342,8 @@ final class BridgeService: ObservableObject {
         activeCell = nil
         subscribedCells = []
         relayEngine.resetForPanic()
+        presenceTimerTask?.cancel()
+        presenceTimerTask = nil
         presenceTimerArmed = false
         lastPresenceAt = .distantPast
         inboundEventTimes.removeAll(keepingCapacity: false)
@@ -307,6 +357,7 @@ final class BridgeService: ObservableObject {
         receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         injectedRadioAliases.removeAll(keepingCapacity: false)
+        injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
         injectedRadioAliasOrder.removeAll(keepingCapacity: false)
         onEnabledChanged?(false)
     }
@@ -344,9 +395,21 @@ final class BridgeService: ObservableObject {
         let cells = [cell] + Geohash.neighbors(of: cell)
         subscribedCells = Set(cells)
         openSubscription?(cells)
-        SecureLogger.info("🌉 Bridge: rendezvous open for cell \(cell)", category: .session)
+        SecureLogger.info("🌉 Bridge: rendezvous open for cell \(cell)", category: .courier)
         publishPresence()
         armPresenceTimerIfNeeded()
+    }
+
+    /// Re-opens the rendezvous subscription when relays come back online after
+    /// an outage during which the original `openSubscription` call was dropped
+    /// by the network activation gate. Idempotent when already registered.
+    func ensureSubscriptionOpen() {
+        guard isEnabled, let cell = activeCell else { return }
+        if isSubscriptionRegistered?() == true { return }
+        let cells = [cell] + Geohash.neighbors(of: cell)
+        subscribedCells = Set(cells)
+        openSubscription?(cells)
+        SecureLogger.info("🌉 Bridge: restored rendezvous subscription for cell \(cell)", category: .courier)
     }
 
     /// The rendezvous cell: our own location when we have it, else the cell
@@ -355,7 +418,7 @@ final class BridgeService: ObservableObject {
         if let own = locationCell?(), !own.isEmpty {
             return String(own.prefix(Limits.cellPrecision))
         }
-        if let advertised = meshAdvertisedCell?(), GatewayService.isValidGeohash(advertised) {
+        if let advertised = meshAdvertisedCell?(), Geohash.isValidGeohash(advertised) {
             return String(advertised.prefix(Limits.cellPrecision))
         }
         return nil
@@ -402,7 +465,7 @@ final class BridgeService: ObservableObject {
                 meshSenderID: senderPeerID.id,
                 meshTimestampMs: timestampMs
               ) else {
-            SecureLogger.error("🌉 Bridge: failed to compose rendezvous event", category: .session)
+            SecureLogger.error("🌉 Bridge: failed to compose rendezvous event", category: .courier)
             return
         }
         relayEngine.publishedEventIDs.insert(event.id)
@@ -413,7 +476,7 @@ final class BridgeService: ObservableObject {
                   let payload = carrier.encode(),
                   let gateway = availableBridgePeers?().first {
             if sendToBridgePeer?(payload, gateway) ?? false {
-                SecureLogger.debug("🌉 Bridge: uplinked own event via gateway \(gateway.id.prefix(8))…", category: .session)
+                SecureLogger.debug("🌉 Bridge: uplinked own event via gateway \(gateway.id.prefix(8))…", category: .courier)
             }
         }
     }
@@ -455,8 +518,11 @@ final class BridgeService: ObservableObject {
         if let scheduleTimer {
             scheduleTimer(Limits.presenceIntervalSeconds, fire)
         } else {
-            Task { @MainActor in
+            presenceTimerTask?.cancel()
+            presenceTimerTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(Limits.presenceIntervalSeconds * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                self.presenceTimerTask = nil
                 fire()
             }
         }
@@ -500,7 +566,7 @@ final class BridgeService: ObservableObject {
                 // The public m-tag proves only that identical radio content is
                 // already present, not that this Nostr signer authored it.
                 // Skip the duplicate row without changing signer locality.
-                SecureLogger.debug("🌉 Bridge: authenticated radio copy already present; bridge alias skipped", category: .session)
+                SecureLogger.debug("🌉 Bridge: authenticated radio copy already present; bridge alias skipped", category: .courier)
             } else if inject(message) {
                 recordParticipant(event.pubkey, nickname: message.participantNickname)
             }
@@ -536,10 +602,9 @@ final class BridgeService: ObservableObject {
         guard !messageID.isEmpty else { return }
         observedRadioMessageIDs.insert(messageID)
 
-        let matching = injectedRadioAliases.filter { $0.value == messageID }
-        guard !matching.isEmpty else { return }
-        let eventIDs = Set(matching.keys)
-        for eventID in matching.keys {
+        guard let eventIDs = injectedEventIDsByRadioID.removeValue(forKey: messageID),
+              !eventIDs.isEmpty else { return }
+        for eventID in eventIDs {
             removeInjectedInbound?(eventID)
             injectedRadioAliases.removeValue(forKey: eventID)
         }
@@ -577,7 +642,7 @@ final class BridgeService: ObservableObject {
     private func handleUplinkDeposit(_ carrier: NostrCarrierPacket, from depositor: PeerID) {
         guard isEnabled else { return }
         // Cheap structural gates before any crypto, mirroring GatewayService.
-        guard let event = structurallyValidEvent(from: carrier) else {
+        guard let (event, _) = structurallyValidEvent(from: carrier) else {
             SecureLogger.debug("🌉 Bridge: rejected deposit from \(depositor.id.prefix(8))… (failed validation)", category: .security)
             return
         }
@@ -585,7 +650,7 @@ final class BridgeService: ObservableObject {
             return
         }
         guard relayEngine.allowUplinkDeposit(from: depositor) else {
-            SecureLogger.debug("🌉 Bridge: rate-limited deposit from \(depositor.id.prefix(8))…", category: .session)
+            SecureLogger.debug("🌉 Bridge: rate-limited deposit from \(depositor.id.prefix(8))…", category: .courier)
             return
         }
         guard allowSignatureVerificationAttempt(), verifyEventSignature(event) else {
@@ -612,7 +677,7 @@ final class BridgeService: ObservableObject {
     private func publish(_ event: NostrEvent, cell: String) {
         relayEngine.publishedEventIDs.insert(event.id)
         publishToRelays?(event, cell)
-        SecureLogger.info("🌉 Bridge: published carried event \(event.id.prefix(8))… for cell \(cell)", category: .session)
+        SecureLogger.info("🌉 Bridge: published carried event \(event.id.prefix(8))… for cell \(cell)", category: .courier)
     }
 
     /// Bounds relay/carrier work independently of the downlink airtime budget.
@@ -684,7 +749,7 @@ final class BridgeService: ObservableObject {
             },
             send: { [weak self] payload, event in
                 self?.broadcastToMesh?(payload)
-                SecureLogger.debug("🌉 Bridge: downlinked remote event \(event.id.prefix(8))… onto the mesh", category: .session)
+                SecureLogger.debug("🌉 Bridge: downlinked remote event \(event.id.prefix(8))… onto the mesh", category: .courier)
             },
             scheduleTimer: scheduleTimer,
             onScheduledDrain: { [weak self] in
@@ -699,8 +764,9 @@ final class BridgeService: ObservableObject {
         // Reception is deliberately NOT gated on the toggle: it is passive
         // radio, and two phones side by side should not disagree about what
         // the channel said. Publishing/subscribing remain opt-in.
-        guard let event = structurallyValidEvent(from: carrier),
+        guard let (event, kind) = structurallyValidEvent(from: carrier),
               !relayEngine.publishedEventIDs.contains(event.id),
+              !relayEngine.meshBroadcastEventIDs.contains(event.id),
               !isOwnRendezvousEvent(event, cell: carrier.geohash),
               allowSignatureVerificationAttempt(),
               verifyEventSignature(event) else {
@@ -713,7 +779,7 @@ final class BridgeService: ObservableObject {
         guard firstMeshArrival,
               receivedEventIDs.insert(event.id),
               allowInboundEvent(from: event.pubkey) else { return }
-        guard case .message(let message)? = classify(event, cell: carrier.geohash) else {
+        guard case .message(let message) = kind else {
             return
         }
         if inject(message) {
@@ -729,7 +795,7 @@ final class BridgeService: ObservableObject {
         guard !(message.radioMessageIDHint.map(radioCopyAlreadyPresent) ?? false) else {
             return false
         }
-        SecureLogger.info("🌉 Bridge: injected bridged message \(message.messageID.prefix(8))… from \(message.senderNickname)", category: .session)
+        SecureLogger.info("🌉 Bridge: injected bridged message \(message.messageID.prefix(8))… from \(message.senderNickname)", category: .courier)
         injectInbound?(message)
         if let radioMessageID = message.radioMessageIDHint {
             recordRadioAlias(
@@ -750,6 +816,7 @@ final class BridgeService: ObservableObject {
     ) {
         guard injectedRadioAliases[eventID] == nil else { return }
         injectedRadioAliases[eventID] = radioMessageID
+        injectedEventIDsByRadioID[radioMessageID, default: []].insert(eventID)
         injectedRadioAliasOrder.append(eventID)
         guard injectedRadioAliasOrder.count > Limits.maxTrackedRadioAliases,
               let isInjectedInboundPresent else { return }
@@ -765,7 +832,12 @@ final class BridgeService: ObservableObject {
         retained.reserveCapacity(injectedRadioAliasOrder.count)
         for candidate in injectedRadioAliasOrder {
             if overflow > 0, !isInjectedInboundPresent(candidate) {
-                injectedRadioAliases.removeValue(forKey: candidate)
+                if let removedRadioID = injectedRadioAliases.removeValue(forKey: candidate) {
+                    injectedEventIDsByRadioID[removedRadioID]?.remove(candidate)
+                    if injectedEventIDsByRadioID[removedRadioID]?.isEmpty == true {
+                        injectedEventIDsByRadioID.removeValue(forKey: removedRadioID)
+                    }
+                }
                 overflow -= 1
             } else {
                 retained.append(candidate)
@@ -822,7 +894,7 @@ final class BridgeService: ObservableObject {
     private func classify(_ event: NostrEvent, cell: String) -> RendezvousKind? {
         guard relayEngine.isFresh(event),
               event.tags.contains(where: { $0.count >= 2 && $0[0] == "r" && $0[1] == cell }),
-              GatewayService.isValidGeohash(cell) else {
+              Geohash.isValidGeohash(cell) else {
             return nil
         }
         switch event.kind {
@@ -867,14 +939,14 @@ final class BridgeService: ObservableObject {
 
     /// Parse + size + cell + kind + `r` tag + freshness, with NO signature
     /// verification — callers dedup/rate-limit first, Schnorr-verify last.
-    private func structurallyValidEvent(from carrier: NostrCarrierPacket) -> NostrEvent? {
+    private func structurallyValidEvent(from carrier: NostrCarrierPacket) -> (event: NostrEvent, kind: RendezvousKind)? {
         guard carrier.eventJSON.count <= NostrCarrierPacket.maxEventJSONBytes,
-              GatewayService.isValidGeohash(carrier.geohash),
+              Geohash.isValidGeohash(carrier.geohash),
               let event = carrier.event(),
-              classify(event, cell: carrier.geohash) != nil else {
+              let kind = classify(event, cell: carrier.geohash) else {
             return nil
         }
-        return event
+        return (event, kind)
     }
 
     /// True when the event was signed by this device's own derived

@@ -49,6 +49,9 @@ enum GlobeMath {
         private let cosCenterLat: Double
         private let sinCenterLon: Double
         private let cosCenterLon: Double
+        private let camX: Double
+        private let camY: Double
+        private let camZ: Double
 
         init(centerLat: Double, centerLon: Double) {
             let latRadians = centerLat * .pi / 180
@@ -57,8 +60,20 @@ enum GlobeMath {
             cosCenterLat = cos(latRadians)
             sinCenterLon = sin(lonRadians)
             cosCenterLon = cos(lonRadians)
+            camX = cosCenterLat * cosCenterLon
+            camY = cosCenterLat * sinCenterLon
+            camZ = sinCenterLat
         }
 
+        /// O(1) spherical bounding-cap visibility pre-check: returns `false`
+        /// only when every point of `ring` is guaranteed behind the horizon.
+        @inline(__always)
+        func mayBeVisible(_ ring: GlobeRing) -> Bool {
+            if ring.capCullThreshold <= -1.5 { return true }
+            return (camX * ring.capX + camY * ring.capY + camZ * ring.capZ) >= ring.capCullThreshold
+        }
+
+        @inline(__always)
         func project(_ terms: Terms) -> Projection {
             let sinDeltaLon = terms.sinLon * cosCenterLon - terms.cosLon * sinCenterLon
             let cosDeltaLon = terms.cosLon * cosCenterLon + terms.sinLon * sinCenterLon
@@ -66,6 +81,17 @@ enum GlobeMath {
                 x: terms.cosLat * sinDeltaLon,
                 y: -(cosCenterLat * terms.sinLat - sinCenterLat * terms.cosLat * cosDeltaLon),
                 cosC: sinCenterLat * terms.sinLat + cosCenterLat * terms.cosLat * cosDeltaLon
+            )
+        }
+
+        @inline(__always)
+        func project(sinLat: Double, cosLat: Double, sinLon: Double, cosLon: Double) -> Projection {
+            let sinDeltaLon = sinLon * cosCenterLon - cosLon * sinCenterLon
+            let cosDeltaLon = cosLon * cosCenterLon + sinLon * sinCenterLon
+            return Projection(
+                x: cosLat * sinDeltaLon,
+                y: -(cosCenterLat * sinLat - sinCenterLat * cosLat * cosDeltaLon),
+                cosC: sinCenterLat * sinLat + cosCenterLat * cosLat * cosDeltaLon
             )
         }
     }
@@ -109,7 +135,11 @@ enum GlobeMath {
         return (lat, normalizeLon(centerLon + lonOffset))
     }
 
+    @inline(__always)
     static func normalizeLon(_ lon: Double) -> Double {
+        if lon >= -180 && lon <= 180 { return lon }
+        if lon > 180 && lon <= 540 { return lon - 360 }
+        if lon < -180 && lon >= -540 { return lon + 360 }
         var x = lon.truncatingRemainder(dividingBy: 360)
         if x > 180 { x -= 360 }
         if x < -180 { x += 360 }

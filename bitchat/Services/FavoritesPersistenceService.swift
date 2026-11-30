@@ -63,6 +63,10 @@ final class FavoritesPersistenceService: ObservableObject {
     }
     @Published private(set) var mutualFavorites: Set<Data> = []
     private var noiseKeyByNostrKey: [String: Data] = [:] // npub and lowercase hex -> Noise pubkey
+    private var favoriteByFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
+    private var favoriteByShortPeerID: [PeerID: FavoriteRelationship] = [:]
+    private let jsonEncoder = JSONEncoder()
+    private let jsonDecoder = JSONDecoder()
     
     static let shared = FavoritesPersistenceService()
 
@@ -162,9 +166,19 @@ final class FavoritesPersistenceService: ObservableObject {
         noiseKeyByNostrKey[nostrPubkey] ?? noiseKeyByNostrKey[nostrPubkey.lowercased()]
     }
 
+    /// O(1) lookup by SHA-256 Noise identity fingerprint, avoiding per-call
+    /// `sha256Fingerprint()` hashing across all favorites on `@MainActor`.
+    func favorite(forFingerprint fingerprint: String) -> (noiseKey: Data, relationship: FavoriteRelationship)? {
+        favoriteByFingerprint[fingerprint]
+    }
+
     private func rebuildNostrKeyIndex() {
         var index: [String: Data] = [:]
         index.reserveCapacity(favorites.count * 2)
+        var byFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
+        byFingerprint.reserveCapacity(favorites.count)
+        var byShortPeerID: [PeerID: FavoriteRelationship] = [:]
+        byShortPeerID.reserveCapacity(favorites.count)
         // Sort deterministically so mutual favorites and newer updates win
         // consistently if two records ever share a Nostr key.
         let ordered = favorites.sorted { lhs, rhs in
@@ -177,6 +191,11 @@ final class FavoritesPersistenceService: ObservableObject {
             return lhs.key.hexEncodedString() < rhs.key.hexEncodedString()
         }
         for (noiseKey, relationship) in ordered {
+            let fp = noiseKey.sha256Fingerprint()
+            byFingerprint[fp] = (noiseKey, relationship)
+            if fp.count >= 16 {
+                byShortPeerID[PeerID(str: String(fp.prefix(16)))] = relationship
+            }
             guard let storedKey = relationship.peerNostrPublicKey, !storedKey.isEmpty else { continue }
             index[storedKey] = noiseKey
             index[storedKey.lowercased()] = noiseKey
@@ -188,6 +207,8 @@ final class FavoritesPersistenceService: ObservableObject {
             }
         }
         noiseKeyByNostrKey = index
+        favoriteByFingerprint = byFingerprint
+        favoriteByShortPeerID = byShortPeerID
     }
     
     /// Add or update a favorite
@@ -464,15 +485,10 @@ final class FavoritesPersistenceService: ObservableObject {
         favorites[peerNoisePublicKey]
     }
 
-    /// Resolve favorite status by short peer ID (16-hex derived from Noise pubkey)
-    /// Falls back to scanning favorites and matching on derived peer ID.
+    /// O(1) lookup of favorite status by short peer ID (16-hex derived from Noise pubkey).
     func getFavoriteStatus(forPeerID peerID: PeerID) -> FavoriteRelationship? {
-        // Quick sanity: peerID should be 16 hex chars (8 bytes)
         guard peerID.isShort else { return nil }
-        for (pubkey, rel) in favorites where PeerID(publicKey: pubkey) == peerID {
-            return rel
-        }
-        return nil
+        return favoriteByShortPeerID[peerID]
     }
     
     /// Clear all favorites - used for panic mode
@@ -577,8 +593,7 @@ final class FavoritesPersistenceService: ObservableObject {
         // Saving favorite relationships to keychain
         
         do {
-            let encoder = JSONEncoder()
-            let data = try encoder.encode(relationships)
+            let data = try jsonEncoder.encode(relationships)
             
             // Store in keychain for security
             keychain.save(
@@ -626,8 +641,7 @@ final class FavoritesPersistenceService: ObservableObject {
 
     private func decodeAndDeduplicate(_ data: Data) -> (favorites: [Data: FavoriteRelationship], needsCleanup: Bool)? {
         do {
-            let decoder = JSONDecoder()
-            let relationships = try decoder.decode([FavoriteRelationship].self, from: data)
+            let relationships = try jsonDecoder.decode([FavoriteRelationship].self, from: data)
             
             SecureLogger.info("✅ Loaded \(relationships.count) favorite relationships", category: .session)
             

@@ -66,7 +66,7 @@ extension BLEService {
         messageQueue.async { [weak self] in
             guard let self else { return }
             for courier in connected {
-                SecureLogger.debug("📦 Depositing courier envelope with \(courier.id.prefix(8))… id=\(messageID.prefix(8))…", category: .session)
+                SecureLogger.debug("📦 Depositing courier envelope with \(courier.id.prefix(8))… id=\(messageID.prefix(8))…", category: .courier)
                 self.sendPacketDirected(
                     self.makeCourierPacket(payload, to: courier),
                     to: courier,
@@ -128,15 +128,7 @@ extension BLEService {
     /// Verified reachable peers with known Noise keys — the set a bridge
     /// gateway watches courier drops for.
     func verifiedPeersWithNoiseKeys() -> [(peerID: PeerID, noiseKey: Data)] {
-        let now = Date()
-        return onEngine {
-            peerRegistry.snapshotByID.values.compactMap { info in
-                guard info.isVerifiedNickname,
-                      let key = info.noisePublicKey,
-                      peerRegistry.isReachable(info.peerID, now: now) else { return nil }
-                return (info.peerID, key)
-            }
-        }
+        peerRegistry.verifiedReachablePeersWithNoiseKeys(now: Date())
     }
 
     /// The prekey to seal a courier message with, or nil to fall back to
@@ -213,12 +205,12 @@ extension BLEService {
             guard let typeRaw = typedPayload.first,
                   let payloadType = NoisePayloadType(rawValue: typeRaw),
                   payloadType == .privateMessage else {
-                SecureLogger.warning("⚠️ Courier envelope carried unsupported payload type", category: .session)
+                SecureLogger.warning("⚠️ Courier envelope carried unsupported payload type", category: .courier)
                 return true // decrypted but deterministically unsupported
             }
             let payload = Data(typedPayload.dropFirst())
             guard let innerMessageID = PrivateMessagePacket.decode(from: payload)?.messageID else {
-                SecureLogger.warning("⚠️ Courier envelope carried undecodable private message", category: .session)
+                SecureLogger.warning("⚠️ Courier envelope carried undecodable private message", category: .courier)
                 return true // decrypted but deterministically malformed
             }
             // Redundant copies of one message arrive as distinct envelopes
@@ -230,7 +222,7 @@ extension BLEService {
                 openedCourierMessageIDs.insert(innerMessageID)
             }
             guard firstOpen else {
-                SecureLogger.debug("📦 Dropping duplicate courier envelope for message \(innerMessageID.prefix(8))…", category: .session)
+                SecureLogger.debug("📦 Dropping duplicate courier envelope for message \(innerMessageID.prefix(8))…", category: .courier)
                 return true
             }
             // Couriered mail arrives while the sender is absent, so the UI's
@@ -248,7 +240,7 @@ extension BLEService {
             let shortID = PeerID(publicKey: senderStaticKey)
             let isKnownOnMesh = peerRegistry.info(for: shortID) != nil
             let senderPeerID = isKnownOnMesh ? shortID : PeerID(hexData: senderStaticKey)
-            SecureLogger.debug("📦 Opened courier envelope from \(senderPeerID.id.prefix(8))…", category: .session)
+            SecureLogger.debug("📦 Opened courier envelope from \(senderPeerID.id.prefix(8))…", category: .courier)
             notifyUI { [weak self] in
                 self?.deliverTransportEvent(.noisePayloadReceived(
                     peerID: senderPeerID,
@@ -277,7 +269,7 @@ extension BLEService {
         }
         let depositorInfo = peerRegistry.info(for: peerID)
         guard let depositorKey = depositorInfo?.noisePublicKey else {
-            SecureLogger.debug("📦 Courier deposit from unknown peer \(peerID.id.prefix(8))… rejected", category: .session)
+            SecureLogger.debug("📦 Courier deposit from unknown peer \(peerID.id.prefix(8))… rejected", category: .courier)
             return
         }
         guard let signingKey = depositorInfo?.signingPublicKey,
@@ -292,14 +284,14 @@ extension BLEService {
         notifyUI { [weak self] in
             guard let self else { return }
             guard let tier = policy(depositorKey, isVerifiedPeer) else {
-                SecureLogger.debug("📦 Courier deposit from \(peerID.id.prefix(8))… rejected (neither favorite nor verified)", category: .session)
+                SecureLogger.debug("📦 Courier deposit from \(peerID.id.prefix(8))… rejected (neither favorite nor verified)", category: .courier)
                 return
             }
             self.messageQueue.async { [weak self] in
                 guard let self,
                       self.isCurrentPanicLifecycleGeneration(generation) else { return }
                 if store.deposit(envelope, from: depositorKey, tier: tier) {
-                    SecureLogger.debug("📦 Carrying courier envelope deposited by \(peerID.id.prefix(8))… (\(tier.rawValue))", category: .session)
+                    SecureLogger.debug("📦 Carrying courier envelope deposited by \(peerID.id.prefix(8))… (\(tier.rawValue))", category: .courier)
                 }
             }
         }
@@ -321,7 +313,7 @@ extension BLEService {
             return true
         }
         if accepted > 0 {
-            SecureLogger.debug("📦 Handed over \(accepted) courier envelope(s) to \(peerID.id.prefix(8))…", category: .session)
+            SecureLogger.debug("📦 Handed over \(accepted) courier envelope(s) to \(peerID.id.prefix(8))…", category: .courier)
         }
     }
 
@@ -336,7 +328,7 @@ extension BLEService {
             cooldown: TransportConfig.courierRemoteHandoverCooldownSeconds
         )
         guard !envelopes.isEmpty else { return }
-        SecureLogger.debug("📦 Remote handover: flooding \(envelopes.count) envelope(s) toward \(peerID.id.prefix(8))…", category: .session)
+        SecureLogger.debug("📦 Remote handover: flooding \(envelopes.count) envelope(s) toward \(peerID.id.prefix(8))…", category: .courier)
         for envelope in envelopes {
             guard let payload = envelope.encode() else { continue }
             broadcastPacket(makeCourierPacket(payload, to: peerID))
@@ -364,7 +356,7 @@ extension BLEService {
                 return true
             }
             if accepted > 0 {
-                SecureLogger.debug("📦 Sprayed \(accepted) envelope copy(ies) to courier \(peerID.id.prefix(8))…", category: .session)
+                SecureLogger.debug("📦 Sprayed \(accepted) envelope copy(ies) to courier \(peerID.id.prefix(8))…", category: .courier)
             }
         }
         let policy = courierDepositPolicy
@@ -390,12 +382,14 @@ extension BLEService {
     /// Forced sends (bundle changed after consumption) go immediately.
     func sendPrekeyBundle(force: Bool = false) {
         let now = Date()
+        var previousSentAt: Date?
         let shouldSend: Bool = onEngine {
             if !force,
                let last = lastPrekeyBundleSentAt,
                now.timeIntervalSince(last) < TransportConfig.prekeyBundleRebroadcastSeconds {
                 return false
             }
+            previousSentAt = lastPrekeyBundleSentAt
             lastPrekeyBundleSentAt = now
             return true
         }
@@ -403,6 +397,7 @@ extension BLEService {
         guard let bundle = noiseService.currentPrekeyBundle(),
               let payload = bundle.encode() else {
             SecureLogger.error("❌ Failed to build prekey bundle", category: .security)
+            restorePrekeyBundleSentAt(claimedAt: now, previous: previousSentAt)
             return
         }
         guard let signedPacket = buildSignedBroadcastPacket(
@@ -410,7 +405,10 @@ extension BLEService {
             payload: payload,
             timestamp: now,
             logLabel: "prekey bundle packet"
-        ) else { return }
+        ) else {
+            restorePrekeyBundleSentAt(claimedAt: now, previous: previousSentAt)
+            return
+        }
         if DispatchQueue.getSpecific(key: messageQueueKey) != nil {
             broadcastPacket(signedPacket)
         } else {
@@ -419,6 +417,17 @@ extension BLEService {
             }
         }
         gossipSyncManager?.onPublicPacketSeen(signedPacket)
+    }
+
+    /// No bundle went out, so the rebroadcast window must not start. For
+    /// example, a failed prekey read gives an empty bundle until the next read.
+    private func restorePrekeyBundleSentAt(claimedAt: Date, previous: Date?) {
+        onEngine {
+            // A later send or a panic reset may have set a newer value.
+            if lastPrekeyBundleSentAt == claimedAt {
+                lastPrekeyBundleSentAt = previous
+            }
+        }
     }
 
     /// Ingests a gossiped prekey bundle. Attribution is layered: the outer

@@ -1,0 +1,45 @@
+# Fly.io configuration for the BitChat zero-knowledge APNs push gateway.
+# Deploy from the repository root:
+#   fly apps create bitchat-push
+#   fly volumes create bitchat_push_data --app bitchat-push --region sjc --size 1
+#   fly secrets set --app bitchat-push \
+#     APNS_KEY_ID=<10-char Key ID> \
+#     APNS_KEY_BASE64="$(base64 -i ~/Downloads/AuthKey_<KEYID>.p8 | tr -d '\n')"
+#   fly deploy . --app bitchat-push --config push-gateway/fly.toml --dockerfile push-gateway/Dockerfile
+
+app = "bitchat-push"
+primary_region = "sjc"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8787"
+  APNS_TEAM_ID = "L3N5LHJD5Y"
+  APNS_BUNDLE_ID = "chat.bitchat"
+  PUSH_DATA_PATH = "/data/registrations.json"
+  PUSH_TTL_DAYS = "30"
+  PUBLIC_ORIGINS = "https://bitchat-push.fly.dev"
+
+[mounts]
+  source = "bitchat_push_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8787
+  force_https = true
+  # Keep 1 machine always running so RelayWatcher stays subscribed to Nostr DM relays 24/7.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/health"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

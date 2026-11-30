@@ -22,6 +22,14 @@ final class ChatMessageFormatter {
     /// stable-ID mapping revisions so looking up colors across N rows is O(N)
     /// instead of rebuilding the seed dictionary O(N²) times.
     private var meshPaletteKey: MeshPaletteKey?
+    /// Cached normalized-name -> peerID / nostrHex indexes for O(1)
+    /// `colorForSenderName` resolution without linear scans on every quote row.
+    private var meshNameIndexRevision: UInt64 = .max
+    private var meshPeerByExactName: [String: PeerID] = [:]
+    private var meshPeerByNormalizedName: [String: PeerID] = [:]
+    private var nostrNameIndexRevision: UInt64 = .max
+    private var nostrHexByExactName: [String: String] = [:]
+    private var nostrHexByNormalizedName: [String: String] = [:]
 
     private struct NostrPaletteKey: Equatable {
         // periphery:ignore - read only via the synthesized Equatable
@@ -53,6 +61,12 @@ final class ChatMessageFormatter {
         cachedOwnGeoChatPeerID = nil
         nostrPaletteKey = nil
         meshPaletteKey = nil
+        meshNameIndexRevision = .max
+        meshPeerByExactName.removeAll(keepingCapacity: false)
+        meshPeerByNormalizedName.removeAll(keepingCapacity: false)
+        nostrNameIndexRevision = .max
+        nostrHexByExactName.removeAll(keepingCapacity: false)
+        nostrHexByNormalizedName.removeAll(keepingCapacity: false)
         meshPalette.reset()
         nostrPalette.reset()
     }
@@ -63,14 +77,19 @@ final class ChatMessageFormatter {
 
         let isDark = colorScheme == .dark
         let isVerifiedSender = !isSelf && isVerifiedSender(of: message)
+        let selfColor = PeerColorContrast.selfColor(isDark: isDark)
+        let baseColor: Color = isSelf ? selfColor : peerColor(for: message, isDark: isDark)
+        // The text shows the sender's color and highlights mentions of my
+        // nickname. Both can change after the first draw (a geochat sender
+        // joins the roster; a rename), so both are part of the key. The
+        // cache lives in memory only, so the color's hash can stand for it.
         let cacheVariant = theme.formatCacheVariant + (isVerifiedSender ? "-vf" : "")
+            + "|\(baseColor.hashValue)|" + viewModel.nickname
         if let cachedText = message.getCachedFormattedText(isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cachedText
         }
 
         var result = AttributedString()
-        let selfColor = PeerColorContrast.selfColor(isDark: isDark)
-        let baseColor: Color = isSelf ? selfColor : peerColor(for: message, isDark: isDark)
 
         if message.sender != "system" {
             let (baseName, suffix) = message.sender.splitSuffix()
@@ -90,9 +109,8 @@ final class ChatMessageFormatter {
                 suffixStyle.foregroundColor = baseColor.opacity(0.6)
                 result.append(AttributedString(suffix).mergingAttributes(suffixStyle))
             }
-            // Private rows render a filled SF Symbol seal beside the lock
-            // (TextMessageView / MediaMessageView); skip the in-string ✓ there
-            // so verified DMs don't show two markers.
+            // Verification for 1:1 DMs lives in the chat header rather than
+            // repeating a seal on every private message row.
             if isVerifiedSender, !message.isPrivate {
                 appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
             }
@@ -371,14 +389,15 @@ final class ChatMessageFormatter {
 
         let isDark = colorScheme == .dark
         let isVerifiedSender = !isSelf && isVerifiedSender(of: message)
-        // Same key ingredients as the full-text cache, in a namespace of its
-        // own so a header and a full text never answer each other's lookups.
+        let baseColor: Color = isSelf ? PeerColorContrast.selfColor(isDark: isDark) : peerColor(for: message, isDark: isDark)
+        // Same key ingredients as the full-text cache, minus my nickname (a
+        // header has no mentions), in a namespace of its own so a header and
+        // a full text never answer each other's lookups.
         let cacheVariant = Self.headerCacheNamespace + theme.formatCacheVariant + (isVerifiedSender ? "-vf" : "")
+            + "|\(baseColor.hashValue)"
         if let cachedHeader = message.getCachedFormattedText(isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cachedHeader
         }
-
-        let baseColor: Color = isSelf ? PeerColorContrast.selfColor(isDark: isDark) : peerColor(for: message, isDark: isDark)
 
         if message.sender == "system" {
             var style = AttributeContainer()
@@ -466,18 +485,52 @@ final class ChatMessageFormatter {
         if trimmed == viewModel.nickname || normalizedBase == myNormalized {
             return PeerColorContrast.selfColor(isDark: isDark)
         }
-        if let peer = viewModel.allPeers.first(where: {
-            $0.nickname == trimmed || $0.nickname.normalizedNickname == normalizedBase
-        }) {
-            return getPeerPaletteColor(for: peer.peerID, isDark: isDark)
+
+        ensureSenderNameIndexes()
+
+        if let peerID = meshPeerByExactName[trimmed] ?? meshPeerByNormalizedName[normalizedBase] {
+            return getPeerPaletteColor(for: peerID, isDark: isDark)
         }
-        if let person = viewModel.participantTracker.visiblePeople.first(where: {
-            let (personBase, _) = $0.displayName.splitSuffix()
-            return $0.displayName == trimmed || personBase.normalizedNickname == normalizedBase
-        }) {
-            return getNostrPaletteColor(for: person.id.lowercased(), isDark: isDark)
+        if let pubkeyHex = nostrHexByExactName[trimmed] ?? nostrHexByNormalizedName[normalizedBase] {
+            return getNostrPaletteColor(for: pubkeyHex, isDark: isDark)
         }
         return Color(peerSeed: trimmed.lowercased(), isDark: isDark)
+    }
+
+    private func ensureSenderNameIndexes() {
+        let meshRev = viewModel.meshPeerDisplayNameRevision
+        if meshNameIndexRevision != meshRev {
+            meshNameIndexRevision = meshRev
+            meshPeerByExactName.removeAll(keepingCapacity: true)
+            meshPeerByNormalizedName.removeAll(keepingCapacity: true)
+            for peer in viewModel.allPeers {
+                if meshPeerByExactName[peer.nickname] == nil {
+                    meshPeerByExactName[peer.nickname] = peer.peerID
+                }
+                let norm = peer.nickname.normalizedNickname
+                if meshPeerByNormalizedName[norm] == nil {
+                    meshPeerByNormalizedName[norm] = peer.peerID
+                }
+            }
+        }
+        let tracker = viewModel.participantTracker
+        let nostrRev = tracker.visibleDisplayNameRevision
+        if nostrNameIndexRevision != nostrRev {
+            nostrNameIndexRevision = nostrRev
+            nostrHexByExactName.removeAll(keepingCapacity: true)
+            nostrHexByNormalizedName.removeAll(keepingCapacity: true)
+            for person in tracker.visiblePeople {
+                let hex = person.id.lowercased()
+                if nostrHexByExactName[person.displayName] == nil {
+                    nostrHexByExactName[person.displayName] = hex
+                }
+                let (personBase, _) = person.displayName.splitSuffix()
+                let norm = personBase.normalizedNickname
+                if nostrHexByNormalizedName[norm] == nil {
+                    nostrHexByNormalizedName[norm] = hex
+                }
+            }
+        }
     }
 }
 

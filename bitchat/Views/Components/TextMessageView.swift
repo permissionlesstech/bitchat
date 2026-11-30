@@ -13,7 +13,7 @@ struct TextMessageView: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme: ColorScheme
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
 
     let message: BitchatMessage
     private let messageIdentity: ObjectIdentifier
@@ -60,9 +60,7 @@ struct TextMessageView: View, Equatable {
             // Heavy token scans run once per message, not once per render
             let scan = message.contentScan
             let parsedReply = MessageInteractionCodec.parseReply(from: message.content)
-            let showsDeliveryStatus = message.isPrivate
-                && conversationUIModel.isSentByCurrentUser(message)
-                && deliveryStatus != .notSentYet
+            let showsDeliveryStatus = conversationUIModel.showsDeliveryStatus(for: message, status: deliveryStatus)
 
             if let parsedReply {
                 let quoteTint = conversationUIModel.colorForSenderName(
@@ -97,16 +95,11 @@ struct TextMessageView: View, Equatable {
                 .buttonStyle(.plain)
                 .padding(.bottom, 4)
             }
-            // Baseline alignment keeps the lock and delivery glyphs on the
-            // first text line; a fixed top padding left the lock's solid body
-            // hanging below the line's visual center.
+            // Baseline alignment keeps leading badges and delivery glyphs on
+            // the first text line rather than hanging below its visual center.
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 let isExpanded = expandedMessageIDs.contains(message.id)
-                MessageLeadingBadges(
-                    isPrivate: message.isPrivate,
-                    showsVerifiedSeal: conversationUIModel.showsVerifiedSeal(for: message),
-                    isBridged: message.isBridged
-                )
+                MessageLeadingBadges(isBridged: message.isBridged)
                 Text(conversationUIModel.formatMessage(message, colorScheme: colorScheme, theme: theme))
                     .fixedSize(horizontal: false, vertical: true)
                     .lineLimit(scan.isLongForDisplay && !isExpanded ? TransportConfig.uiLongMessageLineLimit : nil)
@@ -171,7 +164,7 @@ struct TextMessageView: View, Equatable {
         // under a message storm many rows change status within one frame,
         // and an unconditional state write per change trips SwiftUI's
         // "tried to update multiple times per frame" re-entrancy warning.
-        .onChange(of: deliveryStatus) { _ in
+        .onChange(of: deliveryStatus) {
             if showDeliveryDetail {
                 showDeliveryDetail = false
             }
@@ -261,6 +254,6 @@ struct MessageReactionChipsView: View {
         }
         .environment(\.colorScheme, .dark)
     }
-    .environmentObject(conversationUIModel)
+    .environment(conversationUIModel)
 }
 #endif

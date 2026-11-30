@@ -18,6 +18,8 @@ protocol ChatLiveVoiceContext: AnyObject {
     var nickname: String { get }
     var myPeerID: PeerID { get }
     var selectedPrivateChatPeer: PeerID? { get }
+    var isAppActive: Bool { get }
+    var sendReadReceiptsEnabled: Bool { get }
     /// Whether the public mesh timeline is what's on screen (autoplay gate
     /// for public bursts).
     var isViewingPublicMeshTimeline: Bool { get }
@@ -42,6 +44,8 @@ protocol ChatLiveVoiceContext: AnyObject {
     func hasSentReadReceipt(_ messageID: String) -> Bool
     @discardableResult
     func markReadReceiptSent(_ messageID: String) -> Bool
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
     func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID)
     /// Removes a message from whichever conversation holds it.
     func removeMessage(withID messageID: String, cleanupFile: Bool)
@@ -63,6 +67,13 @@ protocol ChatLiveVoiceContext: AnyObject {
 }
 
 extension ChatLiveVoiceContext {
+    var isAppActive: Bool { true }
+    var sendReadReceiptsEnabled: Bool { true }
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
+        sendMeshReadReceipt(receipt, to: peerID)
+        return true
+    }
     func setActiveDirectVoiceTalker(_ talker: LiveVoiceTalker?) {}
     func resolveAuthorizedGroupPeerID(forGroupID groupID: Data, senderPeerID: PeerID) -> PeerID? { nil }
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {}
@@ -106,9 +117,17 @@ extension ChatViewModel: ChatLiveVoiceContext {
 
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {
         _ = appendPrivateMessage(message, to: groupPeerID)
-        if selectedPrivateChatPeer != groupPeerID {
+        let isViewing = isAppActive && selectedPrivateChatPeer == groupPeerID
+        if !isViewing {
             markPrivateChatUnread(groupPeerID)
-            notifyPrivateMessage(from: message.sender, message: message.content, peerID: groupPeerID)
+            let groupName = groupStore.group(for: groupPeerID)?.name ?? groupPeerID.id
+            notifyGroupMessage(
+                from: message.sender,
+                groupName: groupName,
+                message: message.content,
+                groupPeerID: groupPeerID,
+                isCatchUp: false
+            )
         }
     }
 
@@ -172,7 +191,7 @@ final class ChatLiveVoiceCoordinator {
                 do {
                     try handle.write(contentsOf: data)
                 } catch {
-                    SecureLogger.error("PTT: incoming burst write failed: \(error)", category: .session)
+                    SecureLogger.error("PTT: incoming burst write failed: \(error)", category: .voice)
                     try? handle.close()
                     self.handle = nil
                 }
@@ -235,6 +254,7 @@ final class ChatLiveVoiceCoordinator {
 
         deinit {
             idleTimer?.cancel()
+            gapRedrain?.cancel()
         }
     }
 
@@ -255,6 +275,7 @@ final class ChatLiveVoiceCoordinator {
     private let fileStore: BLEIncomingFileStore
     private let asyncQuotaEnforcement: Bool
     private let ioQueue = DispatchQueue(label: "chat.bitchat.ptt.live-io", qos: .utility)
+    private let quotaQueue = DispatchQueue(label: "chat.bitchat.ptt.quota", qos: .utility)
     /// Captures live in the store's directories, so file operations go
     /// through the store's (injectable) file manager.
     private var fileManager: FileManager { fileStore.fileManager }
@@ -328,15 +349,15 @@ final class ChatLiveVoiceCoordinator {
         // bubble, no partial file, no early notification — the finalized
         // voice note still arrives through the normal pipeline.
         guard liveVoiceEnabled() else {
-            SecureLogger.debug("PTT: dropping inbound voice frame — live voice is toggled off", category: .session)
+            SecureLogger.debug("PTT: dropping inbound voice frame — live voice is toggled off", category: .voice)
             return
         }
         guard let packet = VoiceBurstPacket.decode(payload) else {
-            SecureLogger.warning("PTT: undecodable voice frame from \(peerID.id.prefix(8))… (\(payload.count) bytes: \(payload.prefix(16).hexEncodedString())…)", category: .session)
+            SecureLogger.warning("PTT: undecodable voice frame from \(peerID.id.prefix(8))… (\(payload.count) bytes: \(payload.prefix(16).hexEncodedString())…)", category: .voice)
             return
         }
         guard !context.isPeerBlocked(peerID) else {
-            SecureLogger.debug("PTT: dropping voice frame from blocked peer \(peerID.id.prefix(8))…", category: .session)
+            SecureLogger.debug("PTT: dropping voice frame from blocked peer \(peerID.id.prefix(8))…", category: .voice)
             return
         }
 
@@ -370,7 +391,7 @@ final class ChatLiveVoiceCoordinator {
             // A data packet with no prior START (lost or mid-burst join)
             // still opens the assembly with the default codec.
             guard assemblies.count < TransportConfig.pttMaxConcurrentAssemblies else {
-                SecureLogger.debug("PTT: dropping burst from \(peerID.id.prefix(8))… — assembly cap reached", category: .session)
+                SecureLogger.debug("PTT: dropping burst from \(peerID.id.prefix(8))… — assembly cap reached", category: .voice)
                 return
             }
             guard let assembly = makeAssembly(burstID: packet.burstID, peerID: peerID, scope: resolvedScope, nickname: nickname, timestamp: timestamp) else { return }
@@ -476,9 +497,11 @@ final class ChatLiveVoiceCoordinator {
         case .directMessage:
             // Capture read state before rekeying. The user may have read the
             // live bubble and navigated away before the finalized .m4a lands.
-            let shouldSendAdoptedReadReceipt =
-                context.hasSentReadReceipt(finished.messageID)
-                || context.selectedPrivateChatPeer == finished.peerID
+            // Never emit a read receipt while backgrounded/locked or when read
+            // receipts are disabled.
+            let shouldSendAdoptedReadReceipt = context.sendReadReceiptsEnabled
+                && (context.hasSentReadReceipt(finished.messageID)
+                    || (context.isAppActive && context.selectedPrivateChatPeer == finished.peerID))
 
             // Insert first so replacing the only row in a DM never
             // transiently deletes its conversation, unread state, or current
@@ -491,13 +514,15 @@ final class ChatLiveVoiceCoordinator {
             // before the sender created its finalized media row. Re-emit once
             // for the adopted stable ID now that the file has arrived.
             if shouldSendAdoptedReadReceipt,
-               context.markReadReceiptSent(replacementID) {
+               !context.hasSentReadReceipt(replacementID) {
                 let receipt = ReadReceipt(
                     originalMessageID: replacementID,
                     readerID: context.myPeerID,
                     readerNickname: context.nickname
                 )
-                context.sendMeshReadReceipt(receipt, to: finished.peerID)
+                if context.routeReadReceipt(receipt, to: finished.peerID) {
+                    context.markReadReceiptSent(replacementID)
+                }
             }
         case .publicMesh:
             context.upsertPublicMeshMessage(replacement)
@@ -510,7 +535,7 @@ final class ChatLiveVoiceCoordinator {
         try? fileManager.removeItem(at: finished.fileURL)
         finishedBursts.removeValue(forKey: entry.key)
 
-        SecureLogger.debug("PTT: absorbed finalized note for burst \(burstID.hexEncodedString())", category: .session)
+        SecureLogger.debug("PTT: absorbed finalized note for burst \(burstID.hexEncodedString())", category: .voice)
         return true
     }
 
@@ -518,7 +543,7 @@ final class ChatLiveVoiceCoordinator {
 
     private func makeAssembly(burstID: Data, peerID: PeerID, scope: VoiceBurstScope, nickname: String, timestamp: Date) -> Assembly? {
         guard let fileURL = makeIncomingURL(burstID: burstID, peerID: peerID, scope: scope) else {
-            SecureLogger.error("PTT: cannot resolve incoming media directory for burst \(burstID.hexEncodedString())", category: .session)
+            SecureLogger.error("PTT: cannot resolve incoming media directory for burst \(burstID.hexEncodedString())", category: .voice)
             return nil
         }
         // BCH-01-002: live captures share the incoming-media quota with
@@ -527,7 +552,7 @@ final class ChatLiveVoiceCoordinator {
         // are safe no matter which caller triggers enforcement.
         if asyncQuotaEnforcement {
             let store = fileStore
-            ioQueue.async {
+            quotaQueue.async {
                 store.enforceQuota(reservingBytes: TransportConfig.pttMaxBurstBytes)
             }
         } else {
@@ -540,7 +565,7 @@ final class ChatLiveVoiceCoordinator {
             attributes: BLEIncomingFileStore.mediaProtectionAttributes
         )
         guard let handle = try? FileHandle(forWritingTo: fileURL) else {
-            SecureLogger.error("PTT: cannot open capture file for burst \(burstID.hexEncodedString())", category: .session)
+            SecureLogger.error("PTT: cannot open capture file for burst \(burstID.hexEncodedString())", category: .voice)
             try? fileManager.removeItem(at: fileURL)
             return nil
         }
@@ -624,7 +649,7 @@ final class ChatLiveVoiceCoordinator {
             }
         }
 
-        SecureLogger.debug("PTT: burst \(burstID.hexEncodedString()) started from \(peerID.id.prefix(8))…", category: .session)
+        SecureLogger.debug("PTT: burst \(burstID.hexEncodedString()) started from \(peerID.id.prefix(8))…", category: .voice)
         return assembly
     }
 
@@ -733,7 +758,7 @@ final class ChatLiveVoiceCoordinator {
             var batch = Data()
             batch.reserveCapacity(totalBytes)
             for frame in frames {
-                batch.append(ADTSFramer.frame(frame))
+                ADTSFramer.appendFrame(frame, to: &batch)
             }
             writer.write(batch)
         }
@@ -808,7 +833,7 @@ final class ChatLiveVoiceCoordinator {
             messageTimestamp: assembly.messageTimestamp,
             expiresAt: Date().addingTimeInterval(TransportConfig.pttFinishedBurstRegistrySeconds)
         )
-        SecureLogger.debug("PTT: burst \(assembly.burstID.hexEncodedString()) finalized (\(assembly.deliveredFrames) frames)", category: .session)
+        SecureLogger.debug("PTT: burst \(assembly.burstID.hexEncodedString()) finalized (\(assembly.deliveredFrames) frames)", category: .voice)
     }
 
     private func removeBubble(of assembly: Assembly) {
@@ -866,7 +891,7 @@ final class ChatLiveVoiceCoordinator {
             try fileManager.moveItem(at: liveURL, to: destination)
             return destination
         } catch {
-            SecureLogger.warning("PTT: keeping live-capture name for finished burst — promotion failed: \(error)", category: .session)
+            SecureLogger.warning("PTT: keeping live-capture name for finished burst — promotion failed: \(error)", category: .voice)
             return liveURL
         }
     }
