@@ -455,9 +455,8 @@ private struct MessageListContentView: View {
     @State private var bottomSettledContextKey: String?
     /// Visible height of the scroll viewport, read non-structurally only while
     /// the empty mesh state needs it to center its radar. No GeometryReader
-    /// wraps the ScrollView, so the chrome insets reach it once: overlays plus
-    /// `.contentMargins` on iOS 17+/macOS 14+, one `.safeAreaInset` level on
-    /// older versions (see `ContentView.mainContent`).
+    /// wraps the ScrollView, so the Liquid Glass chrome insets reach it once,
+    /// as overlays plus `.contentMargins` (see `ContentView.mainContent`).
     @State private var emptyStateViewportHeight: CGFloat = 0
     @State private var quoteHighlightMessageID: String?
     @State private var quoteHighlightTask: Task<Void, Never>?
