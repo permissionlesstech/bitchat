@@ -277,7 +277,7 @@ final class NostrInboundPipeline {
         if geoEventLogCount == 1 || geoEventLogCount.isMultiple(of: TransportConfig.nostrInboundEventLogInterval) {
             SecureLogger.debug(
                 "GeoTeleport: recv #\(geoEventLogCount) pub=\(event.pubkey.prefix(8))… tagCount=\(event.tags.count)",
-                category: .session
+                category: .nostr
             )
         }
 
@@ -464,9 +464,9 @@ final class NostrInboundPipeline {
         } catch {
             _ = await finishRecordingIfValid()
             if isGeohashDM {
-                SecureLogger.warning("GeoDM: failed decrypt giftWrap id=\(giftWrap.id.prefix(8))…", category: .session)
+                SecureLogger.warning("GeoDM: failed decrypt giftWrap id=\(giftWrap.id.prefix(8))…", category: .nostr)
             } else {
-                SecureLogger.error("Failed to decrypt Nostr message: \(error)", category: .session)
+                SecureLogger.error("Failed to decrypt Nostr message: \(error)", category: .nostr)
             }
             return
         }
@@ -478,7 +478,7 @@ final class NostrInboundPipeline {
         guard Self.isPlausibleRumorTimestamp(rumorTimestamp) else {
             _ = await finishRecordingIfValid()
             let label = isGeohashDM ? "GeoDM: dropping gift-wrap" : "Dropping Nostr DM"
-            SecureLogger.warning("\(label) with implausible rumor timestamp id=\(giftWrap.id.prefix(8))…", category: .session)
+            SecureLogger.warning("\(label) with implausible rumor timestamp id=\(giftWrap.id.prefix(8))…", category: .nostr)
             return
         }
 
@@ -487,7 +487,7 @@ final class NostrInboundPipeline {
         if isGeohashDM {
             SecureLogger.debug(
                 "GeoDM: decrypted gift-wrap id=\(giftWrap.id.prefix(16))... from=\(senderPubkey.prefix(8))...",
-                category: .session
+                category: .nostr
             )
         } else {
             if content.hasPrefix("verify:") {
@@ -563,7 +563,7 @@ final class NostrInboundPipeline {
         guard let packet = Self.decodeEmbeddedBitChatPacket(from: content) else {
             _ = await finishRecordingIfValid()
             if !isGeohashDM {
-                SecureLogger.error("Failed to decode embedded BitChat packet from Nostr DM", category: .session)
+                SecureLogger.error("Failed to decode embedded BitChat packet from Nostr DM", category: .nostr)
             }
             return
         }
@@ -649,7 +649,7 @@ final class NostrInboundPipeline {
         }
         SecureLogger.debug(
             "⚠️ No matching Noise key found for Nostr pubkey: \(nostrPubkey.prefix(16))...",
-            category: .session
+            category: .nostr
         )
         return nil
     }

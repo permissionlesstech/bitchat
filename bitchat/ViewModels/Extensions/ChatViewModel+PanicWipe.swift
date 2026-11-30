@@ -293,6 +293,9 @@ extension ChatViewModel {
         }
         #endif
 
+        // Clear in-memory debug log ring buffer so pre-panic entries do not survive wipe.
+        SecureLogger.clearBuffer()
+
         guard panicCompleted else { return false }
 
         if let panicTransport = meshService as? PanicResettingTransport {

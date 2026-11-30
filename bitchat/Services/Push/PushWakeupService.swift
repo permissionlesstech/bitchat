@@ -277,7 +277,7 @@ enum PushNotificationExtensionBridge {
         }
         // If explicit access group returned -34018 on an unsigned/simulator build, retry without access group.
         if status == errSecMissingEntitlement, matchQuery[kSecAttrAccessGroup as String] != nil {
-            SecureLogger.warning("PushExtBridge: shared Keychain access group returned -34018, retrying default group", category: .session)
+            SecureLogger.warning("PushExtBridge: shared Keychain access group returned -34018, retrying default group", category: .push)
             matchQuery.removeValue(forKey: kSecAttrAccessGroup as String)
             status = SecItemUpdate(matchQuery as CFDictionary, attrs as CFDictionary)
             if status == errSecItemNotFound {
@@ -287,7 +287,7 @@ enum PushNotificationExtensionBridge {
                 status = SecItemAdd(addQuery as CFDictionary, nil)
             }
         }
-        SecureLogger.info("PushExtBridge: synced Nostr key to shared Keychain (status=\(status), group=\(resolvedKeychainAccessGroup ?? "default"))", category: .session)
+        SecureLogger.info("PushExtBridge: synced Nostr key to shared Keychain (status=\(status), group=\(resolvedKeychainAccessGroup ?? "default"))", category: .push)
         #endif
     }
 
@@ -783,7 +783,7 @@ final class PushWakeupService: ObservableObject {
             return
         }
         guard let tokenHex = loadStoredDeviceTokenHex() else {
-            SecureLogger.info("PushWakeup: awaiting APNs device token from iOS", category: .session)
+            SecureLogger.info("PushWakeup: awaiting APNs device token from iOS", category: .push)
             state = .awaitingToken
             dependencies.requestSystemPushRegistration()
             return
@@ -791,14 +791,14 @@ final class PushWakeupService: ObservableObject {
         let rawGateway = Self.normalizedGatewayURL(PushWakeupSettings.effectiveGatewayURL(in: defaults))
         let torEnabled = dependencies.isTorEnabled()
         guard let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: torEnabled) else {
-            SecureLogger.warning("PushWakeup: invalid gateway URL", category: .session)
+            SecureLogger.warning("PushWakeup: invalid gateway URL", category: .push)
             state = .failed("Configure a valid HTTPS push gateway URL.")
             return
         }
         let networkAllowed = await dependencies.isNetworkActivationAllowed()
         guard isRegistrationStillValid(generation: gen) else { return }
         guard networkAllowed else {
-            SecureLogger.warning("PushWakeup: network activation is disabled", category: .session)
+            SecureLogger.warning("PushWakeup: network activation is disabled", category: .push)
             state = .failed("Network activation is disabled.")
             return
         }
@@ -806,14 +806,14 @@ final class PushWakeupService: ObservableObject {
             let ready = await dependencies.awaitTorReady()
             guard isRegistrationStillValid(generation: gen) else { return }
             guard ready else {
-                SecureLogger.warning("PushWakeup: Tor not ready for push registration", category: .session)
+                SecureLogger.warning("PushWakeup: Tor not ready for push registration", category: .push)
                 state = .failed("Waiting for Tor to connect.")
                 return
             }
         }
         guard isRegistrationStillValid(generation: gen) else { return }
         guard let identity = dependencies.currentNostrIdentity() else {
-            SecureLogger.warning("PushWakeup: missing Nostr identity", category: .session)
+            SecureLogger.warning("PushWakeup: missing Nostr identity", category: .push)
             state = .failed("Nostr identity unavailable.")
             return
         }
@@ -846,7 +846,7 @@ final class PushWakeupService: ObservableObject {
         #endif
 
         let hostLabel = baseURL.host ?? rawGateway
-        SecureLogger.info("PushWakeup: registering with \(hostLabel) (tor=\(torEnabled), sandbox=\(isSandbox))", category: .session)
+        SecureLogger.info("PushWakeup: registering with \(hostLabel) (tor=\(torEnabled), sandbox=\(isSandbox))", category: .push)
 
         let maxAttempts = torEnabled ? 3 : 1
         var lastErrorDescription = "Registration failed."
@@ -881,20 +881,20 @@ final class PushWakeupService: ObservableObject {
                 let (respData, response) = try await dependencies.performRequest(request)
                 guard isRegistrationStillValid(generation: gen) else { return }
                 if (200..<300).contains(response.statusCode) {
-                    SecureLogger.info("PushWakeup: registered on \(hostLabel)", category: .session)
+                    SecureLogger.info("PushWakeup: registered on \(hostLabel)", category: .push)
                     PushWakeupSettings.setRegisteredGatewayURL(rawGateway, in: defaults)
                     state = .registered(gatewayHost: hostLabel, updatedAt: attemptTime)
                     return
                 } else {
                     let detail = String(data: respData, encoding: .utf8) ?? ""
-                    SecureLogger.warning("PushWakeup: gateway HTTP \(response.statusCode) \(detail)", category: .session)
+                    SecureLogger.warning("PushWakeup: gateway HTTP \(response.statusCode) \(detail)", category: .push)
                     state = .failed("Gateway returned HTTP \(response.statusCode)")
                     return
                 }
             } catch {
                 guard isRegistrationStillValid(generation: gen) else { return }
                 lastErrorDescription = error.localizedDescription
-                SecureLogger.warning("PushWakeup: registration attempt \(attempt)/\(maxAttempts) failed: \(lastErrorDescription)", category: .session)
+                SecureLogger.warning("PushWakeup: registration attempt \(attempt)/\(maxAttempts) failed: \(lastErrorDescription)", category: .push)
                 if attempt < maxAttempts {
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                     guard isRegistrationStillValid(generation: gen) else { return }

@@ -15,7 +15,7 @@ extension String {
         // when the string cannot possibly contain a 40+ char token, "password", or "peerID:".
         let utf8Count = utf8.count
         let mightHaveLongToken = utf8Count >= 40
-        let mightHavePassword = utf8Count >= 8 && self.contains("password")
+        let mightHavePassword = utf8Count >= 8 && containsPasswordKeyword(self)
         let mightHavePeerID = utf8Count >= 16 && self.contains("peerID:")
         if !mightHaveLongToken && !mightHavePassword && !mightHavePeerID {
             return self
@@ -48,8 +48,8 @@ extension String {
         }
 
         if mightHavePassword {
-            // Remove potential passwords (assuming they're in quotes or after "password:")
-            let passwordPattern = #/password["\s:=]+["']?[^"'\s]+["']?/#
+            // Remove potential passwords (case-insensitive, after "password:" / "password=")
+            let passwordPattern = #/(?i)password["\s:=]+["']?[^"'\s]+["']?/#
             sanitized = sanitized.replacing(passwordPattern) { _ in
                 "password: <redacted>"
             }
@@ -70,7 +70,34 @@ extension String {
     }
 }
 
-// MARK: - Cache Helpers
+// MARK: - Fast Keyword Scan & Cache Helpers
+
+private func containsPasswordKeyword(_ string: String) -> Bool {
+    // ASCII lowercase bytes for "password"
+    let needle: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+        0x70, 0x61, 0x73, 0x73, 0x77, 0x6f, 0x72, 0x64
+    )
+    return string.utf8.withContiguousStorageIfAvailable { bytes in
+        let count = bytes.count
+        guard count >= 8 else { return false }
+        let limit = count &- 8
+        var i = 0
+        while i <= limit {
+            if (bytes[i] | 0x20) == needle.0 &&
+                (bytes[i &+ 1] | 0x20) == needle.1 &&
+                (bytes[i &+ 2] | 0x20) == needle.2 &&
+                (bytes[i &+ 3] | 0x20) == needle.3 &&
+                (bytes[i &+ 4] | 0x20) == needle.4 &&
+                (bytes[i &+ 5] | 0x20) == needle.5 &&
+                (bytes[i &+ 6] | 0x20) == needle.6 &&
+                (bytes[i &+ 7] | 0x20) == needle.7 {
+                return true
+            }
+            i &+= 1
+        }
+        return false
+    } ?? (string.range(of: "password", options: [.caseInsensitive, .literal]) != nil)
+}
 
 private final class SanitizedStringCache: @unchecked Sendable {
     // NSCache is documented by Foundation as thread-safe.

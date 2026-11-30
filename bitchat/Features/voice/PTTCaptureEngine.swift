@@ -127,7 +127,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
         engine = AVAudioEngine()
         let inputFormat = engine.inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            SecureLogger.error("PTT: capture input unavailable (input reports \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch)", category: .session)
+            SecureLogger.error("PTT: capture input unavailable (input reports \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch)", category: .voice)
             throw CaptureError.inputUnavailable
         }
         guard let resampler = PTTInputResampler(inputFormat: inputFormat),
@@ -173,7 +173,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
         do {
             try engine.start()
         } catch {
-            SecureLogger.error("PTT: capture engine failed to start (input: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch): \(error)", category: .session)
+            SecureLogger.error("PTT: capture engine failed to start (input: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch): \(error)", category: .voice)
             if let observer = configChangeObserver {
                 NotificationCenter.default.removeObserver(observer)
                 configChangeObserver = nil
@@ -183,7 +183,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
             throw error
         }
         engineStarted = true
-        SecureLogger.info("PTT: capture engine running (input: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch)", category: .session)
+        SecureLogger.info("PTT: capture engine running (input: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch)", category: .voice)
     }
 
     /// Stops capture and finalizes the `.m4a`. Returns the file URL and the
@@ -234,7 +234,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
             resampler = nil
         }
         releaseSessionToken()
-        SecureLogger.info("PTT: capture interrupted — burst finalized early", category: .session)
+        SecureLogger.info("PTT: capture interrupted — burst finalized early", category: .voice)
     }
 
     /// Touching `inputNode` on an engine that never started instantiates its
@@ -277,7 +277,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
         do {
             try file?.write(from: resampled)
         } catch {
-            SecureLogger.error("PTT capture file write failed: \(error)", category: .session)
+            SecureLogger.error("PTT capture file write failed: \(error)", category: .voice)
         }
 
         guard let frames = encoder?.encode(resampled), !frames.isEmpty else { return }

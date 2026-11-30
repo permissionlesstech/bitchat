@@ -346,7 +346,7 @@ final class NostrPeerRouteStore: ObservableObject {
                 let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
                 try store.writeRaw(sealed)
             } catch {
-                SecureLogger.error("Failed to persist Nostr peer routes: \(error)", category: .session)
+                SecureLogger.error("Failed to persist Nostr peer routes: \(error)", category: .nostr)
             }
         }
     }

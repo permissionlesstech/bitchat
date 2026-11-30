@@ -106,7 +106,7 @@ private extension GeoRelayDirectoryDependencies {
                     do {
                         try data.write(to: url, options: .atomic)
                     } catch {
-                        SecureLogger.warning("GeoRelayDirectory: background cache write failed: \(error)", category: .session)
+                        SecureLogger.warning("GeoRelayDirectory: background cache write failed: \(error)", category: .nostr)
                     }
                 }
             },
@@ -530,7 +530,7 @@ final class GeoRelayDirectory {
         entries = parsed
         persistCache(csv)
         dependencies.userDefaults.set(dependencies.now(), forKey: lastFetchKey)
-        SecureLogger.info("GeoRelayDirectory: refreshed \(parsed.count) relays from remote", category: .session)
+        SecureLogger.info("GeoRelayDirectory: refreshed \(parsed.count) relays from remote", category: .nostr)
         isFetching = false
         retryAttempt = 0
         cancelRetry()
@@ -542,11 +542,11 @@ final class GeoRelayDirectory {
     private func handleFetchFailure(_ reason: FetchFailure) {
         switch reason {
         case .torNotReady:
-            SecureLogger.warning("GeoRelayDirectory: Tor not ready; scheduling retry", category: .session)
+            SecureLogger.warning("GeoRelayDirectory: Tor not ready; scheduling retry", category: .nostr)
         case .invalidData:
-            SecureLogger.warning("GeoRelayDirectory: remote fetch returned invalid data; scheduling retry", category: .session)
+            SecureLogger.warning("GeoRelayDirectory: remote fetch returned invalid data; scheduling retry", category: .nostr)
         case .network(let errorDescription):
-            SecureLogger.warning("GeoRelayDirectory: remote fetch failed with error: \(errorDescription)", category: .session)
+            SecureLogger.warning("GeoRelayDirectory: remote fetch failed with error: \(errorDescription)", category: .nostr)
         }
         isFetching = false
         scheduleRetry()
@@ -583,7 +583,7 @@ final class GeoRelayDirectory {
         do {
             try dependencies.writeData(data, url)
         } catch {
-            SecureLogger.warning("GeoRelayDirectory: failed to write cache: \(error)", category: .session)
+            SecureLogger.warning("GeoRelayDirectory: failed to write cache: \(error)", category: .nostr)
         }
     }
 
@@ -625,7 +625,7 @@ final class GeoRelayDirectory {
             return entries
         }
 
-        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .session)
+        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .nostr)
         return []
     }
 
@@ -654,7 +654,7 @@ final class GeoRelayDirectory {
             return entries
         }
 
-        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .session)
+        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .nostr)
         return []
     }
 

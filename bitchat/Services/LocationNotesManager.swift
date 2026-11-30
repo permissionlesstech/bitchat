@@ -281,7 +281,7 @@ final class LocationNotesManager: ObservableObject {
         self.allGeohashes = all
         self.validGeohashes = Set(all)
         if !Geohash.isValidGeohash(norm) {
-            SecureLogger.warning("LocationNotesManager: invalid geohash '\(norm)' (expected 1-12 valid base32 chars)", category: .session)
+            SecureLogger.warning("LocationNotesManager: invalid geohash '\(norm)' (expected 1-12 valid base32 chars)", category: .nostr)
         }
         ownPubkey = (try? dependencies.deriveIdentity(norm))?.publicKeyHex.lowercased()
         ownPublicPubkey = (try? dependencies.publicIdentity())?.publicKeyHex.lowercased()
@@ -458,7 +458,7 @@ final class LocationNotesManager: ObservableObject {
             initialLoadComplete = true
             state = .noRelays
             errorMessage = Strings.noRelays
-            SecureLogger.warning("LocationNotesManager: no geo relays for geohash=\(geohash)", category: .session)
+            SecureLogger.warning("LocationNotesManager: no geo relays for geohash=\(geohash)", category: .nostr)
             return
         }
 
@@ -914,7 +914,7 @@ final class LocationNotesManager: ObservableObject {
         guard dependencies.anyRelayConnected(relays) else { return }
         connectivityRetryTimer?.invalidate()
         connectivityRetryTimer = nil
-        SecureLogger.debug("LocationNotesManager: relay came up, retrying notes fetch for \(geohash)", category: .session)
+        SecureLogger.debug("LocationNotesManager: relay came up, retrying notes fetch for \(geohash)", category: .nostr)
         refresh()
     }
 
@@ -935,7 +935,7 @@ final class LocationNotesManager: ObservableObject {
         guard dependencies.activationAllowed(), !relays.isEmpty else {
             state = relays.isEmpty ? .noRelays : .connecting
             errorMessage = Strings.noRelays
-            SecureLogger.warning("LocationNotesManager: send blocked, relays unavailable for geohash=\(geohash)", category: .session)
+            SecureLogger.warning("LocationNotesManager: send blocked, relays unavailable for geohash=\(geohash)", category: .nostr)
             return
         }
         do {
@@ -963,7 +963,7 @@ final class LocationNotesManager: ObservableObject {
                 replyTo: replyTo
             )
         } catch {
-            SecureLogger.error("LocationNotesManager: failed to send note: \(error)", category: .session)
+            SecureLogger.error("LocationNotesManager: failed to send note: \(error)", category: .nostr)
             errorMessage = Strings.failedToSend(error.localizedDescription)
         }
     }
@@ -1001,7 +1001,7 @@ final class LocationNotesManager: ObservableObject {
                 ownPublicPubkey = persistent.publicKeyHex.lowercased()
             }
         } catch {
-            SecureLogger.error("LocationNotesManager: failed to derive identity: \(error)", category: .session)
+            SecureLogger.error("LocationNotesManager: failed to derive identity: \(error)", category: .nostr)
             errorMessage = Strings.failedToSend(error.localizedDescription)
             return false
         }
@@ -1046,7 +1046,7 @@ final class LocationNotesManager: ObservableObject {
             )
             return true
         } catch {
-            SecureLogger.error("LocationNotesManager: failed to send feed note: \(error)", category: .session)
+            SecureLogger.error("LocationNotesManager: failed to send feed note: \(error)", category: .nostr)
             errorMessage = Strings.failedToSend(error.localizedDescription)
             return false
         }
@@ -1167,7 +1167,7 @@ final class LocationNotesManager: ObservableObject {
                 return true
             }
         } catch {
-            SecureLogger.error("LocationNotesManager: failed to toggle reaction: \(error)", category: .session)
+            SecureLogger.error("LocationNotesManager: failed to toggle reaction: \(error)", category: .nostr)
             errorMessage = Strings.failedToSend(error.localizedDescription)
             return false
         }
@@ -1223,7 +1223,7 @@ final class LocationNotesManager: ObservableObject {
             }
             return true
         } catch {
-            SecureLogger.error("LocationNotesManager: failed to delete note: \(error)", category: .session)
+            SecureLogger.error("LocationNotesManager: failed to delete note: \(error)", category: .nostr)
             return false
         }
     }
@@ -1245,7 +1245,7 @@ final class LocationNotesManager: ObservableObject {
             }
             notes = Array(notes.prefix(maxNotesInMemory))
             pruneReactionState(forEvictedTargetIDs: evictedTargetIDs)
-            SecureLogger.debug("LocationNotesManager: trimmed \(removed) old notes (cap: \(maxNotesInMemory))", category: .session)
+            SecureLogger.debug("LocationNotesManager: trimmed \(removed) old notes (cap: \(maxNotesInMemory))", category: .nostr)
         }
     }
 
@@ -1278,7 +1278,7 @@ final class LocationNotesManager: ObservableObject {
         let normalizedGeohash = geohash.lowercased()
         let relays = dependencies.relayLookup(normalizedGeohash, TransportConfig.nostrGeoRelayCount)
         guard dependencies.activationAllowed(), !relays.isEmpty else {
-            SecureLogger.warning("LocationNotesManager: drop blocked, relays unavailable for geohash=\(normalizedGeohash)", category: .session)
+            SecureLogger.warning("LocationNotesManager: drop blocked, relays unavailable for geohash=\(normalizedGeohash)", category: .nostr)
             return false
         }
         do {
@@ -1293,7 +1293,7 @@ final class LocationNotesManager: ObservableObject {
             dependencies.sendEvent(event, relays)
             return true
         } catch {
-            SecureLogger.error("LocationNotesManager: failed to post drop: \(error)", category: .session)
+            SecureLogger.error("LocationNotesManager: failed to post drop: \(error)", category: .nostr)
             return false
         }
     }
