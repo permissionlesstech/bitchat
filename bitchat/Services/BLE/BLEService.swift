@@ -1314,9 +1314,9 @@ final class BLEService: NSObject {
         peerRegistry.reachablePeers(advertising: .bridge, now: Date())
     }
 
-    /// A rendezvous cell advertised by a bridge-capable peer's announce.
+    /// A rendezvous cell advertised by a reachable bridge-capable peer's announce.
     func advertisedBridgeGeohash() -> String? {
-        peerRegistry.advertisedBridgeGeohash()
+        peerRegistry.advertisedBridgeGeohash(now: Date())
     }
 
     /// The rendezvous cell this device advertises in its own announces while
