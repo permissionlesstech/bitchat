@@ -234,6 +234,39 @@ struct BridgeServiceTests {
         #expect(fixture.service.activeCell == "u4prux")
     }
 
+    /// No announce or disconnect re-reads a peer's cell, so the maintenance
+    /// tick must: the cell follows the reachable gateways, and goes with them.
+    @Test func maintenanceTickMovesAndDropsAPeerCell() {
+        let fixture = Fixture(enabled: true)
+        fixture.locationCell = nil
+        fixture.meshAdvertisedCell = "u4prux"
+        fixture.service.refreshRendezvous()
+        #expect(fixture.service.activeCell == "u4prux")
+
+        fixture.meshAdvertisedCell = "u4pruw"
+        fixture.fireScheduledTimers()
+        #expect(fixture.service.activeCell == "u4pruw")
+
+        let closedBefore = fixture.closedSubscriptions
+        fixture.meshAdvertisedCell = nil
+        fixture.fireScheduledTimers()
+        #expect(fixture.service.activeCell == nil)
+        #expect(fixture.closedSubscriptions == closedBefore + 1)
+    }
+
+    @Test func maintenanceTickKeepsTheOwnCellAndAsksForAFix() {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let opened = fixture.openedSubscriptions.count
+        let fixRequests = fixture.locationFixRequests
+
+        fixture.fireScheduledTimers()
+
+        #expect(fixture.service.activeCell == Self.cell)
+        #expect(fixture.openedSubscriptions.count == opened)
+        #expect(fixture.locationFixRequests == fixRequests + 1)
+    }
+
     @Test func ownLocationCellNeedsLocationAccess() {
         let channels = GeohashChannelLevel.allCases.map {
             GeohashChannel(level: $0, geohash: String("u4pruydqqvj".prefix($0.precision)))

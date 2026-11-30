@@ -506,11 +506,13 @@ final class BridgeService: ObservableObject {
             self.presenceTimerArmed = false
             self.publishPresence()
             self.pruneParticipants()
-            // Location refresh: migrates cells on a moving device and
-            // recovers a launch that raced the permission callback.
-            if self.activeCell == nil {
-                self.refreshRendezvous()
-            } else {
+            // Re-resolve the cell on every tick: nothing else re-reads a cell
+            // taken from a bridge peer, so it must go once that peer is no
+            // longer reachable. Without a cell this also asks for a fix,
+            // which recovers a launch that raced the permission callback.
+            self.refreshRendezvous()
+            // Location refresh: migrates cells on a moving device.
+            if self.activeCell != nil {
                 self.requestLocationFix?()
             }
             self.armPresenceTimerIfNeeded()
