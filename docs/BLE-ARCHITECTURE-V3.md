@@ -171,7 +171,7 @@ throughput is nowhere near what one serial queue sustains.
      frames and hands `(packet, linkID)` up through
      `ingestDecodedPacket` (which captures the panic lifecycle at the
      handoff); `attributeAndHandlePacket` resolves the sender binding,
-     admits or rejects the claimed sender, applies raw-announce
+     admits or rejects the claimed sender, applies verified-announce
      binding, and records ingress — all on the engine. Per-link frame
      order is preserved end to end (both queues are serial), which
      supersedes the old batch-local TOCTOU binding.

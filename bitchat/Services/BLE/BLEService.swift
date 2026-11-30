@@ -100,10 +100,9 @@ final class BLEService: NSObject {
     // Throttle for re-broadcasting our own (unchanged) bundle
     // (engine-confined).
     var lastPrekeyBundleSentAt: Date?
-    // Prekey bundles that arrived before their owner's verified announce bound
-    // a signing key. Over the air a bundle can still arrive before the
-    // announce it depends on; we retain the latest such bundle per owner
-    // (bounded) and re-attempt attribution when the announce lands.
+    // Prekey bundles that arrived before Noise authentication (0x21) bound
+    // their owner's signing key. We retain the latest such bundle per owner
+    // (bounded) and re-attempt attribution when that key arrives.
     // Engine-confined.
     var pendingPrekeyBundles: [PeerID: BitchatPacket] = [:]
     static let pendingPrekeyBundleCap = 64
@@ -3155,7 +3154,7 @@ extension BLEService {
 
     /// The bleQueue → engine handoff for every frame the link layer
     /// decodes: the radio side hands up (packet, linkID) and all
-    /// attribution — binding lookup, spoof rejection, raw-announce
+    /// attribution — binding lookup, spoof rejection, verified-announce
     /// binding, ingress recording — happens on the engine, the queue that
     /// owns the identity domain. Captures the panic lifecycle at the
     /// handoff, like `handleReceivedPacket`.
@@ -3181,10 +3180,11 @@ extension BLEService {
     }
 
     /// Engine-confined attribution: resolves the link's bound owner,
-    /// admits or rejects the claimed sender, lets a direct raw announce
-    /// bind an unbound link (rotation rebinds still require a verified
-    /// announce — `rebindLinkAfterVerifiedDirectAnnounce`), records
-    /// ingress, and hands the packet to the handler pipeline.
+    /// admits or rejects the claimed sender, lets a duplicate copy of an
+    /// already verified direct announce bind an unbound link (the first
+    /// copy binds in `handleAnnounce` after verification —
+    /// `rebindLinkAfterVerifiedDirectAnnounce`), records ingress, and
+    /// hands the packet to the handler pipeline.
     private func attributeAndHandlePacket(
         _ packet: BitchatPacket,
         link: BLEIngressLinkID,

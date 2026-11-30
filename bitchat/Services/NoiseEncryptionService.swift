@@ -470,8 +470,8 @@ final class NoiseEncryptionService {
         )
     }
 
-    /// Verify a peer's bundle signature against their announce-bound Ed25519
-    /// signing key.
+    /// Verify a peer's bundle signature against their Noise-authenticated
+    /// Ed25519 signing key.
     func verifyPrekeyBundleSignature(_ bundle: PrekeyBundle, signingPublicKey: Data) -> Bool {
         verifySignature(bundle.signature, for: bundle.signableBytes(), publicKey: signingPublicKey)
     }
