@@ -370,6 +370,24 @@ struct BLEFragmentAssemblyBufferTests {
         #expect(stalled.isEmpty)
     }
 
+    @Test
+    func stalledBroadcastRequestSyncAssembliesAreNotReportedForResync() throws {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let fragment = makeFragmentPacket(
+            fragmentID: Data(repeating: 0x0C, count: 8),
+            index: 0,
+            total: 2,
+            originalType: MessageType.requestSync.rawValue,
+            fragmentData: Data([0x01])
+        )
+        let header = try #require(BLEFragmentHeader(packet: fragment))
+
+        let t0 = Date(timeIntervalSince1970: 100)
+        _ = buffer.append(header, maxInFlightAssemblies: 8, now: t0)
+        let stalled = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.addingTimeInterval(60))
+        #expect(stalled.isEmpty)
+    }
+
     private func makePacket(payload: Data, timestamp: UInt64 = 0x0102030405) -> BitchatPacket {
         BitchatPacket(
             type: MessageType.message.rawValue,

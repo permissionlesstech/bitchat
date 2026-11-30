@@ -20,6 +20,11 @@ struct BLEFragmentHeader: Equatable {
         String(format: "%016llx", key.id)
     }
 
+    static func originalType(in payload: Data) -> UInt8? {
+        guard payload.count >= 13 else { return nil }
+        return payload[payload.startIndex + 12]
+    }
+
     init(
         key: BLEFragmentKey,
         index: Int,
@@ -42,7 +47,7 @@ struct BLEFragmentHeader: Equatable {
 
     init?(packet: BitchatPacket, rsrResponder: PeerID? = nil) {
         // Minimum header: 8 bytes ID + 2 index + 2 total + 1 type.
-        guard packet.payload.count >= 13 else { return nil }
+        guard let originalType = Self.originalType(in: packet.payload) else { return nil }
 
         var senderU64: UInt64 = 0
         for byte in packet.senderID.prefix(8) {
@@ -69,7 +74,7 @@ struct BLEFragmentHeader: Equatable {
         self.key = BLEFragmentKey(sender: senderU64, id: fragmentU64)
         self.index = index
         self.total = total
-        self.originalType = packet.payload[12]
+        self.originalType = originalType
         self.fragmentData = Data(packet.payload.suffix(from: 13))
         self.isBroadcastFragment = isBroadcastFragment
         self.isRSR = packet.isRSR
@@ -226,6 +231,7 @@ struct BLEFragmentAssemblyBuffer {
         var candidates: [(key: BLEFragmentKey, lastFragmentAt: Date)] = []
         for (key, assembly) in assembliesByKey {
             guard assembly.isBroadcast,
+                  assembly.originalType != MessageType.requestSync.rawValue,
                   assembly.receivedCount < assembly.total,
                   now.timeIntervalSince(assembly.lastFragmentAt) >= stalledAfter else { continue }
             if let lastRequest = assembly.lastResyncRequestAt,
