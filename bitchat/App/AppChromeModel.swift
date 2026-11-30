@@ -38,6 +38,21 @@ final class AppChromeModel {
     /// whenever another root tab, Place Feed, Places list, or DM is visible.
     var visibleGeohashChat: String?
 
+    #if os(iOS)
+    /// Live probe returning whether the book-split layout currently reveals a
+    /// location surface (Places directory/globe, Place chat, or Place feed),
+    /// or `nil` when in single-column mode.
+    @ObservationIgnored private var splitLayoutScreenshotProbe: (@MainActor () -> Bool?)?
+
+    var splitLayoutShowsLocation: Bool? {
+        splitLayoutScreenshotProbe?()
+    }
+
+    func setSplitLayoutScreenshotProbe(_ probe: (@MainActor () -> Bool?)?) {
+        splitLayoutScreenshotProbe = probe
+    }
+    #endif
+
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let onPanicWipe: () -> Void
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()

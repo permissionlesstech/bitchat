@@ -101,6 +101,14 @@ final class VoiceRecordingViewModel {
     /// older hold may still deliver its file, but it must never mutate the UI
     /// state of a newer hold.
     @ObservationIgnored private var holdGeneration: UInt64 = 0
+    /// Monotonic panic-wipe epoch, separate from `holdGeneration` so starting
+    /// a second press during finalize padding does not discard the just-released
+    /// voice note, while a panic wipe blocks every in-flight delivery.
+    @ObservationIgnored private var panicEpoch: UInt64 = 0
+    /// Control token owning the active hold, so a departing view's `onDisappear`
+    /// (e.g. sheet dismissing during unfold) never cancels a newer hold started
+    /// by another presenter.
+    private(set) var holdOwner: AnyHashable? = nil
     @ObservationIgnored private var hintDismissTask: Task<Void, Never>?
 
     func formattedDuration(for date: Date) -> String {
@@ -112,8 +120,13 @@ final class VoiceRecordingViewModel {
         return String(format: "%02d:%02d.%02d", minutes, seconds, centiseconds)
     }
 
-    func start(shouldShow: Bool, target: VoiceNoteTarget? = nil) {
+    func start(
+        shouldShow: Bool,
+        target: VoiceNoteTarget? = nil,
+        owner: AnyHashable? = nil
+    ) {
         guard shouldShow, state == .idle else { return }
+        guard holdOwner == nil || holdOwner == owner else { return }
         clearBriefHint()
         holdGeneration &+= 1
         let generation = holdGeneration
@@ -129,6 +142,7 @@ final class VoiceRecordingViewModel {
         SecureLogger.info("PTT: mic hold began (backend: \(session.isLive ? "live" : "classic"))", category: .voice)
         activeSession = session
         capturedTarget = target
+        holdOwner = owner
         isLockedRecording = false
         audioLevel = 0
         state = .requestingPermission
@@ -141,6 +155,7 @@ final class VoiceRecordingViewModel {
             guard granted else {
                 state = .permissionDenied
                 activeSession = nil
+                holdOwner = nil
                 return
             }
             state = .preparing
@@ -169,6 +184,7 @@ final class VoiceRecordingViewModel {
                       activeSession === session
                 else { return }
                 activeSession = nil
+                holdOwner = nil
                 state = .idle
             } catch {
                 SecureLogger.error("Voice recording failed to start: \(error)", category: .voice)
@@ -205,6 +221,7 @@ final class VoiceRecordingViewModel {
                     }
                 }
                 activeSession = nil
+                holdOwner = nil
                 state = .error(message: String(localized: "voice.error.start_failed", defaultValue: "could not start recording.", comment: "Alert message when the recorder fails to start"))
             }
         }
@@ -216,17 +233,26 @@ final class VoiceRecordingViewModel {
         WalkieFeedback.detent()
     }
 
-    func stopLockedRecording(completion: ((URL, VoiceNoteTarget?) -> Void)?) {
+    func stopLockedRecording(
+        owner: AnyHashable? = nil,
+        completion: ((URL, VoiceNoteTarget?) -> Void)?
+    ) {
+        if let owner, let holdOwner, holdOwner != owner { return }
         isLockedRecording = false
-        finish(completion: completion)
+        finish(owner: owner, completion: completion)
     }
 
-    func finish(completion: ((URL, VoiceNoteTarget?) -> Void)?) {
+    func finish(
+        owner: AnyHashable? = nil,
+        completion: ((URL, VoiceNoteTarget?) -> Void)?
+    ) {
+        if let owner, let holdOwner, holdOwner != owner { return }
         let previousState = state
         let wasLive = isLiveStreaming
 
         switch previousState {
         case .permissionDenied, .error:
+            holdOwner = nil
             return
         case .idle, .requestingPermission, .preparing, .recording:
             break
@@ -236,9 +262,11 @@ final class VoiceRecordingViewModel {
         isLiveStreaming = false
         isLockedRecording = false
         audioLevel = 0
+        holdOwner = nil
         let session = activeSession
         let target = capturedTarget
         let generation = holdGeneration
+        let epoch = panicEpoch
         activeSession = nil
         capturedTarget = nil
 
@@ -264,9 +292,9 @@ final class VoiceRecordingViewModel {
         Task {
             let finalDuration = Date().timeIntervalSince(startDate)
             if let url = await session.finish() {
-                // Panic and a newer hold both invalidate this completion.
-                // Never route an old recording using a post-panic target.
-                guard generation == holdGeneration else {
+                // Only panic wipes discard a released note; a newer press
+                // started during finalize padding lets the finished note deliver.
+                guard epoch == panicEpoch else {
                     try? FileManager.default.removeItem(at: url)
                     return
                 }
@@ -274,7 +302,7 @@ final class VoiceRecordingViewModel {
                     at: url,
                     duration: finalDuration
                 ) else {
-                    guard state == .idle else { return }
+                    guard generation == holdGeneration, state == .idle else { return }
                     state = .error(
                         message: finalDuration < VoiceRecorder.minRecordingDuration
                         ? String(localized: "voice.error.too_short", defaultValue: "recording is too short.", comment: "Alert message when a voice note is released too quickly to save")
@@ -294,18 +322,27 @@ final class VoiceRecordingViewModel {
         }
     }
 
-    func cancel() {
-        finish(completion: nil)
+    func cancel(owner: AnyHashable? = nil) {
+        finish(owner: owner, completion: nil)
+    }
+
+    /// Called when a mic control disappears (sheet dismissal, layout change,
+    /// tab switch). Only cancels a hold owned by `owner`.
+    func controlRemoved(owner: AnyHashable) {
+        guard holdOwner == owner else { return }
+        finish(owner: owner, completion: nil)
     }
 
     /// Invalidates in-flight permission/start/finalize callbacks and tears
     /// down an active microphone before the panic transaction continues.
     func panicWipe() {
+        panicEpoch &+= 1
         holdGeneration &+= 1
         clearBriefHint()
         let session = activeSession
         activeSession = nil
         capturedTarget = nil
+        holdOwner = nil
         state = .idle
         isLiveStreaming = false
         isLockedRecording = false

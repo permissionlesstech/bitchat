@@ -403,7 +403,7 @@ public struct BinaryProtocol {
                     offset &+= 2
                 }
                 guard originalSize >= 0 && originalSize <= maxPayloadSize else {
-                    SecureLogger.debug("🚫 Compressed payload for type \(type) declares \(originalSize) bytes (cap \(maxPayloadSize))", category: .security)
+                    SecureLogger.warning("🚫 Compressed payload for type \(type) declares \(originalSize) bytes (cap \(maxPayloadSize))", category: .security)
                     return nil
                 }
                 let compressedSize = payloadLength &- lengthFieldBytes
@@ -411,7 +411,7 @@ public struct BinaryProtocol {
 
                 let ratioCap = PacketPayloadLimits.maxDeflateRatio(forType: type)
                 guard originalSize <= compressedSize * ratioCap else {
-                    SecureLogger.debug("🚫 Impossible compression ratio: \(originalSize) bytes from \(compressedSize)", category: .security)
+                    SecureLogger.warning("🚫 Impossible compression ratio for type \(type): \(originalSize) bytes from \(compressedSize) (max \(ratioCap)x)", category: .security)
                     return nil
                 }
 

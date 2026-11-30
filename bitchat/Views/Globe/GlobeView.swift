@@ -95,7 +95,6 @@ struct GlobeActivityBeacon: Equatable, Sendable, Identifiable {
 /// crosshair at the screen center.
 struct GlobeView: View {
     @ObservedObject var state: GlobeState
-    @ObservedObject private var camera: GlobeCameraState
     let colors: GlobeColors
     let world: GlobeWorldData
     let activityBeacons: [GlobeActivityBeacon]
@@ -115,7 +114,6 @@ struct GlobeView: View {
         activityBeacons: [GlobeActivityBeacon] = []
     ) {
         self.state = state
-        self._camera = ObservedObject(wrappedValue: state.camera)
         self.colors = colors
         self.world = world
         self.activityBeacons = activityBeacons
@@ -128,27 +126,22 @@ struct GlobeView: View {
                 GlobeStarfield(color: colors.star)
                     .equatable()
 
-                let renderer = GlobeRenderer(
-                    centerLat: camera.centerLat,
-                    centerLon: camera.centerLon,
-                    radius: state.globeRadius,
-                    zoom: camera.zoom,
+                GlobeCanvasView(
+                    camera: state.camera,
+                    baseRadius: state.baseRadius,
                     selectedGeohash: state.selectedGeohash,
-                    detail: state.frameDetail,
                     colors: colors,
                     world: world,
                     activityBeacons: activityBeacons,
-                    pixel: 1 / max(displayScale, 1),
+                    displayScale: displayScale,
                     fontDesign: theme.bodyFontDesign
                 )
-                Canvas(rendersAsynchronously: false) { context, size in
-                    renderer.draw(in: &context, size: size)
-                }
 
                 GlobeTouchLayer(state: state)
+                    .equatable()
 
                 // Isolated so its GPU opacity pulse never redraws the globe geometry.
-                GlobeCrosshair(color: colors.accent, isInMotion: state.isInMotion)
+                GlobeCrosshairOverlay(camera: state.camera, color: colors.accent)
                     .allowsHitTesting(false)
             }
             .onAppear { updateViewport(proxy.size) }
@@ -174,6 +167,46 @@ struct GlobeView: View {
     private func updateViewport(_ size: CGSize) {
         let minDim = Double(min(size.width, size.height))
         state.setViewport(baseRadius: minDim * 0.44, screenMin: minDim, animateIntro: !reduceMotion)
+    }
+}
+
+private struct GlobeCanvasView: View {
+    @ObservedObject var camera: GlobeCameraState
+    let baseRadius: Double
+    let selectedGeohash: String
+    let colors: GlobeColors
+    let world: GlobeWorldData
+    let activityBeacons: [GlobeActivityBeacon]
+    let displayScale: CGFloat
+    let fontDesign: Font.Design
+
+    var body: some View {
+        let renderer = GlobeRenderer(
+            centerLat: camera.centerLat,
+            centerLon: camera.centerLon,
+            radius: baseRadius * camera.zoom,
+            zoom: camera.zoom,
+            selectedGeohash: selectedGeohash,
+            detail: camera.resolvedDetail,
+            colors: colors,
+            world: world,
+            activityBeacons: activityBeacons,
+            pixel: 1 / max(displayScale, 1),
+            fontDesign: fontDesign
+        )
+        Canvas(rendersAsynchronously: false) { context, size in
+            renderer.draw(in: &context, size: size)
+        }
+    }
+}
+
+private struct GlobeCrosshairOverlay: View {
+    @ObservedObject var camera: GlobeCameraState
+    let color: Color
+
+    var body: some View {
+        GlobeCrosshair(color: color, isInMotion: camera.isInMotion)
+            .equatable()
     }
 }
 
@@ -229,13 +262,16 @@ private struct GlobeStarfield: View, Equatable {
     }
 }
 
-private struct GlobeCrosshair: View {
+private struct GlobeCrosshair: View, Equatable {
     let color: Color
     let isInMotion: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-    @State private var pulseDimmed = false
+
+    static func == (lhs: GlobeCrosshair, rhs: GlobeCrosshair) -> Bool {
+        lhs.color == rhs.color && lhs.isInMotion == rhs.isInMotion
+    }
 
     private var isPaused: Bool {
         isInMotion || reduceMotion || scenePhase != .active || isLowPowerMode
@@ -262,27 +298,20 @@ private struct GlobeCrosshair: View {
             context.stroke(path, with: shading, lineWidth: 1.6)
             context.fill(Path(ellipseIn: CGRect(x: cx - 1.8, y: cy - 1.8, width: 3.6, height: 3.6)), with: shading)
         }
-        .opacity(isPaused ? 0.9 : (pulseDimmed ? 0.45 : 1.0))
-        .onAppear { syncPulseAnimation() }
-        .onChange(of: isPaused) { syncPulseAnimation() }
+        .modifier(
+            PulsingOpacityModifier(
+                active: !isPaused,
+                minOpacity: 0.45,
+                pausedOpacity: 0.9,
+                pulseAnimation: .timingCurve(0.4, 0.0, 0.2, 1.0, duration: 1.1).repeatForever(autoreverses: true),
+                pauseAnimation: .linear(duration: 0.12)
+            )
+        )
         .onReceive(
             NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
                 .receive(on: RunLoop.main)
         ) { _ in
             isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-        }
-    }
-
-    private func syncPulseAnimation() {
-        if isPaused {
-            withAnimation(.linear(duration: 0.12)) {
-                pulseDimmed = false
-            }
-        } else {
-            pulseDimmed = false
-            withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
-                pulseDimmed = true
-            }
         }
     }
 }

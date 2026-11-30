@@ -335,53 +335,138 @@ struct BLEFragmentHandlerTests {
     }
 
     @Test
-    func fragmentedRequestSyncIsRejectedBeforeAssembly() {
-        let recorder = Recorder()
-        let handler = makeHandler(recorder: recorder)
-        let packet = makeFragmentPacket(
+    func relayedAndRSRFragmentedRequestSyncAreRejectedBeforeAssembly() {
+        let relayedRecorder = Recorder()
+        let relayedHandler = makeHandler(recorder: relayedRecorder)
+        let relayed = makeFragmentPacket(
             sender: remotePeerID,
             index: 0,
             total: 2,
-            originalType: MessageType.requestSync.rawValue
+            originalType: MessageType.requestSync.rawValue,
+            ttl: TransportConfig.messageTTLDefault
         )
+        #expect(!relayedHandler.handle(relayed, from: remotePeerID))
+        #expect(relayedRecorder.trackedPackets.isEmpty)
+        #expect(relayedRecorder.appendedHeaders.isEmpty)
+        #expect(relayedRecorder.ingressChecks.isEmpty)
+        #expect(relayedRecorder.reinjectedPackets.isEmpty)
 
-        handler.handle(packet, from: remotePeerID)
-
-        #expect(recorder.trackedPackets.isEmpty)
-        #expect(recorder.appendedHeaders.isEmpty)
-        #expect(recorder.ingressChecks.isEmpty)
-        #expect(recorder.reinjectedPackets.isEmpty)
+        let rsrRecorder = Recorder()
+        let rsrHandler = makeHandler(recorder: rsrRecorder)
+        var rsrFragment = makeFragmentPacket(
+            sender: remotePeerID,
+            index: 0,
+            total: 2,
+            originalType: MessageType.requestSync.rawValue,
+            ttl: 0
+        )
+        rsrFragment.isRSR = true
+        #expect(!rsrHandler.handle(rsrFragment, from: remotePeerID))
+        #expect(rsrRecorder.trackedPackets.isEmpty)
+        #expect(rsrRecorder.appendedHeaders.isEmpty)
+        #expect(rsrRecorder.ingressChecks.isEmpty)
+        #expect(rsrRecorder.reinjectedPackets.isEmpty)
     }
 
     @Test
-    func reassembledRequestSyncDisguisedAsAnotherTypeIsDropped() throws {
-        let innerPacket = BitchatPacket(
-            type: MessageType.requestSync.rawValue,
-            senderID: Data(hexString: remotePeerID.id) ?? Data(),
-            recipientID: nil,
-            timestamp: 900_000,
-            payload: Data([0x01, 0x02]),
-            signature: nil,
-            ttl: 0
-        )
-        let reassembled = try #require(innerPacket.toBinaryData())
-
-        let recorder = Recorder()
-        recorder.appendResult = { header in
-            .complete(header: header, reassembledData: reassembled, started: false)
+    func linkLocalFragmentedRequestSyncReassemblesWithoutGossipTracking() throws {
+        let filterIDs = (0..<20).map { i in
+            Data([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, UInt8(i >> 8), UInt8(i & 0xFF)])
         }
-        let handler = makeHandler(recorder: recorder)
-        let packet = makeFragmentPacket(
-            sender: remotePeerID,
-            index: 1,
-            total: 2,
-            originalType: MessageType.message.rawValue
+        let filterString = try #require(RequestSyncPacket.encodeFragmentIdFilter(filterIDs))
+        let syncRequest = RequestSyncPacket(
+            p: 7,
+            m: 128,
+            data: Data((0..<128).map { UInt8($0 & 0xFF) }),
+            types: .fragment,
+            sinceTimestamp: 1_000_000,
+            fragmentIdFilter: filterString
         )
+        let syncPayload = syncRequest.encode()
 
-        handler.handle(packet, from: remotePeerID)
+        for recipient in [localPeerID.routingData, nil] {
+            let inner = BitchatPacket(
+                type: MessageType.requestSync.rawValue,
+                senderID: remotePeerID.routingData ?? Data(),
+                recipientID: recipient,
+                timestamp: 900_000,
+                payload: syncPayload,
+                signature: nil,
+                ttl: 0
+            )
+            let plan = try #require(BLEOutboundFragmentPlanner.makePlan(
+                packet: inner,
+                pad: false,
+                maxChunk: 150,
+                directedPeer: recipient != nil ? localPeerID : nil,
+                defaultChunkSize: 150,
+                bleMaxMTU: 185
+            ))
+            #expect(plan.fragmentPackets.count >= 2)
 
-        #expect(recorder.ingressChecks.isEmpty)
-        #expect(recorder.reinjectedPackets.isEmpty)
+            var buffer = BLEFragmentAssemblyBuffer()
+            let recorder = Recorder()
+            recorder.appendResult = { header in
+                buffer.append(header, maxInFlightAssemblies: 8)
+            }
+            let handler = makeHandler(recorder: recorder)
+
+            for fragment in plan.fragmentPackets {
+                let wire = try #require(fragment.toBinaryData(padding: false))
+                let decoded = try #require(BinaryProtocol.decode(wire))
+                #expect(handler.handle(decoded, from: remotePeerID, receivedFrom: remotePeerID))
+            }
+
+            #expect(recorder.trackedPackets.isEmpty)
+            #expect(recorder.ingressChecks.count == 1)
+            #expect(recorder.reinjectedPackets.count == 1)
+            let reinjected = try #require(recorder.reinjectedPackets.first?.packet)
+            #expect(reinjected.type == MessageType.requestSync.rawValue)
+            #expect(reinjected.ttl == 0)
+            #expect(RequestSyncPacket.decode(from: reinjected.payload)?.fragmentIdFilter == filterString)
+        }
+    }
+
+    @Test
+    func reassembledRequestSyncRejectsNonzeroTTLForeignRecipientAndSpoofedInnerSender() throws {
+        let thirdPeer = PeerID(str: "99AABBCCDDEEFF00")
+        let syncPayload = RequestSyncPacket(p: 4, m: 16, data: Data([0x01, 0x02]), types: .publicMessages).encode()
+        let invalidCases: [(sender: PeerID, recipient: PeerID?, ttl: UInt8)] = [
+            (remotePeerID, localPeerID, 1),
+            (remotePeerID, thirdPeer, 0),
+            (thirdPeer, localPeerID, 0)
+        ]
+
+        for testCase in invalidCases {
+            let inner = BitchatPacket(
+                type: MessageType.requestSync.rawValue,
+                senderID: testCase.sender.routingData ?? Data(),
+                recipientID: testCase.recipient?.routingData,
+                timestamp: 900_000,
+                payload: syncPayload,
+                signature: nil,
+                ttl: testCase.ttl
+            )
+            let reassembled = try #require(inner.toBinaryData(padding: false))
+
+            let recorder = Recorder()
+            recorder.appendResult = { header in
+                .complete(header: header, reassembledData: reassembled, started: false)
+            }
+            let handler = makeHandler(recorder: recorder)
+            let fragment = makeFragmentPacket(
+                sender: remotePeerID,
+                index: 0,
+                total: 1,
+                originalType: MessageType.requestSync.rawValue,
+                recipientID: localPeerID.routingData,
+                ttl: 0
+            )
+
+            #expect(!handler.handle(fragment, from: remotePeerID, receivedFrom: remotePeerID))
+            #expect(recorder.ingressChecks.isEmpty)
+            #expect(recorder.reinjectedPackets.isEmpty)
+        }
     }
 
     @Test
@@ -504,7 +589,8 @@ struct BLEFragmentHandlerTests {
         total: UInt16,
         originalType: UInt8 = MessageType.message.rawValue,
         chunk: Data = Data([0xAA, 0xBB]),
-        recipientID: Data? = nil
+        recipientID: Data? = nil,
+        ttl: UInt8 = TransportConfig.messageTTLDefault
     ) -> BitchatPacket {
         var payload = Data()
         payload.append(contentsOf: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]) // fragment ID
@@ -522,7 +608,7 @@ struct BLEFragmentHandlerTests {
             timestamp: 900_000,
             payload: payload,
             signature: nil,
-            ttl: TransportConfig.messageTTLDefault
+            ttl: ttl
         )
     }
 }

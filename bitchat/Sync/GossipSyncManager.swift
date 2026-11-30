@@ -406,6 +406,7 @@ final class GossipSyncManager {
             messages.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.seenCapacity), byteBudget: config.messageByteBudget)
             archiveDirty = true
         case .fragment:
+            guard BLEFragmentHeader.originalType(in: packet.payload) != MessageType.requestSync.rawValue else { return }
             let (idHex, entry) = Self.makeEntry(packet)
             fragments.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.fragmentCapacity), byteBudget: config.fragmentByteBudget)
         case .fileTransfer:
@@ -494,15 +495,13 @@ final class GossipSyncManager {
     }
 
     private func sendRequestSync(to peerID: PeerID, payload: Data) {
+        // Responders and RSR validation use the 8-byte routing ID, so derive it
+        // once, also for a long-form peer ID.
+        guard let recipient = peerID.routingData else { return }
+        let target = PeerID(hexData: recipient)
         // Register the request for RSR validation
-        requestSyncManager.registerRequest(to: peerID)
+        requestSyncManager.registerRequest(to: target)
 
-        let recipient: Data
-        if let decoded = Data(hexString: peerID.id) {
-            recipient = decoded.count > 8 ? Data(decoded.prefix(8)) : decoded
-        } else {
-            recipient = Data()
-        }
         let pkt = BitchatPacket(
             type: MessageType.requestSync.rawValue,
             senderID: mySenderIDData,
@@ -513,7 +512,7 @@ final class GossipSyncManager {
             ttl: 0 // local-only
         )
         let signed = delegate?.signPacketForBroadcast(pkt) ?? pkt
-        delegate?.sendPacket(to: peerID, packet: signed)
+        delegate?.sendPacket(to: target, packet: signed)
     }
 
     func handleRequestSync(from peerID: PeerID, request: RequestSyncPacket) {
@@ -945,8 +944,8 @@ final class GossipSyncManager {
             guard let self else { return }
             self.messages.remove { _ in true }
             if self.groupMessages.packets.isEmpty {
-                // Persist now rather than waiting for maintenance: a relaunch in
-                // the gap would restore the purged messages from disk.
+                // Wipe the file now rather than waiting for maintenance: a
+                // relaunch in the gap would restore the purged messages from disk.
                 self.archiveDirty = false
                 self.archive?.wipe()
             } else {

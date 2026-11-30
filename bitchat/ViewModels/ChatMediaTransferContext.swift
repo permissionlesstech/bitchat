@@ -40,7 +40,6 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
     var canSendMediaInCurrentContext: Bool { get }
     var selectedPrivateChatPeer: PeerID? { get }
     func nicknameForPeer(_ peerID: PeerID) -> String
-    func currentPublicSender() -> (name: String, peerID: PeerID)
 
     // MARK: Message state
     /// Appends a private message via the single-writer store intent.

@@ -1248,6 +1248,53 @@ struct GossipSyncManagerTests {
         #expect(echoes.isEmpty)
     }
 
+    @Test func onPublicPacketSeenIgnoresRequestSyncFragmentsAndTargetsRoutingDataForLongPeerID() async throws {
+        var config = GossipSyncManager.Config()
+        config.messageSyncIntervalSeconds = 0
+        config.fragmentSyncIntervalSeconds = 0
+        config.fileTransferSyncIntervalSeconds = 0
+        config.prekeyBundleSyncIntervalSeconds = 0
+        config.boardSyncIntervalSeconds = 0
+
+        let requestSyncManager = RequestSyncManager()
+        let manager = GossipSyncManager(myPeerID: myPeerID, config: config, requestSyncManager: requestSyncManager)
+        let delegate = RecordingDelegate()
+        manager.delegate = delegate
+
+        var fragmentPayload = Data([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
+        fragmentPayload.append(contentsOf: [0x00, 0x00, 0x00, 0x02])
+        fragmentPayload.append(MessageType.requestSync.rawValue)
+        fragmentPayload.append(contentsOf: [0xAA, 0xBB])
+        let requestSyncFragment = BitchatPacket(
+            type: MessageType.fragment.rawValue,
+            senderID: myPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: fragmentPayload,
+            signature: nil,
+            ttl: 0
+        )
+        manager.onPublicPacketSeen(requestSyncFragment)
+        manager._performMaintenanceSynchronously(now: Date())
+
+        let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: [.fragment])
+        manager.handleRequestSync(from: PeerID(str: "1122334455667788"), request: request)
+        manager._performMaintenanceSynchronously(now: Date())
+        #expect(delegate.packets.isEmpty)
+
+        let noiseKey = Data(repeating: 0xAB, count: 32)
+        let longPeerID = PeerID(str: noiseKey.hexEncodedString())
+        let expectedRoutingData = try #require(longPeerID.routingData)
+        manager.scheduleInitialSyncToPeer(longPeerID, delaySeconds: 0.0)
+        try await TestHelpers.waitFor({ delegate.packets.count == 1 }, timeout: TestConstants.settleTimeout)
+        #expect(delegate.lastPacket?.recipientID == expectedRoutingData)
+        // The send target and the RSR registration use the same 8-byte ID
+        // that ingress reports for the responder.
+        let routingPeerID = PeerID(hexData: expectedRoutingData)
+        #expect(delegate.lastTarget == routingPeerID)
+        #expect(requestSyncManager.isValidResponse(from: routingPeerID, isRSR: true))
+    }
+
 }
 
 private final class RecordingDelegate: GossipSyncManager.Delegate {
@@ -1255,6 +1302,7 @@ private final class RecordingDelegate: GossipSyncManager.Delegate {
     var connectedPeers: [PeerID] = []
     var syncTargetsAvailable = true
     private(set) var lastPacket: BitchatPacket?
+    private(set) var lastTarget: PeerID?
     private(set) var packets: [BitchatPacket] = []
     private let lock = NSLock()
 
@@ -1271,6 +1319,9 @@ private final class RecordingDelegate: GossipSyncManager.Delegate {
     }
 
     func sendPacket(to peerID: PeerID, packet: BitchatPacket) {
+        lock.lock()
+        lastTarget = peerID
+        lock.unlock()
         sendPacket(packet)
     }
 

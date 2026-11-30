@@ -210,7 +210,7 @@ private final class MockChatNostrContext: ChatNostrContext {
     var regionalGeohashes: Set<String> = []
 
     func isGeohashOutsideRegionalChannels(_ geohash: String) -> Bool {
-        !regionalGeohashes.isEmpty && !regionalGeohashes.contains(geohash)
+        !regionalGeohashes.contains(geohash)
     }
 
     // Routing & acknowledgements

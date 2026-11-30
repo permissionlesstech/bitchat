@@ -35,9 +35,10 @@ A new component (`Sync/RequestSyncManager.swift`) responsible for:
 *   **Cleanup**: Periodically removes expired requests.
 
 ### GossipSyncManager Updates
-*   **Unicast Sync**: Instead of blind broadcasting, the periodic sync task now iterates over connected peers and sends unicast `REQUEST_SYNC` packets.
+*   **Unicast Sync**: Instead of blind broadcasting, the periodic sync task now iterates over connected peers and sends unicast `REQUEST_SYNC` packets (addressing long-form peer IDs with `PeerID.routingData`).
 *   **Registration**: Before sending, requests are registered with `RequestSyncManager`.
 *   **Response Marking**: When responding to a `REQUEST_SYNC`, generated packets (Announce/Message) are explicitly marked with `isRSR = true` (and `ttl = 0`).
+*   **Link-Local Ingress & Fragmentation**: Directed `REQUEST_SYNC` packets (and fragments carrying `originalType == requestSync`) addressed to another peer are rejected at ingress before duplicate filtering; broadcast requests remain accepted. Oversized `REQUEST_SYNC` packets (for example, 400-byte GCS filters on smaller-MTU links or targeted `fragmentIdFilter` requests up to 1,019 bytes) may fragment link-locally with `ttl == 0` and direct-link sender binding, and are never relayed or archived in gossip.
 
 ### BLEService (Security Manager) Updates
 *   **Timestamp Enforcement**: Checks `abs(now - packetTimestamp) < 2 minutes` for standard packets.

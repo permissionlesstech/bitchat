@@ -10,6 +10,7 @@ import BitLogger
 struct AppInfoView: View {
     @Environment(\.dismiss) var dismiss
     @Environment(\.appTheme) private var theme
+    @Environment(\.topCornerClearance) private var cornerClearance
     @ThemedPalette private var palette
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
@@ -36,6 +37,9 @@ struct AppInfoView: View {
     var navItems: [SectionNavItem<AppRootTab>] = []
     var onSelectTab: ((AppRootTab) -> Void)? = nil
     var onTripleTapPanic: (() -> Void)? = nil
+    /// Non-nil on iPhone Duo's unfolded inner display: splits Settings (leading)
+    /// and Info / Topology (trailing) across the physical hinge.
+    var splitLayout: ContentSplitLayout? = nil
 
     @State private var showTopology = false
     #if DEBUG
@@ -261,7 +265,93 @@ struct AppInfoView: View {
 
     }
 
+    @ViewBuilder
     private var tabBody: some View {
+        if let layout = splitLayout {
+            splitTabBody(layout: layout)
+        } else {
+            singleColumnTabBody
+        }
+    }
+
+    private func splitTabBody(layout: ContentSplitLayout) -> some View {
+        let leadingBar = AppTopBar {
+            if !navItems.isEmpty, let onSelectTab {
+                SectionNavMenu(
+                    currentTab: .settings,
+                    items: navItems,
+                    onSelect: onSelectTab
+                )
+            } else {
+                Text(String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Title for Settings tab"))
+                    .bitchatFont(size: 19, weight: .bold)
+                    .foregroundColor(palette.primary)
+                    .lineLimit(1)
+            }
+        } trailing: {
+            EmptyView()
+        }
+        .stealthTripleTapPanicWipe {
+            onTripleTapPanic?()
+        }
+
+        let trailingBar = AppTopBar {
+            Text(Strings.Settings.tabInfo.capitalized)
+                .bitchatFont(size: 19, weight: .bold)
+                .foregroundColor(palette.primary)
+                .lineLimit(1)
+        } trailing: {
+            EmptyView()
+        }
+
+        return HStack(spacing: 0) {
+            splitPane(topBar: leadingBar) {
+                settingsContent
+            }
+            .frame(width: layout.leadingWidth)
+            .environment(\.topCornerClearance, cornerClearance.forLeadingPane)
+
+            ContentColumnGap(width: layout.gapWidth)
+
+            splitPane(topBar: trailingBar) {
+                infoContent
+            }
+            .frame(width: layout.trailingWidth)
+            .environment(\.topCornerClearance, cornerClearance.forTrailingPane)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)) { _ in
+            privacyMode = PrivacyModeSettings.mode
+            persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
+            sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+            hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ThemedRootBackground())
+        .onDisappear {
+            onCommitNickname?()
+        }
+    }
+
+    @ViewBuilder
+    private func splitPane<Bar: View, Content: View>(
+        topBar: Bar,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let scroll = ScrollView { content() }
+        if theme.usesGlassChrome {
+            scroll
+                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
+                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                .overlay(alignment: .top) { topBar }
+        } else {
+            VStack(spacing: 0) {
+                topBar
+                scroll
+            }
+        }
+    }
+
+    private var singleColumnTabBody: some View {
         let topBar = AppTopBar {
             if !navItems.isEmpty, let onSelectTab {
                 SectionNavMenu(
