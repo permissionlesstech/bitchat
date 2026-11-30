@@ -101,13 +101,15 @@ struct NostrProtocol {
     static func createPrivateMessage(
         content: String,
         recipientPubkey: String,
-        senderIdentity: NostrIdentity
+        senderIdentity: NostrIdentity,
+        sharedKeyCacheGeneration: UInt64? = nil
     ) throws -> NostrEvent {
         try createPrivateMessage(
             content: content,
             recipientPubkey: recipientPubkey,
             senderIdentity: senderIdentity,
-            messageTags: []
+            messageTags: [],
+            sharedKeyCacheGeneration: sharedKeyCacheGeneration
         )
     }
 
@@ -115,8 +117,10 @@ struct NostrProtocol {
         content: String,
         recipientPubkey: String,
         senderIdentity: NostrIdentity,
-        messageTags: [[String]]
+        messageTags: [[String]],
+        sharedKeyCacheGeneration: UInt64? = nil
     ) throws -> NostrEvent {
+        let expectedCacheGeneration = sharedKeyCacheGeneration ?? sharedKeyCache.currentGeneration()
         // 1. Create the rumor (unsigned inner event)
         let rumor = NostrEvent(
             pubkey: senderIdentity.publicKeyHex,
@@ -134,7 +138,8 @@ struct NostrProtocol {
         let sealedEvent = try createSeal(
             rumor: rumor,
             recipientPubkey: recipientPubkey,
-            senderKey: senderKey
+            senderKey: senderKey,
+            expectedCacheGeneration: expectedCacheGeneration
         )
 
         // 3. Wrap the sealed event with a throwaway ephemeral key (the wrap
@@ -156,8 +161,10 @@ struct NostrProtocol {
         senderIdentity: NostrIdentity,
         extraRumorTags: [[String]] = [],
         wrapRecipientPubkey: String? = nil,
-        rumorCreatedAt: Date = Date()
+        rumorCreatedAt: Date = Date(),
+        sharedKeyCacheGeneration: UInt64? = nil
     ) throws -> NostrEvent {
+        let expectedCacheGeneration = sharedKeyCacheGeneration ?? sharedKeyCache.currentGeneration()
         let normalizedRecipient = recipientPubkey.lowercased()
         let normalizedWrapTarget = (wrapRecipientPubkey ?? recipientPubkey).lowercased()
         guard Data(hexString: normalizedRecipient)?.count == 32,
@@ -180,7 +187,8 @@ struct NostrProtocol {
         let seal = try createNIP44Seal(
             rumor: rumor,
             recipientPubkey: normalizedWrapTarget,
-            senderKey: senderKey
+            senderKey: senderKey,
+            expectedCacheGeneration: expectedCacheGeneration
         )
         return try createNIP44GiftWrap(
             seal: seal,
@@ -195,7 +203,8 @@ struct NostrProtocol {
         peerRecipientPubkey: String,
         senderIdentity: NostrIdentity,
         originalMessageID: String? = nil,
-        peerWireMode: NostrPeerWireMode? = nil
+        peerWireMode: NostrPeerWireMode? = nil,
+        sharedKeyCacheGeneration: UInt64? = nil
     ) throws -> NostrEvent {
         var extraTags: [[String]] = []
         if let originalMessageID, !originalMessageID.isEmpty {
@@ -209,7 +218,8 @@ struct NostrProtocol {
             recipientPubkey: peerRecipientPubkey,
             senderIdentity: senderIdentity,
             extraRumorTags: extraTags,
-            wrapRecipientPubkey: senderIdentity.publicKeyHex
+            wrapRecipientPubkey: senderIdentity.publicKeyHex,
+            sharedKeyCacheGeneration: sharedKeyCacheGeneration
         )
     }
 
@@ -540,14 +550,17 @@ struct NostrProtocol {
     private static func createSeal(
         rumor: NostrEvent,
         recipientPubkey: String,
-        senderKey: BitSecp256k1.SchnorrPrivateKey
+        senderKey: BitSecp256k1.SchnorrPrivateKey,
+        expectedCacheGeneration: UInt64? = nil
     ) throws -> NostrEvent {
         
         let rumorJSON = try rumor.jsonString()
         let encrypted = try encrypt(
             plaintext: rumorJSON,
             recipientPubkey: recipientPubkey,
-            senderKey: senderKey
+            senderKey: senderKey,
+            cacheKey: true,
+            expectedCacheGeneration: expectedCacheGeneration
         )
         
         let seal = NostrEvent(
@@ -577,7 +590,8 @@ struct NostrProtocol {
         let encrypted = try encrypt(
             plaintext: sealJSON,
             recipientPubkey: recipientPubkey,
-            senderKey: wrapKey  // Use the gift wrap ephemeral key
+            senderKey: wrapKey,  // Use the gift wrap ephemeral key
+            cacheKey: false
         )
         
         let giftWrap = NostrEvent(
@@ -595,14 +609,16 @@ struct NostrProtocol {
     private static func createNIP44Seal(
         rumor: NostrEvent,
         recipientPubkey: String,
-        senderKey: BitSecp256k1.SchnorrPrivateKey
+        senderKey: BitSecp256k1.SchnorrPrivateKey,
+        expectedCacheGeneration: UInt64? = nil
     ) throws -> NostrEvent {
         let rumorJSON = try rumor.jsonString()
         let encrypted = try encryptNIP44(
             plaintext: rumorJSON,
             recipientPubkey: recipientPubkey,
             senderKey: senderKey,
-            cacheKey: true
+            cacheKey: true,
+            expectedCacheGeneration: expectedCacheGeneration
         )
         let seal = NostrEvent(
             pubkey: senderKey.xonlyPublicKey.hexEncodedString(),
@@ -738,7 +754,8 @@ struct NostrProtocol {
         plaintext: String,
         recipientPubkey: String,
         senderKey: BitSecp256k1.SchnorrPrivateKey,
-        cacheKey: Bool = false
+        cacheKey: Bool = false,
+        expectedCacheGeneration: UInt64? = nil
     ) throws -> String {
         guard let recipientData = Data(hexString: recipientPubkey), recipientData.count == 32 else {
             throw NostrError.invalidPublicKey
@@ -746,7 +763,7 @@ struct NostrProtocol {
         do {
             let convKey: Data
             if cacheKey {
-                let expectedGen = sharedKeyCache.currentGeneration()
+                let expectedGen = expectedCacheGeneration ?? sharedKeyCache.currentGeneration()
                 let pairKey = SharedKeyCache.PairKey(
                     localPubkeyHex: senderKey.xonlyPublicKey.hexEncodedString(),
                     peerPubkeyHex: recipientPubkey
@@ -894,17 +911,20 @@ struct NostrProtocol {
     private static func encrypt(
         plaintext: String,
         recipientPubkey: String,
-        senderKey: BitSecp256k1.SchnorrPrivateKey
+        senderKey: BitSecp256k1.SchnorrPrivateKey,
+        cacheKey: Bool = true,
+        expectedCacheGeneration: UInt64? = nil
     ) throws -> String {
         guard let recipientPubkeyData = Data(hexString: recipientPubkey) else {
             throw NostrError.invalidPublicKey
         }
 
         let key: Data
-        let expectedGen = sharedKeyCache.currentGeneration()
+        let expectedGen = expectedCacheGeneration ?? sharedKeyCache.currentGeneration()
         let senderPubkeyHex = senderKey.xonlyPublicKey.hexEncodedString()
         let pairKey = SharedKeyCache.PairKey(localPubkeyHex: senderPubkeyHex, peerPubkeyHex: recipientPubkey)
-        if recipientPubkeyData.count == 32,
+        if cacheKey,
+           recipientPubkeyData.count == 32,
            let cached = sharedKeyCache.entry(for: pairKey)?.evenKey {
             key = cached
         } else {
@@ -913,7 +933,7 @@ struct NostrProtocol {
                 publicKey: recipientPubkeyData
             )
             key = try derivePrivateEnvelopeKey(from: sharedSecret)
-            if recipientPubkeyData.count == 32 {
+            if cacheKey, recipientPubkeyData.count == 32 {
                 sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { entry in
                     entry.evenKey = key
                 }

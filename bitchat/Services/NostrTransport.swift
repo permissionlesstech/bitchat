@@ -757,12 +757,14 @@ extension NostrTransport {
         confirmedCompletion: (@MainActor (Bool) -> Void)? = nil
     ) {
         let generation = expectedGeneration ?? dependencies.ackPacer.currentGeneration()
+        let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
         let dependencies = self.dependencies
         Task.detached(priority: .userInitiated) {
             guard let event = try? NostrProtocol.createPrivateMessage(
                 content: content,
                 recipientPubkey: recipientHex,
-                senderIdentity: senderIdentity
+                senderIdentity: senderIdentity,
+                sharedKeyCacheGeneration: keyCacheGeneration
             ) else {
                 SecureLogger.error("NostrTransport: failed to build \(confirmedCompletion != nil ? "confirmed " : "")Nostr event", category: .session)
                 if let confirmedCompletion {
@@ -817,12 +819,14 @@ extension NostrTransport {
         }
 
         let dependencies = self.dependencies
+        let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let event = try? NostrProtocol.createNIP17PrivateMessage(
                 content: content,
                 recipientPubkey: recipientHex,
                 senderIdentity: senderIdentity,
-                rumorCreatedAt: rumorCreatedAt
+                rumorCreatedAt: rumorCreatedAt,
+                sharedKeyCacheGeneration: keyCacheGeneration
             ) else {
                 await MainActor.run { completion(false) }
                 return
@@ -864,13 +868,15 @@ extension NostrTransport {
     ) {
         guard shouldPublishMultiDeviceSelfCopies?() == true else { return }
         let dependencies = self.dependencies
+        let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
         Task.detached(priority: .utility) {
             guard let selfCopy = try? NostrProtocol.createNIP17SelfCopy(
                 content: content,
                 peerRecipientPubkey: peerRecipientHex,
                 senderIdentity: senderIdentity,
                 originalMessageID: messageID,
-                peerWireMode: peerWireMode
+                peerWireMode: peerWireMode,
+                sharedKeyCacheGeneration: keyCacheGeneration
             ) else { return }
             await MainActor.run {
                 guard dependencies.ackPacer.currentGeneration() == expectedGeneration else { return }
