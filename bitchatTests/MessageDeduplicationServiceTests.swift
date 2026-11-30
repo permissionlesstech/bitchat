@@ -490,17 +490,19 @@ struct MessageDeduplicationServiceTests {
         #expect(!service.hasProcessedNostrEvent("event1"))
     }
 
-    @Test func clearNostrCaches_preservesContent() {
+    @Test func clearNostrCaches_clearsEphemeralAndPreservesPrivateDMsAndContent() {
         let service = MessageDeduplicationService(contentCapacity: 100, nostrEventCapacity: 100)
         let now = Date()
 
         service.recordContent("Hello", timestamp: now)
-        service.recordNostrEvent("event1")
+        service.recordNostrEvent("ephemeral-geo-event", persist: false)
+        service.recordNostrEvent("private-dm-event", persist: true)
 
         service.clearNostrCaches()
 
         #expect(service.contentTimestamp(for: "Hello") == now) // Preserved
-        #expect(!service.hasProcessedNostrEvent("event1")) // Cleared
+        #expect(!service.hasProcessedNostrEvent("ephemeral-geo-event")) // Cleared on channel switch
+        #expect(service.hasProcessedNostrEvent("private-dm-event")) // Private DM dedup preserved
     }
 
     // MARK: - Capacity Tests

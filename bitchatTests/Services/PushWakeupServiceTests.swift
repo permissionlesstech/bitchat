@@ -134,14 +134,25 @@ struct PushWakeupServiceTests {
         #expect(!PushWakeupSettings.isEnabled(in: defaults))
     }
 
-    @Test func extensionDeliveredEventIDConsumesOnce() throws {
+    @Test func extensionDeliveredEventIDsConsumeOnceAndSeenEventIDsSyncAndClear() throws {
         let suiteName = "push-ext-dedup-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        defaults.set(["evt-abc"], forKey: PushNotificationExtensionBridge.deliveredEventIDsKey)
-        #expect(PushNotificationExtensionBridge.consumeDeliveredEventID("evt-abc", in: defaults))
-        #expect(!PushNotificationExtensionBridge.consumeDeliveredEventID("evt-abc", in: defaults))
+        defaults.set(["gw-outer-1", "msg-inner-1"], forKey: PushNotificationExtensionBridge.deliveredEventIDsKey)
+        // Matching by outer gift-wrap ID (e.g. compressed bitchat1: or rumor without id)
+        // consumes all matching markers for that DM once.
+        #expect(PushNotificationExtensionBridge.consumeDeliveredEventIDs(["msg-inner-1", "gw-outer-1"], in: defaults))
+        #expect(!PushNotificationExtensionBridge.consumeDeliveredEventIDs(["gw-outer-1"], in: defaults))
+        #expect(!PushNotificationExtensionBridge.consumeDeliveredEventIDs(["msg-inner-1"], in: defaults))
+
+        // Main app records seen DM IDs for the Notification Service Extension to suppress late replays.
+        PushNotificationExtensionBridge.recordSeenEventIDs(["gw-seen-1", "msg-seen-1", "gw-seen-1"], in: defaults)
+        let seen = defaults.stringArray(forKey: PushNotificationExtensionBridge.seenEventIDsKey) ?? []
+        #expect(seen == ["gw-seen-1", "msg-seen-1"])
+
+        PushNotificationExtensionBridge.clearAll(in: defaults)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.seenEventIDsKey) == nil)
     }
 
     @Test @MainActor func deletedPrivateChatTombstonesPersistAndBlockNostrReplay() throws {

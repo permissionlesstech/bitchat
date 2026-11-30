@@ -32,8 +32,9 @@ final class NotificationService: UNNotificationServiceExtension {
     private static let blockedPubkeysKey = "pushExt.blockedPubkeys"
     private static let mutedPubkeysKey = "pushExt.mutedPubkeys"
     private static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
+    private static let seenEventIDsKey = "pushExt.seenEventIDs"
     private static let pendingHandoffsKey = "pushExt.pendingHandoffs"
-    private static let maxDeliveredEventIDs = 64
+    private static let maxDeliveredEventIDs = 256
     private static let maxPendingHandoffs = 16
     private static let handoffTTLSeconds = 24 * 60 * 60
     private static let maxCiphertextBytes = 64 * 1024
@@ -106,11 +107,17 @@ final class NotificationService: UNNotificationServiceExtension {
                     )
                     let isBlockedSender = blockedPubkeys.contains(senderHex)
                     let isMutedSender = mutedPubkeys.contains(senderHex)
-                    Self.log.info("Decrypted push DM on-device (hidePreviews=\(hidePreviews), silentControl=\(decrypted.isSilentControl), blocked=\(isBlockedSender), muted=\(isMutedSender))")
+                    let deliveredSet = Set(sharedDefaults?.stringArray(forKey: Self.deliveredEventIDsKey) ?? [])
+                    let mainAppSeenSet = Set(sharedDefaults?.stringArray(forKey: Self.seenEventIDsKey) ?? [])
+                    let candidateIDs = [incomingEventID, decrypted.rumorID, decrypted.embeddedMessageID]
+                        .compactMap { $0 }
+                        .filter { !$0.isEmpty }
+                    let isAlreadySeen = candidateIDs.contains { deliveredSet.contains($0) || mainAppSeenSet.contains($0) }
+                    Self.log.info("Decrypted push DM on-device (hidePreviews=\(hidePreviews), silentControl=\(decrypted.isSilentControl), blocked=\(isBlockedSender), muted=\(isMutedSender), alreadySeen=\(isAlreadySeen))")
                     var updatedInfo = sanitizedInfo
-                    if decrypted.isSilentControl || isBlockedSender || isMutedSender {
-                        // Control traffic, blocked senders, and muted conversations must never
-                        // surface as audible "New private message" alerts.
+                    if decrypted.isSilentControl || isBlockedSender || isMutedSender || isAlreadySeen {
+                        // Control traffic, stale/already-seen DMs, blocked senders, and muted
+                        // conversations must never surface as audible "New private message" alerts.
                         mutable.title = ""
                         mutable.subtitle = ""
                         mutable.body = ""
@@ -301,12 +308,26 @@ final class NotificationService: UNNotificationServiceExtension {
         }
 
         let age = Int(now.timeIntervalSince1970) - createdAt
-        guard age >= -maxRumorClockSkewSeconds,
-              age <= maxRumorLookbackSeconds + maxRumorClockSkewSeconds else {
+        guard age >= -maxRumorClockSkewSeconds else {
             return nil
         }
 
         let rumorID = rumorDict["id"] as? String
+
+        // Stale authentic DMs older than the lookback window must be silenced rather
+        // than returning `nil` (which would fall back to the default APNs alert banner).
+        if age > maxRumorLookbackSeconds + maxRumorClockSkewSeconds {
+            return DecryptedPushDM(
+                recipientPubkeyHex: ownPubHex,
+                senderPubkeyHex: senderHex,
+                rumorID: rumorID,
+                embeddedMessageID: nil,
+                createdAt: createdAt,
+                fullContent: nil,
+                previewText: nil,
+                isSilentControl: true
+            )
+        }
 
         // Multi-device NIP-17 self-copy addressed to our own pubkey is never a new-message alert.
         if ownPubHex == senderHex {
