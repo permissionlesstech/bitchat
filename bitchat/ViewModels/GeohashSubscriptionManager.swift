@@ -150,6 +150,25 @@ final class GeohashSubscriptionManager {
         subscribeToActiveGeohash(channel, subscriptionID: subID)
     }
 
+    /// Re-establishes the active geohash chat + DM subscriptions only when at
+    /// least one of them is not registered on the relay manager (e.g. the user
+    /// opened or teleported into a location channel while offline or before
+    /// `NetworkActivationService` opened the gate). Safe to call on initial
+    /// connection without tearing down an already-live subscription.
+    @MainActor
+    func ensureCurrentGeohashSubscribed() {
+        guard let context,
+              case .location(let channel) = context.activeChannel else { return }
+        let relayManager = context.nostrRelayManager ?? NostrRelayManager.shared
+        let subID = context.geoSubscriptionID ?? "geo-\(channel.geohash)"
+        let dmSubID = context.geoDmSubscriptionID ?? "geo-dm-\(channel.geohash)"
+        guard !relayManager.hasRegisteredSubscription(id: subID)
+            || !relayManager.hasRegisteredSubscription(id: dmSubID) else {
+            return
+        }
+        resubscribeCurrentGeohash()
+    }
+
     @MainActor
     func switchLocationChannel(to channel: ChannelID) {
         guard let context else { return }
@@ -162,7 +181,7 @@ final class GeohashSubscriptionManager {
             context.refreshVisibleMessages(from: .mesh)
             let emptyMesh = context.messages.filter { $0.content.trimmed.isEmpty }.count
             if emptyMesh > 0 {
-                SecureLogger.debug("RenderGuard: mesh timeline contains \(emptyMesh) empty messages", category: .session)
+                SecureLogger.debug("RenderGuard: mesh timeline contains \(emptyMesh) empty messages", category: .nostr)
             }
             context.stopGeoParticipantRefreshTimer()
             context.setActiveParticipantGeohash(nil)
@@ -201,7 +220,7 @@ final class GeohashSubscriptionManager {
                 context.markGeoTeleported(key)
                 SecureLogger.info(
                     "GeoTeleport: channel switch mark self teleported key=\(key.prefix(8))… total=\(context.teleportedGeoCount)",
-                    category: .session
+                    category: .nostr
                 )
             } else {
                 context.clearGeoTeleported(key)
@@ -249,7 +268,7 @@ final class GeohashSubscriptionManager {
         let dmSub = "geo-dm-\(channel.geohash)"
         context.setGeoDmSubscriptionID(dmSub)
         if TorManager.shared.isReady {
-            SecureLogger.debug("GeoDM: subscribing DMs pub=\(identity.publicKeyHex.prefix(8))… sub=\(dmSub)", category: .session)
+            SecureLogger.debug("GeoDM: subscribing DMs pub=\(identity.publicKeyHex.prefix(8))… sub=\(dmSub)", category: .nostr)
         }
         let dmFilter = NostrFilter.giftWrapsFor(
             pubkey: identity.publicKeyHex,
@@ -260,6 +279,7 @@ final class GeohashSubscriptionManager {
                 self?.inbound.handleGiftWrap(
                     giftWrap,
                     id: identity,
+                    geohash: channel.geohash,
                     outerSignatureAlreadyVerified: true
                 )
             }
@@ -279,7 +299,7 @@ final class GeohashSubscriptionManager {
         )
 
         if targetRelays.isEmpty {
-            SecureLogger.warning("Geo: no geohash relays available for \(channel.geohash); not sending", category: .session)
+            SecureLogger.warning("Geo: no geohash relays available for \(channel.geohash); not sending", category: .nostr)
         } else {
             NostrRelayManager.shared.sendEvent(event, to: targetRelays)
         }
@@ -305,7 +325,7 @@ final class GeohashSubscriptionManager {
         context.registerNostrKeyMapping(identity.publicKeyHex, for: PeerID(nostr: identity.publicKeyHex))
         SecureLogger.debug(
             "GeoTeleport: sent geo message pub=\(identity.publicKeyHex.prefix(8))… teleported=\(geoContext.teleported)",
-            category: .session
+            category: .nostr
         )
 
         if geoContext.teleported && context.isGeohashOutsideRegionalChannels(channel.geohash) {
@@ -313,7 +333,7 @@ final class GeohashSubscriptionManager {
             context.markGeoTeleported(key)
             SecureLogger.info(
                 "GeoTeleport: mark self teleported key=\(key.prefix(8))… total=\(context.teleportedGeoCount)",
-                category: .session
+                category: .nostr
             )
         }
 
@@ -380,18 +400,18 @@ final class GeohashSubscriptionManager {
     func setupNostrMessageHandling() {
         guard let context else { return }
         guard let currentIdentity = context.currentNostrIdentity() else {
-            SecureLogger.warning("⚠️ No Nostr identity available for message handling", category: .session)
+            SecureLogger.warning("⚠️ No Nostr identity available for message handling", category: .nostr)
             return
         }
 
         SecureLogger.debug(
             "🔑 Setting up Nostr subscription for pubkey: \(currentIdentity.publicKeyHex.prefix(16))...",
-            category: .session
+            category: .nostr
         )
 
         let filter = NostrFilter.giftWrapsFor(
             pubkey: currentIdentity.publicKeyHex,
-            since: Date().addingTimeInterval(-TransportConfig.nostrDMSubscribeLookbackSeconds)
+            since: Date().addingTimeInterval(-TransportConfig.nostrNIP59SubscribeLookbackSeconds)
         )
 
         context.nostrRelayManager?.subscribe(filter: filter, id: "chat-messages") { [weak self] event in
@@ -399,5 +419,26 @@ final class GeohashSubscriptionManager {
                 self?.inbound.handleNostrMessage(event, outerSignatureAlreadyVerified: true)
             }
         }
+    }
+
+    /// Re-registers the account DM / group gift-wrap subscription when
+    /// `chat-messages` was previously skipped or registered against an empty
+    /// relay list (e.g. before default relays opened for a new hybrid group).
+    @MainActor
+    func ensureNostrMessageHandlingSubscribed() {
+        guard let context else { return }
+        let relayManager = context.nostrRelayManager ?? NostrRelayManager.shared
+        guard !relayManager.hasRegisteredSubscription(id: "chat-messages") else { return }
+        setupNostrMessageHandling()
+    }
+
+    /// Replaces the account DM / group gift-wrap subscription against the current
+    /// Nostr identity (e.g. after restoring a backup or completing device linking).
+    @MainActor
+    func replaceNostrMessageHandlingSubscription() {
+        guard let context else { return }
+        let relayManager = context.nostrRelayManager ?? NostrRelayManager.shared
+        relayManager.unsubscribe(id: "chat-messages")
+        setupNostrMessageHandling()
     }
 }

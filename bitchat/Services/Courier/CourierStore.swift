@@ -150,7 +150,14 @@ final class CourierStore {
             protection: .untilFirstUserAuthentication
         )
         self.readData = readData
-        loadFromDisk()
+        if self.fileStore.fileURL != nil {
+            // Restore off the calling thread (cold launch on MainActor) on the
+            // serial store queue. Every read/write serializes on `queue`, so
+            // callers are linearly ordered after restore without blocking init().
+            queue.async { [self] in
+                loadFromDiskLocked()
+            }
+        }
         #if os(iOS)
         protectedDataObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification,
@@ -214,12 +221,12 @@ final class CourierStore {
 
             let perDepositorLimit = tier == .favorite ? Limits.maxPerFavoriteDepositor : Limits.maxPerVerifiedDepositor
             guard envelopes.filter({ $0.depositorNoiseKey == depositorNoiseKey }).count < perDepositorLimit else {
-                SecureLogger.debug("📦 Courier deposit rejected: per-depositor quota reached (\(tier.rawValue))", category: .session)
+                SecureLogger.debug("📦 Courier deposit rejected: per-depositor quota reached (\(tier.rawValue))", category: .courier)
                 return false
             }
             if tier == .verified,
                envelopes.filter({ $0.tier == .verified }).count >= Limits.maxVerifiedEnvelopes {
-                SecureLogger.debug("📦 Courier deposit rejected: verified-tier pool full", category: .session)
+                SecureLogger.debug("📦 Courier deposit rejected: verified-tier pool full", category: .courier)
                 return false
             }
             if envelopes.count >= Limits.maxEnvelopes {
@@ -229,12 +236,12 @@ final class CourierStore {
                 // favorite mail is stored, it is rejected instead.
                 if let victim = envelopes.firstIndex(where: { $0.tier == .verified }) {
                     let evicted = envelopes.remove(at: victim)
-                    SecureLogger.debug("📦 Courier store full - evicted verified envelope stored at \(evicted.storedAt)", category: .session)
+                    SecureLogger.debug("📦 Courier store full - evicted verified envelope stored at \(evicted.storedAt)", category: .courier)
                 } else if tier == .favorite {
                     let evicted = envelopes.removeFirst()
-                    SecureLogger.debug("📦 Courier store full - evicted favorite envelope stored at \(evicted.storedAt)", category: .session)
+                    SecureLogger.debug("📦 Courier store full - evicted favorite envelope stored at \(evicted.storedAt)", category: .courier)
                 } else {
-                    SecureLogger.debug("📦 Courier deposit rejected: store full of favorite-tier mail", category: .session)
+                    SecureLogger.debug("📦 Courier deposit rejected: store full of favorite-tier mail", category: .courier)
                     return false
                 }
             }
@@ -299,10 +306,12 @@ final class CourierStore {
                     return false
                 }
                 envelopes.remove(at: index)
-                persistLocked()
                 return true
             }
             if committed { acceptedCount += 1 }
+        }
+        if acceptedCount > 0 {
+            queue.sync { persistLocked() }
         }
         return acceptedCount
     }
@@ -418,10 +427,12 @@ final class CourierStore {
                 }
                 envelopes[index].copies = stored.copies - copy.copies
                 envelopes[index].sprayedTo.insert(courierNoiseKey)
-                persistLocked()
                 return true
             }
             if committed { acceptedCount += 1 }
+        }
+        if acceptedCount > 0 {
+            queue.sync { persistLocked() }
         }
         return acceptedCount
     }
@@ -455,7 +466,7 @@ final class CourierStore {
         let before = envelopes.count
         envelopes.removeAll { $0.envelope.isExpired(at: date) }
         if envelopes.count != before {
-            SecureLogger.debug("📦 Courier store pruned \(before - envelopes.count) expired envelope(s)", category: .session)
+            SecureLogger.debug("📦 Courier store pruned \(before - envelopes.count) expired envelope(s)", category: .courier)
             return true
         }
         return false
@@ -481,35 +492,33 @@ final class CourierStore {
         do {
             try fileStore.saveJSON(envelopes, isEmpty: envelopes.isEmpty)
         } catch {
-            SecureLogger.error("Failed to persist courier store: \(error)", category: .session)
+            SecureLogger.error("Failed to persist courier store: \(error)", category: .courier)
         }
     }
 
-    private func loadFromDisk() {
+    private func loadFromDiskLocked() {
         guard let fileURL = fileStore.fileURL else { return }
-        queue.sync {
-            guard FileManager.default.fileExists(atPath: fileURL.path) else {
-                diskLoadDeferred = false
-                return
-            }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            diskLoadDeferred = false
+            return
+        }
+        do {
+            let data = try readData(fileURL)
             do {
-                let data = try readData(fileURL)
-                do {
-                    envelopes = try JSONDecoder().decode([StoredEnvelope].self, from: data)
-                    diskLoadDeferred = false
-                    pruneExpiredLocked(at: now())
-                    publishCountLocked()
-                    fileStore.migrateProtectionIfNeeded(logContext: "courier store")
-                } catch {
-                    // The bytes were readable, so this is corruption/schema
-                    // failure rather than protected-data unavailability.
-                    diskLoadDeferred = false
-                    SecureLogger.error("Failed to decode courier store: \(error)", category: .session)
-                }
+                envelopes = try JSONDecoder().decode([StoredEnvelope].self, from: data)
+                diskLoadDeferred = false
+                pruneExpiredLocked(at: now())
+                publishCountLocked()
+                fileStore.migrateProtectionIfNeeded(logContext: "courier store")
             } catch {
-                diskLoadDeferred = true
-                SecureLogger.warning("Courier store unavailable; deferring load until protected data is available: \(error)", category: .session)
+                // The bytes were readable, so this is corruption/schema
+                // failure rather than protected-data unavailability.
+                diskLoadDeferred = false
+                SecureLogger.error("Failed to decode courier store: \(error)", category: .courier)
             }
+        } catch {
+            diskLoadDeferred = true
+            SecureLogger.warning("Courier store unavailable; deferring load until protected data is available: \(error)", category: .courier)
         }
     }
 
@@ -533,10 +542,10 @@ final class CourierStore {
             // Readability returned but the snapshot is corrupt. Do not pin
             // persistence forever; retain the valid in-memory snapshot.
             diskLoadDeferred = false
-            SecureLogger.error("Failed to decode deferred courier store: \(error)", category: .session)
+            SecureLogger.error("Failed to decode deferred courier store: \(error)", category: .courier)
             return true
         } catch {
-            SecureLogger.warning("Courier store still unavailable: \(error)", category: .session)
+            SecureLogger.warning("Courier store still unavailable: \(error)", category: .courier)
             return false
         }
     }

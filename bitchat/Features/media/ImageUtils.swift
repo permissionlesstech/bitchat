@@ -22,26 +22,22 @@ enum ImageUtils {
     /// crafted local image headers.
     static let maxSourceDimensionPixels: Int = 16_384
     static let maxSourceTotalPixels: Int = 100_000_000
+    static let defaultMaxDimensionPixels: Int = 4_096
+    static let defaultMaxTotalPixels: Int = 16_777_216 // 4096 x 4096 (~64 MiB RGBA max)
+    static let defaultMaxFrameCount: Int = 120
 
-    private static let timestampFormatterLock = NSLock()
-    private static let timestampFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd_HHmmss"
-        return formatter
-    }()
+    private static let metadataOptions: CFDictionary = [
+        kCGImageSourceShouldCache: false
+    ] as CFDictionary
 
     static func processImage(at url: URL, maxDimension: CGFloat = 448, outputDirectory: URL? = nil) throws -> URL {
-        try validateImageSource(at: url)
-
         return try autoreleasepool {
-            let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
-                  ImageContainerValidator.validateDimensions(
-                    of: source,
-                    maxDimensionPixels: maxSourceDimensionPixels,
-                    maxTotalPixels: maxSourceTotalPixels
-                  ) == nil else {
+            let source = try openValidatedImageSource(at: url)
+            guard validateDimensions(
+                of: source,
+                maxDimensionPixels: maxSourceDimensionPixels,
+                maxTotalPixels: maxSourceTotalPixels
+            ) == nil else {
                 throw ImageUtilsError.invalidImage
             }
 
@@ -62,6 +58,45 @@ enum ImageUtils {
     }
 
     static func validateImageSource(at url: URL) throws {
+        _ = try openValidatedImageSource(at: url)
+    }
+
+    static func validateDimensions(
+        of source: CGImageSource,
+        maxDimensionPixels: Int = defaultMaxDimensionPixels,
+        maxTotalPixels: Int = defaultMaxTotalPixels,
+        maxFrameCount: Int = defaultMaxFrameCount
+    ) -> String? {
+        let frameCount = CGImageSourceGetCount(source)
+        guard frameCount >= 1 else {
+            return "image contains no frames"
+        }
+        guard frameCount <= maxFrameCount else {
+            return "image frame count \(frameCount) exceeds limit \(maxFrameCount)"
+        }
+
+        for index in 0..<frameCount {
+            guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, metadataOptions) as? [CFString: Any],
+                  let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+                  let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue else {
+                return "missing pixel dimensions at frame \(index)"
+            }
+            guard width > 0, height > 0 else {
+                return "non-positive pixel dimensions \(width)x\(height)"
+            }
+            guard width <= maxDimensionPixels, height <= maxDimensionPixels else {
+                return "pixel dimensions \(width)x\(height) exceed max \(maxDimensionPixels)"
+            }
+            let totalPixels = Int64(width) * Int64(height)
+            guard totalPixels <= Int64(maxTotalPixels) else {
+                return "pixel count \(totalPixels) exceeds max \(maxTotalPixels)"
+            }
+        }
+
+        return nil
+    }
+
+    private static func openValidatedImageSource(at url: URL) throws -> CGImageSource {
         // Security H1: Check file size BEFORE reading into memory.
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         guard let fileSize = attrs[.size] as? Int,
@@ -70,11 +105,11 @@ enum ImageUtils {
             throw ImageUtilsError.invalidImage
         }
 
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, metadataOptions),
               CGImageSourceGetType(source) != nil else {
             throw ImageUtilsError.invalidImage
         }
+        return source
     }
 
     #if os(iOS)
@@ -120,18 +155,44 @@ enum ImageUtils {
     #endif
 
     private static func encodeAndWriteJPEG(from cgImage: CGImage, outputDirectory: URL?) throws -> URL {
-        var quality = compressionQuality
-        guard var jpegData = encodeJPEG(from: cgImage, quality: quality) else {
+        guard var jpegData = encodeJPEG(from: cgImage, quality: compressionQuality) else {
             throw ImageUtilsError.encodingFailed
         }
 
-        // Compress to target size
-        while jpegData.count > targetImageBytes && quality > 0.3 {
-            quality -= 0.1
-            autoreleasepool {
-                if let next = encodeJPEG(from: cgImage, quality: quality) {
-                    jpegData = next
+        // Binary-search [0.30, compressionQuality] in <= 3 encodes instead of linear stepping.
+        if jpegData.count > targetImageBytes {
+            var lo: CGFloat = 0.30
+            var hi: CGFloat = compressionQuality
+            var bestFitting: Data?
+            var smallest: Data = jpegData
+            for _ in 0..<3 {
+                let mid = (lo + hi) * 0.5
+                autoreleasepool {
+                    if let candidate = encodeJPEG(from: cgImage, quality: mid) {
+                        if candidate.count < smallest.count {
+                            smallest = candidate
+                        }
+                        if candidate.count <= targetImageBytes {
+                            bestFitting = candidate
+                            lo = mid
+                        } else {
+                            hi = mid
+                        }
+                    } else {
+                        hi = mid
+                    }
                 }
+            }
+            if let bestFitting {
+                jpegData = bestFitting
+            } else {
+                autoreleasepool {
+                    if let floorEncoded = encodeJPEG(from: cgImage, quality: 0.30),
+                       floorEncoded.count < smallest.count {
+                        smallest = floorEncoded
+                    }
+                }
+                jpegData = smallest
             }
         }
 
@@ -166,10 +227,7 @@ enum ImageUtils {
     }
 
     private static func makeOutputURL(outputDirectory: URL? = nil) throws -> URL {
-        let timestamp = timestampFormatterLock.withLock {
-            timestampFormatter.string(from: Date())
-        }
-        let fileName = "img_\(timestamp)_\(UUID().uuidString).jpg"
+        let fileName = "img_\(timestampString(from: Date()))_\(UUID().uuidString).jpg"
 
         let directory: URL
         if let outputDirectory {
@@ -179,6 +237,23 @@ enum ImageUtils {
         }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: BLEIncomingFileStore.mediaProtectionAttributes)
         return directory.appendingPathComponent(fileName)
+    }
+
+    private static func timestampString(from date: Date) -> String {
+        let components = Calendar.current.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second],
+            from: date
+        )
+        return String(
+            format: "%04d%02d%02d_%02d%02d%02d",
+            locale: Locale(identifier: "en_US_POSIX"),
+            components.year ?? 0,
+            components.month ?? 0,
+            components.day ?? 0,
+            components.hour ?? 0,
+            components.minute ?? 0,
+            components.second ?? 0
+        )
     }
 
     private static func applicationFilesDirectory() throws -> URL {

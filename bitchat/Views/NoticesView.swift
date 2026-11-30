@@ -28,9 +28,8 @@ struct NoticesView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @State private var tab: Tab
-    @State private var draft: String = ""
     @State private var urgent = false
     /// Days until the notice fades; `permanentExpiry` (geo default) means no
     /// NIP-40 tag — the note stays until its relay drops it.
@@ -44,6 +43,12 @@ struct NoticesView: View {
 
     /// Injected notes manager for tests; live use derives one per geohash.
     private let notesManager: LocationNotesManager?
+    /// When set, locks the sheet to a single scope (Mesh Notices from Nearby,
+    /// or Place Notes from Places) and hides the redundant Geo/Mesh switcher.
+    private let lockedScope: Tab?
+    /// When true, the geo scope always targets the device's current building
+    /// cell instead of any previously selected remote location channel.
+    private let prefersDeviceLocation: Bool
     /// Pooled manager held by the sheet so the composer can post pure Nostr
     /// notes (∞ expiry has no mesh-board copy) and the list can render them.
     /// Acquired from `LocationNotesPool` (shared with the nearby-notes
@@ -58,13 +63,18 @@ struct NoticesView: View {
         senderNickname: String,
         board: BoardManager,
         initialTab: Tab,
-        notesManager: LocationNotesManager? = nil
+        notesManager: LocationNotesManager? = nil,
+        lockedScope: Tab? = nil,
+        prefersDeviceLocation: Bool = false
     ) {
         self.senderNickname = senderNickname
         self.board = board
         self.notesManager = notesManager
-        _tab = State(initialValue: initialTab)
-        _expiryDays = State(initialValue: initialTab == .geo ? Self.permanentExpiry : 7)
+        self.lockedScope = lockedScope
+        self.prefersDeviceLocation = prefersDeviceLocation
+        let resolvedTab = lockedScope ?? initialTab
+        _tab = State(initialValue: resolvedTab)
+        _expiryDays = State(initialValue: resolvedTab == .geo ? Self.permanentExpiry : 7)
     }
 
     private var activeNotesManager: LocationNotesManager? {
@@ -211,7 +221,7 @@ struct NoticesView: View {
     /// The geohash the geo tab is scoped to: the selected location channel,
     /// or the device's building geohash when chatting on mesh.
     private var geoGeohash: String? {
-        if case .location(let channel) = locationChannelsModel.selectedChannel {
+        if !prefersDeviceLocation, case .location(let channel) = locationChannelsModel.selectedChannel {
             return channel.geohash
         }
         guard locationChannelsModel.permissionState == .authorized else {
@@ -221,8 +231,9 @@ struct NoticesView: View {
     }
 
     /// The geo scope comes from device location only when no location channel
-    /// is selected; that's the case that needs the location machinery.
+    /// is selected (or when explicitly opened for the user's current spot).
     private var geoTabNeedsDeviceLocation: Bool {
+        if prefersDeviceLocation { return true }
         if case .location = locationChannelsModel.selectedChannel { return false }
         return true
     }
@@ -253,7 +264,6 @@ struct NoticesView: View {
         static let deleteAction = String(localized: "board.action.delete", defaultValue: "delete", comment: "Delete action for own board posts")
         static let expiryLabel = String(localized: "board.compose.expiry", defaultValue: "expires in", comment: "Label for the board post expiry picker")
         static let permanentOption = String(localized: "notices.expiry.permanent", defaultValue: "permanent", comment: "Accessibility label for the ∞ (never expires) option in the geo notes expiry picker")
-        static let closeHint = String(localized: "notices.accessibility.close", defaultValue: "Close notices", comment: "Accessibility label for the notices close button")
         static let meshSource = String(localized: "notices.source.mesh", defaultValue: "mesh", comment: "Source badge for notices carried by the mesh")
         static let nostrSource = String(localized: "notices.source.nostr", defaultValue: "net", comment: "Source badge for notices seen on internet relays")
         static let locationUnavailable = String(localized: "content.notes.location_unavailable", comment: "Shown when the device location is unavailable for geo notices")
@@ -275,17 +285,11 @@ struct NoticesView: View {
             )
         }
 
-        static let relativeFormatter: RelativeDateTimeFormatter = {
-            let f = RelativeDateTimeFormatter()
-            f.unitsStyle = .abbreviated
-            return f
-        }()
-
         static func fades(_ expiresAt: Date) -> String {
             String(
                 format: String(localized: "notices.fades", defaultValue: "fades %@", comment: "Shown on notices with an expiry; placeholder is a localized relative time like 'in 23h'"),
                 locale: .current,
-                relativeFormatter.localizedString(for: expiresAt, relativeTo: Date())
+                PlaceFeedTimestamp.relativeFormatter.localizedString(for: expiresAt, relativeTo: Date())
             )
         }
 
@@ -313,9 +317,14 @@ struct NoticesView: View {
         #endif
         .themedSheetBackground()
         .onAppear {
+            board.pruneExpired()
+            if tab == .geo && geoTabNeedsDeviceLocation,
+               Self.revealsNearbyNotes(onSwitchingTo: .geo, geoGeohash: geoGeohash) {
+                NearbyNotesCounter.shared.reveal()
+            }
             reconcileGeoSession()
         }
-        .onChange(of: tab) { newTab in
+        .onChange(of: tab) { _, newTab in
             if newTab == .geo {
                 if Self.revealsNearbyNotes(onSwitchingTo: newTab, geoGeohash: geoGeohash) {
                     NearbyNotesCounter.shared.reveal()
@@ -329,16 +338,16 @@ struct NoticesView: View {
         }
         // Catches both grant and revocation. Revocation must balance the live
         // refresh and release a device-derived building REQ immediately.
-        .onChange(of: locationChannelsModel.permissionState) { _ in
+        .onChange(of: locationChannelsModel.permissionState) {
             reconcileGeoSession()
         }
-        .onChange(of: geoGeohash) { _ in
+        .onChange(of: geoGeohash) {
             reconcileGeoSession()
         }
-        .onChange(of: geoTabNeedsDeviceLocation) { _ in
+        .onChange(of: geoTabNeedsDeviceLocation) {
             reconcileGeoSession()
         }
-        .onChange(of: scenePhase) { _ in
+        .onChange(of: scenePhase) {
             reconcileGeoSession()
         }
         .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
@@ -358,41 +367,50 @@ struct NoticesView: View {
         }
     }
 
-    private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                Text(verbatim: scopeTitle)
-                    .bitchatFont(size: 18)
-                Spacer()
-                SheetCloseButton { dismiss() }
-                    .accessibilityLabel(Strings.closeHint)
-            }
-            Picker(Strings.scopePicker, selection: $tab) {
-                Text(Strings.geoTab).tag(Tab.geo)
-                Text(Strings.meshTab).tag(Tab.mesh)
-            }
-            .pickerStyle(.segmented)
-            .accessibilityLabel(Strings.scopePicker)
-            Text(tab == .geo ? Strings.geoDescription : Strings.meshDescription)
-                .bitchatFont(size: 12)
-                .foregroundColor(palette.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+    private var sheetTitle: String {
+        switch lockedScope {
+        case .geo:
+            return String(localized: "app_info.location.notes.title", defaultValue: "Location Notes", comment: "Title for place-scoped notes sheet").capitalized
+        case .mesh, .none:
+            return Strings.title.capitalized
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 16)
-        .padding(.bottom, 12)
-        .themedSurface()
     }
 
-    private var scopeTitle: String {
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ThemedSheetHeader(
+                title: sheetTitle,
+                subtitle: scopeSubtitle,
+                onClose: { dismiss() }
+            )
+
+            VStack(alignment: .leading, spacing: 8) {
+                if lockedScope == nil {
+                    Picker(Strings.scopePicker, selection: $tab) {
+                        Text(Strings.geoTab.capitalized).tag(Tab.geo)
+                        Text(Strings.meshTab.capitalized).tag(Tab.mesh)
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel(Strings.scopePicker)
+                }
+                Text(tab == .geo ? Strings.geoDescription : Strings.meshDescription)
+                    .bitchatFont(size: 12)
+                    .foregroundColor(palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+            .padding(.top, 2)
+            .padding(.bottom, 10)
+            .themedSurface()
+        }
+    }
+
+    private var scopeSubtitle: String? {
         switch tab {
         case .mesh:
-            return "\(Strings.title) @ #mesh"
+            return "#mesh"
         case .geo:
-            if let geohash = geoGeohash {
-                return "\(Strings.title) @ #\(geohash)"
-            }
-            return Strings.title
+            return geoGeohash.map { "#\($0)" }
         }
     }
 
@@ -403,6 +421,7 @@ struct NoticesView: View {
             NoticesList(
                 items: UnifiedNotices.merge(posts: board.posts(forGeohash: ""), notes: []),
                 showsSource: false,
+                loadStatus: nil,
                 board: board,
                 notesManager: nil
             )
@@ -430,132 +449,78 @@ struct NoticesView: View {
 
     private var locationNotesDisabledSection: some View {
         ScrollView {
-            Toggle(
-                isOn: Binding(
-                    get: { locationNotesEnabled },
-                    set: { enabled in
-                        locationNotesEnabled = enabled
-                        LocationNotesSettings.enabled = enabled
+            ThemedCard {
+                Toggle(
+                    isOn: Binding(
+                        get: { locationNotesEnabled },
+                        set: { enabled in
+                            locationNotesEnabled = enabled
+                            LocationNotesSettings.enabled = enabled
+                        }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(Strings.locationNotesTitle)
+                            .bitchatFont(size: 15, weight: .semibold)
+                            .foregroundColor(palette.primary)
+                        Text(Strings.locationNotesDescription)
+                            .bitchatFont(size: 13)
+                            .foregroundColor(palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                )
-            ) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(Strings.locationNotesTitle)
-                        .bitchatFont(size: 14)
-                    Text(Strings.locationNotesDescription)
-                        .bitchatFont(size: 12)
-                        .foregroundColor(palette.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .toggleStyle(.switch)
             }
-            .toggleStyle(.switch)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .themedSurface()
     }
 
     private var locationUnavailableSection: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            ThemedCard {
                 Text(Strings.locationUnavailable)
-                    .bitchatFont(size: 14)
+                    .bitchatFont(size: 13)
                     .foregroundColor(palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Button(Strings.enableLocation) {
-                    locationChannelsModel.enableAndRefresh()
+                Button(action: { locationChannelsModel.enableAndRefresh() }) {
+                    Text(Strings.enableLocation)
+                        .bitchatFont(size: 14, weight: .semibold)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(palette.accent)
+                        .foregroundColor(palette.accentForeground)
+                        .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .themedSurface()
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 10) {
-                TextField(Strings.placeholder, text: $draft, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .bitchatFont(size: 14)
-                    .lineLimit(maxDraftLines, reservesSpace: true)
-                    .padding(.vertical, 6)
-                Button(action: send) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.bitchatSystem(size: 20))
-                        .foregroundColor(sendEnabled ? palette.accent : .secondary)
-                }
-                .padding(.top, 2)
-                .buttonStyle(.plain)
-                .disabled(!sendEnabled)
-                .accessibilityLabel(Strings.send)
-            }
-            // Both tabs pick an expiry (geo notes may be ∞); urgency is a
-            // mesh-board concept — notes are ambient by nature.
-            HStack(spacing: 12) {
-                if tab == .mesh {
-                    Toggle(isOn: $urgent) {
-                        Text(Strings.urgentToggle)
-                            .bitchatFont(size: 12)
-                            .foregroundColor(urgent ? palette.alertRed : palette.secondary)
-                    }
-                    .toggleStyle(.switch)
-                    .fixedSize()
-                    .accessibilityLabel(Strings.urgentToggle)
-                }
-                Spacer()
-                Text(Strings.expiryLabel)
-                    .bitchatFont(size: 12)
-                    .foregroundColor(palette.secondary)
-                Picker(Strings.expiryLabel, selection: $expiryDays) {
-                    // Mesh board posts must fade (the wire caps their
-                    // lifetime); only relay-backed geo notes can be ∞.
-                    if tab == .geo {
-                        Text(verbatim: "∞")
-                            .accessibilityLabel(Strings.permanentOption)
-                            .tag(Self.permanentExpiry)
-                    }
-                    ForEach([1, 3, 7], id: \.self) { days in
-                        Text(Strings.expiryDaysOption(days)).tag(days)
-                    }
-                }
-                .pickerStyle(.segmented)
-                // macOS segmented pickers render their own label; the themed
-                // Text alongside already carries it (and accessibility keeps
-                // the explicit label below).
-                .labelsHidden()
-                .fixedSize()
-                .accessibilityLabel(Strings.expiryLabel)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .themedSurface()
-        .overlay(Divider(), alignment: .top)
+        NoticesComposerBar(
+            tab: tab,
+            permanentExpiry: Self.permanentExpiry,
+            maxDraftLines: maxDraftLines,
+            urgent: $urgent,
+            expiryDays: $expiryDays,
+            onSubmit: { content in send(content) }
+        )
     }
 
-    private var sendEnabled: Bool {
-        let trimmed = draft.trimmed
-        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes
-    }
-
-    private func send() {
-        guard let geohash = activeGeohash, let content = draft.trimmedOrNilIfEmpty else { return }
+    private func send(_ content: String) -> Bool {
+        guard let geohash = activeGeohash else { return false }
 
         // ∞ (geo default): a pure relay note with no NIP-40 tag. It skips
         // the mesh board deliberately — a board copy must fade within days,
         // which would contradict the permanence the user just picked.
         if tab == .geo, expiryDays == Self.permanentExpiry {
-            guard let manager = activeNotesManager else { return }
+            guard let manager = activeNotesManager else { return false }
             manager.send(content: content, nickname: senderNickname, expiresAt: nil)
-            draft = ""
             urgent = false
-            return
+            return true
         }
 
         // Expiring posts go to the board and are bridged to Nostr by
@@ -570,9 +535,146 @@ struct NoticesView: View {
             nickname: senderNickname
         )
         if sent {
-            draft = ""
             urgent = false
         }
+        return sent
+    }
+}
+
+/// Isolated composer child view so typing in the Notices sheet never
+/// invalidates `NoticesView.body` or re-merges `NoticesList`.
+private struct NoticesComposerBar: View {
+    let tab: NoticesView.Tab
+    let permanentExpiry: Int
+    let maxDraftLines: Int
+    @Binding var urgent: Bool
+    @Binding var expiryDays: Int
+    let onSubmit: (String) -> Bool
+
+    @ThemedPalette private var palette
+    @State private var draft: String = ""
+
+    private var sendEnabled: Bool {
+        let trimmed = draft.trimmed
+        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                if tab == .mesh {
+                    Button {
+                        urgent.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: urgent ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(NoticesView.Strings.urgentToggle)
+                                .bitchatFont(size: 11, weight: .semibold)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(urgent ? palette.alertRed.opacity(0.16) : palette.cardBackground)
+                        .foregroundColor(urgent ? palette.alertRed : palette.secondary)
+                        .overlay(
+                            Capsule()
+                                .stroke(urgent ? palette.alertRed.opacity(0.4) : palette.cardBorder, lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(NoticesView.Strings.urgentToggle)
+                }
+
+                Spacer()
+
+                HStack(spacing: 4) {
+                    Text(NoticesView.Strings.expiryLabel)
+                        .bitchatFont(size: 11)
+                        .foregroundColor(palette.secondary)
+                        .padding(.trailing, 2)
+
+                    let expiryOptions: [(tag: Int, label: String, a11y: String)] = {
+                        var options: [(Int, String, String)] = []
+                        if tab == .geo {
+                            options.append((permanentExpiry, "∞", NoticesView.Strings.permanentOption))
+                        }
+                        for days in [1, 3, 7] {
+                            let label = NoticesView.Strings.expiryDaysOption(days)
+                            options.append((days, label, label))
+                        }
+                        return options
+                    }()
+
+                    ForEach(expiryOptions, id: \.tag) { option in
+                        let isSelected = expiryDays == option.tag
+                        Button {
+                            expiryDays = option.tag
+                        } label: {
+                            Text(verbatim: option.label)
+                                .bitchatFont(size: 11, weight: isSelected ? .semibold : .medium)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(isSelected ? palette.accent : palette.cardBackground)
+                                .foregroundColor(isSelected ? palette.accentForeground : palette.secondary)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(option.a11y)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField(NoticesView.Strings.placeholder, text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .bitchatFont(size: 15)
+                    .foregroundColor(palette.primary)
+                    .lineLimit(1...maxDraftLines)
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 8)
+                    .themedInputBackground()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    guard let content = draft.trimmedOrNilIfEmpty else { return }
+                    if onSubmit(content) {
+                        draft = ""
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 26, weight: .medium))
+                        .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .disabled(!sendEnabled)
+                .accessibilityLabel(NoticesView.Strings.send)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .themedChromePanel(edge: .bottom)
+        }
+        .padding(.top, 6)
+        .padding(.bottom, 4)
+    }
+}
+
+/// Value snapshot of `LocationNotesManager`'s loading state so `NoticesList`
+/// re-renders when state/initialLoadComplete/errorMessage change even while
+/// `items` is unchanged (e.g. empty geohash finishing EOSE or transitioning to
+/// `.connecting`/`.noRelays`).
+private struct NotesLoadStatus: Equatable {
+    let state: LocationNotesManager.State
+    let initialLoadComplete: Bool
+    let errorMessage: String?
+
+    @MainActor
+    init(_ manager: LocationNotesManager) {
+        self.state = manager.state
+        self.initialLoadComplete = manager.initialLoadComplete
+        self.errorMessage = manager.errorMessage
     }
 }
 
@@ -598,6 +700,7 @@ private struct GeoNoticesList: View {
                 notes: notesManager.notes
             ),
             showsSource: true,
+            loadStatus: NotesLoadStatus(notesManager),
             board: board,
             notesManager: notesManager
         )
@@ -609,6 +712,7 @@ private struct GeoNoticesList: View {
 private struct NoticesList: View {
     let items: [NoticeItem]
     let showsSource: Bool
+    let loadStatus: NotesLoadStatus?
     let board: BoardManager
     let notesManager: LocationNotesManager?
 
@@ -617,55 +721,61 @@ private struct NoticesList: View {
     private typealias Strings = NoticesView.Strings
 
     var body: some View {
-        Group {
-            if items.isEmpty {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        statusRows
-                        if showEmptyState {
-                            Text(Strings.emptyTitle)
-                                .bitchatFont(size: 13, weight: .semibold)
-                            Text(Strings.emptySubtitle)
-                                .bitchatFont(size: 12)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                statusRows
+                    .padding(.horizontal, max(0, ChromeMetrics.sheetHeaderHorizontalPadding - 16))
+
+                if items.isEmpty {
+                    if showEmptyState {
+                        VStack(spacing: 10) {
+                            Image(systemName: "pin")
+                                .font(.system(size: 24, weight: .medium))
                                 .foregroundColor(palette.secondary)
+                                .frame(width: 52, height: 52)
+                                .background(palette.cardBackground)
+                                .clipShape(Circle())
+                            Text(Strings.emptyTitle)
+                                .bitchatFont(size: 15, weight: .semibold)
+                                .foregroundColor(palette.primary)
+                            Text(Strings.emptySubtitle)
+                                .bitchatFont(size: 13)
+                                .foregroundColor(palette.secondary)
+                                .multilineTextAlignment(.center)
                         }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                        .padding(.horizontal, 24)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                }
-            } else {
-                List {
-                    statusRows
-                        .listRowBackground(palette.background)
-                        .listRowSeparatorTint(palette.divider)
+                } else {
                     ForEach(items) { item in
                         row(item)
-                            .listRowBackground(palette.background)
-                            .listRowSeparatorTint(palette.divider)
                     }
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
         }
+        .refreshable {
+            notesManager?.refresh()
+        }
+        .scrollDismissesKeyboard(.interactively)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .themedSurface()
     }
 
     /// Notes may still be loading or unreachable; only claim "no notices yet"
     /// once the sources settled.
     private var showEmptyState: Bool {
-        guard let notesManager else { return true }
-        return notesManager.initialLoadComplete
-            && notesManager.state != .loading
-            && notesManager.state != .connecting
+        guard let loadStatus else { return true }
+        return loadStatus.initialLoadComplete
+            && loadStatus.state != .loading
+            && loadStatus.state != .connecting
     }
 
     @ViewBuilder
     private var statusRows: some View {
-        if let notesManager {
-            if notesManager.state == .loading && !notesManager.initialLoadComplete {
+        if let loadStatus {
+            if loadStatus.state == .loading && !loadStatus.initialLoadComplete {
                 HStack(spacing: 10) {
                     ProgressView()
                     Text(Strings.loadingNotes)
@@ -674,7 +784,7 @@ private struct NoticesList: View {
                     Spacer()
                 }
                 .padding(.vertical, 8)
-            } else if notesManager.state == .connecting {
+            } else if loadStatus.state == .connecting {
                 HStack(spacing: 10) {
                     ProgressView()
                     Text(Strings.connectingRelays)
@@ -683,19 +793,19 @@ private struct NoticesList: View {
                     Spacer()
                 }
                 .padding(.vertical, 8)
-            } else if notesManager.state == .noRelays {
+            } else if loadStatus.state == .noRelays {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(Strings.noRelaysNearby)
                         .bitchatFont(size: 13, weight: .semibold)
                     Text(Strings.relaysRetryHint)
                         .bitchatFont(size: 12)
                         .foregroundColor(palette.secondary)
-                    Button(Strings.retry) { notesManager.refresh() }
+                    Button(Strings.retry) { notesManager?.refresh() }
                         .bitchatFont(size: 12)
                         .buttonStyle(.plain)
                 }
                 .padding(.bottom, 8)
-            } else if let error = notesManager.errorMessage {
+            } else if let error = loadStatus.errorMessage {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -704,7 +814,7 @@ private struct NoticesList: View {
                             .bitchatFont(size: 12)
                         Spacer()
                     }
-                    Button(Strings.dismissError) { notesManager.clearError() }
+                    Button(Strings.dismissError) { notesManager?.clearError() }
                         .bitchatFont(size: 12)
                         .buttonStyle(.plain)
                 }
@@ -727,6 +837,15 @@ private struct NoticesList: View {
         case .board(let post):
             // Tombstones the board post and retracts the bridged Nostr copy.
             board.deletePost(post)
+            // Post-relaunch fallback: if the in-memory bridgedEventIDs map was
+            // lost across restart and our own bridged kind-1 copy is loaded,
+            // delete it too so it does not reappear once the board copy vanishes.
+            if let notesManager,
+               let bridgedNote = notesManager.notes.first(where: {
+                   notesManager.isOwnNote($0) && UnifiedNotices.isBridgedCopy(post: post, note: $0)
+               }) {
+                notesManager.delete(note: bridgedNote)
+            }
         case .nostr(let note):
             notesManager?.delete(note: note)
         }
@@ -734,27 +853,35 @@ private struct NoticesList: View {
 
     private func row(_ item: NoticeItem) -> some View {
         let isOwn = canDelete(item)
-        return VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 if item.isUrgent {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.bitchatSystem(size: 11))
-                        .foregroundColor(palette.alertRed)
-                    Text(Strings.urgentBadge)
-                        .bitchatFont(size: 11, weight: .semibold)
-                        .foregroundColor(palette.alertRed)
+                    HStack(spacing: 3) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(Strings.urgentBadge)
+                            .bitchatFont(size: 10, weight: .semibold)
+                    }
+                    .foregroundColor(palette.alertRed)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(palette.alertRed.opacity(0.14))
+                    .clipShape(Capsule())
                 }
                 Text(verbatim: "@\(item.author)")
-                    .bitchatFont(size: 12, weight: .semibold)
-                Text(Self.timestampText(for: item.createdAt))
+                    .bitchatFont(size: 13, weight: .semibold)
+                    .foregroundColor(palette.primary)
+                    .lineLimit(1)
+                Text(PlaceFeedTimestamp.text(for: item.createdAt))
                     .bitchatFont(size: 11)
                     .foregroundColor(palette.secondary)
                 if let expiresAt = item.expiresAt, expiresAt > Date() {
                     Text(Strings.fades(expiresAt))
                         .bitchatFont(size: 11)
                         .foregroundColor(palette.secondary.opacity(0.8))
+                        .lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 if showsSource {
                     sourceBadge(item)
                 }
@@ -763,8 +890,10 @@ private struct NoticesList: View {
                         delete(item)
                     } label: {
                         Image(systemName: "trash")
-                            .font(.bitchatSystem(size: 12))
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundColor(palette.secondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Strings.deleteAction)
@@ -772,9 +901,17 @@ private struct NoticesList: View {
             }
             Text(item.content)
                 .bitchatFont(size: 14)
+                .foregroundColor(palette.primary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.vertical, 4)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.cardBackground)
+        .overlay(
+            RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
+                .stroke(item.isUrgent ? palette.alertRed.opacity(0.35) : palette.cardBorder, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Strings.rowAccessibilityLabel(author: item.author, content: item.content, urgent: item.isUrgent))
         .accessibilityActions {
@@ -782,51 +919,20 @@ private struct NoticesList: View {
                 Button(Strings.deleteAction) { delete(item) }
             }
         }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if isOwn {
-                Button(role: .destructive) {
-                    delete(item)
-                } label: {
-                    Label(Strings.deleteAction, systemImage: "trash")
-                }
-            }
-        }
     }
 
     private func sourceBadge(_ item: NoticeItem) -> some View {
         HStack(spacing: 3) {
             Image(systemName: item.isBoardPost ? "antenna.radiowaves.left.and.right" : "globe")
-                .font(.bitchatSystem(size: 10))
+                .font(.system(size: 10, weight: .medium))
             Text(item.isBoardPost ? Strings.meshSource : Strings.nostrSource)
-                .bitchatFont(size: 10)
+                .bitchatFont(size: 10, weight: .medium)
         }
-        .foregroundColor(palette.secondary.opacity(0.8))
+        .foregroundColor(palette.secondary)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(palette.secondary.opacity(0.10))
+        .clipShape(Capsule())
         .accessibilityLabel(item.isBoardPost ? Strings.meshSource : Strings.nostrSource)
     }
-
-    // MARK: - Timestamp Formatting
-
-    private static func timestampText(for date: Date) -> String {
-        let now = Date()
-        if let days = Calendar.current.dateComponents([.day], from: date, to: now).day, days < 7 {
-            // The whole "3 hr ago" phrase must come from the formatter —
-            // gluing an English "ago" onto a localized duration ships the
-            // wrong word order to most locales ("hace 3 h", "vor 3 Std").
-            return NoticesView.Strings.relativeFormatter.localizedString(for: date, relativeTo: now)
-        }
-        let sameYear = Calendar.current.isDate(date, equalTo: now, toGranularity: .year)
-        return (sameYear ? absDateFormatter : absDateYearFormatter).string(from: date)
-    }
-
-    private static let absDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d")
-        return f
-    }()
-
-    private static let absDateYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d, y")
-        return f
-    }()
 }

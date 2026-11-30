@@ -31,12 +31,16 @@ let package = Package(
                 .define("COMB_TEETH", to: "5"),
                 .define("ENABLE_MODULE_EXTRAKEYS"),
                 .define("ENABLE_MODULE_SCHNORRSIG"),
-                .define("ENABLE_MODULE_ECDH")
+                .define("ENABLE_MODULE_ECDH"),
+                .unsafeFlags(["-O3"], .when(configuration: .release))
             ]
         ),
         .target(
             name: "BitSecp256k1",
-            dependencies: ["CLibSecp256k1"]
+            dependencies: ["CLibSecp256k1"],
+            swiftSettings: [
+                .unsafeFlags(["-O"], .when(configuration: .release))
+            ]
         ),
         .testTarget(
             name: "BitSecp256k1Tests",

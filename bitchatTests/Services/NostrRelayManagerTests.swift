@@ -1181,6 +1181,39 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(failureCleared)
     }
 
+    func test_okMessages_boundPendingGiftWrapOrderWithUnackedEntry() async throws {
+        let relayURL = "wss://ok-fifo.example"
+        let context = makeContext(permission: .denied)
+        context.manager.disconnect()
+
+        context.manager.ensureConnections(to: [relayURL])
+        let connected = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL) != nil &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        let stuckID = "gift-wrap-stuck-\(UUID().uuidString)"
+        NostrRelayManager.registerPendingGiftWrap(id: stuckID)
+
+        let baselineOrderCount = NostrRelayManager.pendingGiftWrapOrder.count
+        for index in 0..<25 {
+            let ackedID = "gift-wrap-acked-\(index)-\(UUID().uuidString)"
+            NostrRelayManager.registerPendingGiftWrap(id: ackedID)
+            try context.sessionFactory.latestConnection(for: relayURL)?.emitOK(eventID: ackedID, success: true, reason: "ok")
+            let cleared = await waitUntil {
+                !NostrRelayManager.pendingGiftWrapIDs.contains(ackedID)
+            }
+            XCTAssertTrue(cleared)
+        }
+
+        XCTAssertTrue(NostrRelayManager.pendingGiftWrapIDs.contains(stuckID))
+        XCTAssertEqual(NostrRelayManager.pendingGiftWrapOrder.count, baselineOrderCount)
+        XCTAssertEqual(NostrRelayManager.pendingGiftWrapOrder.count, NostrRelayManager.pendingGiftWrapIDs.count)
+
+        context.manager.disconnect()
+    }
+
     func test_eoseCallback_waitsForAllTargetedRelays() async throws {
         let relayOne = "wss://one.example"
         let relayTwo = "wss://two.example"
@@ -1269,6 +1302,73 @@ final class NostrRelayManagerTests: XCTestCase {
         context.sessionFactory.latestConnection(for: relayTwo)?.fail(
             error: NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
         )
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+    }
+
+    func test_eoseGraceTimeout_completesAfterFirstEOSEWhenStragglerStalls() async throws {
+        let relayFast = "wss://eose-grace-fast.example"
+        let relaySlow = "wss://eose-grace-slow.example"
+        let context = makeContext(permission: .denied)
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "eose-grace",
+            relayUrls: [relayFast, relaySlow],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        let subscribed = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayFast)?.sentStrings.count == 1 &&
+            context.sessionFactory.latestConnection(for: relaySlow)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(subscribed)
+
+        // First relay sends EOSE while second relay stalls: schedules the short grace deadline.
+        try context.sessionFactory.latestConnection(for: relayFast)?.emitEOSE(subscriptionID: "eose-grace")
+        let graceScheduled = await waitUntil {
+            context.scheduler.scheduled.contains { $0.delay == TransportConfig.nostrSubscriptionEOSEGraceSeconds }
+        }
+        XCTAssertTrue(graceScheduled)
+        XCTAssertEqual(eoseCount, 0)
+
+        // Running the grace callback settles initial load without waiting for the 10s fallback.
+        context.scheduler.runFirst(matchingDelay: TransportConfig.nostrSubscriptionEOSEGraceSeconds)
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+
+        // Running the remaining fallback timer and emitting late EOSE must not double-fire.
+        context.scheduler.runNext()
+        try context.sessionFactory.latestConnection(for: relaySlow)?.emitEOSE(subscriptionID: "eose-grace")
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(eoseCount, 1)
+    }
+
+    func test_eose_failedReqSendDoesNotStallTracker() async throws {
+        let relayGood = "wss://eose-sendfail-good.example"
+        let relayBad = "wss://eose-sendfail-bad.example"
+        let context = makeContext(permission: .denied)
+        context.sessionFactory.sendErrorByURL[relayBad] = NSError(domain: "send", code: 1)
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "eose-sendfail",
+            relayUrls: [relayGood, relayBad],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        let attempted = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayGood)?.sentStrings.count == 1 &&
+            context.sessionFactory.latestConnection(for: relayBad)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(attempted)
+
+        // Once the healthy relay sends EOSE, the failed-send relay must not stall completion.
+        try context.sessionFactory.latestConnection(for: relayGood)?.emitEOSE(subscriptionID: "eose-sendfail")
         let completed = await waitUntil { eoseCount == 1 }
         XCTAssertTrue(completed)
     }
@@ -1778,6 +1878,50 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(eoseCount, 0)
     }
 
+    func test_torReady_promotesParkedEOSECallbackWithoutPrematureTorUnblock() async throws {
+        let relayURL = "wss://tor-eose-promote.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false
+        )
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "geo-promote",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
+
+        // Tor finishes bootstrapping: parked callback is promoted immediately to
+        // an active EOSE tracker before the socket even opens.
+        context.torWaiter.resolve(true)
+        let promoted = await waitUntil {
+            context.manager.debugPendingEOSECallbackCount == 0
+                && context.sessionFactory.requestedURLs.contains(relayURL)
+        }
+        XCTAssertTrue(promoted)
+        XCTAssertEqual(eoseCount, 0)
+
+        // Running the stale Tor-parked fallback timer (scheduled first) must be a no-op.
+        context.scheduler.runNext()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(eoseCount, 0)
+
+        // Once the relay answers EOSE, the promoted tracker fires once.
+        let subscribed = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(subscribed)
+        try context.sessionFactory.latestConnection(for: relayURL)?.emitEOSE(subscriptionID: "geo-promote")
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+    }
+
     func test_resetForPanicWipe_marksConnectedRelaysDisconnected() async {
         let relayURL = "wss://panic-connected.example"
         let context = makeContext(permission: .denied)
@@ -1899,6 +2043,267 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(dropped)
         // The built-in relays are untouched by a custom-relay removal.
         XCTAssertTrue(context.manager.relays.contains { $0.url == "wss://nos.lol" })
+    }
+
+    func test_verificationFingerprint_distinguishesUnicodeNormalizedContentAndTagsAndMatchesBridgedNSString() throws {
+        let identity = try NostrIdentity.generate()
+        let genuine = try NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: Date(),
+            kind: .textNote,
+            tags: [["t", "\u{00E9}"]],
+            content: "caf\u{00E9}"
+        ).sign(with: identity.schnorrSigningKey())
+
+        let nfdContent = try makeEventCopy(from: genuine, content: "cafe\u{0301}")
+        let nfdTag = try makeEventCopy(from: genuine, tags: [["t", "e\u{0301}"]])
+        let bridged = try makeEventCopy(
+            from: genuine,
+            content: ("caf\u{00E9}" as NSString) as String,
+            tags: [[("t" as NSString) as String, ("\u{00E9}" as NSString) as String]]
+        )
+        let nilSig = try makeEventCopy(from: genuine, sig: .some(nil))
+        let emptySig = try makeEventCopy(from: genuine, sig: .some(""))
+
+        // Swift String equality considers NFC and NFD equal, whereas Nostr event IDs hash UTF-8 bytes.
+        XCTAssertEqual(genuine.content, nfdContent.content)
+        XCTAssertNotEqual(
+            InboundFrameRouter.VerificationFingerprint(event: genuine),
+            InboundFrameRouter.VerificationFingerprint(event: nfdContent)
+        )
+        XCTAssertNotEqual(
+            InboundFrameRouter.VerificationFingerprint(event: genuine),
+            InboundFrameRouter.VerificationFingerprint(event: nfdTag)
+        )
+        XCTAssertNotEqual(
+            InboundFrameRouter.VerificationFingerprint(event: nilSig),
+            InboundFrameRouter.VerificationFingerprint(event: emptySig)
+        )
+
+        let fpGenuine = InboundFrameRouter.VerificationFingerprint(event: genuine)
+        let fpBridged = InboundFrameRouter.VerificationFingerprint(event: bridged)
+        XCTAssertEqual(fpGenuine, fpBridged)
+        XCTAssertEqual(fpGenuine.hashValue, fpBridged.hashValue)
+    }
+
+    func test_verifySignatureCoalesced_doesNotCoalesceUnicodeNormalizedForgedCopyWithGenuineEvent() async throws {
+        let identity = try NostrIdentity.generate()
+        let genuine = try NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: Date(),
+            kind: .textNote,
+            tags: [["t", "\u{00E9}"]],
+            content: "caf\u{00E9}"
+        ).sign(with: identity.schnorrSigningKey())
+        let forgedNFD = try makeEventCopy(from: genuine, content: "cafe\u{0301}")
+
+        // Case A: genuine NFC enters first and holds in-flight while forged NFD arrives.
+        do {
+            let router = InboundFrameRouter()
+            let counter = VerificationCallCounter()
+            let firstEntered = DispatchSemaphore(value: 0)
+            let releaseFirst = DispatchSemaphore(value: 0)
+
+            let firstTask = Task.detached(priority: .userInitiated) {
+                await router.verifySignatureCoalesced(genuine) { event in
+                    counter.increment()
+                    firstEntered.signal()
+                    _ = releaseFirst.wait(timeout: .now() + 2)
+                    return event.isValidSignature()
+                }
+            }
+            XCTAssertEqual(firstEntered.wait(timeout: .now() + 2), .success)
+
+            let secondTask = Task.detached(priority: .userInitiated) {
+                await router.verifySignatureCoalesced(forgedNFD) { event in
+                    counter.increment()
+                    return event.isValidSignature()
+                }
+            }
+
+            let secondResult = await secondTask.value
+            releaseFirst.signal()
+            let firstResult = await firstTask.value
+
+            XCTAssertTrue(firstResult)
+            XCTAssertFalse(secondResult)
+            XCTAssertEqual(counter.count, 2)
+        }
+
+        // Case B: forged NFD enters first and holds in-flight while genuine NFC arrives.
+        do {
+            let router = InboundFrameRouter()
+            let counter = VerificationCallCounter()
+            let firstEntered = DispatchSemaphore(value: 0)
+            let releaseFirst = DispatchSemaphore(value: 0)
+
+            let firstTask = Task.detached(priority: .userInitiated) {
+                await router.verifySignatureCoalesced(forgedNFD) { event in
+                    counter.increment()
+                    firstEntered.signal()
+                    _ = releaseFirst.wait(timeout: .now() + 2)
+                    return event.isValidSignature()
+                }
+            }
+            XCTAssertEqual(firstEntered.wait(timeout: .now() + 2), .success)
+
+            let secondTask = Task.detached(priority: .userInitiated) {
+                await router.verifySignatureCoalesced(genuine) { event in
+                    counter.increment()
+                    return event.isValidSignature()
+                }
+            }
+
+            let secondResult = await secondTask.value
+            releaseFirst.signal()
+            let firstResult = await firstTask.value
+
+            XCTAssertFalse(firstResult)
+            XCTAssertTrue(secondResult)
+            XCTAssertEqual(counter.count, 2)
+        }
+    }
+
+    func test_verifySignatureCoalesced_coalescesByteIdenticalConcurrentDeliveries() async throws {
+        let genuine = try makeSignedEvent(content: "coalesce-me")
+        let duplicate = try makeEventCopy(from: genuine)
+        let router = InboundFrameRouter()
+        let counter = VerificationCallCounter()
+        let firstEntered = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0)
+
+        let firstTask = Task.detached(priority: .userInitiated) {
+            await router.verifySignatureCoalesced(genuine) { event in
+                counter.increment()
+                firstEntered.signal()
+                _ = releaseFirst.wait(timeout: .now() + 2)
+                return event.isValidSignature()
+            }
+        }
+        XCTAssertEqual(firstEntered.wait(timeout: .now() + 2), .success)
+
+        let secondTask = Task.detached(priority: .userInitiated) {
+            await router.verifySignatureCoalesced(duplicate) { event in
+                counter.increment()
+                return event.isValidSignature()
+            }
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        releaseFirst.signal()
+
+        let firstResult = await firstTask.value
+        let secondResult = await secondTask.value
+        XCTAssertTrue(firstResult)
+        XCTAssertTrue(secondResult)
+        XCTAssertEqual(counter.count, 1)
+    }
+
+    private func makeEventCopy(
+        from base: NostrEvent,
+        content: String? = nil,
+        tags: [[String]]? = nil,
+        sig: String?? = nil
+    ) throws -> NostrEvent {
+        var dict: [String: Any] = [
+            "id": base.id,
+            "pubkey": base.pubkey,
+            "created_at": base.created_at,
+            "kind": base.kind,
+            "tags": tags ?? base.tags,
+            "content": content ?? base.content
+        ]
+        let resolvedSig = sig ?? base.sig
+        if let resolvedSig {
+            dict["sig"] = resolvedSig
+        }
+        return try NostrEvent(from: dict)
+    }
+
+    // MARK: - Offline ↔ Online & Path Recovery
+
+    @MainActor
+    func test_resetForNetworkRecovery_clearsPermanentDNSFailureAndReconnectsImmediately() async {
+        let relayURL = "wss://offline-dns-recovery.example"
+        let context = makeContext(permission: .denied)
+        context.sessionFactory.pingErrorByURL[relayURL] = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorCannotFindHost,
+            userInfo: [NSLocalizedDescriptionKey: "A server with the specified hostname could not be found."]
+        )
+
+        // Simulate DNS failure during the 2.5s window before offline debounce commits.
+        context.manager.ensureConnections(to: [relayURL])
+        let markedPermanent = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts == TransportConfig.nostrRelayMaxReconnectAttempts
+        }
+        XCTAssertTrue(markedPermanent)
+
+        // Offline → Online: network comes back immediately (well inside the 10m cooldown).
+        context.manager.disconnect()
+        context.sessionFactory.pingErrorByURL[relayURL] = nil
+        let requestsBefore = context.sessionFactory.requestedURLs.count
+
+        context.manager.resetForNetworkRecovery()
+
+        let recovered = await waitUntil {
+            context.sessionFactory.requestedURLs.count == requestsBefore + 1 &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts == 0 &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.lastError == nil
+        }
+        XCTAssertTrue(recovered)
+    }
+
+    @MainActor
+    func test_recoverFailedRelays_retriesFailedRelayWithoutDisruptingHealthyRelay() async {
+        let healthyURL = "wss://healthy-path.example"
+        let failedURL = "wss://dns-handoff.example"
+        let context = makeContext(permission: .denied)
+        context.sessionFactory.pingErrorByURL[failedURL] = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorCannotFindHost,
+            userInfo: [NSLocalizedDescriptionKey: "DNS failure"]
+        )
+
+        context.manager.ensureConnections(to: [healthyURL, failedURL])
+        let settled = await waitUntil {
+            context.manager.relays.first(where: { $0.url == healthyURL })?.isConnected == true &&
+            context.manager.relays.first(where: { $0.url == failedURL })?.reconnectAttempts == TransportConfig.nostrRelayMaxReconnectAttempts
+        }
+        XCTAssertTrue(settled)
+        let originalHealthyConnection = context.sessionFactory.latestConnection(for: healthyURL)
+
+        // Network path switches (e.g. Wi-Fi → Cellular) without tripping offline debounce.
+        context.sessionFactory.pingErrorByURL[failedURL] = nil
+        context.manager.recoverFailedRelays()
+
+        let recovered = await waitUntil {
+            context.manager.relays.first(where: { $0.url == failedURL })?.isConnected == true &&
+            context.manager.relays.first(where: { $0.url == healthyURL })?.isConnected == true
+        }
+        XCTAssertTrue(recovered)
+        // The already-healthy relay socket must remain undisturbed.
+        XCTAssertTrue(context.sessionFactory.latestConnection(for: healthyURL) === originalHealthyConnection)
+        XCTAssertEqual(originalHealthyConnection?.cancelCallCount, 0)
+    }
+
+    @MainActor
+    func test_subscribe_whileDisallowed_invokesEOSEImmediatelyAndReportsUnregistered() {
+        let relayURL = "wss://offline-sub.example"
+        let context = makeContext(permission: .denied, activationAllowed: false)
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "offline-notes-sub",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        XCTAssertEqual(eoseCount, 1)
+        XCTAssertFalse(context.manager.hasRegisteredSubscription(id: "offline-notes-sub"))
+        XCTAssertTrue(context.sessionFactory.requestedURLs.isEmpty)
     }
 
     private func makeContext(
@@ -2086,6 +2491,12 @@ private final class MockRelayScheduler: @unchecked Sendable {
         let next = scheduled.removeFirst()
         next.action()
     }
+
+    func runFirst(matchingDelay delay: TimeInterval) {
+        guard let index = scheduled.firstIndex(where: { $0.delay == delay }) else { return }
+        let next = scheduled.remove(at: index)
+        next.action()
+    }
 }
 
 private final class MockRelaySessionFactory: NostrRelaySessionProtocol {
@@ -2222,5 +2633,22 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol {
         } else {
             pendingResults.append(result)
         }
+    }
+}
+
+private final class VerificationCallCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func increment() {
+        lock.lock()
+        value += 1
+        lock.unlock()
     }
 }

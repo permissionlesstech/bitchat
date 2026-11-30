@@ -21,8 +21,15 @@ final class MeshSightingsTracker: ObservableObject {
         static let dayKey = "meshSightings.dayKey"
         static let salt = "meshSightings.salt"
         static let hashes = "meshSightings.hashes"
-        /// Legacy timestamp key written by earlier builds; still cleared on panic.
+        /// Legacy timestamp key written by builds up to 1.8.0. Nothing reads
+        /// it now; it is removed at launch and on panic.
         static let legacyLastSeenAt = "meshSightings.lastSeenAt"
+    }
+
+    /// Removes keys that earlier builds wrote and nothing reads now. It runs
+    /// at launch because `shared` is built only on the first mesh sighting.
+    static func removeLegacyKeys(from defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: Keys.legacyLastSeenAt)
     }
 
     /// Distinct devices seen within range today (rotating peer IDs may count
@@ -62,14 +69,6 @@ final class MeshSightingsTracker: ObservableObject {
             todayCount = seenHashes.count
             defaults.set(Array(seenHashes), forKey: Keys.hashes)
         }
-    }
-
-    /// Re-evaluates the day boundary for the UI. `recordSightings` handles
-    /// rollover when peers are seen, but an idle app open across midnight
-    /// would otherwise keep showing yesterday's tally until the next sighting;
-    /// the empty-state view calls this on its periodic refresh tick.
-    func refreshForDisplay() {
-        rollOverIfNeeded(at: now())
     }
 
     func clear() {

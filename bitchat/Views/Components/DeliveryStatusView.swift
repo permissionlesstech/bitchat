@@ -10,6 +10,13 @@ import SwiftUI
 import BitFoundation
 
 extension DeliveryStatus {
+    private static let statusTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
     /// Localized, user-facing description of the status. Used for macOS
     /// tooltips, the tap-to-reveal caption under a message, and VoiceOver —
     /// the glyphs alone are unexplained 10pt icons.
@@ -23,18 +30,20 @@ extension DeliveryStatus {
             return String(localized: "content.delivery.sent", comment: "Delivery status description for a sent but not yet confirmed private message")
         case .carried:
             return String(localized: "content.delivery.carried", defaultValue: "Carried by a friend who may meet them", comment: "Delivery status description for messages handed to a courier for physical delivery")
-        case .delivered(let nickname, _):
-            return String(
+        case .delivered(let nickname, let timestamp):
+            let base = String(
                 format: String(localized: "content.delivery.delivered_to", comment: "Tooltip for delivered private messages"),
                 locale: .current,
                 nickname
             )
-        case .read(let nickname, _):
-            return String(
+            return "\(base) · \(Self.statusTimeFormatter.string(from: timestamp))"
+        case .read(let nickname, let timestamp):
+            let base = String(
                 format: String(localized: "content.delivery.read_by", comment: "Tooltip for read private messages"),
                 locale: .current,
                 nickname
             )
+            return "\(base) · \(Self.statusTimeFormatter.string(from: timestamp))"
         case .failed(let reason):
             return String(
                 format: String(localized: "content.delivery.failed", comment: "Tooltip for failed message delivery"),
@@ -132,29 +141,11 @@ struct DeliveryStatusView: View {
     }
 }
 
-/// Leading inline badges shared by text and media message rows.
+/// Leading inline badge for message rows that arrived across a mesh bridge.
 struct MessageLeadingBadges: View {
-    let isPrivate: Bool
-    let showsVerifiedSeal: Bool
     var isBridged: Bool = false
 
     var body: some View {
-        if isPrivate {
-            Image(systemName: "lock.fill")
-                .font(.bitchatSystem(size: 8))
-                .foregroundColor(Color.orange.opacity(0.75))
-                .padding(.trailing, 4)
-                .accessibilityHidden(true)
-        }
-        if showsVerifiedSeal {
-            Image(systemName: "checkmark.seal.fill")
-                .font(.bitchatSystem(size: 8))
-                .foregroundColor(Color.green.opacity(0.85))
-                .padding(.trailing, 4)
-                .accessibilityLabel(
-                    String(localized: "content.accessibility.verified_sender", defaultValue: "Verified sender", comment: "Accessibility label for the seal next to a verified peer's name on a private message")
-                )
-        }
         if isBridged {
             Image(systemName: "network")
                 .font(.bitchatSystem(size: 8))
@@ -188,7 +179,7 @@ struct MessageDeliveryStatusButton: View {
 }
 
 /// Expanded delivery-status caption under an outgoing private message.
-/// Failure reasons stay visible without a tap; other statuses reveal on demand.
+/// Failure reasons and courier handoffs stay visible without a tap; other statuses reveal on demand.
 struct MessageDeliveryDetailCaption: View {
     @ThemedPalette private var palette
     let status: DeliveryStatus
@@ -199,6 +190,11 @@ struct MessageDeliveryDetailCaption: View {
             Text(verbatim: status.bitchatDescription)
                 .bitchatFont(size: 11)
                 .foregroundColor(Color.red.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
+        } else if case .carried = status {
+            Text(verbatim: status.bitchatDescription)
+                .bitchatFont(size: 11)
+                .foregroundColor(Color.orange.opacity(0.85))
                 .fixedSize(horizontal: false, vertical: true)
         } else if showDetail {
             Text(verbatim: status.bitchatDescription)

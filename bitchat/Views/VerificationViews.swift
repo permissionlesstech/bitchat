@@ -97,7 +97,7 @@ struct QRCodeImage: View {
 /// Peer verification QR scanner. Uses the camera on iOS and macOS; macOS also
 /// keeps a paste/validate fallback for machines without a usable camera.
 struct QRScanView: View {
-    @EnvironmentObject private var verificationModel: VerificationModel
+    @Environment(VerificationModel.self) private var verificationModel
     @ThemedPalette private var palette
     var isActive: Bool = true
     var onSuccess: (() -> Void)? = nil  // Called when verification succeeds
@@ -387,7 +387,7 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
 
 // Combined sheet: shows my QR by default with a button to scan instead
 struct VerificationSheetView: View {
-    @EnvironmentObject private var verificationModel: VerificationModel
+    @Environment(VerificationModel.self) private var verificationModel
     @Binding var isPresented: Bool
     @State private var showingScanner = false
     @ThemedPalette private var palette
@@ -397,23 +397,13 @@ struct VerificationSheetView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top header (always at top)
-            HStack {
-                Text(String(localized: "verification.sheet.title"))
-                    .bitchatFont(size: 14, weight: .bold)
-                    .foregroundColor(accentColor)
-                Spacer()
-                SheetCloseButton {
+            ThemedSheetHeader(
+                title: String(localized: "verification.sheet.title", defaultValue: "Verify Identity", comment: "Title for the verification QR sheet"),
+                onClose: {
                     showingScanner = false
                     isPresented = false
                 }
-                .foregroundColor(accentColor)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 8)
-
-            Divider()
+            )
 
             // Content area
             Group {
@@ -427,7 +417,7 @@ struct VerificationSheetView: View {
                         QRScanView(isActive: showingScanner, onSuccess: {
                             showingScanner = false
                         })
-                            .environmentObject(verificationModel)
+                            .environment(verificationModel)
                             .frame(minHeight: 280)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                     }

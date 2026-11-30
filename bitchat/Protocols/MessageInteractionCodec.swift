@@ -1,0 +1,494 @@
+//
+// MessageInteractionCodec.swift
+// bitchat
+//
+// Backwards-compatible wire encoding/parsing for quoted replies and emoji
+// reactions across BLE mesh, Nostr DMs, location channels, and hybrid groups.
+// This is free and unencumbered software released into the public domain.
+//
+
+import BitFoundation
+import Foundation
+
+struct MessageReplyTarget: Equatable {
+    let messageID: String
+    let sender: String
+    let snippet: String
+
+    init(messageID: String, sender: String, content: String) {
+        self.messageID = messageID
+        self.sender = sender
+        self.snippet = MessageInteractionCodec.makeSnippet(from: content)
+    }
+}
+
+struct ParsedReplyContent: Equatable {
+    let quotedSender: String
+    let quotedSnippet: String
+    let body: String
+}
+
+struct ParsedReaction: Equatable {
+    let targetShortID: String
+    let emoji: String
+}
+
+struct AggregatedReaction: Equatable, Identifiable {
+    let emoji: String
+    let count: Int
+    let includesCurrentUser: Bool
+
+    var id: String { emoji }
+}
+
+enum MessageInteractionCodec {
+    static let quickReactionPalette: [String] = ["👍", "❤️", "😂", "😮", "😢", "🔥"]
+    static let maxSnippetLength = 80
+    static let reactionTargetPrefixLength = 8
+
+    private enum PreviewStrings {
+        static let reactedWithSender = String(
+            localized: "message.preview.reacted_with_sender",
+            defaultValue: "%@ reacted %@",
+            comment: "Chat preview when a group member reacted to a message"
+        )
+        static let reacted = String(
+            localized: "message.preview.reacted",
+            defaultValue: "Reacted %@",
+            comment: "Chat preview when someone reacted to a message"
+        )
+        static let voice = String(
+            localized: "chats.nearby_banner.voice_preview",
+            defaultValue: "Voice message",
+            comment: "Preview text for a voice message"
+        )
+        static let photo = String(
+            localized: "chats.nearby_banner.photo_preview",
+            defaultValue: "Photo",
+            comment: "Preview text for a photo message"
+        )
+        static let file = String(
+            localized: "message.preview.file",
+            defaultValue: "File",
+            comment: "Preview text for a file attachment message"
+        )
+    }
+
+    // MARK: - Message Previews
+
+    /// Formats a raw wire/storage message into clean, single-line human-readable
+    /// preview text suitable for inbox rows, banners, notifications, and snippets.
+    ///
+    /// - Media markers (`[voice] <uuid>`, `[image] <uuid>`, `[file] <name>`) become
+    ///   localized labels (`"Voice message"`, `"Photo"`, `"File"`).
+    /// - Quoted replies (`> @sender: snippet\nbody`) are unwrapped to their body.
+    /// - Reaction control payloads (`[react:<id8>:<emoji>]`) become `"<sender> reacted <emoji>"`
+    ///   when a non-system `sender` is supplied, or `"Reacted <emoji>"` otherwise.
+    static func formattedPreview(for content: String, sender: String? = nil) -> String {
+        let cleanSender: String? = {
+            guard let raw = sender?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  raw != "system" else {
+                return nil
+            }
+            return raw
+        }()
+
+        if let reaction = parseReaction(from: content) {
+            if let cleanSender {
+                return String(
+                    format: PreviewStrings.reactedWithSender,
+                    locale: .current,
+                    cleanSender,
+                    reaction.emoji
+                )
+            }
+            return String(
+                format: PreviewStrings.reacted,
+                locale: .current,
+                reaction.emoji
+            )
+        }
+
+        let body = parseReply(from: content)?.body ?? content
+        let formattedBody: String
+        if body.hasPrefix(MimeType.Category.audio.messagePrefix) {
+            formattedBody = PreviewStrings.voice
+        } else if body.hasPrefix(MimeType.Category.image.messagePrefix) {
+            formattedBody = PreviewStrings.photo
+        } else if body.hasPrefix(MimeType.Category.file.messagePrefix) {
+            formattedBody = PreviewStrings.file
+        } else {
+            let needsCollapse = body.utf8.contains { $0 == 0x0A || $0 == 0x0D }
+            if needsCollapse {
+                formattedBody = body
+                    .replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .replacingOccurrences(of: "\r", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                formattedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        if let cleanSender {
+            return "\(cleanSender): \(formattedBody)"
+        }
+        return formattedBody
+    }
+
+    /// Returns the latest message suitable for a conversation list preview.
+    /// Reaction control messages that toggled off (an even number of occurrences
+    /// for the same actor, target, and emoji) are skipped so removing a reaction
+    /// falls back to the previous message rather than advertising the removed one.
+    static func latestPreviewMessage(
+        in messages: [BitchatMessage],
+        isCurrentUser: ((BitchatMessage) -> Bool)? = nil
+    ) -> BitchatMessage? {
+        guard let last = messages.last else { return nil }
+        if parseReaction(from: last.content) == nil {
+            return last
+        }
+
+        struct ReactionKey: Hashable {
+            let actor: String
+            let targetShortID: String
+            let emoji: String
+        }
+
+        func actorKey(for message: BitchatMessage) -> String {
+            if let isCurrentUser, isCurrentUser(message) {
+                return "__me__"
+            }
+            return message.senderPeerID?.id ?? "name:\(message.sender)"
+        }
+
+        var counts: [ReactionKey: Int] = [:]
+        for message in messages where message.sender != "system" {
+            guard let parsed = parseReaction(from: message.content) else { continue }
+            let key = ReactionKey(
+                actor: actorKey(for: message),
+                targetShortID: parsed.targetShortID,
+                emoji: parsed.emoji
+            )
+            counts[key, default: 0] += 1
+        }
+
+        for message in messages.reversed() {
+            if let parsed = parseReaction(from: message.content) {
+                guard message.sender != "system" else { continue }
+                let key = ReactionKey(
+                    actor: actorKey(for: message),
+                    targetShortID: parsed.targetShortID,
+                    emoji: parsed.emoji
+                )
+                if (counts[key] ?? 0) % 2 == 1 {
+                    return message
+                }
+                continue
+            }
+            return message
+        }
+        return nil
+    }
+
+    /// Matches a quoted reply snippet against a candidate message's content.
+    /// Checks the formatted preview first (so localized media labels like
+    /// `"Voice message"`, `"Photo"`, and `"File"` match their source media
+    /// messages) and falls back to the raw unwrapped body for compatibility
+    /// with older quotes captured before media previews were formatted.
+    static func matchesQuotedSnippet(_ snippet: String, in content: String) -> Bool {
+        let needle = snippet.hasSuffix("…") ? String(snippet.dropLast()) : snippet
+        guard !needle.isEmpty else { return false }
+        if formattedPreview(for: content).localizedCaseInsensitiveContains(needle) {
+            return true
+        }
+        let rawBody = parseReply(from: content)?.body ?? content
+        return rawBody.localizedCaseInsensitiveContains(needle)
+    }
+
+    // MARK: - Quoted Replies
+
+    /// Condenses a message into a single-line bounded preview suitable for reply quotes.
+    static func makeSnippet(from content: String) -> String {
+        let collapsed = formattedPreview(for: content)
+        if collapsed.count <= maxSnippetLength {
+            return collapsed
+        }
+        return String(collapsed.prefix(maxSnippetLength - 1)) + "…"
+    }
+
+    /// Encodes a quoted reply in a human-readable format that degrades gracefully
+    /// on older iOS/Android clients (`> @sender: snippet\nbody`).
+    static func encodeReply(to target: MessageReplyTarget, body: String) -> String {
+        var cleanSender = target.sender
+            .replacingOccurrences(of: "\r\n", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleanSender.contains(": ") {
+            cleanSender = cleanSender.replacingOccurrences(of: ": ", with: " ")
+        }
+        while cleanSender.hasPrefix("> ") {
+            cleanSender = String(cleanSender.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        }
+        cleanSender = cleanSender.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSnippet = makeSnippet(from: target.snippet)
+        let cleanBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSender.isEmpty, !cleanSnippet.isEmpty else {
+            return cleanBody
+        }
+        return "> @\(cleanSender): \(cleanSnippet)\n\(cleanBody)"
+    }
+
+    /// Parses a `> @sender: snippet\nbody` reply message back into structured parts.
+    static func parseReply(from content: String) -> ParsedReplyContent? {
+        guard content.hasPrefix("> @"),
+              let newlineIndex = content.firstIndex(of: "\n") else {
+            return nil
+        }
+        let header = content[content.index(content.startIndex, offsetBy: 3)..<newlineIndex]
+        guard let colonRange = header.range(of: ": ") else {
+            return nil
+        }
+        let sender = String(header[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+        let snippet = String(header[colonRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+        let body = String(content[content.index(after: newlineIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sender.isEmpty, !snippet.isEmpty, !body.isEmpty else {
+            return nil
+        }
+        return ParsedReplyContent(
+            quotedSender: sender,
+            quotedSnippet: snippet,
+            body: body
+        )
+    }
+
+    // MARK: - Emoji Reactions
+
+    static func shortID(for messageID: String) -> String {
+        String(messageID.prefix(reactionTargetPrefixLength))
+    }
+
+    /// Encodes a compact reaction packet payload (`[react:<id8>:<emoji>]`).
+    static func encodeReaction(emoji: String, toMessageID messageID: String) -> String {
+        let cleanEmoji = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "[react:\(shortID(for: messageID)):\(cleanEmoji)]"
+    }
+
+    /// Parses `[react:<id8>:<emoji>]` if `content` is a standalone reaction message.
+    /// Fast-path scans UTF-8 bytes without allocating a trimmed `String` for the
+    /// overwhelming majority of ordinary (non-reaction) messages.
+    static func parseReaction(from content: String) -> ParsedReaction? {
+        let utf8 = content.utf8
+        guard utf8.count >= 11 else { return nil } // minimum: "[react:a:x]"
+
+        // Skip leading ASCII whitespace without touching Foundation CharacterSet.
+        var start = utf8.startIndex
+        while start < utf8.endIndex {
+            let b = utf8[start]
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                start = utf8.index(after: start)
+            } else {
+                break
+            }
+        }
+        guard start < utf8.endIndex else { return nil }
+
+        // Only allocate via trimmingCharacters if leading non-ASCII whitespace might exist.
+        let firstByte = utf8[start]
+        if firstByte < 0x80 && firstByte != 0x5B { // ASCII and not '['
+            return nil
+        }
+
+        if firstByte == 0x5B {
+            // Fast check for ASCII prefix "[react:" (7 bytes).
+            let prefixBytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                0x5B, 0x72, 0x65, 0x61, 0x63, 0x74, 0x3A
+            )
+            var idx = start
+            let matchPrefix: Bool = {
+                for expected in [prefixBytes.0, prefixBytes.1, prefixBytes.2, prefixBytes.3, prefixBytes.4, prefixBytes.5, prefixBytes.6] {
+                    guard idx < utf8.endIndex, utf8[idx] == expected else { return false }
+                    idx = utf8.index(after: idx)
+                }
+                return true
+            }()
+            guard matchPrefix else { return nil }
+        }
+
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("[react:"), trimmed.hasSuffix("]") else {
+            return nil
+        }
+        let inner = trimmed.dropFirst("[react:".count).dropLast()
+        guard let sep = inner.firstIndex(of: ":") else {
+            return nil
+        }
+        let targetShortID = String(inner[..<sep])
+        let emoji = String(inner[inner.index(after: sep)...])
+        guard !targetShortID.isEmpty,
+              targetShortID.count <= 16,
+              !emoji.isEmpty,
+              emoji.count <= 4 else {
+            return nil
+        }
+        return ParsedReaction(targetShortID: targetShortID, emoji: emoji)
+    }
+
+    /// Returns `true` when `content` is a reaction control payload whose arrival
+    /// toggled an existing reaction OFF (resulting in an even non-zero count
+    /// for that actor, target message, and emoji in `messages`).
+    static func isReactionToggleOff(
+        content: String,
+        matchingActor: (BitchatMessage) -> Bool,
+        in messages: [BitchatMessage]
+    ) -> Bool {
+        guard let parsed = parseReaction(from: content) else { return false }
+        var count = 0
+        for message in messages where message.sender != "system" {
+            guard matchingActor(message),
+                  let candidate = parseReaction(from: message.content),
+                  candidate.targetShortID == parsed.targetShortID,
+                  candidate.emoji == parsed.emoji else {
+                continue
+            }
+            count += 1
+        }
+        return count > 0 && count % 2 == 0
+    }
+
+    struct ReactionSummary {
+        let reactionsByMessageID: [String: [AggregatedReaction]]
+        let consumedControlMessageIDs: Set<String>
+    }
+
+    /// Aggregates reactions across a timeline, toggling when the same actor
+    /// reacts with the same emoji twice, and returns IDs of reaction control
+    /// messages that should be hidden because their target is in the timeline.
+    static func aggregateReactions(
+        in messages: [BitchatMessage],
+        isCurrentUser: (BitchatMessage) -> Bool
+    ) -> ReactionSummary {
+        var targetIDByShortID: [String: String] = [:]
+        for message in messages where message.sender != "system" {
+            if parseReaction(from: message.content) == nil {
+                targetIDByShortID[shortID(for: message.id)] = message.id
+            }
+        }
+
+        // targetMessageID -> emoji -> Set<actorKey>
+        var actorsByTargetAndEmoji: [String: [String: Set<String>]] = [:]
+        var emojiOrderByTarget: [String: [String]] = [:]
+        var currentUserActorKeys = Set<String>()
+        var consumedIDs = Set<String>()
+
+        for message in messages where message.sender != "system" {
+            guard let parsed = parseReaction(from: message.content) else { continue }
+            guard let targetMessageID = targetIDByShortID[parsed.targetShortID] else {
+                // Hide orphan reaction control syntax so timelines stay clean.
+                consumedIDs.insert(message.id)
+                continue
+            }
+            consumedIDs.insert(message.id)
+
+            let isMe = isCurrentUser(message)
+            let actorKey = isMe ? "__me__" : (message.senderPeerID?.id ?? "name:\(message.sender)")
+            if isMe {
+                currentUserActorKeys.insert(actorKey)
+            }
+
+            var byEmoji = actorsByTargetAndEmoji[targetMessageID, default: [:]]
+            var actors = byEmoji[parsed.emoji, default: []]
+            if actors.contains(actorKey) {
+                actors.remove(actorKey)
+            } else {
+                actors.insert(actorKey)
+                var order = emojiOrderByTarget[targetMessageID, default: []]
+                if !order.contains(parsed.emoji) {
+                    order.append(parsed.emoji)
+                    emojiOrderByTarget[targetMessageID] = order
+                }
+            }
+            if actors.isEmpty {
+                byEmoji.removeValue(forKey: parsed.emoji)
+            } else {
+                byEmoji[parsed.emoji] = actors
+            }
+            actorsByTargetAndEmoji[targetMessageID] = byEmoji
+        }
+
+        var result: [String: [AggregatedReaction]] = [:]
+        for (targetID, byEmoji) in actorsByTargetAndEmoji where !byEmoji.isEmpty {
+            let order = emojiOrderByTarget[targetID] ?? Array(byEmoji.keys)
+            let items: [AggregatedReaction] = order.compactMap { emoji in
+                guard let actors = byEmoji[emoji], !actors.isEmpty else { return nil }
+                return AggregatedReaction(
+                    emoji: emoji,
+                    count: actors.count,
+                    includesCurrentUser: !actors.isDisjoint(with: currentUserActorKeys)
+                )
+            }
+            if !items.isEmpty {
+                result[targetID] = items
+            }
+        }
+
+        return ReactionSummary(
+            reactionsByMessageID: result,
+            consumedControlMessageIDs: consumedIDs
+        )
+    }
+
+    // MARK: - In-Chat Search
+
+    /// Fast-path search matcher equivalent to `formattedPreview(for: content, sender: sender).localizedCaseInsensitiveContains(query)`
+    /// (for non-reaction messages) without allocating a formatted `String` for plain-text lines.
+    static func matchesFormattedPreview(
+        content: String,
+        sender: String? = nil,
+        trimmedQuery query: String
+    ) -> Bool {
+        // Plain single-line message fast path (no reply header, no media marker, no newlines).
+        let firstByte = content.utf8.first
+        let isPlainSingleLine = firstByte != 0x3E /* '>' */
+            && firstByte != 0x5B /* '[' */
+            && !content.utf8.contains { $0 == 0x0A || $0 == 0x0D }
+        if isPlainSingleLine {
+            if content.localizedCaseInsensitiveContains(query) {
+                return true
+            }
+            if let sender, !sender.isEmpty, sender != "system" {
+                if sender.localizedCaseInsensitiveContains(query) {
+                    return true
+                }
+                if query.utf8.contains(UInt8(ascii: ":")) {
+                    return formattedPreview(for: content, sender: sender).localizedCaseInsensitiveContains(query)
+                }
+            }
+            return false
+        }
+        return formattedPreview(for: content, sender: sender).localizedCaseInsensitiveContains(query)
+    }
+
+    /// Returns matching message IDs in chronological order (oldest → newest),
+    /// excluding system lines and hidden reaction control messages.
+    static func matchingMessageIDs(
+        in messages: [BitchatMessage],
+        query: String
+    ) -> [String] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        return messages.compactMap { message in
+            guard message.sender != "system",
+                  parseReaction(from: message.content) == nil else {
+                return nil
+            }
+            if matchesFormattedPreview(content: message.content, trimmedQuery: trimmed)
+                || message.sender.localizedCaseInsensitiveContains(trimmed) {
+                return message.id
+            }
+            return nil
+        }
+    }
+}

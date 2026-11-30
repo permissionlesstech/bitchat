@@ -10,7 +10,7 @@ import SwiftUI
 import BitFoundation
 
 struct FingerprintView: View {
-    @EnvironmentObject private var verificationModel: VerificationModel
+    @Environment(VerificationModel.self) private var verificationModel
     let peerID: PeerID
     @Environment(\.dismiss) var dismiss
     @ThemedPalette private var palette
@@ -65,21 +65,14 @@ struct FingerprintView: View {
     var body: some View {
         let fingerprintState = verificationModel.fingerprintPresentation(for: peerID)
 
-        VStack(spacing: 20) {
-            // Header
-            HStack {
-                Text(Strings.title)
-                    .bitchatFont(size: 16, weight: .bold)
-                    .foregroundColor(textColor)
-                
-                Spacer()
-                
-                SheetCloseButton { dismiss() }
-                    .foregroundColor(textColor)
-            }
-            .padding()
-            
-            VStack(alignment: .leading, spacing: 16) {
+        VStack(spacing: 0) {
+            ThemedSheetHeader(
+                title: Strings.title,
+                onClose: { dismiss() }
+            )
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     if let icon = fingerprintState.encryptionStatus.icon {
                         Image(systemName: icon)
@@ -266,19 +259,18 @@ struct FingerprintView: View {
                     .padding(.top)
                     .frame(maxWidth: .infinity)
                 }
+                }
+                .padding(16)
+                .frame(maxWidth: 500)
+                .frame(maxWidth: .infinity)
             }
-            .padding()
-            .frame(maxWidth: 500) // Constrain max width for better readability
-            
-            Spacer()
         }
-        .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .themedSheetBackground()
         .onAppear {
             syncAliasDraft(from: fingerprintState, force: true)
         }
-        .onChange(of: fingerprintState.theirFingerprint) { _ in
+        .onChange(of: fingerprintState.theirFingerprint) {
             // Fingerprint can arrive after the sheet opens; load (or reload)
             // the saved alias then, otherwise an empty draft looks like a clear.
             syncAliasDraft(from: fingerprintState, force: false)

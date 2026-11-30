@@ -87,7 +87,7 @@ extension BLEService {
     func handleMeshPing(_ packet: BitchatPacket, fromLink linkPeerID: PeerID) {
         guard packet.recipientID == myPeerIDData else { return }
         guard let ping = MeshPingPayload.decode(packet.payload) else {
-            SecureLogger.debug("⚠️ Malformed ping via \(linkPeerID.id.prefix(8))…", category: .session)
+            SecureLogger.debug("⚠️ Malformed ping via \(linkPeerID.id.prefix(8))…", category: .ble)
             return
         }
         let allowed = onEngine {
@@ -143,7 +143,13 @@ extension BLEService {
     /// bidirectionally-confirmed neighbor claims ([] = direct, nil = none).
     func computeMeshPath(to peerID: PeerID) -> [PeerID]? {
         refreshLocalTopology()
-        if let route = computeRoute(to: peerID) {
+        // Diagnostics estimate the physical topology path regardless of
+        // whether every hop has been observed speaking v2.
+        if let route = meshTopology.computeRoute(
+            from: myPeerIDData,
+            to: routingData(for: peerID),
+            maxHops: TransportConfig.bleSourceRouteMaxIntermediateHops
+        ) {
             return route.compactMap { PeerID(routingData: $0) }
         }
         // Confirmed claims can lag a brand-new link (the peer's next announce
@@ -187,7 +193,16 @@ extension BLEService {
         )
 
         if let forwardPacket = plan.forwardPacket, let nextHop = plan.nextHop {
+            SecureLogger.debug(
+                "🧭 Route forward type=\(Self.packetTypeLabel(packet.type)) src=\(PeerID(hexData: packet.senderID).id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) nextHop=\(nextHop.id.prefix(8))… ttl=\(packet.ttl)->\(forwardPacket.ttl)",
+                category: .ble
+            )
             sendPacketDirected(forwardPacket, to: nextHop)
+        } else if plan.shouldSuppressFloodRelay, let route = packet.route, !route.isEmpty {
+            SecureLogger.debug(
+                "🧭 Route suppress-flood type=\(Self.packetTypeLabel(packet.type)) src=\(PeerID(hexData: packet.senderID).id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) hops=\(route.count)",
+                category: .ble
+            )
         }
 
         return plan.shouldSuppressFloodRelay
