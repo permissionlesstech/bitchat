@@ -126,8 +126,8 @@ final class GlobeTouchSurface: UIView {
         let tapLocation = r > 0 ? GlobeMath.unproject(
             x: Double((downPosition.x - bounds.midX) / r),
             y: Double((downPosition.y - bounds.midY) / r),
-            centerLat: state.centerLat,
-            centerLon: state.centerLon
+            centerLat: state.camera.centerLat,
+            centerLon: state.camera.centerLon
         ) : nil
         if isTap, let location = tapLocation {
             let isDouble = upTime - lastTapTime < 0.35
@@ -236,8 +236,8 @@ final class GlobeTouchSurface: NSView {
             if r > 0, let location = GlobeMath.unproject(
                 x: Double((p.x - bounds.midX) / r),
                 y: Double((p.y - bounds.midY) / r),
-                centerLat: state.centerLat,
-                centerLon: state.centerLon
+                centerLat: state.camera.centerLat,
+                centerLon: state.camera.centerLon
             ) {
                 state.focus(lat: location.lat, lon: location.lon, zoomIn: event.clickCount >= 2)
             }
@@ -266,3 +266,9 @@ final class GlobeTouchSurface: NSView {
     }
 }
 #endif
+
+extension GlobeTouchLayer: Equatable {
+    static func == (lhs: GlobeTouchLayer, rhs: GlobeTouchLayer) -> Bool {
+        lhs.state === rhs.state
+    }
+}

@@ -408,6 +408,7 @@ private struct MessageListContentView: View {
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.composerDraftModel) private var composerDraftModel
+    @Environment(\.isSplitLayout) private var isSplitLayout
 
     let privatePeer: PeerID?
     let messages: [BitchatMessage]
@@ -454,9 +455,9 @@ private struct MessageListContentView: View {
     /// expansion waits for it.
     @State private var bottomSettledContextKey: String?
     /// Visible height of the scroll viewport, read non-structurally only while
-    /// the empty mesh state needs it to center its radar. Keeping GeometryReader
-    /// out from around ScrollView prevents double top safe-area insets under
-    /// Liquid Glass's `.safeAreaInset` chrome.
+    /// the empty mesh state needs it to center its radar. No GeometryReader
+    /// wraps the ScrollView, so the Liquid Glass chrome insets reach it once,
+    /// as overlays plus `.contentMargins` (see `ContentView.mainContent`).
     @State private var emptyStateViewportHeight: CGFloat = 0
     @State private var quoteHighlightMessageID: String?
     @State private var quoteHighlightTask: Task<Void, Never>?
@@ -631,9 +632,17 @@ private struct MessageListContentView: View {
                         .padding(.bottom, bottomContentInset)
                 }
             }
-            .onOpenURL(perform: handleOpenURL)
+            .onOpenURL { url in
+                // External geohash deep links only; in-app sender/geohash taps
+                // are handled directly by the list that drew them in `.openURL`.
+                if url.scheme == "bitchat", url.host == "geohash" {
+                    handleOpenURL(url)
+                }
+            }
             .onTapGesture(count: 3) {
-                showClearConfirmation = true
+                if actionsTargetThisList {
+                    showClearConfirmation = true
+                }
             }
             .confirmationDialog(
                 String(localized: "content.clear.confirm_title"),
@@ -654,6 +663,18 @@ private struct MessageListContentView: View {
                 bottomSettledContextKey = nil
                 scrollToBottom(on: proxy, privatePeer: privatePeer)
             }
+            .onGeometryChange(for: CGFloat.self) { geo in
+                geo.size.width
+            } action: { newWidth in
+                // Keep timeline pinned to the bottom across fold/unfold width
+                // changes using the live conversation key (never a stale peer).
+                guard newWidth > 0, isAtBottom else { return }
+                let expectedKey = liveContextKey(privatePeer)
+                DispatchQueue.main.async {
+                    guard liveContextKey(privatePeer) == expectedKey, isAtBottom else { return }
+                    scrollToBottom(on: proxy, privatePeer: privatePeer)
+                }
+            }
             // The one change handler: a channel or DM switch changes the
             // signature too, so landing in the new timeline happens here,
             // ahead of that update's row callbacks.
@@ -671,43 +692,11 @@ private struct MessageListContentView: View {
                 }
             }
             .confirmationDialog(
-                selectedMessageSender.map { "@\($0)" } ?? String(localized: "content.actions.title", comment: "Fallback title for the message action sheet"),
+                messageActionsTitle,
                 isPresented: $showMessageActions,
-                titleVisibility: .visible
-            ) {
-                Button(String(localized: "content.actions.mention")) {
-                    if let sender = selectedMessageSender {
-                        insertMention(sender)
-                    }
-                }
-
-                Button(String(localized: "content.actions.direct_message")) {
-                    if let peerID = selectedMessageSenderID {
-                        appEnvironmentModels.require("MessageListContentView.directMessage")?.privateConversationModel.openConversation(for: peerID)
-                        withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                            showSidebar = true
-                        }
-                    }
-                }
-
-                Button(String(localized: "content.actions.hug")) {
-                    if let sender = selectedMessageSender {
-                        conversationUIModel.sendHug(to: sender)
-                    }
-                }
-
-                Button(String(localized: "content.actions.slap")) {
-                    if let sender = selectedMessageSender {
-                        conversationUIModel.sendSlap(to: sender)
-                    }
-                }
-
-                Button(String(localized: "content.actions.block"), role: .destructive) {
-                    conversationUIModel.block(peerID: selectedMessageSenderID, displayName: selectedMessageSender)
-                }
-
-                Button(String(localized: "common.cancel"), role: .cancel) {}
-            }
+                titleVisibility: .visible,
+                actions: { messageActionDialogButtons }
+            )
             .onAppear {
                 // Also check when view appears; cancel pending retries if the
                 // user navigates away or backgrounds before they fire.
@@ -755,6 +744,13 @@ private struct MessageListContentView: View {
             guard MessageListExternalURLPolicy.isAllowed(url) else {
                 return .discarded
             }
+            // Handle in-app bitchat://user and bitchat://geohash links directly
+            // in the list that rendered the row, so two mounted lists in split
+            // layout never double-handle one tap.
+            if url.scheme?.lowercased() == "bitchat" {
+                handleOpenURL(url)
+                return .handled
+            }
             // Intercept custom cashu:/lightning: links created in attributed text
             if let scheme = url.scheme?.lowercased(), scheme == "cashu" || scheme == "lightning" {
                 #if os(iOS)
@@ -767,6 +763,74 @@ private struct MessageListContentView: View {
             }
             return .systemAction
         })
+    }
+
+    /// True when the active composer targets this list. In book split mode,
+    /// when a DM is open beside `#mesh` (or a Place chat), the public list
+    /// suppresses `/clear`, mention, hug, and slap so they cannot fire into
+    /// the DM.
+    private var actionsTargetThisList: Bool {
+        if privatePeer != nil { return true }
+        return appEnvironmentModels?.privateConversationModel.selectedPeerID == nil
+    }
+
+    private var listConversationTarget: ConversationTarget {
+        let channel = selectedPublicChannel ?? .mesh
+        if let peer = privatePeer {
+            return .privateChat(peerID: peer, channel: channel)
+        }
+        return .publicChannel(channel)
+    }
+
+    private var messageActionsTitle: String {
+        selectedMessageSender.map { "@\($0)" }
+            ?? String(localized: "content.actions.title", comment: "Fallback title for the message action sheet")
+    }
+
+    @ViewBuilder
+    private var messageActionDialogButtons: some View {
+        if actionsTargetThisList {
+            Button(String(localized: "content.actions.mention")) {
+                if let sender = selectedMessageSender {
+                    insertMention(sender)
+                }
+            }
+        }
+
+        Button(String(localized: "content.actions.direct_message")) {
+            if let peerID = selectedMessageSenderID {
+                appEnvironmentModels.require("MessageListContentView.directMessage")?.privateConversationModel.openConversation(for: peerID)
+                if !isSplitLayout {
+                    withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                        showSidebar = true
+                    }
+                }
+            }
+        }
+
+        if actionsTargetThisList {
+            Button(String(localized: "content.actions.hug")) {
+                if let sender = selectedMessageSender {
+                    conversationUIModel.sendHug(to: sender)
+                }
+            }
+
+            Button(String(localized: "content.actions.slap")) {
+                if let sender = selectedMessageSender {
+                    conversationUIModel.sendSlap(to: sender)
+                }
+            }
+        }
+
+        Button(String(localized: "content.actions.block"), role: .destructive) {
+            conversationUIModel.block(
+                peerID: selectedMessageSenderID,
+                displayName: selectedMessageSender,
+                from: listConversationTarget
+            )
+        }
+
+        Button(String(localized: "common.cancel"), role: .cancel) {}
     }
 }
 

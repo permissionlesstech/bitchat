@@ -40,10 +40,6 @@ private final class MockChatMediaTransferContext: ChatMediaTransferContext {
         nicknamesByPeerID[peerID] ?? "user"
     }
 
-    func currentPublicSender() -> (name: String, peerID: PeerID) {
-        (nickname, myPeerID)
-    }
-
     // Message state
     var privateChats: [PeerID: [BitchatMessage]] = [:]
 

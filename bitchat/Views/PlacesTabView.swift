@@ -12,20 +12,23 @@
 
 import SwiftUI
 
-struct PlacesTabView<RoomContent: View>: View {
+struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appTheme) private var theme
+    @Environment(\.topCornerClearance) private var cornerClearance
     @ThemedPalette private var palette
 
     let navItems: [SectionNavItem<AppRootTab>]
     let onSelectTab: (AppRootTab) -> Void
     @Binding var activeLocationChannel: GeohashChannel?
     @Binding var activeLocationTitle: String?
+    var splitLayout: ContentSplitLayout? = nil
     @ViewBuilder let roomContent: (GeohashChannel) -> RoomContent
+    @ViewBuilder let townSquareTrailing: (GeohashChannel) -> TrailingContent
 
     @State private var customGeohash = ""
     @State private var customError: String?
@@ -43,7 +46,35 @@ struct PlacesTabView<RoomContent: View>: View {
 
     var body: some View {
         Group {
-            if let activeChannel = activeLocationChannel {
+            if let layout = splitLayout {
+                if let activeChannel = activeLocationChannel {
+                    // Town Square: live Place Chat (leading) | Place Feed or GeoDM (trailing).
+                    HStack(spacing: 0) {
+                        roomContent(activeChannel)
+                            .frame(width: layout.leadingWidth)
+                            .environment(\.topCornerClearance, cornerClearance.forLeadingPane)
+
+                        ContentColumnGap(width: layout.gapWidth)
+
+                        townSquareTrailing(activeChannel)
+                            .frame(width: layout.trailingWidth)
+                            .environment(\.topCornerClearance, cornerClearance.forTrailingPane)
+                    }
+                } else {
+                    // Live Globe Discovery: Places directory / Home Feed (leading) | interactive 3D Globe (trailing).
+                    HStack(spacing: 0) {
+                        placesDirectory
+                            .frame(width: layout.leadingWidth)
+                            .environment(\.topCornerClearance, cornerClearance.forLeadingPane)
+
+                        ContentColumnGap(width: layout.gapWidth)
+
+                        embeddedGlobePicker
+                            .frame(width: layout.trailingWidth)
+                            .environment(\.topCornerClearance, cornerClearance.forTrailingPane)
+                    }
+                }
+            } else if let activeChannel = activeLocationChannel {
                 roomContent(activeChannel)
             } else {
                 placesDirectory
@@ -149,11 +180,9 @@ struct PlacesTabView<RoomContent: View>: View {
                     onSelectPlace: { gh, title in
                         let level = GeohashCoverage.level(forLength: gh.count)
                         let channel = GeohashChannel(level: level, geohash: gh)
-                        let inRegional = locationChannelsModel.availableChannels.contains { $0.geohash == gh }
-                        locationChannelsModel.markTeleported(for: gh, !inRegional && !locationChannelsModel.availableChannels.isEmpty)
                         activeLocationTitle = title
                         activeLocationChannel = channel
-                        locationChannelsModel.select(.location(channel))
+                        locationChannelsModel.selectPlaceChannel(channel)
                     },
                     onExplorePlaces: {
                         withAnimation(.easeInOut(duration: 0.16)) {
@@ -458,11 +487,9 @@ struct PlacesTabView<RoomContent: View>: View {
                         isHighPrecision: gh.count >= 6,
                         geohash: gh
                     ) {
-                        let inRegional = locationChannelsModel.availableChannels.contains { $0.geohash == gh }
-                        locationChannelsModel.markTeleported(for: gh, !inRegional && !locationChannelsModel.availableChannels.isEmpty)
                         activeLocationTitle = resolvedName
                         activeLocationChannel = channel
-                        locationChannelsModel.select(.location(channel))
+                        locationChannelsModel.selectPlaceChannel(channel)
                     }
                     .onAppear { locationChannelsModel.resolveBookmarkNameIfNeeded(for: gh) }
 
@@ -661,9 +688,30 @@ struct PlacesTabView<RoomContent: View>: View {
         )
     }
 
+    private var embeddedGlobePicker: some View {
+        let beacons = GlobeActivityBeacon.buildBeacons(
+            chatCounts: GeohashChatActivityTracker.shared.activeGeohashCounts(),
+            noteCounts: LocationNotesPool.shared.activeNoteCounts(),
+            bookmarks: locationChannelsModel.bookmarks
+        )
+        return GeohashPickerView(
+            initialGeohash: customGeohash.trimmed.lowercased(),
+            nearbyGeohashes: locationChannelsModel.availableChannels.map(\.geohash),
+            activityBeacons: beacons,
+            isEmbedded: true,
+            onSelect: { geohash in
+                enterPickedGeohash(geohash)
+            }
+        )
+    }
+
     private func applyPickedGeohash() {
         guard let geohash = pickedGeohash else { return }
         pickedGeohash = nil
+        enterPickedGeohash(geohash)
+    }
+
+    private func enterPickedGeohash(_ geohash: String) {
         guard Geohash.isValidGeohash(geohash) else { return }
         activeLocationTitle = nil
         locationChannelsModel.resolveBookmarkNameIfNeeded(for: geohash)

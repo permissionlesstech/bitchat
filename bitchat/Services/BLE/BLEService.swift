@@ -270,8 +270,8 @@ final class BLEService: NSObject {
     let recentTrafficTracker = BLERecentTrafficMonitor()
 
     // Ingress link tracking for duplicate and last-hop suppression
-    // (lock-backed: recorded on bleQueue the moment a frame decodes, read
-    // by engine relay/routing decisions)
+    // (engine-confined: recorded by attributeAndHandlePacket, read by
+    // engine relay/routing decisions)
     var ingressLinks = BLEIngressLinkRegistry()
     // Inner message IDs of recently opened courier envelopes. Redundant
     // copies of one message ride different envelopes (each seal uses a fresh

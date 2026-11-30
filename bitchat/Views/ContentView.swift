@@ -25,6 +25,7 @@ struct ContentRootModalPresentationState {
     var isMediaPickerPresented = false
     var isOnboardingPresented = false
     var isWalkieTalkiePresented = false
+    var isLegacyConsentPresented = false
 
     var hasPresentation: Bool {
         isPeopleSheetPresented
@@ -37,6 +38,7 @@ struct ContentRootModalPresentationState {
             || isMediaPickerPresented
             || isOnboardingPresented
             || isWalkieTalkiePresented
+            || isLegacyConsentPresented
     }
 }
 
@@ -49,7 +51,8 @@ extension ContentRootModalPresentationState {
         isVoiceAlertPresented: Bool = false,
         isMediaPickerPresented: Bool = false,
         isOnboardingPresented: Bool = false,
-        isWalkieTalkiePresented: Bool = false
+        isWalkieTalkiePresented: Bool = false,
+        isLegacyConsentPresented: Bool = false
     ) {
         self.init(
             isPeopleSheetPresented: isPeopleSheetPresented,
@@ -64,7 +67,8 @@ extension ContentRootModalPresentationState {
                 appChromeModel.showScreenshotPrivacyWarning,
             isMediaPickerPresented: isMediaPickerPresented,
             isOnboardingPresented: isOnboardingPresented,
-            isWalkieTalkiePresented: isWalkieTalkiePresented
+            isWalkieTalkiePresented: isWalkieTalkiePresented,
+            isLegacyConsentPresented: isLegacyConsentPresented
         )
     }
 }
@@ -80,7 +84,8 @@ extension View {
     func mediaPickerPresentation(
         mode: Binding<MediaPickerMode?>,
         isActive: Bool,
-        conversationUIModel: ConversationUIModel?
+        conversationUIModel: ConversationUIModel?,
+        destination: MediaDestination? = nil
     ) -> some View {
         let isPresented = Binding<Bool>(
             get: { mode.wrappedValue != nil && isActive },
@@ -95,17 +100,19 @@ extension View {
             mode.wrappedValue == .camera ? .camera : .photoLibrary
         let sourceType = ImagePickerView.resolvedSourceType(for: requestedSourceType)
         return fullScreenCover(isPresented: isPresented) {
+            let boundDestination = destination
             ImagePickerView(sourceType: sourceType) { image in
                 mode.wrappedValue = nil
-                conversationUIModel?.processSelectedImage(image)
+                conversationUIModel?.processSelectedImage(image, destination: boundDestination)
             }
             .ignoresSafeArea()
         }
         #else
         return sheet(isPresented: isPresented) {
+            let boundDestination = destination
             MacImagePickerView { url in
                 mode.wrappedValue = nil
-                conversationUIModel?.processSelectedImage(from: url)
+                conversationUIModel?.processSelectedImage(from: url, destination: boundDestination)
             }
         }
         #endif
@@ -226,10 +233,18 @@ struct ContentView: View {
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.appTheme) private var appTheme
     @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @State private var selectedTab: AppRootTab
     @State private var activePlaceChannel: GeohashChannel? = nil
     @State private var activePlaceTitle: String? = nil
     @State private var activePlaceMode: PlaceRoomMode = .chat
+    @State private var isSplitLayout = false
+    @State private var nearbyCockpitMode: NearbyCockpitMode = .peers
+    @State private var showCockpitVerifySheet = false
+    @State private var showPlacePeopleSheet = false
     @State private var showAddFriendSheet = false
     @State private var showCreateGroupSheet = false
     @State private var showOnboardingSheet = false
@@ -277,7 +292,23 @@ struct ContentView: View {
     private var usesGlassLayout: Bool { appTheme.usesGlassChrome }
 
     private var isPeopleSheetPresented: Bool {
-        !showWalkieTalkieSheet && (showSidebar || selectedPrivatePeerID != nil)
+        PeopleSheetPresentationPolicy.shouldPresentPeopleSheet(
+            isSplitLayout: isSplitLayout,
+            showWalkieTalkieSheet: showWalkieTalkieSheet,
+            showSidebar: showSidebar,
+            selectedPrivatePeerID: selectedPrivatePeerID
+        )
+    }
+
+    private var currentMediaDestination: MediaDestination {
+        MediaDestination.from(
+            selectedPeerID: selectedPrivatePeerID,
+            activeChannel: locationChannelsModel.selectedChannel
+        )
+    }
+
+    private var isInlinePrivateDetailActive: Bool {
+        isSplitLayout && selectedPrivatePeerID != nil && selectedTab != .settings
     }
 
     private func rootModalPresentationState(
@@ -290,7 +321,9 @@ struct ContentView: View {
             isVoiceAlertPresented: includingVoiceAlert && voiceRecordingVM.showAlert,
             isMediaPickerPresented: mediaPickerMode != nil,
             isOnboardingPresented: showOnboardingSheet,
-            isWalkieTalkiePresented: showWalkieTalkieSheet
+            isWalkieTalkiePresented: showWalkieTalkieSheet,
+            isLegacyConsentPresented: !isPeopleSheetPresented
+                && appEnvironmentModels?.conversationUIModel.legacyPrivateMediaConsentRequest != nil
         )
     }
 
@@ -357,7 +390,7 @@ struct ContentView: View {
 
     var body: some View {
         @Bindable var chrome = appChromeModel
-        tabRootView
+        adaptiveRootContainer
             .environment(\.composerDraftModel, draftModel)
             .onAppear { [appEnvironmentModels, voiceRecordingVM, draftModel] in
                 let uiModel = appEnvironmentModels.require("ContentView.onAppear")?.conversationUIModel
@@ -367,6 +400,9 @@ struct ContentView: View {
                     uiModel?.makeVoiceCaptureSession() ?? VoiceNoteCaptureSession()
                 }
                 #if os(iOS)
+                appChromeModel.setSplitLayoutScreenshotProbe {
+                    isSplitLayout ? (selectedTab == .places) : nil
+                }
                 SystemPTTChannelManager.shared.warmUpIfNeeded()
                 SystemPTTChannelManager.shared.onSystemTransmitBegan = { [weak voiceRecordingVM, weak uiModel] target in
                     guard let voiceRecordingVM, let uiModel else { return }
@@ -518,14 +554,15 @@ struct ContentView: View {
                 set: { isPresented in
                     if !isPresented {
                         showSidebar = false
-                        // Scene/background and alert-presentation
-                        // reconciliation (Bluetooth-off, recording errors)
-                        // are not user requests to leave the conversation.
-                        // Keep the selected DM so the sheet remains live
-                        // when the app returns from Settings.
-                        if scenePhase == .active,
-                           !appChromeModel.showBluetoothAlert,
-                           !voiceRecordingVM.showAlert {
+                        // Layout-driven dismissal (unfolding into book split)
+                        // and scene/alert reconciliation are not user requests
+                        // to leave the conversation.
+                        if PeopleSheetPresentationPolicy.shouldEndConversationOnSheetDismiss(
+                            scenePhase: scenePhase,
+                            isBluetoothAlertPresented: appChromeModel.showBluetoothAlert,
+                            isVoiceAlertPresented: voiceRecordingVM.showAlert,
+                            isSplitLayout: isSplitLayout
+                        ) {
                             privateConversationModel.endConversation()
                         }
                     }
@@ -591,7 +628,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: Binding(
-            get: { appChromeModel.showingFingerprintFor != nil && !showSidebar && selectedPrivatePeerID == nil },
+            get: { appChromeModel.showingFingerprintFor != nil && !isPeopleSheetPresented && !isInlinePrivateDetailActive },
             set: { _ in appChromeModel.clearFingerprint() }
         )) {
             if let peerID = appChromeModel.showingFingerprintFor,
@@ -600,11 +637,22 @@ struct ContentView: View {
                     .environment(verificationModel)
             }
         }
+        .sheet(isPresented: $showPlacePeopleSheet) {
+            if let models = appEnvironmentModels.require("ContentView.placePeopleSheet") {
+                ContentPeopleListView(
+                    showSidebar: $showPlacePeopleSheet,
+                    showVerifySheet: $showCockpitVerifySheet
+                )
+                .installAppEnvironment(models)
+            }
+        }
         .mediaPickerPresentation(
             mode: $mediaPickerMode,
-            isActive: !showSidebar && selectedPrivatePeerID == nil,
-            conversationUIModel: appEnvironmentModels.require("ContentView.mediaPicker")?.conversationUIModel
+            isActive: !isPeopleSheetPresented,
+            conversationUIModel: appEnvironmentModels.require("ContentView.mediaPicker")?.conversationUIModel,
+            destination: currentMediaDestination
         )
+        .modifier(LegacyPrivateMediaConsentAlertModifier(isActive: !isPeopleSheetPresented))
         .sheet(isPresented: Binding(
             get: { imagePreviewURL != nil },
             set: { presenting in
@@ -724,7 +772,16 @@ struct ContentView: View {
     }
 
     private func selectRootTab(_ tab: AppRootTab) {
+        let previousTab = selectedTab
         isTextFieldFocused = false
+        if SplitTransitionPolicy.shouldClearPrivateConversationOnTabSwitch(
+            isSplitLayout: isSplitLayout,
+            from: previousTab,
+            to: tab,
+            selectedPrivatePeerID: selectedPrivatePeerID
+        ) {
+            privateConversationModel.endConversation()
+        }
         if tab == .settings {
             AppInfoView.setSelectedPane(.settings)
         }
@@ -736,16 +793,106 @@ struct ContentView: View {
 
     private func syncNearbyViewingState() {
         publicChatModel.setViewingNearbyMesh(selectedTab == .nearby && selectedPrivatePeerID == nil)
-        appChromeModel.visibleGeohashChat = (
-            selectedTab == .places && selectedPrivatePeerID == nil && activePlaceMode == .chat
-        ) ? activePlaceChannel?.geohash.lowercased() : nil
+        let isViewingPlaceChat: Bool = {
+            guard selectedTab == .places else { return false }
+            if isSplitLayout {
+                // In Town Square book mode, Place Chat stays visible on the
+                // leading pane alongside Place Feed (or an inline GeoDM).
+                return activePlaceChannel != nil
+            }
+            return selectedPrivatePeerID == nil && activePlaceMode == .chat
+        }()
+        appChromeModel.visibleGeohashChat = isViewingPlaceChat ? activePlaceChannel?.geohash.lowercased() : nil
     }
 
-    private var tabRootView: some View {
+    #if os(iOS)
+    private func handleSplitLayoutChange(to newSplit: Bool) {
+        guard isSplitLayout != newSplit else { return }
+        isSplitLayout = newSplit
+        showSidebar = SplitTransitionPolicy.showSidebarAfterLayoutChange(
+            toSplit: newSplit,
+            selectedPrivatePeerID: selectedPrivatePeerID
+        )
+        if newSplit && showWalkieTalkieSheet {
+            showWalkieTalkieSheet = false
+            if selectedTab == .nearby {
+                nearbyCockpitMode = .walkieTalkie
+            }
+        }
+        syncNearbyViewingState()
+    }
+    #endif
+
+    @ViewBuilder
+    private var adaptiveRootContainer: some View {
+        #if os(iOS)
+        GeometryReader { proxy in
+            let isRTL = layoutDirection == .rightToLeft
+            let splitLayout = ContentSplitLayout.resolve(
+                isRegularWidth: horizontalSizeClass == .regular,
+                width: proxy.size.width,
+                height: proxy.size.height,
+                leadingInset: proxy.safeAreaInsets.leading,
+                trailingInset: proxy.safeAreaInsets.trailing,
+                isRightToLeft: isRTL,
+                division: ContentSplitLayout.division(in: proxy)
+            )
+            let flexLayout: ContentFlexLayout? = splitLayout == nil
+                ? ContentFlexLayout.resolve(
+                    height: proxy.size.height,
+                    division: ContentFlexLayout.activeDivision(in: proxy)
+                )
+                : nil
+            let cornerClearance = TopCornerClearance.from(proxy: proxy, isRightToLeft: isRTL)
+
+            tabRootView(
+                splitLayout: splitLayout,
+                flexLayout: flexLayout,
+                cornerClearance: cornerClearance
+            )
+            .environment(\.isSplitLayout, splitLayout != nil)
+            .environment(\.usesWideNavStrip, splitLayout != nil)
+            .environment(\.contentFlexLayout, flexLayout)
+            .environment(\.topCornerClearance, cornerClearance)
+            .onAppear {
+                handleSplitLayoutChange(to: splitLayout != nil)
+            }
+            .onChange(of: splitLayout != nil) { _, newSplit in
+                handleSplitLayoutChange(to: newSplit)
+            }
+        }
+        #else
+        tabRootView(splitLayout: nil, flexLayout: nil, cornerClearance: .zero)
+        #endif
+    }
+
+    private func inlinePrivateDetailPane() -> some View {
+        InlinePrivateDetailPane(
+            showSidebar: $showSidebar,
+            draftModel: draftModel,
+            selectedMessageSender: $selectedMessageSender,
+            selectedMessageSenderID: $selectedMessageSenderID,
+            imagePreviewURL: $imagePreviewURL,
+            windowCountPrivate: $windowCountPrivate,
+            isAtBottomPrivate: $isAtBottomPrivate,
+            isTextFieldFocused: $isTextFieldFocused,
+            voiceRecordingVM: voiceRecordingVM,
+            showWalkieTalkieSheet: $showWalkieTalkieSheet,
+            headerHeight: headerHeight,
+            onSendMessage: sendMessage,
+            mediaPickerMode: $mediaPickerMode
+        )
+    }
+
+    private func tabRootView(
+        splitLayout: ContentSplitLayout?,
+        flexLayout: ContentFlexLayout?,
+        cornerClearance: TopCornerClearance
+    ) -> some View {
         Group {
             switch selectedTab {
             case .chats:
-                ChatsInboxView(
+                let inbox = ChatsInboxView(
                     navItems: rootNavItems,
                     onSelectTab: selectRootTab,
                     onOpenAddFriend: { showAddFriendSheet = true },
@@ -757,16 +904,78 @@ struct ContentView: View {
                         selectRootTab(.places)
                     }
                 )
+                if let layout = splitLayout {
+                    HStack(spacing: 0) {
+                        inbox
+                            .frame(width: layout.leadingWidth)
+                            .environment(\.topCornerClearance, cornerClearance.forLeadingPane)
+
+                        ContentColumnGap(width: layout.gapWidth)
+
+                        Group {
+                            if selectedPrivatePeerID != nil {
+                                inlinePrivateDetailPane()
+                            } else {
+                                SplitEmptyDetailView(
+                                    onOpenAddFriend: { showAddFriendSheet = true },
+                                    onOpenCreateGroup: { showCreateGroupSheet = true }
+                                )
+                            }
+                        }
+                        .frame(width: layout.trailingWidth)
+                        .environment(\.topCornerClearance, cornerClearance.forTrailingPane)
+                    }
+                } else {
+                    inbox
+                }
 
             case .nearby:
-                mainContent(onBack: nil, placeTitle: nil, placeChannel: nil)
+                if let layout = splitLayout {
+                    HStack(spacing: 0) {
+                        mainContent(
+                            onBack: nil,
+                            placeTitle: nil,
+                            placeChannel: nil,
+                            splitLayout: layout,
+                            flexLayout: nil
+                        )
+                        .frame(width: layout.leadingWidth)
+                        .environment(\.topCornerClearance, cornerClearance.forLeadingPane)
+
+                        ContentColumnGap(width: layout.gapWidth)
+
+                        Group {
+                            if selectedPrivatePeerID != nil {
+                                inlinePrivateDetailPane()
+                            } else {
+                                NearbyCockpitPane(
+                                    mode: $nearbyCockpitMode,
+                                    showSidebar: $showSidebar,
+                                    showVerifySheet: $showCockpitVerifySheet,
+                                    voiceRecordingVM: voiceRecordingVM
+                                )
+                            }
+                        }
+                        .frame(width: layout.trailingWidth)
+                        .environment(\.topCornerClearance, cornerClearance.forTrailingPane)
+                    }
+                } else {
+                    mainContent(
+                        onBack: nil,
+                        placeTitle: nil,
+                        placeChannel: nil,
+                        splitLayout: nil,
+                        flexLayout: flexLayout
+                    )
+                }
 
             case .places:
                 PlacesTabView(
                     navItems: rootNavItems,
                     onSelectTab: selectRootTab,
                     activeLocationChannel: $activePlaceChannel,
-                    activeLocationTitle: $activePlaceTitle
+                    activeLocationTitle: $activePlaceTitle,
+                    splitLayout: splitLayout
                 ) { channel in
                     let placeName = locationChannelsModel.displayTitle(
                         for: channel,
@@ -779,11 +988,29 @@ struct ContentView: View {
                             activePlaceTitle = nil
                         },
                         placeTitle: placeName,
-                        placeChannel: channel
+                        placeChannel: channel,
+                        splitLayout: splitLayout,
+                        flexLayout: flexLayout
                     )
+                } townSquareTrailing: { channel in
+                    if selectedPrivatePeerID != nil {
+                        inlinePrivateDetailPane()
+                    } else {
+                        PlaceFeedTrailingPane(
+                            channel: channel,
+                            onOpenPeople: { showPlacePeopleSheet = true }
+                        )
+                    }
                 }
-                .onChange(of: activePlaceChannel) {
+                .onChange(of: activePlaceChannel) { oldPlace, newPlace in
                     activePlaceMode = .chat
+                    if SplitTransitionPolicy.shouldCloseGeoDMOnPlaceChange(
+                        oldGeohash: oldPlace?.geohash,
+                        newGeohash: newPlace?.geohash,
+                        selectedPrivatePeerID: selectedPrivatePeerID
+                    ) {
+                        privateConversationModel.endConversation()
+                    }
                 }
 
             case .settings:
@@ -799,7 +1026,8 @@ struct ContentView: View {
                     isEmbeddedInTab: true,
                     navItems: rootNavItems,
                     onSelectTab: selectRootTab,
-                    onTripleTapPanic: { appChromeModel.requestPanicWipe() }
+                    onTripleTapPanic: { appChromeModel.requestPanicWipe() },
+                    splitLayout: splitLayout
                 )
             }
         }
@@ -816,12 +1044,35 @@ struct ContentView: View {
     private func mainContent(
         onBack: (() -> Void)?,
         placeTitle: String?,
-        placeChannel: GeohashChannel?
+        placeChannel: GeohashChannel?,
+        splitLayout: ContentSplitLayout? = nil,
+        flexLayout: ContentFlexLayout? = nil
     ) -> some View {
-        let isShowingPlaceFeed = placeChannel != nil && activePlaceMode == .feed
-        let modeBinding: Binding<PlaceRoomMode>? = placeChannel != nil ? $activePlaceMode : nil
+        let isTownSquareBookSplit = splitLayout != nil && placeChannel != nil
+        let isShowingPlaceFeed = placeChannel != nil && !isTownSquareBookSplit && activePlaceMode == .feed
+        let modeBinding: Binding<PlaceRoomMode>? = (placeChannel != nil && !isTownSquareBookSplit) ? $activePlaceMode : nil
 
-        if usesGlassLayout {
+        if let flex = flexLayout, splitLayout == nil, !isShowingPlaceFeed, selectedPrivatePeerID == nil {
+            // Flex / Tabletop posture: header + readable timeline above the
+            // horizontal fold; composer resting flat below the crease.
+            VStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding, isBookSplit: false)
+                    publicMessageList
+                        .background(usesGlassLayout ? Color.clear : palette.background)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(height: flex.topHeight)
+
+                ContentRowGap(height: flex.gapHeight)
+
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    composerView
+                }
+                .frame(height: flex.bottomHeight)
+            }
+        } else if usesGlassLayout {
             Group {
                 if let placeChannel, isShowingPlaceFeed {
                     PlaceFeedView(
@@ -838,7 +1089,7 @@ struct ContentView: View {
                 }
             }
             .overlay(alignment: .top) {
-                headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding)
+                headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding, isBookSplit: splitLayout != nil)
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.height
                     } action: { height in
@@ -861,7 +1112,7 @@ struct ContentView: View {
             }
         } else {
             VStack(spacing: 0) {
-                headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding)
+                headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding, isBookSplit: splitLayout != nil)
 
                 if let placeChannel, isShowingPlaceFeed {
                     PlaceFeedView(
@@ -926,7 +1177,8 @@ struct ContentView: View {
     private func headerView(
         onBack: (() -> Void)?,
         placeTitle: String?,
-        placeMode: Binding<PlaceRoomMode>?
+        placeMode: Binding<PlaceRoomMode>?,
+        isBookSplit: Bool = false
     ) -> some View {
         let matches = publicSearchMatches
         return VStack(spacing: 0) {
@@ -951,8 +1203,20 @@ struct ContentView: View {
                 },
                 onOpenWalkieTalkie: {
                     isTextFieldFocused = false
-                    showWalkieTalkieSheet = true
-                }
+                    if isBookSplit && selectedTab == .nearby && selectedPrivatePeerID == nil {
+                        nearbyCockpitMode = .walkieTalkie
+                    } else {
+                        showWalkieTalkieSheet = true
+                    }
+                },
+                onPeopleTap: isBookSplit && selectedTab == .nearby
+                    ? {
+                        if selectedPrivatePeerID != nil {
+                            privateConversationModel.endConversation()
+                        }
+                        nearbyCockpitMode = .peers
+                    }
+                    : nil
             )
 
             if isPublicSearchPresented {

@@ -1123,4 +1123,50 @@ struct ViewSmokeTests {
             #expect(!MessageListExternalURLPolicy.isAllowed(url), "Expected \(raw) to be blocked")
         }
     }
+
+    #if os(iOS)
+    @Test("Duo book split layout mounts all 4 tabs cleanly in Glass and Matrix themes")
+    func duoBookSplitAllTabsMount() {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let featureModels = makeSmokeFeatureModels(for: viewModel)
+        let themes: [AppTheme] = [.liquidGlass, .matrix]
+        let tabs: [AppRootTab] = [.chats, .nearby, .places, .settings]
+
+        for theme in themes {
+            for tab in tabs {
+                let view = installSmokeEnvironment(
+                    ContentView(initialTab: tab)
+                        .environment(\.appTheme, theme)
+                        .environment(\.horizontalSizeClass, .regular)
+                        .frame(width: 951, height: 669),
+                    featureModels: featureModels
+                )
+                let host = mount(view)
+                _ = host
+            }
+        }
+    }
+
+    @Test("Duo Flex tabletop layout mounts Walkie-Talkie and Verification cleanly")
+    func duoFlexTabletopViewsMount() {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let featureModels = makeSmokeFeatureModels(for: viewModel)
+        let flex = ContentFlexLayout(topHeight: 455, gapHeight: 40, bottomHeight: 455)
+        let voiceVM = VoiceRecordingViewModel()
+
+        let walkie = installSmokeEnvironment(
+            WalkieTalkieSheetView(voiceRecordingVM: voiceVM)
+                .environment(\.contentFlexLayout, flex)
+                .frame(width: 669, height: 950),
+            featureModels: featureModels
+        )
+        _ = mount(walkie)
+
+        let verify = VerificationSheetView(isPresented: .constant(true))
+            .environment(featureModels.verificationModel)
+            .environment(\.contentFlexLayout, flex)
+            .frame(width: 669, height: 950)
+        _ = mount(verify)
+    }
+    #endif
 }

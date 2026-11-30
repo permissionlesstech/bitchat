@@ -2,14 +2,14 @@ import SwiftUI
 
 // MARK: - Renderer
 
-/// Draws one globe frame. Built fresh per frame from a snapshot of `GlobeState`.
+/// Draws one globe frame. Built fresh per frame from a snapshot of `GlobeCameraState` and `GlobeState`.
 struct GlobeRenderer {
     let centerLat: Double
     let centerLon: Double
     let radius: Double
     let zoom: Double
     let selectedGeohash: String
-    let detail: GlobeMotionDetail.Frame
+    let detail: GlobeMotionDetail
     let colors: GlobeColors
     let world: GlobeWorldData
     let activityBeacons: [GlobeActivityBeacon]
@@ -17,15 +17,32 @@ struct GlobeRenderer {
     let pixel: Double
     let fontDesign: Font.Design
 
+    private var frame: GlobeMotionDetail.Frame { detail.frame }
+
     private typealias DiscPoint = GlobeGeometry.DiscPoint
 
+    private static let fullGraticuleCurves = buildGraticuleCurves(
+        step: GlobeMotionDetail.full.frame.graticuleStepDegrees
+    )
+    private static let balancedGraticuleCurves = buildGraticuleCurves(
+        step: GlobeMotionDetail.balanced.frame.graticuleStepDegrees
+    )
+    private static let fastGraticuleCurves = buildGraticuleCurves(
+        step: GlobeMotionDetail.fast.frame.graticuleStepDegrees
+    )
+
     /// Precomputed trigonometric terms for graticule parallels and meridians at each
-    /// motion detail step (4°, 8°, 10°), avoiding ~1,600 sin/cos calls per frame.
-    private static let graticuleCurvesByStep: [Int: [[GlobeMath.Terms]]] = [
-        4: buildGraticuleCurves(step: 4),
-        8: buildGraticuleCurves(step: 8),
-        10: buildGraticuleCurves(step: 10)
-    ]
+    /// motion detail level, avoiding ~1,600 sin/cos calls per frame.
+    private static func graticuleCurves(for detail: GlobeMotionDetail) -> [[GlobeMath.Terms]] {
+        switch detail {
+        case .full:
+            return fullGraticuleCurves
+        case .balanced:
+            return balancedGraticuleCurves
+        case .fast:
+            return fastGraticuleCurves
+        }
+    }
 
     private static func buildGraticuleCurves(step: Double) -> [[GlobeMath.Terms]] {
         var curves: [[GlobeMath.Terms]] = []
@@ -114,7 +131,7 @@ struct GlobeRenderer {
         context.stroke(coastlines, with: .color(colors.coastline), lineWidth: 1.4 * pixel)
 
         // Country borders are restored when interaction settles.
-        if detail.showBorders {
+        if frame.showBorders {
             var borders = Path()
             var borderPts: [DiscPoint] = []
             for line in world.borders {
@@ -291,8 +308,7 @@ struct GlobeRenderer {
         cx: Double, cy: Double, r: Double,
         clip: GlobeGeometry.ClipRect
     ) {
-        let stepKey = Int(detail.graticuleStepDegrees.rounded())
-        let curves = Self.graticuleCurvesByStep[stepKey] ?? Self.buildGraticuleCurves(step: detail.graticuleStepDegrees)
+        let curves = Self.graticuleCurves(for: detail)
         var path = Path()
         for curve in curves {
             var prev: GlobeMath.Projection?
@@ -327,7 +343,7 @@ struct GlobeRenderer {
         coastlines: inout Path
     ) {
         guard projector.mayBeVisible(ring) else { return }
-        let pointStride = ring.count >= 64 ? detail.landPointStride : 1
+        let pointStride = ring.count >= 64 ? frame.landPointStride : 1
         let n = (ring.count - 1) / pointStride + 1
         guard n >= 3 else { return }
 
@@ -422,7 +438,7 @@ struct GlobeRenderer {
         var capitalPaths = Array(repeating: Path(), count: alphaBands.count)
         var cityPaths = Array(repeating: Path(), count: alphaBands.count)
         var labels: [(name: String, point: CGPoint, alpha: Double)] = []
-        let canShowLabels = detail.showCityLabels && zoom >= 2.5
+        let canShowLabels = frame.showCityLabels && zoom >= 2.5
 
         // `world.cities` is sorted by `rank` ascending, so we can stop as soon as we
         // pass `maxRank`.

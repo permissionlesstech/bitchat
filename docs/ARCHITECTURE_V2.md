@@ -6,7 +6,7 @@ This branch starts a larger simplification effort focused on performance, reliab
 
 1. `AppRuntime` is now the composition root for startup, lifecycle, notification routing, and shared-content intake.
 2. `BitchatApp` is reduced to app wiring and no longer owns operational startup logic.
-3. `AppEventStream` introduces a typed async event surface for app-level events.
+3. `AppEventStream` introduced a typed async event surface for app-level events. It had no subscribers, and #1903 removed it.
 4. `PeerHandle` and `ConversationID` establish canonical identity/conversation keys above the existing transport-specific IDs.
 5. `IdentityResolver` mirrors the current peer graph into canonical handles.
 6. `ConversationStore` now owns app-layer conversation context for the active public channel and selected private conversation, while also mirroring the current public/private message timelines under canonical IDs.

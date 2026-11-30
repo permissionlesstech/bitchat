@@ -154,6 +154,17 @@ final class LocationChannelsModel {
         refreshChannels()
     }
 
+    /// Selects a place channel (from bookmarks, Home Feed, or deep links) while
+    /// keeping saved teleport state intact when no current regional fix is
+    /// loaded (for example after location permission is revoked).
+    func selectPlaceChannel(_ channel: GeohashChannel) {
+        if !availableChannels.isEmpty {
+            let isRegional = availableChannels.contains { $0.geohash == channel.geohash }
+            markTeleported(for: channel.geohash, !isRegional)
+        }
+        select(.location(channel))
+    }
+
     func openLocationChannel(for geohash: String) {
         let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let allowed = Set("0123456789bcdefghjkmnpqrstuvwxyz")
@@ -163,11 +174,7 @@ final class LocationChannelsModel {
         }
 
         let channel = GeohashChannel(level: level(forLength: normalized.count), geohash: normalized)
-        let isRegional = availableChannels.contains { $0.geohash == normalized }
-        if !isRegional && !availableChannels.isEmpty {
-            markTeleported(for: normalized, true)
-        }
-        select(.location(channel))
+        selectPlaceChannel(channel)
     }
 
     func teleport(to geohash: String) {

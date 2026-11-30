@@ -208,12 +208,17 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         context.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased)
     }
 
-    func blockGeohashUser(pubkeyHexLowercased: String, displayName: String) {
+    func blockGeohashUser(
+        pubkeyHexLowercased: String,
+        displayName: String,
+        target: ConversationTarget? = nil
+    ) {
         let hex = pubkeyHexLowercased.lowercased()
         context.setNostrBlocked(hex, isBlocked: true)
         context.removeGeoParticipant(pubkeyHex: hex)
 
-        if let gh = context.currentGeohash {
+        let targetGeohash = target?.geohash ?? context.currentGeohash
+        if let gh = targetGeohash {
             let predicate: (BitchatMessage) -> Bool = { [unowned context] message in
                 guard let senderPeerID = message.senderPeerID,
                       senderPeerID.isGeoDM || senderPeerID.isGeoChat else {
@@ -232,30 +237,40 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
 
         context.removeNostrKeyMappings(matchingPubkeyHexLowercased: hex)
 
-        addSystemMessage(
-            String(
-                format: String(
-                    localized: "system.geohash.blocked",
-                    comment: "System message shown when a user is blocked in geohash chats"
-                ),
-                locale: .current,
-                displayName
-            )
+        let confirmation = String(
+            format: String(
+                localized: "system.geohash.blocked",
+                comment: "System message shown when a user is blocked in geohash chats"
+            ),
+            locale: .current,
+            displayName
         )
+        if let target {
+            addSystemMessage(confirmation, to: ConversationID(channelID: target.channel))
+        } else {
+            addSystemMessage(confirmation)
+        }
     }
 
-    func unblockGeohashUser(pubkeyHexLowercased: String, displayName: String) {
+    func unblockGeohashUser(
+        pubkeyHexLowercased: String,
+        displayName: String,
+        target: ConversationTarget? = nil
+    ) {
         context.setNostrBlocked(pubkeyHexLowercased, isBlocked: false)
-        addSystemMessage(
-            String(
-                format: String(
-                    localized: "system.geohash.unblocked",
-                    comment: "System message shown when a user is unblocked in geohash chats"
-                ),
-                locale: .current,
-                displayName
-            )
+        let confirmation = String(
+            format: String(
+                localized: "system.geohash.unblocked",
+                comment: "System message shown when a user is unblocked in geohash chats"
+            ),
+            locale: .current,
+            displayName
         )
+        if let target {
+            addSystemMessage(confirmation, to: ConversationID(channelID: target.channel))
+        } else {
+            addSystemMessage(confirmation)
+        }
     }
 
     /// Runs once per participant on every roster rebuild, so keep it to one
@@ -302,16 +317,13 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     func clearCurrentPublicTimeline() {
         context.clearPublicConversation(ConversationID(channelID: context.activeChannel))
 
-        // Clearing the mesh timeline also dismisses its archived echoes for
-        // good: the watermark stops the next launch from re-seeding them, the
-        // archive on disk is erased so the cleared history is actually gone
-        // rather than merely hidden, and the dedup keys go so a cleared
-        // message arriving live shows again.
-        if case .mesh = context.activeChannel {
-            MeshEchoSettings.clearedThrough = Date()
-            archivedEchoKeys.removeAll()
-            context.purgeArchivedPublicMessages()
-        }
+        // Clearing the mesh timeline also dismisses its archived echoes and
+        // local mesh media cache. Clearing a geohash timeline must never wipe
+        // mesh/DM outgoing photos or voice notes.
+        guard case .mesh = context.activeChannel else { return }
+        MeshEchoSettings.clearedThrough = Date()
+        archivedEchoKeys.removeAll()
+        context.purgeArchivedPublicMessages()
 
         // The SPM test process shares the real Application Support tree, so this
         // detached deletion can land mid-test under parallel scheduling and flake
@@ -350,13 +362,17 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func addSystemMessage(_ content: String, timestamp: Date = Date()) {
+        addSystemMessage(content, to: ConversationID(channelID: context.activeChannel), timestamp: timestamp)
+    }
+
+    func addSystemMessage(_ content: String, to conversation: ConversationID, timestamp: Date = Date()) {
         let systemMessage = BitchatMessage(
             sender: "system",
             content: content,
             timestamp: timestamp,
             isRelay: false
         )
-        context.appendPublicMessage(systemMessage, to: ConversationID(channelID: context.activeChannel))
+        context.appendPublicMessage(systemMessage, to: conversation)
     }
 
     func addMeshOnlySystemMessage(_ content: String) {
@@ -389,8 +405,13 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         }
     }
 
-    func sendPublicRaw(_ content: String) {
-        if case .location(let channel) = context.activeChannel {
+    func sendPublicRaw(_ content: String, to targetChannel: ChannelID? = nil) {
+        let resolvedChannel = targetChannel ?? context.activeChannel
+        if case .location(let channel) = resolvedChannel {
+            // Capture sender nickname and teleport flag synchronously before
+            // the async hop so a channel switch never tags the event wrong.
+            let capturedNickname = context.nickname
+            let capturedTeleported = context.isTeleported
             Task { @MainActor [weak context] in
                 guard let context else { return }
                 do {
@@ -399,8 +420,8 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
                         content: content,
                         geohash: channel.geohash,
                         senderIdentity: identity,
-                        nickname: context.nickname,
-                        teleported: context.isTeleported
+                        nickname: capturedNickname,
+                        teleported: capturedTeleported
                     )
                     let targetRelays = GeoRelayDirectory.shared.closestRelays(toGeohash: channel.geohash, count: 5)
                     if targetRelays.isEmpty {

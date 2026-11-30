@@ -92,13 +92,17 @@ final class ConversationUIModel {
         chatViewModel.sendMessage("/slap @\(sender)")
     }
 
-    func block(peerID: PeerID?, displayName: String?) {
+    func block(peerID: PeerID?, displayName: String?, from target: ConversationTarget? = nil) {
         guard let displayName else { return }
 
         if let peerID, peerID.isGeoDM || peerID.isGeoChat {
             // A missing key mapping must not redirect Block to a matching nickname.
             guard let full = chatViewModel.fullNostrHex(forSenderPeerID: peerID) else { return }
-            chatViewModel.blockGeohashUser(pubkeyHexLowercased: full, displayName: displayName)
+            chatViewModel.blockGeohashUser(
+                pubkeyHexLowercased: full,
+                displayName: displayName,
+                target: target
+            )
         } else if let peerID {
             // Mesh: block the peer's stable Noise identity resolved from the
             // tapped peerID rather than re-resolving a display-name string.
@@ -223,14 +227,14 @@ final class ConversationUIModel {
     }
 
     #if os(iOS)
-    func processSelectedImage(_ image: UIImage?) {
-        chatViewModel.processThenSendImage(image)
+    func processSelectedImage(_ image: UIImage?, destination: MediaDestination? = nil) {
+        chatViewModel.processThenSendImage(image, destination: destination)
     }
     #endif
 
-    func processSelectedImage(from url: URL?) {
+    func processSelectedImage(from url: URL?, destination: MediaDestination? = nil) {
         #if os(macOS)
-        chatViewModel.processThenSendImage(from: url)
+        chatViewModel.processThenSendImage(from: url, destination: destination)
         #endif
     }
 

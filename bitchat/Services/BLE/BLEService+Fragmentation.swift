@@ -216,7 +216,8 @@ extension BLEService {
                     guard isActive else { return }
                 }
                 let fragmentPacket = fragments[index]
-                if fragmentPacket.recipientID == nil || fragmentPacket.recipientID?.allSatisfy({ $0 == 0xFF }) == true {
+                if request.packet.type != MessageType.requestSync.rawValue,
+                   fragmentPacket.recipientID == nil || fragmentPacket.recipientID?.allSatisfy({ $0 == 0xFF }) == true {
                     self.gossipSyncManager?.onPublicPacketSeen(fragmentPacket)
                 }
                 _ = sendFragment(fragmentPacket)

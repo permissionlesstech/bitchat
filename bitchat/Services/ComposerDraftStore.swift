@@ -56,6 +56,12 @@ enum ComposerDraftStore {
                 if let fingerprint, !fingerprint.isEmpty {
                     return .privateChat(stableID: fingerprint)
                 }
+                // Derive the Noise fingerprint directly from a 64-hex Noise key
+                // peerID so drafts survive BLE short-ID <-> Noise-key handoffs
+                // even before the session table reports a fingerprint.
+                if let noiseKey = peerID.noiseKey {
+                    return .privateChat(stableID: noiseKey.sha256Fingerprint())
+                }
                 return .privateChat(stableID: peerID.id)
             }
             switch channel {
