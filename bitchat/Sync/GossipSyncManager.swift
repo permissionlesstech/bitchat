@@ -495,10 +495,13 @@ final class GossipSyncManager {
     }
 
     private func sendRequestSync(to peerID: PeerID, payload: Data) {
+        // Responders and RSR validation use the 8-byte routing ID, so derive it
+        // once, also for a long-form peer ID.
+        guard let recipient = peerID.routingData else { return }
+        let target = PeerID(hexData: recipient)
         // Register the request for RSR validation
-        requestSyncManager.registerRequest(to: peerID)
+        requestSyncManager.registerRequest(to: target)
 
-        let recipient = peerID.routingData ?? Data()
         let pkt = BitchatPacket(
             type: MessageType.requestSync.rawValue,
             senderID: mySenderIDData,
@@ -509,7 +512,7 @@ final class GossipSyncManager {
             ttl: 0 // local-only
         )
         let signed = delegate?.signPacketForBroadcast(pkt) ?? pkt
-        delegate?.sendPacket(to: peerID, packet: signed)
+        delegate?.sendPacket(to: target, packet: signed)
     }
 
     func handleRequestSync(from peerID: PeerID, request: RequestSyncPacket) {
