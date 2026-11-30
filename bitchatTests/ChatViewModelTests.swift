@@ -2385,12 +2385,15 @@ struct ChatViewModelPanicTests {
         }
         PTTSettings.liveVoiceEnabled = true
         let (viewModel, _) = makeTestableViewModel()
+        // Every other test replaces the coordinator's switch reader, so this is
+        // the one check that its default follows the stored setting.
+        #expect(viewModel.liveVoiceCoordinator.liveVoiceEnabled())
 
         viewModel.panicClearAllData()
 
         // A wiped device comes back like a fresh install: not streaming holds
         // and not auto-playing strangers.
-        #expect(!PTTSettings.liveVoiceEnabled)
+        #expect(!viewModel.liveVoiceCoordinator.liveVoiceEnabled())
     }
 
     @Test @MainActor
