@@ -86,7 +86,7 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertEqual(locationManager.distanceFilter, TransportConfig.locationDistanceFilterMeters)
     }
 
-    func test_beginAndEndLiveRefresh_areReferenceCountedAcrossCallers() async {
+    func test_beginAndEndLiveRefresh_areOwnerKeyedAndIdempotentPerOwner() async {
         let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
         let manager = LocationStateManager(
             storage: makeStorage(),
@@ -98,15 +98,22 @@ final class LocationStateManagerTests: XCTestCase {
         let authorizedLoaded = await waitUntil { manager.permissionState == .authorized }
         XCTAssertTrue(authorizedLoaded)
 
-        manager.beginLiveRefresh()
-        manager.beginLiveRefresh()
+        // Repeated calls from the same owner (e.g. Crew Radar "Update Pin")
+        // remain idempotent so a single endLiveRefresh releases that owner.
+        manager.beginLiveRefresh(owner: "crewRadar")
+        manager.beginLiveRefresh(owner: "crewRadar")
+        XCTAssertEqual(locationManager.startUpdatingLocationCallCount, 1)
+        XCTAssertEqual(locationManager.requestLocationCallCount, 2)
+
+        manager.beginLiveRefresh(owner: "placesTab")
         XCTAssertEqual(locationManager.startUpdatingLocationCallCount, 1)
 
-        // First caller ending must not stop live updates while second caller holds a lease.
-        manager.endLiveRefresh()
+        // Ending one owner must not stop live updates while another owner holds a lease.
+        manager.endLiveRefresh(owner: "crewRadar")
         XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, 0)
 
-        manager.endLiveRefresh()
+        // Ending the last owner stops high-accuracy updates cleanly.
+        manager.endLiveRefresh(owner: "placesTab")
         XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, 1)
     }
 

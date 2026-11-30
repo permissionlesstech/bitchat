@@ -93,7 +93,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
         .onDisappear {
             if holdsLiveRefresh {
                 holdsLiveRefresh = false
-                locationChannelsModel.endLiveRefresh()
+                locationChannelsModel.endLiveRefresh(owner: "placesTab")
             }
             if holdsNotesCounter {
                 holdsNotesCounter = false
@@ -380,10 +380,10 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             && activeLocationChannel == nil
         if shouldHold && !holdsLiveRefresh {
             holdsLiveRefresh = true
-            locationChannelsModel.beginLiveRefresh()
+            locationChannelsModel.beginLiveRefresh(owner: "placesTab")
         } else if !shouldHold && holdsLiveRefresh {
             holdsLiveRefresh = false
-            locationChannelsModel.endLiveRefresh()
+            locationChannelsModel.endLiveRefresh(owner: "placesTab")
         }
     }
 

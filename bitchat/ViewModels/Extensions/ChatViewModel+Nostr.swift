@@ -11,11 +11,6 @@ import Foundation
 extension ChatViewModel {
 
     @MainActor
-    func resubscribeCurrentGeohash() {
-        nostrCoordinator.subscriptions.resubscribeCurrentGeohash()
-    }
-
-    @MainActor
     func ensureCurrentGeohashSubscribed() {
         nostrCoordinator.subscriptions.ensureCurrentGeohashSubscribed()
     }

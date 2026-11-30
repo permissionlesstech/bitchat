@@ -64,10 +64,11 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     /// Dedicated geocoder for bookmark names so live GPS reverse-geocoding
     /// (`geocoder.cancelGeocode()`) never cancels in-flight bookmark lookups.
     private let bookmarkGeocoder: LocationStateGeocoding
-    /// Reference count for `beginLiveRefresh()` / `endLiveRefresh()` callers so
-    /// dismissing a secondary sheet (`NoticesView`) does not stop live GPS held
-    /// by `PlacesTabView`.
-    private var liveRefreshHoldCount: Int = 0
+    /// Active owner tokens holding `beginLiveRefresh(owner:)` leases so
+    /// repeated calls from the same owner (e.g., Crew Radar "Update Pin")
+    /// remain idempotent while independent surfaces (`NoticesView`,
+    /// `PlacesTabView`, `CrewRadarSheetView`) cannot stop each other's GPS.
+    private var liveRefreshOwners: Set<String> = []
 
     // MARK: - Persistence Keys
 
@@ -277,22 +278,24 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         }
     }
 
-    func beginLiveRefresh() {
+    func beginLiveRefresh(owner: String = "default") {
         guard permissionState == .authorized else { return }
-        liveRefreshHoldCount += 1
-        guard liveRefreshHoldCount == 1 else { return }
-        cl.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
-        cl.distanceFilter = TransportConfig.locationDistanceFilterLiveMeters
-        cl.startUpdatingLocation()
+        let wasEmpty = liveRefreshOwners.isEmpty
+        liveRefreshOwners.insert(owner)
+        if wasEmpty {
+            cl.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+            cl.distanceFilter = TransportConfig.locationDistanceFilterLiveMeters
+            cl.startUpdatingLocation()
+        }
         requestOneShotLocation()
     }
 
-    func endLiveRefresh(force: Bool = false) {
+    func endLiveRefresh(owner: String = "default", force: Bool = false) {
         if force {
-            liveRefreshHoldCount = 0
-        } else if liveRefreshHoldCount > 0 {
-            liveRefreshHoldCount -= 1
-            guard liveRefreshHoldCount == 0 else { return }
+            liveRefreshOwners.removeAll()
+        } else {
+            liveRefreshOwners.remove(owner)
+            guard liveRefreshOwners.isEmpty else { return }
         }
         cl.stopUpdatingLocation()
         cl.desiredAccuracy = kCLLocationAccuracyHundredMeters

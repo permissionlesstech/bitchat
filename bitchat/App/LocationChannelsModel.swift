@@ -79,12 +79,12 @@ final class LocationChannelsModel {
         manager.enableLocationChannels()
     }
 
-    func beginLiveRefresh() {
-        manager.beginLiveRefresh()
+    func beginLiveRefresh(owner: String = "default") {
+        manager.beginLiveRefresh(owner: owner)
     }
 
-    func endLiveRefresh() {
-        manager.endLiveRefresh()
+    func endLiveRefresh(owner: String = "default") {
+        manager.endLiveRefresh(owner: owner)
     }
 
     func select(_ channel: ChannelID) {

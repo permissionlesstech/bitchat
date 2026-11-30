@@ -48,15 +48,17 @@ struct AppRuntimeDependencies {
     var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
     var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
     var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
+    #if os(iOS)
     var torIsReady: () -> Bool = { TorManager.shared.isReady }
     var setTorAppForeground: (Bool) -> Void = { TorManager.shared.setAppForeground($0) }
+    #endif
     var torGoDormantOnBackground: () -> Void = { TorManager.shared.goDormantOnBackground() }
     var torEnsureRunningOnForeground: () -> Void = { TorManager.shared.ensureRunningOnForeground() }
     var torAwaitReady: (_ timeout: TimeInterval) async -> Bool = { timeout in
         await TorManager.shared.awaitReady(timeout: timeout)
     }
     #if os(iOS)
-    var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh() }
+    var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh(force: true) }
     #endif
 
     static func live() -> AppRuntimeDependencies {

@@ -930,6 +930,12 @@ final class NostrRelayManager: ObservableObject {
                     }
                 }
             }
+            if targetSet.isEmpty {
+                subscriptionRequestState.removeValue(forKey: id)
+                messageHandlers.removeValue(forKey: id)
+                onEOSE?()
+                return
+            }
             subscriptionRequestState[id] = requestState
 
             // Always queue subscriptions; sending happens when a relay reports connected
@@ -972,18 +978,19 @@ final class NostrRelayManager: ObservableObject {
             for url in defaultRelays {
                 appendRelayIfMissing(url)
             }
+            attachAddedDefaultRelaysToSubscriptions(defaultRelaySet)
             if dependencies.activationAllowed() {
                 ensureConnections(to: defaultRelays)
             }
         } else {
-            dropRelays(defaultRelaySet)
+            dropRelays(defaultRelaySet, pruneSubscriptionIntent: false)
         }
     }
 
     /// Closes and forgets a set of relays: connection, inbound pipeline,
     /// subscriptions, queued sends addressed only to them, EOSE/confirmed-send
-    /// waiters, durable subscription references, and the published row.
-    private func dropRelays(_ urls: Set<String>) {
+    /// waiters, optionally durable subscription references, and the published row.
+    private func dropRelays(_ urls: Set<String>, pruneSubscriptionIntent: Bool = true) {
         guard !urls.isEmpty else { return }
         for url in urls {
             idleTeardownTokens.removeValue(forKey: url)
@@ -1003,13 +1010,16 @@ final class NostrRelayManager: ObservableObject {
             }
             settleEOSETrackers(droppingRelay: url)
         }
-        // Prune dropped URLs from durable subscription intent so a deleted
-        // custom relay cannot be resurrected on `resetForNetworkRecovery()`.
-        for (id, var state) in subscriptionRequestState {
-            let before = state.relayURLs.count
-            state.relayURLs.subtract(urls)
-            if state.relayURLs.count != before {
-                subscriptionRequestState[id] = state
+        // Only prune durable subscription intent on explicit relay removal (e.g.
+        // deleting a custom relay), not during temporary policy closures so
+        // default-relay subscriptions replay automatically when policy reopens.
+        if pruneSubscriptionIntent {
+            for (id, var state) in subscriptionRequestState {
+                let before = state.relayURLs.count
+                state.relayURLs.subtract(urls)
+                if state.relayURLs.count != before {
+                    subscriptionRequestState[id] = state
+                }
             }
         }
         for index in (0..<messageQueue.count).reversed() {

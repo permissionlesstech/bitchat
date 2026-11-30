@@ -652,6 +652,47 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertFalse(sentEventFrames.contains { $0.contains(deviceLocationEvent.id) })
     }
 
+    func test_defaultRelayPolicyClosurePreservesAndReplaysDefaultSubscriptionOnReopen() async throws {
+        let context = makeContext(permission: .authorized)
+        context.manager.connect()
+
+        let defaultURL = try XCTUnwrap(NostrRelayManager.builtInRelayURLs.first)
+        let initialConnected = await waitUntil {
+            context.manager.getRelayStatuses().contains { $0.url == defaultURL && $0.isConnected }
+        }
+        XCTAssertTrue(initialConnected)
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "home-following",
+            relayUrls: nil
+        ) { _ in }
+
+        let initialSubSent = await waitUntil {
+            context.sessionFactory.latestConnection(for: defaultURL)?.sentStrings.contains {
+                $0.contains("\"REQ\",\"home-following\"")
+            } == true
+        }
+        XCTAssertTrue(initialSubSent)
+
+        // Temporarily revoke location permission (on Mesh with no favorites/groups),
+        // which closes default relays without unsubscribing Home Feed Following.
+        context.permissionSubject.send(.denied)
+        let closed = await waitUntil {
+            !context.manager.getRelayStatuses().contains { $0.url == defaultURL }
+        }
+        XCTAssertTrue(closed)
+
+        // Restore location permission: default relays reopen and must replay
+        // the preserved default-relay subscription automatically.
+        context.permissionSubject.send(.authorized)
+        let replayed = await waitUntil {
+            guard let conn = context.sessionFactory.latestConnection(for: defaultURL) else { return false }
+            return conn.sentStrings.contains { $0.contains("\"REQ\",\"home-following\"") }
+        }
+        XCTAssertTrue(replayed)
+    }
+
     func test_connect_doesNothingWhenActivationIsDisallowed() {
         let context = makeContext(permission: .authorized, activationAllowed: false)
 
