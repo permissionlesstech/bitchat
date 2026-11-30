@@ -142,7 +142,8 @@ protocol Transport: AnyObject {
     var myNickname: String { get }
     func setNickname(_ nickname: String)
 
-    // Lifecycle
+    // Lifecycle. No defaults: the panic wipe calls `emergencyDisconnectAll()`,
+    // so a transport that lacks one of these must fail to build.
     func startServices()
     func stopServices()
     func emergencyDisconnectAll()
@@ -237,9 +238,6 @@ extension Transport {
     func currentPeerSnapshots() -> [TransportPeerSnapshot] { [] }
     var myNickname: String { "" }
     func setNickname(_ nickname: String) {}
-    func startServices() {}
-    func stopServices() {}
-    func emergencyDisconnectAll() {}
     func isPeerConnected(_ peerID: PeerID) -> Bool { false }
     func peerNickname(peerID: PeerID) -> String? { nil }
     func getPeerNicknames() -> [PeerID: String] { [:] }
