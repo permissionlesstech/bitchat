@@ -676,7 +676,7 @@ final class ChatMessageFormatter {
         senderStyle.foregroundColor = baseColor
         senderStyle.font = .bitchatSystem(size: 14, weight: isSelf ? .bold : .medium, design: design)
         if let spid = message.senderPeerID,
-           let url = URL(string: "bitchat://user/\(spid.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? spid.id)") {
+           let url = URL(string: "bitchat://user/\(spid.toPercentEncoded())") {
             senderStyle.link = url
         }
 
