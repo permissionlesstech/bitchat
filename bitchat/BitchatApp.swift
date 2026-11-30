@@ -107,11 +107,18 @@ import UIKit
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
     weak var runtime: AppRuntime?
+    private lazy var privacyScreen = PrivacyScreen(isRAMOnlyChatOpen: { [weak self] in
+        guard let runtime = self?.runtime else { return true }
+        guard let peerID = runtime.conversations.selectedPrivatePeerID else { return false }
+        return runtime.chatViewModel.disappearingTimer(for: peerID) == .ephemeral
+    })
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        // Installed before the first background transition so the app-switcher
-        // snapshot never captures an open conversation when privacy cover is active.
-        PrivacyScreen.shared.install()
+        if !TestEnvironment.isRunningTests {
+            // Both the previous default and an explicit opt-out could have saved chat previews.
+            privacyScreen.clearPreMigrationSnapshotsIfNeeded()
+        }
+        privacyScreen.install()
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: PushWakeupSettings.bgRefreshTaskIdentifier,
             using: nil

@@ -11,9 +11,8 @@ import BitLogger
 import UIKit
 
 /// Covers the window while the app is backgrounded when app-switcher privacy
-/// is active (always in Stealth Mode or RAM-only history mode, opt-in in
-/// Everyday Mode), so the snapshot iOS writes to disk for the app switcher
-/// shows a placeholder instead of an open conversation.
+/// is active, or while a RAM-only conversation is open. The saved switcher
+/// preview then shows a placeholder instead of the conversation.
 ///
 /// The cover is added synchronously on `didEnterBackground` (scene and app
 /// notifications) rather than `willResignActive`, and removed synchronously on
@@ -25,24 +24,21 @@ import UIKit
 ///   Face ID, and system alerts from flashing the placeholder over the chat.
 /// - Removing on `willEnterForeground` clears the cover before the foreground
 ///   transition settles so returning to bitchat does not stall on the cover.
-///
-/// Panic wipe and privacy-tightening transitions also delete snapshots already
-/// stored on disk; this keeps new ones from containing anything worth deleting.
 final class PrivacyScreen {
-    static let shared = PrivacyScreen()
-
     private let notificationCenter: NotificationCenter
     private let shouldCover: () -> Bool
+    private let isRAMOnlyChatOpen: () -> Bool
     private let windowsProvider: () -> [UIWindow]
     private let onClearSnapshots: () -> Void
 
     private var covers: [ObjectIdentifier: UIView] = [:]
     private var observers: [NSObjectProtocol] = []
-    private var lastShouldCover = false
+    private var lastAppWideCover = false
 
     init(
         notificationCenter: NotificationCenter = .default,
         shouldCover: @escaping () -> Bool = { PrivacyModeSettings.shouldHideAppSwitcherScreen() },
+        isRAMOnlyChatOpen: @escaping () -> Bool = { false },
         windowsProvider: @escaping () -> [UIWindow] = { PrivacyScreen.allWindows() },
         onClearSnapshots: @escaping () -> Void = {
             if !TestEnvironment.isRunningTests {
@@ -52,6 +48,7 @@ final class PrivacyScreen {
     ) {
         self.notificationCenter = notificationCenter
         self.shouldCover = shouldCover
+        self.isRAMOnlyChatOpen = isRAMOnlyChatOpen
         self.windowsProvider = windowsProvider
         self.onClearSnapshots = onClearSnapshots
     }
@@ -62,8 +59,11 @@ final class PrivacyScreen {
         }
     }
 
-    var coveredWindowCount: Int {
-        covers.count
+    func clearPreMigrationSnapshotsIfNeeded(in defaults: UserDefaults = .standard) {
+        let migrationKey = "bitchat.appSwitcherSnapshotCleanupV1Attempted"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+        onClearSnapshots()
+        defaults.set(true, forKey: migrationKey)
     }
 
     /// Idempotent: repeated calls do not stack observers.
@@ -75,7 +75,7 @@ final class PrivacyScreen {
     /// lifecycle notifications.
     func install() {
         guard observers.isEmpty else { return }
-        lastShouldCover = shouldCover()
+        lastAppWideCover = shouldCover()
         observers = [
             notificationCenter.addObserver(
                 forName: UIScene.didEnterBackgroundNotification,
@@ -186,17 +186,18 @@ final class PrivacyScreen {
     }
 
     private func handlePrivacySettingsChanged() {
-        let nowCovering = shouldCover()
-        if !nowCovering {
-            hideAll()
-        } else if !lastShouldCover {
+        let appWideCoverEnabled = shouldCover()
+        if appWideCoverEnabled && !lastAppWideCover {
             onClearSnapshots()
         }
-        lastShouldCover = nowCovering
+        if !appWideCoverEnabled && !isRAMOnlyChatOpen() {
+            hideAll()
+        }
+        lastAppWideCover = appWideCoverEnabled
     }
 
     private func showIfEnabled(windows: [UIWindow]) {
-        guard shouldCover() else { return }
+        guard shouldCover() || isRAMOnlyChatOpen() else { return }
         show(windows: windows)
     }
 

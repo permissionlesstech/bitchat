@@ -14587,181 +14587,181 @@
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "يغطي الشاشة عند مغادرة bitchat حتى لا يحفظ iOS لقطة لمحادثتك المفتوحة. معطّل افتراضيًا في الوضع اليومي لتبديل أسرع بين التطبيقات؛ ومفعّل دائمًا في الوضع المتخفي أو عند إيقاف سجل المحادثات."
+            "value": "يغطي الشاشة عند مغادرة bitchat حتى لا يحفظ iOS لقطة لمحادثتك المفتوحة. مفعّل افتراضيًا. تظل المحادثات الموجودة في الذاكرة فقط محجوبة حتى عند إيقاف هذا الإعداد."
           }
         },
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat থেকে বের হলে স্ক্রিন ঢেকে দেয় যাতে iOS আপনার খোলা চ্যাটের স্ন্যাপশট সংরক্ষণ না করে। দ্রুত অ্যাপ সুইচিংয়ের জন্য দৈনন্দিন মোডে ডিফল্টভাবে বন্ধ; স্টেলথ মোডে বা চ্যাট ইতিহাস বন্ধ থাকলে সর্বদা চালু।"
+            "value": "bitchat থেকে বের হলে স্ক্রিন ঢেকে দেয় যাতে iOS আপনার খোলা চ্যাটের স্ন্যাপশট সংরক্ষণ না করে। ডিফল্টভাবে চালু। এই সেটিং বন্ধ থাকলেও শুধু RAM-এ রাখা চ্যাট ঢাকা থাকে।"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Verdeckt den Bildschirm beim Verlassen von bitchat, damit iOS keinen Schnappschuss deines offenen Chats speichert. Im Alltagsmodus standardmäßig aus für schnelleres Wechseln; im Tarnmodus oder bei deaktiviertem Chatverlauf immer an."
+            "value": "Verdeckt den Bildschirm beim Verlassen von bitchat, damit iOS keinen Schnappschuss deines offenen Chats speichert. Standardmäßig an. Chats, die nur im Arbeitsspeicher bleiben, sind auch bei ausgeschalteter Einstellung verdeckt."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Covers the screen when you leave bitchat so iOS doesn't save a snapshot of your open chat. Off by default in Everyday Mode for faster app switching; always on in Stealth Mode or when chat history is off."
+            "value": "Covers the screen when you leave bitchat so iOS doesn't save a snapshot of your open chat. On by default. RAM-only chats stay covered even when this setting is off."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cubre la pantalla al salir de bitchat para que iOS no guarde una captura de tu chat abierto. Desactivado por defecto en modo Diario para cambiar de app más rápido; siempre activado en modo Sigilo o cuando el historial de chat está desactivado."
+            "value": "Cubre la pantalla al salir de bitchat para que iOS no guarde una captura de tu chat abierto. Activado por defecto. Los chats que solo se guardan en la memoria RAM quedan cubiertos aunque desactives este ajuste."
           }
         },
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "هنگام خروج از bitchat صفحه را می‌پوشاند تا iOS تصویری از گفتگوی باز شما ذخیره نکند. در حالت روزمره به‌طور پیش‌فرض برای جابه‌جایی سریع‌تر خاموش است؛ در حالت مخفی یا وقتی تاریخچه گفتگو خاموش باشد همیشه روشن است."
+            "value": "هنگام خروج از bitchat صفحه را می‌پوشاند تا iOS تصویری از گفتگوی باز شما ذخیره نکند. به‌طور پیش‌فرض روشن است. گفتگوهایی که فقط در حافظهٔ موقت هستند، حتی با خاموش بودن این تنظیم پوشیده می‌مانند."
           }
         },
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tinatakpan ang screen kapag umalis ka sa bitchat upang hindi mag-save ang iOS ng snapshot ng bukas mong chat. Naka-off nang default sa Pang-araw-araw na Mode para sa mas mabilis na paglipat ng app; palaging naka-on sa Patagong Mode o kapag naka-off ang history ng chat."
+            "value": "Tinatakpan ang screen kapag umalis ka sa bitchat upang hindi mag-save ang iOS ng snapshot ng bukas mong chat. Naka-on bilang default. Nananatiling nakatakip ang mga chat na nasa RAM lang kahit naka-off ang setting na ito."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Masque l’écran lorsque vous quittez bitchat afin qu’iOS n’enregistre pas d’aperçu de votre conversation ouverte. Désactivé par défaut en mode Quotidien pour un changement d’app plus rapide ; toujours activé en mode Furtif ou lorsque l’historique est désactivé."
+            "value": "Masque l’écran lorsque vous quittez bitchat afin qu’iOS n’enregistre pas d’aperçu de votre conversation ouverte. Activé par défaut. Les conversations conservées uniquement en mémoire vive restent masquées même si ce réglage est désactivé."
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "מכסה את המסך כשעוזבים את bitchat כדי ש-iOS לא ישמור צילום של הצ׳אט הפתוח. כבוי כברירת מחדל במצב יומיומי למעבר מהיר יותר בין אפליקציות; פעיל תמיד במצב חמקן או כששמירת היסטוריית הצ׳אט כבויה."
+            "value": "מכסה את המסך כשעוזבים את bitchat כדי ש-iOS לא ישמור צילום של הצ׳אט הפתוח. פעיל כברירת מחדל. צ׳אטים שנשמרים רק בזיכרון נשארים מוסתרים גם כשההגדרה הזו כבויה."
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat छोड़ने पर स्क्रीन को ढक देता है ताकि iOS आपकी खुली चैट का स्नैपशॉट न सहेजे। तेज़ ऐप स्विचिंग के लिए रोज़मर्रा मोड में डिफ़ॉल्ट रूप से बंद; स्टेल्थ मोड में या चैट इतिहास बंद होने पर हमेशा चालू।"
+            "value": "bitchat छोड़ने पर स्क्रीन को ढक देता है ताकि iOS आपकी खुली चैट का स्नैपशॉट न सहेजे। डिफ़ॉल्ट रूप से चालू है। यह सेटिंग बंद होने पर भी केवल RAM में रखी गई चैट ढकी रहती हैं।"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Menutupi layar saat Anda meninggalkan bitchat agar iOS tidak menyimpan tangkapan obrolan yang terbuka. Mati secara default di Mode Harian agar perpindahan aplikasi lebih cepat; selalu aktif di Mode Senyap atau saat riwayat obrolan mati."
+            "value": "Menutupi layar saat Anda meninggalkan bitchat agar iOS tidak menyimpan tangkapan obrolan yang terbuka. Aktif secara default. Obrolan yang hanya ada di RAM tetap tertutup meski pengaturan ini dimatikan."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Copre la schermata quando esci da bitchat così iOS non salva un’istantanea della chat aperta. Disattivo di default in modalità Quotidiano per cambiare app più velocemente; sempre attivo in modalità Furtivo o quando la cronologia chat è disattiva."
+            "value": "Copre la schermata quando esci da bitchat così iOS non salva un’istantanea della chat aperta. Attivo per impostazione predefinita. Le chat conservate solo in memoria RAM restano coperte anche se disattivi questa impostazione."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat を離れる際に画面を覆い、開いているチャットのスナップショットが iOS に保存されないようにします。素早くアプリを切り替えるため通常モードではデフォルトでオフ、ステルスモードまたはチャット履歴オフ時は常にオンになります。"
+            "value": "bitchat を離れる際に画面を覆い、開いているチャットのスナップショットが iOS に保存されないようにします。デフォルトでオンです。この設定がオフでも、RAM にのみ保持するチャットは覆われたままです。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat을 나갈 때 화면을 가려 iOS가 열린 채팅의 스냅샷을 저장하지 않도록 합니다. 빠른 앱 전환을 위해 일반 모드에서는 기본값으로 꺼져 있으며, 스텔스 모드이거나 채팅 기록이 꺼져 있으면 항상 켜집니다."
+            "value": "bitchat을 나갈 때 화면을 가려 iOS가 열린 채팅의 스냅샷을 저장하지 않도록 합니다. 기본적으로 켜져 있습니다. 이 설정을 꺼도 RAM에만 보관하는 채팅은 가려집니다."
           }
         },
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "Menutup skrin apabila anda meninggalkan bitchat supaya iOS tidak menyimpan gambar skrin sembang yang terbuka. Dimatikan secara lalai dalam Mod Harian untuk penukaran apl yang lebih pantas; sentiasa dihidupkan dalam Mod Senyap atau apabila sejarah sembang dimatikan."
+            "value": "Menutup skrin apabila anda meninggalkan bitchat supaya iOS tidak menyimpan gambar skrin sembang yang terbuka. Dihidupkan secara lalai. Sembang yang disimpan dalam RAM sahaja kekal terlindung walaupun tetapan ini dimatikan."
           }
         },
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat छोड्दा स्क्रिन ढाक्छ ताकि iOS ले तपाईंको खुला च्याटको स्न्यापसट सुरक्षित नगरोस्। छिटो एप स्विच गर्न दैनिक मोडमा पूर्वनिर्धारित रूपमा बन्द; गोप्य मोडमा वा च्याट इतिहास बन्द हुँदा सधैं चालु।"
+            "value": "bitchat छोड्दा स्क्रिन ढाक्छ ताकि iOS ले तपाईंको खुला च्याटको स्न्यापसट सुरक्षित नगरोस्। पूर्वनिर्धारित रूपमा चालु हुन्छ। यो सेटिङ बन्द हुँदा पनि RAM मा मात्र राखिएका च्याट ढाकिन्छन्।"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bedekt het scherm wanneer je bitchat verlaat zodat iOS geen momentopname van je open chat opslaat. Standaard uit in de Dagelijkse modus voor sneller schakelen; altijd aan in de Onzichtbare modus of wanneer chatgeschiedenis uitstaat."
+            "value": "Bedekt het scherm wanneer je bitchat verlaat zodat iOS geen momentopname van je open chat opslaat. Standaard aan. Chats die alleen in het werkgeheugen staan, blijven bedekt als je deze instelling uitschakelt."
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Zakrywa ekran po opuszczeniu bitchat, aby system iOS nie zapisywał zrzutu otwartego czatu. Domyślnie wyłączone w trybie Codziennym dla szybszego przełączania aplikacji; zawsze włączone w trybie Ukrytym lub gdy historia czatu jest wyłączona."
+            "value": "Zakrywa ekran po opuszczeniu bitchat, aby system iOS nie zapisywał zrzutu otwartego czatu. Domyślnie włączone. Czaty przechowywane tylko w pamięci RAM pozostają zasłonięte nawet po wyłączeniu tego ustawienia."
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cobre o ecrã ao sair do bitchat para que o iOS não guarde uma captura da conversa aberta. Desativado por predefinição no Modo Diário para alternar mais depressa; sempre ativo no Modo Furtivo ou com o histórico de conversas desativado."
+            "value": "Cobre o ecrã ao sair do bitchat para que o iOS não guarde uma captura da conversa aberta. Ativado por predefinição. As conversas mantidas apenas na memória RAM continuam ocultas mesmo com esta opção desativada."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cobre a tela ao sair do bitchat para que o iOS não salve uma captura da conversa aberta. Desativado por padrão no Modo Diário para alternar entre apps mais rápido; sempre ativado no Modo Furtivo ou quando o histórico de conversas está desativado."
+            "value": "Cobre a tela ao sair do bitchat para que o iOS não salve uma captura da conversa aberta. Ativado por padrão. As conversas mantidas apenas na memória RAM continuam ocultas mesmo com esta opção desativada."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Закрывает экран при выходе из bitchat, чтобы iOS не сохраняла снимок открытого чата. По умолчанию выключено в режиме «Обычный» для более быстрого переключения; всегда включено в режиме «Скрытный» или при отключённой истории чатов."
+            "value": "Закрывает экран при выходе из bitchat, чтобы iOS не сохраняла снимок открытого чата. По умолчанию включено. Чаты, которые хранятся только в оперативной памяти, остаются скрытыми даже при выключенной настройке."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Täcker skärmen när du lämnar bitchat så att iOS inte sparar en ögonblicksbild av din öppna chatt. Av som standard i läget Vardag för snabbare appväxling; alltid på i Smygläge eller när chatthistoriken är av."
+            "value": "Täcker skärmen när du lämnar bitchat så att iOS inte sparar en ögonblicksbild av din öppna chatt. På som standard. Chattar som bara finns i arbetsminnet förblir täckta även när inställningen är av."
           }
         },
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat-இலிருந்து வெளியேறும்போது திரையை மூடி, திறந்திருக்கும் அரட்டையின் படத்தை iOS சேமிக்காமல் தடுக்கும். வேகமாக ஆப் மாற்ற தினசரி பயன்முறையில் இயல்பாக அணைக்கப்பட்டிருக்கும்; மறைநிலை பயன்முறையில் அல்லது அரட்டை வரலாறு அணைக்கப்பட்டுள்ளபோது எப்போதும் இயக்கத்தில் இருக்கும்."
+            "value": "bitchat-இலிருந்து வெளியேறும்போது திரையை மூடி, திறந்திருக்கும் அரட்டையின் படத்தை iOS சேமிக்காமல் தடுக்கும். இயல்பாக இயக்கப்பட்டிருக்கும். இந்த அமைப்பை அணைத்தாலும் RAM-இல் மட்டும் இருக்கும் அரட்டைகள் மறைக்கப்படும்."
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ปิดบังหน้าจอเมื่อคุณออกจาก bitchat เพื่อไม่ให้ iOS บันทึกภาพหน้าจอของแชทที่เปิดอยู่ ปิดไว้เป็นค่าเริ่มต้นในโหมดทั่วไปเพื่อสลับแอปได้เร็วขึ้น และเปิดเสมอในโหมดซ่อนตัวหรือเมื่อปิดประวัติแชท"
+            "value": "ปิดบังหน้าจอเมื่อคุณออกจาก bitchat เพื่อไม่ให้ iOS บันทึกภาพหน้าจอของแชทที่เปิดอยู่ เปิดไว้เป็นค่าเริ่มต้น แชทที่เก็บไว้ใน RAM เท่านั้นจะยังถูกปิดบังแม้จะปิดการตั้งค่านี้"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat'ten çıktığınızda ekranı kapatarak iOS'un açık sohbetinizin anlık görüntüsünü kaydetmesini önler. Daha hızlı uygulama geçişi için Günlük Modda varsayılan olarak kapalıdır; Gizli Modda veya sohbet geçmişi kapalıyken her zaman açıktır."
+            "value": "bitchat'ten çıktığınızda ekranı kapatarak iOS'un açık sohbetinizin anlık görüntüsünü kaydetmesini önler. Varsayılan olarak açıktır. Bu ayar kapalı olsa bile yalnızca RAM'de tutulan sohbetler gizli kalır."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Закриває екран при виході з bitchat, щоб iOS не зберігала знімок відкритого чату. Типово вимкнено в режимі «Щоденний» для швидшого перемикання; завжди увімкнено в режимі «Прихований» або коли історію чатів вимкнено."
+            "value": "Закриває екран при виході з bitchat, щоб iOS не зберігала знімок відкритого чату. Типово увімкнено. Чати, що зберігаються лише в оперативній пам’яті, залишаються прихованими, навіть якщо цей параметр вимкнено."
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat چھوڑنے پر اسکرین کو ڈھانپ دیتا ہے تاکہ iOS آپ کی کھلی چیٹ کا اسنیپ شاٹ محفوظ نہ کرے۔ تیز ایپ سوئچنگ کے لیے روزمرہ موڈ میں بطور ڈیفالٹ بند؛ خفیہ موڈ میں یا چیٹ ہسٹری بند ہونے پر ہمیشہ آن۔"
+            "value": "bitchat چھوڑنے پر اسکرین کو ڈھانپ دیتا ہے تاکہ iOS آپ کی کھلی چیٹ کا اسنیپ شاٹ محفوظ نہ کرے۔ بطور ڈیفالٹ آن ہے۔ صرف RAM میں رکھی گئی چیٹس اس ترتیب کے بند ہونے پر بھی ڈھکی رہتی ہیں۔"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Che màn hình khi bạn rời bitchat để iOS không lưu ảnh chụp cuộc trò chuyện đang mở. Mặc định tắt ở chế độ Hàng ngày để chuyển ứng dụng nhanh hơn; luôn bật ở chế độ Ẩn danh hoặc khi tắt lịch sử trò chuyện."
+            "value": "Che màn hình khi bạn rời bitchat để iOS không lưu ảnh chụp cuộc trò chuyện đang mở. Mặc định bật. Các cuộc trò chuyện chỉ lưu trong RAM vẫn được che khi tắt cài đặt này."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "离开 bitchat 时遮盖屏幕，防止 iOS 保存当前打开聊天的快照。日常模式下默认关闭以加快应用切换；隐身模式或关闭聊天记录时始终开启。"
+            "value": "离开 bitchat 时遮盖屏幕，防止 iOS 保存当前打开聊天的快照。默认开启。即使关闭此设置，仅保存在内存中的聊天仍会被遮盖。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "離開 bitchat 時遮蔽畫面，避免 iOS 儲存目前開啟聊天的快照。日常模式下預設關閉以加快切換 App；隱身模式或關閉聊天記錄時始終開啟。"
+            "value": "離開 bitchat 時遮蔽畫面，避免 iOS 儲存目前開啟聊天的快照。預設開啟。即使關閉此設定，僅保留於記憶體的聊天仍會被遮蔽。"
           }
         }
       }

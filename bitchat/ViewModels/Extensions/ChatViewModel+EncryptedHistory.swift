@@ -21,6 +21,12 @@ extension ChatViewModel {
     }
 
     func setDisappearingTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
+        #if os(iOS)
+        if timer == .ephemeral, disappearingTimer(for: peerID) != .ephemeral,
+           !TestEnvironment.isRunningTests {
+            PrivacyScreen.clearCachedSnapshots()
+        }
+        #endif
         encryptedHistoryStore.setTimer(timer, for: peerID)
         pruneExpiredPrivateMessages(for: peerID)
         scheduleNextExpirationSweep()

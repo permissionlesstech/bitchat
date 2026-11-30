@@ -162,16 +162,12 @@ final class PrivacyModeSettingsTests: XCTestCase {
         XCTAssertTrue(PTTSettings.publicAutoPlayEnabled(in: defaults))
     }
 
-    func test_hideAppSwitcherScreen_defaultsOffInEverydayAndAlwaysOnInStealthOrRamOnly() {
+    func test_hideAppSwitcherScreen_defaultsOnInEverydayAndIsRequiredInStealthOrRamOnly() {
         let defaults = makeDefaults()
 
-        // Everyday default (persisted history): off for snappy switching.
-        XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
-
-        // Everyday opt-in toggle works.
-        PrivacyModeSettings.setHideAppSwitcherScreen(true, in: defaults)
         XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
+        // An explicit choice to show previews survives the default change.
         PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
@@ -187,15 +183,15 @@ final class PrivacyModeSettingsTests: XCTestCase {
         PrivacyModeSettings.setMode(.stealth, in: defaults)
         XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
-        // Panic wipe in Stealth keeps it on; panic wipe in Everyday resets to off.
+        // Panic wipe keeps the cover in Stealth and restores it in Everyday.
         PrivacyModeSettings.resetForPanic(in: defaults)
         XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
         PrivacyModeSettings.setMode(.everyday, in: defaults)
-        PrivacyModeSettings.setHideAppSwitcherScreen(true, in: defaults)
-        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
-        PrivacyModeSettings.resetForPanic(in: defaults)
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+        PrivacyModeSettings.resetForPanic(in: defaults)
+        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
     }
 }
 
@@ -209,7 +205,7 @@ final class PrivacyScreenTests: XCTestCase {
         return defaults
     }
 
-    func test_privacyScreen_skipsCoverInEverydayDefault() {
+    func test_privacyScreen_coversByDefaultAndRespectsEverydayOptOut() {
         let defaults = makeDefaults()
         let center = NotificationCenter()
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
@@ -222,7 +218,51 @@ final class PrivacyScreenTests: XCTestCase {
         screen.install()
 
         center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
-        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertEqual(window.subviews.count, 1)
+
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertTrue(window.subviews.isEmpty)
+    }
+
+    func test_privacyScreen_clearsPreviouslyCachedPreviewsOnceAndKeepsExplicitOptOut() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
+        var clearCount = 0
+
+        PrivacyScreen(onClearSnapshots: { clearCount += 1 }).clearPreMigrationSnapshotsIfNeeded(in: defaults)
+        PrivacyScreen(onClearSnapshots: { clearCount += 1 }).clearPreMigrationSnapshotsIfNeeded(in: defaults)
+
+        XCTAssertEqual(clearCount, 1)
+        XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+    }
+
+    func test_privacyScreen_coversRAMOnlyConversationDespiteEverydayOptOut() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        var isRAMOnlyChatOpen = true
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
+        let screen = PrivacyScreen(
+            notificationCenter: center,
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
+            isRAMOnlyChatOpen: { isRAMOnlyChatOpen },
+            windowsProvider: { [window] },
+            onClearSnapshots: {}
+        )
+        screen.install()
+
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(window.subviews.count, 1)
+
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults, notificationCenter: center)
+        XCTAssertEqual(window.subviews.count, 1)
+
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        isRAMOnlyChatOpen = false
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
         XCTAssertTrue(window.subviews.isEmpty)
     }
 
@@ -231,6 +271,7 @@ final class PrivacyScreenTests: XCTestCase {
         let center = NotificationCenter()
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         var clearCount = 0
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
 
         let screen = PrivacyScreen(
             notificationCenter: center,
@@ -246,29 +287,24 @@ final class PrivacyScreenTests: XCTestCase {
 
         // Temporary interruptions (Control Center, alerts) must not flash a cover.
         center.post(name: UIApplication.willResignActiveNotification, object: nil)
-        XCTAssertEqual(screen.coveredWindowCount, 0)
         XCTAssertTrue(window.subviews.isEmpty)
 
         // Backgrounding adds the cover synchronously and lays out the label.
         center.post(name: UIScene.didEnterBackgroundNotification, object: nil)
-        XCTAssertEqual(screen.coveredWindowCount, 1)
         XCTAssertEqual(window.subviews.count, 1)
 
         // Repeated background notification (scene + app) is idempotent.
         center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
-        XCTAssertEqual(screen.coveredWindowCount, 1)
         XCTAssertEqual(window.subviews.count, 1)
 
         // Uncovers immediately on willEnterForeground (before didBecomeActive).
         center.post(name: UIScene.willEnterForegroundNotification, object: nil)
-        XCTAssertEqual(screen.coveredWindowCount, 0)
         XCTAssertTrue(window.subviews.isEmpty)
 
         // Disabling privacy while covered clears any active cover.
         center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
-        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
         PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: center)
-        XCTAssertEqual(screen.coveredWindowCount, 0)
         XCTAssertTrue(window.subviews.isEmpty)
     }
 
