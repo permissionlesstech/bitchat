@@ -277,7 +277,17 @@ struct CashuWalletSheetView: View {
                 case .claimedOnline(let amount, let unit, let host):
                     statusBanner = "+\(amount) \(unit) (\(host))"
                 case .savedOfflinePendingSwap(let amount, let unit, let host, _):
-                    statusBanner = "+\(amount) \(unit) (\(host), offline)"
+                    statusBanner = String(
+                        format: String(
+                            localized: "cashu.wallet.claimed_offline_status",
+                            defaultValue: "+%1$lld %2$@ (%3$@, offline)",
+                            comment: "Status banner shown after saving an ecash token offline pending online swap (amount, unit, mint host)"
+                        ),
+                        locale: .current,
+                        Int64(amount),
+                        unit,
+                        host
+                    )
                 case .alreadyClaimed:
                     statusBanner = String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet")
                 }

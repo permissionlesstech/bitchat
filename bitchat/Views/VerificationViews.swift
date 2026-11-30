@@ -441,13 +441,27 @@ struct VerificationSheetView: View {
             VStack(spacing: 10) {
                 if showingScanner {
                     Button(action: { showingScanner = false }) {
-                        Label("show my qr", systemImage: "qrcode")
+                        Label(
+                            String(
+                                localized: "verification.action.show_my_qr",
+                                defaultValue: "Show my QR",
+                                comment: "Button label to display the user's own verification QR code"
+                            ),
+                            systemImage: "qrcode"
+                        )
                             .bitchatFont(size: 13)
                     }
                     .buttonStyle(.bordered)
                 } else {
                     Button(action: { showingScanner = true }) {
-                        Label("scan someone else's qr", systemImage: "camera.viewfinder")
+                        Label(
+                            String(
+                                localized: "verification.action.scan_qr",
+                                defaultValue: "Scan someone else's QR",
+                                comment: "Button label to open the QR scanner to verify another person"
+                            ),
+                            systemImage: "camera.viewfinder"
+                        )
                             .bitchatFont(size: 13, weight: .medium)
                     }
                     .buttonStyle(.bordered)
@@ -458,7 +472,14 @@ struct VerificationSheetView: View {
                 if let peerID = verificationModel.selectedPeerID,
                    verificationModel.isVerified(peerID: peerID) {
                     Button(action: { verificationModel.unverifyFingerprint(for: peerID) }) {
-                        Label("remove verification", systemImage: "minus.circle")
+                        Label(
+                            String(
+                                localized: "fingerprint.action.remove_verification",
+                                defaultValue: "Remove verification",
+                                comment: "Button to remove verification"
+                            ),
+                            systemImage: "minus.circle"
+                        )
                             .bitchatFont(size: 12)
                     }
                     .buttonStyle(.bordered)
