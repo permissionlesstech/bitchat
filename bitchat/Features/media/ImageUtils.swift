@@ -120,18 +120,44 @@ enum ImageUtils {
     #endif
 
     private static func encodeAndWriteJPEG(from cgImage: CGImage, outputDirectory: URL?) throws -> URL {
-        var quality = compressionQuality
-        guard var jpegData = encodeJPEG(from: cgImage, quality: quality) else {
+        guard var jpegData = encodeJPEG(from: cgImage, quality: compressionQuality) else {
             throw ImageUtilsError.encodingFailed
         }
 
-        // Compress to target size
-        while jpegData.count > targetImageBytes && quality > 0.3 {
-            quality -= 0.1
-            autoreleasepool {
-                if let next = encodeJPEG(from: cgImage, quality: quality) {
-                    jpegData = next
+        // Binary-search [0.30, compressionQuality] in <= 3 encodes instead of linear stepping.
+        if jpegData.count > targetImageBytes {
+            var lo: CGFloat = 0.30
+            var hi: CGFloat = compressionQuality
+            var bestFitting: Data?
+            var smallest: Data = jpegData
+            for _ in 0..<3 {
+                let mid = (lo + hi) * 0.5
+                autoreleasepool {
+                    if let candidate = encodeJPEG(from: cgImage, quality: mid) {
+                        if candidate.count < smallest.count {
+                            smallest = candidate
+                        }
+                        if candidate.count <= targetImageBytes {
+                            bestFitting = candidate
+                            lo = mid
+                        } else {
+                            hi = mid
+                        }
+                    } else {
+                        hi = mid
+                    }
                 }
+            }
+            if let bestFitting {
+                jpegData = bestFitting
+            } else {
+                autoreleasepool {
+                    if let floorEncoded = encodeJPEG(from: cgImage, quality: 0.30),
+                       floorEncoded.count < smallest.count {
+                        smallest = floorEncoded
+                    }
+                }
+                jpegData = smallest
             }
         }
 

@@ -9,6 +9,7 @@
 
 import BitLogger
 import Foundation
+import os
 
 enum AppSupportFileProtection {
     case untilFirstUserAuthentication
@@ -39,6 +40,7 @@ struct AppSupportFileStore {
         label: "chat.bitchat.appSupportFileStore.io",
         qos: .utility
     )
+    private static let createdDirectories = OSAllocatedUnfairLock(initialState: Set<URL>())
 
     let fileURL: URL?
     let protection: AppSupportFileProtection
@@ -73,45 +75,46 @@ struct AppSupportFileStore {
         ioQueue.sync {}
     }
 
+    /// Runs arbitrary encode/seal/write work on the shared serial background I/O
+    /// queue when called on the main thread, or inline when already off-main.
+    static func performOffMain(_ work: @escaping @Sendable () -> Void) {
+        if Thread.isMainThread {
+            ioQueue.async(execute: work)
+        } else {
+            work()
+        }
+    }
+
     func writeRaw(
         _ data: Data,
         write: (Data, URL, Data.WritingOptions) throws -> Void = { try $0.write(to: $1, options: $2) }
     ) throws {
         guard let fileURL else { return }
-        try FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try write(data, fileURL, protection.writingOptions)
-    }
-
-    /// Writes raw bytes off the main thread when invoked from the main thread,
-    /// or synchronously when already on a background queue. An optional
-    /// `shouldExecute` predicate is checked on `ioQueue` right before writing so
-    /// a panic wipe can cancel in-flight writes enqueued before the wipe.
-    func writeRawOffMain(
-        _ data: Data,
-        shouldExecute: (@Sendable () -> Bool)? = nil
-    ) throws {
-        guard fileURL != nil else { return }
-        if Thread.isMainThread {
-            let store = self
-            Self.ioQueue.async {
-                if let shouldExecute, !shouldExecute() {
-                    return
-                }
-                do {
-                    try store.writeRaw(data)
-                } catch {
-                    SecureLogger.error("Background file write failed: \(error)", category: .session)
-                }
+        let directory = fileURL.deletingLastPathComponent()
+        let needsCreate = Self.createdDirectories.withLock { !$0.contains(directory) }
+        if needsCreate {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true
+            )
+            Self.createdDirectories.withLock { _ = $0.insert(directory) }
+        }
+        do {
+            try write(data, fileURL, protection.writingOptions)
+        } catch {
+            // Only retry when directory creation was skipped via cache and the directory
+            // was actually removed externally; rethrow genuine write failures immediately.
+            guard !needsCreate, !FileManager.default.fileExists(atPath: directory.path) else {
+                throw error
             }
-            return
+            Self.createdDirectories.withLock { _ = $0.remove(directory) }
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true
+            )
+            Self.createdDirectories.withLock { _ = $0.insert(directory) }
+            try write(data, fileURL, protection.writingOptions)
         }
-        if let shouldExecute, !shouldExecute() {
-            return
-        }
-        try writeRaw(data)
     }
 
     func saveJSON<T: Encodable>(_ value: T, isEmpty: Bool = false) throws {

@@ -72,6 +72,7 @@ extension ChatViewModel {
         // the legacy mirror empty with it)
         conversations.clearAll()
         clearPendingGeohashSystemMessages()
+        NostrProtocol.clearCachedSharedKeys()
         InboxPinnedChats.clear()
         InboxMutedChats.clear()
 

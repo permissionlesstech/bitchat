@@ -108,21 +108,18 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
             },
             performRequest: { request in
                 let session = TorURLSession.shared.session
-                let (bytes, response) = try await session.bytes(for: request)
-                guard let http = response as? HTTPURLResponse else {
+                do {
+                    return try await BlossomChunkedHTTPReader.fetchHTTPResponse(
+                        request: request,
+                        using: session,
+                        maximumBytes: CashuMintClient.maxResponseBytes,
+                        redirectPolicy: BlossomChunkedHTTPReader.torAwareRedirectPolicy
+                    )
+                } catch BlossomMediaError.payloadTooLarge {
+                    throw CashuMintError.responseTooLarge
+                } catch let error as URLError where error.code == .badServerResponse {
                     throw CashuMintError.invalidResponse
                 }
-                if response.expectedContentLength > Int64(CashuMintClient.maxResponseBytes) {
-                    throw CashuMintError.responseTooLarge
-                }
-                var data = Data()
-                for try await byte in bytes {
-                    data.append(byte)
-                    if data.count > CashuMintClient.maxResponseBytes {
-                        throw CashuMintError.responseTooLarge
-                    }
-                }
-                return (data, http)
             }
         )
     }

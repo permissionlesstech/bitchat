@@ -82,7 +82,7 @@ struct MeshPeerList: View {
                         count: peerCount > 0 ? peerCount : nil
                     )
 
-                    ThemedCard(padding: 0, spacing: 0) {
+                    ThemedLazyCard {
                         ForEach(peers) { peer in
                             meshRow(for: peer)
                             if peer.id != lastID {

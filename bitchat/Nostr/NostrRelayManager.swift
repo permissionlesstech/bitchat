@@ -170,6 +170,7 @@ final class NostrRelayManager: ObservableObject {
     private struct PendingSend {
         var event: NostrEvent
         var pendingRelays: Set<String>
+        var encodedMessage: String? = nil
     }
     private var messageQueue: [PendingSend] = []
     /// Non-queued sends whose callers require relay durability. A WebSocket
@@ -723,7 +724,17 @@ final class NostrRelayManager: ObservableObject {
             guard let conn = connectedConnection(for: target) else { return }
             for var item in messageQueue {
                 if item.pendingRelays.contains(target) {
-                    sendToRelay(event: item.event, connection: conn, relayUrl: target)
+                    if item.encodedMessage == nil {
+                        item.encodedMessage = encodeEventMessage(item.event)
+                    }
+                    if let message = item.encodedMessage {
+                        sendEncodedToRelay(
+                            event: item.event,
+                            encodedMessage: message,
+                            connection: conn,
+                            relayUrl: target
+                        )
+                    }
                     item.pendingRelays.remove(target)
                 }
                 if !item.pendingRelays.isEmpty {
@@ -732,13 +743,12 @@ final class NostrRelayManager: ObservableObject {
             }
         } else {
             for var item in messageQueue {
-                var encodedMessage: String?
                 for url in item.pendingRelays {
                     guard let conn = connectedConnection(for: url) else { continue }
-                    if encodedMessage == nil {
-                        encodedMessage = encodeEventMessage(item.event)
+                    if item.encodedMessage == nil {
+                        item.encodedMessage = encodeEventMessage(item.event)
                     }
-                    guard let message = encodedMessage else { break }
+                    guard let message = item.encodedMessage else { break }
                     sendEncodedToRelay(
                         event: item.event,
                         encodedMessage: message,
@@ -886,9 +896,19 @@ final class NostrRelayManager: ObservableObject {
 
     private func allowedRelayList(from urls: [String]) -> [String] {
         var seen = Set<String>()
+        seen.reserveCapacity(urls.count)
         var result: [String] = []
+        result.reserveCapacity(urls.count)
         for rawURL in urls {
-            guard let url = NostrRelayURL.normalized(rawURL) else { continue }
+            // Fast path: skip URLComponents normalization for already-known canonical relay URLs.
+            let url: String
+            if defaultRelaySet.contains(rawURL) || relayIndexByURL[rawURL] != nil {
+                url = rawURL
+            } else if let normalized = NostrRelayURL.normalized(rawURL) {
+                url = normalized
+            } else {
+                continue
+            }
             if !allowDefaultRelays && defaultRelaySet.contains(url) { continue }
             if seen.insert(url).inserted {
                 result.append(url)
@@ -1399,25 +1419,6 @@ final class NostrRelayManager: ObservableObject {
             SecureLogger.error("Failed to encode event: \(error)", category: .nostr)
             return nil
         }
-    }
-
-    private func sendToRelay(
-        event: NostrEvent,
-        connection: NostrRelayConnectionProtocol,
-        relayUrl: String,
-        completion: ((Bool) -> Void)? = nil
-    ) {
-        guard let message = encodeEventMessage(event) else {
-            completion?(false)
-            return
-        }
-        sendEncodedToRelay(
-            event: event,
-            encodedMessage: message,
-            connection: connection,
-            relayUrl: relayUrl,
-            completion: completion
-        )
     }
 
     private func sendEncodedToRelay(

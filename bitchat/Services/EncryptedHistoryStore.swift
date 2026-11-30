@@ -203,7 +203,18 @@ final class EncryptedHistoryStore: ObservableObject {
     /// True when a transient Keychain or disk failure prevented reading durable
     /// data at launch. Refuses to overwrite durable history until healthy.
     private var loadUnavailable = false
+    /// True while a cold-launch `loadAsync` is in flight so early saves never
+    /// overwrite unread durable history before restoration completes.
+    private var isLoadInFlight = false
+    /// Set when a `save(...)` arrives while `isLoadInFlight` is true so the
+    /// caller can flush the merged/new state once `loadAsync` settles (even
+    /// when the disk file did not exist yet).
+    private var deferredSaveDuringLoad = false
+    /// Lifecycle gate bumped on wipe/clear to cancel in-flight loads & writes.
     private let generationGate = GenerationGate()
+    /// Write-only coalescing gate bumped on each save so newer off-main
+    /// encodes supersede stale queued writes without cancelling an active load.
+    private let writeGate = GenerationGate()
 
     init(
         keychain: KeychainManagerProtocol,
@@ -348,41 +359,94 @@ final class EncryptedHistoryStore: ObservableObject {
         return decodeAndPrune(sealedBytes: sealedBytes, key: key, now: now)
     }
 
-    /// Reads the sealed history file off the main thread, then decrypts and
-    /// delivers the snapshot on `@MainActor`.
+    /// Reads, decrypts, decodes, and prunes the sealed history file entirely off
+    /// the main thread, delivering only the finished snapshot on `@MainActor`.
     func loadAsync(now: Date = Date(), completion: @escaping @MainActor (Snapshot?) -> Void) {
         guard persistenceEnabledProvider(), fileStore.fileURL != nil else {
             completion(nil)
             return
         }
         let generation = generationGate.current()
+        let gate = generationGate
+        let existingCachedKey = cachedKey
+        let keychainRef = keychain
+        isLoadInFlight = true
         fileStore.readRawAsync { [weak self] result in
+            enum OffMainOutcome {
+                case empty
+                case loaded(Snapshot, SymmetricKey)
+                case unavailable(Error)
+                case keyUnavailable
+                case failed
+            }
+
+            let outcome: OffMainOutcome = {
+                guard gate.matches(generation) else { return .empty }
+                switch result {
+                case .success(nil):
+                    return .empty
+                case .success(let sealedBytes?):
+                    let resolvedKey: SymmetricKey?
+                    if let existingCachedKey {
+                        resolvedKey = existingCachedKey
+                    } else {
+                        switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
+                        case .success(let keyData) where keyData.count == 32:
+                            resolvedKey = SymmetricKey(data: keyData)
+                        case .success, .itemNotFound:
+                            resolvedKey = nil
+                        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                            return .keyUnavailable
+                        }
+                    }
+                    guard let key = resolvedKey else { return .failed }
+                    do {
+                        let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
+                        let plaintext = try ChaChaPoly.open(sealedBox, using: key)
+                        let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
+                        let pruned = Self.prunedSnapshot(decoded, now: now)
+                        return .loaded(pruned, key)
+                    } catch {
+                        SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
+                        return .failed
+                    }
+                case .failure(let error):
+                    if AppSupportFileStore.isMissingFileError(error) {
+                        return .empty
+                    }
+                    return .unavailable(error)
+                }
+            }()
+
             Task { @MainActor [weak self] in
                 guard let self, self.generationGate.matches(generation) else {
                     completion(nil)
                     return
                 }
+                self.isLoadInFlight = false
                 guard self.persistenceEnabledProvider() else {
                     completion(nil)
                     return
                 }
-                switch result {
-                case .success(nil):
+                switch outcome {
+                case .empty:
                     self.loadUnavailable = false
                     completion(nil)
-                case .success(let sealedBytes?):
-                    guard let key = self.resolveExistingKey() else {
-                        completion(nil)
-                        return
-                    }
-                    completion(self.decodeAndPrune(sealedBytes: sealedBytes, key: key, now: now))
-                case .failure(let error):
-                    if AppSupportFileStore.isMissingFileError(error) {
-                        self.loadUnavailable = false
-                    } else {
-                        self.loadUnavailable = true
-                        SecureLogger.warning("Private history unreadable; deferring writes: \(error)", category: .security)
-                    }
+                case .loaded(let pruned, let key):
+                    self.cachedKey = key
+                    self.loadUnavailable = false
+                    self.applyLoadedTimers(pruned.timersByPeerID)
+                    self.applyLoadedTombstones(messageIDs: pruned.deletedMessageIDs, beforeByKey: pruned.deletedBeforeByKey)
+                    completion(pruned)
+                case .unavailable(let error):
+                    self.loadUnavailable = true
+                    SecureLogger.warning("Private history unreadable; deferring writes: \(error)", category: .security)
+                    completion(nil)
+                case .keyUnavailable:
+                    self.loadUnavailable = true
+                    SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
+                    completion(nil)
+                case .failed:
                     completion(nil)
                 }
             }
@@ -426,6 +490,11 @@ final class EncryptedHistoryStore: ObservableObject {
             SecureLogger.warning("Skipping private history save while prior load was unavailable", category: .security)
             return
         }
+        guard !isLoadInFlight else {
+            deferredSaveDuringLoad = true
+            SecureLogger.warning("Deferring private history save while initial load is in flight", category: .security)
+            return
+        }
         guard fileStore.fileURL != nil else { return }
 
         var messagesByPeerID: [String: [BitchatMessage]] = [:]
@@ -447,10 +516,31 @@ final class EncryptedHistoryStore: ObservableObject {
             let bounded = retained.count > Self.maxMessagesPerConversation
                 ? Array(retained.suffix(Self.maxMessagesPerConversation))
                 : retained
-            messagesByPeerID[rawPeerID] = bounded
+            // Capture independent message snapshots on @MainActor so off-main
+            // JSONEncoder never races with concurrent `deliveryStatus` writes
+            // on the live reference-typed `BitchatMessage` instances.
+            var detached: [BitchatMessage] = []
+            detached.reserveCapacity(bounded.count)
             for message in bounded {
                 persistedMessageIDs.insert(message.id)
+                detached.append(
+                    BitchatMessage(
+                        id: message.id,
+                        sender: message.sender,
+                        content: message.content,
+                        timestamp: message.timestamp,
+                        isRelay: message.isRelay,
+                        originalSender: message.originalSender,
+                        isPrivate: message.isPrivate,
+                        recipientNickname: message.recipientNickname,
+                        senderPeerID: message.senderPeerID,
+                        mentions: message.mentions,
+                        deliveryStatus: message.deliveryStatus,
+                        isBridged: message.isBridged
+                    )
+                )
             }
+            messagesByPeerID[rawPeerID] = detached
 
             if conversation.isUnread {
                 unreadPeerIDs.append(rawPeerID)
@@ -491,9 +581,19 @@ final class EncryptedHistoryStore: ObservableObject {
         persistSnapshot(snapshot, synchronous: synchronous)
     }
 
+    /// Returns and clears whether a save was deferred while `loadAsync` was in flight.
+    func consumeDeferredSaveDuringLoad() -> Bool {
+        let wasDeferred = deferredSaveDuringLoad
+        deferredSaveDuringLoad = false
+        return wasDeferred && !loadUnavailable
+    }
+
     /// Removes persisted history from disk while leaving the encryption key
     /// untouched (e.g., when switching to Stealth Mode).
     func clearPersistedHistory() {
+        generationGate.bump()
+        isLoadInFlight = false
+        deferredSaveDuringLoad = false
         deletedMessageIDs.removeAll()
         deletedMessageIDSet.removeAll()
         deletedBeforeByKey.removeAll()
@@ -503,6 +603,8 @@ final class EncryptedHistoryStore: ObservableObject {
     /// Panic wipe: destroys disk file, Keychain encryption key, and timer state.
     func wipe() {
         generationGate.bump()
+        isLoadInFlight = false
+        deferredSaveDuringLoad = false
         loadUnavailable = false
         cachedKey = nil
         timers.removeAll()
@@ -618,10 +720,14 @@ final class EncryptedHistoryStore: ObservableObject {
 
     private func persistSnapshot(_ snapshot: Snapshot, synchronous: Bool) {
         guard fileStore.fileURL != nil else { return }
-        let expectedGeneration = generationGate.current()
-        let gate = generationGate
+        // Advance writeGate so any older still-queued off-main encode/seal
+        // becomes a no-op (latest-wins coalescing) without cancelling loads.
+        let expectedLifecycle = generationGate.current()
+        let expectedWrite = writeGate.bump()
+        let lifecycleGate = generationGate
+        let coalescingGate = writeGate
         let shouldExecute: @Sendable () -> Bool = {
-            gate.matches(expectedGeneration)
+            lifecycleGate.matches(expectedLifecycle) && coalescingGate.matches(expectedWrite)
         }
         if snapshot.isEmpty {
             fileStore.removeOffMain(shouldExecute: shouldExecute)
@@ -633,15 +739,22 @@ final class EncryptedHistoryStore: ObservableObject {
         guard let key = resolveOrCreateKey() else {
             return
         }
-        do {
-            let plaintext = try JSONEncoder().encode(snapshot)
-            let sealed = try ChaChaPoly.seal(plaintext, using: key)
-            try fileStore.writeRawOffMain(sealed.combined, shouldExecute: shouldExecute)
-            if synchronous {
-                AppSupportFileStore.drainPendingWrites()
+        let store = fileStore
+        // Move multi-MB JSONEncoder().encode + ChaChaPoly.seal completely off @MainActor.
+        AppSupportFileStore.performOffMain {
+            guard shouldExecute() else { return }
+            do {
+                let plaintext = try JSONEncoder().encode(snapshot)
+                guard shouldExecute() else { return }
+                let sealed = try ChaChaPoly.seal(plaintext, using: key)
+                guard shouldExecute() else { return }
+                try store.writeRaw(sealed.combined)
+            } catch {
+                SecureLogger.error("Failed to seal and persist private history: \(error)", category: .security)
             }
-        } catch {
-            SecureLogger.error("Failed to seal and persist private history: \(error)", category: .security)
+        }
+        if synchronous {
+            AppSupportFileStore.drainPendingWrites()
         }
     }
 

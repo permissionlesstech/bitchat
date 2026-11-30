@@ -340,6 +340,36 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         }
     }
 
+    /// Returns the full set of relative paths currently owned by accepted
+    /// receipts or pending tombstone unlinks in a single O(R) locked pass, or
+    /// `nil` when the ledger cannot be read (so callers fail closed).
+    func ownedPayloadRelativePaths() -> Set<String>? {
+        runtime.lock.lock()
+        defer { runtime.lock.unlock() }
+
+        let date = now()
+        guard let ledgerURL = resolvedLedgerURL(),
+              loadSnapshotIfNeeded(ledgerURL: ledgerURL, at: date),
+              var snapshot = runtime.snapshot else {
+            return nil
+        }
+
+        retryPendingUnlinks(in: &snapshot, ledgerURL: ledgerURL)
+        var owned = Set<String>()
+        owned.reserveCapacity(snapshot.records.count)
+        for record in snapshot.records.values {
+            if let path = record.relativePath {
+                owned.insert(path)
+            }
+            if let pending = record.pendingUnlinkPaths {
+                for path in pending {
+                    owned.insert(path)
+                }
+            }
+        }
+        return owned
+    }
+
     // MARK: - Loading & Legacy Migration
 
     private func loadSnapshotIfNeeded(ledgerURL: URL, at date: Date) -> Bool {

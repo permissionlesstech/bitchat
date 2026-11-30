@@ -18,6 +18,7 @@ import Foundation
 /// range — so file protection (no additional sealing) is the right at-rest
 /// posture. Wiped on panic.
 final class GossipMessageArchive {
+    private static let binaryMagic: UInt32 = 0x4247_4D41 // "BGMA" v1 length-prefixed binary format
     private let fileURL: URL?
 
     init(fileURL: URL? = nil) {
@@ -25,13 +26,21 @@ final class GossipMessageArchive {
     }
 
     /// Raw binary packets, decoded and freshness-filtered by the caller.
+    /// Reads the fast length-prefixed binary format first and transparently
+    /// falls back to legacy JSON+Base64 archives.
     func load() -> [Data] {
         guard let fileURL,
               let data = try? Data(contentsOf: fileURL),
-              let packets = try? JSONDecoder().decode([Data].self, from: data) else {
+              !data.isEmpty else {
             return []
         }
-        return packets
+        if let decoded = Self.decodeBinary(data) {
+            return decoded
+        }
+        if let packets = try? JSONDecoder().decode([Data].self, from: data) {
+            return packets
+        }
+        return []
     }
 
     func save(_ packets: [Data]) {
@@ -45,7 +54,7 @@ final class GossipMessageArchive {
                 at: fileURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            let data = try JSONEncoder().encode(packets)
+            let data = Self.encodeBinary(packets)
             var options: Data.WritingOptions = [.atomic]
             #if os(iOS)
             options.insert(.completeFileProtectionUntilFirstUserAuthentication)
@@ -53,6 +62,50 @@ final class GossipMessageArchive {
             try data.write(to: fileURL, options: options)
         } catch {
             SecureLogger.error("Failed to persist gossip archive: \(error)", category: .sync)
+        }
+    }
+
+    private static func encodeBinary(_ packets: [Data]) -> Data {
+        var totalSize = 8
+        for pkt in packets {
+            totalSize += 4 + pkt.count
+        }
+        var out = Data()
+        out.reserveCapacity(totalSize)
+        var magicBE = binaryMagic.bigEndian
+        withUnsafeBytes(of: &magicBE) { out.append($0.bindMemory(to: UInt8.self)) }
+        var countBE = UInt32(packets.count).bigEndian
+        withUnsafeBytes(of: &countBE) { out.append($0.bindMemory(to: UInt8.self)) }
+        for pkt in packets {
+            var lenBE = UInt32(pkt.count).bigEndian
+            withUnsafeBytes(of: &lenBE) { out.append($0.bindMemory(to: UInt8.self)) }
+            out.append(pkt)
+        }
+        return out
+    }
+
+    private static func decodeBinary(_ data: Data) -> [Data]? {
+        guard data.count >= 8 else { return nil }
+        return data.withUnsafeBytes { raw -> [Data]? in
+            guard let base = raw.baseAddress else { return nil }
+            let magic = raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self).bigEndian
+            guard magic == binaryMagic else { return nil }
+            let count = Int(raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian)
+            // Sanity bound: every entry takes at least 4 bytes for length.
+            guard count >= 0, count <= (raw.count - 8) / 4 else { return nil }
+            var packets: [Data] = []
+            packets.reserveCapacity(count)
+            var offset = 8
+            for _ in 0..<count {
+                guard offset + 4 <= raw.count else { return nil }
+                let len = Int(raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian)
+                offset += 4
+                guard len >= 0, offset + len <= raw.count else { return nil }
+                packets.append(Data(bytes: base.advanced(by: offset), count: len))
+                offset += len
+            }
+            guard offset == raw.count else { return nil }
+            return packets
         }
     }
 

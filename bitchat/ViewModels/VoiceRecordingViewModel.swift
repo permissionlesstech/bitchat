@@ -53,20 +53,33 @@ final class VoiceRecordingViewModel {
         }
     }
 
+    /// Tracked independently from `state` so `.alert(isPresented: $voiceRecording.showAlert)`
+    /// on root `ContentView` does not invalidate the whole view tree during normal
+    /// `.idle ↔ .requestingPermission ↔ .preparing ↔ .recording` transitions.
+    private(set) var hasAlertError = false
+
     var showAlert: Bool {
-        get {
-            switch state {
-            case .permissionDenied, .error:   true
-            case .idle, .requestingPermission, .preparing, .recording: false
-            }
-        }
+        get { hasAlertError }
         set {
-            guard !newValue, showAlert else { return }
+            guard !newValue, hasAlertError else { return }
             state = .idle
         }
     }
 
-    private(set) var state = State.idle
+    private(set) var state = State.idle {
+        didSet {
+            let isAlert: Bool
+            switch state {
+            case .permissionDenied, .error:
+                isAlert = true
+            case .idle, .requestingPermission, .preparing, .recording:
+                isAlert = false
+            }
+            if hasAlertError != isAlert {
+                hasAlertError = isAlert
+            }
+        }
+    }
     /// True while the active session streams audio live (push-to-talk); the
     /// composer switches its recording HUD to the LIVE treatment.
     private(set) var isLiveStreaming = false

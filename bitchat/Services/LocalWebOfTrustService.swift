@@ -42,6 +42,9 @@ final class LocalWebOfTrustService {
     private let customNoiseKeyLookup: (@MainActor (_ nostrPubkeyHex: String) -> Data?)?
     private let isVerifiedFingerprintOverride: ((_ fingerprint: String) -> Bool)?
     private let validVoucherCountOverride: ((_ fingerprint: String) -> Int)?
+    /// Memoized SHA-256 hex fingerprints for Noise keys so rendering feed cards
+    /// does not re-hash the same 32-byte keys on every pass.
+    private var fingerprintByNoiseKey: [Data: String] = [:]
 
     init(
         identityManager: SecureIdentityStateManagerProtocol? = nil,
@@ -75,11 +78,23 @@ final class LocalWebOfTrustService {
             ?? nostrPeerRouteStore?.noisePublicKey(forNostrPubkey: nostrPubkeyHex)
     }
 
+    private func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
+        if let cached = fingerprintByNoiseKey[noiseKey] {
+            return cached
+        }
+        let fp = noiseKey.sha256Fingerprint()
+        if fingerprintByNoiseKey.count >= 512 {
+            fingerprintByNoiseKey.removeAll(keepingCapacity: true)
+        }
+        fingerprintByNoiseKey[noiseKey] = fp
+        return fp
+    }
+
     func trust(forNostrPubkey nostrPubkeyHex: String) -> FeedAuthorTrust {
         guard let noiseKey = resolveNoiseKey(forNostrPubkey: nostrPubkeyHex.lowercased()) else {
             return .none
         }
-        let fingerprint = noiseKey.sha256Fingerprint()
+        let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
         let verified = isVerifiedFingerprintOverride?(fingerprint)
             ?? identityManager?.isVerified(fingerprint: fingerprint)
             ?? false

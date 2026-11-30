@@ -29,9 +29,18 @@ final class GroupStore: ObservableObject {
     /// (such as locked background boot). Prevents `persist()` from overwriting
     /// durable group metadata on disk with a truncated in-memory roster.
     private var loadUnavailable = false
-    /// Group IDs explicitly removed while `loadUnavailable` was true so a
-    /// subsequent retry load does not resurrect them.
+    private var isInitialLoadPending = false
+    private var needsPersistAfterLoad = false
+    /// Group IDs explicitly removed while `loadUnavailable` or initial async
+    /// load was pending so a subsequent load completion does not resurrect them.
     private var removedGroupIDsWhileUnavailable: Set<Data> = []
+
+    /// True once initial disk/keychain load has settled with a complete roster.
+    /// Callers must not prune cross-store state (such as `GroupOutboxStore`)
+    /// against `groups` while this is false.
+    var hasCompleteRosterState: Bool {
+        !isInitialLoadPending && !loadUnavailable
+    }
 
     /// - Parameters:
     ///   - fileURL: Overrides the on-disk location (tests). Ignored when `persistsToDisk` is false.
@@ -228,7 +237,7 @@ final class GroupStore: ObservableObject {
         if loadUnavailable {
             loadFromDisk()
         }
-        if loadUnavailable {
+        if loadUnavailable || isInitialLoadPending {
             removedGroupIDsWhileUnavailable.insert(groupID)
         }
         groups.removeAll { $0.groupID == groupID }
@@ -242,6 +251,8 @@ final class GroupStore: ObservableObject {
     /// here keeps the store safe to wipe on its own.)
     func wipe() {
         lifecycleGeneration &+= 1
+        isInitialLoadPending = false
+        needsPersistAfterLoad = false
         loadUnavailable = false
         removedGroupIDsWhileUnavailable.removeAll()
         for group in groups {
@@ -282,6 +293,10 @@ final class GroupStore: ObservableObject {
     }
 
     private func persist() {
+        if isInitialLoadPending {
+            needsPersistAfterLoad = true
+            return
+        }
         if loadUnavailable {
             loadFromDisk()
         }
@@ -297,6 +312,7 @@ final class GroupStore: ObservableObject {
     }
 
     private func loadFromDisk() {
+        isInitialLoadPending = false
         let stored: [BitchatGroup]?
         do {
             stored = try fileStore.loadJSON([BitchatGroup].self)
@@ -315,21 +331,80 @@ final class GroupStore: ObservableObject {
 
     private func loadFromDiskAsync() {
         let generation = lifecycleGeneration
+        isInitialLoadPending = true
+        let keychainRef = keychain
         fileStore.loadJSONAsync([BitchatGroup].self) { [weak self] result in
-            Task { @MainActor [weak self] in
-                guard let self, self.lifecycleGeneration == generation else { return }
+            // Fetch all per-group Keychain keys OFF @MainActor (up to 64
+            // SecItemCopyMatching XPCs) before hopping to the main actor.
+            enum PreloadedResult {
+                case loaded([(BitchatGroup, Data)])
+                case keyReadUnavailable
+                case empty
+                case readFailure(Error)
+            }
+
+            let preloaded: PreloadedResult = {
                 switch result {
                 case .success(let stored?):
-                    self.applyLoadedGroups(stored)
+                    var pairs: [(BitchatGroup, Data)] = []
+                    pairs.reserveCapacity(stored.count)
+                    var seenIDs = Set<Data>()
+                    for group in stored {
+                        guard Self.isWellFormed(group), seenIDs.insert(group.groupID).inserted else { continue }
+                        switch keychainRef.getIdentityKeyWithResult(forKey: Self.keychainKey(for: group.groupID)) {
+                        case .success(let keyData):
+                            pairs.append((group, keyData))
+                        case .itemNotFound:
+                            continue
+                        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                            return .keyReadUnavailable
+                        }
+                    }
+                    return .loaded(pairs)
                 case .success(nil):
-                    self.loadUnavailable = false
+                    return .empty
                 case .failure(let error):
+                    return .readFailure(error)
+                }
+            }()
+
+            Task { @MainActor [weak self] in
+                guard let self, self.lifecycleGeneration == generation else { return }
+                self.isInitialLoadPending = false
+                let shouldFlush = self.needsPersistAfterLoad
+                self.needsPersistAfterLoad = false
+                switch preloaded {
+                case .loaded(let pairs):
+                    var seenGroupIDs = Set(self.groups.map(\.groupID))
+                    var loaded: [BitchatGroup] = []
+                    for (group, keyData) in pairs {
+                        guard !self.removedGroupIDsWhileUnavailable.contains(group.groupID),
+                              seenGroupIDs.insert(group.groupID).inserted else { continue }
+                        self.keyCache[group.groupID] = keyData
+                        loaded.append(group)
+                    }
+                    self.loadUnavailable = false
+                    self.removedGroupIDsWhileUnavailable.removeAll()
+                    if !loaded.isEmpty {
+                        self.groups = loaded + self.groups
+                    }
+                case .keyReadUnavailable:
+                    self.loadUnavailable = true
+                    SecureLogger.warning("⚠️ Group key keychain read unavailable at launch; deferring writes", category: .security)
+                case .empty:
+                    self.loadUnavailable = false
+                    self.removedGroupIDsWhileUnavailable.removeAll()
+                case .readFailure(let error):
                     if AppSupportFileStore.isMissingFileError(error) {
                         self.loadUnavailable = false
+                        self.removedGroupIDsWhileUnavailable.removeAll()
                     } else {
                         self.loadUnavailable = true
                         SecureLogger.warning("⚠️ Group store disk read unavailable at launch; deferring writes: \(error)", category: .security)
                     }
+                }
+                if shouldFlush && !self.loadUnavailable {
+                    self.persist()
                 }
             }
         }

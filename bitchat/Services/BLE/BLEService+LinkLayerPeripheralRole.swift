@@ -252,11 +252,18 @@ extension BLEService: CBPeripheralManagerDelegate {
                   let characteristic = self.characteristic,
                   !self.pendingNotifications.isEmpty else { return }
 
-            let pending = self.pendingNotifications.takeAll()
-            let sentCount = self.sendPendingNotifications(pending, characteristic: characteristic)
+            let sentCount = self.pendingNotifications.drain { notification in
+                self.peripheralManager?.updateValue(
+                    notification.data,
+                    for: characteristic,
+                    onSubscribedCentrals: notification.targets
+                ) ?? false
+            }
 
-            if sentCount > 0 {
-                self.logBackpressureSampled("\(logPrefix) \(sentCount) pending notifications from retry queue (\(self.pendingNotifications.count) still pending)")
+            if !self.pendingNotifications.isEmpty {
+                self.logBackpressureSampled("⚠️ Notification queue still full after \(sentCount) sent, \(self.pendingNotifications.count) still pending")
+            } else if sentCount > 0 {
+                self.logBackpressureSampled("\(logPrefix) \(sentCount) pending notifications from retry queue (0 still pending)")
             }
         }
         if isOnBLEQueue {
@@ -266,29 +273,6 @@ extension BLEService: CBPeripheralManagerDelegate {
         }
     }
 
-    private func sendPendingNotifications(_ pending: [BLEPendingNotification<CBCentral>], characteristic: CBMutableCharacteristic) -> Int {
-        var sentCount = 0
-
-        for (index, notification) in pending.enumerated() {
-            let success = peripheralManager?.updateValue(
-                notification.data,
-                for: characteristic,
-                onSubscribedCentrals: notification.targets
-            ) ?? false
-
-            guard success else {
-                let remaining = Array(pending.dropFirst(index))
-                pendingNotifications.prepend(remaining)
-                logBackpressureSampled("⚠️ Notification queue still full after \(sentCount) sent, re-queuing \(remaining.count) items")
-                break
-            }
-
-            sentCount += 1
-        }
-
-        return sentCount
-    }
-    
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         // Suppress logs for single write requests to reduce noise
         if requests.count > 1 {
@@ -300,7 +284,37 @@ extension BLEService: CBPeripheralManagerDelegate {
         for request in requests {
             peripheral.respond(to: request, withResult: .success)
         }
-        guard !isPanicSuspended else { return }
+        guard !isPanicSuspended, !requests.isEmpty else { return }
+
+        // Fast path for the ~99% single-request case (avoids Dictionary(grouping:) + sort allocations)
+        if requests.count == 1 {
+            let request = requests[0]
+            let centralUUID = request.central.identifier.uuidString
+            let chunks: [BLEInboundWriteChunk] = if let data = request.value, !data.isEmpty {
+                [BLEInboundWriteChunk(offset: request.offset, data: data)]
+            } else {
+                []
+            }
+            let result = pendingWriteBuffers.append(
+                chunks: chunks,
+                for: centralUUID,
+                capBytes: TransportConfig.blePendingWriteBufferCapBytes
+            )
+            let hasMultiple = request.offset > 0
+            switch result {
+            case let .decoded(packet, metadata):
+                logAccumulatedCentralWrite(metadata, centralUUID: centralUUID)
+                processDecodedCentralWrite(packet, centralUUID: centralUUID, central: request.central)
+            case let .waiting(metadata):
+                logAccumulatedCentralWrite(metadata, centralUUID: centralUUID)
+                logFailedSingleWriteIfNeeded(hasMultiple: hasMultiple, sortedRequests: requests)
+            case let .oversized(metadata):
+                logAccumulatedCentralWrite(metadata, centralUUID: centralUUID)
+                SecureLogger.warning("⚠️ Dropping oversized pending write buffer (\(metadata.accumulatedBytes) bytes) for central \(centralUUID.prefix(8))…", category: .session)
+                logFailedSingleWriteIfNeeded(hasMultiple: hasMultiple, sortedRequests: requests)
+            }
+            return
+        }
         
         // Process writes. For long writes, CoreBluetooth may deliver multiple CBATTRequest values with offsets.
         // Combine per-central request values by offset before decoding.

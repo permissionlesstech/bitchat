@@ -758,7 +758,7 @@ final class ChatLiveVoiceCoordinator {
             var batch = Data()
             batch.reserveCapacity(totalBytes)
             for frame in frames {
-                batch.append(ADTSFramer.frame(frame))
+                ADTSFramer.appendFrame(frame, to: &batch)
             }
             writer.write(batch)
         }

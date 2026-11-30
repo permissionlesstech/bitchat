@@ -306,10 +306,12 @@ final class CourierStore {
                     return false
                 }
                 envelopes.remove(at: index)
-                persistLocked()
                 return true
             }
             if committed { acceptedCount += 1 }
+        }
+        if acceptedCount > 0 {
+            queue.sync { persistLocked() }
         }
         return acceptedCount
     }
@@ -425,10 +427,12 @@ final class CourierStore {
                 }
                 envelopes[index].copies = stored.copies - copy.copies
                 envelopes[index].sprayedTo.insert(courierNoiseKey)
-                persistLocked()
                 return true
             }
             if committed { acceptedCount += 1 }
+        }
+        if acceptedCount > 0 {
+            queue.sync { persistLocked() }
         }
         return acceptedCount
     }

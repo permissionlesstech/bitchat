@@ -245,16 +245,18 @@ final class ChatGroupCoordinator {
     func flushPendingNostrDeliveries(now: Date = Date()) {
         guard let outboxStore = context.groupOutboxStore else { return }
 
-        let myFingerprint = context.myNoiseFingerprint()
-        var validMembersByGroupID: [Data: Set<String>] = [:]
-        for group in context.groupStore.groups {
-            validMembersByGroupID[group.groupID] = Set(
-                group.members.filter { $0.fingerprint != myFingerprint }.map(\.fingerprint)
-            )
-        }
-        let expiredFailures = outboxStore.prune(now: now, validMembersByGroupID: validMembersByGroupID)
-        for dropped in expiredFailures {
-            markGroupMessageFailed(dropped.messageID)
+        if context.groupStore.hasCompleteRosterState {
+            let myFingerprint = context.myNoiseFingerprint()
+            var validMembersByGroupID: [Data: Set<String>] = [:]
+            for group in context.groupStore.groups {
+                validMembersByGroupID[group.groupID] = Set(
+                    group.members.filter { $0.fingerprint != myFingerprint }.map(\.fingerprint)
+                )
+            }
+            let expiredFailures = outboxStore.prune(now: now, validMembersByGroupID: validMembersByGroupID)
+            for dropped in expiredFailures {
+                markGroupMessageFailed(dropped.messageID)
+            }
         }
 
         guard context.isNostrDMRelayConnected() else { return }

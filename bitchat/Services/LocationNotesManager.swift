@@ -247,6 +247,9 @@ final class LocationNotesManager: ObservableObject {
     private var connectivityRetryTimer: Timer?
 
     private let dependencies: LocationNotesDependencies
+    /// Center geohash + 8 immediate neighbors precomputed once at init.
+    private let allGeohashes: [String]
+    private let validGeohashes: Set<String>
     private let maxNotesInMemory = 500 // Defensive cap (relay limit is 200)
     private let maxRepliesPerThread = 200
     private let maxTrackedReactionEvents = 2_000
@@ -273,6 +276,10 @@ final class LocationNotesManager: ObservableObject {
         let norm = geohash.lowercased()
         self.geohash = norm
         self.dependencies = dependencies
+        let neighbors = Geohash.neighbors(of: norm)
+        let all = [norm] + neighbors
+        self.allGeohashes = all
+        self.validGeohashes = Set(all)
         if !Geohash.isValidGeohash(norm) {
             SecureLogger.warning("LocationNotesManager: invalid geohash '\(norm)' (expected 1-12 valid base32 chars)", category: .nostr)
         }
@@ -295,6 +302,20 @@ final class LocationNotesManager: ObservableObject {
                     self.refresh()
                 }
             }
+        // `expiryPruneTimer` is armed lazily in `armExpiryPruneTimerIfNeeded()`
+        // only when at least one note/reply carries a NIP-40 `expiresAt` tag.
+    }
+
+    private func hasAnyExpiringNote() -> Bool {
+        if notes.contains(where: { $0.expiresAt != nil }) { return true }
+        for thread in repliesByRootID.values {
+            if thread.contains(where: { $0.expiresAt != nil }) { return true }
+        }
+        return false
+    }
+
+    private func armExpiryPruneTimerIfNeeded() {
+        guard expiryPruneTimer == nil else { return }
         // NIP-40 notes can expire while displayed (a 24h dead drop crossing
         // its boundary); ingest-time filtering alone would keep it visible
         // until the subscription is recreated.
@@ -305,6 +326,12 @@ final class LocationNotesManager: ObservableObject {
         }
         pruneTimer.tolerance = 10.0
         expiryPruneTimer = pruneTimer
+    }
+
+    private func disarmExpiryPruneTimerIfNoExpiringNotes() {
+        guard expiryPruneTimer != nil, !hasAnyExpiringNote() else { return }
+        expiryPruneTimer?.invalidate()
+        expiryPruneTimer = nil
     }
 
     deinit {
@@ -386,6 +413,7 @@ final class LocationNotesManager: ObservableObject {
         if repliesChanged {
             repliesByRootID = updatedReplies
         }
+        disarmExpiryPruneTimerIfNoExpiringNotes()
         pruneReactionState(forEvictedTargetIDs: evictedTargetIDs)
     }
 
@@ -439,12 +467,8 @@ final class LocationNotesManager: ObservableObject {
 
         // Subscribe to center + 8 neighbors (± 1 grid) for kind-1 notes/replies
         // and kind-7 NIP-25 reactions in one REQ to preserve Tor socket budget.
-        let neighbors = Geohash.neighbors(of: geohash)
-        let allGeohashes = [geohash] + neighbors
         let filter = NostrFilter.geohashFeed(allGeohashes, since: nil, limit: 200)
-
-        // Build a set of valid geohashes for tag matching (includes all 9 cells)
-        let validGeohashes = Set(allGeohashes.map { $0.lowercased() })
+        let validGeohashes = self.validGeohashes
 
         dependencies.subscribe(filter, subID, relays, { [weak self] event in
             guard let self, self.subscriptionID == subID else { return }
@@ -468,7 +492,6 @@ final class LocationNotesManager: ObservableObject {
     /// Injects a Schnorr-verified kind-1 or kind-7 event carried over BLE by a
     /// nearby Gateway peer. Never re-broadcasts back to the mesh (loop rule 1).
     func ingestCarriedEvent(_ event: NostrEvent) {
-        let validGeohashes = Set(([geohash] + Geohash.neighbors(of: geohash)).map { $0.lowercased() })
         ingestInboundEvent(event, validGeohashes: validGeohashes, fromGateway: true)
     }
 
@@ -576,6 +599,9 @@ final class LocationNotesManager: ObservableObject {
         } else {
             insertNoteSorted(note)
             enforceMemoryCap()
+        }
+        if note.expiresAt != nil {
+            armExpiryPruneTimerIfNeeded()
         }
         if state != .ready {
             state = .ready
@@ -1064,6 +1090,9 @@ final class LocationNotesManager: ObservableObject {
             insertNoteSorted(echo)
             enforceMemoryCap()
         }
+        if echo.expiresAt != nil {
+            armExpiryPruneTimerIfNeeded()
+        }
         state = .ready
         errorMessage = nil
     }
@@ -1229,7 +1258,7 @@ final class LocationNotesManager: ObservableObject {
         }
         reactionMetaByEventID = reactionMetaByEventID.filter { !evictedTargetIDs.contains($0.value.targetID) }
         ownReactionEventIDs = ownReactionEventIDs.filter { key, _ in
-            guard let sep = key.firstIndex(of: "|") else { return true }
+            guard let sep = key.firstIndex(of: "\u{0}") else { return true }
             return !evictedTargetIDs.contains(String(key[..<sep]))
         }
     }

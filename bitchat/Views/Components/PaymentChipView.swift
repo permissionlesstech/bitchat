@@ -121,6 +121,7 @@ struct PaymentChipView: View {
     private var memoLabel: String? { cashuInfo?.memo }
 
     var body: some View {
+        let alreadyClaimed = isAlreadyInWallet
         Button {
             primaryAction()
         } label: {
@@ -129,7 +130,7 @@ struct PaymentChipView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(primaryLabel)
                         .bitchatFont(size: 12, weight: .semibold)
-                    if let statusLine = claimStatusText ?? claimErrorText ?? (isAlreadyInWallet ? String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet") : nil) {
+                    if let statusLine = claimStatusText ?? claimErrorText ?? (alreadyClaimed ? String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet") : nil) {
                         Text(verbatim: statusLine)
                             .bitchatFont(size: 10, weight: .medium)
                             .foregroundColor(claimErrorText != nil ? .orange : palette.accent)
@@ -144,11 +145,11 @@ struct PaymentChipView: View {
                 if isClaiming {
                     ProgressView()
                         .controlSize(.mini)
-                } else if paymentType.cashuToken != nil && !isAlreadyInWallet {
+                } else if paymentType.cashuToken != nil && !alreadyClaimed {
                     Text(String(localized: "cashu.chip.claim_action", defaultValue: "Claim", comment: "Short button label on a Cashu chip to claim into the built-in pocket wallet"))
                         .bitchatFont(size: 11, weight: .semibold)
                         .foregroundColor(palette.accent)
-                } else if isAlreadyInWallet {
+                } else if alreadyClaimed {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 12))
                         .foregroundColor(palette.accent)

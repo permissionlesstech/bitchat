@@ -2772,24 +2772,10 @@ extension BLEService {
             guard !self.isPanicSuspended else { return }
             guard let state = self.linkStateStore.state(forPeripheralID: uuid), let ch = state.characteristic else { return }
 
-            let itemsToSend = self.pendingPeripheralWrites.takeAll(for: uuid)
-            guard !itemsToSend.isEmpty else { return }
-
-            // Send as many as possible
-            var sent = 0
-            for item in itemsToSend {
-                if peripheral.canSendWriteWithoutResponse {
-                    peripheral.writeValue(item.data, for: ch, type: .withoutResponse)
-                    sent += 1
-                } else {
-                    break
-                }
-            }
-
-            // Re-enqueue any items that couldn't be sent (maintaining order)
-            let unsent = Array(itemsToSend.dropFirst(sent))
-            if !unsent.isEmpty {
-                self.pendingPeripheralWrites.prepend(unsent, for: uuid)
+            self.pendingPeripheralWrites.drain(for: uuid) { item in
+                guard peripheral.canSendWriteWithoutResponse else { return false }
+                peripheral.writeValue(item.data, for: ch, type: .withoutResponse)
+                return true
             }
         }
     }

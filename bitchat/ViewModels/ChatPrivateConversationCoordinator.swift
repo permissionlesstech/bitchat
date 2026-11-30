@@ -1126,64 +1126,61 @@ final class ChatPrivateConversationCoordinator {
     // migrates here. handlePrivateMessage joins key-derived aliases around
     // this call: a Noise-key ID's short ID before, a stable-key chat after.
     func migratePrivateChatsIfNeeded(for peerID: PeerID) {
-        let currentFingerprint = context.getFingerprint(for: peerID)
+        guard context.privateMessages(for: peerID).isEmpty,
+              let currentFp = context.getFingerprint(for: peerID) else {
+            return
+        }
 
-        if context.privateMessages(for: peerID).isEmpty {
-            // Chats migrated wholesale go through the store's
-            // `migrateConversation` intent; partially-migrated chats keep
-            // their non-recent tail, so the recent messages are copied in
-            // via ordered append (dedup by ID) instead.
-            var partiallyMigratedMessages: [BitchatMessage] = []
-            var oldPeerIDsToRemove: [PeerID] = []
-            var didMigrate = false
-            let cutoffTime = Date().addingTimeInterval(-TransportConfig.uiMigrationCutoffSeconds)
+        // Chats migrated wholesale go through the store's
+        // `migrateConversation` intent; partially-migrated chats keep
+        // their non-recent tail, so the recent messages are copied in
+        // via ordered append (dedup by ID) instead.
+        var partiallyMigratedMessages: [BitchatMessage] = []
+        var oldPeerIDsToRemove: [PeerID] = []
+        let cutoffTime = Date().addingTimeInterval(-TransportConfig.uiMigrationCutoffSeconds)
 
-            for (oldPeerID, messages) in context.privateChats where oldPeerID != peerID {
-                let oldFingerprint = context.storedFingerprint(for: oldPeerID)
-                let recentMessages = messages.filter { $0.timestamp > cutoffTime }
-                guard !recentMessages.isEmpty else { continue }
+        for (oldPeerID, messages) in context.privateChats where oldPeerID != peerID {
+            // Check fingerprint match BEFORE scanning/filtering the chat's messages.
+            guard let oldFp = context.storedFingerprint(for: oldPeerID),
+                  currentFp == oldFp,
+                  !messages.isEmpty else {
+                continue
+            }
+            let recentMessages = messages.filter { $0.timestamp > cutoffTime }
+            guard !recentMessages.isEmpty else { continue }
 
-                if let currentFp = currentFingerprint,
-                   let oldFp = oldFingerprint,
-                   currentFp == oldFp {
-                    didMigrate = true
-                    if recentMessages.count == messages.count {
-                        oldPeerIDsToRemove.append(oldPeerID)
-                    } else {
-                        context.reconcileDisappearingTimer(from: oldPeerID, to: peerID)
-                        partiallyMigratedMessages.append(contentsOf: recentMessages)
-                        SecureLogger.info(
-                            "📦 Partially migrating \(recentMessages.count) of \(messages.count) messages from \(oldPeerID)",
-                            category: .session
-                        )
-                    }
-
-                    SecureLogger.info(
-                        "📦 Migrating \(recentMessages.count) recent messages from old peer ID \(oldPeerID) to \(peerID) (fingerprint match)",
-                        category: .session
-                    )
-                }
+            if recentMessages.count == messages.count {
+                oldPeerIDsToRemove.append(oldPeerID)
+            } else {
+                context.reconcileDisappearingTimer(from: oldPeerID, to: peerID)
+                partiallyMigratedMessages.append(contentsOf: recentMessages)
+                SecureLogger.info(
+                    "📦 Partially migrating \(recentMessages.count) of \(messages.count) messages from \(oldPeerID)",
+                    category: .session
+                )
             }
 
-            if !oldPeerIDsToRemove.isEmpty {
-                for oldID in oldPeerIDsToRemove {
-                    // The old behavior dropped the unread flag of removed
-                    // chats instead of transferring it; clear it before the
-                    // migration so the store doesn't carry it over.
-                    context.markPrivateChatRead(oldID)
-                    context.migratePrivateChat(from: oldID, to: peerID)
-                    context.clearStoredFingerprint(for: oldID)
-                }
+            SecureLogger.info(
+                "📦 Migrating \(recentMessages.count) recent messages from old peer ID \(oldPeerID) to \(peerID) (fingerprint match)",
+                category: .session
+            )
+        }
 
-                context.handOffSelectedPrivateChat(from: oldPeerIDsToRemove, to: peerID)
+        if !oldPeerIDsToRemove.isEmpty {
+            for oldID in oldPeerIDsToRemove {
+                // The old behavior dropped the unread flag of removed
+                // chats instead of transferring it; clear it before the
+                // migration so the store doesn't carry it over.
+                context.markPrivateChatRead(oldID)
+                context.migratePrivateChat(from: oldID, to: peerID)
+                context.clearStoredFingerprint(for: oldID)
             }
 
-            for message in partiallyMigratedMessages {
-                context.appendPrivateMessage(message, to: peerID)
-            }
+            context.handOffSelectedPrivateChat(from: oldPeerIDsToRemove, to: peerID)
+        }
 
-            if didMigrate {
-            }
+        for message in partiallyMigratedMessages {
+            context.appendPrivateMessage(message, to: peerID)
         }
     }
 

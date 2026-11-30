@@ -65,11 +65,9 @@ struct BitchatFilePacket {
         }
 
         // CONTENT uses a 4-byte BE length per v2 canonical file TLV spec.
-        var encoded = writer.data
-        encoded.append(TLVType.content.rawValue)
-        encoded.appendBigEndian(UInt32(content.count))
-        encoded.append(content)
-        return encoded
+        // Appending through `writer` keeps `writer.data` uniquely referenced (no 1 MB COW copy).
+        writer.appendFourByteLength(TLVType.content.rawValue, content)
+        return writer.data
     }
 
     /// Decodes TLV payloads, tolerating legacy encodings (FILE_SIZE len=8, CONTENT len=2) when possible.
@@ -145,7 +143,11 @@ struct BitchatFilePacket {
                 if proposedSize > FileTransferLimits.maxPayloadBytes {
                     return nil
                 }
-                content.append(contentsOf: value)
+                if content.isEmpty {
+                    content = Data(value)
+                } else {
+                    content.append(contentsOf: value)
+                }
             case nil:
                 continue
             }

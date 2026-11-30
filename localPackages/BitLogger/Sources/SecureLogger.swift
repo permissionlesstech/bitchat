@@ -374,43 +374,37 @@ public extension SecureLogger {
 
     // Each wrapper checks the level BEFORE evaluating the autoclosure so
     // filtered messages never pay for string interpolation — this matters on
-    // hot paths that log per packet/event. Everything compiles out of Release.
+    // hot paths that log per packet/event. In Release builds (`#if !DEBUG`),
+    // `@inlinable @inline(__always)` compiles the empty stub away across module
+    // boundaries so callers never allocate autoclosure capture contexts.
+    #if DEBUG
     static func debug(_ message: @autoclosure () -> String, category: OSLog = .noise,
                       file: String = #file, line: Int = #line, function: String = #function) {
-        #if DEBUG
         guard shouldLog(.debug) else { return }
         log(message(), category: category, level: .debug, file: file, line: line, function: function)
-        #endif
     }
 
     static func info(_ message: @autoclosure () -> String, category: OSLog = .noise,
                      file: String = #file, line: Int = #line, function: String = #function) {
-        #if DEBUG
         guard shouldLog(.info) else { return }
         log(message(), category: category, level: .info, file: file, line: line, function: function)
-        #endif
     }
 
     static func warning(_ message: @autoclosure () -> String, category: OSLog = .noise,
                         file: String = #file, line: Int = #line, function: String = #function) {
-        #if DEBUG
         guard shouldLog(.warning) else { return }
         log(message(), category: category, level: .warning, file: file, line: line, function: function)
-        #endif
     }
 
     static func error(_ message: @autoclosure () -> String, category: OSLog = .noise,
                       file: String = #file, line: Int = #line, function: String = #function) {
-        #if DEBUG
         guard shouldLog(.error) else { return }
         log(message(), category: category, level: .error, file: file, line: line, function: function)
-        #endif
     }
 
     /// Log errors with context
     static func error(_ error: Error, context: @autoclosure () -> String, category: OSLog = .noise,
                       file: String = #file, line: Int = #line, function: String = #function) {
-        #if DEBUG
         guard shouldLog(.error) else { return }
         let sanitizedContext = context().sanitized()
         let errorDesc = error.localizedDescription.sanitized()
@@ -422,8 +416,28 @@ public extension SecureLogger {
             line: line,
             function: function
         )
-        #endif
     }
+    #else
+    @inlinable @inline(__always)
+    static func debug(_ message: @autoclosure () -> String, category: OSLog = .noise,
+                      file: String = #file, line: Int = #line, function: String = #function) {}
+
+    @inlinable @inline(__always)
+    static func info(_ message: @autoclosure () -> String, category: OSLog = .noise,
+                     file: String = #file, line: Int = #line, function: String = #function) {}
+
+    @inlinable @inline(__always)
+    static func warning(_ message: @autoclosure () -> String, category: OSLog = .noise,
+                        file: String = #file, line: Int = #line, function: String = #function) {}
+
+    @inlinable @inline(__always)
+    static func error(_ message: @autoclosure () -> String, category: OSLog = .noise,
+                      file: String = #file, line: Int = #line, function: String = #function) {}
+
+    @inlinable @inline(__always)
+    static func error(_ error: Error, context: @autoclosure () -> String, category: OSLog = .noise,
+                      file: String = #file, line: Int = #line, function: String = #function) {}
+    #endif
 }
 
 // MARK: Security Event Logging
