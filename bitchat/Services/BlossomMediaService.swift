@@ -125,6 +125,7 @@ final class BlossomMediaService {
 
     private let cache = VerifiedImageCache()
     private var panicGeneration: UInt64 = 0
+    private var cacheInvalidationGenerationByHash: [String: UInt64] = [:]
     private let defaults: UserDefaults
     private let dependencies: BlossomMediaDependencies
 
@@ -367,6 +368,7 @@ final class BlossomMediaService {
     /// Blossom server preference.
     func resetForPanic() {
         panicGeneration &+= 1
+        cacheInvalidationGenerationByHash.removeAll()
         cache.reset()
         defaults.removeObject(forKey: Self.serverURLKey)
         Self.clearEncryptedRemoteMediaCache()
@@ -421,6 +423,21 @@ final class BlossomMediaService {
     nonisolated static func clearEncryptedRemoteMediaCache() {
         guard let dir = try? encryptedMediaCacheDirectory(create: false) else { return }
         try? FileManager.default.removeItem(at: dir)
+    }
+
+    /// Invalidates any in-flight download for `descriptor`'s plaintext hash
+    /// (so a pending `/clear` or message deletion cannot write stale plaintext
+    /// after removal) and deletes any file already cached on disk.
+    func invalidateEncryptedMediaCache(for descriptor: EncryptedRemoteMediaDescriptor) {
+        let hashKey = descriptor.p.lowercased()
+        cacheInvalidationGenerationByHash[hashKey, default: 0] &+= 1
+        Self.removeCachedDecryptedFile(for: descriptor)
+    }
+
+    private func isDownloadValid(panicGen: UInt64, hashKey: String, hashGen: UInt64) -> Bool {
+        !Task.isCancelled
+            && panicGeneration == panicGen
+            && (cacheInvalidationGenerationByHash[hashKey] ?? 0) == hashGen
     }
 
     /// Removes the decrypted local cache file for a single encrypted remote
@@ -519,6 +536,8 @@ final class BlossomMediaService {
         _ descriptor: EncryptedRemoteMediaDescriptor
     ) async throws -> URL {
         let generation = panicGeneration
+        let hashKey = descriptor.p.lowercased()
+        let hashGeneration = cacheInvalidationGenerationByHash[hashKey] ?? 0
         if let cached = Self.cachedDecryptedFileURL(for: descriptor) {
             return cached
         }
@@ -528,7 +547,7 @@ final class BlossomMediaService {
         guard await dependencies.awaitTorReady() else {
             throw BlossomMediaError.torNotReady
         }
-        guard panicGeneration == generation else {
+        guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
             throw CancellationError()
         }
         guard let url = NostrProtocol.validatedRemoteHTTPSURL(descriptor.u) else {
@@ -540,7 +559,7 @@ final class BlossomMediaService {
         request.timeoutInterval = 45
 
         let (ciphertext, statusCode) = try await dependencies.performRequest(request, Self.maxDownloadBytes)
-        guard panicGeneration == generation else {
+        guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
             throw CancellationError()
         }
         guard (200...299).contains(statusCode) else {
@@ -550,7 +569,7 @@ final class BlossomMediaService {
         let plaintext = try await Task.detached(priority: .userInitiated) {
             try EncryptedRemoteMedia.open(ciphertext: ciphertext, descriptor: descriptor)
         }.value
-        guard panicGeneration == generation else {
+        guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
             throw CancellationError()
         }
 
@@ -562,7 +581,7 @@ final class BlossomMediaService {
                 }
                 return ImageContainerValidator.validateDimensions(of: source) == nil
             }.value
-            guard panicGeneration == generation else {
+            guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
                 throw CancellationError()
             }
             guard validImage else {

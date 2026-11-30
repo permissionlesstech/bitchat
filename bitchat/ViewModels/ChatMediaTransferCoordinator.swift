@@ -785,7 +785,7 @@ final class ChatMediaTransferCoordinator {
         searchAllCategories: Bool
     ) {
         if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content) {
-            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+            BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
             return
         }
         let categories: [MimeType.Category] = [.audio, .image, .file]

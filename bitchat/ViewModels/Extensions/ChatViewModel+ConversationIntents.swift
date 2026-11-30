@@ -381,7 +381,7 @@ extension ChatViewModel {
         }
 
         for descriptor in descriptors where !survivingHashes.contains(descriptor.p.lowercased()) {
-            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+            BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
         }
     }
 
