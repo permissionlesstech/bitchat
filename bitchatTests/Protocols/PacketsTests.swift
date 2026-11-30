@@ -187,6 +187,43 @@ struct PacketsTests {
         #expect(PrivateMessagePacket.decode(from: truncated) == nil)
     }
 
+    // A lone byte after the last TLV is shorter than a TLV header. The
+    // announce and private-message decoders stop there; the versioned
+    // peer-state decoder rejects the packet.
+
+    @Test
+    func announcementPacketIgnoresATrailingByte() throws {
+        let encoded = try #require(
+            AnnouncementPacket(
+                nickname: "alice",
+                noisePublicKey: Data(repeating: 0x11, count: 32),
+                signingPublicKey: Data(repeating: 0x22, count: 32),
+                directNeighbors: nil
+            ).encode()
+        )
+        let decoded = try #require(AnnouncementPacket.decode(from: encoded + Data([0x7F])))
+        #expect(decoded.nickname == "alice")
+    }
+
+    @Test
+    func privateMessagePacketIgnoresATrailingByte() throws {
+        let encoded = try #require(PrivateMessagePacket(messageID: "m-1", content: "hi").encode())
+        let decoded = try #require(PrivateMessagePacket.decode(from: encoded + Data([0x7F])))
+        #expect(decoded.messageID == "m-1")
+        #expect(decoded.content == "hi")
+    }
+
+    @Test
+    func authenticatedPeerStateRejectsATrailingByte() throws {
+        let packet = AuthenticatedPeerStatePacket(
+            capabilities: [.privateMedia],
+            signingPublicKey: Data(repeating: 0xA5, count: 32)
+        )
+        let encoded = try #require(packet.encode())
+        #expect(AuthenticatedPeerStatePacket.decode(from: encoded) == packet)
+        #expect(AuthenticatedPeerStatePacket.decode(from: encoded + Data([0x7F])) == nil)
+    }
+
     private func makeTLV(type: UInt8, value: Data) -> Data {
         var data = Data([type, UInt8(value.count)])
         data.append(value)

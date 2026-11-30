@@ -8,41 +8,21 @@
 
 import SwiftUI
 
-/// Shared section header for the people sheet: a small glyph + label pair,
-/// identical shape for every section (#mesh, across the bridge, …).
-struct PeopleSectionHeader: View {
-    @ThemedPalette private var palette
-    let icon: String
-    let iconColor: Color
-    let title: String
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.bitchatSystem(size: 10))
-                .foregroundColor(iconColor)
-            Text(verbatim: title)
-                .bitchatFont(size: 11, weight: .semibold)
-                .foregroundColor(palette.secondary)
-        }
-        .padding(.horizontal)
-        .padding(.top, 12)
-        .padding(.bottom, 4)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isHeader)
-    }
-}
-
 /// The people-sheet section for participants visible across the mesh bridge:
 /// same place, beyond radio range. Display-only in v1 — bridged identities
 /// are per-cell rendezvous keys with no DM route yet.
 struct BridgePeopleList: View {
     @ObservedObject private var bridgeService = BridgeService.shared
     @ThemedPalette private var palette
+    var searchQuery: String = ""
 
     private enum Strings {
         static let sectionTitle = String(localized: "bridge_people.section_title", defaultValue: "across the bridge", comment: "Section header in the people sheet for participants reachable via the mesh bridge")
         static let rowHint = String(localized: "bridge_people.accessibility.row_hint", defaultValue: "In your area, connected through the bridge", comment: "Accessibility hint for a person listed in the bridge section of the people sheet")
+    }
+
+    private var trimmedQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
@@ -50,25 +30,70 @@ struct BridgePeopleList: View {
         // (a serving neighbor's carriers) even while this device's own
         // bridge is off — whoever is visible in the timeline belongs in the
         // sheet.
-        if !bridgeService.bridgedParticipants.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
+        let participants = trimmedQuery.isEmpty
+            ? bridgeService.bridgedParticipants
+            : bridgeService.bridgedParticipants.filter {
+                $0.displayName.localizedCaseInsensitiveContains(trimmedQuery)
+            }
+
+        if !participants.isEmpty {
+            let lastID = participants.last?.id
+            VStack(alignment: .leading, spacing: 8) {
                 PeopleSectionHeader(
                     icon: "network",
                     iconColor: Color.cyan.opacity(0.9),
-                    title: Strings.sectionTitle
+                    title: Strings.sectionTitle,
+                    count: participants.count
                 )
 
-                ForEach(bridgeService.bridgedParticipants) { person in
-                    HStack(spacing: 4) {
-                        Text(person.displayName)
-                            .bitchatFont(size: 14)
-                            .foregroundColor(palette.primary)
-                        Spacer()
+                ThemedCard(padding: 0, spacing: 0) {
+                    ForEach(participants) { person in
+                        let (base, suffix) = person.displayName.splitSuffix()
+                        HStack(spacing: PeopleRowMetrics.rowSpacing) {
+                            PeopleRowAvatar(
+                                label: base.isEmpty ? person.displayName : base,
+                                tint: Color.cyan,
+                                presence: .ring(Color.cyan)
+                            )
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 0) {
+                                    Text(base)
+                                        .bitchatFont(size: 15, weight: .semibold)
+                                        .foregroundColor(palette.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    if !suffix.isEmpty {
+                                        Text(suffix)
+                                            .bitchatFont(size: 13)
+                                            .foregroundColor(palette.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+
+                                HStack(spacing: 4) {
+                                    Image(systemName: "network")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(Color.cyan.opacity(0.9))
+                                    Text(verbatim: Strings.sectionTitle)
+                                        .bitchatFont(size: 12)
+                                        .foregroundColor(palette.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.horizontal, PeopleRowMetrics.rowHorizontalPadding)
+                        .padding(.vertical, PeopleRowMetrics.rowVerticalPadding)
+                        .frame(minHeight: PeopleRowMetrics.minRowHeight)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityHint(Strings.rowHint)
+
+                        if person.id != lastID {
+                            PeopleRowDivider()
+                        }
                     }
-                    .padding(.horizontal)
-                    .padding(.vertical, 4)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityHint(Strings.rowHint)
                 }
             }
         }

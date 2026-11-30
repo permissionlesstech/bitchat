@@ -28,6 +28,10 @@ extension ChatViewModel {
         isPanicResetting = true
         defer { isPanicResetting = false }
 
+        // Pre-sign push gateway revocation BEFORE tearing down networking or
+        // erasing Keychain credentials, without blocking local wipe on network.
+        let pushRevocation = PushWakeupService.shared.preparePanicRevocation()
+
         // Stop internet and location-presence work before clearing identity or
         // state. These services cancel their subscriptions and delayed tasks,
         // so old callbacks cannot reconnect during the transaction.
@@ -68,6 +72,7 @@ extension ChatViewModel {
         // the legacy mirror empty with it)
         conversations.clearAll()
         clearPendingGeohashSystemMessages()
+        NostrProtocol.clearCachedSharedKeys()
         InboxPinnedChats.clear()
         InboxMutedChats.clear()
 
@@ -156,6 +161,13 @@ extension ChatViewModel {
         WaveformCache.shared.resetForPanic()
         ImageDownsampler.resetForPanic()
         CashuTokenDecoder.resetForPanic()
+        CashuWalletStore.shared.wipe()
+        NostrPeerInteropStore.shared.resetForPanic()
+        CrewRadarStore.shared.wipe()
+        LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
+        DeviceLinkingService.shared.resetForPanic()
+        PushWakeupService.shared.resetForPanic(revocation: pushRevocation)
+        PublicChatModel.clearPersistedLastViewedMeshTimestamp()
         Color.clearPeerColorCache()
 
         // Drop private group outbox, keys, and rosters (keychain + disk)
@@ -281,6 +293,9 @@ extension ChatViewModel {
         }
         #endif
 
+        // Clear in-memory debug log ring buffer so pre-panic entries do not survive wipe.
+        SecureLogger.clearBuffer()
+
         guard panicCompleted else { return false }
 
         if let panicTransport = meshService as? PanicResettingTransport {
@@ -317,25 +332,12 @@ extension ChatViewModel {
     }
 
     /// BCH-01-013: Clear iOS app switcher snapshots during panic mode
-    /// iOS stores preview screenshots in Library/Caches/Snapshots/<bundle_id>/
-    /// These could reveal sensitive information visible in the app at the time
+    /// iOS stores preview screenshots in Library/SplashBoard/Snapshots/
+    /// (and historically Library/Caches/Snapshots/<bundle_id>/).
+    /// These could reveal sensitive information visible in the app at the time.
     #if os(iOS)
     private nonisolated static func clearAppSwitcherSnapshots() {
-        do {
-            let cacheDir = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
-            let snapshotsDir = cacheDir.appendingPathComponent("Snapshots", isDirectory: true)
-
-            // Clear all snapshots (iOS stores them in subdirectories by bundle ID and scene)
-            if FileManager.default.fileExists(atPath: snapshotsDir.path) {
-                let contents = try FileManager.default.contentsOfDirectory(at: snapshotsDir, includingPropertiesForKeys: nil)
-                for item in contents {
-                    try FileManager.default.removeItem(at: item)
-                }
-                SecureLogger.info("🗑️ Cleared app switcher snapshots during panic clear", category: .session)
-            }
-        } catch {
-            SecureLogger.error("Failed to clear app switcher snapshots: \(error)", category: .session)
-        }
+        PrivacyScreen.clearCachedSnapshots()
     }
     #endif
 }

@@ -28,7 +28,8 @@ enum BLENoisePayloadFactory {
     }
 
     static func typedPayload(_ type: NoisePayloadType, payload: Data) -> Data {
-        var typed = Data([type.rawValue])
+        var typed = Data(capacity: 1 + payload.count)
+        typed.append(type.rawValue)
         typed.append(payload)
         return typed
     }

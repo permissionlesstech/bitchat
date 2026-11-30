@@ -138,6 +138,8 @@ private final class MockChatNostrContext: ChatNostrContext {
 
     func hasProcessedNostrEvent(_ eventID: String) -> Bool { processedNostrEventIDs.contains(eventID) }
 
+    var isNostrEventPreloadSettled: Bool { onWaitForNostrEventPreload == nil }
+
     func waitForNostrEventPreload() async {
         await onWaitForNostrEventPreload?()
     }

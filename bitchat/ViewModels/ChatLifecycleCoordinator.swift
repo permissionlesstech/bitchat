@@ -202,7 +202,8 @@ final class ChatLifecycleCoordinator {
             guard context.isAppActive,
                   context.sendReadReceiptsEnabled,
                   context.canSendGeohashReadReceipt,
-                  let recipientHex = context.nostrKeyMapping[peerID] else {
+                  let recipientHex = context.nostrKeyMapping[peerID],
+                  NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true else {
                 return
             }
             let geohash: String? = context.geohashForGeoDM(peerID) ?? {

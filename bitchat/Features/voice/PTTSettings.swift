@@ -14,13 +14,6 @@ import UIKit
 import AppKit
 #endif
 
-/// User preference for live push-to-talk voice. One switch controls both
-/// directions: streaming your holds live, and auto-playing inbound bursts.
-/// Off means voice messages behave exactly like classic voice notes.
-///
-/// Off by default: live mode sends audio to other people before the hold is
-/// released and plays strangers' voices out of the speaker unprompted. Both
-/// are consequences someone must opt into, not discover.
 /// Per-conversation live voice speaker auto-play override.
 enum PTTAutoListenPolicy: String, CaseIterable, Identifiable {
     case automatic
@@ -52,6 +45,15 @@ enum PTTAutoListenPolicy: String, CaseIterable, Identifiable {
     }
 }
 
+/// User preference for live push-to-talk voice. One switch controls both
+/// directions: streaming your holds live, and auto-playing inbound bursts.
+/// Off means voice messages behave exactly like classic voice notes.
+/// Autoplay also needs `shouldAutoPlayInbound`: the session mute, the #mesh
+/// setting, or the chat's auto-listen policy.
+///
+/// Off by default: live mode sends audio to other people before the hold is
+/// released and plays strangers' voices out of the speaker unprompted. Both
+/// are consequences someone must opt into, not discover.
 enum PTTSettings {
     static let liveVoiceEnabledKey = "ptt.liveVoiceEnabled"
     static let toneCuesEnabledKey = "ptt.toneCuesEnabled"

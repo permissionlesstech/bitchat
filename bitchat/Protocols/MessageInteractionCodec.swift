@@ -46,6 +46,34 @@ enum MessageInteractionCodec {
     static let maxSnippetLength = 80
     static let reactionTargetPrefixLength = 8
 
+    private enum PreviewStrings {
+        static let reactedWithSender = String(
+            localized: "message.preview.reacted_with_sender",
+            defaultValue: "%@ reacted %@",
+            comment: "Chat preview when a group member reacted to a message"
+        )
+        static let reacted = String(
+            localized: "message.preview.reacted",
+            defaultValue: "Reacted %@",
+            comment: "Chat preview when someone reacted to a message"
+        )
+        static let voice = String(
+            localized: "chats.nearby_banner.voice_preview",
+            defaultValue: "Voice message",
+            comment: "Preview text for a voice message"
+        )
+        static let photo = String(
+            localized: "chats.nearby_banner.photo_preview",
+            defaultValue: "Photo",
+            comment: "Preview text for a photo message"
+        )
+        static let file = String(
+            localized: "message.preview.file",
+            defaultValue: "File",
+            comment: "Preview text for a file attachment message"
+        )
+    }
+
     // MARK: - Message Previews
 
     /// Formats a raw wire/storage message into clean, single-line human-readable
@@ -69,22 +97,14 @@ enum MessageInteractionCodec {
         if let reaction = parseReaction(from: content) {
             if let cleanSender {
                 return String(
-                    format: String(
-                        localized: "message.preview.reacted_with_sender",
-                        defaultValue: "%@ reacted %@",
-                        comment: "Chat preview when a group member reacted to a message"
-                    ),
+                    format: PreviewStrings.reactedWithSender,
                     locale: .current,
                     cleanSender,
                     reaction.emoji
                 )
             }
             return String(
-                format: String(
-                    localized: "message.preview.reacted",
-                    defaultValue: "Reacted %@",
-                    comment: "Chat preview when someone reacted to a message"
-                ),
+                format: PreviewStrings.reacted,
                 locale: .current,
                 reaction.emoji
             )
@@ -92,30 +112,31 @@ enum MessageInteractionCodec {
 
         let body = parseReply(from: content)?.body ?? content
         let formattedBody: String
-        if body.hasPrefix(MimeType.Category.audio.messagePrefix) {
-            formattedBody = String(
-                localized: "chats.nearby_banner.voice_preview",
-                defaultValue: "Voice message",
-                comment: "Preview text for a voice message"
-            )
+        if let remoteMedia = EncryptedRemoteMedia.parseMarker(from: body) {
+            if remoteMedia.isAudio {
+                formattedBody = PreviewStrings.voice
+            } else if remoteMedia.isImage {
+                formattedBody = PreviewStrings.photo
+            } else {
+                formattedBody = PreviewStrings.file
+            }
+        } else if body.hasPrefix(MimeType.Category.audio.messagePrefix) {
+            formattedBody = PreviewStrings.voice
         } else if body.hasPrefix(MimeType.Category.image.messagePrefix) {
-            formattedBody = String(
-                localized: "chats.nearby_banner.photo_preview",
-                defaultValue: "Photo",
-                comment: "Preview text for a photo message"
-            )
+            formattedBody = PreviewStrings.photo
         } else if body.hasPrefix(MimeType.Category.file.messagePrefix) {
-            formattedBody = String(
-                localized: "message.preview.file",
-                defaultValue: "File",
-                comment: "Preview text for a file attachment message"
-            )
+            formattedBody = PreviewStrings.file
         } else {
-            formattedBody = body
-                .replacingOccurrences(of: "\r\n", with: " ")
-                .replacingOccurrences(of: "\n", with: " ")
-                .replacingOccurrences(of: "\r", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let needsCollapse = body.utf8.contains { $0 == 0x0A || $0 == 0x0D }
+            if needsCollapse {
+                formattedBody = body
+                    .replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .replacingOccurrences(of: "\r", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                formattedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
 
         if let cleanSender {
@@ -257,6 +278,53 @@ enum MessageInteractionCodec {
         String(messageID.prefix(reactionTargetPrefixLength))
     }
 
+    /// Resolves the cross-device reaction target ID for a message.
+    /// Archived mesh echoes carry `echo-`-prefixed local IDs, so derive their
+    /// cross-device `MeshMessageIdentity.stableID` when sender info is present.
+    static func reactionTargetID(for message: BitchatMessage) -> String {
+        if message.id.hasPrefix("echo-"),
+           let senderPeerID = message.senderPeerID,
+           !message.isPrivate {
+            return MeshMessageIdentity.stableID(
+                senderIDHex: senderPeerID.toShort().id,
+                timestampMs: MeshMessageIdentity.millisecondTimestamp(message.timestamp),
+                content: message.content
+            )
+        }
+        return message.id
+    }
+
+    /// Lowercased short-ID lookup keys that can resolve reactions targeting
+    /// `message`, including deterministic `MeshMessageIdentity` aliases for
+    /// public mesh messages and archived echoes.
+    static func targetShortIDKeys(for message: BitchatMessage) -> [String] {
+        var keys: [String] = [shortID(for: message.id).lowercased()]
+        if !message.isPrivate, let senderPeerID = message.senderPeerID {
+            let tsMs = MeshMessageIdentity.millisecondTimestamp(message.timestamp)
+            let shortMeshID = MeshMessageIdentity.stableID(
+                senderIDHex: senderPeerID.toShort().id,
+                timestampMs: tsMs,
+                content: message.content
+            )
+            let shortKey = shortID(for: shortMeshID).lowercased()
+            if !keys.contains(shortKey) {
+                keys.append(shortKey)
+            }
+            if senderPeerID.id != senderPeerID.toShort().id {
+                let fullMeshID = MeshMessageIdentity.stableID(
+                    senderIDHex: senderPeerID.id,
+                    timestampMs: tsMs,
+                    content: message.content
+                )
+                let fullKey = shortID(for: fullMeshID).lowercased()
+                if !keys.contains(fullKey) {
+                    keys.append(fullKey)
+                }
+            }
+        }
+        return keys
+    }
+
     /// Encodes a compact reaction packet payload (`[react:<id8>:<emoji>]`).
     static func encodeReaction(emoji: String, toMessageID messageID: String) -> String {
         let cleanEmoji = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -264,7 +332,46 @@ enum MessageInteractionCodec {
     }
 
     /// Parses `[react:<id8>:<emoji>]` if `content` is a standalone reaction message.
+    /// Fast-path scans UTF-8 bytes without allocating a trimmed `String` for the
+    /// overwhelming majority of ordinary (non-reaction) messages.
     static func parseReaction(from content: String) -> ParsedReaction? {
+        let utf8 = content.utf8
+        guard utf8.count >= 11 else { return nil } // minimum: "[react:a:x]"
+
+        // Skip leading ASCII whitespace without touching Foundation CharacterSet.
+        var start = utf8.startIndex
+        while start < utf8.endIndex {
+            let b = utf8[start]
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                start = utf8.index(after: start)
+            } else {
+                break
+            }
+        }
+        guard start < utf8.endIndex else { return nil }
+
+        // Only allocate via trimmingCharacters if leading non-ASCII whitespace might exist.
+        let firstByte = utf8[start]
+        if firstByte < 0x80 && firstByte != 0x5B { // ASCII and not '['
+            return nil
+        }
+
+        if firstByte == 0x5B {
+            // Fast check for ASCII prefix "[react:" (7 bytes).
+            let prefixBytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                0x5B, 0x72, 0x65, 0x61, 0x63, 0x74, 0x3A
+            )
+            var idx = start
+            let matchPrefix: Bool = {
+                for expected in [prefixBytes.0, prefixBytes.1, prefixBytes.2, prefixBytes.3, prefixBytes.4, prefixBytes.5, prefixBytes.6] {
+                    guard idx < utf8.endIndex, utf8[idx] == expected else { return false }
+                    idx = utf8.index(after: idx)
+                }
+                return true
+            }()
+            guard matchPrefix else { return nil }
+        }
+
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("[react:"), trimmed.hasSuffix("]") else {
             return nil
@@ -293,11 +400,12 @@ enum MessageInteractionCodec {
         in messages: [BitchatMessage]
     ) -> Bool {
         guard let parsed = parseReaction(from: content) else { return false }
+        let targetKey = parsed.targetShortID.lowercased()
         var count = 0
         for message in messages where message.sender != "system" {
             guard matchingActor(message),
                   let candidate = parseReaction(from: message.content),
-                  candidate.targetShortID == parsed.targetShortID,
+                  candidate.targetShortID.lowercased() == targetKey,
                   candidate.emoji == parsed.emoji else {
                 continue
             }
@@ -321,7 +429,9 @@ enum MessageInteractionCodec {
         var targetIDByShortID: [String: String] = [:]
         for message in messages where message.sender != "system" {
             if parseReaction(from: message.content) == nil {
-                targetIDByShortID[shortID(for: message.id)] = message.id
+                for key in targetShortIDKeys(for: message) {
+                    targetIDByShortID[key] = message.id
+                }
             }
         }
 
@@ -333,7 +443,7 @@ enum MessageInteractionCodec {
 
         for message in messages where message.sender != "system" {
             guard let parsed = parseReaction(from: message.content) else { continue }
-            guard let targetMessageID = targetIDByShortID[parsed.targetShortID] else {
+            guard let targetMessageID = targetIDByShortID[parsed.targetShortID.lowercased()] else {
                 // Hide orphan reaction control syntax so timelines stay clean.
                 consumedIDs.insert(message.id)
                 continue
@@ -390,6 +500,35 @@ enum MessageInteractionCodec {
 
     // MARK: - In-Chat Search
 
+    /// Fast-path search matcher equivalent to `formattedPreview(for: content, sender: sender).localizedCaseInsensitiveContains(query)`
+    /// (for non-reaction messages) without allocating a formatted `String` for plain-text lines.
+    static func matchesFormattedPreview(
+        content: String,
+        sender: String? = nil,
+        trimmedQuery query: String
+    ) -> Bool {
+        // Plain single-line message fast path (no reply header, no media marker, no newlines).
+        let firstByte = content.utf8.first
+        let isPlainSingleLine = firstByte != 0x3E /* '>' */
+            && firstByte != 0x5B /* '[' */
+            && !content.utf8.contains { $0 == 0x0A || $0 == 0x0D }
+        if isPlainSingleLine {
+            if content.localizedCaseInsensitiveContains(query) {
+                return true
+            }
+            if let sender, !sender.isEmpty, sender != "system" {
+                if sender.localizedCaseInsensitiveContains(query) {
+                    return true
+                }
+                if query.utf8.contains(UInt8(ascii: ":")) {
+                    return formattedPreview(for: content, sender: sender).localizedCaseInsensitiveContains(query)
+                }
+            }
+            return false
+        }
+        return formattedPreview(for: content, sender: sender).localizedCaseInsensitiveContains(query)
+    }
+
     /// Returns matching message IDs in chronological order (oldest → newest),
     /// excluding system lines and hidden reaction control messages.
     static func matchingMessageIDs(
@@ -403,8 +542,7 @@ enum MessageInteractionCodec {
                   parseReaction(from: message.content) == nil else {
                 return nil
             }
-            let searchableBody = formattedPreview(for: message.content)
-            if searchableBody.localizedCaseInsensitiveContains(trimmed)
+            if matchesFormattedPreview(content: message.content, trimmedQuery: trimmed)
                 || message.sender.localizedCaseInsensitiveContains(trimmed) {
                 return message.id
             }

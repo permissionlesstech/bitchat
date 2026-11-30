@@ -32,14 +32,14 @@ let package = Package(
                 .define("ENABLE_MODULE_EXTRAKEYS"),
                 .define("ENABLE_MODULE_SCHNORRSIG"),
                 .define("ENABLE_MODULE_ECDH"),
-                .unsafeFlags(["-Oz"], .when(configuration: .release))
+                .unsafeFlags(["-O3"], .when(configuration: .release))
             ]
         ),
         .target(
             name: "BitSecp256k1",
             dependencies: ["CLibSecp256k1"],
             swiftSettings: [
-                .unsafeFlags(["-Osize"], .when(configuration: .release))
+                .unsafeFlags(["-O"], .when(configuration: .release))
             ]
         ),
         .testTarget(

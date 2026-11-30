@@ -17,15 +17,21 @@ import Foundation
 struct BoundedCache<Key: Hashable, Value> {
     private struct Entry {
         var value: Value
-        var timestamp: Date?
+        var timestamp: TimeInterval?
         var seq: UInt64
+    }
+
+    private struct OrderItem {
+        let key: Key
+        let seq: UInt64
+        let timestamp: TimeInterval?
     }
 
     private let capacity: Int
     private let ttl: TimeInterval?
 
     private var storage: [Key: Entry] = [:]
-    private var order: [(key: Key, seq: UInt64)] = []
+    private var order: [OrderItem] = []
     private var head: Int = 0
     private var nextSeq: UInt64 = 0
 
@@ -44,16 +50,47 @@ struct BoundedCache<Key: Hashable, Value> {
     }
 
     func value(for key: Key, now: Date? = nil) -> Value? {
+        value(for: key, nowSeconds: now?.timeIntervalSinceReferenceDate)
+    }
+
+    @inline(__always)
+    func value(for key: Key, nowSeconds: TimeInterval?) -> Value? {
         guard let entry = storage[key] else { return nil }
-        if let ttl, let now, let recorded = entry.timestamp,
-           now.timeIntervalSince(recorded) > ttl {
+        if let ttl, let nowSeconds, let recorded = entry.timestamp,
+           nowSeconds - recorded > ttl {
             return nil
         }
         return entry.value
     }
 
     func contains(_ key: Key, now: Date? = nil) -> Bool {
-        value(for: key, now: now) != nil
+        value(for: key, nowSeconds: now?.timeIntervalSinceReferenceDate) != nil
+    }
+
+    /// Single-lookup fused check-and-insert for FIFO deduplicators (`MessageDeduplicator`).
+    /// Returns `true` if `key` was already live in the cache, `false` if freshly inserted.
+    mutating func containsOrInsert(_ key: Key, value: Value, nowSeconds: TimeInterval) -> Bool {
+        if ttl != nil {
+            pruneExpiredFast(nowSeconds: nowSeconds)
+        }
+        if let existing = storage[key] {
+            if let ttl, let recorded = existing.timestamp, nowSeconds - recorded > ttl {
+                // Expired entry not yet at head; replace in place and append new order item.
+                let seq = nextSeq
+                nextSeq &+= 1
+                storage[key] = Entry(value: value, timestamp: nowSeconds, seq: seq)
+                order.append(OrderItem(key: key, seq: seq, timestamp: nowSeconds))
+                evictIfNeeded()
+                return false
+            }
+            return true
+        }
+        let seq = nextSeq
+        nextSeq &+= 1
+        storage[key] = Entry(value: value, timestamp: nowSeconds, seq: seq)
+        order.append(OrderItem(key: key, seq: seq, timestamp: nowSeconds))
+        evictIfNeeded()
+        return false
     }
 
     /// Inserts or updates `key` with `value`.
@@ -69,20 +106,21 @@ struct BoundedCache<Key: Hashable, Value> {
         now: Date? = nil,
         refreshOrder: Bool = true
     ) -> Bool {
-        if let now, ttl != nil {
-            pruneExpired(now: now)
+        let nowSeconds = now?.timeIntervalSinceReferenceDate
+        if let nowSeconds, ttl != nil {
+            pruneExpiredFast(nowSeconds: nowSeconds)
         }
         let wasPresent = storage[key] != nil
         if wasPresent && !refreshOrder {
             storage[key]?.value = value
-            if let now { storage[key]?.timestamp = now }
+            if let nowSeconds { storage[key]?.timestamp = nowSeconds }
             return false
         }
 
         let seq = nextSeq
         nextSeq &+= 1
-        storage[key] = Entry(value: value, timestamp: now, seq: seq)
-        order.append((key: key, seq: seq))
+        storage[key] = Entry(value: value, timestamp: nowSeconds, seq: seq)
+        order.append(OrderItem(key: key, seq: seq, timestamp: nowSeconds))
         evictIfNeeded()
         return !wasPresent
     }
@@ -99,18 +137,35 @@ struct BoundedCache<Key: Hashable, Value> {
     }
 
     mutating func pruneExpired(now: Date) {
-        guard let ttl else { return }
+        pruneExpiredFast(nowSeconds: now.timeIntervalSinceReferenceDate)
+    }
+
+    @inline(__always)
+    mutating func pruneExpiredFast(nowSeconds: TimeInterval) {
+        guard let ttl, head < order.count else { return }
+        // Fast path: 0 dictionary lookups when the oldest item has not expired.
+        if let headTs = order[head].timestamp, nowSeconds - headTs <= ttl {
+            return
+        }
         while head < order.count {
             let item = order[head]
-            guard let entry = storage[item.key], entry.seq == item.seq else {
-                head += 1
+            if let itemTs = item.timestamp, nowSeconds - itemTs <= ttl {
+                // Only stop if this item is still live; otherwise skip stale tombstone.
+                if let entry = storage[item.key], entry.seq == item.seq {
+                    break
+                }
+                head &+= 1
                 continue
             }
-            if let recorded = entry.timestamp, now.timeIntervalSince(recorded) > ttl {
-                storage.removeValue(forKey: item.key)
-                head += 1
+            if let entry = storage[item.key], entry.seq == item.seq {
+                if let recorded = entry.timestamp, nowSeconds - recorded > ttl {
+                    storage.removeValue(forKey: item.key)
+                    head &+= 1
+                } else {
+                    break
+                }
             } else {
-                break
+                head &+= 1
             }
         }
         compactIfNeeded()
@@ -126,12 +181,17 @@ struct BoundedCache<Key: Hashable, Value> {
     private mutating func evictIfNeeded() {
         while storage.count > capacity, head < order.count {
             let item = order[head]
-            head += 1
+            head &+= 1
             if let entry = storage[item.key], entry.seq == item.seq {
                 storage.removeValue(forKey: item.key)
             }
         }
-        compactIfNeeded()
+        if head >= 32 && head &* 2 >= order.count {
+            order.removeFirst(head)
+            head = 0
+        } else if order.count &- head > max(capacity &* 2, 64) {
+            compactIfNeeded()
+        }
     }
 
     /// Exposed for tests verifying that hot-key refreshes keep history bounded.
@@ -145,10 +205,10 @@ struct BoundedCache<Key: Hashable, Value> {
             if let entry = storage[item.key], entry.seq == item.seq {
                 break
             }
-            head += 1
+            head &+= 1
         }
-        let activeSpan = order.count - head
-        let compactionThreshold = max(capacity * 2, 64)
+        let activeSpan = order.count &- head
+        let compactionThreshold = max(capacity &* 2, 64)
         if activeSpan > compactionThreshold {
             order = order[head...].filter { item in
                 guard let entry = storage[item.key] else { return false }
@@ -158,7 +218,7 @@ struct BoundedCache<Key: Hashable, Value> {
             return
         }
         guard head > 0 else { return }
-        if force || (head >= 32 && head * 2 >= order.count) {
+        if force || (head >= 32 && head &* 2 >= order.count) {
             order.removeFirst(head)
             head = 0
         }

@@ -91,6 +91,8 @@ final class HomeFeedManager: ObservableObject {
     private var subscribedFollows: [String] = []
     private var expiryPruneTimer: Timer?
     private var isActive = false
+    private var rebuildScheduled = false
+    private var requestedProfilePubkeys = Set<String>()
 
     init(dependencies: HomeFeedDependencies = .live) {
         self.dependencies = dependencies
@@ -151,11 +153,13 @@ final class HomeFeedManager: ObservableObject {
 
     func deactivate() {
         isActive = false
+        rebuildScheduled = false
         stopExpiryPruneTimer()
         releaseAllPlaceManagers()
         closeFollowingSubscription()
         subscribedBookmarks = []
         subscribedFollows = []
+        requestedProfilePubkeys.removeAll(keepingCapacity: false)
     }
 
     func refresh() {
@@ -313,6 +317,7 @@ final class HomeFeedManager: ObservableObject {
     func resetForPanic() {
         isSending = false
         isActive = false
+        rebuildScheduled = false
         stopExpiryPruneTimer()
         releaseAllPlaceManagers()
         closeFollowingSubscription()
@@ -321,6 +326,7 @@ final class HomeFeedManager: ObservableObject {
         followingNoteIDs.removeAll(keepingCapacity: false)
         subscribedBookmarks = []
         subscribedFollows = []
+        requestedProfilePubkeys.removeAll(keepingCapacity: false)
         items.removeAll(keepingCapacity: false)
         isLoadingFollowing = false
         errorMessage = nil
@@ -345,7 +351,7 @@ final class HomeFeedManager: ObservableObject {
             )
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.rebuildItems()
+                self?.scheduleRebuildItems()
             }
         }
     }
@@ -460,7 +466,23 @@ final class HomeFeedManager: ObservableObject {
                 followingNotes = Array(followingNotes.prefix(Self.maxFollowingNotesInMemory))
             }
         }
-        rebuildItems()
+        scheduleRebuildItems()
+    }
+
+    private func scheduleRebuildItems() {
+        if TestEnvironment.isRunningTests {
+            rebuildItems()
+            return
+        }
+        guard !rebuildScheduled else { return }
+        rebuildScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.rebuildScheduled else { return }
+                self.rebuildScheduled = false
+                self.rebuildItems()
+            }
+        }
     }
 
     /// Drops NIP-40 expired entries from the Following cache and triggers a
@@ -580,14 +602,35 @@ final class HomeFeedManager: ObservableObject {
             }
         }
 
-        if !authorPubkeys.isEmpty {
-            dependencies.ensureProfiles(Array(authorPubkeys))
+        var newAuthorPubkeys: [String] = []
+        for pubkey in authorPubkeys where !requestedProfilePubkeys.contains(pubkey) {
+            newAuthorPubkeys.append(pubkey)
+        }
+        if !newAuthorPubkeys.isEmpty {
+            // Chunk to match NostrProfileStore's 64-key REQ cap so rebuilds with
+            // >64 newly discovered authors never silently drop the tail.
+            let batchSize = 64
+            var start = 0
+            while start < newAuthorPubkeys.count {
+                let end = min(start + batchSize, newAuthorPubkeys.count)
+                let batch = Array(newAuthorPubkeys[start..<end])
+                requestedProfilePubkeys.formUnion(batch)
+                dependencies.ensureProfiles(batch)
+                start = end
+            }
         }
 
-        items = mergedByID.values.sorted { lhs, rhs in
+        let sorted = mergedByID.values.sorted { lhs, rhs in
             if lhs.note.isUrgent != rhs.note.isUrgent { return lhs.note.isUrgent }
             if lhs.note.createdAt != rhs.note.createdAt { return lhs.note.createdAt > rhs.note.createdAt }
             return lhs.id < rhs.id
+        }
+        if items != sorted {
+            items = sorted
+        } else {
+            // Replies or reactions on existing items may have changed; notify
+            // observers without re-allocating/diffing an identical list.
+            objectWillChange.send()
         }
     }
 }

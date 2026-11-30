@@ -100,7 +100,7 @@ New `VoiceBurstAssembler` (keyed by sender + burstID) feeding a `PTTBurstPlayer`
 
 Auto-playing strangers' audio is the fastest way to make this feature hated. Rules:
 
-1. **Live autoplay** only when *all* hold: app foregrounded, the burst's conversation is the one currently on screen, and the **"live voice messages"** toggle is on (app-level, in the app-info sheet, default on; per-conversation overrides are a v2 refinement). The same toggle gates live *sending* — off means voice behaves exactly like classic notes in both directions.
+1. **Live autoplay** only when *all* hold: app foregrounded, the burst's conversation is the one currently on screen, the **"Live Voice Messages"** toggle is on (Settings tab, default off), the session speaker mute is off, and the conversation allows it. In DMs and groups the per-chat auto-listen policy decides: **Automatic** (plays unless the chat is muted), **Always Auto-Play**, or **Tap to Play Only**. In public `#mesh` the separate **"Auto-play in Nearby (#mesh)"** toggle decides (Settings tab, default off, always off in Stealth Mode). The "Live Voice Messages" toggle also gates live *sending* — off means voice behaves exactly like classic notes in both directions.
 2. Otherwise the burst appears as a **live bubble**: pulsing waveform + `LIVE` badge + sender name; tapping it joins playback at the live edge. When the burst ends it becomes a normal voice-note bubble.
 3. **One voice at a time:** route through `VoiceNotePlaybackCoordinator`. If two people talk simultaneously, the first burst holds the floor; the second shows as a tappable live bubble. No mixing in v1.
 4. Notifications: a live burst in a non-focused DM fires the normal message notification once (at START), not per-frame.

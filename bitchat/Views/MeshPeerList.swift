@@ -9,13 +9,14 @@ struct MeshPeerList: View {
     /// Optional so existing call sites (and previews/tests) keep compiling;
     /// when absent the block/unblock context-menu entry is hidden.
     var onToggleBlock: ((MeshPeerRow) -> Void)? = nil
+    var searchQuery: String = ""
     @Environment(\.colorScheme) var colorScheme
 
     @State private var orderedIDs: [String] = []
 
     private enum Strings {
         static let noneNearby = String(localized: "geohash_people.none_nearby")
-        static let blockedTooltip = String(localized: "geohash_people.tooltip.blocked", comment: "Tooltip shown next to a blocked peer indicator")
+        static let emptyHint = String(localized: "content.empty.no_peers_nearby")
         static let newMessagesTooltip = String(localized: "mesh_peers.tooltip.new_messages", comment: "Tooltip for the unread messages indicator")
         static let connected = String(localized: "content.accessibility.connected_mesh", comment: "Accessibility label for mesh-connected peer indicator")
         static let reachable = String(localized: "content.accessibility.reachable_mesh", comment: "Accessibility label for mesh-reachable peer indicator")
@@ -30,187 +31,299 @@ struct MeshPeerList: View {
         static let directMessage = String(localized: "content.actions.direct_message", comment: "Action that opens a private chat with the person")
         static let block = String(localized: "geohash_people.action.block", comment: "Context menu action to block a person")
         static let unblock = String(localized: "geohash_people.action.unblock", comment: "Context menu action to unblock a person")
+        static let you = String(localized: "geohash_people.state.you", comment: "State label marking your own row in the people list")
+        static let transportBluetooth = String(localized: "groups.transport.mesh", defaultValue: "Bluetooth", comment: "Short transport label for direct Bluetooth mesh connection")
+        static let transportRelayed = String(localized: "inbox.status.mesh_relayed", defaultValue: "Reachable on mesh", comment: "Short transport label for multi-hop relayed mesh connection")
+        static let transportNostr = String(localized: "groups.transport.nostr", defaultValue: "Nostr", comment: "Short transport label for Nostr reachability")
+        static let verifiedShort = String(localized: "encryption.status.verified", comment: "Short trust label for a verified mesh peer")
+        static let encryptedShort = String(localized: "encryption.status.secured", comment: "Short encryption label for an encrypted mesh peer")
+        static let securingShort = String(localized: "encryption.status.establishing", comment: "Short encryption label while a Noise handshake is in progress")
+    }
+
+    private var trimmedQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
         let currentIDs = peerListModel.meshRows.map(\.id)
         let rowByID = Dictionary(peerListModel.meshRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let peers: [MeshPeerRow] = PeopleListOrdering.stableOrder(previous: orderedIDs, current: currentIDs)
+        let orderedPeers: [MeshPeerRow] = PeopleListOrdering.stableOrder(previous: orderedIDs, current: currentIDs)
             .compactMap { rowByID[$0] }
+        let peers: [MeshPeerRow] = trimmedQuery.isEmpty
+            ? orderedPeers
+            : orderedPeers.filter { $0.displayName.localizedCaseInsensitiveContains(trimmedQuery) }
 
-        if peerListModel.meshRows.isEmpty {
-            // Match the section's row rhythm (same size, indent, and vertical
-            // padding as a peer row) so the empty state reads as the list's
-            // only line, not a floating caption.
-            Text(Strings.noneNearby)
-                .bitchatFont(size: 14)
-                .foregroundColor(palette.secondary)
-                .padding(.horizontal)
-                .padding(.vertical, 4)
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(peers) { peer in
-                    let isMe = peer.isMe
-                    HStack(spacing: 4) {
-                        let assigned = peerListModel.colorForMeshPeer(id: peer.peerID, isDark: colorScheme == .dark)
-                        let baseColor = isMe ? Color.orange : assigned
-                        // Mesh rows keep their leading glyph: unlike the
-                        // homogeneous bridge/groups sections, it encodes HOW
-                        // the peer is reachable (radio, relayed, nostr-only).
-                        if isMe {
-                            Image(systemName: "person.fill")
-                                .font(.bitchatSystem(size: 10))
-                                .foregroundColor(baseColor)
-                        } else if peer.isConnected {
-                            // Mesh-connected peer: radio icon
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                                .font(.bitchatSystem(size: 10))
-                                .foregroundColor(baseColor)
-                                .help(Strings.connected)
-                        } else if peer.isReachable {
-                            // Mesh-reachable (relayed): point.3 icon
-                            Image(systemName: "point.3.filled.connected.trianglepath.dotted")
-                                .font(.bitchatSystem(size: 10))
-                                .foregroundColor(baseColor)
-                                .help(Strings.reachable)
-                        } else if peer.isNostrAvailable {
-                            // Mutual favorite reachable via Nostr: globe icon (purple)
-                            Image(systemName: "globe")
-                                .font(.bitchatSystem(size: 10))
-                                .foregroundColor(.purple)
-                                .help(Strings.nostr)
-                        } else {
-                            // Offline: slashed variant of the connected glyph
-                            // (dimmed) — clearer than a generic person icon.
-                            Image(systemName: "antenna.radiowaves.left.and.right.slash")
-                                .font(.bitchatSystem(size: 10))
-                                .foregroundColor(palette.secondary)
-                                .help(Strings.offline)
-                        }
-
-                        let (base, suffix) = peer.displayName.splitSuffix()
-                        HStack(spacing: 0) {
-                            Text(base)
-                                .bitchatFont(size: 14)
-                                .foregroundColor(baseColor)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            if !suffix.isEmpty {
-                                let suffixColor = isMe ? Color.orange.opacity(0.6) : baseColor.opacity(0.6)
-                                Text(suffix)
-                                    .bitchatFont(size: 14)
-                                    .foregroundColor(suffixColor)
-                            }
-                        }
-
-                        if peer.isBlocked {
-                            Image(systemName: "nosign")
-                                .font(.bitchatSystem(size: 10))
-                                .foregroundColor(.red)
-                                .help(Strings.blockedTooltip)
-                        }
-
-                        if !isMe {
-                            if peer.isConnected {
-                                if let icon = peer.encryptionStatus.icon {
-                                    Image(systemName: icon)
-                                        .font(.bitchatSystem(size: 10))
-                                        // Optical centering: lock glyph ink is
-                                        // bottom-heavy, so geometric centering
-                                        // reads low next to the name.
-                                        .offset(y: icon.hasPrefix("lock") ? -0.5 : 0)
-                                        .foregroundColor(baseColor)
-                                }
-                            } else {
-                                // Offline: prefer showing verified badge from persisted fingerprints
-                                if peer.showsVerifiedBadgeWhenOffline {
-                                    Image(systemName: "checkmark.seal.fill")
-                                        .font(.bitchatSystem(size: 10))
-                                        .foregroundColor(baseColor)
-                                } else if let icon = peer.encryptionStatus.icon {
-                                    // Fallback to whatever status says (likely lock if we had a past session)
-                                    Image(systemName: icon)
-                                        .font(.bitchatSystem(size: 10))
-                                        .offset(y: icon.hasPrefix("lock") ? -0.5 : 0)
-                                        .foregroundColor(baseColor)
-                                }
-                            }
-
-                            // Vouched (transitively verified): unfilled seal,
-                            // deliberately distinct from verified's filled one.
-                            // Never shown alongside a verified badge.
-                            if peer.showsVouchedBadge {
-                                Image(systemName: "checkmark.seal")
-                                    .font(.bitchatSystem(size: 10))
-                                    .foregroundColor(baseColor)
-                                    .help(Strings.vouchedTooltip)
-                            }
-                        }
-
-                        Spacer()
-
-                        // Unread message indicator for this peer
-                        if peer.hasUnread {
-                            Image(systemName: "envelope.fill")
-                                .font(.bitchatSystem(size: 10))
-                                .foregroundColor(.orange)
-                                .help(Strings.newMessagesTooltip)
-                        }
+        Group {
+            if peerListModel.meshRows.isEmpty {
+                if trimmedQuery.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        PeopleSectionHeader(
+                            icon: "antenna.radiowaves.left.and.right",
+                            iconColor: palette.accentBlue,
+                            title: "#mesh"
+                        )
+                        PeopleEmptyCard(
+                            icon: "antenna.radiowaves.left.and.right",
+                            tint: palette.accentBlue,
+                            title: Strings.noneNearby,
+                            subtitle: Strings.emptyHint
+                        )
                     }
-                    .padding(.horizontal)
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                    // count:2 must attach before count:1 or the single tap
-                    // shadows it (same ordering the header logo relies on).
-                    .onTapGesture(count: 2) { if !isMe { onShowFingerprint(peer.peerID) } }
-                    .onTapGesture { if !isMe { onTapPeer(peer.peerID) } }
-                    .contextMenu {
-                        if !isMe {
-                            Button(Strings.directMessage) {
-                                onTapPeer(peer.peerID)
-                            }
-                            Button(Strings.showFingerprint) {
-                                onShowFingerprint(peer.peerID)
-                            }
-                            if let onToggleBlock {
-                                if peer.isBlocked {
-                                    Button(Strings.unblock) {
-                                        onToggleBlock(peer)
-                                    }
-                                } else {
-                                    Button(Strings.block, role: .destructive) {
-                                        onToggleBlock(peer)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(accessibilityDescription(for: peer))
-                    .accessibilityAddTraits(isMe ? [] : .isButton)
-                    .accessibilityHint(isMe ? "" : Strings.openDMHint)
-                    .accessibilityActions {
-                        if !isMe {
-                            Button(Strings.showFingerprint) {
-                                onShowFingerprint(peer.peerID)
-                            }
-                            if let onToggleBlock {
-                                Button(peer.isBlocked ? Strings.unblock : Strings.block) {
-                                    onToggleBlock(peer)
-                                }
+                }
+            } else if !peers.isEmpty {
+                let peerCount = peers.filter { !$0.isMe }.count
+                let lastID = peers.last?.id
+
+                VStack(alignment: .leading, spacing: 8) {
+                    PeopleSectionHeader(
+                        icon: "antenna.radiowaves.left.and.right",
+                        iconColor: palette.accentBlue,
+                        title: "#mesh",
+                        count: peerCount > 0 ? peerCount : nil
+                    )
+
+                    ThemedLazyCard {
+                        ForEach(peers) { peer in
+                            meshRow(for: peer)
+                            if peer.id != lastID {
+                                PeopleRowDivider()
                             }
                         }
                     }
                 }
             }
-            // Seed and update order outside result builder
-            .onAppear {
-                orderedIDs = currentIDs
+        }
+        // Seed and update order outside result builder
+        .onAppear {
+            orderedIDs = currentIDs
+        }
+        .onChange(of: currentIDs) { _, ids in
+            let newOrder = PeopleListOrdering.stableOrder(previous: orderedIDs, current: ids)
+            if newOrder != orderedIDs { orderedIDs = newOrder }
+        }
+    }
+
+    @ViewBuilder
+    private func meshRow(for peer: MeshPeerRow) -> some View {
+        let isMe = peer.isMe
+        let (base, suffix) = peer.displayName.splitSuffix()
+        let assigned = peerListModel.colorForMeshPeer(id: peer.peerID, isDark: colorScheme == .dark)
+        let avatarTint = isMe ? Color.orange : assigned
+        let isVerified = !isMe && (peer.encryptionStatus == .noiseVerified || (!peer.isConnected && peer.showsVerifiedBadgeWhenOffline))
+
+        HStack(spacing: 6) {
+            Button {
+                if !isMe {
+                    onTapPeer(peer.peerID)
+                }
+            } label: {
+                HStack(spacing: PeopleRowMetrics.rowSpacing) {
+                    PeopleRowAvatar(
+                        label: base.isEmpty ? peer.displayName : base,
+                        tint: avatarTint,
+                        presence: presenceDot(for: peer)
+                    )
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            HStack(spacing: 0) {
+                                Text(base)
+                                    .bitchatFont(size: 15, weight: peer.hasUnread ? .bold : .semibold)
+                                    .foregroundColor(palette.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                if !suffix.isEmpty {
+                                    Text(suffix)
+                                        .bitchatFont(size: 13)
+                                        .foregroundColor(palette.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+
+                            if isMe {
+                                PeopleTagPill(text: Strings.you, tint: .orange)
+                            } else if peer.isBlocked {
+                                PeopleTagPill(text: Strings.blocked, tint: palette.alertRed)
+                            } else if isVerified {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(.green)
+                                    .help(Strings.verifiedShort)
+                            } else if peer.showsVouchedBadge {
+                                Image(systemName: "checkmark.seal")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(palette.accentBlue)
+                                    .help(Strings.vouchedTooltip)
+                            }
+                        }
+
+                        subtitleView(for: peer, isVerified: isVerified)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if peer.hasUnread {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 8, height: 8)
+                            .help(Strings.newMessagesTooltip)
+                    }
+                }
+                .padding(.leading, PeopleRowMetrics.rowHorizontalPadding)
+                .padding(.trailing, isMe ? PeopleRowMetrics.rowHorizontalPadding : 4)
+                .padding(.vertical, PeopleRowMetrics.rowVerticalPadding)
+                .frame(minHeight: PeopleRowMetrics.minRowHeight)
+                .contentShape(Rectangle())
             }
-            .onChange(of: currentIDs) { _, ids in
-                let newOrder = PeopleListOrdering.stableOrder(previous: orderedIDs, current: ids)
-                if newOrder != orderedIDs { orderedIDs = newOrder }
+            .buttonStyle(.plain)
+            .disabled(isMe)
+
+            if !isMe {
+                Button {
+                    onShowFingerprint(peer.peerID)
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundColor(palette.secondary)
+                        .frame(width: 34, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(Strings.showFingerprint)
+                .accessibilityLabel(Strings.showFingerprint)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                    .foregroundColor(palette.secondary.opacity(0.6))
+                    .padding(.trailing, PeopleRowMetrics.rowHorizontalPadding)
+                    .allowsHitTesting(false)
             }
+        }
+        .contextMenu {
+            if !isMe {
+                Button {
+                    onTapPeer(peer.peerID)
+                } label: {
+                    Label(Strings.directMessage, systemImage: "bubble.left")
+                }
+                Button {
+                    onShowFingerprint(peer.peerID)
+                } label: {
+                    Label(Strings.showFingerprint, systemImage: "checkmark.shield")
+                }
+                if let onToggleBlock {
+                    Divider()
+                    if peer.isBlocked {
+                        Button {
+                            onToggleBlock(peer)
+                        } label: {
+                            Label(Strings.unblock, systemImage: "hand.raised.slash")
+                        }
+                    } else {
+                        Button(role: .destructive) {
+                            onToggleBlock(peer)
+                        } label: {
+                            Label(Strings.block, systemImage: "nosign")
+                        }
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityDescription(for: peer))
+        .accessibilityAddTraits(isMe ? [] : .isButton)
+        .accessibilityHint(isMe ? "" : Strings.openDMHint)
+        .accessibilityActions {
+            if !isMe {
+                Button(Strings.directMessage) {
+                    onTapPeer(peer.peerID)
+                }
+                Button(Strings.showFingerprint) {
+                    onShowFingerprint(peer.peerID)
+                }
+                if let onToggleBlock {
+                    Button(peer.isBlocked ? Strings.unblock : Strings.block) {
+                        onToggleBlock(peer)
+                    }
+                }
+            }
+        }
+    }
+
+    private func presenceDot(for peer: MeshPeerRow) -> PeoplePresenceDot {
+        if peer.isMe { return .solid(.orange) }
+        if peer.isBlocked { return .solid(palette.alertRed) }
+        if peer.isConnected { return .solid(palette.accentBlue) }
+        if peer.isReachable { return .ring(palette.accentBlue) }
+        if peer.isNostrAvailable { return .solid(.purple) }
+        return .none
+    }
+
+    @ViewBuilder
+    private func subtitleView(for peer: MeshPeerRow, isVerified: Bool) -> some View {
+        let transport = transportPresentation(for: peer)
+        let trustDetail = trustDetailLabel(for: peer, isVerified: isVerified)
+
+        HStack(spacing: 4) {
+            Image(systemName: transport.icon)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(transport.color)
+
+            Text(verbatim: transport.label)
+                .bitchatFont(size: 12, weight: .medium)
+                .foregroundColor(transport.color)
+                .lineLimit(1)
+
+            if let trustDetail {
+                Text(verbatim: "·")
+                    .bitchatFont(size: 12)
+                    .foregroundColor(palette.secondary.opacity(0.7))
+
+                if let detailIcon = trustDetail.icon {
+                    Image(systemName: detailIcon)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(trustDetail.color)
+                }
+
+                Text(verbatim: trustDetail.text)
+                    .bitchatFont(size: 12)
+                    .foregroundColor(trustDetail.color)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func transportPresentation(for peer: MeshPeerRow) -> (icon: String, label: String, color: Color) {
+        if peer.isMe {
+            return ("antenna.radiowaves.left.and.right", "#mesh", palette.secondary)
+        } else if peer.isConnected {
+            return ("antenna.radiowaves.left.and.right", Strings.transportBluetooth, palette.accentBlue)
+        } else if peer.isReachable {
+            return ("point.3.filled.connected.trianglepath.dotted", Strings.transportRelayed, palette.accentBlue)
+        } else if peer.isNostrAvailable {
+            return ("globe", Strings.transportNostr, .purple)
+        } else {
+            return ("antenna.radiowaves.left.and.right.slash", Strings.offline, palette.secondary)
+        }
+    }
+
+    private func trustDetailLabel(for peer: MeshPeerRow, isVerified: Bool) -> (icon: String?, text: String, color: Color)? {
+        guard !peer.isMe, !peer.isBlocked else { return nil }
+        if isVerified {
+            return (nil, Strings.verifiedShort, .green)
+        }
+        if peer.showsVouchedBadge {
+            return (nil, Strings.vouched, palette.accentBlue)
+        }
+        switch peer.encryptionStatus {
+        case .noiseSecured:
+            return ("lock.fill", Strings.encryptedShort, palette.secondary)
+        case .noiseHandshaking:
+            return ("lock.rotation", Strings.securingShort, palette.secondary)
+        case .none:
+            return ("lock.slash", peer.encryptionStatus.description, palette.alertRed)
+        case .noHandshake, .noiseVerified:
+            return nil
         }
     }
 

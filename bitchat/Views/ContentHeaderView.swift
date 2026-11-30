@@ -80,61 +80,56 @@ struct ContentHeaderView: View {
                 .buttonStyle(.plain)
                 .layoutPriority(2)
             } else {
-                HStack(spacing: 8) {
-                    if !navItems.isEmpty, let onSelectTab {
-                        SectionNavMenu(
-                            currentTab: .nearby,
-                            items: navItems,
-                            onSelect: onSelectTab
-                        )
+                if !navItems.isEmpty, let onSelectTab {
+                    SectionNavMenu(
+                        currentTab: .nearby,
+                        items: navItems,
+                        onSelect: onSelectTab
+                    )
+                    .layoutPriority(2)
+                } else {
+                    Text(String(localized: "tab.nearby", defaultValue: "Nearby", comment: "Header title for the Nearby mesh tab"))
+                        .bitchatFont(size: 19, weight: .bold)
+                        .lineLimit(1)
+                        .foregroundColor(palette.primary)
                         .layoutPriority(2)
-                    } else {
-                        Text(String(localized: "tab.nearby", defaultValue: "Nearby", comment: "Header title for the Nearby mesh tab"))
-                            .bitchatFont(size: 19, weight: .bold)
-                            .lineLimit(1)
-                            .foregroundColor(palette.primary)
-                            .layoutPriority(2)
-                    }
-
-                    Button {
-                        withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                            showSidebar.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(headerOtherPeersCount, format: .number)
-                                .bitchatFont(size: 12, weight: .semibold)
-                        }
-                        .foregroundColor(headerCountColor)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(headerCountColor.opacity(0.14))
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(
-                        String(
-                            format: String(localized: "content.accessibility.people_count", comment: "Accessibility label announcing number of people in header"),
-                            locale: .current,
-                            headerOtherPeersCount
-                        )
-                    )
-                    .accessibilityValue(
-                        showBridgedPeerCount
-                        ? String(
-                            format: String(localized: "content.accessibility.bridged_count", defaultValue: "%lld more people across the bridge", comment: "Accessibility value announcing the number of people reachable via the mesh bridge"),
-                            locale: .current,
-                            bridgeService.bridgedPeerCount
-                        )
-                        : (headerPeersReachable
-                            ? String(localized: "content.accessibility.peers_connected", comment: "Accessibility value when peers are reachable")
-                            : String(localized: "content.accessibility.peers_none", comment: "Accessibility value when no peers are reachable"))
-                    )
                 }
             }
         } trailing: {
+            if onBack == nil {
+                Button {
+                    withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                        showSidebar.toggle()
+                    }
+                } label: {
+                    StablePeerCountPill(
+                        icon: "antenna.radiowaves.left.and.right",
+                        count: headerOtherPeersCount,
+                        tint: headerCountColor
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 2)
+                .accessibilityLabel(
+                    String(
+                        format: String(localized: "content.accessibility.people_count", comment: "Accessibility label announcing number of people in header"),
+                        locale: .current,
+                        headerOtherPeersCount
+                    )
+                )
+                .accessibilityValue(
+                    showBridgedPeerCount
+                    ? String(
+                        format: String(localized: "content.accessibility.bridged_count", defaultValue: "%lld more people across the bridge", comment: "Accessibility value announcing the number of people reachable via the mesh bridge"),
+                        locale: .current,
+                        bridgeService.bridgedPeerCount
+                    )
+                    : (headerPeersReachable
+                        ? String(localized: "content.accessibility.peers_connected", comment: "Accessibility value when peers are reachable")
+                        : String(localized: "content.accessibility.peers_none", comment: "Accessibility value when no peers are reachable"))
+                )
+            }
+
             if let onOpenWalkieTalkie,
                case .mesh = locationChannelsModel.selectedChannel {
                 let someoneSpeaking = conversationUIModel.activeLiveVoiceTalker != nil
@@ -238,17 +233,11 @@ struct ContentHeaderView: View {
                         showSidebar.toggle()
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "person.2.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text(headerOtherPeersCount, format: .number)
-                            .bitchatFont(size: 12, weight: .semibold)
-                    }
-                    .foregroundColor(headerCountColor)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(headerCountColor.opacity(0.14))
-                    .clipShape(Capsule())
+                    StablePeerCountPill(
+                        icon: "person.2.fill",
+                        count: headerOtherPeersCount,
+                        tint: headerCountColor
+                    )
                 }
                 .buttonStyle(.plain)
                 .padding(.leading, 2)

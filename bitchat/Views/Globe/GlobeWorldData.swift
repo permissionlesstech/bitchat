@@ -8,18 +8,91 @@
 
 import Foundation
 
-/// A polygon ring or polyline on the globe, with projection terms prepared once.
+/// A polygon ring or polyline on the globe, with projection terms, bounding cap,
+/// and per-edge longitude deltas prepared once at load time.
 struct GlobeRing: Sendable {
     let lats: [Double]
     let lons: [Double]
     let terms: [GlobeMath.Terms]
+    /// Pre-normalized longitude deltas (`lons[i] - lons[prev]`) in `[-180, 180]`.
+    let edgeDLon: [Double]
+    let minLat: Double
+    let maxLat: Double
+    /// True when the ring encloses a pole (`|sum(edgeDLon)| > 180°`, e.g. Antarctica).
+    let wrapsPole: Bool
+    /// Unit-sphere bounding cap center and horizon cull threshold. If
+    /// `dot(cameraUnit, cap) < capCullThreshold`, every vertex is strictly on
+    /// the far side of the globe and the ring can be skipped in O(1).
+    let capX: Double
+    let capY: Double
+    let capZ: Double
+    let capCullThreshold: Double
 
     var count: Int { lats.count }
 
     init(lats: [Double], lons: [Double]) {
         self.lats = lats
         self.lons = lons
-        self.terms = zip(lats, lons).map { GlobeMath.Terms(lat: $0, lon: $1) }
+        let n = min(lats.count, lons.count)
+        var builtTerms: [GlobeMath.Terms] = []
+        builtTerms.reserveCapacity(n)
+        var builtEdgeDLon = Array(repeating: 0.0, count: n)
+        var minLatVal = Double.greatestFiniteMagnitude
+        var maxLatVal = -Double.greatestFiniteMagnitude
+        var dLonSum = 0.0
+        var sumX = 0.0
+        var sumY = 0.0
+        var sumZ = 0.0
+
+        for i in 0..<n {
+            let lat = lats[i]
+            let lon = lons[i]
+            if lat < minLatVal { minLatVal = lat }
+            if lat > maxLatVal { maxLatVal = lat }
+            let t = GlobeMath.Terms(lat: lat, lon: lon)
+            builtTerms.append(t)
+            sumX += t.cosLat * t.cosLon
+            sumY += t.cosLat * t.sinLon
+            sumZ += t.sinLat
+
+            let prev = i == 0 ? n - 1 : i - 1
+            let dLon = GlobeMath.normalizeLon(lon - lons[prev])
+            builtEdgeDLon[i] = dLon
+            dLonSum += dLon
+        }
+
+        self.terms = builtTerms
+        self.edgeDLon = builtEdgeDLon
+        self.minLat = n > 0 ? minLatVal : 0
+        self.maxLat = n > 0 ? maxLatVal : 0
+        self.wrapsPole = abs(dLonSum) > 180.0
+
+        let len = (sumX * sumX + sumY * sumY + sumZ * sumZ).squareRoot()
+        if n > 0 && len > 1e-6 {
+            let cx = sumX / len
+            let cy = sumY / len
+            let cz = sumZ / len
+            var minDot = 1.0
+            for t in builtTerms {
+                let d = cx * (t.cosLat * t.cosLon) + cy * (t.cosLat * t.sinLon) + cz * t.sinLat
+                if d < minDot { minDot = d }
+            }
+            self.capX = cx
+            self.capY = cy
+            self.capZ = cz
+            if minDot > 0.1 {
+                let sinAlpha = max(0.0, 1.0 - minDot * minDot).squareRoot()
+                self.capCullThreshold = -sinAlpha - 0.02
+            } else {
+                // Wide continental/polar ring: never cull by cap.
+                self.capCullThreshold = -2.0
+            }
+        } else {
+            self.capX = 0
+            self.capY = 0
+            self.capZ = 0
+            self.capCullThreshold = -2.0
+        }
     }
 }
 

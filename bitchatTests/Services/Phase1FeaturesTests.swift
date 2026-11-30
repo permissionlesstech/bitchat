@@ -12,6 +12,9 @@
 import BitFoundation
 import CryptoKit
 import Foundation
+#if os(iOS)
+import UIKit
+#endif
 import XCTest
 @testable import bitchat
 
@@ -158,7 +161,146 @@ final class PrivacyModeSettingsTests: XCTestCase {
         XCTAssertTrue(bridge.isEnabled)
         XCTAssertTrue(PTTSettings.publicAutoPlayEnabled(in: defaults))
     }
+
+    func test_hideAppSwitcherScreen_defaultsOffInEverydayAndAlwaysOnInStealthOrRamOnly() {
+        let defaults = makeDefaults()
+
+        // Everyday default (persisted history): off for snappy switching.
+        XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+
+        // Everyday opt-in toggle works.
+        PrivacyModeSettings.setHideAppSwitcherScreen(true, in: defaults)
+        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults)
+        XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+
+        // Everyday RAM-only (history off) enforces app-switcher privacy.
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults)
+        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+
+        // Re-enabling history restores the Everyday toggle value (false).
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+        XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+
+        // Stealth Mode always enforces app-switcher privacy even if toggle is false.
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+
+        // Panic wipe in Stealth keeps it on; panic wipe in Everyday resets to off.
+        PrivacyModeSettings.resetForPanic(in: defaults)
+        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        PrivacyModeSettings.setHideAppSwitcherScreen(true, in: defaults)
+        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+        PrivacyModeSettings.resetForPanic(in: defaults)
+        XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+    }
 }
+
+#if os(iOS)
+@MainActor
+final class PrivacyScreenTests: XCTestCase {
+    private func makeDefaults() -> UserDefaults {
+        let suite = "bitchat.tests.privacyScreen.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return defaults
+    }
+
+    func test_privacyScreen_skipsCoverInEverydayDefault() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let screen = PrivacyScreen(
+            notificationCenter: center,
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
+            windowsProvider: { [window] },
+            onClearSnapshots: {}
+        )
+        screen.install()
+
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+    }
+
+    func test_privacyScreen_coversOnBackgroundAndUncoversOnWillEnterForegroundWithoutResignFlash() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        var clearCount = 0
+
+        let screen = PrivacyScreen(
+            notificationCenter: center,
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
+            windowsProvider: { [window] },
+            onClearSnapshots: { clearCount += 1 }
+        )
+        screen.install()
+
+        // Enabling Stealth triggers stale snapshot cleanup once.
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: center)
+        XCTAssertEqual(clearCount, 1)
+
+        // Temporary interruptions (Control Center, alerts) must not flash a cover.
+        center.post(name: UIApplication.willResignActiveNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+
+        // Backgrounding adds the cover synchronously and lays out the label.
+        center.post(name: UIScene.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
+
+        // Repeated background notification (scene + app) is idempotent.
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
+
+        // Uncovers immediately on willEnterForeground (before didBecomeActive).
+        center.post(name: UIScene.willEnterForegroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+
+        // Disabling privacy while covered clears any active cover.
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: center)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+    }
+
+    func test_clearCachedSnapshots_removesBothSplashBoardAndLegacyCachesSnapshots() throws {
+        let tempLibrary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bitchat-library-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempLibrary) }
+
+        let splashBoardDir = tempLibrary.appendingPathComponent("SplashBoard/Snapshots/scene-board", isDirectory: true)
+        let legacyDir = tempLibrary.appendingPathComponent("Caches/Snapshots/chat.bitchat", isDirectory: true)
+        let unrelatedDir = tempLibrary.appendingPathComponent("Preferences", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: splashBoardDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
+
+        let modernSnapshot = splashBoardDir.appendingPathComponent("snapshot.ktx")
+        let legacySnapshot = legacyDir.appendingPathComponent("snapshot.png")
+        let unrelatedFile = unrelatedDir.appendingPathComponent("keep.plist")
+
+        try Data("modern".utf8).write(to: modernSnapshot)
+        try Data("legacy".utf8).write(to: legacySnapshot)
+        try Data("keep".utf8).write(to: unrelatedFile)
+
+        PrivacyScreen.clearCachedSnapshots(libraryDirectory: tempLibrary)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: modernSnapshot.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacySnapshot.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedFile.path))
+    }
+}
+#endif
 
 @MainActor
 final class EncryptedHistoryStoreTests: XCTestCase {
@@ -404,7 +546,7 @@ final class FriendInviteTests: XCTestCase {
 
     func test_parseExtractsInviteFromFullShareMessageUsingDirectDeepLink() throws {
         let (invite, _) = try sampleInvite(nickname: "bob")
-        XCTAssertTrue(invite.sharePayloadText.contains("bitchat://invite?"))
+        XCTAssertTrue(invite.sharePayloadText.contains("https://bitchat.free/invite?"))
         let parsed = FriendInvite.parse(from: invite.sharePayloadText)
         XCTAssertEqual(parsed, invite)
     }
@@ -953,6 +1095,16 @@ final class InboxPinnedChatsTests: XCTestCase {
             to: .mesh
         )
         XCTAssertEqual(model.unreadMeshMessageCount, 0)
+
+        // Switching back away from Nearby and receiving a historical GossipSync replay
+        // (e.g. from 2 hours ago) does not re-trigger the "New message in Nearby" banner.
+        model.setViewingNearbyMesh(false)
+        store.append(
+            BitchatMessage(id: "stale1", sender: "alice", content: "Old mesh note", timestamp: Date().addingTimeInterval(-7200), isRelay: false, isPrivate: false, senderPeerID: aliceID),
+            to: .mesh
+        )
+        XCTAssertEqual(model.unreadMeshMessageCount, 0)
+        XCTAssertNil(model.latestUnreadMeshPreview)
     }
 
     func test_replyCodecSanitizesColonSpaceAndLeadingQuoteInSenderNickname() {

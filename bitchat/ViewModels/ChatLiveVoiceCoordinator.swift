@@ -64,6 +64,9 @@ protocol ChatLiveVoiceContext: AnyObject {
     func autoListenPolicyKey(for peerID: PeerID) -> String
     /// Whether notifications/audio are muted for this conversation.
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool
+    /// Whether `peerID`'s conversation still contains a message with `messageID`
+    /// (used to avoid resurrecting rows cleared while a remote upgrade downloaded).
+    func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool
 }
 
 extension ChatLiveVoiceContext {
@@ -79,6 +82,7 @@ extension ChatLiveVoiceContext {
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {}
     func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool { false }
+    func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool { true }
 }
 
 extension ChatViewModel: ChatLiveVoiceContext {
@@ -141,6 +145,10 @@ extension ChatViewModel: ChatLiveVoiceContext {
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool {
         isConversationMuted(for: peerID)
     }
+
+    func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool {
+        privateMessages(for: peerID).contains { $0.id == messageID }
+    }
 }
 
 /// Where a live voice burst lives: a Noise DM, a mesh group, or the public mesh timeline.
@@ -191,7 +199,7 @@ final class ChatLiveVoiceCoordinator {
                 do {
                     try handle.write(contentsOf: data)
                 } catch {
-                    SecureLogger.error("PTT: incoming burst write failed: \(error)", category: .session)
+                    SecureLogger.error("PTT: incoming burst write failed: \(error)", category: .voice)
                     try? handle.close()
                     self.handle = nil
                 }
@@ -280,6 +288,8 @@ final class ChatLiveVoiceCoordinator {
     /// through the store's (injectable) file manager.
     private var fileManager: FileManager { fileStore.fileManager }
     private var assemblies: [AssemblyKey: Assembly] = [:]
+    private var panicGeneration: UInt64 = 0
+    private var pendingRemoteUpgradeTasks: [String: Task<Void, Never>] = [:]
     private var finishedBursts: [AssemblyKey: FinishedBurst] = [:]
     /// Live capture filenames created by *this* coordinator instance so an
     /// asynchronous startup sweep launched during lazy initialization can never
@@ -349,15 +359,15 @@ final class ChatLiveVoiceCoordinator {
         // bubble, no partial file, no early notification — the finalized
         // voice note still arrives through the normal pipeline.
         guard liveVoiceEnabled() else {
-            SecureLogger.debug("PTT: dropping inbound voice frame — live voice is toggled off", category: .session)
+            SecureLogger.debug("PTT: dropping inbound voice frame — live voice is toggled off", category: .voice)
             return
         }
         guard let packet = VoiceBurstPacket.decode(payload) else {
-            SecureLogger.warning("PTT: undecodable voice frame from \(peerID.id.prefix(8))… (\(payload.count) bytes: \(payload.prefix(16).hexEncodedString())…)", category: .session)
+            SecureLogger.warning("PTT: undecodable voice frame from \(peerID.id.prefix(8))… (\(payload.count) bytes: \(payload.prefix(16).hexEncodedString())…)", category: .voice)
             return
         }
         guard !context.isPeerBlocked(peerID) else {
-            SecureLogger.debug("PTT: dropping voice frame from blocked peer \(peerID.id.prefix(8))…", category: .session)
+            SecureLogger.debug("PTT: dropping voice frame from blocked peer \(peerID.id.prefix(8))…", category: .voice)
             return
         }
 
@@ -391,7 +401,7 @@ final class ChatLiveVoiceCoordinator {
             // A data packet with no prior START (lost or mid-burst join)
             // still opens the assembly with the default codec.
             guard assemblies.count < TransportConfig.pttMaxConcurrentAssemblies else {
-                SecureLogger.debug("PTT: dropping burst from \(peerID.id.prefix(8))… — assembly cap reached", category: .session)
+                SecureLogger.debug("PTT: dropping burst from \(peerID.id.prefix(8))… — assembly cap reached", category: .voice)
                 return
             }
             guard let assembly = makeAssembly(burstID: packet.burstID, peerID: peerID, scope: resolvedScope, nickname: nickname, timestamp: timestamp) else { return }
@@ -426,6 +436,11 @@ final class ChatLiveVoiceCoordinator {
     /// removed. This prevents an in-flight assembly from continuing to write
     /// through an unlinked file after the wipe returns.
     func resetForPanic() {
+        panicGeneration &+= 1
+        for task in pendingRemoteUpgradeTasks.values {
+            task.cancel()
+        }
+        pendingRemoteUpgradeTasks.removeAll(keepingCapacity: false)
         for assembly in Array(assemblies.values) {
             cancelAssembly(assembly)
         }
@@ -441,25 +456,43 @@ final class ChatLiveVoiceCoordinator {
         updatePublicTalkerIndicator()
     }
 
-    /// Called for every inbound private message: when it is the finalized
-    /// voice note of a burst we assembled (matched by burst ID in the file
+    /// Called for every inbound private or group message: when it is the
+    /// finalized voice note of a burst we assembled (matched by burst ID in
+    /// the local audio file name or encrypted remote-media descriptor file
     /// name), swap it into the existing live bubble and report `true` so the
-    /// caller skips normal handling — no duplicate row, no second
-    /// notification.
-    func absorbFinalizedVoiceNote(_ message: BitchatMessage) -> Bool {
+    /// caller skips normal handling — no duplicate row, no second notification.
+    func absorbFinalizedVoiceNote(_ message: BitchatMessage, groupPeerID: PeerID? = nil) -> Bool {
+        let burstID: Data?
+        let remoteDescriptor: EncryptedRemoteMediaDescriptor?
         let prefix = MimeType.Category.audio.messagePrefix
-        guard message.content.hasPrefix(prefix),
-              let burstID = Self.burstID(fromVoiceFileName: String(message.content.dropFirst(prefix.count)))
-        else { return false }
+        if message.content.hasPrefix(prefix) {
+            burstID = Self.burstID(fromVoiceFileName: String(message.content.dropFirst(prefix.count)))
+            remoteDescriptor = nil
+        } else if message.isPrivate,
+                  let remoteMedia = EncryptedRemoteMedia.parseMarker(from: message.content),
+                  remoteMedia.isAudio {
+            burstID = Self.burstID(fromVoiceFileName: remoteMedia.n)
+            remoteDescriptor = remoteMedia
+        } else {
+            burstID = nil
+            remoteDescriptor = nil
+        }
+        guard let burstID else { return false }
 
         // Bind the note to the burst's authenticated sender and scope: an
         // attacker's burst reusing the same ID lives under its own key and
         // never matches the real sender's note (registry is capped at
         // `finishedBurstsCap`, so the linear scan is cheap).
         func matches(_ key: AssemblyKey) -> Bool {
-            key.burstID == burstID
+            let scopeMatches: Bool
+            if let groupPeerID {
+                scopeMatches = key.scope == .group(groupPeerID)
+            } else {
+                scopeMatches = message.isPrivate == (key.scope == .directMessage)
+            }
+            return key.burstID == burstID
                 && (message.senderPeerID == nil || key.peerID == message.senderPeerID)
-                && message.isPrivate == (key.scope == .directMessage)
+                && scopeMatches
         }
 
         // The note usually lands after END, but a lost END or a fast transfer
@@ -472,23 +505,41 @@ final class ChatLiveVoiceCoordinator {
         guard let entry = finishedBursts.first(where: { matches($0.key) }) else { return false }
         let finished = entry.value
 
-        // A DM live bubble starts before the finalized file exists and
+        // A DM or group live bubble starts before the finalized file exists and
         // therefore has a receiver-local random ID. Adopt the finalized
-        // message's deterministic ID so delivery/read ACKs address the same
-        // row as the sender's media placeholder. Public notes retain their
-        // live-bubble ID because public transfers have no private receipts.
-        let replacementID = finished.scope == .directMessage
+        // message's deterministic ID so delivery/read ACKs and group reactions
+        // address the same row as the sender's finalized message. Public notes
+        // retain their live-bubble ID because public transfers have no private
+        // receipts.
+        let isPrivateScope: Bool
+        switch finished.scope {
+        case .directMessage, .group:
+            isPrivateScope = true
+        case .publicMesh:
+            isPrivateScope = false
+        }
+        let replacementID = isPrivateScope
             ? message.id
             : finished.messageID
+        // When an inbound remote-media marker arrives before its blob has been
+        // downloaded and verified locally, keep the replayable live capture so
+        // an offline BLE group member never loses playback while still adopting
+        // the finalized message ID and suppressing a duplicate bubble.
+        let preserveLocalCapture = remoteDescriptor.map {
+            BlossomMediaService.cachedDecryptedFileURL(for: $0) == nil
+        } ?? false
+        let replacementContent = preserveLocalCapture
+            ? "\(MimeType.Category.audio.messagePrefix)\(finished.fileURL.lastPathComponent)"
+            : message.content
         let replacement = BitchatMessage(
             id: replacementID,
             sender: message.sender,
-            content: message.content,
+            content: replacementContent,
             timestamp: finished.messageTimestamp,
             isRelay: false,
             originalSender: nil,
-            isPrivate: finished.scope == .directMessage,
-            recipientNickname: finished.scope == .directMessage ? context.nickname : nil,
+            isPrivate: isPrivateScope,
+            recipientNickname: message.recipientNickname ?? (finished.scope == .directMessage ? context.nickname : nil),
             senderPeerID: finished.peerID,
             mentions: nil,
             deliveryStatus: message.deliveryStatus
@@ -528,22 +579,93 @@ final class ChatLiveVoiceCoordinator {
             context.upsertPublicMeshMessage(replacement)
         case .group(let groupPeerID):
             context.upsertPrivateMessage(replacement, in: groupPeerID)
+            if replacementID != finished.messageID {
+                context.removePrivateMessage(withID: finished.messageID)
+            }
         }
 
-        // The complete .m4a replaces the partial live capture.
-        WaveformCache.shared.purge(url: finished.fileURL)
-        try? fileManager.removeItem(at: finished.fileURL)
+        // Only delete the partial live capture once a local replacement exists.
+        if !preserveLocalCapture {
+            WaveformCache.shared.purge(url: finished.fileURL)
+            try? fileManager.removeItem(at: finished.fileURL)
+        } else if let remoteDescriptor {
+            scheduleRemoteAudioUpgrade(
+                descriptor: remoteDescriptor,
+                upgradedMessage: BitchatMessage(
+                    id: replacementID,
+                    sender: message.sender,
+                    content: message.content,
+                    timestamp: finished.messageTimestamp,
+                    isRelay: false,
+                    originalSender: nil,
+                    isPrivate: isPrivateScope,
+                    recipientNickname: replacement.recipientNickname,
+                    senderPeerID: finished.peerID,
+                    mentions: nil,
+                    deliveryStatus: message.deliveryStatus
+                ),
+                scope: finished.scope,
+                peerID: finished.peerID,
+                liveFileURL: finished.fileURL
+            )
+        }
         finishedBursts.removeValue(forKey: entry.key)
 
-        SecureLogger.debug("PTT: absorbed finalized note for burst \(burstID.hexEncodedString())", category: .session)
+        SecureLogger.debug("PTT: absorbed finalized note for burst \(burstID.hexEncodedString())", category: .voice)
         return true
+    }
+
+    private func scheduleRemoteAudioUpgrade(
+        descriptor: EncryptedRemoteMediaDescriptor,
+        upgradedMessage: BitchatMessage,
+        scope: VoiceBurstScope,
+        peerID: PeerID,
+        liveFileURL: URL
+    ) {
+        guard scope != .publicMesh, upgradedMessage.isPrivate else { return }
+        let messageID = upgradedMessage.id
+        let gen = panicGeneration
+        pendingRemoteUpgradeTasks[messageID]?.cancel()
+        pendingRemoteUpgradeTasks[messageID] = Task { @MainActor [weak self] in
+            defer { self?.pendingRemoteUpgradeTasks.removeValue(forKey: messageID) }
+            do {
+                _ = try await BlossomMediaService.shared.downloadAndDecryptBlob(descriptor)
+            } catch {
+                // Offline or unreachable Blossom: keep the replayable local live capture.
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.panicGeneration == gen else {
+                BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+                return
+            }
+            switch scope {
+            case .directMessage:
+                guard self.context.containsPrivateMessage(withID: messageID, in: peerID) else {
+                    BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+                    return
+                }
+                self.context.upsertPrivateMessage(upgradedMessage, in: peerID)
+            case .group(let targetGroupPeerID):
+                guard self.context.containsPrivateMessage(withID: messageID, in: targetGroupPeerID) else {
+                    BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+                    return
+                }
+                self.context.upsertPrivateMessage(upgradedMessage, in: targetGroupPeerID)
+            case .publicMesh:
+                return
+            }
+            WaveformCache.shared.purge(url: liveFileURL)
+            try? self.fileManager.removeItem(at: liveFileURL)
+        }
     }
 
     // MARK: - Assembly lifecycle
 
     private func makeAssembly(burstID: Data, peerID: PeerID, scope: VoiceBurstScope, nickname: String, timestamp: Date) -> Assembly? {
         guard let fileURL = makeIncomingURL(burstID: burstID, peerID: peerID, scope: scope) else {
-            SecureLogger.error("PTT: cannot resolve incoming media directory for burst \(burstID.hexEncodedString())", category: .session)
+            SecureLogger.error("PTT: cannot resolve incoming media directory for burst \(burstID.hexEncodedString())", category: .voice)
             return nil
         }
         // BCH-01-002: live captures share the incoming-media quota with
@@ -565,7 +687,7 @@ final class ChatLiveVoiceCoordinator {
             attributes: BLEIncomingFileStore.mediaProtectionAttributes
         )
         guard let handle = try? FileHandle(forWritingTo: fileURL) else {
-            SecureLogger.error("PTT: cannot open capture file for burst \(burstID.hexEncodedString())", category: .session)
+            SecureLogger.error("PTT: cannot open capture file for burst \(burstID.hexEncodedString())", category: .voice)
             try? fileManager.removeItem(at: fileURL)
             return nil
         }
@@ -649,7 +771,7 @@ final class ChatLiveVoiceCoordinator {
             }
         }
 
-        SecureLogger.debug("PTT: burst \(burstID.hexEncodedString()) started from \(peerID.id.prefix(8))…", category: .session)
+        SecureLogger.debug("PTT: burst \(burstID.hexEncodedString()) started from \(peerID.id.prefix(8))…", category: .voice)
         return assembly
     }
 
@@ -758,7 +880,7 @@ final class ChatLiveVoiceCoordinator {
             var batch = Data()
             batch.reserveCapacity(totalBytes)
             for frame in frames {
-                batch.append(ADTSFramer.frame(frame))
+                ADTSFramer.appendFrame(frame, to: &batch)
             }
             writer.write(batch)
         }
@@ -833,7 +955,7 @@ final class ChatLiveVoiceCoordinator {
             messageTimestamp: assembly.messageTimestamp,
             expiresAt: Date().addingTimeInterval(TransportConfig.pttFinishedBurstRegistrySeconds)
         )
-        SecureLogger.debug("PTT: burst \(assembly.burstID.hexEncodedString()) finalized (\(assembly.deliveredFrames) frames)", category: .session)
+        SecureLogger.debug("PTT: burst \(assembly.burstID.hexEncodedString()) finalized (\(assembly.deliveredFrames) frames)", category: .voice)
     }
 
     private func removeBubble(of assembly: Assembly) {
@@ -891,7 +1013,7 @@ final class ChatLiveVoiceCoordinator {
             try fileManager.moveItem(at: liveURL, to: destination)
             return destination
         } catch {
-            SecureLogger.warning("PTT: keeping live-capture name for finished burst — promotion failed: \(error)", category: .session)
+            SecureLogger.warning("PTT: keeping live-capture name for finished burst — promotion failed: \(error)", category: .voice)
             return liveURL
         }
     }
