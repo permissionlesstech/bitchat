@@ -790,9 +790,47 @@ struct ChatGroupCoordinatorContextTests {
         #expect(outbox.entries.isEmpty)
         #expect(context.broadcastedGroupPayloads.count == 1)
 
-        coordinator.sendCrewCheckIn(.safe, location: beacon, to: crewGroup.peerID)
+        // Offline + no mesh connected -> location check-in must report `.failed`, never `.sent`,
+        // and must NOT persist coordinates to the durable outbox.
+        coordinator.sendCrewCheckIn(.sos, location: beacon, to: crewGroup.peerID)
         #expect(outbox.entries.isEmpty)
         #expect(context.broadcastedGroupPayloads.count == 2)
+        let offlineCheckIn = try #require(context.appendedMessages.last?.message)
+        if case .failed = offlineCheckIn.deliveryStatus {
+            // Expected
+        } else {
+            Issue.record("Expected offline location check-in to fail, got \(offlineCheckIn.deliveryStatus)")
+        }
+
+        // Online + relay rejects -> starts `.sending`, transitions to `.failed` on rejection, RAM-only.
+        context.dmRelayConnected = true
+        var pendingCallbacks: [@MainActor (Bool) -> Void] = []
+        context.confirmedNostrHandler = { _, _, completion in
+            pendingCallbacks.append(completion)
+        }
+        coordinator.sendCrewCheckIn(.safe, location: beacon, to: crewGroup.peerID)
+        #expect(outbox.entries.isEmpty)
+        let rejectedCheckIn = try #require(context.appendedMessages.last?.message)
+        #expect(rejectedCheckIn.deliveryStatus == .sending)
+        #expect(pendingCallbacks.count == 1)
+        pendingCallbacks.removeFirst()(false)
+        #expect(context.deliveryStatusUpdates.contains { update in
+            if update.messageID == rejectedCheckIn.id, case .failed = update.status {
+                return true
+            }
+            return false
+        })
+
+        // Online + relay accepts -> starts `.sending`, transitions to `.sent` on confirmation, RAM-only.
+        coordinator.sendCrewCheckIn(.moving, location: beacon, to: crewGroup.peerID)
+        #expect(outbox.entries.isEmpty)
+        let confirmedCheckIn = try #require(context.appendedMessages.last?.message)
+        #expect(confirmedCheckIn.deliveryStatus == .sending)
+        #expect(pendingCallbacks.count == 1)
+        pendingCallbacks.removeFirst()(true)
+        #expect(context.deliveryStatusUpdates.contains { update in
+            update.messageID == confirmedCheckIn.id && update.status == .sent
+        })
     }
 
     @Test

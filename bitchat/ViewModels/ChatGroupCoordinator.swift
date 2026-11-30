@@ -521,15 +521,15 @@ final class ChatGroupCoordinator {
         let myFingerprint = context.myNoiseFingerprint()
         let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
         let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
-        let anyNostrRoute = otherMembers.contains { resolvedNostrPubkeyHex(for: $0) != nil }
+        let nostrTargetPubkeys = otherMembers.compactMap { resolvedNostrPubkeyHex(for: $0) }
+        let anyNostrRoute = !nostrTargetPubkeys.isEmpty
         let hasDurableOutbox = safeLocation == nil && context.groupOutboxStore != nil
+        let canAttemptConfirmedDirectNostr = safeLocation != nil && anyNostrRoute && context.isNostrDMRelayConnected()
         let initialStatus: DeliveryStatus
         if otherMembers.isEmpty || anyMeshConnected {
             initialStatus = .sent
-        } else if hasDurableOutbox {
+        } else if hasDurableOutbox || canAttemptConfirmedDirectNostr || (safeLocation == nil && anyNostrRoute) {
             initialStatus = .sending
-        } else if anyNostrRoute {
-            initialStatus = safeLocation == nil ? .sending : .sent
         } else {
             initialStatus = .failed(
                 reason: String(
@@ -563,8 +563,16 @@ final class ChatGroupCoordinator {
         context.broadcastGroupMessagePayload(sealed)
         if safeLocation != nil {
             // Privacy invariant: check-ins carrying exact GPS coordinates are
-            // sent immediately in RAM only and never written to disk outbox.
-            sendDirectNostrFanout(sealed: sealed, group: group)
+            // sent immediately in RAM only (never written to disk outbox) and
+            // update delivery status only after real relay confirmation/failure.
+            if canAttemptConfirmedDirectNostr {
+                sendConfirmedDirectNostrFanout(
+                    sealed: sealed,
+                    messageID: messageID,
+                    recipientPubkeys: nostrTargetPubkeys,
+                    hadMeshDelivery: anyMeshConnected
+                )
+            }
         } else {
             enqueueNostrFanout(
                 sealed: sealed,
@@ -577,13 +585,40 @@ final class ChatGroupCoordinator {
     }
 
     private func sendDirectNostrFanout(sealed: Data, group: BitchatGroup) {
+        guard context.isNostrDMRelayConnected() else { return }
         let myFP = context.myNoiseFingerprint()
         let otherMembers = group.members.filter { $0.fingerprint != myFP }
         for member in otherMembers {
-            if let nostrPeerID = context.nostrReachablePeerID(forFingerprint: member.fingerprint) {
-                context.sendGroupMessageViaNostr(sealed, to: nostrPeerID)
-            } else if let pubkeyHex = resolvedNostrPubkeyHex(for: member) {
-                context.sendGroupMessageViaNostr(sealed, toPubkeyHex: pubkeyHex)
+            if let pubkeyHex = resolvedNostrPubkeyHex(for: member) {
+                context.sendGroupMessageViaNostrConfirmed(sealed, toPubkeyHex: pubkeyHex) { _ in }
+            }
+        }
+    }
+
+    private func sendConfirmedDirectNostrFanout(
+        sealed: Data,
+        messageID: String,
+        recipientPubkeys: [String],
+        hadMeshDelivery: Bool
+    ) {
+        guard !recipientPubkeys.isEmpty else { return }
+        let gen = wipeGeneration
+        var remaining = recipientPubkeys.count
+        var anyConfirmed = false
+        for pubkeyHex in recipientPubkeys {
+            context.sendGroupMessageViaNostrConfirmed(sealed, toPubkeyHex: pubkeyHex) { [weak self] accepted in
+                guard let self, self.wipeGeneration == gen else { return }
+                remaining -= 1
+                if accepted {
+                    if !anyConfirmed {
+                        anyConfirmed = true
+                        if !hadMeshDelivery {
+                            self.context.setPrivateMessageDeliveryStatus(.sent, forMessageID: messageID)
+                        }
+                    }
+                } else if remaining == 0 && !anyConfirmed && !hadMeshDelivery {
+                    self.markGroupMessageFailed(messageID)
+                }
             }
         }
     }
