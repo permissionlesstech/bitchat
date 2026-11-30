@@ -205,6 +205,34 @@ struct BLEPrivateMediaReceiptStoreTests {
     }
 
     @Test
+    func explicitDeletionOfQuarantinedIDCommitsTombstone() throws {
+        let root = makeRoot("delete-quarantined")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let damagedPayload = try makePayload(in: root, name: "damaged.jpg")
+        let seed = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(seed.commitAccepted(messageID: messageID, storedURL: damagedPayload))
+        try editLedger(in: root) { ledger in
+            var records = try #require(ledger["records"] as? [String: Any])
+            var record = try #require(records[messageID] as? [String: Any])
+            InvalidRecord.acceptedPathOutsideIncoming.apply(to: &record)
+            records[messageID] = record
+            ledger["records"] = records
+        }
+
+        let store = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(store.state(for: messageID) == .unavailable)
+        #expect(store.recordDeleted(
+            messageIDs: [messageID],
+            payloadRelativePaths: [messageID: "images/incoming/damaged.jpg"]
+        ))
+        #expect(store.state(for: messageID) == .tombstoned)
+        #expect(!FileManager.default.fileExists(atPath: damagedPayload.path))
+
+        let relaunched = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(relaunched.state(for: messageID) == .tombstoned)
+    }
+
+    @Test
     func unknownLedgerVersionFailsClosedForEveryID() throws {
         let root = makeRoot("unknown-version")
         defer { try? FileManager.default.removeItem(at: root) }

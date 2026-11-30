@@ -304,6 +304,8 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
                 pendingUnlinkPaths: relativePaths,
                 recordedAt: date
             )
+            // A committed explicit deletion outranks quarantine.
+            updated.quarantined.remove(messageID)
         }
 
         // Enforce tombstone capacity by evicting oldest tombstones outside this batch.
