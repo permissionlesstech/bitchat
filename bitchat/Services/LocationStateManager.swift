@@ -435,7 +435,9 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
                 return fence.authorizationEpoch
             }
             endLiveRefresh()
-            geocoder.cancelGeocode()
+            // Do not cancel the geocoder here: it also resolves bookmark
+            // names, which do not depend on location access. The epoch bump
+            // already drops a device lookup that is still out.
         } else {
             epoch = fenceLock.withLock { $0.authorizationEpoch }
         }

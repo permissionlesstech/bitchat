@@ -184,7 +184,7 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertTrue(channelsBack)
     }
 
-    func test_permissionRevocation_cancelsGeocodeAndDropsPreRevocationNamesAfterRegrant() async {
+    func test_permissionRevocation_dropsPreRevocationNamesAfterRegrant() async {
         let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
         let geocoder = MockLocationGeocoder()
         geocoder.holdsCompletions = true
@@ -202,14 +202,12 @@ final class LocationStateManagerTests: XCTestCase {
         manager.locationManager(CLLocationManager(), didUpdateLocations: [honolulu])
         let channelsLoaded = await waitUntil { !manager.availableChannels.isEmpty }
         XCTAssertTrue(channelsLoaded)
-        let cancelsBeforeRevocation = geocoder.cancelCallCount
 
         // Revoke while the pre-revocation geocode is still pending.
         locationManager.authorizationStatus = .denied
         manager.locationManager(CLLocationManager(), didChangeAuthorization: .denied)
         let denied = await waitUntil { manager.permissionState == .denied }
         XCTAssertTrue(denied)
-        XCTAssertEqual(geocoder.cancelCallCount, cancelsBeforeRevocation + 1)
         XCTAssertEqual(manager.availableChannels, [])
         XCTAssertEqual(manager.locationNames, [:])
 
@@ -234,6 +232,34 @@ final class LocationStateManagerTests: XCTestCase {
         manager.locationManager(CLLocationManager(), didUpdateLocations: [tokyo])
         let freshLoaded = await waitUntil { manager.locationNames[.city] == "Tokyo" }
         XCTAssertTrue(freshLoaded)
+    }
+
+    func test_permissionRevocation_leavesBookmarkNameLookupRunning() async {
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let geocoder = MockLocationGeocoder()
+        geocoder.holdsCompletions = true
+        geocoder.cancelEndsPendingLookups = true
+        geocoder.enqueue(placemarks: [makePlacemark(country: "United States", administrativeArea: "California")])
+        let manager = LocationStateManager(
+            storage: makeStorage(),
+            locationManager: locationManager,
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        // Bookmarks do not depend on location access, so revoking it must
+        // not cancel the shared geocoder under a bookmark name lookup.
+        manager.addBookmark("9q8")
+        locationManager.authorizationStatus = .denied
+        manager.locationManager(CLLocationManager(), didChangeAuthorization: .denied)
+        let denied = await waitUntil { manager.permissionState == .denied }
+        XCTAssertTrue(denied)
+
+        geocoder.completePending()
+        let named = await waitUntil { manager.bookmarkNames["9q8"] == "California" }
+        XCTAssertTrue(named)
     }
 
     func test_didUpdateLocations_olderGeocodeDoesNotOverwriteNewerFixNames() async {
@@ -622,27 +648,38 @@ private final class MockLocationGeocoder: LocationStateGeocoding {
     /// When set, lookups wait for `completePending()`, as if still out on
     /// the network.
     var holdsCompletions = false
+    /// When set, `cancelGeocode()` ends every held lookup at once with no
+    /// placemarks and a `geocodeCanceled` error, as `CLGeocoder` does.
+    var cancelEndsPendingLookups = false
+    private struct PendingLookup {
+        let complete: () -> Void
+        let cancel: () -> Void
+    }
     private var responses: [Response] = []
-    private var pendingCompletions: [() -> Void] = []
+    private var pendingLookups: [PendingLookup] = []
 
     func enqueue(placemarks: [CLPlacemark]?, error: Error? = nil) {
         responses.append(Response(placemarks: placemarks, error: error))
     }
 
     func completePending() {
-        let completions = pendingCompletions
-        pendingCompletions.removeAll()
-        completions.forEach { $0() }
+        let lookups = pendingLookups
+        pendingLookups.removeAll()
+        lookups.forEach { $0.complete() }
     }
 
     func completePendingReversed() {
-        let completions = pendingCompletions
-        pendingCompletions.removeAll()
-        completions.reversed().forEach { $0() }
+        let lookups = pendingLookups
+        pendingLookups.removeAll()
+        lookups.reversed().forEach { $0.complete() }
     }
 
     func cancelGeocode() {
         cancelCallCount += 1
+        guard cancelEndsPendingLookups else { return }
+        let lookups = pendingLookups
+        pendingLookups.removeAll()
+        lookups.forEach { $0.cancel() }
     }
 
     func reverseGeocodeLocation(
@@ -653,7 +690,10 @@ private final class MockLocationGeocoder: LocationStateGeocoding {
         let response = responses.isEmpty ? Response(placemarks: nil, error: nil) : responses.removeFirst()
         let complete = { completionHandler(response.placemarks, response.error) }
         if holdsCompletions {
-            pendingCompletions.append(complete)
+            pendingLookups.append(PendingLookup(
+                complete: complete,
+                cancel: { completionHandler(nil, CLError(.geocodeCanceled)) }
+            ))
         } else {
             complete()
         }
