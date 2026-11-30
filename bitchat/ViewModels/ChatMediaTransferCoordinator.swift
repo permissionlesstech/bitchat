@@ -243,40 +243,51 @@ final class ChatMediaTransferCoordinator {
     }
 
     #if os(iOS)
-    func processThenSendImage(_ image: UIImage?) {
+    func processThenSendImage(_ image: UIImage?, destination: MediaDestination? = nil) {
         guard let image else { return }
-        prepareAndSendImage(logContext: "Image processing") {
+        prepareAndSendImage(logContext: "Image processing", destination: destination) {
             let processedURL = try ImageUtils.processImage(image)
             return try ChatMediaPreparation.prepareProcessedImagePacket(at: processedURL)
         }
     }
     #elseif os(macOS)
-    func processThenSendImage(from url: URL?) {
+    func processThenSendImage(from url: URL?, destination: MediaDestination? = nil) {
         guard let url else { return }
-        sendImage(from: url)
+        sendImage(from: url, destination: destination)
     }
     #endif
 
-    func sendImage(from sourceURL: URL, cleanup: (() -> Void)? = nil) {
+    func sendImage(from sourceURL: URL, destination: MediaDestination? = nil, cleanup: (() -> Void)? = nil) {
         let prepareImagePacket = self.prepareImagePacket
-        prepareAndSendImage(logContext: "Image send preparation", cleanup: cleanup) {
+        prepareAndSendImage(logContext: "Image send preparation", destination: destination, cleanup: cleanup) {
             try prepareImagePacket(sourceURL)
         }
     }
 
     private func prepareAndSendImage(
         logContext: String,
+        destination: MediaDestination? = nil,
         cleanup: (() -> Void)? = nil,
         work: @escaping @Sendable () throws -> ChatPreparedImage
     ) {
-        guard context.canSendMediaInCurrentContext else {
-            SecureLogger.info("Image send blocked outside mesh/private context", category: .media)
-            cleanup?()
-            context.addSystemMessage(String(localized: "Images are only available in mesh chats.", comment: "System message when an image send is attempted outside mesh chats"))
-            return
+        let targetPeer: PeerID?
+        if let destination {
+            guard destination.allowsImages else {
+                SecureLogger.info("Image send blocked outside mesh/private context", category: .media)
+                cleanup?()
+                context.addSystemMessage(String(localized: "Images are only available in mesh chats.", comment: "System message when an image send is attempted outside mesh chats"))
+                return
+            }
+            targetPeer = destination.targetPeer
+        } else {
+            guard context.canSendMediaInCurrentContext else {
+                SecureLogger.info("Image send blocked outside mesh/private context", category: .media)
+                cleanup?()
+                context.addSystemMessage(String(localized: "Images are only available in mesh chats.", comment: "System message when an image send is attempted outside mesh chats"))
+                return
+            }
+            targetPeer = context.selectedPrivateChatPeer
         }
-
-        let targetPeer = context.selectedPrivateChatPeer
         let generation = imagePreparationBarrier.currentGeneration
         let barrier = imagePreparationBarrier
         let purgeImageCache = self.purgeImageCache
@@ -366,19 +377,21 @@ final class ChatMediaTransferCoordinator {
             )
             context.appendPrivateMessage(message, to: peerID)
         } else {
-            let (displayName, senderPeerID) = context.currentPublicSender()
+            // Public binary media is always a BLE mesh broadcast; never
+            // re-label it with a geohash identity or append it to a location
+            // channel if the user switched tabs/channels during processing.
             message = BitchatMessage(
-                sender: displayName,
+                sender: context.nickname,
                 content: content,
                 timestamp: timestamp,
                 isRelay: false,
                 originalSender: nil,
                 isPrivate: false,
                 recipientNickname: nil,
-                senderPeerID: senderPeerID,
+                senderPeerID: context.myPeerID,
                 deliveryStatus: .sending
             )
-            context.appendPublicMessage(message, to: ConversationID(channelID: context.activeChannel))
+            context.appendPublicMessage(message, to: .mesh)
         }
 
         let key = context.normalizedContentKey(message.content)

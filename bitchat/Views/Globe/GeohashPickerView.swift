@@ -13,6 +13,7 @@ import SwiftUI
 /// precision while framing the cell.
 struct GeohashPickerView: View {
     let activityBeacons: [GlobeActivityBeacon]
+    let isEmbedded: Bool
     let onSelect: (String) -> Void
     let onCancel: () -> Void
 
@@ -37,10 +38,12 @@ struct GeohashPickerView: View {
         initialGeohash: String?,
         nearbyGeohashes: [String] = [],
         activityBeacons: [GlobeActivityBeacon] = [],
+        isEmbedded: Bool = false,
         onSelect: @escaping (String) -> Void,
-        onCancel: @escaping () -> Void
+        onCancel: @escaping () -> Void = {}
     ) {
         self.activityBeacons = activityBeacons
+        self.isEmbedded = isEmbedded
         self.onSelect = onSelect
         self.onCancel = onCancel
         let target = Self.initialTarget(initialGeohash: initialGeohash, nearbyGeohashes: nearbyGeohashes)
@@ -106,8 +109,10 @@ struct GeohashPickerView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         } trailing: {
-            SheetCloseButton(style: .plain, action: onCancel)
-                .foregroundColor(palette.primary)
+            if !isEmbedded {
+                SheetCloseButton(style: .plain, action: onCancel)
+                    .foregroundColor(palette.primary)
+            }
         }
     }
 

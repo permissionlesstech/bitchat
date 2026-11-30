@@ -266,6 +266,9 @@ struct FingerprintView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(macOS)
+        .frame(minWidth: 420, minHeight: 500)
+        #endif
         .themedSheetBackground()
         .onAppear {
             syncAliasDraft(from: fingerprintState, force: true)

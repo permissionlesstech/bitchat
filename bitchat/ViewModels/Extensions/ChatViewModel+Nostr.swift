@@ -86,8 +86,8 @@ extension ChatViewModel {
     }
 
     @MainActor
-    func startGeohashDM(withPubkeyHex hex: String) {
-        nostrCoordinator.startGeohashDM(withPubkeyHex: hex)
+    func startGeohashDM(withPubkeyHex hex: String, inGeohash geohash: String? = nil) {
+        nostrCoordinator.startGeohashDM(withPubkeyHex: hex, inGeohash: geohash)
     }
 
     @MainActor

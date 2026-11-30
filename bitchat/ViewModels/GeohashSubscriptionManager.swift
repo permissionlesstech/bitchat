@@ -32,6 +32,7 @@ protocol GeohashSubscriptionContext: AnyObject {
     func flushPublicMessagePipeline()
     func refreshVisibleMessages(from channel: ChannelID?)
     func addPublicSystemMessage(_ content: String)
+    func addGeohashSystemMessage(_ content: String, geohash: String)
     func drainPendingGeohashSystemMessages() -> [String]
 
     // MARK: Nostr identity & dedup
@@ -58,6 +59,12 @@ protocol GeohashSubscriptionContext: AnyObject {
     var isTeleported: Bool { get }
     /// True when regional channels are known and the geohash is not one of them.
     func isGeohashOutsideRegionalChannels(_ geohash: String) -> Bool
+}
+
+extension GeohashSubscriptionContext {
+    func addGeohashSystemMessage(_ content: String, geohash: String) {
+        addPublicSystemMessage(content)
+    }
 }
 
 extension ChatViewModel: GeohashSubscriptionContext {
@@ -312,12 +319,13 @@ final class GeohashSubscriptionManager {
         // rule 3 in GatewayService).
         if GatewayService.shared.uplinkViaMesh(event: event, geohash: channel.geohash),
            gatewayNoticeGeohashes.insert(channel.geohash).inserted {
-            context.addPublicSystemMessage(
+            context.addGeohashSystemMessage(
                 String(
                     localized: "system.gateway.sent_via_mesh",
                     defaultValue: "sent via mesh gateway",
                     comment: "System message when a geohash message was handed to a mesh internet gateway because no relay is reachable"
-                )
+                ),
+                geohash: channel.geohash
             )
         }
 
