@@ -944,8 +944,8 @@ final class GossipSyncManager {
             guard let self else { return }
             self.messages.remove { _ in true }
             if self.groupMessages.packets.isEmpty {
-                // Persist now rather than waiting for maintenance: a relaunch in
-                // the gap would restore the purged messages from disk.
+                // Wipe the file now rather than waiting for maintenance: a
+                // relaunch in the gap would restore the purged messages from disk.
                 self.archiveDirty = false
                 self.archive?.wipe()
             } else {
