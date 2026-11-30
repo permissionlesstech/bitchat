@@ -208,6 +208,10 @@ private extension ChatViewModelBootstrapper {
                     if groups.contains(where: { $0.members.count > 1 }) {
                         viewModel.groupCoordinator.refreshMemberNostrRoutingFromFavorites()
                     }
+                    if viewModel.groupStore.hasCompleteRosterState,
+                       viewModel.groupOutboxStore?.entries.isEmpty == false {
+                        viewModel.groupCoordinator.flushPendingNostrDeliveries()
+                    }
                     viewModel.syncDirectNostrRoutes()
                 }
             }
@@ -256,6 +260,9 @@ private extension ChatViewModelBootstrapper {
         viewModel.syncDirectNostrRoutes()
         viewModel.messageRouter.flushAllOutbox()
         viewModel.groupCoordinator.refreshMemberNostrRoutingFromFavorites()
+        viewModel.groupOutboxStore?.setOnEntriesRestored { [weak viewModel] in
+            viewModel?.groupCoordinator.flushPendingNostrDeliveries()
+        }
         viewModel.groupCoordinator.flushPendingNostrDeliveries()
         viewModel.privateConversationCoordinator.flushPendingGeohashDMs()
 

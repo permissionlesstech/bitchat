@@ -203,6 +203,48 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertTrue(wiped.entries.isEmpty)
     }
 
+    func test_groupOutboxStore_asyncLoadInvokesRestorationCallbackForDeliveryRecovery() async {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("group_outbox_recovery.sealed")
+
+        let groupID = Data(repeating: 0x44, count: 16)
+        let seeder = GroupOutboxStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: true
+        )
+        _ = seeder.enqueue(GroupOutboxStore.Entry(
+            groupID: groupID,
+            messageID: "m-recover",
+            payload: Data([7, 8, 9]),
+            pendingMemberFingerprints: ["fp-member"],
+            hadMeshDeliveryAtSend: false,
+            createdAt: Date()
+        ))
+        AppSupportFileStore.drainPendingWrites()
+
+        // Cold launch async load: callback registered while load is still in flight
+        // must fire once persisted entries are restored on @MainActor.
+        let coldLaunchStore = GroupOutboxStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: false
+        )
+        let exp = expectation(description: "onEntriesRestored fires after async outbox load")
+        var restoredIDs: [String] = []
+        coldLaunchStore.setOnEntriesRestored {
+            restoredIDs = coldLaunchStore.entries.map(\.messageID)
+            exp.fulfill()
+        }
+
+        await fulfillment(of: [exp], timeout: TestConstants.settleTimeout)
+        XCTAssertEqual(restoredIDs, ["m-recover"])
+    }
+
     func test_gossipMessageArchive_readsLegacyJSONAndRoundTripsBinaryFormat() throws {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

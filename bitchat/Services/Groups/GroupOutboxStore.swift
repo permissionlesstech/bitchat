@@ -115,7 +115,18 @@ final class GroupOutboxStore {
     private var needsPersistAfterLoad = false
     private var removedGroupIDsDuringLoad: Set<Data> = []
     private var lifecycleGeneration: UInt64 = 0
+    private var onEntriesRestored: (() -> Void)?
     private(set) var entries: [Entry] = []
+
+    /// Registers a callback invoked on `@MainActor` when an asynchronous cold-launch
+    /// disk load restores persisted outbox entries (or immediately if entries are
+    /// already loaded and non-empty), so delivery recovery flushes restored items.
+    func setOnEntriesRestored(_ handler: @escaping () -> Void) {
+        onEntriesRestored = handler
+        if !isInitialLoadPending && !entries.isEmpty {
+            handler()
+        }
+    }
 
     init(
         keychain: KeychainManagerProtocol,
@@ -418,6 +429,7 @@ final class GroupOutboxStore {
                 self.removedGroupIDsDuringLoad.removeAll()
                 let shouldFlush = self.needsPersistAfterLoad
                 self.needsPersistAfterLoad = false
+                let restoredPersistedEntries: Bool
                 switch outcome {
                 case .loaded(let decoded, let key):
                     self.cachedKey = key
@@ -430,18 +442,25 @@ final class GroupOutboxStore {
                         let merged = filtered.filter { !existingKeys.contains("\($0.groupID.hexEncodedString()):\($0.messageID)") } + self.entries
                         self.entries = Array(merged.suffix(Self.maxTotalMessages))
                     }
+                    restoredPersistedEntries = !filtered.isEmpty && !self.entries.isEmpty
                 case .empty:
                     self.loadUnavailable = false
+                    restoredPersistedEntries = false
                 case .corrupt:
                     self.loadUnavailable = false
+                    restoredPersistedEntries = false
                     if self.entries.isEmpty {
                         store.removeOffMain()
                     }
                 case .unavailable:
                     self.loadUnavailable = true
+                    restoredPersistedEntries = false
                 }
                 if shouldFlush && !self.loadUnavailable {
                     self.persist()
+                }
+                if restoredPersistedEntries {
+                    self.onEntriesRestored?()
                 }
             }
         }
