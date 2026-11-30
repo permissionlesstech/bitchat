@@ -1093,10 +1093,6 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         publicConversationCoordinator.displayNameForNostrPubkey(pubkeyHex)
     }
 
-    func currentPublicSender() -> (name: String, peerID: PeerID) {
-        publicConversationCoordinator.currentPublicSender()
-    }
-
     @MainActor
     func nicknameForPeer(_ peerID: PeerID) -> String {
         peerIdentityCoordinator.nicknameForPeer(peerID)

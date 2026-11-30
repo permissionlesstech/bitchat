@@ -51,8 +51,6 @@ final class AppChromeModel {
     func setSplitLayoutScreenshotProbe(_ probe: (@MainActor () -> Bool?)?) {
         splitLayoutScreenshotProbe = probe
     }
-    #else
-    var splitLayoutShowsLocation: Bool? { nil }
     #endif
 
     @ObservationIgnored private let chatViewModel: ChatViewModel

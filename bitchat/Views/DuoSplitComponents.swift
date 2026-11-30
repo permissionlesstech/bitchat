@@ -100,7 +100,6 @@ struct NearbyCockpitPane: View {
     @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appTheme) private var theme
-    @ThemedPalette private var palette
 
     @Binding var mode: NearbyCockpitMode
     @Binding var showSidebar: Bool

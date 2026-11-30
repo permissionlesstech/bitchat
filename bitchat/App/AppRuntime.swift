@@ -797,11 +797,17 @@ private extension AppRuntime {
             return false
         }()
 
+        #if os(iOS)
+        let splitLayoutShowsLocation = appChromeModel.splitLayoutShowsLocation
+        #else
+        let splitLayoutShowsLocation: Bool? = nil
+        #endif
+
         switch Self.resolveScreenshotResponse(
             isAppInfoPresented: appChromeModel.isAppInfoPresented,
             hasPrivateChatOpen: chatViewModel.selectedPrivateChatPeer != nil,
             isLocationChannelActive: isLocationChannelActive,
-            splitLayoutShowsLocation: appChromeModel.splitLayoutShowsLocation
+            splitLayoutShowsLocation: splitLayoutShowsLocation
         ) {
         case .warnLocally:
             appChromeModel.triggerScreenshotPrivacyWarning()
