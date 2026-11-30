@@ -202,6 +202,7 @@ enum ImageUtils {
         #else
         try jpegData.write(to: outputURL, options: .atomic)
         #endif
+        AppSupportFileStore.excludeFromBackup(outputURL)
         return outputURL
     }
 
@@ -236,6 +237,7 @@ enum ImageUtils {
             directory = try applicationFilesDirectory().appendingPathComponent("images/outgoing", isDirectory: true)
         }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: BLEIncomingFileStore.mediaProtectionAttributes)
+        AppSupportFileStore.excludeFromBackup(directory)
         return directory.appendingPathComponent(fileName)
     }
 

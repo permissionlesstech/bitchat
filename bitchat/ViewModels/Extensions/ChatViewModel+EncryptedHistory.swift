@@ -66,6 +66,7 @@ extension ChatViewModel {
         historyPersistTask?.cancel()
         historyPersistTask = nil
         encryptedHistoryStore.clearPersistedHistory()
+        PushNotificationExtensionBridge.syncPersistPrivateHistory(false)
         if readReceiptsDefaults.object(forKey: "sentReadReceipts") != nil {
             readReceiptsDefaults.removeObject(forKey: "sentReadReceipts")
         }

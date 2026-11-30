@@ -36,10 +36,11 @@ struct AppRuntimeDependencies {
     var clearDeliveredNotifications: (Set<String>) -> Void = {
         NotificationService.shared.removeDeliveredNotifications(forThreadIdentifiers: $0)
     }
-    var consumePushAuthenticatedHandoff: (_ id: String, _ expectedRecipientPubkeyHex: String) -> PushAuthenticatedHandoff? = { id, expectedRecipient in
+    var consumePushAuthenticatedHandoff: (_ id: String, _ expectedRecipientPubkeyHex: String, _ nostrPrivateKey: Data) -> PushAuthenticatedHandoff? = { id, expectedRecipient, nostrPrivateKey in
         PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
             id: id,
-            expectedRecipientPubkeyHex: expectedRecipient
+            expectedRecipientPubkeyHex: expectedRecipient,
+            nostrPrivateKey: nostrPrivateKey
         )
     }
     #if os(iOS)
@@ -492,8 +493,12 @@ final class AppRuntime: ObservableObject {
             appChromeModel.dismissWalkieTalkie()
             appChromeModel.requestRootTab(.chats)
             if let handoffID = userInfo["bitchat_handoff_id"] as? String,
-               let currentRecipientHex = (try? idBridge.getCurrentNostrIdentity())?.publicKeyHex.lowercased(),
-               let handoff = dependencies.consumePushAuthenticatedHandoff(handoffID, currentRecipientHex) {
+               let currentIdentity = try? idBridge.getCurrentNostrIdentity(),
+               let handoff = dependencies.consumePushAuthenticatedHandoff(
+                   handoffID,
+                   currentIdentity.publicKeyHex.lowercased(),
+                   currentIdentity.privateKey
+               ) {
                 let senderHex = handoff.senderPubkeyHex.lowercased()
                 let targetPeerID = PeerID(str: handoff.peerID) ?? PeerID(nostr_: senderHex)
                 chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)

@@ -444,6 +444,7 @@ struct AppInfoView: View {
                                     onClearPersistedHistory: onClearPersistedHistory
                                 )
                                 persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
+                                PushNotificationExtensionBridge.syncPersistPrivateHistory(persistPrivateHistory)
                                 sendReadReceipts = PrivacyModeSettings.sendReadReceipts
                                 #if os(iOS)
                                 hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
@@ -480,6 +481,7 @@ struct AppInfoView: View {
                                 #if os(iOS)
                                 hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
                                 #endif
+                                PushNotificationExtensionBridge.syncPersistPrivateHistory(newValue)
                                 if !newValue {
                                     onClearPersistedHistory?()
                                 }

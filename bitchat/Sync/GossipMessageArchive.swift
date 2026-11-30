@@ -50,16 +50,19 @@ final class GossipMessageArchive {
             return
         }
         do {
+            let parentDir = fileURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(
-                at: fileURL.deletingLastPathComponent(),
+                at: parentDir,
                 withIntermediateDirectories: true
             )
+            AppSupportFileStore.excludeFromBackup(parentDir)
             let data = Self.encodeBinary(packets)
             var options: Data.WritingOptions = [.atomic]
             #if os(iOS)
             options.insert(.completeFileProtectionUntilFirstUserAuthentication)
             #endif
             try data.write(to: fileURL, options: options)
+            AppSupportFileStore.excludeFromBackup(fileURL)
         } catch {
             SecureLogger.error("Failed to persist gossip archive: \(error)", category: .sync)
         }

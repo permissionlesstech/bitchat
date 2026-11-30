@@ -1,6 +1,9 @@
 import BitLogger
 import BitSecp256k1
 import CryptoKit
+#if canImport(Darwin)
+import Darwin
+#endif
 import Foundation
 
 extension NostrProtocol {
@@ -234,19 +237,99 @@ extension NostrProtocol {
         guard raw.count <= 1024,
               let url = URL(string: raw),
               url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased(),
-              !host.isEmpty,
+              url.user == nil,
+              url.password == nil,
+              let rawHost = url.host?.lowercased(),
+              !rawHost.isEmpty else {
+            return nil
+        }
+        let host: String
+        if rawHost.hasPrefix("["), rawHost.hasSuffix("]"), rawHost.count > 2 {
+            host = String(rawHost.dropFirst().dropLast())
+        } else {
+            host = rawHost
+        }
+        guard !host.isEmpty,
               host != "localhost",
               !host.hasSuffix(".localhost"),
               !host.hasSuffix(".local"),
               !host.hasSuffix(".internal"),
-              !host.hasPrefix("127."),
-              !host.hasPrefix("10."),
-              !host.hasPrefix("192.168."),
-              host != "::1" else {
+              !host.hasSuffix(".home.arpa"),
+              !isNonGlobalIPAddress(host) else {
             return nil
         }
         return url
+    }
+
+    private static func isNonGlobalIPAddress(_ host: String) -> Bool {
+        #if canImport(Darwin)
+        var addr4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
+            return isNonGlobalIPv4(UInt32(bigEndian: addr4.s_addr))
+        }
+        var addr6 = in6_addr()
+        if host.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+            let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+            guard bytes.count == 16 else { return true }
+            // Unspecified (::) and loopback (::1)
+            let first15Zero = bytes[0..<15].allSatisfy { $0 == 0 }
+            if first15Zero && (bytes[15] == 0 || bytes[15] == 1) {
+                return true
+            }
+            // Unique local addresses fc00::/7
+            if (bytes[0] & 0xFE) == 0xFC {
+                return true
+            }
+            // Link-local fe80::/10
+            if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 {
+                return true
+            }
+            // Multicast ff00::/8
+            if bytes[0] == 0xFF {
+                return true
+            }
+            // Documentation 2001:db8::/32
+            if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8 {
+                return true
+            }
+            // IPv4-mapped IPv6 ::ffff:0:0/96
+            let isIPv4Mapped = bytes[0..<10].allSatisfy { $0 == 0 }
+                && bytes[10] == 0xFF
+                && bytes[11] == 0xFF
+            if isIPv4Mapped {
+                let v4 = (UInt32(bytes[12]) << 24)
+                    | (UInt32(bytes[13]) << 16)
+                    | (UInt32(bytes[14]) << 8)
+                    | UInt32(bytes[15])
+                return isNonGlobalIPv4(v4)
+            }
+            return false
+        }
+        #endif
+        return host.hasPrefix("127.")
+            || host.hasPrefix("10.")
+            || host.hasPrefix("192.168.")
+            || host.hasPrefix("169.254.")
+            || host.hasPrefix("0.")
+            || host == "::1"
+            || host == "::"
+    }
+
+    private static func isNonGlobalIPv4(_ ip: UInt32) -> Bool {
+        let a = (ip >> 24) & 0xFF
+        let b = (ip >> 16) & 0xFF
+        let c = (ip >> 8) & 0xFF
+        if a == 0 || a == 10 || a == 127 { return true }
+        if a == 100 && (b >= 64 && b <= 127) { return true }      // 100.64.0.0/10 CGNAT
+        if a == 169 && b == 254 { return true }                   // 169.254.0.0/16 link-local / metadata
+        if a == 172 && (b >= 16 && b <= 31) { return true }       // 172.16.0.0/12 private
+        if a == 192 && b == 0 && (c == 0 || c == 2) { return true } // 192.0.0.0/24, 192.0.2.0/24
+        if a == 192 && b == 168 { return true }                   // 192.168.0.0/16 private
+        if a == 198 && (b == 18 || b == 19) { return true }       // 198.18.0.0/15 benchmark
+        if a == 198 && b == 51 && c == 100 { return true }        // 198.51.100.0/24 TEST-NET-2
+        if a == 203 && b == 0 && c == 113 { return true }         // 203.0.113.0/24 TEST-NET-3
+        if a >= 224 { return true }                               // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+        return false
     }
 
     /// Minimum committed NIP-13 leading-zero bit count required for a note to
