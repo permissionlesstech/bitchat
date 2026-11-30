@@ -130,6 +130,14 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     private var teleportedSet: Set<String> = []
     private var bookmarkMembership: Set<String> = []
     private var resolvingNames: Set<String> = []
+    /// Geohashes whose resolved names were populated in-memory for an active,
+    /// unbookmarked remote destination (teleport/invite) and must not be
+    /// persisted to `bookmarkNamesKey` unless explicitly bookmarked.
+    private var transientDestinationGeohashes: Set<String> = []
+    /// Tracks the latest channel requested via `select(_:)` synchronously so
+    /// fast geocoder completions before the main-actor selection Task finishes
+    /// still recognize the active destination.
+    private var pendingSelectedChannel: ChannelID?
     private var panicGeneration: UInt64 = 0
     private let storage: UserDefaults
 
@@ -306,9 +314,14 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     func select(_ channel: ChannelID) {
         let generation = panicGeneration
+        pendingSelectedChannel = channel
         Task { @MainActor in
             guard self.panicGeneration == generation else { return }
             self.selectedChannel = channel
+            if self.pendingSelectedChannel == channel {
+                self.pendingSelectedChannel = nil
+            }
+            self.pruneStaleTransientDestinationNames()
             if let data = try? JSONEncoder().encode(channel) {
                 self.storage.set(data, forKey: self.selectedChannelKey)
             }
@@ -364,6 +377,9 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         bookmarks.insert(gh, at: 0)
         bookmarkMembership.insert(gh)
         persistBookmarks()
+        if transientDestinationGeohashes.remove(gh) != nil, bookmarkNames[gh] != nil {
+            persistBookmarkNames()
+        }
         resolveBookmarkNameIfNeeded(for: gh)
     }
 
@@ -374,6 +390,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             bookmarks.remove(at: idx)
         }
         bookmarkMembership.remove(gh)
+        transientDestinationGeohashes.remove(gh)
         if bookmarkNames.removeValue(forKey: gh) != nil {
             persistBookmarkNames()
         }
@@ -611,13 +628,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             bookmarkGeocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
                 let resolvedName = placemarks?.first.flatMap { Self.nameForGeohashLength(gh.count, from: $0) }
                 DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.resolvingNames.remove(gh)
-                    guard self.panicGeneration == generation,
-                          self.bookmarkMembership.contains(gh),
-                          let name = resolvedName, !name.isEmpty else { return }
-                    self.bookmarkNames[gh] = name
-                    self.persistBookmarkNames()
+                    self?.applyResolvedBookmarkName(resolvedName, for: gh, generation: generation)
                 }
             }
         }
@@ -648,13 +659,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
                 return uniqueRegions.first
             }()
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.resolvingNames.remove(gh)
-                guard self.panicGeneration == generation,
-                      self.bookmarkMembership.contains(gh),
-                      let finalName, !finalName.isEmpty else { return }
-                self.bookmarkNames[gh] = finalName
-                self.persistBookmarkNames()
+                self?.applyResolvedBookmarkName(finalName, for: gh, generation: generation)
             }
             return
         }
@@ -708,6 +713,51 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         }
     }
 
+    private func applyResolvedBookmarkName(_ name: String?, for geohash: String, generation: UInt64) {
+        resolvingNames.remove(geohash)
+        guard panicGeneration == generation,
+              let name, !name.isEmpty else { return }
+        let isBookmarked = bookmarkMembership.contains(geohash)
+        guard isBookmarked || isSelectedOrPendingLocationGeohash(geohash) else { return }
+        bookmarkNames[geohash] = name
+        if isBookmarked {
+            transientDestinationGeohashes.remove(geohash)
+            persistBookmarkNames()
+        } else {
+            transientDestinationGeohashes.insert(geohash)
+        }
+    }
+
+    private func isSelectedOrPendingLocationGeohash(_ geohash: String) -> Bool {
+        if case .location(let pending) = pendingSelectedChannel,
+           Self.normalizeGeohash(pending.geohash) == geohash {
+            return true
+        }
+        if case .location(let current) = selectedChannel,
+           Self.normalizeGeohash(current.geohash) == geohash {
+            return true
+        }
+        return false
+    }
+
+    private func pruneStaleTransientDestinationNames() {
+        guard !transientDestinationGeohashes.isEmpty else { return }
+        var removedAny = false
+        for gh in Array(transientDestinationGeohashes) {
+            if bookmarkMembership.contains(gh) {
+                transientDestinationGeohashes.remove(gh)
+            } else if !isSelectedOrPendingLocationGeohash(gh) {
+                transientDestinationGeohashes.remove(gh)
+                if bookmarkNames.removeValue(forKey: gh) != nil {
+                    removedAny = true
+                }
+            }
+        }
+        if removedAny {
+            persistBookmarkNames()
+        }
+    }
+
     private func persistBookmarks() {
         if let data = try? JSONEncoder().encode(bookmarks) {
             storage.set(data, forKey: bookmarksKey)
@@ -715,7 +765,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     }
 
     private func persistBookmarkNames() {
-        if let data = try? JSONEncoder().encode(bookmarkNames) {
+        let persisted = bookmarkNames.filter { !transientDestinationGeohashes.contains($0.key) }
+        if let data = try? JSONEncoder().encode(persisted) {
             storage.set(data, forKey: bookmarkNamesKey)
         }
     }
@@ -740,6 +791,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         teleportedSet.removeAll()
         bookmarkMembership.removeAll()
         resolvingNames.removeAll()
+        transientDestinationGeohashes.removeAll()
+        pendingSelectedChannel = nil
         availableChannels = []
         locationNames = [:]
         latestCrewCoordinate = nil

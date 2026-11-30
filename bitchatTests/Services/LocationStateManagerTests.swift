@@ -618,6 +618,81 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertEqual(geocoder.reverseRequests.count, 1)
     }
 
+    func test_resolveBookmarkName_unbookmarkedSelectedDestinationPopulatesInMemoryWithoutPersisting() async throws {
+        let storage = makeStorage()
+        let geocoder = MockLocationGeocoder()
+        geocoder.enqueue(placemarks: [makePlacemark(country: "United States", administrativeArea: "California")])
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .denied),
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: false
+        )
+
+        let destination = GeohashChannel(level: .province, geohash: "9q8")
+        manager.select(.location(destination))
+        manager.resolveBookmarkNameIfNeeded(for: "9q8")
+
+        let resolved = await waitUntil { manager.bookmarkNames["9q8"] == "California" }
+        XCTAssertTrue(resolved)
+        // Transient teleport destination names must not leak to UserDefaults.
+        XCTAssertNil(storage.data(forKey: "locationChannel.bookmarkNames"))
+
+        // Switching back to Mesh prunes the transient destination name.
+        manager.select(.mesh)
+        let pruned = await waitUntil { manager.selectedChannel == .mesh && manager.bookmarkNames["9q8"] == nil }
+        XCTAssertTrue(pruned)
+    }
+
+    func test_resolveBookmarkName_unbookmarkedCompositeDestinationResolvesAndPromotesWhenBookmarked() async throws {
+        let storage = makeStorage()
+        let geocoder = MockLocationGeocoder()
+        for _ in 0..<5 {
+            geocoder.enqueue(placemarks: [makePlacemark(country: "Japan", administrativeArea: "Tokyo")])
+        }
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .denied),
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: false
+        )
+
+        let destination = GeohashChannel(level: .region, geohash: "xn")
+        manager.select(.location(destination))
+        manager.resolveBookmarkNameIfNeeded(for: "xn")
+
+        let resolved = await waitUntil { manager.bookmarkNames["xn"] == "Japan" }
+        XCTAssertTrue(resolved)
+        XCTAssertNil(storage.data(forKey: "locationChannel.bookmarkNames"))
+
+        // Explicitly bookmarking the destination promotes its resolved name to storage.
+        manager.addBookmark("xn")
+        let persistedData = try XCTUnwrap(storage.data(forKey: "locationChannel.bookmarkNames"))
+        let persistedNames = try JSONDecoder().decode([String: String].self, from: persistedData)
+        XCTAssertEqual(persistedNames["xn"], "Japan")
+    }
+
+    func test_resolveBookmarkName_removedBookmarkInFlightIsDiscarded() async {
+        let storage = makeStorage()
+        let geocoder = MockLocationGeocoder()
+        geocoder.holdsCompletions = true
+        geocoder.enqueue(placemarks: [makePlacemark(country: "United States", administrativeArea: "California")])
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .denied),
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: false
+        )
+
+        manager.addBookmark("9q8")
+        manager.removeBookmark("9q8")
+        geocoder.completePending()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertNil(manager.bookmarkNames["9q8"])
+        XCTAssertNil(storage.data(forKey: "locationChannel.bookmarkNames"))
+    }
+
     private func makeStorage() -> UserDefaults {
         let suiteName = "LocationStateManagerTests-\(UUID().uuidString)"
         let storage = UserDefaults(suiteName: suiteName)!

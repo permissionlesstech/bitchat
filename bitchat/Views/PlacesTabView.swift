@@ -600,8 +600,8 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                         }
                         customError = nil
                         activeLocationTitle = nil
-                        locationChannelsModel.resolveBookmarkNameIfNeeded(for: normalized)
                         locationChannelsModel.teleport(to: normalized)
+                        locationChannelsModel.resolveBookmarkNameIfNeeded(for: normalized)
                         let level = GeohashCoverage.level(forLength: normalized.count)
                         activeLocationChannel = GeohashChannel(level: level, geohash: normalized)
                     } label: {
@@ -738,8 +738,8 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     private func enterPickedGeohash(_ geohash: String) {
         guard Geohash.isValidGeohash(geohash) else { return }
         activeLocationTitle = nil
-        locationChannelsModel.resolveBookmarkNameIfNeeded(for: geohash)
         locationChannelsModel.teleport(to: geohash)
+        locationChannelsModel.resolveBookmarkNameIfNeeded(for: geohash)
         let level = GeohashCoverage.level(forLength: geohash.count)
         activeLocationChannel = GeohashChannel(level: level, geohash: geohash)
     }
