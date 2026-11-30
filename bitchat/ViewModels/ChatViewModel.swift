@@ -1019,17 +1019,27 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         publicConversationCoordinator.isGeohashUserBlocked(pubkeyHexLowercased: pubkeyHexLowercased)
     }
     @MainActor
-    func blockGeohashUser(pubkeyHexLowercased: String, displayName: String) {
+    func blockGeohashUser(
+        pubkeyHexLowercased: String,
+        displayName: String,
+        target: ConversationTarget? = nil
+    ) {
         publicConversationCoordinator.blockGeohashUser(
             pubkeyHexLowercased: pubkeyHexLowercased,
-            displayName: displayName
+            displayName: displayName,
+            target: target
         )
     }
     @MainActor
-    func unblockGeohashUser(pubkeyHexLowercased: String, displayName: String) {
+    func unblockGeohashUser(
+        pubkeyHexLowercased: String,
+        displayName: String,
+        target: ConversationTarget? = nil
+    ) {
         publicConversationCoordinator.unblockGeohashUser(
             pubkeyHexLowercased: pubkeyHexLowercased,
-            displayName: displayName
+            displayName: displayName,
+            target: target
         )
     }
 
@@ -1081,10 +1091,6 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     func displayNameForNostrPubkey(_ pubkeyHex: String) -> String {
         publicConversationCoordinator.displayNameForNostrPubkey(pubkeyHex)
-    }
-
-    func currentPublicSender() -> (name: String, peerID: PeerID) {
-        publicConversationCoordinator.currentPublicSender()
     }
 
     @MainActor

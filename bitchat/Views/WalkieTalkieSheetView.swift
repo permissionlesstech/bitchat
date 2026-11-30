@@ -27,16 +27,21 @@ struct WalkieTalkieSheetView: View {
     @ObservedObject private var systemPTT = SystemPTTChannelManager.shared
     #endif
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.contentFlexLayout) private var flexLayout
     @ThemedPalette private var palette
 
     @State private var isSlideCanceling = false
     @State private var isApproachingLock = false
     @State private var padDragOffset: CGSize = .zero
+    @State private var walkieOwnerID = UUID()
 
     /// Whether the user can switch channels from inside the Walkie-Talkie deck.
     /// Switching from a DM to Nearby dismisses the DM sheet cleanly; switching
     /// between DMs updates the active conversation in place.
     var allowsChannelSwitching: Bool = true
+    /// True when embedded inside the Nearby Live Mesh Cockpit on iPhone Duo
+    /// (hides modal close chrome and defers alerts to the root container).
+    var isEmbedded: Bool = false
 
     private var currentTarget: VoiceNoteTarget {
         if let peerID = privateConversationModel.selectedPeerID {
@@ -184,50 +189,87 @@ struct WalkieTalkieSheetView: View {
     }
 
     var body: some View {
-        VStack(spacing: 16) {
-            topHeader
+        Group {
+            if let flex = flexLayout, !isEmbedded {
+                // Flex / Tabletop radio posture: channel status & live talker
+                // sit on the propped upper half above the crease; the tactile
+                // push-to-talk deck & controls rest flat on the lower half.
+                VStack(spacing: 0) {
+                    VStack(spacing: 12) {
+                        topHeader
+                        liveModeCard
+                        if let talker = activeTalker {
+                            incomingTalkerBanner(nickname: talker)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+                    .padding(.top, ChromeMetrics.sheetHeaderTopPadding)
+                    .frame(height: flex.topHeight)
 
-            liveModeCard
+                    ContentRowGap(height: flex.gapHeight)
 
-            if let talker = activeTalker {
-                incomingTalkerBanner(nickname: talker)
+                    VStack(spacing: 12) {
+                        Spacer(minLength: 4)
+                        pttCenterPad
+                        Spacer(minLength: 4)
+                        bottomControlsRow
+                    }
+                    .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+                    .padding(.bottom, 16)
+                    .frame(height: flex.bottomHeight)
+                }
+            } else {
+                VStack(spacing: 16) {
+                    topHeader
+
+                    liveModeCard
+
+                    if let talker = activeTalker {
+                        incomingTalkerBanner(nickname: talker)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    pttCenterPad
+
+                    Spacer(minLength: 4)
+
+                    bottomControlsRow
+                }
+                .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+                .padding(.top, isEmbedded ? 12 : ChromeMetrics.sheetHeaderTopPadding)
+                .padding(.bottom, 20)
             }
-
-            Spacer(minLength: 4)
-
-            pttCenterPad
-
-            Spacer(minLength: 4)
-
-            bottomControlsRow
         }
-        .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
-        .padding(.top, ChromeMetrics.sheetHeaderTopPadding)
-        .padding(.bottom, 20)
-        .themedSheetBackground()
+        .modifier(WalkieBackgroundModifier(isEmbedded: isEmbedded))
         .foregroundColor(palette.primary)
         #if os(macOS)
         .frame(minWidth: 380, minHeight: 500)
         #endif
         .onAppear {
             #if os(iOS)
-            UIApplication.shared.isIdleTimerDisabled = true
+            if !isEmbedded {
+                UIApplication.shared.isIdleTimerDisabled = true
+            }
             #endif
         }
         .onDisappear {
             #if os(iOS)
-            UIApplication.shared.isIdleTimerDisabled = false
+            if !isEmbedded {
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
             #endif
             if voiceRecordingVM.state.isActive && !voiceRecordingVM.isLockedRecording {
-                voiceRecordingVM.cancel()
+                voiceRecordingVM.controlRemoved(owner: walkieOwnerID)
             }
         }
         .alert(
             Text(String(localized: "voice.error.title", defaultValue: "Recording error", comment: "Title of the voice recording error alert")),
             isPresented: Binding(
-                get: { voiceRecordingVM.showAlert },
+                get: { !isEmbedded && voiceRecordingVM.showAlert },
                 set: { isPresented in
-                    guard !isPresented, voiceRecordingVM.showAlert else { return }
+                    guard !isPresented, !isEmbedded, voiceRecordingVM.showAlert else { return }
                     Task { @MainActor in
                         voiceRecordingVM.showAlert = false
                     }
@@ -357,10 +399,12 @@ struct WalkieTalkieSheetView: View {
 
             Spacer(minLength: 8)
 
-            SheetCloseButton {
-                dismiss()
+            if !isEmbedded {
+                SheetCloseButton {
+                    dismiss()
+                }
+                .foregroundColor(palette.primary)
             }
-            .foregroundColor(palette.primary)
         }
     }
 
@@ -625,7 +669,11 @@ struct WalkieTalkieSheetView: View {
                             return
                         }
                         if voiceRecordingVM.state == .idle {
-                            voiceRecordingVM.start(shouldShow: true, target: currentTarget)
+                            voiceRecordingVM.start(
+                                shouldShow: true,
+                                target: currentTarget,
+                                owner: walkieOwnerID
+                            )
                         }
                         if voiceRecordingVM.state.isActive {
                             padDragOffset = value.translation
@@ -651,6 +699,7 @@ struct WalkieTalkieSheetView: View {
                         if voiceRecordingVM.isLockedRecording {
                             // Tapping the locked pad stops and sends.
                             voiceRecordingVM.stopLockedRecording(
+                                owner: walkieOwnerID,
                                 completion: conversationUIModel.sendVoiceNote(at:target:)
                             )
                             return
@@ -660,9 +709,12 @@ struct WalkieTalkieSheetView: View {
                         isApproachingLock = false
                         padDragOffset = .zero
                         if shouldCancel {
-                            voiceRecordingVM.cancel()
+                            voiceRecordingVM.cancel(owner: walkieOwnerID)
                         } else {
-                            voiceRecordingVM.finish(completion: conversationUIModel.sendVoiceNote(at:target:))
+                            voiceRecordingVM.finish(
+                                owner: walkieOwnerID,
+                                completion: conversationUIModel.sendVoiceNote(at:target:)
+                            )
                         }
                     }
             )
@@ -675,16 +727,23 @@ struct WalkieTalkieSheetView: View {
             .accessibilityAction {
                 guard canTalk else { return }
                 if voiceRecordingVM.state.isActive {
-                    voiceRecordingVM.finish(completion: conversationUIModel.sendVoiceNote(at:target:))
+                    voiceRecordingVM.finish(
+                        owner: walkieOwnerID,
+                        completion: conversationUIModel.sendVoiceNote(at:target:)
+                    )
                 } else {
-                    voiceRecordingVM.start(shouldShow: true, target: currentTarget)
+                    voiceRecordingVM.start(
+                        shouldShow: true,
+                        target: currentTarget,
+                        owner: walkieOwnerID
+                    )
                 }
             }
 
             // Secondary gesture hint / locked-mode cancel action
             if voiceRecordingVM.isLockedRecording {
                 Button(role: .destructive) {
-                    voiceRecordingVM.cancel()
+                    voiceRecordingVM.cancel(owner: walkieOwnerID)
                 } label: {
                     Label(
                         String(localized: "common.cancel", defaultValue: "Cancel", comment: "Cancel locked recording"),
@@ -885,5 +944,18 @@ private struct PTTAudioHaloView: View {
             .scaleEffect(outerHaloScale)
             .animation(.easeOut(duration: 0.08), value: voiceRecordingVM.audioLevel)
             .animation(.easeOut(duration: 0.16), value: voiceRecordingVM.state.isActive)
+    }
+}
+
+private struct WalkieBackgroundModifier: ViewModifier {
+    let isEmbedded: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEmbedded {
+            content
+        } else {
+            content.themedSheetBackground()
+        }
     }
 }

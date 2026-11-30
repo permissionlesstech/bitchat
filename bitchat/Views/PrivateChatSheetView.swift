@@ -7,6 +7,7 @@ struct ContentPrivateChatSheetView: View {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
+    @Environment(\.contentFlexLayout) private var flexLayout
     private let pttPreferences = PTTPreferences.shared
 
     @Binding var showSidebar: Bool
@@ -32,6 +33,9 @@ struct ContentPrivateChatSheetView: View {
     let headerHeight: CGFloat
     let onSendMessage: () -> Void
     @Binding var mediaPickerMode: MediaPickerMode?
+    /// True when hosted inline in the trailing pane of iPhone Duo's book split
+    /// layout (matches adjacent floating top bar height and skips sheet chrome).
+    var isInline: Bool = false
 
     private var activePrivateSearchMessageID: String? {
         guard isSearchPresented,
@@ -71,184 +75,45 @@ struct ContentPrivateChatSheetView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let headerState = privateConversationModel.selectedHeaderState {
-                AppTopBar(style: .sheet) {
-                    HStack(spacing: 6) {
-                        Button(action: {
-                            withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                                privateConversationModel.endConversation()
-                            }
-                        }) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: ChromeMetrics.backChevronSize, weight: .semibold))
-                                .foregroundColor(palette.primary)
-                                .frame(width: 28, height: ChromeMetrics.iconTapSize)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(
-                            String(localized: "content.accessibility.back_to_main_chat", comment: "Accessibility label for returning to main chat")
-                        )
-
-                        ContentPrivateHeaderInfoButton(
-                            headerState: headerState,
-                            headerHeight: headerHeight,
-                            onShowGroupInfo: { showGroupInfoSheet = true }
-                        )
+        let content = Group {
+            if let flex = flexLayout, !isInline {
+                // Flex / Tabletop posture: header + readable timeline above
+                // the crease; composer + transport caption flat below.
+                VStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        privateHeaderBar
+                        privateSearchBar
+                        privateTimelineList
                     }
-                } trailing: {
-                    if headerState.isGroupConversation {
-                        TopBarIconButton(
-                            systemImage: "location.north.line.fill",
-                            accessibilityLabel: String(localized: "crew.radar.title", defaultValue: "Crew Radar", comment: "Title of the Offline Crew Mode radar sheet"),
-                            color: palette.accent,
-                            action: {
-                                isTextFieldFocused.wrappedValue = false
-                                showCrewRadarSheet = true
-                            }
-                        )
-                    }
+                    .frame(height: flex.topHeight)
 
-                    if !headerState.conversationPeerID.isGeoDM {
-                        let someoneSpeaking = conversationUIModel.activeTalkerInCurrentContext(
-                            selectedPeerID: headerState.conversationPeerID
-                        ) != nil
-                        TopBarIconButton(
-                            systemImage: "radio",
-                            accessibilityLabel: String(localized: "walkie.accessibility.open", defaultValue: "Open walkie-talkie", comment: "Accessibility label for the header walkie-talkie button"),
-                            color: someoneSpeaking ? Color.red : (pttPreferences.liveVoiceEnabled ? palette.accent : palette.secondary),
-                            action: {
-                                isTextFieldFocused.wrappedValue = false
-                                showWalkieTalkieSheet = true
-                            }
-                        )
-                        .modifier(PulsingOpacityModifier(active: someoneSpeaking))
-                    }
+                    ContentRowGap(height: flex.gapHeight)
 
-                    TopBarIconButton(
-                        systemImage: "magnifyingglass",
-                        accessibilityLabel: String(localized: "chat.search.accessibility", defaultValue: "Search in chat", comment: "Accessibility label for in-chat search toggle button"),
-                        color: isSearchPresented ? palette.accent : palette.secondary,
-                        action: {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                isSearchPresented.toggle()
-                                if !isSearchPresented {
-                                    searchTask?.cancel()
-                                    searchQuery = ""
-                                    privateSearchMatches = []
-                                    searchMatchIndex = nil
-                                }
-                            }
-                        }
-                    )
-
-                    let activeTimer = privateConversationModel.disappearingTimer(for: headerState.conversationPeerID)
-                    Menu {
-                        ForEach(DisappearingTimer.allCases) { option in
-                            Button {
-                                privateConversationModel.setDisappearingTimer(
-                                    option,
-                                    for: headerState.conversationPeerID
-                                )
-                            } label: {
-                                HStack {
-                                    Text(option.displayName)
-                                    if activeTimer == option {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: activeTimer.iconName)
-                            .font(.system(size: ChromeMetrics.iconSize, weight: .medium))
-                            .foregroundColor(activeTimer == .off ? palette.secondary : Color.orange)
-                            .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
-                            .contentShape(Rectangle())
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        privacyCaption
+                        privateComposer
                     }
-                    .menuStyle(.borderlessButton)
-                    .accessibilityLabel(
-                        String(localized: "chat.timer.label", defaultValue: "Disappearing messages", comment: "Accessibility label for disappearing messages menu")
-                    )
+                    .frame(height: flex.bottomHeight)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    privateHeaderBar
+                    privateSearchBar
+                    privateTimelineList
+                    privacyCaption
+                    privateComposer
                 }
             }
-
-            if isSearchPresented {
-                let matches = privateSearchMatches
-                let peerMessages = privateConversationModel.selectedPeerID.map { privateInboxModel.messages(for: $0) } ?? []
-                let timelineToken = "\(privateConversationModel.selectedPeerID?.id ?? "")|\(peerMessages.count)|\(peerMessages.first?.id ?? "")|\(peerMessages.last?.id ?? "")|\(peerMessages.last?.content.utf8.count ?? 0)"
-                ChatSearchBar(
-                    query: $searchQuery,
-                    matchCount: matches.count,
-                    activeMatchIndex: searchMatchIndex,
-                    onPrevious: {
-                        guard !matches.isEmpty else { return }
-                        if let current = searchMatchIndex {
-                            searchMatchIndex = (current - 1 + matches.count) % matches.count
-                        } else {
-                            searchMatchIndex = matches.count - 1
-                        }
-                        searchJumpNonce &+= 1
-                    },
-                    onNext: {
-                        guard !matches.isEmpty else { return }
-                        if let current = searchMatchIndex {
-                            searchMatchIndex = (current + 1) % matches.count
-                        } else {
-                            searchMatchIndex = 0
-                        }
-                        searchJumpNonce &+= 1
-                    },
-                    onClose: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            searchTask?.cancel()
-                            isSearchPresented = false
-                            searchQuery = ""
-                            privateSearchMatches = []
-                            searchMatchIndex = nil
-                        }
-                    }
-                )
-                .onChange(of: searchQuery) { _, newQuery in
-                    schedulePrivateSearch(for: newQuery, jumpToLatest: true)
-                }
-                .onChange(of: timelineToken) { _, _ in
-                    schedulePrivateSearch(for: searchQuery, jumpToLatest: false)
-                }
-            }
-
-            PrivateMessageListView(
-                privatePeer: privateConversationModel.selectedPeerID,
-                isAtBottom: $isAtBottomPrivate,
-                selectedMessageSender: $selectedMessageSender,
-                selectedMessageSenderID: $selectedMessageSenderID,
-                imagePreviewURL: $imagePreviewURL,
-                windowCountPrivate: $windowCountPrivate,
-                showSidebar: $showSidebar,
-                isTextFieldFocused: isTextFieldFocused,
-                highlightedMessageID: activePrivateSearchMessageID,
-                jumpRequestID: searchJumpNonce
-            )
-            .themedSurface()
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // Swipe-right-to-leave lives on the message list only. On the
-            // whole sheet it preempted the composer's press-and-hold mic
-            // gesture (a high-priority ancestor drag cancels child gestures
-            // within milliseconds — same starvation as the image-reveal bug).
-            .highPriorityGesture(swipeToLeaveGesture)
-
-            privacyCaption
-
-            ContentComposerView(
-                draftModel: draftModel,
-                isTextFieldFocused: isTextFieldFocused,
-                voiceRecordingVM: voiceRecordingVM,
-                onSendMessage: onSendMessage,
-                mediaPickerMode: $mediaPickerMode
-            )
         }
-        .themedSheetBackground()
+
+        Group {
+            if isInline {
+                content
+            } else {
+                content.themedSheetBackground()
+            }
+        }
         .foregroundColor(palette.primary)
         .sheet(isPresented: $showGroupInfoSheet) {
             if let peerID = privateConversationModel.selectedPeerID, peerID.isGroup {
@@ -294,6 +159,196 @@ struct ContentPrivateChatSheetView: View {
             searchQuery = ""
             searchMatchIndex = nil
         }
+    }
+
+    @ViewBuilder
+    private var privateHeaderBar: some View {
+        if let headerState = privateConversationModel.selectedHeaderState {
+            AppTopBar(style: isInline ? .floating : .sheet) {
+                HStack(spacing: 6) {
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                            privateConversationModel.endConversation()
+                        }
+                    }) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: ChromeMetrics.backChevronSize, weight: .semibold))
+                            .foregroundColor(palette.primary)
+                            .frame(width: 28, height: ChromeMetrics.iconTapSize)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        String(localized: "content.accessibility.back_to_main_chat", comment: "Accessibility label for returning to main chat")
+                    )
+
+                    ContentPrivateHeaderInfoButton(
+                        headerState: headerState,
+                        headerHeight: headerHeight,
+                        onShowGroupInfo: { showGroupInfoSheet = true }
+                    )
+                }
+            } trailing: {
+                if headerState.isGroupConversation {
+                    TopBarIconButton(
+                        systemImage: "location.north.line.fill",
+                        accessibilityLabel: String(localized: "crew.radar.title", defaultValue: "Crew Radar", comment: "Title of the Offline Crew Mode radar sheet"),
+                        color: palette.accent,
+                        action: {
+                            isTextFieldFocused.wrappedValue = false
+                            showCrewRadarSheet = true
+                        }
+                    )
+                }
+
+                if !headerState.conversationPeerID.isGeoDM {
+                    let someoneSpeaking = conversationUIModel.activeTalkerInCurrentContext(
+                        selectedPeerID: headerState.conversationPeerID
+                    ) != nil
+                    TopBarIconButton(
+                        systemImage: "radio",
+                        accessibilityLabel: String(localized: "walkie.accessibility.open", defaultValue: "Open walkie-talkie", comment: "Accessibility label for the header walkie-talkie button"),
+                        color: someoneSpeaking ? Color.red : (pttPreferences.liveVoiceEnabled ? palette.accent : palette.secondary),
+                        action: {
+                            isTextFieldFocused.wrappedValue = false
+                            showWalkieTalkieSheet = true
+                        }
+                    )
+                    .modifier(PulsingOpacityModifier(active: someoneSpeaking))
+                }
+
+                TopBarIconButton(
+                    systemImage: "magnifyingglass",
+                    accessibilityLabel: String(localized: "chat.search.accessibility", defaultValue: "Search in chat", comment: "Accessibility label for in-chat search toggle button"),
+                    color: isSearchPresented ? palette.accent : palette.secondary,
+                    action: {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isSearchPresented.toggle()
+                            if !isSearchPresented {
+                                searchTask?.cancel()
+                                searchQuery = ""
+                                privateSearchMatches = []
+                                searchMatchIndex = nil
+                            }
+                        }
+                    }
+                )
+
+                let activeTimer = privateConversationModel.disappearingTimer(for: headerState.conversationPeerID)
+                Menu {
+                    ForEach(DisappearingTimer.allCases) { option in
+                        Button {
+                            privateConversationModel.setDisappearingTimer(
+                                option,
+                                for: headerState.conversationPeerID
+                            )
+                        } label: {
+                            HStack {
+                                Text(option.displayName)
+                                if activeTimer == option {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: activeTimer.iconName)
+                        .font(.system(size: ChromeMetrics.iconSize, weight: .medium))
+                        .foregroundColor(activeTimer == .off ? palette.secondary : Color.orange)
+                        .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .accessibilityLabel(
+                    String(localized: "chat.timer.label", defaultValue: "Disappearing messages", comment: "Accessibility label for disappearing messages menu")
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var privateSearchBar: some View {
+        if isSearchPresented {
+            let matches = privateSearchMatches
+            let peerMessages = privateConversationModel.selectedPeerID.map { privateInboxModel.messages(for: $0) } ?? []
+            let timelineToken = "\(privateConversationModel.selectedPeerID?.id ?? "")|\(peerMessages.count)|\(peerMessages.first?.id ?? "")|\(peerMessages.last?.id ?? "")|\(peerMessages.last?.content.utf8.count ?? 0)"
+            ChatSearchBar(
+                query: $searchQuery,
+                matchCount: matches.count,
+                activeMatchIndex: searchMatchIndex,
+                onPrevious: {
+                    guard !matches.isEmpty else { return }
+                    if let current = searchMatchIndex {
+                        searchMatchIndex = (current - 1 + matches.count) % matches.count
+                    } else {
+                        searchMatchIndex = matches.count - 1
+                    }
+                    searchJumpNonce &+= 1
+                },
+                onNext: {
+                    guard !matches.isEmpty else { return }
+                    if let current = searchMatchIndex {
+                        searchMatchIndex = (current + 1) % matches.count
+                    } else {
+                        searchMatchIndex = 0
+                    }
+                    searchJumpNonce &+= 1
+                },
+                onClose: {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        searchTask?.cancel()
+                        isSearchPresented = false
+                        searchQuery = ""
+                        privateSearchMatches = []
+                        searchMatchIndex = nil
+                    }
+                }
+            )
+            .onChange(of: searchQuery) { _, newQuery in
+                schedulePrivateSearch(for: newQuery, jumpToLatest: true)
+            }
+            .onChange(of: timelineToken) { _, _ in
+                schedulePrivateSearch(for: searchQuery, jumpToLatest: false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var privateTimelineList: some View {
+        let list = PrivateMessageListView(
+            privatePeer: privateConversationModel.selectedPeerID,
+            isAtBottom: $isAtBottomPrivate,
+            selectedMessageSender: $selectedMessageSender,
+            selectedMessageSenderID: $selectedMessageSenderID,
+            imagePreviewURL: $imagePreviewURL,
+            windowCountPrivate: $windowCountPrivate,
+            showSidebar: $showSidebar,
+            isTextFieldFocused: isTextFieldFocused,
+            highlightedMessageID: activePrivateSearchMessageID,
+            jumpRequestID: searchJumpNonce
+        )
+        .themedSurface()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+        if isInline {
+            list
+        } else {
+            // Swipe-right-to-leave lives on the message list only. On the
+            // whole sheet it preempted the composer's press-and-hold mic
+            // gesture. Disabled inline so dragging across the hinge pane never
+            // dismisses the selected chat unexpectedly.
+            list.highPriorityGesture(swipeToLeaveGesture)
+        }
+    }
+
+    private var privateComposer: some View {
+        ContentComposerView(
+            draftModel: draftModel,
+            isTextFieldFocused: isTextFieldFocused,
+            voiceRecordingVM: voiceRecordingVM,
+            onSendMessage: onSendMessage,
+            mediaPickerMode: $mediaPickerMode
+        )
     }
 
     private var swipeToLeaveGesture: some Gesture {

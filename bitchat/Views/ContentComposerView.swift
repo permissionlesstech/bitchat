@@ -23,6 +23,10 @@ struct ContentComposerView: View {
 
     @State private var isSlideCanceling = false
     @State private var micDragOffsetX: CGFloat = 0
+    @State private var micOwnerID = UUID()
+    @State private var pressStartedHold = false
+    @State private var pressFinishedNormally = false
+    @GestureState private var isMicPressed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -446,7 +450,7 @@ private extension ContentComposerView {
                 .foregroundColor(palette.secondary)
                 .lineLimit(1)
             }
-            Button(action: voiceRecordingVM.cancel) {
+            Button(action: { voiceRecordingVM.cancel() }) {
                 Label(Strings.cancel, systemImage: "xmark.circle")
                     .labelStyle(.iconOnly)
                     .font(.bitchatSystem(size: 18))
@@ -476,7 +480,11 @@ private extension ContentComposerView {
                 mediaPickerMode = .photoLibrary
             }
             .onLongPressGesture(minimumDuration: 0.3) {
-                mediaPickerMode = .camera
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    mediaPickerMode = .camera
+                } else {
+                    mediaPickerMode = .photoLibrary
+                }
             }
             .accessibilityLabel(Strings.attachPhoto)
             .accessibilityHint(Strings.attachPhotoHint)
@@ -484,7 +492,11 @@ private extension ContentComposerView {
             // The long-press → camera path is unreachable for VoiceOver users;
             // mirror it as a named action.
             .accessibilityAction(named: Text(String(localized: "content.accessibility.take_photo", comment: "Accessibility action name for taking a photo with the camera"))) {
-                mediaPickerMode = .camera
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    mediaPickerMode = .camera
+                } else {
+                    mediaPickerMode = .photoLibrary
+                }
             }
         #else
         Button(action: { mediaPickerMode = .photoLibrary }) {
@@ -566,11 +578,17 @@ private extension ContentComposerView {
                 .contentShape(Circle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
+                        .updating($isMicPressed) { _, pressed, _ in
+                            pressed = true
+                        }
                         .onChanged { value in
-                            if !voiceRecordingVM.state.isActive && voiceRecordingVM.state == .idle {
+                            if !pressStartedHold {
+                                pressStartedHold = true
+                                pressFinishedNormally = false
                                 voiceRecordingVM.start(
                                     shouldShow: conversationUIModel.canSendVoiceInCurrentContext,
-                                    target: currentVoiceNoteTarget
+                                    target: currentVoiceNoteTarget,
+                                    owner: micOwnerID
                                 )
                             }
                             if voiceRecordingVM.state.isActive {
@@ -585,16 +603,42 @@ private extension ContentComposerView {
                         }
                         .onEnded { _ in
                             let cancelNow = isSlideCanceling
+                            pressFinishedNormally = true
+                            pressStartedHold = false
                             isSlideCanceling = false
                             micDragOffsetX = 0
                             if cancelNow {
-                                voiceRecordingVM.cancel()
+                                voiceRecordingVM.cancel(owner: micOwnerID)
                             } else {
-                                voiceRecordingVM.finish(completion: conversationUIModel.sendVoiceNote(at:target:))
+                                voiceRecordingVM.finish(
+                                    owner: micOwnerID,
+                                    completion: conversationUIModel.sendVoiceNote(at:target:)
+                                )
                             }
                         }
                 )
         )
+        .onChange(of: isMicPressed) { _, pressed in
+            guard !pressed else { return }
+            // System touch cancellation (fold/unfold, alert, incoming call, or
+            // iOS mic permission prompt) resets `@GestureState` without firing
+            // `DragGesture.onEnded`. Cancel the hold cleanly so recording never
+            // outlives the press.
+            if !pressFinishedNormally && pressStartedHold {
+                pressStartedHold = false
+                isSlideCanceling = false
+                micDragOffsetX = 0
+                voiceRecordingVM.cancel(owner: micOwnerID)
+            }
+            pressFinishedNormally = false
+        }
+        .onDisappear {
+            pressStartedHold = false
+            pressFinishedNormally = false
+            isSlideCanceling = false
+            micDragOffsetX = 0
+            voiceRecordingVM.controlRemoved(owner: micOwnerID)
+        }
         .accessibilityLabel(Strings.recordVoice)
         .accessibilityValue(
             voiceRecordingVM.state.isActive
@@ -609,11 +653,15 @@ private extension ContentComposerView {
         // give it a start/stop toggle as the default action.
         .accessibilityAction {
             if voiceRecordingVM.state.isActive {
-                voiceRecordingVM.finish(completion: conversationUIModel.sendVoiceNote(at:target:))
+                voiceRecordingVM.finish(
+                    owner: micOwnerID,
+                    completion: conversationUIModel.sendVoiceNote(at:target:)
+                )
             } else {
                 voiceRecordingVM.start(
                     shouldShow: conversationUIModel.canSendVoiceInCurrentContext,
-                    target: currentVoiceNoteTarget
+                    target: currentVoiceNoteTarget,
+                    owner: micOwnerID
                 )
             }
         }
