@@ -28,6 +28,10 @@ extension ChatViewModel {
         isPanicResetting = true
         defer { isPanicResetting = false }
 
+        // Pre-sign push gateway revocation BEFORE tearing down networking or
+        // erasing Keychain credentials, without blocking local wipe on network.
+        let pushRevocation = PushWakeupService.shared.preparePanicRevocation()
+
         // Stop internet and location-presence work before clearing identity or
         // state. These services cancel their subscriptions and delayed tasks,
         // so old callbacks cannot reconnect during the transaction.
@@ -156,6 +160,13 @@ extension ChatViewModel {
         WaveformCache.shared.resetForPanic()
         ImageDownsampler.resetForPanic()
         CashuTokenDecoder.resetForPanic()
+        CashuWalletStore.shared.wipe()
+        NostrPeerInteropStore.shared.resetForPanic()
+        CrewRadarStore.shared.wipe()
+        LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
+        DeviceLinkingService.shared.resetForPanic()
+        PushWakeupService.shared.resetForPanic(revocation: pushRevocation)
+        PublicChatModel.clearPersistedLastViewedMeshTimestamp()
         Color.clearPeerColorCache()
 
         // Drop private group outbox, keys, and rosters (keychain + disk)

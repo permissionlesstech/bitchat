@@ -611,6 +611,27 @@ final class BLEService: NSObject {
         sendAnnounce(forceSend: true)
     }
 
+    /// Atomically reloads `NoiseEncryptionService` from Keychain after an
+    /// identity restore or Mac ↔ iPhone device link (preserving the newly
+    /// imported Curve25519 static key and Ed25519 signing key).
+    func reloadIdentityFromKeychain() {
+        onEngine {
+            noisePacketHandler.resetForPanic()
+            pendingNoiseSessionQueues.removeAll()
+            noiseService.clearEphemeralStateForPanic()
+            let reloaded = NoiseEncryptionService(
+                keychain: keychain,
+                ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
+            )
+            noiseService = reloaded
+            configureNoiseServiceCallbacks(for: reloaded)
+            refreshPeerIdentity()
+            selfBroadcastTracker.removeAll()
+            announceThrottle.reset()
+        }
+        requestPeerDataPublish()
+    }
+
     func resetIdentityForPanic(
         currentNickname: String,
         restartServices: Bool = true

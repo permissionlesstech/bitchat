@@ -411,7 +411,7 @@ final class GeohashSubscriptionManager {
 
         let filter = NostrFilter.giftWrapsFor(
             pubkey: currentIdentity.publicKeyHex,
-            since: Date().addingTimeInterval(-TransportConfig.nostrDMSubscribeLookbackSeconds)
+            since: Date().addingTimeInterval(-TransportConfig.nostrNIP59SubscribeLookbackSeconds)
         )
 
         context.nostrRelayManager?.subscribe(filter: filter, id: "chat-messages") { [weak self] event in
@@ -429,6 +429,16 @@ final class GeohashSubscriptionManager {
         guard let context else { return }
         let relayManager = context.nostrRelayManager ?? NostrRelayManager.shared
         guard !relayManager.hasRegisteredSubscription(id: "chat-messages") else { return }
+        setupNostrMessageHandling()
+    }
+
+    /// Replaces the account DM / group gift-wrap subscription against the current
+    /// Nostr identity (e.g. after restoring a backup or completing device linking).
+    @MainActor
+    func replaceNostrMessageHandlingSubscription() {
+        guard let context else { return }
+        let relayManager = context.nostrRelayManager ?? NostrRelayManager.shared
+        relayManager.unsubscribe(id: "chat-messages")
         setupNostrMessageHandling()
     }
 }

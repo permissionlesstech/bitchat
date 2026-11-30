@@ -56,6 +56,7 @@ extension ChatViewModel {
             from: conversations,
             nostrKeyMapping: nostrKeyMapping,
             geoDMGeohashByPeerID: geoDMGeohashByPeerID,
+            nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
             sentReadReceipts: sentReadReceipts,
             synchronous: true
         )
@@ -175,11 +176,30 @@ extension ChatViewModel {
             endPrivateChat()
         }
 
+        var deletedIDs: [String] = []
+        var deletedKeys: [String] = [peerID.id, pinKey]
+        var latestTimestamp = Date()
         for id in peerIDsToRemove {
+            let existingMessages = conversations.conversationsByID[.directPeer(id)]?.messages ?? []
+            for msg in existingMessages {
+                deletedIDs.append(msg.id)
+                if msg.timestamp > latestTimestamp {
+                    latestTimestamp = msg.timestamp
+                }
+            }
+            deletedKeys.append(id.id)
+            if let mappedNostr = nostrKeyMapping[id] {
+                deletedKeys.append(mappedNostr)
+            }
             conversations.removeConversation(.directPeer(id))
             encryptedHistoryStore.setTimer(.off, for: id)
             removeGeoDMGeohash(for: id)
         }
+        encryptedHistoryStore.recordDeletedPrivateMessages(
+            messageIDs: deletedIDs,
+            keys: deletedKeys,
+            deletedAt: latestTimestamp
+        )
         _ = pruneSentReadReceipts(keeping: conversations.directMessageIDs())
 
         // Remove any favorite entry for this contact so the deleted chat
@@ -197,6 +217,31 @@ extension ChatViewModel {
         }
 
         flushPersistedPrivateHistorySynchronously()
+    }
+
+    /// Immediately inserts a standard NIP-17 DM already decrypted by
+    /// `bitchatNotificationServiceExtension` when the user taps the notification,
+    /// so the opened chat displays the sender name and message without waiting for
+    /// Nostr relays to reconnect and replay the gift wrap.
+    func ingestPushDecryptedStandardNIP17Message(
+        messageID: String,
+        content: String,
+        senderPubkeyHex: String,
+        peerID: PeerID,
+        timestamp: Date
+    ) {
+        let normalizedPubkey = senderPubkeyHex.lowercased()
+        NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: normalizedPubkey)
+        registerNostrKeyMapping(normalizedPubkey, for: peerID)
+        privateConversationCoordinator.handleStandardNIP17Message(
+            messageID: messageID,
+            content: content,
+            senderPubkey: normalizedPubkey,
+            convKey: peerID,
+            messageTimestamp: timestamp,
+            isSelfCopy: false
+        )
+        markPrivateChatRead(peerID)
     }
 
     func pruneExpiredPrivateMessages(for peerID: PeerID, now: Date = Date()) {
@@ -270,16 +315,24 @@ extension ChatViewModel {
     }
 
     private func applyRestoredPrivateHistory(_ snapshot: EncryptedHistoryStore.Snapshot) {
-        for (rawPeerID, nostrKey) in snapshot.nostrKeyMapping {
-            let peerID = PeerID(str: rawPeerID)
-            if nostrKeyMapping[peerID] == nil {
-                registerNostrKeyMapping(nostrKey, for: peerID)
+        // Restore wire modes and geohash tags BEFORE key mappings so external
+        // standard NIP-17 account conversations immediately register direct Nostr routes.
+        for (pubkey, rawMode) in snapshot.nostrWireModesByPubkey {
+            if let mode = NostrPeerWireMode(rawValue: rawMode),
+               NostrPeerInteropStore.shared.mode(forPubkeyHex: pubkey) == nil {
+                NostrPeerInteropStore.shared.recordMode(mode, forPubkeyHex: pubkey)
             }
         }
         for (rawPeerID, geohash) in snapshot.geoDMGeohashByPeerID {
             let peerID = PeerID(str: rawPeerID)
             if geoDMGeohashByPeerID[peerID] == nil {
                 registerGeoDMGeohash(geohash, for: peerID)
+            }
+        }
+        for (rawPeerID, nostrKey) in snapshot.nostrKeyMapping {
+            let peerID = PeerID(str: rawPeerID)
+            if nostrKeyMapping[peerID] == nil {
+                registerNostrKeyMapping(nostrKey, for: peerID)
             }
         }
         if !snapshot.sentReadReceipts.isEmpty {
@@ -307,6 +360,7 @@ extension ChatViewModel {
                 from: self.conversations,
                 nostrKeyMapping: self.nostrKeyMapping,
                 geoDMGeohashByPeerID: self.geoDMGeohashByPeerID,
+                nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
                 sentReadReceipts: self.sentReadReceipts
             )
             self.historyPersistTask = nil

@@ -209,6 +209,10 @@ enum PrivacyModeSettings {
         case .stealth:
             activation.setUserTorEnabled(true)
             NotificationPrivacySettings.setHideMessagePreviews(true, in: defaults)
+            CrewRadarStore.shared.wipe()
+            LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
+            Task { await PushWakeupService.shared.handleStealthModeActivated() }
+            PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: defaults)
             onClearPersistedHistory?()
         }
     }

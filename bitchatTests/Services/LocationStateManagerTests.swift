@@ -412,6 +412,38 @@ final class LocationStateManagerTests: XCTestCase {
         return CLPlacemark(placemark: placemark)
     }
 
+    func test_freshCrewCoordinate_rejectsStaleFixAndAcceptsFreshFix() async {
+        let storage = makeStorage()
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        manager.setCrewCoordinateCaptureEnabled(true)
+
+        let baseTime = Date(timeIntervalSince1970: 1_800_000_000)
+        let loc = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194),
+            altitude: 0,
+            horizontalAccuracy: 12,
+            verticalAccuracy: 12,
+            timestamp: baseTime
+        )
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [loc])
+        let updated = await waitUntil { manager.latestCrewFixTimestamp == baseTime }
+        XCTAssertTrue(updated)
+
+        // Fresh within maxAge -> returned
+        let fresh = manager.freshCrewCoordinate(maxAge: 120, now: baseTime.addingTimeInterval(30))
+        XCTAssertNotNil(fresh)
+        XCTAssertEqual(fresh?.accuracyMeters, 12)
+
+        // Stale beyond maxAge -> rejected (nil) so stale coordinates are never re-broadcast as fresh
+        let stale = manager.freshCrewCoordinate(maxAge: 120, now: baseTime.addingTimeInterval(180))
+        XCTAssertNil(stale)
+    }
+
     private func waitUntil(
         timeout: TimeInterval = TestConstants.settleTimeout,
         condition: @escaping @MainActor () -> Bool

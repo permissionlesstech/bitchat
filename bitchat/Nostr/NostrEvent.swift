@@ -65,6 +65,15 @@ struct NostrEvent: Codable, Sendable {
         return true
     }
     
+    /// Returns a copy with its NIP-01 `id` computed and `sig` cleared (used for unsigned NIP-17 rumors).
+    func withComputedEventId() throws -> NostrEvent {
+        let (eventId, _) = try calculateEventId()
+        var copy = self
+        copy.id = eventId
+        copy.sig = nil
+        return copy
+    }
+
     func sign(with key: BitSecp256k1.SchnorrPrivateKey) throws -> NostrEvent {
         let (eventId, eventIdHash) = try calculateEventId()
         

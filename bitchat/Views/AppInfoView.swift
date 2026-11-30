@@ -10,7 +10,10 @@ struct AppInfoView: View {
     @ThemedPalette private var palette
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel: PrivateConversationModel?
     @ObservedObject private var bridgeService = BridgeService.shared
+    @ObservedObject private var pushWakeupService = PushWakeupService.shared
+    @ObservedObject private var cashuWallet = CashuWalletStore.shared
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
     /// hides the topology row entirely.
@@ -32,6 +35,10 @@ struct AppInfoView: View {
     var onTripleTapPanic: (() -> Void)? = nil
 
     @State private var showTopology = false
+    @State private var showCashuWalletSheet = false
+    @State private var showIdentitySyncSheet = false
+    @State private var pushWakeupEnabled = PushWakeupSettings.isEnabled()
+    @State private var pushGatewayInput = PushWakeupSettings.effectiveGatewayURL()
     @State private var privacyMode = PrivacyModeSettings.mode
     @State private var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
     @State private var sendReadReceipts = PrivacyModeSettings.sendReadReceipts
@@ -766,6 +773,7 @@ struct AppInfoView: View {
                             set: { newValue in
                                 hideMessagePreviews = newValue
                                 NotificationPrivacySettings.hideMessagePreviews = newValue
+                                PushNotificationExtensionBridge.syncHideMessagePreviews(newValue)
                             }
                         )
                     )
@@ -776,6 +784,117 @@ struct AppInfoView: View {
                             .foregroundColor(secondaryTextColor)
                     }
                 }
+            }
+
+            // Wallet, Backup & Multi-Device, and Background Push Wake-Ups
+            VStack(alignment: .leading, spacing: 12) {
+                SectionHeader(verbatim: String(localized: "app_info.settings.everyday_tools.title", defaultValue: "WALLET & SYNC", comment: "Section header for Pocket Wallet, Backup/Linked Devices, and Push Wake-Ups"))
+
+                settingsCard {
+                    Button {
+                        showCashuWalletSheet = true
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(localized: "cashu.wallet.title", defaultValue: "Pocket Wallet", comment: "Title of the built-in offline Cashu ecash wallet sheet"))
+                                    .bitchatFont(size: 13, weight: .semibold)
+                                    .foregroundColor(textColor)
+                                Text(verbatim: "\(cashuWallet.spendableBalance(unit: "sat")) sat")
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(secondaryTextColor)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(secondaryTextColor)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                settingsCard {
+                    Button {
+                        showIdentitySyncSheet = true
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(localized: "identity.sync.title", defaultValue: "Backup & Linked Devices", comment: "Title of the Identity Backup and Mac/iPhone Linking sheet"))
+                                    .bitchatFont(size: 13, weight: .semibold)
+                                    .foregroundColor(textColor)
+                                Text(String(localized: "identity.sync.subtitle", defaultValue: "Keep your keys, contacts, and groups across devices.", comment: "Subtitle of the Identity Backup and Linking sheet"))
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(secondaryTextColor)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(secondaryTextColor)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                settingsCard {
+                    settingToggle(
+                        title: Text(String(localized: "push.wakeup.title", defaultValue: "Background Push Wake-Ups", comment: "Settings toggle title for opt-in blinded background push wake-ups")),
+                        subtitle: Text(String(localized: "push.wakeup.subtitle", defaultValue: "Receives silent wake pings over Tor so Nostr DMs arrive while backgrounded. Always off in Stealth Mode.", comment: "Settings toggle subtitle for blinded background push wake-ups")),
+                        isOn: Binding(
+                            get: { pushWakeupEnabled && privacyMode == .everyday },
+                            set: { newValue in
+                                pushWakeupEnabled = newValue
+                                Task {
+                                    await pushWakeupService.configure(enabled: newValue, gatewayURL: pushGatewayInput)
+                                }
+                            }
+                        )
+                    )
+                    .disabled(privacyMode == .stealth)
+
+                    if pushWakeupEnabled && privacyMode == .everyday {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                TextField(
+                                    String(localized: "push.wakeup.gateway_placeholder", defaultValue: "https://bitchat-push.fly.dev", comment: "Placeholder for the optional push wakeup gateway URL"),
+                                    text: $pushGatewayInput
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .autocorrectionDisabled()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .keyboardType(.URL)
+                                #endif
+                                Button {
+                                    Task {
+                                        await pushWakeupService.configure(enabled: true, gatewayURL: pushGatewayInput)
+                                    }
+                                } label: {
+                                    Text(String(localized: "push.wakeup.save", defaultValue: "Save", comment: "Button to save the push wakeup gateway URL"))
+                                        .bitchatFont(size: 12, weight: .semibold)
+                                        .foregroundColor(palette.accent)
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            pushWakeupStatusLabel
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showCashuWalletSheet) {
+                CashuWalletSheetView()
+            }
+            .sheet(isPresented: $showIdentitySyncSheet) {
+                IdentitySyncSheetView(
+                    currentNickname: nicknameBinding?.wrappedValue ?? "",
+                    groupStore: privateConversationModel?.groupStore ?? GroupStore(keychain: KeychainManager.makeDefault(), persistsToDisk: false),
+                    onNicknameRestored: { newNick in
+                        nicknameBinding?.wrappedValue = newNick
+                        onCommitNickname?()
+                    },
+                    onIdentityReloaded: { previousNostrIdentity in
+                        privateConversationModel?.reloadIdentityAfterRestore(previousNostrIdentity: previousNostrIdentity)
+                    }
+                )
             }
 
             // Danger zone
@@ -812,6 +931,30 @@ struct AppInfoView: View {
             }
         }
         .padding()
+    }
+
+    @ViewBuilder
+    private var pushWakeupStatusLabel: some View {
+        switch pushWakeupService.state {
+        case .registered(let host, _):
+            Text(String(localized: "push.wakeup.status.registered", defaultValue: "Registered on \(host)", comment: "Status shown when background push wake-ups are registered with a gateway"))
+                .bitchatFont(size: 11)
+                .foregroundColor(palette.accent)
+        case .registering:
+            Text(String(localized: "push.wakeup.status.registering", defaultValue: "Registering with push gateway…", comment: "Status shown while registering with the push gateway"))
+                .bitchatFont(size: 11)
+                .foregroundColor(secondaryTextColor)
+        case .awaitingToken:
+            Text(String(localized: "push.wakeup.status.awaiting_token", defaultValue: "Waiting for APNs device token…", comment: "Status shown while waiting for iOS APNs token"))
+                .bitchatFont(size: 11)
+                .foregroundColor(secondaryTextColor)
+        case .failed(let message):
+            Text(message)
+                .bitchatFont(size: 11)
+                .foregroundColor(palette.alertRed)
+        case .disabled:
+            EmptyView()
+        }
     }
 
     private func selectLanguage(_ code: String?) {

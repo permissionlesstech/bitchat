@@ -225,8 +225,8 @@ struct GroupInfoSheet: View {
         privateConversationModel.group(for: groupPeerID)
     }
 
-    private var isCreator: Bool {
-        group?.creatorFingerprint == privateConversationModel.myNoiseFingerprint
+    private var isAdmin: Bool {
+        group?.isAdmin(fingerprint: privateConversationModel.myNoiseFingerprint) == true
     }
 
     private var addableCandidates: [GroupInviteCandidate] {
@@ -324,9 +324,33 @@ struct GroupInfoSheet: View {
                                             )
                                             .bitchatFont(size: 11)
                                             .foregroundColor(.orange)
+                                        } else if group.isAdmin(fingerprint: member.fingerprint) {
+                                            Label(
+                                                String(localized: "groups.state.admin", defaultValue: "Co-Admin", comment: "Badge label for a group co-admin"),
+                                                systemImage: "shield.fill"
+                                            )
+                                            .bitchatFont(size: 11)
+                                            .foregroundColor(palette.accentBlue)
                                         }
                                         Spacer()
-                                        if isCreator && member.fingerprint != group.creatorFingerprint {
+                                        if isAdmin && member.fingerprint != group.creatorFingerprint && member.fingerprint != privateConversationModel.myNoiseFingerprint {
+                                            Button {
+                                                if group.isAdmin(fingerprint: member.fingerprint) {
+                                                    _ = privateConversationModel.demoteCoAdmin(fingerprint: member.fingerprint, in: groupPeerID)
+                                                } else {
+                                                    _ = privateConversationModel.promoteCoAdmin(fingerprint: member.fingerprint, in: groupPeerID)
+                                                }
+                                            } label: {
+                                                Text(
+                                                    group.isAdmin(fingerprint: member.fingerprint)
+                                                        ? String(localized: "groups.action.demote", defaultValue: "Demote", comment: "Button to demote a group co-admin")
+                                                        : String(localized: "groups.action.promote", defaultValue: "Make Admin", comment: "Button to promote a group member to co-admin")
+                                                )
+                                                .bitchatFont(size: 11, weight: .semibold)
+                                                .foregroundColor(palette.accentBlue)
+                                            }
+                                            .buttonStyle(.plain)
+
                                             Button(role: .destructive) {
                                                 removeMember(member.fingerprint)
                                             } label: {
@@ -350,7 +374,7 @@ struct GroupInfoSheet: View {
                             }
                         }
 
-                        if isCreator && group.members.count < BitchatGroup.maxMembers {
+                        if isAdmin && group.members.count < BitchatGroup.maxMembers {
                             VStack(alignment: .leading, spacing: 8) {
                                 ThemedSectionLabel(text: String(localized: "groups.info.add_header", defaultValue: "Add Members", comment: "Section header for inviting more contacts to a group").uppercased())
 

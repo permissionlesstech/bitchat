@@ -21,6 +21,7 @@ struct ContentPrivateChatSheetView: View {
     @Binding var showWalkieTalkieSheet: Bool
     @ThemedPalette private var palette
     @State private var showGroupInfoSheet = false
+    @State private var showCrewRadarSheet = false
     @State private var isSearchPresented = false
     @State private var searchQuery = ""
     @State private var searchMatchIndex: Int? = nil
@@ -72,6 +73,18 @@ struct ContentPrivateChatSheetView: View {
                         )
                     }
                 } trailing: {
+                    if headerState.isGroupConversation {
+                        TopBarIconButton(
+                            systemImage: "location.north.line.fill",
+                            accessibilityLabel: String(localized: "crew.radar.title", defaultValue: "Crew Radar", comment: "Title of the Offline Crew Mode radar sheet"),
+                            color: palette.accent,
+                            action: {
+                                isTextFieldFocused.wrappedValue = false
+                                showCrewRadarSheet = true
+                            }
+                        )
+                    }
+
                     if !headerState.conversationPeerID.isGeoDM {
                         let someoneSpeaking = conversationUIModel.activeTalkerInCurrentContext(
                             selectedPeerID: headerState.conversationPeerID
@@ -214,6 +227,25 @@ struct ContentPrivateChatSheetView: View {
                 GroupInfoSheet(groupPeerID: peerID)
                     .environment(privateConversationModel)
                     .environment(peerListModel)
+            }
+        }
+        .sheet(isPresented: $showCrewRadarSheet) {
+            if let peerID = privateConversationModel.selectedPeerID,
+               peerID.isGroup,
+               let group = privateConversationModel.group(for: peerID) {
+                CrewRadarSheetView(
+                    group: group,
+                    crewInviteURL: privateConversationModel.crewInviteURL(for: group),
+                    onSendLocationBeacon: { beacon in
+                        privateConversationModel.sendCrewLocationBeacon(beacon, to: peerID)
+                    },
+                    onSendCheckIn: { status, beacon in
+                        privateConversationModel.sendCrewCheckIn(status, location: beacon, to: peerID)
+                    },
+                    onOpenWalkieTalkie: {
+                        showWalkieTalkieSheet = true
+                    }
+                )
             }
         }
         .sheet(isPresented: $showWalkieTalkieSheet) {

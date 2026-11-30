@@ -530,6 +530,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     @MainActor
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID) {
         nostrKeyMapping[peerID] = pubkey
+        if peerID.isGeoDM,
+           geoDMGeohashByPeerID[peerID] == nil,
+           NostrPeerInteropStore.shared.mode(forPubkeyHex: pubkey) == .standardNIP17Plaintext {
+            syncDirectNostrRoutes()
+        }
     }
 
     /// Binds a GeoDM conversation key to the geohash whose derived identity owns it.
@@ -537,6 +542,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) {
         guard peerID.isGeoDM, !geohash.isEmpty else { return }
         geoDMGeohashByPeerID[peerID] = geohash
+        if let pubkey = nostrKeyMapping[peerID],
+           NostrPeerInteropStore.shared.mode(forPubkeyHex: pubkey) == .standardNIP17Plaintext {
+            syncDirectNostrRoutes()
+        }
     }
 
     @MainActor
@@ -1164,6 +1173,18 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                         routes[fullID] = pubkeyHex
                     }
                 }
+            }
+        }
+
+        // 3. External NIP-17 account DM peers without a Noise identity or geohash.
+        for (peerID, rawPubkey) in nostrKeyMapping where peerID.isGeoDM && geoDMGeohashByPeerID[peerID] == nil {
+            guard let pubkeyHex = FavoritesPersistenceService.nostrPubkeyHex(from: rawPubkey),
+                  !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex),
+                  NostrPeerInteropStore.shared.mode(forPubkeyHex: pubkeyHex) == .standardNIP17Plaintext else {
+                continue
+            }
+            if routes[peerID] == nil {
+                routes[peerID] = pubkeyHex
             }
         }
 
