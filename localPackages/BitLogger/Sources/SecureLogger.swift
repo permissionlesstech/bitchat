@@ -352,7 +352,7 @@ public extension SecureLogger {
         lines.append("# exported_utc=\(exportedAt) entries=\(entries.count) active_level=\(minimumLevel.rawValue)")
         for entry in entries {
             let ts = exportTimestampFormatter.string(from: entry.timestamp)
-            lines.append("\(ts) [\(entry.level.shortLabel)] [\(entry.category)] [\(entry.fileName):\(entry.line)] \(entry.message)")
+            lines.append("\(ts) [\(entry.level.shortLabel)] [\(entry.category)] [\(entry.fileName):\(entry.line) \(entry.function)] \(entry.message)")
         }
         timestampFormatterLock.unlock()
         return lines.joined(separator: "\n") + "\n"
@@ -404,14 +404,6 @@ public extension SecureLogger {
         #if DEBUG
         guard shouldLog(.error) else { return }
         log(message(), category: category, level: .error, file: file, line: line, function: function)
-        #endif
-    }
-
-    static func fault(_ message: @autoclosure () -> String, category: OSLog = .noise,
-                      file: String = #file, line: Int = #line, function: String = #function) {
-        #if DEBUG
-        guard shouldLog(.fault) else { return }
-        log(message(), category: category, level: .fault, file: file, line: line, function: function)
         #endif
     }
 
