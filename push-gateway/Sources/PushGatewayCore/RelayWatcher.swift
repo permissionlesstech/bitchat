@@ -180,10 +180,10 @@ public final class RelayWatcher: @unchecked Sendable {
                 _ = ws.close()
                 return
             }
-            let pubkeys = self.store.allRegisteredPubkeys
             self.lock.withLock {
                 self.socketsByURL[url] = ws
             }
+            let pubkeys = self.store.allRegisteredPubkeys
             if let msg = self.makeSubscriptionFrame(for: pubkeys) {
                 ws.send(msg)
             }
@@ -209,11 +209,11 @@ public final class RelayWatcher: @unchecked Sendable {
         }
         #else
         let task = session.webSocketTask(with: url)
-        let pubkeys = store.allRegisteredPubkeys
         lock.withLock {
             tasksByURL[url] = task
         }
         task.resume()
+        let pubkeys = store.allRegisteredPubkeys
         if let msg = makeSubscriptionFrame(for: pubkeys) {
             task.send(.string(msg)) { _ in }
         }
