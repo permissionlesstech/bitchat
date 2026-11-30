@@ -30,6 +30,7 @@ struct CrewRadarSheetView: View {
 
     @State private var showInviteCopied = false
     @State private var statusBanner: String?
+    @State private var pendingPinBroadcast = false
 
     private var isStealthMode: Bool {
         PrivacyModeSettings.mode == .stealth
@@ -69,7 +70,27 @@ struct CrewRadarSheetView: View {
             radarStore.pruneExpired()
             if !isStealthMode && radarStore.isSharingLocation(for: group.groupID) {
                 locationManager.setCrewCoordinateCaptureEnabled(true)
+                locationManager.beginLiveRefresh()
             }
+        }
+        .onDisappear {
+            pendingPinBroadcast = false
+            locationManager.endLiveRefresh()
+        }
+        .onChange(of: locationManager.permissionState) { _, newState in
+            if newState == .authorized, !isStealthMode, radarStore.isSharingLocation(for: group.groupID) {
+                locationManager.setCrewCoordinateCaptureEnabled(true)
+                locationManager.beginLiveRefresh()
+            }
+        }
+        .onChange(of: locationManager.latestCrewFixTimestamp) { _, _ in
+            guard pendingPinBroadcast,
+                  let beacon = currentBeaconIfSharing(maxAge: 30) else {
+                return
+            }
+            pendingPinBroadcast = false
+            onSendLocationBeacon(beacon)
+            statusBanner = String(localized: "crew.radar.pin_sent", defaultValue: "Encrypted pin sent to crew", comment: "Confirmation after broadcasting an encrypted location pin")
         }
         .task(id: radarStore.nextExpiryDate(for: group.groupID)) {
             while !Task.isCancelled,
@@ -172,7 +193,11 @@ struct CrewRadarSheetView: View {
                         locationManager.setCrewCoordinateCaptureEnabled(enabled)
                         if enabled {
                             locationManager.enableLocationChannels()
+                            locationManager.beginLiveRefresh()
                             broadcastCurrentPinIfAvailable()
+                        } else {
+                            pendingPinBroadcast = false
+                            locationManager.endLiveRefresh()
                         }
                     }
                 )) {
@@ -338,16 +363,18 @@ struct CrewRadarSheetView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func currentBeaconIfSharing() -> CrewLocationBeacon? {
+    private func currentBeaconIfSharing(
+        maxAge: TimeInterval = LocationStateManager.maxCrewFixAgeSeconds
+    ) -> CrewLocationBeacon? {
         guard !isStealthMode,
               radarStore.isSharingLocation(for: group.groupID),
-              let coord = ownCoordinate else {
+              let fix = locationManager.freshCrewCoordinate(maxAge: maxAge) else {
             return nil
         }
-        let acc = UInt16(min(65_535, max(1, Int(locationManager.latestCrewAccuracyMeters ?? 15))))
+        let acc = UInt16(min(65_535, max(1, Int(fix.accuracyMeters))))
         return CrewLocationBeacon(
-            latitude: coord.latitude,
-            longitude: coord.longitude,
+            latitude: fix.coordinate.latitude,
+            longitude: fix.coordinate.longitude,
             accuracyMeters: acc,
             headingDegrees: nil,
             batteryPercent: Self.currentBatteryPercent(),
@@ -357,14 +384,22 @@ struct CrewRadarSheetView: View {
 
     private func broadcastCurrentPinIfAvailable() {
         guard !isStealthMode else { return }
-        if let beacon = currentBeaconIfSharing() {
+        if !radarStore.isSharingLocation(for: group.groupID) {
+            radarStore.setLocationSharing(true, for: group.groupID)
+        }
+        locationManager.setCrewCoordinateCaptureEnabled(true)
+        locationManager.enableLocationChannels()
+        locationManager.beginLiveRefresh()
+        locationManager.refreshChannels()
+        // Only broadcast immediately if we already have a fix from the last 10 seconds;
+        // otherwise wait for CoreLocation to deliver a fresh fix and auto-send on arrival.
+        if let beacon = currentBeaconIfSharing(maxAge: 10) {
+            pendingPinBroadcast = false
             onSendLocationBeacon(beacon)
             statusBanner = String(localized: "crew.radar.pin_sent", defaultValue: "Encrypted pin sent to crew", comment: "Confirmation after broadcasting an encrypted location pin")
         } else {
-            locationManager.setCrewCoordinateCaptureEnabled(true)
-            locationManager.enableLocationChannels()
-            locationManager.refreshChannels()
-            statusBanner = String(localized: "crew.radar.acquiring_gps", defaultValue: "Acquiring GPS fix… tap again in a moment", comment: "Status message while waiting for CoreLocation fix")
+            pendingPinBroadcast = true
+            statusBanner = String(localized: "crew.radar.acquiring_gps", defaultValue: "Acquiring fresh GPS fix…", comment: "Status message while waiting for a fresh CoreLocation fix")
         }
     }
 
