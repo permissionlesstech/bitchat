@@ -571,6 +571,7 @@ struct ContentView: View {
                 }
             }
             .environment(appChromeModel)
+            .environment(locationChannelsModel)
         }
         .sheet(isPresented: $showCreateGroupSheet) {
             CreateGroupSheet(

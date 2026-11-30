@@ -816,6 +816,10 @@ final class ChatGroupCoordinator {
             mentions: nil
         )
 
+        if context.absorbFinalizedGroupVoiceNote(message, in: groupPeerID) {
+            return
+        }
+
         guard context.appendPrivateMessage(message, to: groupPeerID) else { return }
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == groupPeerID

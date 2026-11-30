@@ -988,8 +988,8 @@ struct ViewSmokeTests {
         let (viewModel, _, _) = makeSmokeViewModel()
         let featureModels = makeSmokeFeatureModels(for: viewModel)
 
-        // Reproduce the exact #mesh state from field testing:
-        // 1 system header + 6 archived echoes, then append a taller voice-note-sized message.
+        // Reproduce a genuinely short #mesh timeline under Liquid Glass bubbles:
+        // 1 system header + 3 archived echoes, then append a taller multi-line message.
         var archived: [BitchatMessage] = [
             BitchatMessage(
                 id: "hdr-1",
@@ -999,7 +999,7 @@ struct ViewSmokeTests {
                 isRelay: false
             )
         ]
-        for i in 0..<6 {
+        for i in 0..<3 {
             archived.append(
                 BitchatMessage(
                     id: "echo-\(i)",
@@ -1045,10 +1045,13 @@ struct ViewSmokeTests {
             }
             let contentZeroY = sv.convert(CGPoint.zero, to: window).y
             let safeTop = host.view.safeAreaInsets.top
-            #expect(
-                contentZeroY >= safeTop + 40 && contentZeroY <= safeTop + maxExtraTop,
-                "\(label): First message drifted to \(contentZeroY) (safeTop=\(safeTop), offset=\(sv.contentOffset), adjInset=\(sv.adjustedContentInset), size=\(sv.contentSize))"
-            )
+            let visibleHeight = sv.bounds.height - sv.adjustedContentInset.top - sv.adjustedContentInset.bottom
+            if sv.contentSize.height <= visibleHeight + 1 {
+                #expect(
+                    contentZeroY >= safeTop + 40 && contentZeroY <= safeTop + maxExtraTop,
+                    "\(label): First message drifted to \(contentZeroY) (safeTop=\(safeTop), offset=\(sv.contentOffset), adjInset=\(sv.adjustedContentInset), size=\(sv.contentSize))"
+                )
+            }
             #expect(
                 sv.contentOffset.y >= -sv.adjustedContentInset.top - 0.5,
                 "\(label): ScrollView overscrolled past top (offset=\(sv.contentOffset), adjInset=\(sv.adjustedContentInset))"

@@ -112,10 +112,28 @@ final class ChatOutgoingCoordinator {
 
 private extension ChatOutgoingCoordinator {
     func sendMeshPublicMessage(originalContent: String, trimmed: String, mentions: [String]) {
+        let timestamp = Date()
+        // Use the cross-device deterministic `MeshMessageIdentity.stableID` for
+        // regular public mesh messages so sender and receivers share the exact
+        // same message ID (fixing mesh reactions and bridged dedup). Keep
+        // unique UUIDs for reaction control payloads so toggling the same
+        // emoji repeatedly never collides on message ID.
+        let messageID: String
+        if MessageInteractionCodec.parseReaction(from: trimmed) == nil {
+            messageID = MeshMessageIdentity.stableID(
+                senderIDHex: context.myPeerID.toShort().id,
+                timestampMs: MeshMessageIdentity.millisecondTimestamp(timestamp),
+                content: trimmed
+            )
+        } else {
+            messageID = UUID().uuidString
+        }
+
         let message = BitchatMessage(
+            id: messageID,
             sender: context.nickname,
             content: trimmed,
-            timestamp: Date(),
+            timestamp: timestamp,
             isRelay: false,
             senderPeerID: context.myPeerID,
             mentions: mentions.isEmpty ? nil : mentions
