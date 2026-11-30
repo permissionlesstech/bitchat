@@ -69,7 +69,12 @@ private final class MockChatGroupContext: ChatGroupContext {
 
     func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) {}
     func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID) {}
-    func broadcastGroupMessagePayload(_ payload: Data) {}
+    var isStealthMode: Bool = false
+    var broadcastedGroupPayloads: [Data] = []
+
+    func broadcastGroupMessagePayload(_ payload: Data) {
+        broadcastedGroupPayloads.append(payload)
+    }
     func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
         sentNostrInvitesByPubkey.append((payload, pubkeyHex))
     }
@@ -742,6 +747,89 @@ struct ChatGroupCoordinatorContextTests {
                 return true
             }
             return false
+        })
+    }
+
+    @Test
+    func crewLocationBeaconsAndLocationCheckInsNeverPersistToGroupOutbox() throws {
+        let me = TestIdentity(seed: 0x31, nickname: "me")
+        let member = TestIdentity(seed: 0x32, nickname: "teammate")
+        let context = MockChatGroupContext(identity: me)
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        context.groupOutboxStore = outbox
+        context.dmRelayConnected = false
+
+        let peerPubkey = String(repeating: "cd", count: 32)
+        let peerMember = GroupMember(
+            fingerprint: member.fingerprint,
+            signingKey: member.member.signingKey,
+            nickname: member.nickname,
+            nostrPubkeyHex: peerPubkey
+        )
+        let crewGroup = BitchatGroup(
+            groupID: groupID,
+            name: "trail-crew",
+            epoch: 1,
+            members: [me.member, peerMember],
+            creatorFingerprint: me.fingerprint,
+            crewModeEnabled: true
+        )
+        #expect(context.groupStore.upsert(crewGroup, key: groupKey))
+
+        let coordinator = ChatGroupCoordinator(context: context)
+        let beacon = CrewLocationBeacon(
+            latitude: 37.7749,
+            longitude: -122.4194,
+            accuracyMeters: 10,
+            headingDegrees: 90,
+            batteryPercent: 85,
+            ttlSeconds: 1800
+        )
+
+        coordinator.sendCrewLocationBeacon(beacon, to: crewGroup.peerID)
+        #expect(outbox.entries.isEmpty)
+        #expect(context.broadcastedGroupPayloads.count == 1)
+
+        // Offline + no mesh connected -> location check-in must report `.failed`, never `.sent`,
+        // and must NOT persist coordinates to the durable outbox.
+        coordinator.sendCrewCheckIn(.sos, location: beacon, to: crewGroup.peerID)
+        #expect(outbox.entries.isEmpty)
+        #expect(context.broadcastedGroupPayloads.count == 2)
+        let offlineCheckIn = try #require(context.appendedMessages.last?.message)
+        if case .failed = offlineCheckIn.deliveryStatus {
+            // Expected
+        } else {
+            Issue.record("Expected offline location check-in to fail, got \(offlineCheckIn.deliveryStatus)")
+        }
+
+        // Online + relay rejects -> starts `.sending`, transitions to `.failed` on rejection, RAM-only.
+        context.dmRelayConnected = true
+        var pendingCallbacks: [@MainActor (Bool) -> Void] = []
+        context.confirmedNostrHandler = { _, _, completion in
+            pendingCallbacks.append(completion)
+        }
+        coordinator.sendCrewCheckIn(.safe, location: beacon, to: crewGroup.peerID)
+        #expect(outbox.entries.isEmpty)
+        let rejectedCheckIn = try #require(context.appendedMessages.last?.message)
+        #expect(rejectedCheckIn.deliveryStatus == .sending)
+        #expect(pendingCallbacks.count == 1)
+        pendingCallbacks.removeFirst()(false)
+        #expect(context.deliveryStatusUpdates.contains { update in
+            if update.messageID == rejectedCheckIn.id, case .failed = update.status {
+                return true
+            }
+            return false
+        })
+
+        // Online + relay accepts -> starts `.sending`, transitions to `.sent` on confirmation, RAM-only.
+        coordinator.sendCrewCheckIn(.moving, location: beacon, to: crewGroup.peerID)
+        #expect(outbox.entries.isEmpty)
+        let confirmedCheckIn = try #require(context.appendedMessages.last?.message)
+        #expect(confirmedCheckIn.deliveryStatus == .sending)
+        #expect(pendingCallbacks.count == 1)
+        pendingCallbacks.removeFirst()(true)
+        #expect(context.deliveryStatusUpdates.contains { update in
+            update.messageID == confirmedCheckIn.id && update.status == .sent
         })
     }
 

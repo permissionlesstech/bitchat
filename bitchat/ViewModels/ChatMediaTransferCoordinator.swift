@@ -153,18 +153,6 @@ final class ChatMediaTransferCoordinator {
         let targetPeer: PeerID?
         switch target {
         case .privateChat(let peerID):
-            if peerID.isGroup {
-                // Mesh group walkie-talkie streams live encrypted bursts directly to
-                // nearby members; keep the local finalized .m4a replayable in the group
-                // timeline without sending an untagged 1:1 file transfer into DMs.
-                let message = enqueueMediaMessage(
-                    content: "\(MimeType.Category.audio.messagePrefix)\(url.lastPathComponent)",
-                    targetPeer: peerID,
-                    messageID: nil
-                )
-                context.updateMessageDeliveryStatus(message.id, status: .sent)
-                return
-            }
             guard !peerID.isGeoDM, !peerID.isGeoChat else {
                 SecureLogger.info("Voice note blocked outside mesh/private context", category: .media)
                 try? FileManager.default.removeItem(at: url)
@@ -175,15 +163,6 @@ final class ChatMediaTransferCoordinator {
         case .publicMesh:
             targetPeer = nil
         case nil:
-            if let selected = context.selectedPrivateChatPeer, selected.isGroup {
-                let message = enqueueMediaMessage(
-                    content: "\(MimeType.Category.audio.messagePrefix)\(url.lastPathComponent)",
-                    targetPeer: selected,
-                    messageID: nil
-                )
-                context.updateMessageDeliveryStatus(message.id, status: .sent)
-                return
-            }
             guard context.canSendMediaInCurrentContext else {
                 SecureLogger.info("Voice note blocked outside mesh/private context", category: .media)
                 try? FileManager.default.removeItem(at: url)
@@ -413,6 +392,47 @@ final class ChatMediaTransferCoordinator {
         transferId: String,
         messageID: String
     ) {
+        // Groups and remote (non-BLE-reachable) 1:1 DMs upload AES-256-GCM
+        // encrypted blobs to Blossom and transmit the key+hash descriptor
+        // inside the E2EE Nostr / GroupCrypto message envelope.
+        if (peerID.isGroup || !context.isPeerBLEMediaReachable(peerID)),
+           let senderIdentity = context.currentNostrIdentityForMedia() {
+            sendEncryptedRemoteMedia(
+                packet,
+                to: peerID,
+                transferId: transferId,
+                placeholderMessageID: messageID,
+                senderIdentity: senderIdentity
+            )
+            return
+        }
+
+        if peerID.isGroup {
+            // Offline/no-Nostr group: only mark sent when a live BLE PTT burst
+            // actually streamed to reachable group members; classic recordings
+            // and photos must surface an honest failure instead of `.sent`.
+            let isAudio = (packet.mimeType ?? "").lowercased().hasPrefix("audio/")
+            let streamedLive = ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: packet.fileName ?? "") != nil
+            if isAudio, streamedLive {
+                context.updateMessageDeliveryStatus(messageID, status: .sent)
+            } else {
+                handleMediaSendFailure(
+                    messageID: messageID,
+                    reason: isAudio
+                        ? String(
+                            localized: "content.delivery.reason.voice_send_failed",
+                            comment: "Failure reason shown when a voice note could not be sent"
+                        )
+                        : String(
+                            localized: "content.delivery.reason.group_media_offline",
+                            defaultValue: "Connect to the internet to send photos in groups",
+                            comment: "Failure reason when sending a photo to a group without internet"
+                        )
+                )
+            }
+            return
+        }
+
         continuePrivateMediaSend(
             packet,
             to: peerID,
@@ -420,6 +440,68 @@ final class ChatMediaTransferCoordinator {
             messageID: messageID,
             policy: context.privateMediaSendPolicy(to: peerID)
         )
+    }
+
+    private func sendEncryptedRemoteMedia(
+        _ packet: BitchatFilePacket,
+        to peerID: PeerID,
+        transferId: String,
+        placeholderMessageID: String,
+        senderIdentity: NostrIdentity
+    ) {
+        let plaintext = packet.content
+        let mimeType = packet.mimeType ?? "application/octet-stream"
+        let fileName = packet.fileName ?? (mimeType.lowercased().hasPrefix("audio/") ? "voice.m4a" : "photo.jpg")
+        let barrier = imagePreparationBarrier
+        let generation = barrier.currentGeneration
+
+        Task { @MainActor [weak self] in
+            guard let self,
+                  barrier.isCurrent(generation),
+                  self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
+                return
+            }
+            do {
+                let descriptor = try await BlossomMediaService.shared.uploadEncryptedBlob(
+                    plaintext: plaintext,
+                    mimeType: mimeType,
+                    fileName: fileName,
+                    senderIdentity: senderIdentity
+                )
+                guard barrier.isCurrent(generation),
+                      self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
+                    return
+                }
+                let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
+                // Only cache the decrypted plaintext once transfer ownership is
+                // still live and the marker is about to enter the timeline, so
+                // canceled uploads or `/clear` never leave orphaned files.
+                _ = BlossomMediaService.precacheDecryptedFile(
+                    plaintext: plaintext,
+                    descriptor: descriptor
+                )
+                // Swap out the temporary local placeholder with the real
+                // encrypted marker message so it travels through NIP-17 /
+                // GroupCrypto, durable outbox, encrypted history, and linked devices.
+                self.context.removeOutgoingMediaMessage(withID: placeholderMessageID)
+                self.context.sendRemoteEncryptedMediaMarker(marker, to: peerID)
+            } catch {
+                guard barrier.isCurrent(generation),
+                      self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
+                    return
+                }
+                let streamedLive = ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: fileName) != nil
+                if peerID.isGroup, mimeType.lowercased().hasPrefix("audio/"), streamedLive {
+                    // Live mesh voice burst already streamed to nearby group members; keep replayable.
+                    self.context.updateMessageDeliveryStatus(placeholderMessageID, status: .sent)
+                    return
+                }
+                self.handleMediaSendFailure(
+                    messageID: placeholderMessageID,
+                    reason: error.localizedDescription
+                )
+            }
+        }
     }
 
     private func continuePrivateMediaSend(
@@ -702,6 +784,10 @@ final class ChatMediaTransferCoordinator {
         directions: [String],
         searchAllCategories: Bool
     ) {
+        if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content) {
+            BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+            return
+        }
         let categories: [MimeType.Category] = [.audio, .image, .file]
         guard let category = categories.first(where: { message.content.hasPrefix($0.messagePrefix) }),
               let rawFilename = String(message.content.dropFirst(category.messagePrefix.count)).trimmedOrNilIfEmpty,

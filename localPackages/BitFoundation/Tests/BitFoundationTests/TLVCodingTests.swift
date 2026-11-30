@@ -119,7 +119,9 @@ struct TLVCodingTests {
     }
 
     @Test func bigEndianHelpersUseTheExactWidth() {
-        #expect(Data.bigEndian(UInt32(256)) == Data([0x00, 0x00, 0x01, 0x00]))
+        var encoded = Data()
+        encoded.appendBigEndian(UInt32(256))
+        #expect(encoded == Data([0x00, 0x00, 0x01, 0x00]))
         #expect(Data([0x01, 0x02]).readBigEndian(UInt16.self) == 0x0102)
         #expect(Data([0x00, 0x00, 0x01, 0x00]).readBigEndian(UInt32.self) == 256)
         #expect(Data([0x01]).readBigEndian(UInt16.self) == nil)

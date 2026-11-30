@@ -105,6 +105,7 @@ private extension GeoRelayDirectoryDependencies {
                 GeoRelayDirectory.cacheIOQueue.async {
                     do {
                         try data.write(to: url, options: .atomic)
+                        AppSupportFileStore.excludeFromBackup(url)
                     } catch {
                         SecureLogger.warning("GeoRelayDirectory: background cache write failed: \(error)", category: .nostr)
                     }
@@ -176,6 +177,7 @@ final class GeoRelayDirectory {
             )
             let dir = base.appendingPathComponent("bitchat", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            AppSupportFileStore.excludeFromBackup(dir)
             // v2 ignores caches populated from the old direct-upstream
             // trust path and subjects every load to strict validation.
             let legacyCache = dir.appendingPathComponent("georelays_cache.csv")

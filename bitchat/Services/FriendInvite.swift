@@ -143,10 +143,11 @@ struct FriendInvite: Equatable, Sendable {
         buildURL(scheme: "bitchat", host: "invite", path: "")
     }
 
-    /// Share sheet text including the directly deliverable `bitchat://` invite
-    /// link and the App Store link.
+    /// Share sheet text using the Universal Link (`https://bitchat.free/invite?...`)
+    /// so it auto-linkifies in SMS, iMessage, and other apps and opens bitchat
+    /// directly (or falls back to the App Store landing page).
     var sharePayloadText: String {
-        let link = deepLinkURL?.absoluteString ?? universalURL?.absoluteString ?? ""
+        let link = universalURL?.absoluteString ?? deepLinkURL?.absoluteString ?? ""
         return String(
             format: String(
                 localized: "friend_invite.share_payload",
@@ -244,11 +245,13 @@ struct FriendInvite: Equatable, Sendable {
             return nil
         }
 
+        let host = components.host?.lowercased()
+        let path = components.path.lowercased()
         let isCustomScheme = components.scheme?.lowercased() == "bitchat"
-            && components.host?.lowercased() == "invite"
+            && host == "invite"
         let isUniversalLink = (components.scheme?.lowercased() == "https" || components.scheme?.lowercased() == "http")
-            && components.host?.lowercased() == Self.universalHost
-            && components.path.lowercased() == Self.path
+            && (host == Self.universalHost || host == "www.\(Self.universalHost)")
+            && (path == Self.path || path == "\(Self.path)/")
 
         guard isCustomScheme || isUniversalLink else { return nil }
 

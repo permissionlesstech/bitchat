@@ -85,28 +85,11 @@ struct ChatsInboxView: View {
 
     private var topBar: some View {
         AppTopBar {
-            HStack(spacing: 8) {
-                SectionNavMenu(
-                    currentTab: .chats,
-                    items: navItems,
-                    onSelect: onSelectTab
-                )
-
-                Button {
-                    appChromeModel.presentAppInfo(pane: .settings)
-                } label: {
-                    Text(verbatim: "@\(appChromeModel.nickname)")
-                        .bitchatFont(size: 12, weight: .medium)
-                        .foregroundColor(palette.secondary)
-                        .lineLimit(1)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(palette.cardBackground)
-                        .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Accessibility label for profile and settings"))
-            }
+            SectionNavMenu(
+                currentTab: .chats,
+                items: navItems,
+                onSelect: onSelectTab
+            )
         } trailing: {
             TopBarIconButton(
                 systemImage: "person.badge.plus",

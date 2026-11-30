@@ -112,7 +112,15 @@ enum MessageInteractionCodec {
 
         let body = parseReply(from: content)?.body ?? content
         let formattedBody: String
-        if body.hasPrefix(MimeType.Category.audio.messagePrefix) {
+        if let remoteMedia = EncryptedRemoteMedia.parseMarker(from: body) {
+            if remoteMedia.isAudio {
+                formattedBody = PreviewStrings.voice
+            } else if remoteMedia.isImage {
+                formattedBody = PreviewStrings.photo
+            } else {
+                formattedBody = PreviewStrings.file
+            }
+        } else if body.hasPrefix(MimeType.Category.audio.messagePrefix) {
             formattedBody = PreviewStrings.voice
         } else if body.hasPrefix(MimeType.Category.image.messagePrefix) {
             formattedBody = PreviewStrings.photo
@@ -270,6 +278,53 @@ enum MessageInteractionCodec {
         String(messageID.prefix(reactionTargetPrefixLength))
     }
 
+    /// Resolves the cross-device reaction target ID for a message.
+    /// Archived mesh echoes carry `echo-`-prefixed local IDs, so derive their
+    /// cross-device `MeshMessageIdentity.stableID` when sender info is present.
+    static func reactionTargetID(for message: BitchatMessage) -> String {
+        if message.id.hasPrefix("echo-"),
+           let senderPeerID = message.senderPeerID,
+           !message.isPrivate {
+            return MeshMessageIdentity.stableID(
+                senderIDHex: senderPeerID.toShort().id,
+                timestampMs: MeshMessageIdentity.millisecondTimestamp(message.timestamp),
+                content: message.content
+            )
+        }
+        return message.id
+    }
+
+    /// Lowercased short-ID lookup keys that can resolve reactions targeting
+    /// `message`, including deterministic `MeshMessageIdentity` aliases for
+    /// public mesh messages and archived echoes.
+    static func targetShortIDKeys(for message: BitchatMessage) -> [String] {
+        var keys: [String] = [shortID(for: message.id).lowercased()]
+        if !message.isPrivate, let senderPeerID = message.senderPeerID {
+            let tsMs = MeshMessageIdentity.millisecondTimestamp(message.timestamp)
+            let shortMeshID = MeshMessageIdentity.stableID(
+                senderIDHex: senderPeerID.toShort().id,
+                timestampMs: tsMs,
+                content: message.content
+            )
+            let shortKey = shortID(for: shortMeshID).lowercased()
+            if !keys.contains(shortKey) {
+                keys.append(shortKey)
+            }
+            if senderPeerID.id != senderPeerID.toShort().id {
+                let fullMeshID = MeshMessageIdentity.stableID(
+                    senderIDHex: senderPeerID.id,
+                    timestampMs: tsMs,
+                    content: message.content
+                )
+                let fullKey = shortID(for: fullMeshID).lowercased()
+                if !keys.contains(fullKey) {
+                    keys.append(fullKey)
+                }
+            }
+        }
+        return keys
+    }
+
     /// Encodes a compact reaction packet payload (`[react:<id8>:<emoji>]`).
     static func encodeReaction(emoji: String, toMessageID messageID: String) -> String {
         let cleanEmoji = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -345,11 +400,12 @@ enum MessageInteractionCodec {
         in messages: [BitchatMessage]
     ) -> Bool {
         guard let parsed = parseReaction(from: content) else { return false }
+        let targetKey = parsed.targetShortID.lowercased()
         var count = 0
         for message in messages where message.sender != "system" {
             guard matchingActor(message),
                   let candidate = parseReaction(from: message.content),
-                  candidate.targetShortID == parsed.targetShortID,
+                  candidate.targetShortID.lowercased() == targetKey,
                   candidate.emoji == parsed.emoji else {
                 continue
             }
@@ -373,7 +429,9 @@ enum MessageInteractionCodec {
         var targetIDByShortID: [String: String] = [:]
         for message in messages where message.sender != "system" {
             if parseReaction(from: message.content) == nil {
-                targetIDByShortID[shortID(for: message.id)] = message.id
+                for key in targetShortIDKeys(for: message) {
+                    targetIDByShortID[key] = message.id
+                }
             }
         }
 
@@ -385,7 +443,7 @@ enum MessageInteractionCodec {
 
         for message in messages where message.sender != "system" {
             guard let parsed = parseReaction(from: message.content) else { continue }
-            guard let targetMessageID = targetIDByShortID[parsed.targetShortID] else {
+            guard let targetMessageID = targetIDByShortID[parsed.targetShortID.lowercased()] else {
                 // Hide orphan reaction control syntax so timelines stay clean.
                 consumedIDs.insert(message.id)
                 continue

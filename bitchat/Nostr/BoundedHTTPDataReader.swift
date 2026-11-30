@@ -1,21 +1,25 @@
 import Foundation
 
-/// Chunked, strictly byte-bounded HTTP body reader for `GeoRelayDirectory`.
+/// Chunked, strictly byte-bounded HTTP body reader.
 /// Avoids byte-by-byte `AsyncBytes` suspensions while enforcing `maximumBytes`
-/// before unbounded memory allocation, rejecting HTTP errors, and refusing
-/// HTTP redirects before following them.
+/// before unbounded memory allocation and refusing HTTP redirects before
+/// following them (preventing HTTPS→HTTP downgrades, auth/proof leakage, and
+/// redirect-based SSRF).
 final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let expectedURL: URL?
     private let maximumBytes: Int
+    private let requireSuccessStatus: Bool
     private let lock = NSLock()
     private var buffer = Data()
-    private var continuation: CheckedContinuation<Data, Error>?
+    private var httpResponse: HTTPURLResponse?
+    private var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
     private var settled = false
     private weak var task: URLSessionDataTask?
 
-    private init(expectedURL: URL?, maximumBytes: Int) {
+    private init(expectedURL: URL?, maximumBytes: Int, requireSuccessStatus: Bool) {
         self.expectedURL = expectedURL
         self.maximumBytes = maximumBytes
+        self.requireSuccessStatus = requireSuccessStatus
     }
 
     static func fetch(
@@ -23,7 +27,42 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
         using session: URLSession,
         maximumBytes: Int
     ) async throws -> Data {
-        let reader = BoundedHTTPDataReader(expectedURL: request.url, maximumBytes: maximumBytes)
+        let (data, _) = try await fetchInternal(
+            request: request,
+            using: session,
+            maximumBytes: maximumBytes,
+            requireSuccessStatus: true
+        )
+        return data
+    }
+
+    /// Executes `request` on `session` without following HTTP redirects,
+    /// enforcing `maximumBytes` on the response body and returning both body
+    /// bytes and `HTTPURLResponse` (rejecting any `3xx` redirect status).
+    static func fetchResponse(
+        request: URLRequest,
+        using session: URLSession,
+        maximumBytes: Int
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await fetchInternal(
+            request: request,
+            using: session,
+            maximumBytes: maximumBytes,
+            requireSuccessStatus: false
+        )
+    }
+
+    private static func fetchInternal(
+        request: URLRequest,
+        using session: URLSession,
+        maximumBytes: Int,
+        requireSuccessStatus: Bool
+    ) async throws -> (Data, HTTPURLResponse) {
+        let reader = BoundedHTTPDataReader(
+            expectedURL: request.url,
+            maximumBytes: maximumBytes,
+            requireSuccessStatus: requireSuccessStatus
+        )
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let dataTask = session.dataTask(with: request)
@@ -34,7 +73,10 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
         }
     }
 
-    private func start(task: URLSessionDataTask, continuation: CheckedContinuation<Data, Error>) {
+    private func start(
+        task: URLSessionDataTask,
+        continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>
+    ) {
         lock.lock()
         if settled {
             lock.unlock()
@@ -52,7 +94,7 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
 
     private func cancel() {
         let activeTask: URLSessionDataTask?
-        let pendingContinuation: CheckedContinuation<Data, Error>?
+        let pendingContinuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
         lock.lock()
         activeTask = task
         if !settled {
@@ -68,8 +110,8 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
         pendingContinuation?.resume(throwing: CancellationError())
     }
 
-    private func finish(with result: Result<Data, Error>) {
-        let pendingContinuation: CheckedContinuation<Data, Error>?
+    private func finish(with result: Result<(Data, HTTPURLResponse), Error>) {
+        let pendingContinuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
         lock.lock()
         guard !settled else {
             lock.unlock()
@@ -104,9 +146,22 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         _ = session
-        guard let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              http.url == expectedURL else {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            finish(with: .failure(URLError(.badServerResponse)))
+            return
+        }
+        if (300...399).contains(http.statusCode) {
+            completionHandler(.cancel)
+            finish(with: .failure(URLError(.badServerResponse)))
+            return
+        }
+        guard http.url == expectedURL else {
+            completionHandler(.cancel)
+            finish(with: .failure(URLError(.badServerResponse)))
+            return
+        }
+        if requireSuccessStatus, !(200...299).contains(http.statusCode) {
             completionHandler(.cancel)
             finish(with: .failure(URLError(.badServerResponse)))
             return
@@ -116,11 +171,12 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
             finish(with: .failure(URLError(.dataLengthExceedsMaximum)))
             return
         }
+        lock.lock()
+        httpResponse = http
         if http.expectedContentLength > 0 {
-            lock.lock()
             buffer.reserveCapacity(Int(http.expectedContentLength))
-            lock.unlock()
         }
+        lock.unlock()
         completionHandler(.allow)
     }
 
@@ -150,7 +206,12 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
         }
         lock.lock()
         let resultData = buffer
+        let response = httpResponse
         lock.unlock()
-        finish(with: .success(resultData))
+        guard let response else {
+            finish(with: .failure(URLError(.badServerResponse)))
+            return
+        }
+        finish(with: .success((resultData, response)))
     }
 }

@@ -34,6 +34,7 @@ enum OnboardingState {
 
 struct OnboardingSheetView: View {
     @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
 
@@ -41,6 +42,8 @@ struct OnboardingSheetView: View {
 
     @State private var draftNickname = ""
     @State private var selectedMode: PrivacyMode = PrivacyModeSettings.mode
+    @State private var enablePushNotifications = true
+    @State private var enableEverydayTor = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -67,6 +70,8 @@ struct OnboardingSheetView: View {
         .onAppear {
             draftNickname = appChromeModel.nickname
             selectedMode = PrivacyModeSettings.mode
+            enablePushNotifications = selectedMode == .everyday
+            enableEverydayTor = (selectedMode == .stealth)
         }
         .interactiveDismissDisabled(false)
         #if os(macOS)
@@ -186,7 +191,7 @@ struct OnboardingSheetView: View {
                     icon: "bolt.shield.fill",
                     tint: palette.accent,
                     title: String(localized: "settings.privacy_mode.everyday", defaultValue: "Everyday", comment: "Everyday privacy mode label"),
-                    detail: String(localized: "onboarding.mode.everyday.detail", defaultValue: "Encrypted local chat history on this device, with Tor routing and end-to-end encryption on by default.", comment: "Description of Everyday mode during onboarding")
+                    detail: String(localized: "onboarding.mode.everyday.detail", defaultValue: "Fast, end-to-end encrypted chats with local encrypted history and optional background notifications.", comment: "Description of Everyday mode during onboarding")
                 )
 
                 modeOptionRow(
@@ -194,8 +199,39 @@ struct OnboardingSheetView: View {
                     icon: "eye.slash.fill",
                     tint: .orange,
                     title: String(localized: "settings.privacy_mode.stealth", defaultValue: "Stealth", comment: "Stealth privacy mode label"),
-                    detail: String(localized: "onboarding.mode.stealth.detail", defaultValue: "RAM-only chats that clear on close, enforced Tor, hidden lock-screen previews, and top-bar triple-tap panic wipe.", comment: "Description of Stealth mode during onboarding")
+                    detail: String(localized: "onboarding.mode.stealth.detail", defaultValue: "RAM-only chats that clear on close, enforced Tor, no push wake-ups, hidden lock-screen previews, and triple-tap panic wipe.", comment: "Description of Stealth mode during onboarding")
                 )
+
+                if selectedMode == .everyday {
+                    Divider()
+                        .background(palette.divider)
+
+                    Toggle(isOn: $enablePushNotifications) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(String(localized: "onboarding.push.title", defaultValue: "Background Notifications", comment: "Onboarding toggle title for zero-config background push notifications"))
+                                .bitchatFont(size: 13, weight: .semibold)
+                                .foregroundColor(palette.primary)
+                            Text(String(localized: "onboarding.push.detail", defaultValue: "Zero-knowledge alerts so messages arrive while bitchat is closed. Decrypted only on your device.", comment: "Onboarding toggle subtitle for zero-config background push notifications"))
+                                .bitchatFont(size: 11)
+                                .foregroundColor(palette.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .tint(palette.accent)
+
+                    Toggle(isOn: $enableEverydayTor) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(String(localized: "onboarding.tor.title", defaultValue: "Route Internet Traffic via Tor", comment: "Onboarding toggle title for optional Tor routing in Everyday mode"))
+                                .bitchatFont(size: 13, weight: .semibold)
+                                .foregroundColor(palette.primary)
+                            Text(String(localized: "onboarding.tor.detail", defaultValue: "Hides your IP address from relays. Slower on cold start; always on in Stealth Mode.", comment: "Onboarding toggle subtitle for optional Tor routing in Everyday mode"))
+                                .bitchatFont(size: 11)
+                                .foregroundColor(palette.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .tint(palette.accent)
+                }
             }
         }
     }
@@ -291,6 +327,20 @@ struct OnboardingSheetView: View {
         if !trimmed.isEmpty {
             appChromeModel.setNickname(trimmed)
             appChromeModel.validateAndSaveNickname()
+        }
+        PrivacyModeSettings.applyMode(
+            selectedMode,
+            onClearPersistedHistory: { appChromeModel.clearPersistedPrivateHistory() }
+        )
+        if selectedMode == .everyday {
+            locationChannelsModel.setUserTorEnabled(enableEverydayTor)
+            let wantsPush = enablePushNotifications
+            Task { @MainActor in
+                await PushWakeupService.shared.configure(
+                    enabled: wantsPush,
+                    gatewayURL: PushWakeupSettings.effectiveGatewayURL()
+                )
+            }
         }
         OnboardingState.markCompleted()
         dismiss()

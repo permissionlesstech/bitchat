@@ -196,6 +196,9 @@ public final class APNSClient: @unchecked Sendable {
         request.setValue(silentOnly ? "background" : "alert", forHTTPHeaderField: "apns-push-type")
         request.setValue(silentOnly ? "5" : "10", forHTTPHeaderField: "apns-priority")
         request.setValue("0", forHTTPHeaderField: "apns-expiration")
+        if let collapseID = Self.collapseID(forEventID: eventID) {
+            request.setValue(collapseID, forHTTPHeaderField: "apns-collapse-id")
+        }
 
         var payload: [String: Any]
         if silentOnly {
@@ -248,6 +251,18 @@ public final class APNSClient: @unchecked Sendable {
             return .invalidToken(reason: reason)
         }
         return .failed(statusCode: response.statusCode, reason: reason)
+    }
+
+    /// Returns an APNs-safe `apns-collapse-id` (max 64 UTF-8 bytes) for a Nostr event ID,
+    /// so brief multi-region ownership overlaps during topology changes collapse cleanly on APNs.
+    public static func collapseID(forEventID eventID: String) -> String? {
+        let trimmed = eventID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "test-push" else { return nil }
+        if trimmed.utf8.count <= 64 {
+            return trimmed
+        }
+        let digest = SHA256.hash(data: Data(trimmed.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     public static func base64URL(_ data: Data) -> String {
