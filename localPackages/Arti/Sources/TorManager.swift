@@ -37,7 +37,7 @@ public final class TorManager: ObservableObject {
 
     /// Matches the bootstrap monitor deadline (75s); callers awaiting readiness
     /// should use this default so slow-but-valid bootstraps are not cut short.
-    public static let defaultBootstrapTimeout: TimeInterval = 75.0
+    public nonisolated static let defaultBootstrapTimeout: TimeInterval = 75.0
 
     // Shared utility queue for loopback SOCKS probes (avoids allocating a new
     // DispatchQueue every second while Arti bootstraps).
