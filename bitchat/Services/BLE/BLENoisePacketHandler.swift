@@ -201,12 +201,12 @@ final class BLENoisePacketHandler {
     ) {
         let env = environment
         guard let recipientID = PeerID(hexData: packet.recipientID) else {
-            SecureLogger.warning("⚠️ Encrypted message has no recipient ID", category: .session)
+            SecureLogger.warning("⚠️ Encrypted message has no recipient ID", category: .noise)
             return
         }
 
         if recipientID != env.localPeerID() {
-            SecureLogger.debug("🔐 Encrypted message not for me (for \(recipientID.id.prefix(8))…, I am \(env.localPeerID().id.prefix(8))…)", category: .session)
+            SecureLogger.debug("🔐 Encrypted message not for me (for \(recipientID.id.prefix(8))…, I am \(env.localPeerID().id.prefix(8))…)", category: .noise)
             return
         }
 
@@ -227,7 +227,13 @@ final class BLENoisePacketHandler {
                 return
             }
 
-            SecureLogger.debug("🔐 Decrypted noise payload type \(noisePayloadType.description) from \(peerID.id.prefix(8))…", category: .session)
+            let rawSuffix = payloadType == noisePayloadType.rawValue
+                ? ""
+                : String(format: " (raw=0x%02x)", payloadType)
+            SecureLogger.debug(
+                "🔐 Decrypted noise payload type \(noisePayloadType.description)\(rawSuffix) from \(peerID.id.prefix(8))…",
+                category: .noise
+            )
 
             if noisePayloadType == .authenticatedPeerState {
                 env.handleAuthenticatedPeerState(
@@ -244,7 +250,7 @@ final class BLENoisePacketHandler {
             if isDeferredRetry {
                 SecureLogger.warning(
                     "Dropping deferred Noise ciphertext from \(peerID.id.prefix(8))… because its authenticated transport generation changed again",
-                    category: .session
+                    category: .noise
                 )
                 return
             }
@@ -256,7 +262,7 @@ final class BLENoisePacketHandler {
             if isDeferredRetry {
                 SecureLogger.warning(
                     "Dropping deferred Noise ciphertext from \(peerID.id.prefix(8))… because the authenticated session is unavailable",
-                    category: .session
+                    category: .noise
                 )
                 return
             }
@@ -278,7 +284,7 @@ final class BLENoisePacketHandler {
                 // merely because its single bounded retry still fails.
                 SecureLogger.warning(
                     "Dropping deferred Noise ciphertext from \(peerID.id.prefix(8))… after retry failed: \(error)",
-                    category: .session
+                    category: .noise
                 )
                 return
             }
@@ -291,7 +297,7 @@ final class BLENoisePacketHandler {
                 } else {
                     SecureLogger.warning(
                         "Dropping invalid Noise ciphertext from \(peerID.id.prefix(8))… while responder handshake is completing: \(error)",
-                        category: .session
+                        category: .noise
                     )
                 }
                 return
@@ -390,7 +396,7 @@ final class BLENoisePacketHandler {
         deferredCiphertextBytes += packet.payload.count
         SecureLogger.debug(
             "Deferring early Noise ciphertext from \(peerID.id.prefix(8))… until responder handshake completion",
-            category: .session
+            category: .noise
         )
     }
 
@@ -413,7 +419,7 @@ final class BLENoisePacketHandler {
         guard !deferred.isEmpty else { return }
         SecureLogger.debug(
             "Retrying \(deferred.count) early Noise ciphertext packet(s) from \(peerID.id.prefix(8))… after handshake completion",
-            category: .session
+            category: .noise
         )
         for item in deferred {
             handleEncrypted(item.packet, from: peerID, isDeferredRetry: true)

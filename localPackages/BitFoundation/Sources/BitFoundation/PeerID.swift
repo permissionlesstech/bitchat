@@ -49,12 +49,35 @@ public struct PeerID: Equatable, Hashable, Sendable {
     public let bare: String
 
     /// Returns the full `id` value by combining `(prefix + bare)`
-    public var id: String { prefix.rawValue + bare }
+    public var id: String {
+        prefix == .empty ? bare : (prefix.rawValue + bare)
+    }
+
+    // Fast path when caller guarantees `lowercaseBare` is already lowercase and stripped.
+    @inline(__always)
+    private init(knownPrefix: Prefix, lowercaseBare: String) {
+        self.prefix = knownPrefix
+        self.bare = lowercaseBare
+    }
 
     // Private so the callers have to go through a convenience init
     private init(prefix: Prefix, bare: any StringProtocol) {
         self.prefix = prefix
-        self.bare = String(bare).lowercased()
+        let utf8 = bare.utf8
+        var needsLowercase = false
+        for byte in utf8 {
+            if (byte >= 65 && byte <= 90) || byte >= 128 {
+                needsLowercase = true
+                break
+            }
+        }
+        if needsLowercase {
+            self.bare = String(bare).lowercased()
+        } else if let str = bare as? String {
+            self.bare = str
+        } else {
+            self.bare = String(bare)
+        }
     }
 }
 
@@ -79,11 +102,43 @@ public extension PeerID {
 
     /// Convenience init to create PeerID from String/Substring by splitting it into prefix and bare parts
     init(str: any StringProtocol) {
-        if let prefix = Prefix.allCases.first(where: { $0 != .empty && str.hasPrefix($0.rawValue) }) {
-            self.init(prefix: prefix, bare: String(str).dropFirst(prefix.rawValue.count))
-        } else {
-            self.init(prefix: .empty, bare: str)
+        if let firstByte = str.utf8.first {
+            // Fast first-byte dispatch avoids scanning all 7 prefixes for hex IDs (0-9, a-f, A-F).
+            switch firstByte {
+            case UInt8(ascii: "m"):
+                if str.hasPrefix("mesh:") {
+                    self.init(prefix: .mesh, bare: str.dropFirst(5))
+                    return
+                }
+            case UInt8(ascii: "n"):
+                if str.hasPrefix("name:") {
+                    self.init(prefix: .name, bare: str.dropFirst(5))
+                    return
+                } else if str.hasPrefix("noise:") {
+                    self.init(prefix: .noise, bare: str.dropFirst(6))
+                    return
+                } else if str.hasPrefix("nostr_") {
+                    self.init(prefix: .geoDM, bare: str.dropFirst(6))
+                    return
+                } else if str.hasPrefix("nostr:") {
+                    self.init(prefix: .geoChat, bare: str.dropFirst(6))
+                    return
+                }
+            case UInt8(ascii: "g"):
+                if str.hasPrefix("group_") {
+                    self.init(prefix: .group, bare: str.dropFirst(6))
+                    return
+                }
+            case UInt8(ascii: "b"):
+                if str.hasPrefix("bridge:") {
+                    self.init(prefix: .bridge, bare: str.dropFirst(7))
+                    return
+                }
+            default:
+                break
+            }
         }
+        self.init(prefix: .empty, bare: str)
     }
 
     /// Convenience init to handle `Optional<String>`
@@ -99,7 +154,7 @@ public extension PeerID {
 
     /// Convenience init to "hide" hex-encoding implementation detail
     init(hexData: Data) {
-        self.init(str: hexData.hexEncodedString())
+        self.init(knownPrefix: .empty, lowercaseBare: hexData.hexEncodedString())
     }
 
     /// Convenience init to "hide" hex-encoding implementation detail
@@ -115,12 +170,12 @@ public extension PeerID {
     /// Convenience init to create a virtual group conversation PeerID from a
     /// 16-byte group ID ("group_" + 32 hex characters).
     init(groupID: Data) {
-        self.init(str: Prefix.group.rawValue + groupID.hexEncodedString())
+        self.init(knownPrefix: .group, lowercaseBare: groupID.hexEncodedString())
     }
 
     /// The 16-byte group ID behind a "group_" PeerID, if this is one.
     var groupIDData: Data? {
-        guard isGroup, bare.count == 32 else { return nil }
+        guard isGroup, bare.utf8.count == 32 else { return nil }
         return Data(hexString: bare)
     }
 }
@@ -130,7 +185,7 @@ public extension PeerID {
 public extension PeerID {
     /// Derive the stable 16-hex peer ID from a Noise static public key
     init(publicKey: Data) {
-        self.init(str: publicKey.sha256Fingerprint().prefix(16))
+        self.init(knownPrefix: .empty, lowercaseBare: publicKey.sha256PrefixHex(bytes: 8))
     }
 
     /// Returns a 16-hex short peer ID derived from a 64-hex Noise public key if needed
@@ -189,8 +244,20 @@ public extension PeerID {
 
 public extension PeerID {
     var routingData: Data? {
-        if let direct = Data(hexString: id), direct.count == 8 { return direct }
-        if let bareData = Data(hexString: bare), bareData.count == 8 { return bareData }
+        let len = bare.utf8.count
+        if len == Constants.hexIDLength {
+            return Data(hexString: bare)
+        }
+        if len == Constants.maxIDLength, let keyData = Data(hexString: bare) {
+            return keyData.sha256PrefixBytes(8)
+        }
+        // Fallback for odd prefixed / non-standard hex shapes (e.g. "0x..." padded)
+        if prefix == .empty, let direct = Data(hexString: bare) {
+            return direct
+        }
+        if let bareData = Data(hexString: bare), bareData.count == 8 {
+            return bareData
+        }
         let short = toShort()
         return Data(hexString: short.id)
     }
@@ -202,6 +269,10 @@ public extension PeerID {
 }
 
 // MARK: - Validation
+
+private let peerIDValidCharsetInverted: CharacterSet = CharacterSet.alphanumerics
+    .union(CharacterSet(charactersIn: "-_"))
+    .inverted
 
 public extension PeerID {
     /// Validates a peer ID from any source (short 16-hex, full 64-hex, or internal alnum/-/_ up to 64)
@@ -215,36 +286,66 @@ public extension PeerID {
             return true
         }
 
+        let utf8Count = bare.utf8.count
         // If length equals short or full but isn't valid hex, reject
-        if id.count == Constants.hexIDLength || id.count == Constants.maxIDLength {
+        if utf8Count == Constants.hexIDLength || utf8Count == Constants.maxIDLength {
             return false
         }
 
+        guard !bare.isEmpty else { return false }
+
+        // Fast ASCII path (avoids CharacterSet / NSString bridging for >99% of peer IDs)
+        var allASCII = true
+        for byte in bare.utf8 {
+            if byte >= 128 {
+                allASCII = false
+                break
+            }
+            let isAlnumOrDash = (byte >= 48 && byte <= 57) // 0-9
+                || (byte >= 97 && byte <= 122)             // a-z
+                || (byte >= 65 && byte <= 90)              // A-Z
+                || byte == 45 || byte == 95                // - or _
+            if !isAlnumOrDash {
+                return false
+            }
+        }
+        if allASCII {
+            return utf8Count < Constants.maxIDLength
+        }
+
         // Internal format: alphanumeric + dash/underscore up to 63 (not 16 or 64)
-        let validCharset = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-        return !id.isEmpty &&
-                id.count < Constants.maxIDLength &&
-                id.rangeOfCharacter(from: validCharset.inverted) == nil
+        let charCount = bare.count
+        if charCount == Constants.hexIDLength || charCount == Constants.maxIDLength {
+            return false
+        }
+        return charCount < Constants.maxIDLength &&
+               bare.rangeOfCharacter(from: peerIDValidCharsetInverted) == nil
     }
 
     /// Returns true if the `bare` id is all hex
     var isHex: Bool {
-        bare.allSatisfy { $0.isHexDigit }
+        for byte in bare.utf8 {
+            let valid = (byte >= 48 && byte <= 57) // 0-9
+                || (byte >= 97 && byte <= 102)     // a-f
+                || (byte >= 65 && byte <= 70)      // A-F
+            if !valid { return false }
+        }
+        return true
     }
 
     /// Short routing IDs (exact 16-hex)
     var isShort: Bool {
-        bare.count == Constants.hexIDLength && isHex
+        bare.utf8.count == Constants.hexIDLength && isHex
     }
 
     /// Full Noise key hex (exact 64-hex)
     var isNoiseKeyHex: Bool {
-        noiseKey != nil
+        bare.utf8.count == Constants.maxIDLength && isHex
     }
 
     /// Full Noise key (exact 64-hex) as Data
     var noiseKey: Data? {
-        guard bare.count == Constants.maxIDLength else { return nil }
+        guard bare.utf8.count == Constants.maxIDLength else { return nil }
         return Data(hexString: bare)
     }
 }

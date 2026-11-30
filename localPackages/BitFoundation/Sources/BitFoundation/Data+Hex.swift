@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import Darwin
 import struct Foundation.Data
 
 public extension Data {
@@ -59,44 +60,72 @@ public extension Data {
     ///   Whitespace is trimmed. Must have even length after prefix removal.
     /// - Returns: nil if the string has odd length or contains invalid hex characters.
     init?(hexString: String) {
-        let trimmed = hexString.trimmed
-        guard let decoded = Self.decodeHexUTF8(trimmed) else {
+        if let fast = Self.decodeHexFast(hexString) {
+            self = fast
+            return
+        }
+        // Only bridge to Foundation trimming when non-ASCII whitespace may exist at edges.
+        let utf8 = hexString.utf8
+        if let first = utf8.first, let last = utf8.last, first < 0x80 && last < 0x80 {
+            return nil
+        }
+        guard let decoded = Self.decodeHexFast(hexString.trimmed) else {
             return nil
         }
         self = decoded
     }
 
-    private static func decodeHexUTF8(_ string: String) -> Data? {
-        var utf8 = string.utf8[...]
-        if utf8.count >= 2 {
-            let first = utf8[utf8.startIndex]
-            let secondIdx = utf8.index(after: utf8.startIndex)
-            let second = utf8[secondIdx]
-            if first == UInt8(ascii: "0") && (second == UInt8(ascii: "x") || second == UInt8(ascii: "X")) {
-                utf8 = utf8[utf8.index(after: secondIdx)...]
-            }
-        }
+    @inline(__always)
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        // Space (0x20), \t (0x09), \n (0x0A), \v (0x0B), \f (0x0C), \r (0x0D)
+        byte == 0x20 || (byte >= 0x09 && byte <= 0x0D)
+    }
 
-        let charCount = utf8.count
-        guard charCount & 1 == 0 else { return nil }
-        if charCount == 0 { return Data() }
-
-        let byteCount = charCount >> 1
-        var data = Data(count: byteCount)
-        let ok = data.withUnsafeMutableBytes { outRaw -> Bool in
-            guard let outBase = outRaw.bindMemory(to: UInt8.self).baseAddress else { return false }
-            let table = Self.hexNibbleTable
-            var idx = utf8.startIndex
-            for i in 0..<byteCount {
-                let hi = table[Int(utf8[idx])]
-                idx = utf8.index(after: idx)
-                let lo = table[Int(utf8[idx])]
-                idx = utf8.index(after: idx)
-                if (hi | lo) == 0xFF { return false }
-                outBase[i] = (hi << 4) | lo
+    private static func decodeHexFast(_ string: String) -> Data? {
+        var copy = string
+        return copy.withUTF8 { raw -> Data? in
+            guard let base = raw.baseAddress else { return Data() }
+            var start = 0
+            var end = raw.count
+            while start < end && isASCIIWhitespace(base[start]) {
+                start &+= 1
             }
-            return true
+            while end > start && isASCIIWhitespace(base[end &- 1]) {
+                end &-= 1
+            }
+            var charCount = end &- start
+            if charCount >= 2 && base[start] == UInt8(ascii: "0") {
+                let second = base[start &+ 1]
+                if second == UInt8(ascii: "x") || second == UInt8(ascii: "X") {
+                    start &+= 2
+                    charCount &-= 2
+                }
+            }
+            guard (charCount & 1) == 0 else { return nil }
+            if charCount == 0 { return Data() }
+
+            let byteCount = charCount &>> 1
+            guard let outMem = malloc(byteCount) else { return nil }
+            let outBase = outMem.assumingMemoryBound(to: UInt8.self)
+            let ok = hexNibbleTable.withUnsafeBufferPointer { tableBuf -> Bool in
+                guard let table = tableBuf.baseAddress else { return false }
+                var srcIdx = start
+                var outIdx = 0
+                while outIdx < byteCount {
+                    let hi = table[Int(base[srcIdx])]
+                    let lo = table[Int(base[srcIdx &+ 1])]
+                    if (hi | lo) == 0xFF { return false }
+                    outBase[outIdx] = (hi &<< 4) | lo
+                    srcIdx &+= 2
+                    outIdx &+= 1
+                }
+                return true
+            }
+            if ok {
+                return Data(bytesNoCopy: outMem, count: byteCount, deallocator: .free)
+            }
+            free(outMem)
+            return nil
         }
-        return ok ? data : nil
     }
 }

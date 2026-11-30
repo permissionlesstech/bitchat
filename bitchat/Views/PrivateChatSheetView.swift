@@ -21,27 +21,53 @@ struct ContentPrivateChatSheetView: View {
     @Binding var showWalkieTalkieSheet: Bool
     @ThemedPalette private var palette
     @State private var showGroupInfoSheet = false
+    @State private var showCrewRadarSheet = false
     @State private var isSearchPresented = false
     @State private var searchQuery = ""
+    @State private var privateSearchMatches: [String] = []
     @State private var searchMatchIndex: Int? = nil
     @State private var searchJumpNonce = 0
+    @State private var searchTask: Task<Void, Never>?
 
     let headerHeight: CGFloat
     let onSendMessage: () -> Void
     @Binding var mediaPickerMode: MediaPickerMode?
 
-    private var privateSearchMatches: [String] {
-        guard isSearchPresented, let peer = privateConversationModel.selectedPeerID else { return [] }
-        return MessageInteractionCodec.matchingMessageIDs(
-            in: privateInboxModel.messages(for: peer),
-            query: searchQuery
-        )
+    private var activePrivateSearchMessageID: String? {
+        guard isSearchPresented,
+              let idx = searchMatchIndex,
+              privateSearchMatches.indices.contains(idx) else { return nil }
+        return privateSearchMatches[idx]
     }
 
-    private var activePrivateSearchMessageID: String? {
-        let matches = privateSearchMatches
-        guard let idx = searchMatchIndex, matches.indices.contains(idx) else { return nil }
-        return matches[idx]
+    private func schedulePrivateSearch(for query: String, jumpToLatest: Bool = true) {
+        searchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSearchPresented, !trimmed.isEmpty, let peer = privateConversationModel.selectedPeerID else {
+            privateSearchMatches = []
+            searchMatchIndex = nil
+            return
+        }
+        let previousActiveID = activePrivateSearchMessageID
+        searchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled, isSearchPresented else { return }
+            let latest = MessageInteractionCodec.matchingMessageIDs(
+                in: privateInboxModel.messages(for: peer),
+                query: query
+            )
+            privateSearchMatches = latest
+            if latest.isEmpty {
+                searchMatchIndex = nil
+            } else if jumpToLatest {
+                searchMatchIndex = latest.count - 1
+                searchJumpNonce &+= 1
+            } else if let previousActiveID, let keptIndex = latest.firstIndex(of: previousActiveID) {
+                searchMatchIndex = keptIndex
+            } else {
+                searchMatchIndex = min(searchMatchIndex ?? (latest.count - 1), latest.count - 1)
+            }
+        }
     }
 
     var body: some View {
@@ -72,6 +98,18 @@ struct ContentPrivateChatSheetView: View {
                         )
                     }
                 } trailing: {
+                    if headerState.isGroupConversation {
+                        TopBarIconButton(
+                            systemImage: "location.north.line.fill",
+                            accessibilityLabel: String(localized: "crew.radar.title", defaultValue: "Crew Radar", comment: "Title of the Offline Crew Mode radar sheet"),
+                            color: palette.accent,
+                            action: {
+                                isTextFieldFocused.wrappedValue = false
+                                showCrewRadarSheet = true
+                            }
+                        )
+                    }
+
                     if !headerState.conversationPeerID.isGeoDM {
                         let someoneSpeaking = conversationUIModel.activeTalkerInCurrentContext(
                             selectedPeerID: headerState.conversationPeerID
@@ -96,7 +134,9 @@ struct ContentPrivateChatSheetView: View {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 isSearchPresented.toggle()
                                 if !isSearchPresented {
+                                    searchTask?.cancel()
                                     searchQuery = ""
+                                    privateSearchMatches = []
                                     searchMatchIndex = nil
                                 }
                             }
@@ -136,6 +176,8 @@ struct ContentPrivateChatSheetView: View {
 
             if isSearchPresented {
                 let matches = privateSearchMatches
+                let peerMessages = privateConversationModel.selectedPeerID.map { privateInboxModel.messages(for: $0) } ?? []
+                let timelineToken = "\(privateConversationModel.selectedPeerID?.id ?? "")|\(peerMessages.count)|\(peerMessages.first?.id ?? "")|\(peerMessages.last?.id ?? "")|\(peerMessages.last?.content.utf8.count ?? 0)"
                 ChatSearchBar(
                     query: $searchQuery,
                     matchCount: matches.count,
@@ -160,20 +202,19 @@ struct ContentPrivateChatSheetView: View {
                     },
                     onClose: {
                         withAnimation(.easeInOut(duration: 0.18)) {
+                            searchTask?.cancel()
                             isSearchPresented = false
                             searchQuery = ""
+                            privateSearchMatches = []
                             searchMatchIndex = nil
                         }
                     }
                 )
                 .onChange(of: searchQuery) { _, newQuery in
-                    let peer = privateConversationModel.selectedPeerID
-                    let latest = MessageInteractionCodec.matchingMessageIDs(
-                        in: privateInboxModel.messages(for: peer),
-                        query: newQuery
-                    )
-                    searchMatchIndex = latest.isEmpty ? nil : latest.count - 1
-                    searchJumpNonce &+= 1
+                    schedulePrivateSearch(for: newQuery, jumpToLatest: true)
+                }
+                .onChange(of: timelineToken) { _, _ in
+                    schedulePrivateSearch(for: searchQuery, jumpToLatest: false)
                 }
             }
 
@@ -214,6 +255,25 @@ struct ContentPrivateChatSheetView: View {
                 GroupInfoSheet(groupPeerID: peerID)
                     .environment(privateConversationModel)
                     .environment(peerListModel)
+            }
+        }
+        .sheet(isPresented: $showCrewRadarSheet) {
+            if let peerID = privateConversationModel.selectedPeerID,
+               peerID.isGroup,
+               let group = privateConversationModel.group(for: peerID) {
+                CrewRadarSheetView(
+                    group: group,
+                    crewInviteURL: privateConversationModel.crewInviteURL(for: group),
+                    onSendLocationBeacon: { beacon in
+                        privateConversationModel.sendCrewLocationBeacon(beacon, to: peerID)
+                    },
+                    onSendCheckIn: { status, beacon in
+                        privateConversationModel.sendCrewCheckIn(status, location: beacon, to: peerID)
+                    },
+                    onOpenWalkieTalkie: {
+                        showWalkieTalkieSheet = true
+                    }
+                )
             }
         }
         .sheet(isPresented: $showWalkieTalkieSheet) {

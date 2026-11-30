@@ -50,20 +50,32 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
         // Don't load anything eagerly - wait until user interaction or view is fully displayed
     }
 
+    func setDurationIfUnloaded(_ loadedDuration: TimeInterval) {
+        guard duration == 0, loadedDuration.isFinite, loadedDuration > 0 else { return }
+        duration = loadedDuration
+    }
+
     func loadDuration() {
         guard duration == 0 else { return }
+        if let cached = WaveformCache.shared.cachedDuration(for: url), cached.isFinite, cached > 0 {
+            duration = cached
+            return
+        }
 
+        let targetURL = url
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self = self else { return }
             do {
-                let player = try AVAudioPlayer(contentsOf: self.url)
-                let loadedDuration = player.duration
+                // Header-only duration read via AVAudioFile avoids instantiating
+                // a throwaway AVAudioPlayer / CoreAudio render graph per row.
+                let audioFile = try AVAudioFile(forReading: targetURL)
+                let sampleRate = audioFile.processingFormat.sampleRate
+                let loadedDuration = sampleRate > 0 ? Double(audioFile.length) / sampleRate : 0
                 DispatchQueue.main.async { [weak self] in
-                    guard let self = self, self.duration == 0 else { return }
+                    guard let self, self.url == targetURL, self.duration == 0, loadedDuration > 0 else { return }
                     self.duration = loadedDuration
                 }
             } catch {
-                SecureLogger.error("Failed to load audio duration: \(error)", category: .session)
+                SecureLogger.error("Failed to load audio duration: \(error)", category: .voice)
             }
         }
     }
@@ -160,7 +172,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
             currentTime = player.currentTime
             progress = duration > 0 ? currentTime / duration : 0
         } catch {
-            SecureLogger.error("Voice note playback failed for \(url.lastPathComponent): \(error)", category: .session)
+            SecureLogger.error("Voice note playback failed for \(url.lastPathComponent): \(error)", category: .voice)
             player = nil
             duration = 0
             currentTime = 0
@@ -197,7 +209,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
                     self?.pause()
                 }
             } catch {
-                SecureLogger.error("Failed to activate audio session: \(error)", category: .session)
+                SecureLogger.error("Failed to activate audio session: \(error)", category: .voice)
             }
             guard let self else {
                 // The row was discarded while acquiring; deinit had no token
@@ -226,7 +238,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
               player.prepareToPlay(),
               player.play()
         else {
-            SecureLogger.error("Voice note player refused to start " + url.lastPathComponent, category: .session)
+            SecureLogger.error("Voice note player refused to start " + url.lastPathComponent, category: .voice)
             failPlaybackStart()
             return false
         }
@@ -249,12 +261,12 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
 
     private func startTimer() {
         if timer != nil { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        let newTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             self?.updateProgress()
         }
-        if let timer = timer {
-            RunLoop.main.add(timer, forMode: .common)
-        }
+        newTimer.tolerance = 0.015
+        timer = newTimer
+        RunLoop.main.add(newTimer, forMode: .common)
     }
 
     private func stopTimer() {
@@ -264,14 +276,23 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
 
     private func updateProgress() {
         guard let player = player else {
-            currentTime = 0
-            duration = 0
-            progress = 0
+            if currentTime != 0 { currentTime = 0 }
+            if duration != 0 { duration = 0 }
+            if progress != 0 { progress = 0 }
             return
         }
-        currentTime = player.currentTime
-        duration = player.duration
-        progress = duration > 0 ? currentTime / duration : 0
+        let nextTime = player.currentTime
+        let nextDuration = player.duration
+        let nextProgress = nextDuration > 0 ? nextTime / nextDuration : 0
+        if duration != nextDuration {
+            duration = nextDuration
+        }
+        if abs(currentTime - nextTime) > 1e-4 {
+            currentTime = nextTime
+        }
+        if abs(progress - nextProgress) > 1e-4 {
+            progress = nextProgress
+        }
     }
 }
 

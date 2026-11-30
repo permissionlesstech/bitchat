@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import Accelerate
 import AVFoundation
 import BitLogger
 import Foundation
@@ -126,7 +127,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
         engine = AVAudioEngine()
         let inputFormat = engine.inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            SecureLogger.error("PTT: capture input unavailable (input reports \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch)", category: .session)
+            SecureLogger.error("PTT: capture input unavailable (input reports \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch)", category: .voice)
             throw CaptureError.inputUnavailable
         }
         guard let resampler = PTTInputResampler(inputFormat: inputFormat),
@@ -172,7 +173,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
         do {
             try engine.start()
         } catch {
-            SecureLogger.error("PTT: capture engine failed to start (input: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch): \(error)", category: .session)
+            SecureLogger.error("PTT: capture engine failed to start (input: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch): \(error)", category: .voice)
             if let observer = configChangeObserver {
                 NotificationCenter.default.removeObserver(observer)
                 configChangeObserver = nil
@@ -182,7 +183,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
             throw error
         }
         engineStarted = true
-        SecureLogger.info("PTT: capture engine running (input: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch)", category: .session)
+        SecureLogger.info("PTT: capture engine running (input: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch)", category: .voice)
     }
 
     /// Stops capture and finalizes the `.m4a`. Returns the file URL and the
@@ -233,7 +234,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
             resampler = nil
         }
         releaseSessionToken()
-        SecureLogger.info("PTT: capture interrupted — burst finalized early", category: .session)
+        SecureLogger.info("PTT: capture interrupted — burst finalized early", category: .voice)
     }
 
     /// Touching `inputNode` on an engine that never started instantiates its
@@ -276,7 +277,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
         do {
             try file?.write(from: resampled)
         } catch {
-            SecureLogger.error("PTT capture file write failed: \(error)", category: .session)
+            SecureLogger.error("PTT capture file write failed: \(error)", category: .voice)
         }
 
         guard let frames = encoder?.encode(resampled), !frames.isEmpty else { return }
@@ -287,13 +288,8 @@ final class PTTCaptureEngine: @unchecked Sendable {
     private static func normalizedLevel(from buffer: AVAudioPCMBuffer) -> Float {
         let count = Int(buffer.frameLength)
         guard count > 0, let channelData = buffer.floatChannelData else { return 0 }
-        let samples = channelData[0]
-        var sumSquares: Float = 0
-        for i in 0..<count {
-            let sample = samples[i]
-            sumSquares += sample * sample
-        }
-        let rms = sqrt(sumSquares / Float(count))
+        var rms: Float = 0
+        vDSP_rmsqv(channelData[0], 1, &rms, vDSP_Length(count))
         guard rms > 0.0001 else { return 0 }
         // Map roughly -50 dB..0 dB into 0...1 for a responsive voice halo.
         let db = 20 * log10(rms)

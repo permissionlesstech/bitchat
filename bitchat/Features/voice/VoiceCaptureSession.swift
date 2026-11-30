@@ -181,7 +181,7 @@ final class PTTLiveVoiceSession: VoiceCaptureSession {
             // The HAL can briefly report a dead input right after the audio
             // session (re)activates while the route settles; one retry after
             // a short pause covers it (observed on iPhone field tests).
-            SecureLogger.warning("PTT: capture start failed (\(error)) — retrying once after route settle", category: .session)
+            SecureLogger.warning("PTT: capture start failed (\(error)) — retrying once after route settle", category: .voice)
             try? await Task.sleep(nanoseconds: 150_000_000)
             // The hold may have been released/canceled during the retry pause.
             // Starting the mic now would leave it live and streaming after the
@@ -193,7 +193,7 @@ final class PTTLiveVoiceSession: VoiceCaptureSession {
             try await capture.start(outputURL: outputURL)
         }
         startDate = now()
-        SecureLogger.info("PTT: live burst \(burstID.hexEncodedString()) capture started", category: .session)
+        SecureLogger.info("PTT: live burst \(burstID.hexEncodedString()) capture started", category: .voice)
     }
 
     func finish() async -> URL? {
@@ -222,7 +222,7 @@ final class PTTLiveVoiceSession: VoiceCaptureSession {
         }
         let durationMs = UInt32((capturedDuration * 1000).rounded())
         sendControlPacket(.end(totalDataPackets: stream.packetizer.dataPacketCount, durationMs: durationMs))
-        SecureLogger.info("PTT: live burst \(burstID.hexEncodedString()) finished — \(stream.packetizer.dataPacketCount) data packets, \(encodedFrames) frames, \(durationMs) ms", category: .session)
+        SecureLogger.info("PTT: live burst \(burstID.hexEncodedString()) finished — \(stream.packetizer.dataPacketCount) data packets, \(encodedFrames) frames, \(durationMs) ms", category: .voice)
         return url
     }
 

@@ -1,3 +1,4 @@
+import CommonCrypto
 import Foundation
 
 /// A single raw socket frame awaiting off-main parse + Schnorr verification.
@@ -14,95 +15,70 @@ struct InboundFrame: Sendable {
 /// thread. All access is serialized by a single lock — contention is negligible
 /// because the guarded critical section is only a dictionary lookup + yield.
 final class InboundFrameRouter: @unchecked Sendable {
-    /// Full cryptographic identity of a Nostr event being verified.
-    /// Including every field covered by the NIP-01 event ID + signature with
-    /// byte-exact UTF-8 equality ensures canonically equivalent Unicode variants
-    /// (such as NFC vs. NFD) or tampered copies can never coalesce onto — or
-    /// poison — a genuine copy.
+    /// Cryptographic digest of every NIP-01 event field + sig, computed OFF lock
+    /// with byte-exact UTF-8 hashing so NFC/NFD variants or tampered copies never
+    /// coalesce and the global router lock only compares 32 bytes.
     struct VerificationFingerprint: Hashable {
-        let id: String
-        let pubkey: String
-        let createdAt: Int
-        let kind: Int
-        let tags: [[String]]
-        let content: String
-        let sig: String?
+        // periphery:ignore - read only via the synthesized Hashable
+        let h0: UInt64
+        // periphery:ignore - read only via the synthesized Hashable
+        let h1: UInt64
+        // periphery:ignore - read only via the synthesized Hashable
+        let h2: UInt64
+        // periphery:ignore - read only via the synthesized Hashable
+        let h3: UInt64
 
         init(event: NostrEvent) {
-            self.id = event.id
-            self.pubkey = event.pubkey
-            self.createdAt = event.created_at
-            self.kind = event.kind
-            self.tags = event.tags
-            self.content = event.content
-            self.sig = event.sig
-        }
+            var ctx = CC_SHA256_CTX()
+            CC_SHA256_Init(&ctx)
 
-        static func == (lhs: VerificationFingerprint, rhs: VerificationFingerprint) -> Bool {
-            lhs.createdAt == rhs.createdAt &&
-            lhs.kind == rhs.kind &&
-            utf8Equal(lhs.id, rhs.id) &&
-            utf8Equal(lhs.pubkey, rhs.pubkey) &&
-            optionalUTF8Equal(lhs.sig, rhs.sig) &&
-            utf8Equal(lhs.content, rhs.content) &&
-            tagsUTF8Equal(lhs.tags, rhs.tags)
-        }
+            @inline(__always)
+            func updateInt(_ value: Int) {
+                var v = value.littleEndian
+                withUnsafeBytes(of: &v) { _ = CC_SHA256_Update(&ctx, $0.baseAddress, CC_LONG($0.count)) }
+            }
 
-        func hash(into hasher: inout Hasher) {
-            Self.combineUTF8(id, into: &hasher)
-            Self.combineUTF8(pubkey, into: &hasher)
-            hasher.combine(createdAt)
-            hasher.combine(kind)
-            if let sig {
-                hasher.combine(true)
-                Self.combineUTF8(sig, into: &hasher)
+            @inline(__always)
+            func updateUTF8(_ value: String) {
+                var copy = value
+                copy.withUTF8 { buf in
+                    var len = buf.count.littleEndian
+                    withUnsafeBytes(of: &len) { _ = CC_SHA256_Update(&ctx, $0.baseAddress, CC_LONG($0.count)) }
+                    if let base = buf.baseAddress, !buf.isEmpty {
+                        _ = CC_SHA256_Update(&ctx, base, CC_LONG(buf.count))
+                    }
+                }
+            }
+
+            updateUTF8(event.id)
+            updateUTF8(event.pubkey)
+            updateInt(event.created_at)
+            updateInt(event.kind)
+            if let sig = event.sig {
+                var flag: UInt8 = 1
+                _ = CC_SHA256_Update(&ctx, &flag, 1)
+                updateUTF8(sig)
             } else {
-                hasher.combine(false)
+                var flag: UInt8 = 0
+                _ = CC_SHA256_Update(&ctx, &flag, 1)
             }
-            Self.combineUTF8(content, into: &hasher)
-            hasher.combine(tags.count)
-            for tag in tags {
-                hasher.combine(tag.count)
+            updateUTF8(event.content)
+            updateInt(event.tags.count)
+            for tag in event.tags {
+                updateInt(tag.count)
                 for element in tag {
-                    Self.combineUTF8(element, into: &hasher)
+                    updateUTF8(element)
                 }
             }
-        }
 
-        private static func utf8Equal(_ lhs: String, _ rhs: String) -> Bool {
-            lhs.utf8.elementsEqual(rhs.utf8)
-        }
-
-        private static func optionalUTF8Equal(_ lhs: String?, _ rhs: String?) -> Bool {
-            switch (lhs, rhs) {
-            case (nil, nil):
-                return true
-            case let (l?, r?):
-                return utf8Equal(l, r)
-            default:
-                return false
+            var digest = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+            withUnsafeMutableBytes(of: &digest) { raw in
+                _ = CC_SHA256_Final(raw.baseAddress?.assumingMemoryBound(to: UInt8.self), &ctx)
             }
-        }
-
-        private static func tagsUTF8Equal(_ lhs: [[String]], _ rhs: [[String]]) -> Bool {
-            guard lhs.count == rhs.count else { return false }
-            for (lhsTag, rhsTag) in zip(lhs, rhs) {
-                guard lhsTag.count == rhsTag.count else { return false }
-                for (lhsElement, rhsElement) in zip(lhsTag, rhsTag) where !utf8Equal(lhsElement, rhsElement) {
-                    return false
-                }
-            }
-            return true
-        }
-
-        private static func combineUTF8(_ value: String, into hasher: inout Hasher) {
-            // Normalize to contiguous UTF-8 so native Swift Strings and
-            // JSONSerialization-bridged NSStrings hash identically.
-            var copy = value
-            copy.withUTF8 { buffer in
-                hasher.combine(buffer.count)
-                hasher.combine(bytes: UnsafeRawBufferPointer(buffer))
-            }
+            self.h0 = digest.0
+            self.h1 = digest.1
+            self.h2 = digest.2
+            self.h3 = digest.3
         }
     }
 

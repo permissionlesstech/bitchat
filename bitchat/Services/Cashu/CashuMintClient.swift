@@ -1,0 +1,314 @@
+//
+// CashuMintClient.swift
+// bitchat
+//
+// Tor-routed, fail-closed HTTP client for Cashu mints implementing:
+// - NUT-01 (`GET /v1/keys/{id}`)
+// - NUT-02 (`GET /v1/keysets`)
+// - NUT-03 (`POST /v1/swap`)
+// - NUT-07 (`POST /v1/checkstate`)
+//
+// Never makes clearnet requests when Tor is enabled or network activation is off.
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitLogger
+import Foundation
+import Tor
+
+struct CashuKeysetInfo: Codable, Equatable, Sendable {
+    let id: String
+    let unit: String
+    let active: Bool
+    /// NUT-02 input fee in parts-per-thousand (`input_fee_ppk`); defaults to `0`.
+    let inputFeePPK: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, unit, active
+        case inputFeePPK = "input_fee_ppk"
+    }
+
+    init(id: String, unit: String, active: Bool, inputFeePPK: Int = 0) {
+        self.id = id
+        self.unit = unit
+        self.active = active
+        self.inputFeePPK = max(0, inputFeePPK)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        unit = try c.decode(String.self, forKey: .unit)
+        active = try c.decode(Bool.self, forKey: .active)
+        let rawFee = try c.decodeIfPresent(Int.self, forKey: .inputFeePPK) ?? 0
+        inputFeePPK = max(0, rawFee)
+    }
+}
+
+enum CashuProofState: String, Codable, Equatable, Sendable {
+    case unspent = "UNSPENT"
+    case pending = "PENDING"
+    case spent = "SPENT"
+}
+
+enum CashuMintError: Error, Equatable, LocalizedError {
+    case networkDisabled
+    case torUnavailable
+    case invalidMintURL
+    case httpError(Int)
+    case invalidResponse
+    case responseTooLarge
+    case mintRejected(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .networkDisabled: return "Network access is currently disabled."
+        case .torUnavailable: return "Tor is not ready yet. Try again shortly."
+        case .invalidMintURL: return "Invalid or disallowed mint URL."
+        case .httpError(let code): return "Mint returned HTTP \(code)."
+        case .invalidResponse: return "Mint returned an unreadable response."
+        case .responseTooLarge: return "Mint response exceeded safety limit."
+        case .mintRejected(let detail): return detail
+        }
+    }
+}
+
+protocol CashuMintClientProtocol: Sendable {
+    func fetchKeysets(mintURL: String) async throws -> [CashuKeysetInfo]
+    func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String]
+    func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature]
+    func checkStates(mintURL: String, ys: [String]) async throws -> [String: CashuProofState]
+    func restore(mintURL: String, outputs: [CashuBlindedMessage]) async throws -> [(CashuBlindedMessage, CashuBlindSignature)]
+}
+
+extension CashuMintClientProtocol {
+    func restore(mintURL: String, outputs: [CashuBlindedMessage]) async throws -> [(CashuBlindedMessage, CashuBlindSignature)] {
+        []
+    }
+}
+
+final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
+    struct Dependencies: Sendable {
+        var isNetworkActivationAllowed: @Sendable () async -> Bool
+        var isTorEnabled: @Sendable () -> Bool
+        var awaitTorReady: @Sendable () async -> Bool
+        var performRequest: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+
+        static let live = Dependencies(
+            isNetworkActivationAllowed: {
+                await MainActor.run { NetworkActivationService.shared.activationAllowed }
+            },
+            isTorEnabled: {
+                NetworkActivationService.persistedTorPreference()
+            },
+            awaitTorReady: {
+                await TorManager.shared.awaitReady()
+            },
+            performRequest: { request in
+                let session = TorURLSession.shared.session
+                do {
+                    return try await BlossomChunkedHTTPReader.fetchHTTPResponse(
+                        request: request,
+                        using: session,
+                        maximumBytes: CashuMintClient.maxResponseBytes,
+                        redirectPolicy: BlossomChunkedHTTPReader.torAwareRedirectPolicy
+                    )
+                } catch BlossomMediaError.payloadTooLarge {
+                    throw CashuMintError.responseTooLarge
+                } catch let error as URLError where error.code == .badServerResponse {
+                    throw CashuMintError.invalidResponse
+                }
+            }
+        )
+    }
+
+    static let shared = CashuMintClient()
+    static let maxResponseBytes = 256 * 1024
+
+    private let dependencies: Dependencies
+
+    init(dependencies: Dependencies = .live) {
+        self.dependencies = dependencies
+    }
+
+    static func validatedMintBaseURL(_ raw: String, allowOnion: Bool) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        if host.hasSuffix(".onion") {
+            guard allowOnion, (scheme == "http" || scheme == "https") else { return nil }
+            return url
+        }
+        return NostrProtocol.validatedRemoteHTTPSURL(trimmed)
+    }
+
+    func fetchKeysets(mintURL: String) async throws -> [CashuKeysetInfo] {
+        let data = try await send(mintURL: mintURL, path: "/v1/keysets", method: "GET", body: nil)
+        struct Response: Decodable {
+            let keysets: [CashuKeysetInfo]
+        }
+        guard let decoded = try? JSONDecoder().decode(Response.self, from: data) else {
+            throw CashuMintError.invalidResponse
+        }
+        return decoded.keysets
+    }
+
+    func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String] {
+        let safeID = keysetID.filter { $0.isHexDigit }
+        guard !safeID.isEmpty else { throw CashuMintError.invalidResponse }
+        let data = try await send(mintURL: mintURL, path: "/v1/keys/\(safeID)", method: "GET", body: nil)
+        struct KeysetEntry: Decodable {
+            let id: String
+            let keys: [String: String]
+        }
+        struct Response: Decodable {
+            let keysets: [KeysetEntry]
+        }
+        guard let decoded = try? JSONDecoder().decode(Response.self, from: data),
+              let entry = decoded.keysets.first else {
+            throw CashuMintError.invalidResponse
+        }
+        var result: [Int: String] = [:]
+        for (amountStr, pubHex) in entry.keys {
+            if let amount = Int(amountStr), amount > 0, Data(hexString: pubHex)?.count == 33 {
+                result[amount] = pubHex.lowercased()
+            }
+        }
+        return result
+    }
+
+    /// Encodes a NUT-03 `/v1/swap` request body, stripping NUT-12 `dleq` fields
+    /// (especially blinding factor `r`) from inputs so the mint cannot link redemption
+    /// back to issuance.
+    static func encodeSwapRequestBody(
+        inputs: [CashuProof],
+        outputs: [CashuBlindedMessage]
+    ) throws -> Data {
+        struct SwapInput: Encodable {
+            let id: String
+            let amount: Int
+            let secret: String
+            let C: String
+        }
+        struct SwapRequest: Encodable {
+            let inputs: [SwapInput]
+            let outputs: [CashuBlindedMessage]
+        }
+        let sanitizedInputs = inputs.map {
+            SwapInput(id: $0.id, amount: $0.amount, secret: $0.secret, C: $0.C)
+        }
+        return try JSONEncoder().encode(SwapRequest(inputs: sanitizedInputs, outputs: outputs))
+    }
+
+    func swap(
+        mintURL: String,
+        inputs: [CashuProof],
+        outputs: [CashuBlindedMessage]
+    ) async throws -> [CashuBlindSignature] {
+        struct SwapResponse: Decodable {
+            let signatures: [CashuBlindSignature]
+        }
+        let body = try Self.encodeSwapRequestBody(inputs: inputs, outputs: outputs)
+        let data = try await send(mintURL: mintURL, path: "/v1/swap", method: "POST", body: body)
+        guard let decoded = try? JSONDecoder().decode(SwapResponse.self, from: data),
+              decoded.signatures.count == outputs.count else {
+            throw CashuMintError.invalidResponse
+        }
+        return decoded.signatures
+    }
+
+    func checkStates(mintURL: String, ys: [String]) async throws -> [String: CashuProofState] {
+        struct CheckRequest: Encodable {
+            let Ys: [String]
+        }
+        struct StateEntry: Decodable {
+            let Y: String
+            let state: CashuProofState
+        }
+        struct CheckResponse: Decodable {
+            let states: [StateEntry]
+        }
+        let body = try JSONEncoder().encode(CheckRequest(Ys: ys))
+        let data = try await send(mintURL: mintURL, path: "/v1/checkstate", method: "POST", body: body)
+        guard let decoded = try? JSONDecoder().decode(CheckResponse.self, from: data) else {
+            throw CashuMintError.invalidResponse
+        }
+        var result: [String: CashuProofState] = [:]
+        for entry in decoded.states {
+            result[entry.Y.lowercased()] = entry.state
+        }
+        return result
+    }
+
+    /// NUT-09 (`POST /v1/restore`): recovers blinded signatures for previously submitted
+    /// swap outputs after a lost response or mid-swap crash.
+    func restore(
+        mintURL: String,
+        outputs: [CashuBlindedMessage]
+    ) async throws -> [(CashuBlindedMessage, CashuBlindSignature)] {
+        struct RestoreRequest: Encodable {
+            let outputs: [CashuBlindedMessage]
+        }
+        struct RestoreResponse: Decodable {
+            let outputs: [CashuBlindedMessage]
+            let signatures: [CashuBlindSignature]
+        }
+        let body = try JSONEncoder().encode(RestoreRequest(outputs: outputs))
+        let data = try await send(mintURL: mintURL, path: "/v1/restore", method: "POST", body: body)
+        guard let decoded = try? JSONDecoder().decode(RestoreResponse.self, from: data),
+              decoded.outputs.count == decoded.signatures.count else {
+            throw CashuMintError.invalidResponse
+        }
+        return Array(zip(decoded.outputs, decoded.signatures))
+    }
+
+    // MARK: - Private HTTP Pipeline
+
+    private func send(mintURL: String, path: String, method: String, body: Data?) async throws -> Data {
+        guard await dependencies.isNetworkActivationAllowed() else {
+            throw CashuMintError.networkDisabled
+        }
+        let torEnabled = dependencies.isTorEnabled()
+        if torEnabled {
+            let ready = await dependencies.awaitTorReady()
+            guard ready else { throw CashuMintError.torUnavailable }
+        }
+        guard let baseURL = Self.validatedMintBaseURL(mintURL, allowOnion: torEnabled) else {
+            throw CashuMintError.invalidMintURL
+        }
+        let trimmedBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: trimmedBase + path) else {
+            throw CashuMintError.invalidMintURL
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = 25
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+
+        let (data, response) = try await dependencies.performRequest(request)
+
+        guard (200..<300).contains(response.statusCode) else {
+            // Only classify 4xx client rejections with a JSON `detail` as `.mintRejected`.
+            // 5xx server failures are ambiguous (the mint may have committed the swap before
+            // failing) and must preserve their HTTP status so NUT-09 recovery intents stay intact.
+            if (400..<500).contains(response.statusCode),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let detail = dict["detail"] as? String, !detail.isEmpty {
+                throw CashuMintError.mintRejected(detail)
+            }
+            throw CashuMintError.httpError(response.statusCode)
+        }
+        return data
+    }
+}

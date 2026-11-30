@@ -231,6 +231,11 @@ enum TransportConfig {
     static let nostrGeohashSampleLookbackSeconds: TimeInterval = 300
     static let nostrGeohashSampleLimit: Int = 100
     static let nostrDMSubscribeLookbackSeconds: TimeInterval = 86400
+    // NIP-59 gift-wrap outer timestamps are randomized up to 48 hours in the past
+    // by standard NIP-17 clients (Damus, Amethyst, Primal); widen the relay-side
+    // `since` filter so standard envelopes are never dropped while keeping the
+    // inner rumor timestamp check tight.
+    static let nostrNIP59SubscribeLookbackSeconds: TimeInterval = 48 * 60 * 60 + 900
     // Tolerated clock skew for the client-side rumor-timestamp window on
     // inbound Nostr DMs (senders stamp the inner rumor with real time; only
     // the outer gift wrap is randomized per NIP-17).

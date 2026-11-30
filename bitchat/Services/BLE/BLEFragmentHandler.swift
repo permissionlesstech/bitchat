@@ -103,13 +103,13 @@ final class BLEFragmentHandler {
                 } else if !env.isAcceptedIngressPayload(originalPacket, validationPeer) {
                     return false
                 } else {
-                    SecureLogger.debug("✅ Reassembled packet id=\(completedHeader.idLogString) type=\(originalPacket.type) bytes=\(reassembled.count)", category: .session)
+                    SecureLogger.debug("✅ Reassembled packet id=\(completedHeader.idLogString) type=\(BLEService.packetTypeLabel(originalPacket.type)) bytes=\(reassembled.count)", category: .ble)
                     originalPacket.ttl = 0
                     env.processReassembledPacket(originalPacket, receivedFrom ?? peerID)
                     return true
                 }
             } else {
-                SecureLogger.error("❌ Failed to decode reassembled packet (type=\(completedHeader.originalType), total=\(completedHeader.total))", category: .session)
+                SecureLogger.error("❌ Failed to decode reassembled packet (type=\(completedHeader.originalType), total=\(completedHeader.total))", category: .ble)
                 return false
             }
         }
@@ -118,18 +118,18 @@ final class BLEFragmentHandler {
     private func logFragmentAssemblyResult(_ result: BLEFragmentAssemblyBuffer.AppendResult) {
         func logStartedIfNeeded(header: BLEFragmentHeader, started: Bool) {
             if started {
-                SecureLogger.debug("📦 Started fragment assembly id=\(header.idLogString) total=\(header.total)", category: .session)
+                SecureLogger.debug("📦 Started fragment assembly id=\(header.idLogString) total=\(header.total)", category: .ble)
             }
         }
 
         switch result {
         case let .stored(header, started):
             logStartedIfNeeded(header: header, started: started)
-            SecureLogger.debug("📦 Fragment \(header.index + 1)/\(header.total) (len=\(header.fragmentData.count)) for id=\(header.idLogString)", category: .session)
+            SecureLogger.debug("📦 Fragment \(header.index + 1)/\(header.total) (len=\(header.fragmentData.count)) for id=\(header.idLogString)", category: .ble)
 
         case let .complete(header, _, started):
             logStartedIfNeeded(header: header, started: started)
-            SecureLogger.debug("📦 Fragment \(header.index + 1)/\(header.total) (len=\(header.fragmentData.count)) for id=\(header.idLogString)", category: .session)
+            SecureLogger.debug("📦 Fragment \(header.index + 1)/\(header.total) (len=\(header.fragmentData.count)) for id=\(header.idLogString)", category: .ble)
 
         case let .oversized(header, projectedSize, limit, started):
             logStartedIfNeeded(header: header, started: started)

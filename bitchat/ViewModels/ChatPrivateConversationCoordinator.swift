@@ -138,8 +138,21 @@ final class ChatPrivateConversationCoordinator {
         }
 
         if peerID.isGeoDM {
-            sendGeohashDM(content, to: peerID)
-            return
+            let mappedPubkey = context.nostrKeyMapping[peerID]
+            let isStandardAccountNIP17 = context.geohashForGeoDM(peerID) == nil
+                && mappedPubkey.map { NostrPeerInteropStore.shared.mode(forPubkeyHex: $0) == .standardNIP17Plaintext } == true
+            if !isStandardAccountNIP17 {
+                sendGeohashDM(content, to: peerID)
+                return
+            }
+            if let recipientHex = mappedPubkey,
+               context.isNostrBlocked(pubkeyHexLowercased: recipientHex.lowercased()) {
+                context.addLocalPrivateSystemMessage(
+                    String(localized: "system.dm.blocked_generic", comment: "System message when sending fails because the person is blocked"),
+                    to: peerID
+                )
+                return
+            }
         }
 
         // Resolve the favorite behind this conversation. It may be keyed by
@@ -402,6 +415,89 @@ final class ChatPrivateConversationCoordinator {
         }
     }
 
+    /// Handles a standard NIP-17 / NIP-44 v2 plaintext DM from an external Nostr
+    /// client (Damus, Amethyst, Primal, etc.) or a multi-device NIP-17 self-copy
+    /// sent by another linked device sharing the same Nostr identity.
+    func handleStandardNIP17Message(
+        messageID: String,
+        content: String,
+        senderPubkey: String,
+        convKey: PeerID,
+        messageTimestamp: Date,
+        isSelfCopy: Bool
+    ) {
+        if !isSelfCopy {
+            if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
+                || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
+                return
+            }
+        }
+
+        guard markInboundGeoDMSeen(messageID) else { return }
+
+        let conversationPeerID = consolidateAccountConversationAliases(for: convKey)
+        if context.privateChatsContainMessage(withID: messageID) { return }
+        if context.isDeletedPrivateMessage(
+            messageID: messageID,
+            peerID: conversationPeerID,
+            senderPubkey: senderPubkey,
+            timestamp: messageTimestamp
+        ) {
+            return
+        }
+
+        if isSelfCopy {
+            let peerNickname = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: conversationPeerID)
+            let message = BitchatMessage(
+                id: messageID,
+                sender: context.nickname,
+                content: content,
+                timestamp: messageTimestamp,
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: peerNickname,
+                senderPeerID: context.myPeerID,
+                deliveryStatus: .sent
+            )
+            context.appendPrivateMessage(message, to: conversationPeerID)
+            return
+        }
+
+        let senderName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
+        let message = BitchatMessage(
+            id: messageID,
+            sender: senderName,
+            content: content,
+            timestamp: messageTimestamp,
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: conversationPeerID,
+            deliveryStatus: .delivered(to: context.nickname, at: Date())
+        )
+
+        context.appendPrivateMessage(message, to: conversationPeerID)
+
+        let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
+        let wasReadBefore = context.sentReadReceipts.contains(messageID)
+        let shouldMarkUnread = !wasReadBefore && !isViewing
+        if shouldMarkUnread {
+            context.markPrivateChatUnread(conversationPeerID)
+        }
+        if !isViewing && shouldMarkUnread {
+            let alreadyNotifiedByExtension = PushNotificationExtensionBridge.consumeDeliveredEventID(messageID)
+            if !alreadyNotifiedByExtension {
+                let isCatchUp = Date().timeIntervalSince(messageTimestamp) > TransportConfig.notificationCatchUpThresholdSeconds
+                context.notifyPrivateMessage(
+                    from: senderName,
+                    message: content,
+                    peerID: conversationPeerID,
+                    isCatchUp: isCatchUp
+                )
+            }
+        }
+    }
+
     func handlePrivateMessage(
         _ payload: NoisePayload,
         senderPubkey: String,
@@ -454,6 +550,14 @@ final class ChatPrivateConversationCoordinator {
         let conversationPeerID = consolidateAccountConversationAliases(for: convKey)
 
         if context.privateChatsContainMessage(withID: messageId) { return }
+        if context.isDeletedPrivateMessage(
+            messageID: messageId,
+            peerID: conversationPeerID,
+            senderPubkey: senderPubkey,
+            timestamp: messageTimestamp
+        ) {
+            return
+        }
 
         let message = BitchatMessage(
             id: messageId,
@@ -486,7 +590,7 @@ final class ChatPrivateConversationCoordinator {
                 matchingActor: { $0.senderPeerID != context.myPeerID && $0.sender != context.nickname },
                 in: context.privateMessages(for: conversationPeerID)
             )
-            if !isReactionOff {
+            if !isReactionOff && !PushNotificationExtensionBridge.consumeDeliveredEventID(pm.messageID) {
                 let isCatchUp = Date().timeIntervalSince(messageTimestamp) > TransportConfig.notificationCatchUpThresholdSeconds
                 context.notifyPrivateMessage(
                     from: senderName,
@@ -1022,64 +1126,61 @@ final class ChatPrivateConversationCoordinator {
     // migrates here. handlePrivateMessage joins key-derived aliases around
     // this call: a Noise-key ID's short ID before, a stable-key chat after.
     func migratePrivateChatsIfNeeded(for peerID: PeerID) {
-        let currentFingerprint = context.getFingerprint(for: peerID)
+        guard context.privateMessages(for: peerID).isEmpty,
+              let currentFp = context.getFingerprint(for: peerID) else {
+            return
+        }
 
-        if context.privateMessages(for: peerID).isEmpty {
-            // Chats migrated wholesale go through the store's
-            // `migrateConversation` intent; partially-migrated chats keep
-            // their non-recent tail, so the recent messages are copied in
-            // via ordered append (dedup by ID) instead.
-            var partiallyMigratedMessages: [BitchatMessage] = []
-            var oldPeerIDsToRemove: [PeerID] = []
-            var didMigrate = false
-            let cutoffTime = Date().addingTimeInterval(-TransportConfig.uiMigrationCutoffSeconds)
+        // Chats migrated wholesale go through the store's
+        // `migrateConversation` intent; partially-migrated chats keep
+        // their non-recent tail, so the recent messages are copied in
+        // via ordered append (dedup by ID) instead.
+        var partiallyMigratedMessages: [BitchatMessage] = []
+        var oldPeerIDsToRemove: [PeerID] = []
+        let cutoffTime = Date().addingTimeInterval(-TransportConfig.uiMigrationCutoffSeconds)
 
-            for (oldPeerID, messages) in context.privateChats where oldPeerID != peerID {
-                let oldFingerprint = context.storedFingerprint(for: oldPeerID)
-                let recentMessages = messages.filter { $0.timestamp > cutoffTime }
-                guard !recentMessages.isEmpty else { continue }
+        for (oldPeerID, messages) in context.privateChats where oldPeerID != peerID {
+            // Check fingerprint match BEFORE scanning/filtering the chat's messages.
+            guard let oldFp = context.storedFingerprint(for: oldPeerID),
+                  currentFp == oldFp,
+                  !messages.isEmpty else {
+                continue
+            }
+            let recentMessages = messages.filter { $0.timestamp > cutoffTime }
+            guard !recentMessages.isEmpty else { continue }
 
-                if let currentFp = currentFingerprint,
-                   let oldFp = oldFingerprint,
-                   currentFp == oldFp {
-                    didMigrate = true
-                    if recentMessages.count == messages.count {
-                        oldPeerIDsToRemove.append(oldPeerID)
-                    } else {
-                        context.reconcileDisappearingTimer(from: oldPeerID, to: peerID)
-                        partiallyMigratedMessages.append(contentsOf: recentMessages)
-                        SecureLogger.info(
-                            "📦 Partially migrating \(recentMessages.count) of \(messages.count) messages from \(oldPeerID)",
-                            category: .session
-                        )
-                    }
-
-                    SecureLogger.info(
-                        "📦 Migrating \(recentMessages.count) recent messages from old peer ID \(oldPeerID) to \(peerID) (fingerprint match)",
-                        category: .session
-                    )
-                }
+            if recentMessages.count == messages.count {
+                oldPeerIDsToRemove.append(oldPeerID)
+            } else {
+                context.reconcileDisappearingTimer(from: oldPeerID, to: peerID)
+                partiallyMigratedMessages.append(contentsOf: recentMessages)
+                SecureLogger.info(
+                    "📦 Partially migrating \(recentMessages.count) of \(messages.count) messages from \(oldPeerID)",
+                    category: .session
+                )
             }
 
-            if !oldPeerIDsToRemove.isEmpty {
-                for oldID in oldPeerIDsToRemove {
-                    // The old behavior dropped the unread flag of removed
-                    // chats instead of transferring it; clear it before the
-                    // migration so the store doesn't carry it over.
-                    context.markPrivateChatRead(oldID)
-                    context.migratePrivateChat(from: oldID, to: peerID)
-                    context.clearStoredFingerprint(for: oldID)
-                }
+            SecureLogger.info(
+                "📦 Migrating \(recentMessages.count) recent messages from old peer ID \(oldPeerID) to \(peerID) (fingerprint match)",
+                category: .session
+            )
+        }
 
-                context.handOffSelectedPrivateChat(from: oldPeerIDsToRemove, to: peerID)
+        if !oldPeerIDsToRemove.isEmpty {
+            for oldID in oldPeerIDsToRemove {
+                // The old behavior dropped the unread flag of removed
+                // chats instead of transferring it; clear it before the
+                // migration so the store doesn't carry it over.
+                context.markPrivateChatRead(oldID)
+                context.migratePrivateChat(from: oldID, to: peerID)
+                context.clearStoredFingerprint(for: oldID)
             }
 
-            for message in partiallyMigratedMessages {
-                context.appendPrivateMessage(message, to: peerID)
-            }
+            context.handOffSelectedPrivateChat(from: oldPeerIDsToRemove, to: peerID)
+        }
 
-            if didMigrate {
-            }
+        for message in partiallyMigratedMessages {
+            context.appendPrivateMessage(message, to: peerID)
         }
     }
 

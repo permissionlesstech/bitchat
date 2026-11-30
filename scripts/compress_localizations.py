@@ -11,7 +11,14 @@ supported locales (~21 KB total).
 import argparse
 import json
 import os
+import struct
 import zlib
+
+
+def _raw_deflate(payload: bytes) -> bytes:
+    # RFC 1951 raw deflate — matches Foundation NSData.decompressed(using: .zlib).
+    compressor = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-15)
+    return compressor.compress(payload) + compressor.flush()
 
 
 def is_plural_entry(entry: dict) -> bool:
@@ -23,6 +30,15 @@ def is_plural_entry(entry: dict) -> bool:
 
 
 def build_compressed_blob(catalog: dict) -> bytes:
+    """Build a BL10 per-locale raw-deflate container.
+
+    Layout:
+      [4B magic "BL10"][4B BE index_len][index JSON][keys.zlib][loc0.zlib]...
+
+    Cold launch only decompresses & JSON-decodes `keys` + the active locale
+    (and `en` fallback if different) — ~55 KB instead of ~1.20 MB across all
+    30 locales.
+    """
     strings = catalog.get("strings", {})
     plain_keys = sorted(
         k for k, v in strings.items()
@@ -35,24 +51,32 @@ def build_compressed_blob(catalog: dict) -> bytes:
         for lang in strings[k].get("localizations", {}).keys()
     })
 
-    tables = {}
+    blobs = bytearray()
+    keys_zlib = _raw_deflate(
+        json.dumps(plain_keys, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    keys_slice = {"o": 0, "n": len(keys_zlib)}
+    blobs.extend(keys_zlib)
+
+    locale_slices = {}
     for lang in locales:
         values = []
         for key in plain_keys:
             loc = strings[key].get("localizations", {}).get(lang)
             val = loc.get("stringUnit", {}).get("value") if isinstance(loc, dict) else None
             values.append(val if isinstance(val, str) else "")
-        tables[lang] = values
+        loc_zlib = _raw_deflate(
+            json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        locale_slices[lang] = {"o": len(blobs), "n": len(loc_zlib)}
+        blobs.extend(loc_zlib)
 
-    payload = json.dumps(
-        {"k": plain_keys, "l": tables},
+    index_bytes = json.dumps(
+        {"k": keys_slice, "l": locale_slices},
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
-
-    # RFC 1951 raw deflate — matches Foundation NSData.decompressed(using: .zlib).
-    compressor = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-15)
-    return compressor.compress(payload) + compressor.flush()
+    return b"BL10" + struct.pack(">I", len(index_bytes)) + index_bytes + bytes(blobs)
 
 
 def build_plurals_catalog(catalog: dict) -> dict:

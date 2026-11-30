@@ -344,7 +344,7 @@ final class PTTBurstPlayer {
             )
         } catch {
             acquiringSession = false
-            SecureLogger.error("PTT playback session activation failed: \(error)", category: .session)
+            SecureLogger.error("PTT playback session activation failed: \(error)", category: .voice)
             // Playing unregistered would leave the engine exposed: another
             // holder's last release deactivates the session mid-play, and no
             // interruption/escalation fan-out ever reaches us. Bail like the
@@ -381,7 +381,7 @@ final class PTTBurstPlayer {
             // that never started): rebuild once against the settled
             // configuration — counted against the restart cap — before
             // giving up.
-            SecureLogger.warning("PTT playback engine failed to start (\(error)) — rebuilding once", category: .session)
+            SecureLogger.warning("PTT playback engine failed to start (\(error)) — rebuilding once", category: .voice)
             removeConfigObserver()
             engineRestarts += 1
             engine = makeEngine()
@@ -389,7 +389,7 @@ final class PTTBurstPlayer {
             do {
                 try engine.start()
             } catch {
-                SecureLogger.error("PTT playback engine failed to start: \(error)", category: .session)
+                SecureLogger.error("PTT playback engine failed to start: \(error)", category: .voice)
                 // stop() removes the observer, hands the token back, and
                 // fires onStopped for any parked draining owner.
                 stop()
@@ -426,7 +426,7 @@ final class PTTBurstPlayer {
         guard engineStarted, !stopped else { return }
         engineRestarts += 1
         guard engineRestarts <= Self.maxEngineRestarts else {
-            SecureLogger.warning("PTT playback: engine reconfigured \(engineRestarts) times in one burst — stopping", category: .session)
+            SecureLogger.warning("PTT playback: engine reconfigured \(engineRestarts) times in one burst — stopping", category: .voice)
             stop()
             return
         }
@@ -448,7 +448,7 @@ final class PTTBurstPlayer {
         do {
             try engine.start()
         } catch {
-            SecureLogger.error("PTT playback engine failed to restart after session reconfigure: \(error)", category: .session)
+            SecureLogger.error("PTT playback engine failed to restart after session reconfigure: \(error)", category: .voice)
             stop()
             return
         }
@@ -456,7 +456,7 @@ final class PTTBurstPlayer {
         for buffer in buffersToReplay {
             schedule(buffer)
         }
-        SecureLogger.info("PTT playback: engine restarted after session reconfigure", category: .session)
+        SecureLogger.info("PTT playback: engine restarted after session reconfigure", category: .voice)
         // If every old buffer completed before the rebuild, a finished burst
         // can stop now. Otherwise the replayed tail keeps it alive until its
         // new-generation completions arrive.

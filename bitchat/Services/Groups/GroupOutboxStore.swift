@@ -111,12 +111,28 @@ final class GroupOutboxStore {
     private let fileStore: AppSupportFileStore
     private var cachedKey: SymmetricKey?
     private var loadUnavailable = false
+    private var isInitialLoadPending = false
+    private var needsPersistAfterLoad = false
+    private var removedGroupIDsDuringLoad: Set<Data> = []
+    private var lifecycleGeneration: UInt64 = 0
+    private var onEntriesRestored: (() -> Void)?
     private(set) var entries: [Entry] = []
+
+    /// Registers a callback invoked on `@MainActor` when an asynchronous cold-launch
+    /// disk load restores persisted outbox entries (or immediately if entries are
+    /// already loaded and non-empty), so delivery recovery flushes restored items.
+    func setOnEntriesRestored(_ handler: @escaping () -> Void) {
+        onEntriesRestored = handler
+        if !isInitialLoadPending && !entries.isEmpty {
+            handler()
+        }
+    }
 
     init(
         keychain: KeychainManagerProtocol,
         persistsToDisk: Bool = true,
-        fileURL: URL? = nil
+        fileURL: URL? = nil,
+        loadSynchronously: Bool = TestEnvironment.isRunningTests
     ) {
         self.keychain = keychain
         self.fileStore = AppSupportFileStore(
@@ -127,7 +143,11 @@ final class GroupOutboxStore {
             protection: .untilFirstUserAuthentication
         )
         if persistsToDisk {
-            loadFromDisk()
+            if loadSynchronously {
+                loadFromDisk()
+            } else {
+                loadFromDiskAsync()
+            }
         }
     }
 
@@ -265,6 +285,10 @@ final class GroupOutboxStore {
     }
 
     func removeGroup(withID groupID: Data) {
+        if isInitialLoadPending {
+            removedGroupIDsDuringLoad.insert(groupID)
+            needsPersistAfterLoad = true
+        }
         let countBefore = entries.count
         entries.removeAll { $0.groupID == groupID }
         if entries.count != countBefore {
@@ -273,6 +297,10 @@ final class GroupOutboxStore {
     }
 
     func wipe() {
+        lifecycleGeneration &+= 1
+        isInitialLoadPending = false
+        needsPersistAfterLoad = false
+        removedGroupIDsDuringLoad.removeAll()
         loadUnavailable = false
         entries.removeAll()
         cachedKey = nil
@@ -356,20 +384,110 @@ final class GroupOutboxStore {
         }
     }
 
+    private func loadFromDiskAsync() {
+        let generation = lifecycleGeneration
+        isInitialLoadPending = true
+        let keychainRef = keychain
+        let store = fileStore
+        fileStore.readRawAsync { [weak self] result in
+            enum Outcome {
+                case loaded([Entry], SymmetricKey)
+                case empty
+                case corrupt
+                case unavailable
+            }
+            let outcome: Outcome = {
+                switch result {
+                case .success(nil):
+                    return .empty
+                case .success(let sealedData?):
+                    switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
+                    case .success(let keyData) where keyData.count == 32:
+                        let key = SymmetricKey(data: keyData)
+                        do {
+                            let box = try ChaChaPoly.SealedBox(combined: sealedData)
+                            let plaintext = try ChaChaPoly.open(box, using: key)
+                            let decoded = try JSONDecoder().decode([Entry].self, from: plaintext)
+                            return .loaded(decoded, key)
+                        } catch {
+                            return .corrupt
+                        }
+                    case .itemNotFound, .success:
+                        return .corrupt
+                    case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                        return .unavailable
+                    }
+                case .failure(let error):
+                    return AppSupportFileStore.isMissingFileError(error) ? .empty : .unavailable
+                }
+            }()
+
+            Task { @MainActor [weak self] in
+                guard let self, self.lifecycleGeneration == generation else { return }
+                self.isInitialLoadPending = false
+                let removedGroups = self.removedGroupIDsDuringLoad
+                self.removedGroupIDsDuringLoad.removeAll()
+                let shouldFlush = self.needsPersistAfterLoad
+                self.needsPersistAfterLoad = false
+                let restoredPersistedEntries: Bool
+                switch outcome {
+                case .loaded(let decoded, let key):
+                    self.cachedKey = key
+                    self.loadUnavailable = false
+                    let filtered = removedGroups.isEmpty ? decoded : decoded.filter { !removedGroups.contains($0.groupID) }
+                    if self.entries.isEmpty {
+                        self.entries = filtered
+                    } else {
+                        let existingKeys = Set(self.entries.map { "\($0.groupID.hexEncodedString()):\($0.messageID)" })
+                        let merged = filtered.filter { !existingKeys.contains("\($0.groupID.hexEncodedString()):\($0.messageID)") } + self.entries
+                        self.entries = Array(merged.suffix(Self.maxTotalMessages))
+                    }
+                    restoredPersistedEntries = !filtered.isEmpty && !self.entries.isEmpty
+                case .empty:
+                    self.loadUnavailable = false
+                    restoredPersistedEntries = false
+                case .corrupt:
+                    self.loadUnavailable = false
+                    restoredPersistedEntries = false
+                    if self.entries.isEmpty {
+                        store.removeOffMain()
+                    }
+                case .unavailable:
+                    self.loadUnavailable = true
+                    restoredPersistedEntries = false
+                }
+                if shouldFlush && !self.loadUnavailable {
+                    self.persist()
+                }
+                if restoredPersistedEntries {
+                    self.onEntriesRestored?()
+                }
+            }
+        }
+    }
+
     private func persist() {
         guard fileStore.fileURL != nil else { return }
         guard !loadUnavailable else { return }
+        if isInitialLoadPending {
+            needsPersistAfterLoad = true
+            return
+        }
         if entries.isEmpty {
-            fileStore.removeIgnoringErrors()
+            fileStore.removeOffMain()
             return
         }
         guard let key = loadOrCreateEncryptionKey() else { return }
-        do {
-            let plaintext = try JSONEncoder().encode(entries)
-            let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
-            try fileStore.writeRawOffMain(sealed)
-        } catch {
-            SecureLogger.error("Failed to persist group outbox: \(error)", category: .session)
+        let snapshot = entries
+        let store = fileStore
+        AppSupportFileStore.performOffMain {
+            do {
+                let plaintext = try JSONEncoder().encode(snapshot)
+                let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
+                try store.writeRaw(sealed)
+            } catch {
+                SecureLogger.error("Failed to persist group outbox: \(error)", category: .session)
+            }
         }
     }
 }

@@ -44,6 +44,14 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite)
     /// `true` when any private chat contains a message with `messageID`.
     func privateChatsContainMessage(withID messageID: String) -> Bool
+    /// `true` when `messageID` or its peer/pubkey was explicitly deleted by the user
+    /// before/at `timestamp`, preventing Nostr 48h replay from resurrecting deleted chats.
+    func isDeletedPrivateMessage(
+        messageID: String,
+        peerID: PeerID,
+        senderPubkey: String?,
+        timestamp: Date
+    ) -> Bool
     /// `true` only when `messageID` is one of our outgoing messages in at least
     /// one of the authenticated peer's conversation aliases.
     func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool
@@ -162,6 +170,12 @@ extension ChatPrivateConversationContext {
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String) {}
     func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String? { nil }
     func hasDirectNostrRoute(for peerID: PeerID) -> Bool { false }
+    func isDeletedPrivateMessage(
+        messageID: String,
+        peerID: PeerID,
+        senderPubkey: String?,
+        timestamp: Date
+    ) -> Bool { false }
     func sendGeohashPrivateMessageConfirmed(
         _ content: String,
         toRecipientHex recipientHex: String,
@@ -363,6 +377,20 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {
         notifyPrivateMessage(from: senderName, message: message, peerID: peerID, isCatchUp: false)
+    }
+
+    func isDeletedPrivateMessage(
+        messageID: String,
+        peerID: PeerID,
+        senderPubkey: String?,
+        timestamp: Date
+    ) -> Bool {
+        encryptedHistoryStore.isDeletedPrivateMessage(
+            messageID: messageID,
+            peerID: peerID,
+            senderPubkey: senderPubkey,
+            timestamp: timestamp
+        )
     }
 
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {

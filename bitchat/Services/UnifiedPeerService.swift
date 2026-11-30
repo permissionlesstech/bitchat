@@ -26,6 +26,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     
     private var peerIndex: [PeerID: BitchatPeer] = [:]
     private var fingerprintCache: [PeerID: String] = [:]
+    private var noiseKeyFingerprintCache: [Data: String] = [:]
     private let meshService: Transport
     private let identityManager: SecureIdentityStateManagerProtocol
     weak var messageRouter: MessageRouter?
@@ -92,6 +93,19 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         favorites = []
         peerIndex.removeAll(keepingCapacity: false)
         fingerprintCache.removeAll(keepingCapacity: false)
+        noiseKeyFingerprintCache.removeAll(keepingCapacity: false)
+    }
+
+    private func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
+        if let cached = noiseKeyFingerprintCache[noiseKey] {
+            return cached
+        }
+        let fp = noiseKey.sha256Fingerprint()
+        if noiseKeyFingerprintCache.count >= 1024 {
+            noiseKeyFingerprintCache.removeAll(keepingCapacity: true)
+        }
+        noiseKeyFingerprintCache[noiseKey] = fp
+        return fp
     }
     
     // MARK: - Core Update Logic
@@ -116,8 +130,9 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             let peerID = peerInfo.peerID
             guard peerID != meshService.myPeerID else { continue }  // Never add self
 
-            // Compute SHA-256 fingerprint once per peer instead of twice.
-            let fingerprint = peerInfo.noisePublicKey?.sha256Fingerprint()
+            // Memoized SHA-256 fingerprint per Noise key so frequent mesh
+            // snapshots don't re-hash unchanged 32-byte keys.
+            let fingerprint = peerInfo.noisePublicKey.map { cachedFingerprint(forNoiseKey: $0) }
             let peer = buildPeerFromMesh(
                 peerInfo: peerInfo,
                 fingerprint: fingerprint,
@@ -148,7 +163,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             let peerID = PeerID(hexData: favoriteKey)
             if addedPeerIDs.contains(peerID) { continue }
 
-            let fingerprint = favoriteKey.sha256Fingerprint()
+            let fingerprint = cachedFingerprint(forNoiseKey: favoriteKey)
             let peer = buildPeerFromFavorite(
                 favorite: favorite,
                 contactRoute: contactRoutes[favoriteKey],
@@ -170,7 +185,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             let peerID = PeerID(hexData: noiseKey)
             if addedPeerIDs.contains(peerID) { continue }
 
-            let fingerprint = noiseKey.sha256Fingerprint()
+            let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
             guard !identityManager.isBlocked(fingerprint: fingerprint),
                   !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
             let peer = buildPeerFromContactRoute(route: route, peerID: peerID, fingerprint: fingerprint)
@@ -452,7 +467,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         if let rel = favoritesService.getFavoriteStatus(forPeerID: peerID) {
             return rel
         }
-        return favoritesService.favorites.first(where: { $0.key.sha256Fingerprint() == fingerprint })?.value
+        return favoritesService.favorite(forFingerprint: fingerprint)?.relationship
     }
 
     /// Toggle favorite status. Returns `true` when the favorite state changed.
