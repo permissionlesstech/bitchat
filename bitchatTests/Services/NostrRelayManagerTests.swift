@@ -727,7 +727,9 @@ final class NostrRelayManagerTests: XCTestCase {
 
         context.manager.subscribe(filter: filter, id: "sub", relayUrls: [relayURL], handler: { _ in })
         let initialSubscribeSent = await waitUntil {
-            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+            // Pending drops to 0 only after the REQ send completion marks it active.
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1 &&
+            context.manager.debugPendingSubscriptionCount(for: relayURL) == 0
         }
         XCTAssertTrue(initialSubscribeSent)
 
@@ -753,7 +755,9 @@ final class NostrRelayManagerTests: XCTestCase {
 
         context.manager.subscribe(filter: filter, id: "geo-sub", relayUrls: [relayURL], handler: { _ in })
         let subscribed = await waitUntil {
-            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+            // Pending drops to 0 only after the REQ send completion marks it active.
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1 &&
+            context.manager.debugPendingSubscriptionCount(for: relayURL) == 0
         }
         XCTAssertTrue(subscribed)
 
@@ -779,7 +783,9 @@ final class NostrRelayManagerTests: XCTestCase {
 
         context.manager.subscribe(filter: filter, id: "geo-sub", relayUrls: [relayURL], handler: { _ in })
         let subscribed = await waitUntil {
-            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+            // Pending drops to 0 only after the REQ send completion marks it active.
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1 &&
+            context.manager.debugPendingSubscriptionCount(for: relayURL) == 0
         }
         XCTAssertTrue(subscribed)
 
