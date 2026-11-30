@@ -61,10 +61,10 @@ struct NostrProfileStoreDependencies {
         },
         now: Date.init,
         isAnyDefaultRelayConnected: {
-            NostrRelayManager.shared.isConnected
+            NostrRelayManager.shared.isDMRelayConnected
         },
         defaultRelayConnectedUpdates: {
-            NostrRelayManager.shared.$isConnected
+            NostrRelayManager.shared.$isDMRelayConnected
                 .removeDuplicates()
                 .eraseToAnyPublisher()
         }
@@ -296,13 +296,19 @@ final class NostrProfileStore {
               dependencies.isAnyDefaultRelayConnected() else { return }
         let retryList = Array(pendingRetryPubkeys)
         pendingRetryPubkeys.removeAll(keepingCapacity: false)
-        ensureProfiles(for: retryList)
+        // Chunk retries in batches of 64 so pending sets > 64 are never dropped.
+        var start = 0
+        while start < retryList.count {
+            let end = min(start + 64, retryList.count)
+            ensureProfiles(for: Array(retryList[start..<end]))
+            start = end
+        }
     }
 
     func ingestMetadataEvent(_ event: NostrEvent) {
         guard let metadata = NostrProtocol.parseMetadataEvent(event) else { return }
         let pubkey = event.pubkey.lowercased()
-        if let existing = profiles[pubkey], existing.createdAt > event.created_at {
+        if let existing = profiles[pubkey], existing.createdAt >= event.created_at {
             return
         }
         profiles[pubkey] = CachedProfile(metadata: metadata, createdAt: event.created_at)
@@ -311,7 +317,13 @@ final class NostrProfileStore {
             if fetchOrder.count > Self.maxCachedProfiles {
                 let evicted = fetchOrder.removeFirst()
                 profiles.removeValue(forKey: evicted)
+                lastRequestedAt.removeValue(forKey: evicted)
             }
+        }
+        // Keep `lastRequestedAt` bounded even for pubkeys that never returned a kind-0 profile.
+        if lastRequestedAt.count > Self.maxCachedProfiles * 2 {
+            let cutoff = dependencies.now().addingTimeInterval(-Self.fetchCooldownSeconds)
+            lastRequestedAt = lastRequestedAt.filter { $0.value >= cutoff }
         }
     }
 

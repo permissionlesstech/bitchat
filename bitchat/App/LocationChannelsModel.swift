@@ -74,16 +74,17 @@ final class LocationChannelsModel {
     }
 
     func enableAndRefresh() {
+        // `enableLocationChannels()` already requests a one-shot location when
+        // authorized; only call `refreshChannels()` if not already triggered.
         manager.enableLocationChannels()
-        manager.refreshChannels()
     }
 
-    func beginLiveRefresh() {
-        manager.beginLiveRefresh()
+    func beginLiveRefresh(owner: String = "default") {
+        manager.beginLiveRefresh(owner: owner)
     }
 
-    func endLiveRefresh() {
-        manager.endLiveRefresh()
+    func endLiveRefresh(owner: String = "default") {
+        manager.endLiveRefresh(owner: owner)
     }
 
     func select(_ channel: ChannelID) {
@@ -167,19 +168,22 @@ final class LocationChannelsModel {
 
     func openLocationChannel(for geohash: String) {
         let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let allowed = Set("0123456789bcdefghjkmnpqrstuvwxyz")
         guard (2...12).contains(normalized.count),
-              normalized.allSatisfy({ allowed.contains($0) }) else {
+              Geohash.isValidGeohash(normalized) else {
             return
         }
 
-        let channel = GeohashChannel(level: level(forLength: normalized.count), geohash: normalized)
+        let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
         selectPlaceChannel(channel)
     }
 
     func teleport(to geohash: String) {
         let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let channel = GeohashChannel(level: level(forLength: normalized.count), geohash: normalized)
+        guard (2...12).contains(normalized.count),
+              Geohash.isValidGeohash(normalized) else {
+            return
+        }
+        let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
         markTeleported(for: normalized, true)
         select(.location(channel))
     }
@@ -209,17 +213,5 @@ final class LocationChannelsModel {
                 self[keyPath: keyPath] = value
             }
             .store(in: &cancellables)
-    }
-
-    private func level(forLength length: Int) -> GeohashChannelLevel {
-        switch length {
-        case 0...2: return .region
-        case 3...4: return .province
-        case 5: return .city
-        case 6: return .neighborhood
-        case 7: return .block
-        case 8...12: return .building
-        default: return .block
-        }
     }
 }

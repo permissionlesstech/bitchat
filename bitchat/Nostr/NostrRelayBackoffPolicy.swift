@@ -25,9 +25,12 @@ struct NostrRelayBackoffPolicy: Sendable {
     /// triggers HTTP 403/429/502/WAF challenges (-1011), so over Tor `-1011`
     /// falls back to exponential backoff rather than an instant 5-minute ban.
     func isPermanentDisconnectError(_ error: Error, viaTor: Bool = false) -> Bool {
-        let description = error.localizedDescription.lowercased()
         let ns = error as NSError
-        if description.contains("hostname could not be found") || description.contains("dns") {
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCannotFindHost {
+            return true
+        }
+        let description = error.localizedDescription.lowercased()
+        if !viaTor && (description.contains("hostname could not be found") || description.contains("dns")) {
             return true
         }
         return !viaTor && ns.domain == NSURLErrorDomain && ns.code == NSURLErrorBadServerResponse

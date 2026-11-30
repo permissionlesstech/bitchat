@@ -194,4 +194,15 @@ struct ChatViewModelTorTests {
         // Assert
         #expect(!viewModel.torBlocked)
     }
+
+    @Test @MainActor
+    func handleTorWillStart_clearsBlockedBanner() async {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.torBlocked = true
+
+        viewModel.handleTorWillStart()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        #expect(!viewModel.torBlocked)
+    }
 }

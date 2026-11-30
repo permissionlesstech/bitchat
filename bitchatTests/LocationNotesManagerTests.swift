@@ -722,6 +722,46 @@ struct LocationNotesManagerTests {
         pool.release(manager)
     }
 
+    @Test
+    func inboundNote_ignoresUntrustedUrgentTagAndRejectsOversizedContent() throws {
+        var storedHandler: ((NostrEvent) -> Void)?
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in storedHandler = handler },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { now }
+        )
+
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+        let identity = try NostrIdentity.generate()
+
+        // Untrusted ["t", "urgent"] tag on public Nostr notes must not elevate urgency.
+        let urgentSpoof = try NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: now,
+            kind: .textNote,
+            tags: [["g", "u4pruydq"], ["t", "urgent"]],
+            content: "not actually urgent"
+        ).sign(with: identity.schnorrSigningKey())
+        storedHandler?(urgentSpoof)
+        #expect(manager.notes.count == 1)
+        #expect(manager.notes.first?.isUrgent == false)
+
+        // Oversized event content must be dropped before state mutation.
+        let oversized = try NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: now.addingTimeInterval(1),
+            kind: .textNote,
+            tags: [["g", "u4pruydq"]],
+            content: String(repeating: "a", count: 16_001)
+        ).sign(with: identity.schnorrSigningKey())
+        storedHandler?(oversized)
+        #expect(manager.notes.count == 1)
+    }
+
     private enum TestError: Error {
         case shouldNotDerive
     }

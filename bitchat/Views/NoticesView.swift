@@ -199,9 +199,9 @@ struct NoticesView: View {
             isAppActive: scenePhase == .active,
             beginLiveRefresh: {
                 locationChannelsModel.enableLocationChannels()
-                locationChannelsModel.beginLiveRefresh()
+                locationChannelsModel.beginLiveRefresh(owner: "notices")
             },
-            endLiveRefresh: { locationChannelsModel.endLiveRefresh() },
+            endLiveRefresh: { locationChannelsModel.endLiveRefresh(owner: "notices") },
             acquire: { geohash in
                 notesManager ?? LocationNotesPool.shared.acquire(geohash)
             },
@@ -357,7 +357,7 @@ struct NoticesView: View {
         }
         .onDisappear {
             if ownsLiveGeoRefresh {
-                locationChannelsModel.endLiveRefresh()
+                locationChannelsModel.endLiveRefresh(owner: "notices")
                 ownsLiveGeoRefresh = false
             }
             if notesManager == nil {
