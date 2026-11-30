@@ -43,8 +43,8 @@ struct SectionNavItem<Tab: Hashable>: Identifiable {
     var id: Tab { tab }
 }
 
-/// Top-left section switcher dropdown replacing a bottom tab bar so every
-/// screen maximizes vertical space with zero bottom navigation chrome.
+/// Top-left section switcher dropdown menu inside `AppTopBar`, maximizing
+/// vertical space with zero bottom chrome.
 struct SectionNavMenu<Tab: Hashable>: View {
     let currentTab: Tab
     let items: [SectionNavItem<Tab>]
@@ -97,12 +97,44 @@ struct SectionNavMenu<Tab: Hashable>: View {
                         .frame(width: 7, height: 7)
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
             .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .buttonStyle(.plain)
         .accessibilityLabel(currentTitle)
+    }
+}
+
+/// Fixed-width, monospaced-digit peer count pill so live BLE / geohash peer
+/// fluctuations never shift adjacent controls in the top bar.
+struct StablePeerCountPill: View {
+    let icon: String
+    let count: Int
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: .semibold))
+                .frame(width: 14, alignment: .center)
+            Text(count, format: .number)
+                .bitchatFont(size: 12, weight: .semibold)
+                .monospacedDigit()
+                .frame(minWidth: 20, alignment: .center)
+        }
+        .foregroundColor(tint)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .frame(minWidth: 52)
+        .background(tint.opacity(0.14))
+        .clipShape(Capsule())
+        .fixedSize(horizontal: true, vertical: false)
+        .transaction { tx in
+            // Prevent horizontal spring jitter when peer count ticks rapidly.
+            tx.animation = nil
+        }
     }
 }
 
@@ -113,8 +145,8 @@ enum AppTopBarStyle {
     case sheet
 }
 
-/// Unified top navigation bar used across root tabs, active Place rooms, and
-/// DM/group sheets.
+/// Unified single top navigation bar used across root tabs, active Place rooms,
+/// and DM/group sheets.
 struct AppTopBar<Leading: View, Trailing: View>: View {
     @ScaledMetric(relativeTo: .body) private var barHeight: CGFloat = ChromeMetrics.barHeight
 

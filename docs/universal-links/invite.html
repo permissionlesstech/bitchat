@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Open in bitchat</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      max-width: 440px;
+      margin: 48px auto;
+      padding: 0 20px;
+      text-align: center;
+      line-height: 1.5;
+    }
+    .btn {
+      display: block;
+      margin: 14px 0;
+      padding: 14px 20px;
+      border-radius: 14px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 16px;
+    }
+    .primary { background: #007aff; color: #fff; }
+    .secondary { background: rgba(128,128,128,0.16); color: inherit; }
+    p.muted { opacity: 0.7; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <h1>Join me on bitchat</h1>
+  <p class="muted">End-to-end encrypted messaging over the internet and offline Bluetooth mesh.</p>
+  <a id="open-app" class="btn primary" href="#">Open in bitchat</a>
+  <a class="btn secondary" href="https://apps.apple.com/us/app/bitchat-mesh/id6748219622">Get bitchat on the App Store</a>
+  <script>
+    (function () {
+      var isCrew = location.pathname.indexOf('/crew') === 0;
+      var scheme = isCrew ? 'bitchat://crew' : 'bitchat://invite';
+      var deepLink = scheme + location.search;
+      var openBtn = document.getElementById('open-app');
+      openBtn.href = deepLink;
+    })();
+  </script>
+</body>
+</html>

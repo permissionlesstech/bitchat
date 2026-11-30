@@ -623,6 +623,10 @@ private actor ArtiLifecycleExecutor {
             return .alreadyRunning
         }
         try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        var excludedDir = dirURL
+        var backupValues = URLResourceValues()
+        backupValues.isExcludedFromBackup = true
+        try? excludedDir.setResourceValues(backupValues)
         let rc = dirURL.path.withCString { dptr in
             arti_start(dptr, socksPort)
         }

@@ -77,4 +77,51 @@ final class KeychainTransientReadSafetyTests: XCTestCase {
         XCTAssertEqual(recoveredPrivate.rawRepresentation, firstPrivateBefore.rawRepresentation)
         XCTAssertEqual(store2.currentBundlePrekeys().prekeys, initialBundle.prekeys)
     }
+
+    func test_keychainManager_applicationOwnedServicesIncludeFollowsProfileAndPushExt() {
+        let services = KeychainManager.applicationOwnedKeychainServices(primaryService: "chat.bitchat")
+        XCTAssertTrue(services.contains("chat.bitchat"))
+        XCTAssertTrue(services.contains("chat.bitchat.nostr"))
+        XCTAssertTrue(services.contains("chat.bitchat.nostr.follows"))
+        XCTAssertTrue(services.contains("chat.bitchat.nostr.profile"))
+        XCTAssertTrue(services.contains("chat.bitchat.pushExt"))
+        XCTAssertTrue(services.contains("chat.bitchat.favorites"))
+        XCTAssertTrue(services.contains("chat.bitchat.outbox"))
+
+        let customServices = KeychainManager.applicationOwnedKeychainServices(primaryService: "chat.bitchat.debug")
+        XCTAssertTrue(customServices.contains("chat.bitchat.debug.pushExt"))
+
+        XCTAssertEqual(
+            KeychainManager.pushKeychainAccessGroup(primaryService: "chat.bitchat", appIdentifierPrefix: "TEAM123456."),
+            "TEAM123456.chat.bitchat.push"
+        )
+        XCTAssertNil(
+            KeychainManager.pushKeychainAccessGroup(primaryService: "chat.bitchat", appIdentifierPrefix: "$(AppIdentifierPrefix)")
+        )
+        XCTAssertNil(
+            KeychainManager.pushKeychainAccessGroup(primaryService: "chat.bitchat", appIdentifierPrefix: "")
+        )
+    }
+
+    func test_appSupportFileStore_marksWrittenFilesAndDirectoriesExcludedFromBackup() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("backup-exclusion-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let fileURL = tempRoot
+            .appendingPathComponent("groups", isDirectory: true)
+            .appendingPathComponent("state.json")
+        let store = AppSupportFileStore(
+            fileURL: fileURL,
+            subdirectory: "groups",
+            fileName: "state.json",
+            protection: .untilFirstUserAuthentication
+        )
+        try store.writeRaw(Data("{\"ok\":true}".utf8))
+
+        let fileValues = try fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        let dirValues = try fileURL.deletingLastPathComponent().resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(fileValues.isExcludedFromBackup, true)
+        XCTAssertEqual(dirValues.isExcludedFromBackup, true)
+    }
 }

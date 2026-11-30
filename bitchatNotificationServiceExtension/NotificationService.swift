@@ -26,15 +26,17 @@ final class NotificationService: UNNotificationServiceExtension {
 
     private static let defaultBundleID = "chat.bitchat"
     private static let hidePreviewsKey = "pushExt.hideMessagePreviews"
+    private static let persistHistoryKey = "pushExt.persistPrivateHistory"
     private static let peerNamesKey = "pushExt.peerNames"
     private static let peerIDsKey = "pushExt.peerIDs"
     private static let blockedPubkeysKey = "pushExt.blockedPubkeys"
     private static let mutedPubkeysKey = "pushExt.mutedPubkeys"
     private static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
+    private static let seenEventIDsKey = "pushExt.seenEventIDs"
     private static let pendingHandoffsKey = "pushExt.pendingHandoffs"
-    private static let maxDeliveredEventIDs = 64
+    private static let maxDeliveredEventIDs = 256
     private static let maxPendingHandoffs = 16
-    private static let handoffTTLSeconds = 7 * 24 * 60 * 60
+    private static let handoffTTLSeconds = 24 * 60 * 60
     private static let maxCiphertextBytes = 64 * 1024
     private static let maxPlaintextBytes = 16 * 1024
     private static let maxRumorLookbackSeconds = 86_400
@@ -82,7 +84,10 @@ final class NotificationService: UNNotificationServiceExtension {
         let appGroupID = (Bundle.main.object(forInfoDictionaryKey: "AppGroupID") as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? "group.\(Self.defaultBundleID)"
         let sharedDefaults = UserDefaults(suiteName: appGroupID)
-        let hidePreviews = sharedDefaults?.bool(forKey: Self.hidePreviewsKey) ?? false
+        // Fail closed: default to hiding message previews whenever the preference
+        // has not been explicitly synced or the App Group store is unavailable.
+        let hidePreviews = (sharedDefaults?.object(forKey: Self.hidePreviewsKey) as? Bool) ?? true
+        let persistPrivateHistory = (sharedDefaults?.object(forKey: Self.persistHistoryKey) as? Bool) ?? false
 
         if let gw = incomingGiftWrap,
            let ephemeralPubHex = gw["p"] as? String,
@@ -102,11 +107,17 @@ final class NotificationService: UNNotificationServiceExtension {
                     )
                     let isBlockedSender = blockedPubkeys.contains(senderHex)
                     let isMutedSender = mutedPubkeys.contains(senderHex)
-                    Self.log.info("Decrypted push DM on-device (hidePreviews=\(hidePreviews), silentControl=\(decrypted.isSilentControl), blocked=\(isBlockedSender), muted=\(isMutedSender))")
+                    let deliveredSet = Set(sharedDefaults?.stringArray(forKey: Self.deliveredEventIDsKey) ?? [])
+                    let mainAppSeenSet = Set(sharedDefaults?.stringArray(forKey: Self.seenEventIDsKey) ?? [])
+                    let candidateIDs = [incomingEventID, decrypted.rumorID, decrypted.embeddedMessageID]
+                        .compactMap { $0 }
+                        .filter { !$0.isEmpty }
+                    let isAlreadySeen = candidateIDs.contains { deliveredSet.contains($0) || mainAppSeenSet.contains($0) }
+                    Self.log.info("Decrypted push DM on-device (hidePreviews=\(hidePreviews), silentControl=\(decrypted.isSilentControl), blocked=\(isBlockedSender), muted=\(isMutedSender), alreadySeen=\(isAlreadySeen))")
                     var updatedInfo = sanitizedInfo
-                    if decrypted.isSilentControl || isBlockedSender || isMutedSender {
-                        // Control traffic, blocked senders, and muted conversations must never
-                        // surface as audible "New private message" alerts.
+                    if decrypted.isSilentControl || isBlockedSender || isMutedSender || isAlreadySeen {
+                        // Control traffic, stale/already-seen DMs, blocked senders, and muted
+                        // conversations must never surface as audible "New private message" alerts.
                         mutable.title = ""
                         mutable.subtitle = ""
                         mutable.body = ""
@@ -130,9 +141,10 @@ final class NotificationService: UNNotificationServiceExtension {
                         mutable.threadIdentifier = "private-nostr_\(senderHex.prefix(16))"
                     }
 
-                    // Store verified plaintext & sender metadata inside the app-owned
-                    // App Group container rather than APNs userInfo so the main app
-                    // never trusts untrusted push payload fields.
+                    // Store authenticated handoff sealed with ChaCha20-Poly1305 under a key
+                    // derived from the shared Keychain Nostr private key so plaintext never
+                    // lands unencrypted in App Group preferences. When local private history
+                    // is disabled (RAM-only mode), omit message content from the handoff.
                     if let sharedDefaults {
                         let handoffID = UUID().uuidString
                         let handoff = PendingAuthenticatedHandoff(
@@ -142,10 +154,14 @@ final class NotificationService: UNNotificationServiceExtension {
                             peerID: mappedPeerID,
                             rumorID: decrypted.rumorID ?? incomingEventID,
                             rumorTimestamp: decrypted.createdAt,
-                            decryptedContent: decrypted.fullContent,
+                            decryptedContent: persistPrivateHistory ? decrypted.fullContent : nil,
                             storedAt: Int(Date().timeIntervalSince1970)
                         )
-                        if Self.storeAuthenticatedHandoff(handoff, in: sharedDefaults) {
+                        if Self.storeAuthenticatedHandoff(
+                            handoff,
+                            in: sharedDefaults,
+                            nostrPrivateKey: recipientPrivateKey
+                        ) {
                             updatedInfo["bitchat_handoff_id"] = handoffID
                         }
                     }
@@ -292,12 +308,26 @@ final class NotificationService: UNNotificationServiceExtension {
         }
 
         let age = Int(now.timeIntervalSince1970) - createdAt
-        guard age >= -maxRumorClockSkewSeconds,
-              age <= maxRumorLookbackSeconds + maxRumorClockSkewSeconds else {
+        guard age >= -maxRumorClockSkewSeconds else {
             return nil
         }
 
         let rumorID = rumorDict["id"] as? String
+
+        // Stale authentic DMs older than the lookback window must be silenced rather
+        // than returning `nil` (which would fall back to the default APNs alert banner).
+        if age > maxRumorLookbackSeconds + maxRumorClockSkewSeconds {
+            return DecryptedPushDM(
+                recipientPubkeyHex: ownPubHex,
+                senderPubkeyHex: senderHex,
+                rumorID: rumorID,
+                embeddedMessageID: nil,
+                createdAt: createdAt,
+                fullContent: nil,
+                previewText: nil,
+                isSilentControl: true
+            )
+        }
 
         // Multi-device NIP-17 self-copy addressed to our own pubkey is never a new-message alert.
         if ownPubHex == senderHex {
@@ -410,13 +440,27 @@ final class NotificationService: UNNotificationServiceExtension {
         return addressesRecipient || isSelfCopy
     }
 
+    private static func handoffSealingKey(nostrPrivateKey: Data) -> SymmetricKey {
+        HKDF<CryptoKit.SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: nostrPrivateKey),
+            salt: Data("bitchat-push-handoff-v1".utf8),
+            info: Data("pending-handoffs".utf8),
+            outputByteCount: 32
+        )
+    }
+
     private static func storeAuthenticatedHandoff(
         _ handoff: PendingAuthenticatedHandoff,
-        in sharedDefaults: UserDefaults
+        in sharedDefaults: UserDefaults,
+        nostrPrivateKey: Data
     ) -> Bool {
+        guard nostrPrivateKey.count == 32 else { return false }
+        let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
         var handoffs: [PendingAuthenticatedHandoff] = []
         if let raw = sharedDefaults.data(forKey: pendingHandoffsKey),
-           let decoded = try? JSONDecoder().decode([PendingAuthenticatedHandoff].self, from: raw) {
+           let box = try? ChaChaPoly.SealedBox(combined: raw),
+           let plaintext = try? ChaChaPoly.open(box, using: sealingKey),
+           let decoded = try? JSONDecoder().decode([PendingAuthenticatedHandoff].self, from: plaintext) {
             handoffs = decoded
         }
         let nowSeconds = handoff.storedAt
@@ -428,10 +472,11 @@ final class NotificationService: UNNotificationServiceExtension {
         if handoffs.count > maxPendingHandoffs {
             handoffs.removeFirst(handoffs.count - maxPendingHandoffs)
         }
-        guard let encoded = try? JSONEncoder().encode(handoffs) else {
+        guard let encoded = try? JSONEncoder().encode(handoffs),
+              let sealed = try? ChaChaPoly.seal(encoded, using: sealingKey) else {
             return false
         }
-        sharedDefaults.set(encoded, forKey: pendingHandoffsKey)
+        sharedDefaults.set(sealed.combined, forKey: pendingHandoffsKey)
         return true
     }
 

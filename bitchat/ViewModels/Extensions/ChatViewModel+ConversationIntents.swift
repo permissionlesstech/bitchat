@@ -334,6 +334,7 @@ extension ChatViewModel {
                 }
             }
             cleanupLegacyIncomingMediaPayloads(for: capturedIncomingMedia)
+            cleanupRemoteEncryptedMediaPayloads(for: messagesToClear)
             completion()
         }
 
@@ -356,7 +357,32 @@ extension ChatViewModel {
     /// Removes the peer's chat entirely, including unread state.
     @MainActor
     func removePrivateChat(_ peerID: PeerID) {
+        let removedMessages = privateMessages(for: peerID)
         conversations.removeConversation(.directPeer(peerID))
+        cleanupRemoteEncryptedMediaPayloads(for: removedMessages)
+    }
+
+    /// Deletes cached decrypted remote-media files for `removedMessages` whose
+    /// plaintext hash is no longer referenced by any surviving conversation.
+    @MainActor
+    private func cleanupRemoteEncryptedMediaPayloads(for removedMessages: [BitchatMessage]) {
+        let descriptors = removedMessages.compactMap {
+            EncryptedRemoteMedia.parseMarker(from: $0.content)
+        }
+        guard !descriptors.isEmpty else { return }
+
+        var survivingHashes = Set<String>()
+        for conversation in conversations.conversationsByID.values {
+            for message in conversation.messages {
+                if let surviving = EncryptedRemoteMedia.parseMarker(from: message.content) {
+                    survivingHashes.insert(surviving.p.lowercased())
+                }
+            }
+        }
+
+        for descriptor in descriptors where !survivingHashes.contains(descriptor.p.lowercased()) {
+            BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+        }
     }
 
     /// Moves all messages from `oldPeerID`'s chat into `newPeerID`'s chat

@@ -546,7 +546,7 @@ final class FriendInviteTests: XCTestCase {
 
     func test_parseExtractsInviteFromFullShareMessageUsingDirectDeepLink() throws {
         let (invite, _) = try sampleInvite(nickname: "bob")
-        XCTAssertTrue(invite.sharePayloadText.contains("bitchat://invite?"))
+        XCTAssertTrue(invite.sharePayloadText.contains("https://bitchat.free/invite?"))
         let parsed = FriendInvite.parse(from: invite.sharePayloadText)
         XCTAssertEqual(parsed, invite)
     }

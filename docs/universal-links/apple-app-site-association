@@ -1,0 +1,29 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": [
+          "L3N5LHJD5Y.chat.bitchat"
+        ],
+        "components": [
+          {
+            "/": "/invite",
+            "comment": "Friend invite Universal Links"
+          },
+          {
+            "/": "/invite/*",
+            "comment": "Friend invite Universal Links (trailing path)"
+          },
+          {
+            "/": "/crew",
+            "comment": "Offline Crew invite Universal Links"
+          },
+          {
+            "/": "/crew/*",
+            "comment": "Offline Crew invite Universal Links (trailing path)"
+          }
+        ]
+      }
+    ]
+  }
+}

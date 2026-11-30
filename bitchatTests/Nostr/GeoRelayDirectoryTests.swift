@@ -822,6 +822,89 @@ final class GeoRelayDirectoryTests: XCTestCase {
         XCTAssertEqual(BoundedReaderStubURLProtocol.requestCount(for: redirectTarget), 0)
     }
 
+    func test_boundedHTTPDataReader_fetchResponseRefusesRedirectAndReturns4xxBody() async throws {
+        let redirectURL = makeStubURL()
+        let redirectTarget = makeStubURL()
+        let errorURL = makeStubURL()
+        let session = makeStubSession()
+        defer {
+            session.invalidateAndCancel()
+            BoundedReaderStubURLProtocol.unregister(url: redirectURL)
+            BoundedReaderStubURLProtocol.unregister(url: redirectTarget)
+            BoundedReaderStubURLProtocol.unregister(url: errorURL)
+        }
+
+        BoundedReaderStubURLProtocol.register(url: redirectURL, behavior: .redirect(statusCode: 307, targetURL: redirectTarget))
+        BoundedReaderStubURLProtocol.register(
+            url: redirectTarget,
+            behavior: .chunks(statusCode: 200, expectedContentLength: 2, chunks: [Data("ok".utf8)])
+        )
+        BoundedReaderStubURLProtocol.register(
+            url: errorURL,
+            behavior: .chunks(statusCode: 400, expectedContentLength: 19, chunks: [Data("{\"detail\":\"bad\"}".utf8)])
+        )
+
+        do {
+            _ = try await BoundedHTTPDataReader.fetchResponse(
+                request: URLRequest(url: redirectURL),
+                using: session,
+                maximumBytes: 1024
+            )
+            XCTFail("Expected redirect to be rejected")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .badServerResponse)
+        }
+        XCTAssertEqual(BoundedReaderStubURLProtocol.requestCount(for: redirectTarget), 0)
+
+        let (body, response) = try await BoundedHTTPDataReader.fetchResponse(
+            request: URLRequest(url: errorURL),
+            using: session,
+            maximumBytes: 1024
+        )
+        XCTAssertEqual(response.statusCode, 400)
+        XCTAssertEqual(String(data: body, encoding: .utf8), "{\"detail\":\"bad\"}")
+    }
+
+    func test_validatedRemoteHTTPSURL_rejectsPrivateNonGlobalIPsAndCredentials() {
+        let disallowed = [
+            "http://example.com/file",
+            "https://localhost/file",
+            "https://foo.localhost/file",
+            "https://printer.local/file",
+            "https://host.home.arpa/file",
+            "https://user:pass@example.com/file",
+            "https://0.0.0.0/file",
+            "https://10.0.0.1/file",
+            "https://100.64.0.1/file",
+            "https://127.0.0.1/file",
+            "https://169.254.169.254/latest/meta-data",
+            "https://172.16.0.1/file",
+            "https://172.31.255.254/file",
+            "https://192.168.1.1/file",
+            "https://224.0.0.1/file",
+            "https://[::1]/file",
+            "https://[fc00::1]/file",
+            "https://[fd12:3456::1]/file",
+            "https://[fe80::1]/file",
+            "https://[::ffff:127.0.0.1]/file",
+            "https://[::ffff:169.254.169.254]/file"
+        ]
+        for raw in disallowed {
+            XCTAssertNil(NostrProtocol.validatedRemoteHTTPSURL(raw), "Expected rejection for \(raw)")
+        }
+
+        let allowed = [
+            "https://blossom.primal.net/upload",
+            "https://bitchat-push.fly.dev/v1/register",
+            "https://1.1.1.1/file",
+            "https://172.32.0.1/file",
+            "https://[2606:4700:4700::1111]/file"
+        ]
+        for raw in allowed {
+            XCTAssertNotNil(NostrProtocol.validatedRemoteHTTPSURL(raw), "Expected acceptance for \(raw)")
+        }
+    }
+
     func test_boundedHTTPDataReader_propagatesTaskCancellation() async {
         let url = makeStubURL()
         let session = makeStubSession()
