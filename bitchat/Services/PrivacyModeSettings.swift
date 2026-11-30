@@ -182,10 +182,12 @@ enum PrivacyModeSettings {
         return defaults.object(forKey: hideAppSwitcherKey) as? Bool ?? false
     }
 
+    #if os(iOS)
     static var hideAppSwitcherScreen: Bool {
         get { shouldHideAppSwitcherScreen() }
         set { setHideAppSwitcherScreen(newValue) }
     }
+    #endif
 
     static func setHideAppSwitcherScreen(
         _ enabled: Bool,
