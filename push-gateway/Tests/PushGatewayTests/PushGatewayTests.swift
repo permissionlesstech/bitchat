@@ -345,6 +345,66 @@ struct PushGatewayTests {
         #expect(reloaded.pubkeyCount == 0)
         #expect(reloaded.allRegisteredPubkeys.isEmpty)
     }
+
+    @Test func relayWatcherRefreshesSubscriptionsAfterReadPathPrunesExpiredKey() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedValue(baseDate)
+        let store = RegistrationStore(
+            registrationTTL: RegistrationStore.defaultRegistrationTTL,
+            now: { clock.value }
+        )
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let sentFrames = LockedList<String>()
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: store,
+            apns: apns,
+            frameSender: { sentFrames.append($0) }
+        )
+
+        let pubkey = String(repeating: "c", count: 64)
+        store.register(
+            pubkeyHex: pubkey,
+            device: DeviceRegistration(
+                token: "cccc3333",
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate
+            ),
+            now: baseDate
+        )
+        watcher.refreshSubscriptions()
+        #expect(sentFrames.snapshot.count == 1)
+        #expect(sentFrames.snapshot.last?.contains(pubkey) == true)
+
+        // Advance past 30-day TTL and simulate `/health` reading `pubkeyCount`,
+        // which prunes the expired entry BEFORE the periodic sweep runs.
+        clock.value = baseDate.addingTimeInterval(31 * 24 * 60 * 60)
+        #expect(store.pubkeyCount == 0)
+
+        // Periodic sweep must still detect the drifted subscription set and emit CLOSE.
+        watcher.sweepExpiredAndRefreshIfNeeded()
+        #expect(sentFrames.snapshot.count == 2)
+        #expect(sentFrames.snapshot.last == #"["CLOSE","bitchat-push-1059"]"#)
+
+        // Calling sweep again with no further change must not emit redundant frames.
+        watcher.sweepExpiredAndRefreshIfNeeded()
+        #expect(sentFrames.snapshot.count == 2)
+    }
 }
 
 private final class LockedValue<T: Sendable>: @unchecked Sendable {

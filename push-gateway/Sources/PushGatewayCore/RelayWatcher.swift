@@ -28,9 +28,11 @@ public final class RelayWatcher: @unchecked Sendable {
     private let relayURLs: [URL]
     private let store: RegistrationStore
     private let apns: APNSClient
+    private let frameSender: (@Sendable (String) -> Void)?
     private let lock = NSLock()
     private var isRunning = false
     private var sweepTimer: DispatchSourceTimer?
+    private var lastSubscribedPubkeys: [String]?
     private let subscriptionID = "bitchat-push-1059"
     private static let expirySweepIntervalSeconds: TimeInterval = 3600
 
@@ -45,11 +47,13 @@ public final class RelayWatcher: @unchecked Sendable {
     public init(
         relayURLs: [String] = defaultRelays,
         store: RegistrationStore,
-        apns: APNSClient
+        apns: APNSClient,
+        frameSender: (@Sendable (String) -> Void)? = nil
     ) {
         self.relayURLs = relayURLs.compactMap { URL(string: $0) }
         self.store = store
         self.apns = apns
+        self.frameSender = frameSender
         #if !os(Linux)
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
@@ -105,34 +109,54 @@ public final class RelayWatcher: @unchecked Sendable {
         let interval = Int(Self.expirySweepIntervalSeconds)
         timer.schedule(deadline: .now() + .seconds(interval), repeating: .seconds(interval))
         timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            if self.store.pruneExpired() > 0 {
-                self.refreshSubscriptions()
-            }
+            self?.sweepExpiredAndRefreshIfNeeded()
         }
         timer.resume()
         sweepTimer = timer
     }
 
+    /// Prunes expired registrations and updates relay subscriptions whenever the
+    /// active pubkey set differs from the last filter sent to relays (including
+    /// when a read path such as `/health` or `devices(forPubkeyHex:)` already
+    /// pruned the expired entry before the sweep ran).
+    public func sweepExpiredAndRefreshIfNeeded() {
+        _ = store.pruneExpired()
+        let currentPubkeys = store.allRegisteredPubkeys
+        let changed = lock.withLock { lastSubscribedPubkeys != currentPubkeys }
+        if changed {
+            refreshSubscriptions(for: currentPubkeys)
+        }
+    }
+
     /// Re-sends the kind-1059 `#p` filter across all connected relays whenever the
     /// registered pubkey set changes.
     public func refreshSubscriptions() {
-        guard let msg = makeSubscriptionFrame() else { return }
+        refreshSubscriptions(for: store.allRegisteredPubkeys)
+    }
+
+    private func refreshSubscriptions(for pubkeys: [String]) {
+        guard let msg = makeSubscriptionFrame(for: pubkeys) else { return }
         #if os(Linux)
-        let sockets = lock.withLock { Array(socketsByURL.values) }
+        let sockets: [WebSocket] = lock.withLock {
+            lastSubscribedPubkeys = pubkeys
+            return Array(socketsByURL.values)
+        }
         for ws in sockets {
             ws.send(msg)
         }
         #else
-        let tasks = lock.withLock { Array(tasksByURL.values) }
+        let tasks: [URLSessionWebSocketTask] = lock.withLock {
+            lastSubscribedPubkeys = pubkeys
+            return Array(tasksByURL.values)
+        }
         for task in tasks {
             task.send(.string(msg)) { _ in }
         }
         #endif
+        frameSender?(msg)
     }
 
-    private func makeSubscriptionFrame() -> String? {
-        let pubkeys = store.allRegisteredPubkeys
+    private func makeSubscriptionFrame(for pubkeys: [String]) -> String? {
         guard !pubkeys.isEmpty else {
             return "[\"CLOSE\",\"\(subscriptionID)\"]"
         }
@@ -156,8 +180,11 @@ public final class RelayWatcher: @unchecked Sendable {
                 _ = ws.close()
                 return
             }
-            self.lock.withLock { self.socketsByURL[url] = ws }
-            if let msg = self.makeSubscriptionFrame() {
+            self.lock.withLock {
+                self.socketsByURL[url] = ws
+            }
+            let pubkeys = self.store.allRegisteredPubkeys
+            if let msg = self.makeSubscriptionFrame(for: pubkeys) {
                 ws.send(msg)
             }
             ws.onText { [weak self] _, text in
@@ -182,9 +209,12 @@ public final class RelayWatcher: @unchecked Sendable {
         }
         #else
         let task = session.webSocketTask(with: url)
-        lock.withLock { tasksByURL[url] = task }
+        lock.withLock {
+            tasksByURL[url] = task
+        }
         task.resume()
-        if let msg = makeSubscriptionFrame() {
+        let pubkeys = store.allRegisteredPubkeys
+        if let msg = makeSubscriptionFrame(for: pubkeys) {
             task.send(.string(msg)) { _ in }
         }
         receiveLoop(task: task, url: url)
@@ -235,8 +265,13 @@ public final class RelayWatcher: @unchecked Sendable {
         let ephemeralPubkey = event["pubkey"] as? String
         let ciphertext = event["content"] as? String
 
+        var prunedOnRead = false
         for pubkey in recipientPubkeys {
             let devices = store.devices(forPubkeyHex: pubkey)
+            if devices.isEmpty {
+                prunedOnRead = true
+                continue
+            }
             for device in devices {
                 Task {
                     do {
@@ -251,12 +286,16 @@ public final class RelayWatcher: @unchecked Sendable {
                         )
                         if case .invalidToken = result {
                             self.store.unregister(pubkeyHex: pubkey, token: device.token)
+                            self.sweepExpiredAndRefreshIfNeeded()
                         }
                     } catch {
                         // Transient APNs network error; never log sensitive tokens.
                     }
                 }
             }
+        }
+        if prunedOnRead {
+            sweepExpiredAndRefreshIfNeeded()
         }
     }
 }
