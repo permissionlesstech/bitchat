@@ -102,14 +102,63 @@ struct BitchatApp: App {
 }
 
 #if os(iOS)
+import BackgroundTasks
+import UIKit
+
 final class AppDelegate: NSObject, UIApplicationDelegate {
     weak var runtime: AppRuntime?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        // Installed before the first resign-active so the app-switcher snapshot
-        // never captures an open conversation.
+        // Installed before the first background transition so the app-switcher
+        // snapshot never captures an open conversation when privacy cover is active.
         PrivacyScreen.shared.install()
+        BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: PushWakeupSettings.bgRefreshTaskIdentifier,
+            using: nil
+        ) { [weak self] task in
+            guard let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Task { @MainActor [weak self] in
+                await self?.runtime?.handleBackgroundRefreshTask(refreshTask)
+            }
+        }
+        Task { @MainActor in
+            PushWakeupService.shared.syncExtensionBridgeIfAvailable()
+        }
         return true
+    }
+
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        Task { @MainActor in
+            PushWakeupService.shared.updateDeviceToken(deviceToken)
+        }
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        Task { @MainActor in
+            PushWakeupService.shared.handleRegistrationFailure(error)
+        }
+    }
+
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        Task { @MainActor [weak self] in
+            guard let runtime = self?.runtime else {
+                completionHandler(.noData)
+                return
+            }
+            let outcome = await runtime.handleSilentPushWakeup(userInfo: userInfo)
+            switch outcome {
+            case .newData: completionHandler(.newData)
+            case .noData: completionHandler(.noData)
+            case .failed: completionHandler(.failed)
+            }
+        }
     }
 
     func applicationWillTerminate(_ application: UIApplication) {

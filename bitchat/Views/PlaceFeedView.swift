@@ -33,7 +33,6 @@ struct PlaceFeedView: View {
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var sort: PlaceFeedSort = .latest
     @State private var filter: PlaceFeedFilter = .all
-    @State private var draft = ""
     /// Days until the post fades; `0` means permanent (no NIP-40 expiration tag).
     @State private var expiryDays = 0
     @State private var identityMode: PostingIdentityMode = .placePersona
@@ -94,7 +93,6 @@ struct PlaceFeedView: View {
                     usesOverlayChrome: usesOverlayChrome,
                     sort: $sort,
                     filter: $filter,
-                    draft: $draft,
                     expiryDays: $expiryDays,
                     identityMode: $identityMode,
                     showPublicProfileSheet: $showPublicProfileSheet,
@@ -146,8 +144,8 @@ struct PlaceFeedView: View {
         .fullScreenCover(isPresented: $showPhotoPicker) {
             ImagePickerView(sourceType: .photoLibrary) { image in
                 showPhotoPicker = false
-                if let image, let jpeg = image.jpegData(compressionQuality: 0.9) {
-                    uploadSelectedImageData(jpeg)
+                if let image {
+                    uploadSelectedImage(image)
                 }
             }
             .ignoresSafeArea()
@@ -156,18 +154,49 @@ struct PlaceFeedView: View {
         .sheet(isPresented: $showPhotoPicker) {
             MacImagePickerView { url in
                 showPhotoPicker = false
-                if let url, let data = try? Data(contentsOf: url) {
-                    uploadSelectedImageData(data)
+                if let url {
+                    uploadSelectedImageURL(url)
                 }
             }
         }
         #endif
     }
 
-    private func uploadSelectedImageData(_ rawData: Data) {
+    #if os(iOS)
+    private func uploadSelectedImage(_ image: UIImage) {
         guard !isUploadingMedia else { return }
         isUploadingMedia = true
         mediaUploadError = nil
+        Task {
+            let jpeg = await Task.detached(priority: .userInitiated) {
+                image.jpegData(compressionQuality: 0.9)
+            }.value
+            if let jpeg {
+                uploadPreparedImageData(jpeg)
+            } else {
+                isUploadingMedia = false
+            }
+        }
+    }
+    #else
+    private func uploadSelectedImageURL(_ url: URL) {
+        guard !isUploadingMedia else { return }
+        isUploadingMedia = true
+        mediaUploadError = nil
+        Task {
+            let data = await Task.detached(priority: .userInitiated) {
+                try? Data(contentsOf: url)
+            }.value
+            if let data {
+                uploadPreparedImageData(data)
+            } else {
+                isUploadingMedia = false
+            }
+        }
+    }
+    #endif
+
+    private func uploadPreparedImageData(_ rawData: Data) {
         let usePublicHandle = identityMode == .publicHandle && NostrProfileStore.shared.isPublicHandleEnabled
         let targetGeohash = geohash
 
@@ -269,7 +298,6 @@ private struct PlaceFeedContent: View {
     let usesOverlayChrome: Bool
     @Binding var sort: PlaceFeedSort
     @Binding var filter: PlaceFeedFilter
-    @Binding var draft: String
     @Binding var expiryDays: Int
     @Binding var identityMode: PostingIdentityMode
     @Binding var showPublicProfileSheet: Bool
@@ -283,7 +311,6 @@ private struct PlaceFeedContent: View {
 
     private let profileStore = NostrProfileStore.shared
     private let followsStore = NostrFollowsStore.shared
-    @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
 
@@ -332,11 +359,6 @@ private struct PlaceFeedContent: View {
             return "\(base)#\(suffix)"
         }
         return base
-    }
-
-    private var sendEnabled: Bool {
-        let trimmed = draft.trimmed
-        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes && !manager.isSending
     }
 
     var body: some View {
@@ -605,23 +627,163 @@ private struct PlaceFeedContent: View {
     }
 
     private var composer: some View {
+        PlaceFeedComposerBar(
+            composerIdentityLabel: composerIdentityLabel,
+            isPublicHandleActive: identityMode == .publicHandle && profileStore.isPublicHandleEnabled,
+            isTeleported: isTeleported,
+            isSending: manager.isSending,
+            maxDraftLines: maxDraftLines,
+            expiryDays: $expiryDays,
+            pendingAttachments: $pendingAttachments,
+            isUploadingMedia: isUploadingMedia,
+            mediaUploadError: $mediaUploadError,
+            onToggleIdentity: {
+                if identityMode == .placePersona {
+                    if profileStore.isPublicHandleEnabled {
+                        identityMode = .publicHandle
+                    } else {
+                        showPublicProfileSheet = true
+                    }
+                } else {
+                    identityMode = .placePersona
+                }
+            },
+            onAttachPhoto: { showPhotoPicker = true },
+            onSubmit: { content in submitPost(content) }
+        )
+    }
+
+    private func submitPost(_ content: String) -> Bool {
+        let activeMode: PostingIdentityMode = (identityMode == .publicHandle && profileStore.isPublicHandleEnabled)
+            ? .publicHandle
+            : .placePersona
+        let postNickname = activeMode == .publicHandle
+            ? (profileStore.ownProfile.displayName.trimmedOrNilIfEmpty ?? senderNickname)
+            : senderNickname
+
+        if expiryDays == 0 || activeMode == .publicHandle || !pendingAttachments.isEmpty {
+            let expiresAt = expiryDays > 0
+                ? Date().addingTimeInterval(TimeInterval(expiryDays * 24 * 60 * 60))
+                : nil
+            if manager.sendFeedPost(
+                content: content,
+                nickname: postNickname,
+                expiresAt: expiresAt,
+                urgent: false,
+                teleported: isTeleported,
+                replyTo: nil,
+                identityMode: activeMode,
+                attachments: pendingAttachments
+            ) {
+                pendingAttachments.removeAll()
+                return true
+            }
+            return false
+        } else {
+            // Expiring per-place post: bridges to both mesh board (when nearby) and Nostr with NIP-40 expiry.
+            let expiresAt = Date().addingTimeInterval(TimeInterval(expiryDays * 24 * 60 * 60))
+            if isTeleported {
+                return manager.sendFeedPost(
+                    content: content,
+                    nickname: senderNickname,
+                    expiresAt: expiresAt,
+                    urgent: false,
+                    teleported: true,
+                    replyTo: nil,
+                    identityMode: .placePersona
+                )
+            } else {
+                return board.createPost(
+                    content: content,
+                    geohash: geohash,
+                    urgent: false,
+                    expiryDays: expiryDays,
+                    nickname: senderNickname
+                )
+            }
+        }
+    }
+
+    private func isOwn(_ item: NoticeItem) -> Bool {
+        switch item.source {
+        case .board(let post):
+            return board.isOwnPost(post)
+        case .nostr(let note):
+            return manager.isOwnNote(note)
+        }
+    }
+
+    private func delete(_ item: NoticeItem) {
+        switch item.source {
+        case .board(let post):
+            board.deletePost(post)
+            if let bridgedNote = manager.notes.first(where: {
+                manager.isOwnNote($0) && UnifiedNotices.isBridgedCopy(post: post, note: $0)
+            }) {
+                manager.delete(note: bridgedNote)
+            }
+        case .nostr(let note):
+            manager.delete(note: note)
+        }
+    }
+
+    private func sortTitle(_ option: PlaceFeedSort) -> String {
+        switch option {
+        case .latest:
+            return String(localized: "place_feed.sort.latest", defaultValue: "Latest", comment: "Sort option showing newest posts first in Place Feed")
+        case .top:
+            return String(localized: "place_feed.sort.top", defaultValue: "Top", comment: "Sort option ranking posts by replies, reactions, and PoW in Place Feed")
+        }
+    }
+
+    private func filterTitle(_ option: PlaceFeedFilter) -> String {
+        switch option {
+        case .all:
+            return String(localized: "place_feed.filter.all", defaultValue: "All", comment: "Filter option showing all Place Feed posts")
+        case .localOnly:
+            return String(localized: "place_feed.filter.local_only", defaultValue: "On-site", comment: "Filter option hiding remotely teleported posts")
+        case .verifiedPoW:
+            return String(localized: "place_feed.filter.pow", defaultValue: "PoW", comment: "Filter option showing posts backed by NIP-13 proof of work or mesh")
+        case .vouched:
+            return String(localized: "place_feed.filter.vouched", defaultValue: "Vouched", comment: "Filter option showing posts from in-person verified or vouched authors")
+        }
+    }
+}
+
+/// Isolated composer child view so typing in the Place Feed text field never
+/// invalidates `PlaceFeedView`/`PlaceFeedContent` or re-runs `UnifiedNotices.merge`
+/// and `PlaceFeedOrganizer.organize` on every keystroke.
+private struct PlaceFeedComposerBar: View {
+    let composerIdentityLabel: String
+    let isPublicHandleActive: Bool
+    let isTeleported: Bool
+    let isSending: Bool
+    let maxDraftLines: Int
+    @Binding var expiryDays: Int
+    @Binding var pendingAttachments: [NostrProtocol.MediaAttachment]
+    let isUploadingMedia: Bool
+    @Binding var mediaUploadError: String?
+    let onToggleIdentity: () -> Void
+    let onAttachPhoto: () -> Void
+    let onSubmit: (String) -> Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @ThemedPalette private var palette
+    @State private var draft = ""
+
+    private var sendEnabled: Bool {
+        let trimmed = draft.trimmed
+        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes && !isSending
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Button {
-                    if identityMode == .placePersona {
-                        if profileStore.isPublicHandleEnabled {
-                            identityMode = .publicHandle
-                        } else {
-                            showPublicProfileSheet = true
-                        }
-                    } else {
-                        identityMode = .placePersona
-                    }
-                } label: {
+                Button(action: onToggleIdentity) {
                     HStack(spacing: 4) {
-                        Image(systemName: identityMode == .publicHandle && profileStore.isPublicHandleEnabled ? "person.crop.circle.fill" : "theatermasks.fill")
+                        Image(systemName: isPublicHandleActive ? "person.crop.circle.fill" : "theatermasks.fill")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(identityMode == .publicHandle && profileStore.isPublicHandleEnabled ? palette.accent : PeerColorContrast.selfColor(isDark: colorScheme == .dark))
+                            .foregroundColor(isPublicHandleActive ? palette.accent : PeerColorContrast.selfColor(isDark: colorScheme == .dark))
                         Text(
                             String(
                                 format: String(localized: "place_feed.composer.posting_as", defaultValue: "Posting as %@", comment: "Label showing the unlinkable per-place identity used to sign a feed post"),
@@ -739,9 +901,7 @@ private struct PlaceFeedContent: View {
             }
 
             HStack(alignment: .bottom, spacing: 8) {
-                Button {
-                    showPhotoPicker = true
-                } label: {
+                Button(action: onAttachPhoto) {
                     Image(systemName: "photo")
                         .font(.system(size: 17, weight: .medium))
                         .foregroundColor(pendingAttachments.isEmpty ? palette.secondary : palette.locationAccent)
@@ -765,8 +925,13 @@ private struct PlaceFeedContent: View {
                 .themedInputBackground()
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                Button(action: submitPost) {
-                    if manager.isSending {
+                Button {
+                    guard let content = draft.trimmedOrNilIfEmpty else { return }
+                    if onSubmit(content) {
+                        draft = ""
+                    }
+                } label: {
+                    if isSending {
                         ProgressView()
                             .frame(width: 32, height: 32)
                     } else {
@@ -785,107 +950,6 @@ private struct PlaceFeedContent: View {
         }
         .padding(.top, 8)
         .themedChromePanel(edge: .bottom)
-    }
-
-    private func submitPost() {
-        guard let content = draft.trimmedOrNilIfEmpty else { return }
-        let activeMode: PostingIdentityMode = (identityMode == .publicHandle && profileStore.isPublicHandleEnabled)
-            ? .publicHandle
-            : .placePersona
-        let postNickname = activeMode == .publicHandle
-            ? (profileStore.ownProfile.displayName.trimmedOrNilIfEmpty ?? senderNickname)
-            : senderNickname
-
-        if expiryDays == 0 || activeMode == .publicHandle || !pendingAttachments.isEmpty {
-            let expiresAt = expiryDays > 0
-                ? Date().addingTimeInterval(TimeInterval(expiryDays * 24 * 60 * 60))
-                : nil
-            if manager.sendFeedPost(
-                content: content,
-                nickname: postNickname,
-                expiresAt: expiresAt,
-                urgent: false,
-                teleported: isTeleported,
-                replyTo: nil,
-                identityMode: activeMode,
-                attachments: pendingAttachments
-            ) {
-                draft = ""
-                pendingAttachments.removeAll()
-            }
-        } else {
-            // Expiring per-place post: bridges to both mesh board (when nearby) and Nostr with NIP-40 expiry.
-            let expiresAt = Date().addingTimeInterval(TimeInterval(expiryDays * 24 * 60 * 60))
-            if isTeleported {
-                if manager.sendFeedPost(
-                    content: content,
-                    nickname: senderNickname,
-                    expiresAt: expiresAt,
-                    urgent: false,
-                    teleported: true,
-                    replyTo: nil,
-                    identityMode: .placePersona
-                ) {
-                    draft = ""
-                }
-            } else {
-                let sent = board.createPost(
-                    content: content,
-                    geohash: geohash,
-                    urgent: false,
-                    expiryDays: expiryDays,
-                    nickname: senderNickname
-                )
-                if sent {
-                    draft = ""
-                }
-            }
-        }
-    }
-
-    private func isOwn(_ item: NoticeItem) -> Bool {
-        switch item.source {
-        case .board(let post):
-            return board.isOwnPost(post)
-        case .nostr(let note):
-            return manager.isOwnNote(note)
-        }
-    }
-
-    private func delete(_ item: NoticeItem) {
-        switch item.source {
-        case .board(let post):
-            board.deletePost(post)
-            if let bridgedNote = manager.notes.first(where: {
-                manager.isOwnNote($0) && UnifiedNotices.isBridgedCopy(post: post, note: $0)
-            }) {
-                manager.delete(note: bridgedNote)
-            }
-        case .nostr(let note):
-            manager.delete(note: note)
-        }
-    }
-
-    private func sortTitle(_ option: PlaceFeedSort) -> String {
-        switch option {
-        case .latest:
-            return String(localized: "place_feed.sort.latest", defaultValue: "Latest", comment: "Sort option showing newest posts first in Place Feed")
-        case .top:
-            return String(localized: "place_feed.sort.top", defaultValue: "Top", comment: "Sort option ranking posts by replies, reactions, and PoW in Place Feed")
-        }
-    }
-
-    private func filterTitle(_ option: PlaceFeedFilter) -> String {
-        switch option {
-        case .all:
-            return String(localized: "place_feed.filter.all", defaultValue: "All", comment: "Filter option showing all Place Feed posts")
-        case .localOnly:
-            return String(localized: "place_feed.filter.local_only", defaultValue: "On-site", comment: "Filter option hiding remotely teleported posts")
-        case .verifiedPoW:
-            return String(localized: "place_feed.filter.pow", defaultValue: "PoW", comment: "Filter option showing posts backed by NIP-13 proof of work or mesh")
-        case .vouched:
-            return String(localized: "place_feed.filter.vouched", defaultValue: "Vouched", comment: "Filter option showing posts from in-person verified or vouched authors")
-        }
     }
 }
 

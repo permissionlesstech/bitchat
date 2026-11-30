@@ -271,6 +271,69 @@ struct BLEFragmentHandlerTests {
         #expect(recorder.reinjectedPackets.isEmpty)
     }
 
+    // A rejection by the assembly limits only what this node stores. The
+    // fragment is still tracked for sync and still relayable, so an injected
+    // fragment cannot block the honest stream for peers downstream.
+
+    @Test
+    func broadcastFragmentRejectedByTheAssemblyIsTrackedAndRelayable() {
+        let rejections: [(BLEFragmentHeader) -> BLEFragmentAssemblyBuffer.AppendResult] = [
+            { .mismatched(header: $0, expectedTotal: 2, expectedOriginalType: MessageType.message.rawValue) },
+            { .oversized(header: $0, projectedSize: 2_000_000, limit: 1_000_000, started: false) }
+        ]
+        for rejection in rejections {
+            let recorder = Recorder()
+            recorder.appendResult = rejection
+            let handler = makeHandler(recorder: recorder)
+            let packet = makeFragmentPacket(sender: remotePeerID, index: 1, total: 3)
+
+            #expect(handler.handle(packet, from: remotePeerID))
+            #expect(recorder.trackedPackets.count == 1)
+            #expect(recorder.reinjectedPackets.isEmpty)
+        }
+    }
+
+    @Test
+    func directedFragmentRejectedByTheAssemblyIsRelayable() {
+        let recorder = Recorder()
+        recorder.appendResult = {
+            .mismatched(header: $0, expectedTotal: 2, expectedOriginalType: MessageType.message.rawValue)
+        }
+        let handler = makeHandler(recorder: recorder)
+        let packet = makeFragmentPacket(
+            sender: remotePeerID,
+            index: 1,
+            total: 3,
+            recipientID: Data(hexString: "99AABBCCDDEEFF00")
+        )
+
+        #expect(handler.handle(packet, from: remotePeerID))
+        #expect(recorder.trackedPackets.isEmpty)
+    }
+
+    @Test
+    func honestFragmentsAfterAnInjectedFirstFragmentAreTrackedAndRelayable() {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let recorder = Recorder()
+        recorder.appendResult = { header in
+            buffer.append(header, maxInFlightAssemblies: 8)
+        }
+        let handler = makeHandler(recorder: recorder)
+        // The injected fragment arrives first and pins total 2 for the stream.
+        let injected = makeFragmentPacket(sender: remotePeerID, index: 0, total: 2, chunk: Data([0xEE]))
+        // The honest stream claims total 3, so the assembly rejects it here.
+        let honest = [UInt16(1), 2].map {
+            makeFragmentPacket(sender: remotePeerID, index: $0, total: 3, chunk: Data([UInt8($0)]))
+        }
+
+        #expect(handler.handle(injected, from: remotePeerID))
+        for fragment in honest {
+            #expect(handler.handle(fragment, from: remotePeerID))
+        }
+        #expect(recorder.trackedPackets.count == 3)
+        #expect(recorder.reinjectedPackets.isEmpty)
+    }
+
     @Test
     func fragmentedRequestSyncIsRejectedBeforeAssembly() {
         let recorder = Recorder()

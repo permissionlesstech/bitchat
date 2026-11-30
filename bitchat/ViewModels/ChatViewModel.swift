@@ -221,13 +221,19 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// changes, allowing `ChatMessageFormatter` to skip O(N) mesh palette
     /// seed rebuilds on every row lookup.
     private(set) var meshPeerMembershipRevision: UInt64 = 0
+    /// Monotonic counter incremented when either peer-ID membership OR any
+    /// peer's display nickname changes, so sender-name lookup indexes stay fresh.
+    private(set) var meshPeerDisplayNameRevision: UInt64 = 0
     @Published var allPeers: [BitchatPeer] = [] {
         didSet {
-            guard oldValue.count != allPeers.count
-                || zip(oldValue, allPeers).contains(where: { $0.peerID != $1.peerID }) else {
-                return
+            let membershipChanged = oldValue.count != allPeers.count
+                || zip(oldValue, allPeers).contains(where: { $0.peerID != $1.peerID })
+            if membershipChanged {
+                meshPeerMembershipRevision &+= 1
+                meshPeerDisplayNameRevision &+= 1
+            } else if zip(oldValue, allPeers).contains(where: { $0.nickname != $1.nickname }) {
+                meshPeerDisplayNameRevision &+= 1
             }
-            meshPeerMembershipRevision &+= 1
         }
     }
     /// Nickname of whoever is talking live in the public mesh channel right
@@ -475,9 +481,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // `EncryptedHistoryStore` (sealed with the Keychain history key and gated on
     // `PrivacyModeSettings.persistPrivateHistory`) so Stealth / RAM-only mode and
     // ephemeral chats never write message IDs to plaintext `UserDefaults`.
+    var isRestoringPersistedHistory = false
+
     var sentReadReceipts: Set<String> = [] {  // messageID set
         didSet {
-            guard oldValue != sentReadReceipts else { return }
+            guard !isRestoringPersistedHistory, oldValue != sentReadReceipts else { return }
             schedulePersistPrivateHistory()
         }
     }
@@ -509,6 +517,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // every `TransportConfig.conversationStoreAuditLogInterval`th audit.
     private var storeAuditCount = 0
     private var storeAuditLastAppendCount = 0
+    private var storeAuditLastTotalMessageCount = -1
+    private var storeAuditLastConversationCount = -1
     // Announce Tor initial readiness once per launch to avoid duplicates
     var torInitialReadyAnnounced: Bool = false
 
@@ -530,6 +540,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     @MainActor
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID) {
         nostrKeyMapping[peerID] = pubkey
+        if peerID.isGeoDM,
+           geoDMGeohashByPeerID[peerID] == nil,
+           NostrPeerInteropStore.shared.mode(forPubkeyHex: pubkey) == .standardNIP17Plaintext {
+            syncDirectNostrRoutes()
+        }
     }
 
     /// Binds a GeoDM conversation key to the geohash whose derived identity owns it.
@@ -537,6 +552,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) {
         guard peerID.isGeoDM, !geohash.isEmpty else { return }
         geoDMGeohashByPeerID[peerID] = geohash
+        if let pubkey = nostrKeyMapping[peerID],
+           NostrPeerInteropStore.shared.mode(forPubkeyHex: pubkey) == .standardNIP17Plaintext {
+            syncDirectNostrRoutes()
+        }
     }
 
     @MainActor
@@ -607,9 +626,13 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// Returns the number of receipts removed.
     @MainActor
     func pruneSentReadReceipts(keeping validMessageIDs: Set<String>) -> Int {
-        let oldCount = sentReadReceipts.count
-        sentReadReceipts = sentReadReceipts.intersection(validMessageIDs)
-        return oldCount - sentReadReceipts.count
+        guard !sentReadReceipts.isEmpty else { return 0 }
+        let kept = sentReadReceipts.intersection(validMessageIDs)
+        let removed = sentReadReceipts.count - kept.count
+        if removed > 0 {
+            sentReadReceipts = kept
+        }
+        return removed
     }
 
     @MainActor
@@ -819,7 +842,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 if self.changeAffectsActivePublicConversation(change) {
                     self.visibleMessagesCache = nil
                 }
-                if self.changeAffectsDirectConversation(change) {
+                if !self.isRestoringPersistedHistory && self.changeAffectsDirectConversation(change) {
                     self.pruneExpiredIfIncomingDirectChange(change)
                     self.scheduleNextExpirationSweep()
                     self.schedulePersistPrivateHistory()
@@ -1164,6 +1187,18 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                         routes[fullID] = pubkeyHex
                     }
                 }
+            }
+        }
+
+        // 3. External NIP-17 account DM peers without a Noise identity or geohash.
+        for (peerID, rawPubkey) in nostrKeyMapping where peerID.isGeoDM && geoDMGeohashByPeerID[peerID] == nil {
+            guard let pubkeyHex = FavoritesPersistenceService.nostrPubkeyHex(from: rawPubkey),
+                  !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex),
+                  NostrPeerInteropStore.shared.mode(forPubkeyHex: pubkeyHex) == .standardNIP17Plaintext else {
+                continue
+            }
+            if routes[peerID] == nil {
+                routes[peerID] = pubkeyHex
             }
         }
 
@@ -1582,6 +1617,18 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// relative to its cadence, so it always runs.
     @MainActor
     private func auditConversationStore() {
+        let appendCount = conversations.appendCount
+        let totalMessages = conversations.totalMessageCount
+        let conversationCount = conversations.conversationsByID.count
+        // Skip redundant O(total messages) full scan on idle peer-list updates
+        // when the store has not mutated since the previous clean audit.
+        if storeAuditCount > 0,
+           appendCount == storeAuditLastAppendCount,
+           totalMessages == storeAuditLastTotalMessageCount,
+           conversationCount == storeAuditLastConversationCount {
+            return
+        }
+
         storeAuditCount += 1
         let violations = conversations.auditInvariants()
         guard violations.isEmpty else {
@@ -1590,14 +1637,15 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             }
             return
         }
-        let appendCount = conversations.appendCount
         if storeAuditCount == 1 || storeAuditCount.isMultiple(of: TransportConfig.conversationStoreAuditLogInterval) {
             SecureLogger.debug(
-                "Store audit OK: \(conversations.conversationsByID.count) conversations, \(conversations.totalMessageCount) messages, map=\(conversations.messageIDMapCount), appends since last audit=\(appendCount - storeAuditLastAppendCount)",
+                "Store audit OK: \(conversationCount) conversations, \(totalMessages) messages, map=\(conversations.messageIDMapCount), appends since last audit=\(appendCount - storeAuditLastAppendCount)",
                 category: .session
             )
         }
         storeAuditLastAppendCount = appendCount
+        storeAuditLastTotalMessageCount = totalMessages
+        storeAuditLastConversationCount = conversationCount
     }
 
     func parseMentions(from content: String) -> [String] {

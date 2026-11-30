@@ -56,6 +56,22 @@ final class GossipSyncManager {
             }
         }
 
+        func freshCount(isFresh: (BitchatPacket) -> Bool) -> Int {
+            var count = 0
+            for key in order[orderHead...] {
+                guard let entry = packets[key], isFresh(entry.packet) else { continue }
+                count &+= 1
+            }
+            return count
+        }
+
+        func forEachFreshEntry(isFresh: (BitchatPacket) -> Bool, _ body: (StoredEntry) -> Void) {
+            for key in order[orderHead...] {
+                guard let entry = packets[key], isFresh(entry.packet) else { continue }
+                body(entry)
+            }
+        }
+
         func allEntries(isFresh: (BitchatPacket) -> Bool) -> [StoredEntry] {
             var result: [StoredEntry] = []
             result.reserveCapacity(activeOrderCount)
@@ -275,25 +291,29 @@ final class GossipSyncManager {
         }
         var mediaCount = 0
         if mediaTypes.contains(.fragment) {
-            mediaCount += fragments.allEntries(isFresh: isFresh).count
+            mediaCount += fragments.freshCount(isFresh: isFresh)
         }
         if mediaTypes.contains(.fileTransfer) {
-            mediaCount += fileTransfers.allEntries(isFresh: isFresh).count
+            mediaCount += fileTransfers.freshCount(isFresh: isFresh)
         }
         guard mediaCount > 0 else { return false }
 
         var coreCount = 0
         if coreTypes.contains(.announce) {
-            coreCount += latestAnnouncementByPeer.values.filter { isFresh($0.packet) }.count
+            for (_, entry) in latestAnnouncementByPeer where isFresh(entry.packet) {
+                coreCount += 1
+            }
         }
         if coreTypes.contains(.message) {
-            coreCount += messages.allEntries(isFresh: isFresh).count
+            coreCount += messages.freshCount(isFresh: isFresh)
         }
         if coreTypes.contains(.groupMessage) {
-            coreCount += groupMessages.allEntries(isFresh: isFresh).count
+            coreCount += groupMessages.freshCount(isFresh: isFresh)
         }
         if coreTypes.contains(.prekeyBundle) {
-            coreCount += latestPrekeyBundleByPeer.values.filter { isFresh($0.packet) }.count
+            for (_, entry) in latestPrekeyBundleByPeer where isFresh(entry.packet) {
+                coreCount += 1
+            }
         }
         if coreTypes.contains(.boardPost) {
             coreCount += (boardPacketsProvider?() ?? []).count
@@ -518,8 +538,9 @@ final class GossipSyncManager {
         let since = request.sinceTimestamp
         // Decode GCS into sorted set and prepare membership checker
         let sorted = GCSFilter.decodeToSortedSet(p: request.p, m: request.m, data: request.data)
+        let fastMod = GCSFilter.FastMod(modulo: request.m)
         func mightContain(hash64: UInt64) -> Bool {
-            let bucket = GCSFilter.bucket(forHash64: hash64, modulus: request.m)
+            let bucket = fastMod.bucket(forHash64: hash64)
             return GCSFilter.contains(sortedValues: sorted, candidate: bucket)
         }
         func isFresh(_ pkt: BitchatPacket) -> Bool {
@@ -545,9 +566,8 @@ final class GossipSyncManager {
         }
 
         if requestedTypes.contains(.message) {
-            let toSendMsgs = messages.allEntries(isFresh: isFresh)
-            for entry in toSendMsgs {
-                if let since, entry.packet.timestamp < since { continue }
+            messages.forEachFreshEntry(isFresh: isFresh) { entry in
+                if let since, entry.packet.timestamp < since { return }
                 sendIfMissing(entry.packet, hash64: entry.hash64)
             }
         }
@@ -559,29 +579,26 @@ final class GossipSyncManager {
             // excludes the pieces the requester already holds. Fragment
             // payloads start with the 8-byte stream ID.
             let fragmentIdFilter = RequestSyncPacket.decodeFragmentIdFilter(request.fragmentIdFilter)
-            let frags = fragments.allEntries(isFresh: isFresh)
-            for entry in frags {
+            fragments.forEachFreshEntry(isFresh: isFresh) { entry in
                 if let fragmentIdFilter {
-                    guard fragmentIdFilter.contains(Data(entry.packet.payload.prefix(8))) else { continue }
+                    guard fragmentIdFilter.contains(Data(entry.packet.payload.prefix(8))) else { return }
                 } else if let since, entry.packet.timestamp < since {
-                    continue
+                    return
                 }
                 sendIfMissing(entry.packet, hash64: entry.hash64)
             }
         }
 
         if requestedTypes.contains(.fileTransfer) {
-            let files = fileTransfers.allEntries(isFresh: isFresh)
-            for entry in files {
-                if let since, entry.packet.timestamp < since { continue }
+            fileTransfers.forEachFreshEntry(isFresh: isFresh) { entry in
+                if let since, entry.packet.timestamp < since { return }
                 sendIfMissing(entry.packet, hash64: entry.hash64)
             }
         }
 
         if requestedTypes.contains(.groupMessage) {
-            let groupPkts = groupMessages.allEntries(isFresh: isFresh)
-            for entry in groupPkts {
-                if let since, entry.packet.timestamp < since { continue }
+            groupMessages.forEachFreshEntry(isFresh: isFresh) { entry in
+                if let since, entry.packet.timestamp < since { return }
                 sendIfMissing(entry.packet, hash64: entry.hash64)
             }
         }
@@ -619,22 +636,22 @@ final class GossipSyncManager {
             }
         }
         if types.contains(.message) {
-            for entry in messages.allEntries(isFresh: isFresh) {
+            messages.forEachFreshEntry(isFresh: isFresh) { entry in
                 candidates.append((entry.packet.timestamp, entry.hash64))
             }
         }
         if types.contains(.fragment) {
-            for entry in fragments.allEntries(isFresh: isFresh) {
+            fragments.forEachFreshEntry(isFresh: isFresh) { entry in
                 candidates.append((entry.packet.timestamp, entry.hash64))
             }
         }
         if types.contains(.fileTransfer) {
-            for entry in fileTransfers.allEntries(isFresh: isFresh) {
+            fileTransfers.forEachFreshEntry(isFresh: isFresh) { entry in
                 candidates.append((entry.packet.timestamp, entry.hash64))
             }
         }
         if types.contains(.groupMessage) {
-            for entry in groupMessages.allEntries(isFresh: isFresh) {
+            groupMessages.forEachFreshEntry(isFresh: isFresh) { entry in
                 candidates.append((entry.packet.timestamp, entry.hash64))
             }
         }

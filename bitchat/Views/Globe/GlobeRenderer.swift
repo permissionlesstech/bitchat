@@ -116,13 +116,19 @@ struct GlobeRenderer {
         // Country borders are restored when interaction settles.
         if detail.showBorders {
             var borders = Path()
+            var borderPts: [DiscPoint] = []
             for line in world.borders {
-                let pts = line.terms.map { terms -> (DiscPoint, Bool) in
+                guard projector.mayBeVisible(line) else { continue }
+                borderPts.removeAll(keepingCapacity: true)
+                borderPts.reserveCapacity(line.terms.count)
+                var anyFront = false
+                for terms in line.terms {
                     let p = projector.project(terms)
-                    return (DiscPoint(x: p.x, y: p.y, front: p.cosC > 0.005), p.cosC >= 0)
+                    if p.cosC >= 0 { anyFront = true }
+                    borderPts.append(DiscPoint(x: p.x, y: p.y, front: p.cosC > 0.005))
                 }
-                guard pts.contains(where: { $0.1 }) else { continue }
-                appendRuns(GlobeGeometry.frontRuns(pts.map(\.0), closed: false), to: &borders, cx: cx, cy: cy, r: r, clip: clip)
+                guard anyFront else { continue }
+                appendRuns(GlobeGeometry.frontRuns(borderPts, closed: false), to: &borders, cx: cx, cy: cy, r: r, clip: clip)
             }
             context.stroke(borders, with: .color(colors.border), lineWidth: 1.2 * pixel)
         }
@@ -158,8 +164,8 @@ struct GlobeRenderer {
         // The grid is drawn at every detail level, including while dragging.
         if !selectedGeohash.isEmpty {
             let cells = visibleCells
-            drawGeohashGrid(cells, in: &context, cx: cx, cy: cy, r: r, clip: clip)
-            drawGeohashLabels(cells, in: &context, cx: cx, cy: cy, r: r)
+            drawGeohashGrid(cells, in: &context, projector: projector, cx: cx, cy: cy, r: r, clip: clip)
+            drawGeohashLabels(cells, in: &context, projector: projector, cx: cx, cy: cy, r: r)
         }
     }
 
@@ -172,6 +178,18 @@ struct GlobeRenderer {
         size: CGSize
     ) {
         guard !activityBeacons.isEmpty else { return }
+        var activeCores = Path()
+        var inactiveCores = Path()
+        var bookmarkRings = Path()
+        let activeHaloGradient = Gradient(stops: [
+            .init(color: Color.orange.opacity(0.55), location: 0),
+            .init(color: Color.orange.opacity(0.0), location: 1)
+        ])
+        let inactiveHaloGradient = Gradient(stops: [
+            .init(color: colors.accent.opacity(0.35), location: 0),
+            .init(color: colors.accent.opacity(0.0), location: 1)
+        ])
+
         for beacon in activityBeacons {
             let projected = projector.project(beacon.terms)
             guard projected.cosC > 0.05 else { continue }
@@ -187,7 +205,6 @@ struct GlobeRenderer {
                 ? min(18.0, 8.0 + log2(Double(beacon.activityCount) + 1.0) * 3.0)
                 : 7.0
             let coreRadius: Double = isActive ? 3.5 : 2.5
-            let beaconColor: Color = isActive ? Color.orange : colors.accent
 
             let haloRect = CGRect(
                 x: sx - haloRadius,
@@ -198,10 +215,7 @@ struct GlobeRenderer {
             context.fill(
                 Path(ellipseIn: haloRect),
                 with: .radialGradient(
-                    Gradient(stops: [
-                        .init(color: beaconColor.opacity(isActive ? 0.55 : 0.35), location: 0),
-                        .init(color: beaconColor.opacity(0.0), location: 1)
-                    ]),
+                    isActive ? activeHaloGradient : inactiveHaloGradient,
                     center: CGPoint(x: sx, y: sy),
                     startRadius: 0,
                     endRadius: haloRadius
@@ -214,21 +228,34 @@ struct GlobeRenderer {
                 width: coreRadius * 2,
                 height: coreRadius * 2
             )
-            context.fill(Path(ellipseIn: coreRect), with: .color(beaconColor))
+            if isActive {
+                activeCores.addEllipse(in: coreRect)
+            } else {
+                inactiveCores.addEllipse(in: coreRect)
+            }
             if beacon.isBookmarked {
                 let ringRadius = coreRadius + 2.5
-                let ringRect = CGRect(
+                bookmarkRings.addEllipse(in: CGRect(
                     x: sx - ringRadius,
                     y: sy - ringRadius,
                     width: ringRadius * 2,
                     height: ringRadius * 2
-                )
-                context.stroke(
-                    Path(ellipseIn: ringRect),
-                    with: .color(colors.accent.opacity(0.85)),
-                    lineWidth: 1.2 * pixel
-                )
+                ))
             }
+        }
+
+        if !inactiveCores.isEmpty {
+            context.fill(inactiveCores, with: .color(colors.accent))
+        }
+        if !activeCores.isEmpty {
+            context.fill(activeCores, with: .color(Color.orange))
+        }
+        if !bookmarkRings.isEmpty {
+            context.stroke(
+                bookmarkRings,
+                with: .color(colors.accent.opacity(0.85)),
+                lineWidth: 1.2 * pixel
+            )
         }
     }
 
@@ -299,6 +326,7 @@ struct GlobeRenderer {
         landFill: inout Path,
         coastlines: inout Path
     ) {
+        guard projector.mayBeVisible(ring) else { return }
         let pointStride = ring.count >= 64 ? detail.landPointStride : 1
         let n = (ring.count - 1) / pointStride + 1
         guard n >= 3 else { return }
@@ -445,31 +473,71 @@ struct GlobeRenderer {
         }
     }
 
-    private func drawGeohashGrid(_ cells: [String], in context: inout GraphicsContext, cx: Double, cy: Double, r: Double, clip: GlobeGeometry.ClipRect) {
+    private func drawGeohashGrid(
+        _ cells: [String],
+        in context: inout GraphicsContext,
+        projector: GlobeMath.PreparedProjector,
+        cx: Double, cy: Double, r: Double,
+        clip: GlobeGeometry.ClipRect
+    ) {
+        let degToRad = Double.pi / 180.0
         for cell in cells {
             let isSelected = cell == selectedGeohash
             let b = Geohash.decodeBounds(cell)
             let spanLat = b.latMax - b.latMin
             let spanLon = b.lonMax - b.lonMin
             let steps = min(max(Int((spanLat / 1.5).rounded(.up)), 4), 48)
+            let invSteps = 1.0 / Double(steps)
 
-            // Sample the cell boundary: N edge l->r, E edge t->b, S edge r->l, W edge b->t
+            // Hoist constant edge sin/cos terms across each edge loop and reuse
+            // the frame's PreparedProjector instead of calling GlobeMath.projectRaw.
+            let latMaxRad = b.latMax * degToRad
+            let sinLatMax = sin(latMaxRad), cosLatMax = cos(latMaxRad)
+            let latMinRad = b.latMin * degToRad
+            let sinLatMin = sin(latMinRad), cosLatMin = cos(latMinRad)
+            let lonMinRad = b.lonMin * degToRad
+            let sinLonMin = sin(lonMinRad), cosLonMin = cos(lonMinRad)
+            let lonMaxRad = b.lonMax * degToRad
+            let sinLonMax = sin(lonMaxRad), cosLonMax = cos(lonMaxRad)
+
             var pts: [DiscPoint] = []
-            pts.reserveCapacity(steps * 4 + 4)
-            func add(_ lat: Double, _ rawLon: Double) {
-                // Keep the boundary continuous across the antimeridian relative to the view.
-                var lon = rawLon
-                while lon - centerLon > 180 { lon -= 360 }
-                while lon - centerLon < -180 { lon += 360 }
-                let p = GlobeMath.projectRaw(lat: lat, lon: lon, centerLat: centerLat, centerLon: centerLon)
-                pts.append(DiscPoint(x: p.x, y: p.y, front: p.cosC >= 0.005))
-            }
-            for s in 0...steps { add(b.latMax, b.lonMin + spanLon * Double(s) / Double(steps)) }
-            for s in 1...steps { add(b.latMax - spanLat * Double(s) / Double(steps), b.lonMax) }
-            for s in 1...steps { add(b.latMin, b.lonMax - spanLon * Double(s) / Double(steps)) }
-            for s in 1..<steps { add(b.latMin + spanLat * Double(s) / Double(steps), b.lonMin) }
+            pts.reserveCapacity(steps * 4)
+            var anyFront = false
 
-            guard pts.contains(where: \.front) else { continue }
+            // N edge (latMax, lonMin -> lonMax)
+            for s in 0...steps {
+                let lonRad = (b.lonMin + spanLon * Double(s) * invSteps) * degToRad
+                let p = projector.project(sinLat: sinLatMax, cosLat: cosLatMax, sinLon: sin(lonRad), cosLon: cos(lonRad))
+                let front = p.cosC >= 0.005
+                if front { anyFront = true }
+                pts.append(DiscPoint(x: p.x, y: p.y, front: front))
+            }
+            // E edge (latMax -> latMin, lonMax)
+            for s in 1...steps {
+                let latRad = (b.latMax - spanLat * Double(s) * invSteps) * degToRad
+                let p = projector.project(sinLat: sin(latRad), cosLat: cos(latRad), sinLon: sinLonMax, cosLon: cosLonMax)
+                let front = p.cosC >= 0.005
+                if front { anyFront = true }
+                pts.append(DiscPoint(x: p.x, y: p.y, front: front))
+            }
+            // S edge (latMin, lonMax -> lonMin)
+            for s in 1...steps {
+                let lonRad = (b.lonMax - spanLon * Double(s) * invSteps) * degToRad
+                let p = projector.project(sinLat: sinLatMin, cosLat: cosLatMin, sinLon: sin(lonRad), cosLon: cos(lonRad))
+                let front = p.cosC >= 0.005
+                if front { anyFront = true }
+                pts.append(DiscPoint(x: p.x, y: p.y, front: front))
+            }
+            // W edge (latMin -> latMax, lonMin)
+            for s in 1..<steps {
+                let latRad = (b.latMin + spanLat * Double(s) * invSteps) * degToRad
+                let p = projector.project(sinLat: sin(latRad), cosLat: cos(latRad), sinLon: sinLonMin, cosLon: cosLonMin)
+                let front = p.cosC >= 0.005
+                if front { anyFront = true }
+                pts.append(DiscPoint(x: p.x, y: p.y, front: front))
+            }
+
+            guard anyFront else { continue }
             var outline = Path()
             appendRuns(GlobeGeometry.frontRuns(pts), to: &outline, cx: cx, cy: cy, r: r, clip: clip)
 
@@ -484,12 +552,20 @@ struct GlobeRenderer {
         }
     }
 
-    private func drawGeohashLabels(_ cells: [String], in context: inout GraphicsContext, cx: Double, cy: Double, r: Double) {
+    private func drawGeohashLabels(
+        _ cells: [String],
+        in context: inout GraphicsContext,
+        projector: GlobeMath.PreparedProjector,
+        cx: Double, cy: Double, r: Double
+    ) {
+        let degToRad = Double.pi / 180.0
         for cell in cells {
             let isSelected = cell == selectedGeohash
             let c = Geohash.decodeCenter(cell)
-            guard let p = GlobeMath.project(lat: c.lat, lon: c.lon, centerLat: centerLat, centerLon: centerLon),
-                  p.cosC >= 0.08 else { continue }
+            let latRad = c.lat * degToRad
+            let lonRad = c.lon * degToRad
+            let p = projector.project(sinLat: sin(latRad), cosLat: cos(latRad), sinLon: sin(lonRad), cosLon: cos(lonRad))
+            guard p.cosC >= 0.08 else { continue }
             drawLabel(
                 cell,
                 at: CGPoint(x: cx + p.x * r, y: cy + p.y * r),

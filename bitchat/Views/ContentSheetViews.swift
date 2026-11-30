@@ -264,12 +264,46 @@ private struct ContentPeopleListView: View {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var bridgeService = BridgeService.shared
     @ThemedPalette private var palette
 
     @Binding var showSidebar: Bool
     @Binding var showVerifySheet: Bool
+    @State private var searchQuery = ""
+
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var totalRosterCount: Int {
+        if case .location = locationChannelsModel.selectedChannel {
+            return peerListModel.geohashPeople.count + peerListModel.recentChatRows.count
+        }
+        return peerListModel.meshRows.count
+            + bridgeService.bridgedParticipants.count
+            + peerListModel.groupRows.count
+            + peerListModel.recentChatRows.count
+    }
+
+    private var shouldShowSearchBar: Bool {
+        totalRosterCount >= PeopleRowMetrics.searchBarThreshold || !searchQuery.isEmpty
+    }
+
+    private var hasSearchMatches: Bool {
+        let query = trimmedSearchQuery
+        guard !query.isEmpty else { return true }
+        if case .location = locationChannelsModel.selectedChannel {
+            return peerListModel.geohashPeople.contains { $0.displayName.localizedCaseInsensitiveContains(query) }
+                || peerListModel.recentChatRows.contains { $0.displayName.localizedCaseInsensitiveContains(query) }
+        }
+        return peerListModel.meshRows.contains { $0.displayName.localizedCaseInsensitiveContains(query) }
+            || bridgeService.bridgedParticipants.contains { $0.displayName.localizedCaseInsensitiveContains(query) }
+            || peerListModel.groupRows.contains { $0.name.localizedCaseInsensitiveContains(query) }
+            || peerListModel.recentChatRows.contains { $0.displayName.localizedCaseInsensitiveContains(query) }
+    }
 
     var body: some View {
+        let activeChannelID = ConversationID(channelID: locationChannelsModel.selectedChannel)
         VStack(spacing: 0) {
             ThemedSheetHeader(
                 title: peopleSheetTitle,
@@ -295,15 +329,34 @@ private struct ContentPeopleListView: View {
             )
 
             ScrollView {
-                // spacing 0: every section supplies its own rhythm (header
-                // top 12 / bottom 4, rows vertical 4), so inter-child spacing
-                // here would make the first section's gap read differently.
-                VStack(alignment: .leading, spacing: 0) {
-                    if case .location = locationChannelsModel.selectedChannel {
+                VStack(alignment: .leading, spacing: 18) {
+                    if shouldShowSearchBar {
+                        PeopleSearchBar(
+                            query: $searchQuery,
+                            placeholder: String(
+                                localized: "people.search.placeholder",
+                                defaultValue: "Filter people",
+                                comment: "Search bar placeholder inside the People list sheet"
+                            )
+                        )
+                    }
+
+                    if !hasSearchMatches {
+                        PeopleEmptyCard(
+                            icon: "magnifyingglass",
+                            tint: palette.secondary,
+                            title: String(
+                                localized: "people.search.no_results",
+                                defaultValue: "No matching people",
+                                comment: "Empty state shown when filtering the People sheet matches nobody"
+                            )
+                        )
+                    } else if case .location = locationChannelsModel.selectedChannel {
                         GeohashPeopleList(
                             onTapPerson: {
                                 showSidebar = true
-                            }
+                            },
+                            searchQuery: searchQuery
                         )
                         // Skip re-rendering the roster when this view
                         // refreshes for models the list doesn't read.
@@ -316,14 +369,10 @@ private struct ContentPeopleListView: View {
                             onTapChat: { peerID in
                                 peerListModel.startConversation(with: peerID)
                                 showSidebar = true
-                            }
+                            },
+                            searchQuery: searchQuery
                         )
                     } else {
-                        PeopleSectionHeader(
-                            icon: "antenna.radiowaves.left.and.right",
-                            iconColor: palette.accentBlue,
-                            title: "#mesh"
-                        )
                         MeshPeerList(
                             onTapPeer: { peerID in
                                 peerListModel.startConversation(with: peerID)
@@ -339,17 +388,19 @@ private struct ContentPeopleListView: View {
                                 } else {
                                     uiModel?.block(peerID: peer.peerID, displayName: peer.displayName)
                                 }
-                            }
+                            },
+                            searchQuery: searchQuery
                         )
                         // People in this area but beyond radio range, and
                         // private groups: one sheet for the whole room.
-                        BridgePeopleList()
+                        BridgePeopleList(searchQuery: searchQuery)
                         GroupChatList(
                             groups: peerListModel.groupRows,
                             onTapGroup: { peerID in
                                 peerListModel.startConversation(with: peerID)
                                 showSidebar = true
-                            }
+                            },
+                            searchQuery: searchQuery
                         )
                         // Conversations with people no roster above lists
                         // anymore — without this, a read DM from an offline
@@ -359,11 +410,14 @@ private struct ContentPeopleListView: View {
                             onTapChat: { peerID in
                                 peerListModel.startConversation(with: peerID)
                                 showSidebar = true
-                            }
+                            },
+                            searchQuery: searchQuery
                         )
                     }
                 }
-                .padding(.top, 4)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 24)
                 // Full width even when every row is narrow (empty mesh, no
                 // groups): without this the VStack hugs its widest child and
                 // the ScrollView centers it — headers and empty states
@@ -373,10 +427,16 @@ private struct ContentPeopleListView: View {
                 // updates diff in place; a key derived from the rows rebuilds
                 // the whole list on every heartbeat and resets its stable
                 // ordering.
-                .id(ConversationID(channelID: locationChannelsModel.selectedChannel))
+                .id(activeChannelID)
             }
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
         }
         .themedSheetBackground()
+        .onChange(of: activeChannelID) { _, _ in
+            searchQuery = ""
+        }
         .sheet(isPresented: $showVerifySheet) {
             if let verificationModel = appEnvironmentModels.require("ContentPeopleListView.verifySheet")?.verificationModel {
                 VerificationSheetView(isPresented: $showVerifySheet)
@@ -393,8 +453,16 @@ private extension ContentPeopleListView {
 
     var peopleSheetSubtitle: String? {
         if case .location(let channel) = locationChannelsModel.selectedChannel {
+            let count = peerListModel.visibleGeohashPeerCount
+            if count > 0 {
+                return "#\(channel.geohash.lowercased()) · \(count)"
+            }
             return "#\(channel.geohash.lowercased())"
         }
-        return nil
+        let nearbyCount = peerListModel.reachableMeshPeerCount + bridgeService.bridgedPeerCount
+        if nearbyCount > 0 {
+            return "#mesh · \(nearbyCount)"
+        }
+        return "#mesh"
     }
 }

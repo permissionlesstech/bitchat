@@ -380,7 +380,7 @@ final class BridgeCourierService: ObservableObject {
             return
         }
         guard let publishEvent else {
-            SecureLogger.error("📦🌉 Courier drop publisher is not configured", category: .session)
+            SecureLogger.error("📦🌉 Courier drop publisher is not configured", category: .courier)
             finishPublish(
                 dedupKey: dedupKey,
                 operationID: operationID,
@@ -398,9 +398,9 @@ final class BridgeCourierService: ObservableObject {
                 untrackedCompletion: untrackedCompletion
             ) else { return }
             if succeeded {
-                SecureLogger.debug("📦🌉 Published courier drop for tag \(envelope.recipientTag.hexEncodedString().prefix(8))…", category: .session)
+                SecureLogger.debug("📦🌉 Published courier drop for tag \(envelope.recipientTag.hexEncodedString().prefix(8))…", category: .courier)
             } else {
-                SecureLogger.warning("📦🌉 No relay accepted courier drop", category: .session)
+                SecureLogger.warning("📦🌉 No relay accepted courier drop", category: .courier)
             }
         }
     }
@@ -576,7 +576,7 @@ final class BridgeCourierService: ObservableObject {
         guard event.tags.contains(where: { $0.count >= 2 && $0[0] == "x" && $0[1] == tagHex }) else { return }
 
         if myTagsHex.contains(tagHex) {
-            SecureLogger.info("📦🌉 Courier drop for us arrived via bridge", category: .session)
+            SecureLogger.info("📦🌉 Courier drop for us arrived via bridge", category: .courier)
             if openEnvelope?(envelope) == true {
                 seenDropEventIDs.insert(event.id, now: now())
                 persistDedup()
@@ -584,7 +584,7 @@ final class BridgeCourierService: ObservableObject {
             return
         }
         if let match = watchedPeerTags.first(where: { $0.tagsHex.contains(tagHex) }) {
-            SecureLogger.info("📦🌉 Courier drop fetched for local peer \(match.peerID.id.prefix(8))…", category: .session)
+            SecureLogger.info("📦🌉 Courier drop fetched for local peer \(match.peerID.id.prefix(8))…", category: .courier)
             if deliverToPeer?(envelope, match.peerID) == true {
                 seenDropEventIDs.insert(event.id, now: now())
                 persistDedup()

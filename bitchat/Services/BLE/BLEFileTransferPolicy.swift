@@ -97,9 +97,9 @@ enum BLEIncomingFileValidator {
 /// pixel dimensions or frame counts) and container/UTI spoofing before a file
 /// is persisted, tracked for gossip sync, or rendered.
 enum ImageContainerValidator {
-    static let maxDimensionPixels = 4_096
-    static let maxTotalPixels = 16_777_216 // 4096 x 4096 (~64 MiB RGBA max)
-    static let maxFrameCount = 120
+    static let maxDimensionPixels = ImageUtils.defaultMaxDimensionPixels
+    static let maxTotalPixels = ImageUtils.defaultMaxTotalPixels
+    static let maxFrameCount = ImageUtils.defaultMaxFrameCount
 
     private static let metadataOptions: CFDictionary = [
         kCGImageSourceShouldCache: false
@@ -129,33 +129,12 @@ enum ImageContainerValidator {
         maxTotalPixels: Int = ImageContainerValidator.maxTotalPixels,
         maxFrameCount: Int = ImageContainerValidator.maxFrameCount
     ) -> String? {
-        let frameCount = CGImageSourceGetCount(source)
-        guard frameCount >= 1 else {
-            return "image contains no frames"
-        }
-        guard frameCount <= maxFrameCount else {
-            return "image frame count \(frameCount) exceeds limit \(maxFrameCount)"
-        }
-
-        for index in 0..<frameCount {
-            guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, metadataOptions) as? [CFString: Any],
-                  let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-                  let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue else {
-                return "missing pixel dimensions at frame \(index)"
-            }
-            guard width > 0, height > 0 else {
-                return "non-positive pixel dimensions \(width)x\(height)"
-            }
-            guard width <= maxDimensionPixels, height <= maxDimensionPixels else {
-                return "pixel dimensions \(width)x\(height) exceed max \(maxDimensionPixels)"
-            }
-            let totalPixels = Int64(width) * Int64(height)
-            guard totalPixels <= Int64(maxTotalPixels) else {
-                return "pixel count \(totalPixels) exceeds max \(maxTotalPixels)"
-            }
-        }
-
-        return nil
+        ImageUtils.validateDimensions(
+            of: source,
+            maxDimensionPixels: maxDimensionPixels,
+            maxTotalPixels: maxTotalPixels,
+            maxFrameCount: maxFrameCount
+        )
     }
 
     private static func expectedTypeIdentifier(for mime: MimeType) -> String? {

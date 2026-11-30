@@ -14,19 +14,23 @@ public extension Data {
         var big = value.bigEndian
         Swift.withUnsafeBytes(of: &big) { append(contentsOf: $0) }
     }
-
-    /// Encodes a fixed-width integer in network byte order (big-endian).
-    static func bigEndian<T: FixedWidthInteger>(_ value: T) -> Data {
-        var big = value.bigEndian
-        return Swift.withUnsafeBytes(of: &big) { Data($0) }
-    }
 }
 
 public extension Collection where Element == UInt8 {
     /// Decodes a fixed-width unsigned integer from exact-width big-endian bytes.
     func readBigEndian<T: FixedWidthInteger & UnsignedInteger>(_ _: T.Type = T.self) -> T? {
-        guard count == MemoryLayout<T>.size else { return nil }
-        return reduce(T(0)) { ($0 << 8) | T($1) }
+        let width = MemoryLayout<T>.size
+        guard count == width else { return nil }
+        if let fast = withContiguousStorageIfAvailable({ buf -> T in
+            UnsafeRawBufferPointer(buf).loadUnaligned(as: T.self).bigEndian
+        }) {
+            return fast
+        }
+        var acc: T = 0
+        for byte in self {
+            acc = (acc << 8) | T(byte)
+        }
+        return acc
     }
 }
 
@@ -86,7 +90,23 @@ public struct TLVWriter {
     }
 
     public mutating func append<T: FixedWidthInteger>(_ tag: UInt8, bigEndian value: T) {
-        append(tag, Data.bigEndian(value))
+        data.append(tag)
+        let width = MemoryLayout<T>.size
+        switch lengthWidth {
+        case .oneByte:
+            data.append(UInt8(width))
+        case .twoBytes:
+            data.appendBigEndian(UInt16(width))
+        }
+        data.appendBigEndian(value)
+    }
+
+    /// Appends a TLV entry whose length prefix is 4-byte big-endian (e.g., v2 file content).
+    /// Writes directly into `data` in place without triggering a COW copy.
+    public mutating func appendFourByteLength(_ tag: UInt8, _ value: Data) {
+        data.append(tag)
+        data.appendBigEndian(UInt32(value.count))
+        data.append(value)
     }
 }
 

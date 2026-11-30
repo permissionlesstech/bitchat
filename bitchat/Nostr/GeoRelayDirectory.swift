@@ -106,7 +106,7 @@ private extension GeoRelayDirectoryDependencies {
                     do {
                         try data.write(to: url, options: .atomic)
                     } catch {
-                        SecureLogger.warning("GeoRelayDirectory: background cache write failed: \(error)", category: .session)
+                        SecureLogger.warning("GeoRelayDirectory: background cache write failed: \(error)", category: .nostr)
                     }
                 }
             },
@@ -190,9 +190,11 @@ final class GeoRelayDirectory {
         let host: String
         let lat: Double
         let lon: Double
-        let latRad: Double
-        let cosLat: Double
-        let lonRad: Double
+        // Precomputed 3D unit-sphere coordinates so `closestRelays` ranks by
+        // 3-MAC dot product (zero `sin()`/`cos()` calls in the inner loop).
+        let ux: Double
+        let uy: Double
+        let uz: Double
 
         init(host: String, lat: Double, lon: Double) {
             let rad = Double.pi / 180.0
@@ -200,9 +202,11 @@ final class GeoRelayDirectory {
             self.lat = lat
             self.lon = lon
             let lr = lat * rad
-            self.latRad = lr
-            self.cosLat = cos(lr)
-            self.lonRad = lon * rad
+            let nr = lon * rad
+            let cl = cos(lr)
+            self.ux = cl * cos(nr)
+            self.uy = cl * sin(nr)
+            self.uz = sin(lr)
         }
 
         static func == (lhs: Entry, rhs: Entry) -> Bool {
@@ -348,20 +352,20 @@ final class GeoRelayDirectory {
         let lat1Rad = lat * rad
         let lon1Rad = lon * rad
         let cosLat1 = cos(lat1Rad)
+        let qx = cosLat1 * cos(lon1Rad)
+        let qy = cosLat1 * sin(lon1Rad)
+        let qz = sin(lat1Rad)
         let targetCount = min(count, entries.count)
 
-        // O(N * K) top-K selection using precomputed trig terms on each Entry
-        // avoids allocating an N-element tuple array and O(N log N) full sort.
+        // O(N * K) top-K selection using 3D unit-sphere dot product:
+        // `1 - dot(u1, u2)` is strictly monotonic with great-circle distance
+        // and uses 3 multiplies + 2 adds instead of 2 `sin()` calls per relay.
         // Ties break by host so publishers and subscribers always agree.
         var top: [(host: String, score: Double)] = []
         top.reserveCapacity(targetCount + 1)
 
         for entry in entries {
-            let dLat = (entry.latRad - lat1Rad) * 0.5
-            let dLon = (entry.lonRad - lon1Rad) * 0.5
-            let sinDLat = sin(dLat)
-            let sinDLon = sin(dLon)
-            let score = sinDLat * sinDLat + cosLat1 * entry.cosLat * sinDLon * sinDLon
+            let score = 1.0 - (qx * entry.ux + qy * entry.uy + qz * entry.uz)
 
             if top.count == targetCount {
                 let worst = top[targetCount - 1]
@@ -526,7 +530,7 @@ final class GeoRelayDirectory {
         entries = parsed
         persistCache(csv)
         dependencies.userDefaults.set(dependencies.now(), forKey: lastFetchKey)
-        SecureLogger.info("GeoRelayDirectory: refreshed \(parsed.count) relays from remote", category: .session)
+        SecureLogger.info("GeoRelayDirectory: refreshed \(parsed.count) relays from remote", category: .nostr)
         isFetching = false
         retryAttempt = 0
         cancelRetry()
@@ -538,11 +542,11 @@ final class GeoRelayDirectory {
     private func handleFetchFailure(_ reason: FetchFailure) {
         switch reason {
         case .torNotReady:
-            SecureLogger.warning("GeoRelayDirectory: Tor not ready; scheduling retry", category: .session)
+            SecureLogger.warning("GeoRelayDirectory: Tor not ready; scheduling retry", category: .nostr)
         case .invalidData:
-            SecureLogger.warning("GeoRelayDirectory: remote fetch returned invalid data; scheduling retry", category: .session)
+            SecureLogger.warning("GeoRelayDirectory: remote fetch returned invalid data; scheduling retry", category: .nostr)
         case .network(let errorDescription):
-            SecureLogger.warning("GeoRelayDirectory: remote fetch failed with error: \(errorDescription)", category: .session)
+            SecureLogger.warning("GeoRelayDirectory: remote fetch failed with error: \(errorDescription)", category: .nostr)
         }
         isFetching = false
         scheduleRetry()
@@ -579,7 +583,7 @@ final class GeoRelayDirectory {
         do {
             try dependencies.writeData(data, url)
         } catch {
-            SecureLogger.warning("GeoRelayDirectory: failed to write cache: \(error)", category: .session)
+            SecureLogger.warning("GeoRelayDirectory: failed to write cache: \(error)", category: .nostr)
         }
     }
 
@@ -621,7 +625,7 @@ final class GeoRelayDirectory {
             return entries
         }
 
-        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .session)
+        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .nostr)
         return []
     }
 
@@ -650,7 +654,7 @@ final class GeoRelayDirectory {
             return entries
         }
 
-        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .session)
+        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .nostr)
         return []
     }
 

@@ -52,6 +52,19 @@ struct PrekeyBundleTests {
         #expect(decoded == bundle)
     }
 
+    @Test func decodeRejectsATrailingByte() throws {
+        let bundle = PrekeyBundle(
+            noiseStaticPublicKey: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation,
+            prekeys: makePrekeys(2),
+            generatedAt: 42,
+            signature: Data(repeating: 0x01, count: PrekeyBundle.signatureLength)
+        )
+        let encoded = try #require(bundle.encode())
+        #expect(PrekeyBundle.decode(encoded) == bundle)
+        // A lone byte after the last TLV is shorter than a TLV header.
+        #expect(PrekeyBundle.decode(encoded + Data([0x7F])) == nil)
+    }
+
     @Test func encodeRejectsInvalidShapes() {
         let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
         let signature = Data(repeating: 0, count: PrekeyBundle.signatureLength)
