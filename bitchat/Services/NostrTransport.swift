@@ -344,6 +344,11 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
     var myPeerID: PeerID { senderPeerID }
 
+    // Nostr has no radio to start, stop, or cut on panic.
+    func startServices() {}
+    func stopServices() {}
+    func emergencyDisconnectAll() {}
+
     func isPeerReachable(_ peerID: PeerID) -> Bool {
         // Callers address peers by either the short 16-hex ID or the full
         // 64-hex noise key (offline favorites), so compare in short form.
@@ -384,8 +389,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
         canDeliverPromptly(to: peerID)
     }
 
-    // Mesh-only lifecycle, discovery, Noise, and broadcast Transport hooks use
-    // the inert defaults defined in `extension Transport`.
+    // Mesh-only discovery, Noise, and broadcast Transport hooks use the inert
+    // defaults defined in `extension Transport`.
 
     func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String) {
         let generation = dependencies.ackPacer.currentGeneration()

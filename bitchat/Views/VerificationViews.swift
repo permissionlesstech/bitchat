@@ -140,7 +140,11 @@ struct QRScanView: View {
                         .padding(16)
                 }
             }
-            .frame(height: 260)
+            // Centered square rather than a full-width strip on wide sheets
+            // (iPhone Duo inner display); idealWidth prevents macOS sheet collapse.
+            .aspectRatio(1, contentMode: .fit)
+            .frame(idealWidth: 280, maxWidth: 320, maxHeight: 320)
+            .frame(maxWidth: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 8))
 
             #if os(macOS)
@@ -200,17 +204,28 @@ struct CameraScannerView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
-        context.coordinator.setup(
+        let coordinator = context.coordinator
+        view.onMoveToWindow = { [weak coordinator] in
+            coordinator?.refreshPreviewRotation()
+        }
+        coordinator.setup(
             previewLayer: view.videoPreviewLayer,
             onCode: onCode,
             onUnavailable: onUnavailable
         )
-        context.coordinator.setActive(isActive)
+        coordinator.setActive(isActive)
         return view
     }
 
     func updateUIView(_ uiView: PreviewView, context: Context) {
         context.coordinator.setActive(isActive)
+        context.coordinator.refreshPreviewRotation()
+    }
+
+    static func dismantleUIView(_ uiView: PreviewView, coordinator: CameraScannerCoordinator) {
+        uiView.onMoveToWindow = nil
+        coordinator.stopRotationUpdates()
+        coordinator.setActive(false)
     }
 
     func makeCoordinator() -> CameraScannerCoordinator { CameraScannerCoordinator() }
@@ -223,11 +238,19 @@ struct CameraScannerView: UIViewRepresentable {
             }
             return previewLayer
         }
+        var onMoveToWindow: (() -> Void)?
         override init(frame: CGRect) {
             super.init(frame: frame)
             videoPreviewLayer.videoGravity = .resizeAspectFill
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                onMoveToWindow?()
+            }
+        }
     }
 }
 #elseif os(macOS)
@@ -284,6 +307,10 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
     private var desiredActive = false
     private var didConfigureSession = false
     private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    #if os(iOS)
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservation: NSKeyValueObservation?
+    #endif
 
     func setup(
         previewLayer: AVCaptureVideoPreviewLayer,
@@ -350,9 +377,46 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
         }
         session.commitConfiguration()
         previewLayer?.session = session
+        #if os(iOS)
+        setupRotationCoordinator(for: device)
+        #endif
         didConfigureSession = true
         return true
     }
+
+    #if os(iOS)
+    private func setupRotationCoordinator(for device: AVCaptureDevice) {
+        guard let previewLayer else { return }
+        stopRotationUpdates()
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+        rotationCoordinator = coordinator
+        applyPreviewRotation(coordinator.videoRotationAngleForHorizonLevelPreview)
+        rotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview,
+            options: [.new]
+        ) { [weak self] _, change in
+            guard let angle = change.newValue else { return }
+            self?.applyPreviewRotation(angle)
+        }
+    }
+
+    func refreshPreviewRotation() {
+        guard let coordinator = rotationCoordinator else { return }
+        applyPreviewRotation(coordinator.videoRotationAngleForHorizonLevelPreview)
+    }
+
+    func stopRotationUpdates() {
+        rotationObservation?.invalidate()
+        rotationObservation = nil
+        rotationCoordinator = nil
+    }
+
+    private func applyPreviewRotation(_ angle: CGFloat) {
+        guard let connection = previewLayer?.connection,
+              connection.isVideoRotationAngleSupported(angle) else { return }
+        connection.videoRotationAngle = angle
+    }
+    #endif
 
     private func reportUnavailable() {
         DispatchQueue.main.async {
@@ -393,6 +457,7 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
 // Combined sheet: shows my QR by default with a button to scan instead
 struct VerificationSheetView: View {
     @Environment(VerificationModel.self) private var verificationModel
+    @Environment(\.contentFlexLayout) private var flexLayout
     @Binding var isPresented: Bool
     @State private var showingScanner = false
     @ThemedPalette private var palette
@@ -401,95 +466,140 @@ struct VerificationSheetView: View {
     private var boxColor: Color { palette.secondary.opacity(0.1) }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ThemedSheetHeader(
-                title: String(localized: "verification.sheet.title", defaultValue: "Verify Identity", comment: "Title for the verification QR sheet"),
-                onClose: {
-                    showingScanner = false
-                    isPresented = false
-                }
-            )
-
-            // Content area
-            Group {
-                if showingScanner {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(String(localized: "verification.scan.prompt_friend"))
-                            .bitchatFont(size: 16, weight: .bold)
-                            .frame(maxWidth: .infinity)
-                            .multilineTextAlignment(.center)
-                            .foregroundColor(accentColor)
-                        QRScanView(isActive: showingScanner, onSuccess: {
-                            showingScanner = false
-                        })
-                            .environment(verificationModel)
-                            .frame(minHeight: 280)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+        Group {
+            if let flex = flexLayout {
+                // Flex / Tabletop posture: QR or camera faces outward on the
+                // upper half above the crease; verification controls sit flat
+                // on the lower half.
+                VStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        sheetHeader
+                        ScrollView {
+                            qrOrScannerContent
+                                .padding(16)
+                                .frame(maxWidth: .infinity)
+                        }
                     }
-                    .padding()
+                    .frame(height: flex.topHeight)
+
+                    ContentRowGap(height: flex.gapHeight)
+
+                    VStack {
+                        Spacer(minLength: 8)
+                        verificationControls
+                        Spacer(minLength: 8)
+                    }
                     .frame(maxWidth: .infinity)
-                    .background(boxColor)
-                    .cornerRadius(8)
-                } else {
-                    MyQRView(qrString: verificationModel.myQRString())
+                    .frame(height: flex.bottomHeight)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    sheetHeader
+
+                    ScrollView {
+                        VStack(spacing: 16) {
+                            qrOrScannerContent
+                            verificationControls
+                        }
+                        .padding(16)
+                        .frame(maxWidth: 460)
+                        .frame(maxWidth: .infinity)
+                    }
                 }
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-
-            // Centered controls moved up
-            VStack(spacing: 10) {
-                if showingScanner {
-                    Button(action: { showingScanner = false }) {
-                        Label(
-                            String(
-                                localized: "verification.action.show_my_qr",
-                                defaultValue: "Show my QR",
-                                comment: "Button label to display the user's own verification QR code"
-                            ),
-                            systemImage: "qrcode"
-                        )
-                            .bitchatFont(size: 13)
-                    }
-                    .buttonStyle(.bordered)
-                } else {
-                    Button(action: { showingScanner = true }) {
-                        Label(
-                            String(
-                                localized: "verification.action.scan_qr",
-                                defaultValue: "Scan someone else's QR",
-                                comment: "Button label to open the QR scanner to verify another person"
-                            ),
-                            systemImage: "camera.viewfinder"
-                        )
-                            .bitchatFont(size: 13, weight: .medium)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.gray)
-                }
-
-                // Optional: Remove verification for selected peer (if verified)
-                if let peerID = verificationModel.selectedPeerID,
-                   verificationModel.isVerified(peerID: peerID) {
-                    Button(action: { verificationModel.unverifyFingerprint(for: peerID) }) {
-                        Label(
-                            String(
-                                localized: "fingerprint.action.remove_verification",
-                                defaultValue: "Remove verification",
-                                comment: "Button to remove verification"
-                            ),
-                            systemImage: "minus.circle"
-                        )
-                            .bitchatFont(size: 12)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.gray)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
         }
+        #if os(macOS)
+        .frame(minWidth: 400, minHeight: 500)
+        #endif
         .themedSheetBackground()
         .onDisappear { showingScanner = false }
+    }
+
+    private var sheetHeader: some View {
+        ThemedSheetHeader(
+            title: String(localized: "verification.sheet.title", defaultValue: "Verify Identity", comment: "Title for the verification QR sheet"),
+            onClose: {
+                showingScanner = false
+                isPresented = false
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var qrOrScannerContent: some View {
+        if showingScanner {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(String(localized: "verification.scan.prompt_friend"))
+                    .bitchatFont(size: 16, weight: .bold)
+                    .frame(maxWidth: .infinity)
+                    .multilineTextAlignment(.center)
+                    .foregroundColor(accentColor)
+                QRScanView(isActive: showingScanner, onSuccess: {
+                    showingScanner = false
+                })
+                    .environment(verificationModel)
+                    .frame(minHeight: 280)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .padding()
+            .frame(maxWidth: .infinity)
+            .background(boxColor)
+            .cornerRadius(8)
+        } else {
+            MyQRView(qrString: verificationModel.myQRString())
+        }
+    }
+
+    private var verificationControls: some View {
+        VStack(spacing: 10) {
+            if showingScanner {
+                Button(action: { showingScanner = false }) {
+                    Label(
+                        String(
+                            localized: "verification.action.show_my_qr",
+                            defaultValue: "Show my QR",
+                            comment: "Button label to display the user's own verification QR code"
+                        ),
+                        systemImage: "qrcode"
+                    )
+                        .bitchatFont(size: 13)
+                }
+                .buttonStyle(.bordered)
+            } else {
+                Button(action: { showingScanner = true }) {
+                    Label(
+                        String(
+                            localized: "verification.action.scan_qr",
+                            defaultValue: "Scan someone else's QR",
+                            comment: "Button label to open the QR scanner to verify another person"
+                        ),
+                        systemImage: "camera.viewfinder"
+                    )
+                        .bitchatFont(size: 13, weight: .medium)
+                }
+                .buttonStyle(.bordered)
+                .tint(.gray)
+            }
+
+            // Optional: Remove verification for selected peer (if verified)
+            if let peerID = verificationModel.selectedPeerID,
+               verificationModel.isVerified(peerID: peerID) {
+                Button(action: { verificationModel.unverifyFingerprint(for: peerID) }) {
+                    Label(
+                        String(
+                            localized: "fingerprint.action.remove_verification",
+                            defaultValue: "Remove verification",
+                            comment: "Button to remove verification"
+                        ),
+                        systemImage: "minus.circle"
+                    )
+                        .bitchatFont(size: 12)
+                }
+                .buttonStyle(.bordered)
+                .tint(.gray)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 10)
     }
 }

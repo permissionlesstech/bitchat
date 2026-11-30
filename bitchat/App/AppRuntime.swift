@@ -797,13 +797,23 @@ private extension AppRuntime {
             return false
         }()
 
+        #if os(iOS)
+        let splitLayoutShowsLocation = appChromeModel.splitLayoutShowsLocation
+        #else
+        let splitLayoutShowsLocation: Bool? = nil
+        #endif
+
         switch Self.resolveScreenshotResponse(
             isAppInfoPresented: appChromeModel.isAppInfoPresented,
             hasPrivateChatOpen: chatViewModel.selectedPrivateChatPeer != nil,
-            isLocationChannelActive: isLocationChannelActive
+            isLocationChannelActive: isLocationChannelActive,
+            splitLayoutShowsLocation: splitLayoutShowsLocation
         ) {
         case .warnLocally:
             appChromeModel.triggerScreenshotPrivacyWarning()
+        case .warnLocallyAndForwardToChat:
+            appChromeModel.triggerScreenshotPrivacyWarning()
+            chatViewModel.handleScreenshotCaptured()
         case .ignore:
             break
         case .forwardToChat:
@@ -828,6 +838,9 @@ extension AppRuntime {
     enum ScreenshotCaptureResponse: Equatable {
         /// Show the local location-privacy alert; nothing is sent anywhere.
         case warnLocally
+        /// Both a location surface and an open DM are visible side by side:
+        /// warn locally about the location and notify the DM peer.
+        case warnLocallyAndForwardToChat
         /// Do nothing. App Info holds no conversation or location content.
         case ignore
         /// Hand to the chat layer: a DM notice goes to the peer when a
@@ -844,9 +857,16 @@ extension AppRuntime {
     nonisolated static func resolveScreenshotResponse(
         isAppInfoPresented: Bool,
         hasPrivateChatOpen: Bool,
-        isLocationChannelActive: Bool
+        isLocationChannelActive: Bool,
+        splitLayoutShowsLocation: Bool? = nil
     ) -> ScreenshotCaptureResponse {
         if isAppInfoPresented { return .ignore }
+        if let splitLayoutShowsLocation {
+            if splitLayoutShowsLocation {
+                return hasPrivateChatOpen ? .warnLocallyAndForwardToChat : .warnLocally
+            }
+            return .forwardToChat
+        }
         // A geohash timeline screenshot still reveals a place — warn the
         // person taking it, locally.
         if !hasPrivateChatOpen, isLocationChannelActive { return .warnLocally }

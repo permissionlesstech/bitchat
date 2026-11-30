@@ -113,10 +113,6 @@ Public broadcast messages are cached (1000 packets) and reconciled between peers
 
 BitChat private envelopes rest on Nostr relays; clients re-subscribe with a 24-hour lookback on reconnect, covering the both-devices-offline case for mutual favorites whenever either side touches the internet.
 
-### 6.5 Delivery Metrics
-
-Bare local counters (deposits, handovers, sprays, opens, outbox flushes and drops — no identities, message IDs, or timestamps) let delivery behavior be measured on-device. They never leave the device and are cleared by the panic wipe.
-
 ## 7. Application Layer
 
 * **Public chat** — signed broadcast messages within the mesh, backed by the gossip-synced history above.
@@ -124,7 +120,7 @@ Bare local counters (deposits, handovers, sprays, opens, outbox flushes and drop
 * **Location channels** — geohash-scoped public rooms carried over Nostr relays for regional chat beyond radio range.
 * **Favorites** — the mutual-trust relationship that unlocks Nostr delivery and the larger courier quota.
 * **Media** — files and images fragment over the mesh (1 MiB cap, automatic validation before anything touches disk); couriers carry text only.
-* **Panic wipe** — clears identity keys, favorites, carried courier mail, the sealed outbox, archived public history, and metrics.
+* **Panic wipe** — clears identity keys, favorites, carried courier mail, the sealed outbox, and archived public history.
 
 ## 8. Security Considerations
 

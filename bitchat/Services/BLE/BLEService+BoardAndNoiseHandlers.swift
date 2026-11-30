@@ -53,11 +53,6 @@ extension BLEService {
 
     // Handle REQUEST_SYNC: decode payload and respond with missing packets via sync manager
     func handleRequestSync(_ packet: BitchatPacket, from peerID: PeerID) {
-        if let recipientID = packet.recipientID,
-           !BLEPacketFreshnessPolicy.isBroadcastRecipient(recipientID),
-           recipientID != myPeerIDData {
-            return
-        }
         // REQUEST_SYNC is link-local by design (always sent with ttl 0): a
         // nonzero TTL means a crafted or relayed request, and answering one
         // would let a single small packet fan a full store replay out of

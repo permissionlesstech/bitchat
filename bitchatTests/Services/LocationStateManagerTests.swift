@@ -184,6 +184,74 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertTrue(channelsBack)
     }
 
+    func test_selectPlaceChannel_preservesTeleportedBookmarkAfterPermissionRevocation() async {
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let manager = LocationStateManager(
+            storage: makeStorage(),
+            locationManager: locationManager,
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let model = LocationChannelsModel(manager: manager)
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        let honolulu = CLLocation(latitude: 21.2850, longitude: -157.8357)
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [honolulu])
+        let fixLoaded = await waitUntil { !model.availableChannels.isEmpty }
+        XCTAssertTrue(fixLoaded)
+
+        let remoteChannel = GeohashChannel(level: .city, geohash: "u4pru")
+        model.selectPlaceChannel(remoteChannel)
+        let teleportedWhileAuthorized = await waitUntil {
+            manager.selectedChannel == .location(remoteChannel) &&
+            manager.teleported &&
+            model.teleported
+        }
+        XCTAssertTrue(teleportedWhileAuthorized)
+
+        // Revoke location access: availableChannels clears to [].
+        locationManager.authorizationStatus = .denied
+        manager.locationManager(CLLocationManager(), didChangeAuthorization: .denied)
+        let revoked = await waitUntil {
+            manager.permissionState == .denied && model.availableChannels.isEmpty
+        }
+        XCTAssertTrue(revoked)
+
+        // Leave to mesh, then re-open the saved remote bookmark while unauthorized.
+        model.select(.mesh)
+        let onMesh = await waitUntil { manager.selectedChannel == .mesh && !manager.teleported }
+        XCTAssertTrue(onMesh)
+
+        model.selectPlaceChannel(remoteChannel)
+        let stillTeleported = await waitUntil {
+            manager.selectedChannel == .location(remoteChannel) &&
+            manager.teleported &&
+            model.teleported
+        }
+        XCTAssertTrue(stillTeleported)
+
+        // Re-authorizing with a fix that matches the channel clears teleported.
+        locationManager.authorizationStatus = .authorizedAlways
+        manager.locationManager(CLLocationManager(), didChangeAuthorization: .authorizedAlways)
+        let reauthorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(reauthorized)
+
+        let localCoord = Geohash.decodeCenter("u4pru")
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: localCoord.lat, longitude: localCoord.lon)]
+        )
+        let localFixLoaded = await waitUntil {
+            model.availableChannels.contains { $0.geohash == "u4pru" }
+        }
+        XCTAssertTrue(localFixLoaded)
+
+        model.selectPlaceChannel(remoteChannel)
+        let clearedWhenLocal = await waitUntil { !manager.teleported && !model.teleported }
+        XCTAssertTrue(clearedWhenLocal)
+    }
+
     func test_didUpdateLocations_computesChannelsAndReverseGeocodesFriendlyNames() async {
         let geocoder = MockLocationGeocoder()
         geocoder.enqueue(
