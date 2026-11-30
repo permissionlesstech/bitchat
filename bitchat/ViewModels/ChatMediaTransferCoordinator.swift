@@ -777,6 +777,10 @@ final class ChatMediaTransferCoordinator {
         directions: [String],
         searchAllCategories: Bool
     ) {
+        if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content) {
+            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+            return
+        }
         let categories: [MimeType.Category] = [.audio, .image, .file]
         guard let category = categories.first(where: { message.content.hasPrefix($0.messagePrefix) }),
               let rawFilename = String(message.content.dropFirst(category.messagePrefix.count)).trimmedOrNilIfEmpty,

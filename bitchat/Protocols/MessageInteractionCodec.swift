@@ -294,6 +294,37 @@ enum MessageInteractionCodec {
         return message.id
     }
 
+    /// Lowercased short-ID lookup keys that can resolve reactions targeting
+    /// `message`, including deterministic `MeshMessageIdentity` aliases for
+    /// public mesh messages and archived echoes.
+    static func targetShortIDKeys(for message: BitchatMessage) -> [String] {
+        var keys: [String] = [shortID(for: message.id).lowercased()]
+        if !message.isPrivate, let senderPeerID = message.senderPeerID {
+            let tsMs = MeshMessageIdentity.millisecondTimestamp(message.timestamp)
+            let shortMeshID = MeshMessageIdentity.stableID(
+                senderIDHex: senderPeerID.toShort().id,
+                timestampMs: tsMs,
+                content: message.content
+            )
+            let shortKey = shortID(for: shortMeshID).lowercased()
+            if !keys.contains(shortKey) {
+                keys.append(shortKey)
+            }
+            if senderPeerID.id != senderPeerID.toShort().id {
+                let fullMeshID = MeshMessageIdentity.stableID(
+                    senderIDHex: senderPeerID.id,
+                    timestampMs: tsMs,
+                    content: message.content
+                )
+                let fullKey = shortID(for: fullMeshID).lowercased()
+                if !keys.contains(fullKey) {
+                    keys.append(fullKey)
+                }
+            }
+        }
+        return keys
+    }
+
     /// Encodes a compact reaction packet payload (`[react:<id8>:<emoji>]`).
     static func encodeReaction(emoji: String, toMessageID messageID: String) -> String {
         let cleanEmoji = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -398,26 +429,8 @@ enum MessageInteractionCodec {
         var targetIDByShortID: [String: String] = [:]
         for message in messages where message.sender != "system" {
             if parseReaction(from: message.content) == nil {
-                targetIDByShortID[shortID(for: message.id).lowercased()] = message.id
-                // Also index public mesh messages by their deterministic
-                // MeshMessageIdentity so reactions match even across archived
-                // echoes or peers whose local echo used a legacy UUID.
-                if !message.isPrivate, let senderPeerID = message.senderPeerID {
-                    let tsMs = MeshMessageIdentity.millisecondTimestamp(message.timestamp)
-                    let shortMeshID = MeshMessageIdentity.stableID(
-                        senderIDHex: senderPeerID.toShort().id,
-                        timestampMs: tsMs,
-                        content: message.content
-                    )
-                    targetIDByShortID[shortID(for: shortMeshID).lowercased()] = message.id
-                    if senderPeerID.id != senderPeerID.toShort().id {
-                        let fullMeshID = MeshMessageIdentity.stableID(
-                            senderIDHex: senderPeerID.id,
-                            timestampMs: tsMs,
-                            content: message.content
-                        )
-                        targetIDByShortID[shortID(for: fullMeshID).lowercased()] = message.id
-                    }
+                for key in targetShortIDKeys(for: message) {
+                    targetIDByShortID[key] = message.id
                 }
             }
         }

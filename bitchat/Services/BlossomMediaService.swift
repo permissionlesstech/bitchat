@@ -423,6 +423,15 @@ final class BlossomMediaService {
         try? FileManager.default.removeItem(at: dir)
     }
 
+    /// Removes the decrypted local cache file for a single encrypted remote
+    /// media attachment and purges decoded image/waveform caches.
+    static func removeCachedDecryptedFile(for descriptor: EncryptedRemoteMediaDescriptor) {
+        guard let url = cachedDecryptedFileURL(for: descriptor) else { return }
+        ImageDownsampler.purge(url: url)
+        WaveformCache.shared.purge(url: url)
+        try? FileManager.default.removeItem(at: url)
+    }
+
     /// Encrypts `plaintext` locally with AES-256-GCM and uploads ONLY the opaque
     /// ciphertext blob to the configured Blossom server.
     func uploadEncryptedBlob(

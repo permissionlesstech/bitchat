@@ -441,25 +441,38 @@ final class ChatLiveVoiceCoordinator {
         updatePublicTalkerIndicator()
     }
 
-    /// Called for every inbound private message: when it is the finalized
-    /// voice note of a burst we assembled (matched by burst ID in the file
+    /// Called for every inbound private or group message: when it is the
+    /// finalized voice note of a burst we assembled (matched by burst ID in
+    /// the local audio file name or encrypted remote-media descriptor file
     /// name), swap it into the existing live bubble and report `true` so the
-    /// caller skips normal handling — no duplicate row, no second
-    /// notification.
-    func absorbFinalizedVoiceNote(_ message: BitchatMessage) -> Bool {
+    /// caller skips normal handling — no duplicate row, no second notification.
+    func absorbFinalizedVoiceNote(_ message: BitchatMessage, groupPeerID: PeerID? = nil) -> Bool {
+        let burstID: Data?
         let prefix = MimeType.Category.audio.messagePrefix
-        guard message.content.hasPrefix(prefix),
-              let burstID = Self.burstID(fromVoiceFileName: String(message.content.dropFirst(prefix.count)))
-        else { return false }
+        if message.content.hasPrefix(prefix) {
+            burstID = Self.burstID(fromVoiceFileName: String(message.content.dropFirst(prefix.count)))
+        } else if let remoteMedia = EncryptedRemoteMedia.parseMarker(from: message.content),
+                  remoteMedia.isAudio {
+            burstID = Self.burstID(fromVoiceFileName: remoteMedia.n)
+        } else {
+            burstID = nil
+        }
+        guard let burstID else { return false }
 
         // Bind the note to the burst's authenticated sender and scope: an
         // attacker's burst reusing the same ID lives under its own key and
         // never matches the real sender's note (registry is capped at
         // `finishedBurstsCap`, so the linear scan is cheap).
         func matches(_ key: AssemblyKey) -> Bool {
-            key.burstID == burstID
+            let scopeMatches: Bool
+            if let groupPeerID {
+                scopeMatches = key.scope == .group(groupPeerID)
+            } else {
+                scopeMatches = message.isPrivate == (key.scope == .directMessage)
+            }
+            return key.burstID == burstID
                 && (message.senderPeerID == nil || key.peerID == message.senderPeerID)
-                && message.isPrivate == (key.scope == .directMessage)
+                && scopeMatches
         }
 
         // The note usually lands after END, but a lost END or a fast transfer
@@ -472,12 +485,20 @@ final class ChatLiveVoiceCoordinator {
         guard let entry = finishedBursts.first(where: { matches($0.key) }) else { return false }
         let finished = entry.value
 
-        // A DM live bubble starts before the finalized file exists and
+        // A DM or group live bubble starts before the finalized file exists and
         // therefore has a receiver-local random ID. Adopt the finalized
-        // message's deterministic ID so delivery/read ACKs address the same
-        // row as the sender's media placeholder. Public notes retain their
-        // live-bubble ID because public transfers have no private receipts.
-        let replacementID = finished.scope == .directMessage
+        // message's deterministic ID so delivery/read ACKs and group reactions
+        // address the same row as the sender's finalized message. Public notes
+        // retain their live-bubble ID because public transfers have no private
+        // receipts.
+        let isPrivateScope: Bool
+        switch finished.scope {
+        case .directMessage, .group:
+            isPrivateScope = true
+        case .publicMesh:
+            isPrivateScope = false
+        }
+        let replacementID = isPrivateScope
             ? message.id
             : finished.messageID
         let replacement = BitchatMessage(
@@ -487,8 +508,8 @@ final class ChatLiveVoiceCoordinator {
             timestamp: finished.messageTimestamp,
             isRelay: false,
             originalSender: nil,
-            isPrivate: finished.scope == .directMessage,
-            recipientNickname: finished.scope == .directMessage ? context.nickname : nil,
+            isPrivate: isPrivateScope,
+            recipientNickname: message.recipientNickname ?? (finished.scope == .directMessage ? context.nickname : nil),
             senderPeerID: finished.peerID,
             mentions: nil,
             deliveryStatus: message.deliveryStatus
@@ -528,6 +549,9 @@ final class ChatLiveVoiceCoordinator {
             context.upsertPublicMeshMessage(replacement)
         case .group(let groupPeerID):
             context.upsertPrivateMessage(replacement, in: groupPeerID)
+            if replacementID != finished.messageID {
+                context.removePrivateMessage(withID: finished.messageID)
+            }
         }
 
         // The complete .m4a replaces the partial live capture.

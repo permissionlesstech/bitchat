@@ -219,6 +219,72 @@ struct ProductPolishTests {
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_0102030405060708.m4a") != nil)
     }
 
+    @Test @MainActor func reactionSummaryCacheResolvesArchivedEchoReactionsIncrementally() {
+        let senderPeer = PeerID(str: "0102030405060708")
+        let ts = Date(timeIntervalSince1970: 1_730_000_200.500)
+        let archivedEcho = BitchatMessage(
+            id: "echo-local-9999",
+            sender: "alice",
+            content: "archived mesh note",
+            timestamp: ts,
+            isRelay: false,
+            senderPeerID: senderPeer
+        )
+
+        let cache = MessageReactionSummaryCache()
+        // Initial rebuild with just the archived echo
+        let initial = cache.summary(
+            contextKey: "mesh",
+            messages: [archivedEcho],
+            isCurrentUser: { _ in false }
+        )
+        #expect(initial.reactionsByMessageID[archivedEcho.id] == nil)
+
+        // Incremental tail append of a reaction using derived reactionTargetID
+        let targetID = MessageInteractionCodec.reactionTargetID(for: archivedEcho)
+        let reactionMsg = BitchatMessage(
+            id: UUID().uuidString,
+            sender: "bob",
+            content: MessageInteractionCodec.encodeReaction(emoji: "🔥", toMessageID: targetID),
+            timestamp: ts.addingTimeInterval(3),
+            isRelay: false,
+            senderPeerID: PeerID(str: "1122334455667788")
+        )
+        let updated = cache.summary(
+            contextKey: "mesh",
+            messages: [archivedEcho, reactionMsg],
+            isCurrentUser: { _ in false }
+        )
+        #expect(updated.consumedControlMessageIDs.contains(reactionMsg.id))
+        #expect(updated.reactionsByMessageID[archivedEcho.id]?.first?.emoji == "🔥")
+    }
+
+    @Test @MainActor func removeCachedDecryptedFileDeletesPlaintextFromDisk() throws {
+        let plaintext = Data("decrypted-dm-photo-bytes-clear-test".utf8)
+        let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+        let descriptor = EncryptedRemoteMediaDescriptor(
+            v: EncryptedRemoteMediaDescriptor.currentVersion,
+            u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
+            k: Base64URLCoding.encode(sealed.keyData),
+            h: sealed.cipherSha256Hex,
+            p: sealed.plainSha256Hex,
+            m: "image/jpeg",
+            n: "clear-test.jpg",
+            s: plaintext.count
+        )
+        defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
+
+        let cachedURL = try #require(
+            BlossomMediaService.precacheDecryptedFile(plaintext: plaintext, descriptor: descriptor)
+        )
+        #expect(FileManager.default.fileExists(atPath: cachedURL.path))
+        #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) != nil)
+
+        BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+        #expect(!FileManager.default.fileExists(atPath: cachedURL.path))
+        #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
+    }
+
     // MARK: - Universal Links
 
     @Test func friendInviteSharesUniversalHTTPSLinkAndParsesWWWHost() throws {
