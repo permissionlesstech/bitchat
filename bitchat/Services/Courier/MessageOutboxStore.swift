@@ -214,12 +214,12 @@ final class MessageOutboxStore {
         case .missing:
             durable = nil
         case .corrupt(let error):
-            SecureLogger.error("Failed to decode encrypted outbox: \(error)", category: .session)
+            SecureLogger.error("Failed to decode encrypted outbox: \(error)", category: .courier)
             durable = nil
         case .deferred(let error):
             diskState = .deferred
             if !wasDeferred {
-                SecureLogger.warning("Outbox unavailable; deferring load until protected data is available: \(String(describing: error))", category: .session)
+                SecureLogger.warning("Outbox unavailable; deferring load until protected data is available: \(String(describing: error))", category: .courier)
             }
             return pendingSnapshot ?? [:]
         }
@@ -392,7 +392,7 @@ final class MessageOutboxStore {
         case .missing:
             durable = nil
         case .corrupt(let error):
-            SecureLogger.error("\(corruptLogContext): \(error)", category: .session)
+            SecureLogger.error("\(corruptLogContext): \(error)", category: .courier)
             durable = nil
         case .deferred:
             if let deferFallbackSnapshot {
@@ -523,7 +523,7 @@ final class MessageOutboxStore {
             service: Self.keychainService
         ), stored == data else {
             keychain.delete(key: Self.keychainKey, service: Self.keychainService)
-            SecureLogger.error("Outbox encryption key was not retained by Keychain", category: .session)
+            SecureLogger.error("Outbox encryption key was not retained by Keychain", category: .courier)
             return nil
         }
         cachedEncryptionKey = key
@@ -601,10 +601,10 @@ final class MessageOutboxStore {
         guard let fileURL else { return .missing }
         do {
             try FileManager.default.removeItem(at: fileURL)
-            SecureLogger.warning("Removed unrecoverable encrypted outbox because its \(reason)", category: .session)
+            SecureLogger.warning("Removed unrecoverable encrypted outbox because its \(reason)", category: .courier)
             return .missing
         } catch {
-            SecureLogger.error("Could not remove unrecoverable encrypted outbox: \(error)", category: .session)
+            SecureLogger.error("Could not remove unrecoverable encrypted outbox: \(error)", category: .courier)
             return .deferred(error)
         }
     }
@@ -621,7 +621,7 @@ final class MessageOutboxStore {
                 return true
             }
             guard let key = encryptionKey(createIfMissing: true) else {
-                SecureLogger.error("Outbox not persisted: no encryption key available", category: .session)
+                SecureLogger.error("Outbox not persisted: no encryption key available", category: .courier)
                 return false
             }
             let keyed = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.key.id, $0.value) })
@@ -630,7 +630,7 @@ final class MessageOutboxStore {
             try fileStore.writeRaw(sealed, write: writeData)
             return true
         } catch {
-            SecureLogger.error("Failed to persist outbox: \(error)", category: .session)
+            SecureLogger.error("Failed to persist outbox: \(error)", category: .courier)
             return false
         }
     }

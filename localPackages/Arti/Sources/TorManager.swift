@@ -106,7 +106,7 @@ public final class TorManager: ObservableObject {
         guard allowAutoStart else { return }
         guard isAppForeground else { return }
         if shutdownsInFlight > 0 {
-            SecureLogger.debug("TorManager: startIfNeeded() deferred - shutdown in flight", category: .session)
+            SecureLogger.debug("TorManager: startIfNeeded() deferred - shutdown in flight", category: .tor)
             startPendingAfterShutdown = true
             return
         }
@@ -115,7 +115,7 @@ public final class TorManager: ObservableObject {
         isStarting = true
         bootstrapDidStall = false
         startedAt = Date()  // Track startup time for grace period
-        SecureLogger.debug("TorManager: startIfNeeded() - startedAt set", category: .session)
+        SecureLogger.debug("TorManager: startIfNeeded() - startedAt set", category: .tor)
         NotificationCenter.default.post(name: .TorWillStart, object: nil)
         bootstrapGeneration += 1
         let generation = bootstrapGeneration
@@ -243,16 +243,16 @@ public final class TorManager: ObservableObject {
             case .superseded:
                 return
             case .failed(let result):
-                SecureLogger.error("TorManager: arti_start failed rc=\(result)", category: .session)
+                SecureLogger.error("TorManager: arti_start failed rc=\(result)", category: .tor)
                 await MainActor.run {
                     guard generation == self.bootstrapGeneration else { return }
                     self.isStarting = false
                 }
                 return
             case .alreadyRunning:
-                SecureLogger.info("TorManager: Arti already running", category: .session)
+                SecureLogger.info("TorManager: Arti already running", category: .tor)
             case .started:
-                SecureLogger.info("TorManager: arti_start OK (SOCKS \(host):\(port))", category: .session)
+                SecureLogger.info("TorManager: arti_start OK (SOCKS \(host):\(port))", category: .tor)
             }
 
             let stillCurrent: Bool = await MainActor.run {
@@ -273,9 +273,9 @@ public final class TorManager: ObservableObject {
                 guard generation == self.bootstrapGeneration else { return }
                 self.socksReady = ready
                 if ready {
-                    SecureLogger.info("TorManager: SOCKS ready at \(self.socksHost):\(self.socksPort)", category: .session)
+                    SecureLogger.info("TorManager: SOCKS ready at \(self.socksHost):\(self.socksPort)", category: .tor)
                 } else {
-                    SecureLogger.error("TorManager: SOCKS not reachable (timeout)", category: .session)
+                    SecureLogger.error("TorManager: SOCKS not reachable (timeout)", category: .tor)
                 }
             }
         }
@@ -393,7 +393,7 @@ public final class TorManager: ObservableObject {
                 if !self.bootstrapDidStall { self.bootstrapDidStall = true }
                 SecureLogger.warning(
                     "TorManager: bootstrap did not complete within its deadline (progress=\(self.bootstrapProgress)); network may be blocking Tor",
-                    category: .session
+                    category: .tor
                 )
                 NotificationCenter.default.post(name: .TorBootstrapDidStall, object: nil)
             }
@@ -404,7 +404,7 @@ public final class TorManager: ObservableObject {
 
     public func ensureRunningOnForeground() {
         if !allowAutoStart { return }
-        SecureLogger.debug("TorManager: ensureRunningOnForeground() started", category: .session)
+        SecureLogger.debug("TorManager: ensureRunningOnForeground() started", category: .tor)
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
             let claimed: Bool = await MainActor.run {
@@ -431,7 +431,7 @@ public final class TorManager: ObservableObject {
         // Arti doesn't support real dormant mode, so just mark as not ready.
         // iOS will suspend the runtime anyway. On foreground we do a full restart.
         // Clear isStarting so foreground recovery can proceed if bootstrap was interrupted.
-        SecureLogger.debug("TorManager: goDormantOnBackground() called", category: .session)
+        SecureLogger.debug("TorManager: goDormantOnBackground() called", category: .tor)
         bootstrapGeneration += 1
         isReady = false
         socksReady = false
@@ -439,7 +439,7 @@ public final class TorManager: ObservableObject {
     }
 
     public func shutdownCompletely() {
-        SecureLogger.debug("TorManager: shutdownCompletely() called", category: .session)
+        SecureLogger.debug("TorManager: shutdownCompletely() called", category: .tor)
         startPendingAfterShutdown = false
         bootstrapGeneration += 1
         // Mark not-ready synchronously so no caller awaiting Tor readiness can
@@ -479,7 +479,7 @@ public final class TorManager: ObservableObject {
                 }
                 if self.shutdownsInFlight == 0 && self.startPendingAfterShutdown {
                     self.startPendingAfterShutdown = false
-                    SecureLogger.debug("TorManager: honoring start deferred during shutdown", category: .session)
+                    SecureLogger.debug("TorManager: honoring start deferred during shutdown", category: .tor)
                     self.startIfNeeded()
                 }
             }
@@ -528,7 +528,7 @@ public final class TorManager: ObservableObject {
     }
 
     nonisolated private func restartArti() async {
-        SecureLogger.debug("TorManager: restartArti() starting", category: .session)
+        SecureLogger.debug("TorManager: restartArti() starting", category: .tor)
         let executor = await MainActor.run { () -> ArtiLifecycleExecutor in
             NotificationCenter.default.post(name: .TorWillRestart, object: nil)
             self.bootstrapGeneration += 1
@@ -554,7 +554,7 @@ public final class TorManager: ObservableObject {
         let ready = socksReady && bootstrapProgress >= 100
         if ready != isReady {
             if !ready {
-                SecureLogger.debug("TorManager: isReady -> false (socksReady=\(socksReady), bootstrap=\(bootstrapProgress))", category: .session)
+                SecureLogger.debug("TorManager: isReady -> false (socksReady=\(socksReady), bootstrap=\(bootstrapProgress))", category: .tor)
             }
             isReady = ready
             if ready {
@@ -585,20 +585,20 @@ public final class TorManager: ObservableObject {
     private func pokeTorOnPathChange() {
         // Skip if we recently restarted
         if let last = lastRestartAt, Date().timeIntervalSince(last) < 3.0 {
-            SecureLogger.debug("TorManager: pokeTorOnPathChange() skipped - recent restart", category: .session)
+            SecureLogger.debug("TorManager: pokeTorOnPathChange() skipped - recent restart", category: .tor)
             return
         }
         // Skip during initial startup grace period (15s) to avoid race conditions
         if let started = startedAt, Date().timeIntervalSince(started) < 15.0 {
-            SecureLogger.debug("TorManager: pokeTorOnPathChange() skipped - startup grace period (\(Int(Date().timeIntervalSince(started)))s)", category: .session)
+            SecureLogger.debug("TorManager: pokeTorOnPathChange() skipped - startup grace period (\(Int(Date().timeIntervalSince(started)))s)", category: .tor)
             return
         }
         if isStarting || restarting {
-            SecureLogger.debug("TorManager: pokeTorOnPathChange() skipped - isStarting=\(isStarting) restarting=\(restarting)", category: .session)
+            SecureLogger.debug("TorManager: pokeTorOnPathChange() skipped - isStarting=\(isStarting) restarting=\(restarting)", category: .tor)
             return
         }
         if isReady { return }
-        SecureLogger.debug("TorManager: pokeTorOnPathChange() - Arti not ready, initiating recovery", category: .session)
+        SecureLogger.debug("TorManager: pokeTorOnPathChange() - Arti not ready, initiating recovery", category: .tor)
         ensureRunningOnForeground()
     }
 }

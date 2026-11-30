@@ -360,7 +360,7 @@ final class BLERadioController {
         // bitchat" prompt, and accepting it names the app.
         central.connect(peripheral, options: nil)
         scheduler.recordConnectionAttempt(at: Date())
-        SecureLogger.debug("\(logPrefix): \(candidate.name) [RSSI:\(candidate.rssi)]", category: .session)
+        SecureLogger.debug("\(logPrefix): \(candidate.name) [RSSI:\(candidate.rssi)]", category: .ble)
 
         queue.asyncAfter(deadline: .now() + TransportConfig.bleConnectTimeoutSeconds) { [weak self] in
             guard let self,
@@ -368,7 +368,7 @@ final class BLERadioController {
                   state.isConnecting && !state.isConnected else { return }
 
             guard peripheral.state != .connected else {
-                SecureLogger.debug("⏱️ Timeout fired but peripheral already connected: \(candidate.name)", category: .session)
+                SecureLogger.debug("⏱️ Timeout fired but peripheral already connected: \(candidate.name)", category: .ble)
                 return
             }
 
@@ -378,11 +378,11 @@ final class BLERadioController {
                 // back into range, waking the app (state restoration
                 // relaunches us if we were terminated). Foreground return
                 // cancels stale pendings via cancelStalePendingConnects().
-                SecureLogger.info("🌙 Connect timeout deferred while backgrounded, left pending for wake-on-proximity: \(candidate.name)", category: .session)
+                SecureLogger.info("🌙 Connect timeout deferred while backgrounded, left pending for wake-on-proximity: \(candidate.name)", category: .ble)
                 return
             }
 
-            SecureLogger.debug("⏱️ Timeout: \(candidate.name)", category: .session)
+            SecureLogger.debug("⏱️ Timeout: \(candidate.name)", category: .ble)
             central.cancelPeripheralConnection(peripheral)
             self.delegate?.radioTearDownPeripheralLink(peripheralID)
             self.scheduler.recordConnectionTimeout(peripheralID: peripheralID, at: Date())
@@ -475,7 +475,7 @@ final class BLERadioController {
                 target.peripheral.delegate = self.peripheralDelegate
                 central.connect(target.peripheral, options: nil)
             }
-            SecureLogger.info("🌙 Armed \(targets.count) pending background connect(s) for wake-on-proximity", category: .session)
+            SecureLogger.info("🌙 Armed \(targets.count) pending background connect(s) for wake-on-proximity", category: .ble)
         }
     }
 
@@ -499,7 +499,7 @@ final class BLERadioController {
                 cancelled += 1
             }
             if cancelled > 0 {
-                SecureLogger.info("🌅 Cancelled \(cancelled) stale pending connect(s) on foreground", category: .session)
+                SecureLogger.info("🌅 Cancelled \(cancelled) stale pending connect(s) on foreground", category: .ble)
                 self.tryConnectFromQueue()
             }
         }

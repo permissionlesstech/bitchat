@@ -191,7 +191,7 @@ final class NostrProfileStore {
             ingestMetadataEvent(event)
             return true
         } catch {
-            SecureLogger.error("NostrProfileStore: failed to publish kind-0 metadata: \(error)", category: .session)
+            SecureLogger.error("NostrProfileStore: failed to publish kind-0 metadata: \(error)", category: .nostr)
             return false
         }
     }
@@ -356,7 +356,7 @@ final class NostrProfileStore {
                 accessible: nil
             )
         } catch {
-            SecureLogger.error("NostrProfileStore: failed to save own profile: \(error)", category: .session)
+            SecureLogger.error("NostrProfileStore: failed to save own profile: \(error)", category: .nostr)
         }
     }
 }

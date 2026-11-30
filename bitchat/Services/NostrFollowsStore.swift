@@ -325,7 +325,7 @@ final class NostrFollowsStore {
                 )
             }
         } catch {
-            SecureLogger.error("NostrFollowsStore: failed to decode follows: \(error)", category: .session)
+            SecureLogger.error("NostrFollowsStore: failed to decode follows: \(error)", category: .nostr)
         }
     }
 
@@ -343,7 +343,7 @@ final class NostrFollowsStore {
                 accessible: nil
             )
         } catch {
-            SecureLogger.error("NostrFollowsStore: failed to encode follows: \(error)", category: .session)
+            SecureLogger.error("NostrFollowsStore: failed to encode follows: \(error)", category: .nostr)
         }
     }
 }

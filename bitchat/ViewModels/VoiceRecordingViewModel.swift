@@ -113,7 +113,7 @@ final class VoiceRecordingViewModel {
                 self.audioLevel = level
             }
         }
-        SecureLogger.info("PTT: mic hold began (backend: \(session.isLive ? "live" : "classic"))", category: .session)
+        SecureLogger.info("PTT: mic hold began (backend: \(session.isLive ? "live" : "classic"))", category: .voice)
         activeSession = session
         capturedTarget = target
         isLockedRecording = false
@@ -149,7 +149,7 @@ final class VoiceRecordingViewModel {
                 // its owner-scoped cancel is harmless; return to idle instead
                 // of surfacing a false capture failure while the prior note
                 // finishes and delivers normally.
-                SecureLogger.info("Voice recording start deferred while the previous hold finalizes", category: .session)
+                SecureLogger.info("Voice recording start deferred while the previous hold finalizes", category: .voice)
                 await session.cancel()
                 guard generation == holdGeneration,
                       state == .preparing,
@@ -158,7 +158,7 @@ final class VoiceRecordingViewModel {
                 activeSession = nil
                 state = .idle
             } catch {
-                SecureLogger.error("Voice recording failed to start: \(error)", category: .session)
+                SecureLogger.error("Voice recording failed to start: \(error)", category: .voice)
                 await session.cancel()
                 guard generation == holdGeneration,
                       state == .preparing,
@@ -180,13 +180,13 @@ final class VoiceRecordingViewModel {
                             await fallback.cancel()
                             return
                         }
-                        SecureLogger.warning("PTT: live capture failed — fell back to classic voice note", category: .session)
+                        SecureLogger.warning("PTT: live capture failed — fell back to classic voice note", category: .voice)
                         state = .recording(startDate: Date())
                         isLiveStreaming = false
                         WalkieFeedback.micArmed(isLive: false)
                         return
                     } catch {
-                        SecureLogger.error("Voice recording fallback failed to start: \(error)", category: .session)
+                        SecureLogger.error("Voice recording fallback failed to start: \(error)", category: .voice)
                         await fallback.cancel()
                         guard generation == holdGeneration, state == .preparing else { return }
                     }
@@ -232,7 +232,7 @@ final class VoiceRecordingViewModel {
         guard case .recording(let startDate) = previousState, let completion, let session else {
             // A quick press releases before the recorder spins up; show a subtle
             // non-modal hint instead of failing silently so users know to hold.
-            SecureLogger.info("PTT: mic released before recording started (state was \(previousState)) — hold longer to record", category: .session)
+            SecureLogger.info("PTT: mic released before recording started (state was \(previousState)) — hold longer to record", category: .voice)
             if completion != nil, previousState == .requestingPermission || previousState == .preparing {
                 showBriefHint(
                     session?.isLive == true

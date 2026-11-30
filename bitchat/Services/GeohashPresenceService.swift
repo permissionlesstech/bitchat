@@ -179,7 +179,7 @@ final class GeohashPresenceService: ObservableObject {
         guard !started else { return }
         started = true
         heartbeatGeneration &+= 1
-        SecureLogger.info("Presence: service starting...", category: .session)
+        SecureLogger.info("Presence: service starting...", category: .nostr)
         scheduleNextHeartbeat()
     }
 
@@ -223,7 +223,7 @@ final class GeohashPresenceService: ObservableObject {
         }
         // When location changes, we trigger an immediate (but slightly delayed) heartbeat
         // to announce presence in the new zone, then reset the loop.
-        SecureLogger.debug("Presence: location changed, scheduling update", category: .session)
+        SecureLogger.debug("Presence: location changed, scheduling update", category: .nostr)
         heartbeatTimer?.invalidate()
         pendingLocationUpdateScheduled = true
         
@@ -242,7 +242,7 @@ final class GeohashPresenceService: ObservableObject {
     
     func handleConnectivityChange() {
         guard started else { return }
-        SecureLogger.debug("Presence: connectivity restored, triggering heartbeat", category: .session)
+        SecureLogger.debug("Presence: connectivity restored, triggering heartbeat", category: .nostr)
         // If we were waiting for network, do it now
         if heartbeatTimer == nil || !heartbeatTimer!.isValid {
             scheduleNextHeartbeat()
@@ -277,7 +277,7 @@ final class GeohashPresenceService: ObservableObject {
 
         // 1. Check preconditions
         guard torIsReady() else {
-            SecureLogger.debug("Presence: skipping heartbeat (Tor not ready)", category: .session)
+            SecureLogger.debug("Presence: skipping heartbeat (Tor not ready)", category: .nostr)
             return
         }
         
@@ -345,10 +345,10 @@ final class GeohashPresenceService: ObservableObject {
             
             if !targetRelays.isEmpty {
                 relaySender(event, targetRelays)
-                SecureLogger.debug("Presence: sent heartbeat for \(geohash) (pub=\(identity.publicKeyHex.prefix(6))...)", category: .session)
+                SecureLogger.debug("Presence: sent heartbeat for \(geohash) (pub=\(identity.publicKeyHex.prefix(6))...)", category: .nostr)
             }
         } catch {
-            SecureLogger.error("Presence: failed to create event for \(geohash): \(error)", category: .session)
+            SecureLogger.error("Presence: failed to create event for \(geohash): \(error)", category: .nostr)
         }
     }
 }

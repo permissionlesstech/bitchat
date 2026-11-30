@@ -149,7 +149,7 @@ final class WaveformCache {
                 }
                 return magnitudes
             } catch {
-                SecureLogger.error("Waveform extraction failed for \(url.lastPathComponent): \(error)", category: .session)
+                SecureLogger.error("Waveform extraction failed for \(url.lastPathComponent): \(error)", category: .voice)
                 return nil
             }
         }
