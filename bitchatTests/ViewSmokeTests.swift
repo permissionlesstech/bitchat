@@ -346,7 +346,46 @@ struct ViewSmokeTests {
             )
             .environment(featureModels.peerListModel)
         )
+        _ = mount(
+            MeshPeerList(
+                onTapPeer: { _ in },
+                onShowFingerprint: { _ in },
+                searchQuery: "ali"
+            )
+            .environment(featureModels.peerListModel)
+        )
+        _ = mount(
+            GroupChatList(
+                groups: [
+                    GroupChatRow(
+                        peerID: PeerID(str: "group_smoke_1"),
+                        name: "crew",
+                        memberCount: 3,
+                        isCreator: true,
+                        hasUnread: true
+                    )
+                ],
+                onTapGroup: { _ in },
+                searchQuery: ""
+            )
+        )
+        _ = mount(
+            RecentChatList(
+                chats: [
+                    RecentChatRow(
+                        peerID: connectedPeer,
+                        displayName: "Alice#1a2b",
+                        hasUnread: true,
+                        lastActivity: Date()
+                    )
+                ],
+                onTapChat: { _ in },
+                searchQuery: ""
+            )
+            .environment(featureModels.peerListModel)
+        )
 
+        #expect(PeopleRowMetrics.minRowHeight >= 44)
         #expect(viewModel.hasUnreadMessages(for: blockedPeer))
     }
 
@@ -622,6 +661,12 @@ struct ViewSmokeTests {
         let geohashPeopleList = GeohashPeopleList(
             onTapPerson: {}
         )
+        let filteredGeohashPeopleList = GeohashPeopleList(
+            onTapPerson: {},
+            searchQuery: "alice"
+        )
+        #expect(geohashPeopleList == GeohashPeopleList(onTapPerson: {}))
+        #expect(geohashPeopleList != filteredGeohashPeopleList)
         let truncatableMessage = BitchatMessage(
             sender: viewModel.nickname,
             content: String(repeating: "verylongtoken ", count: 160),

@@ -274,6 +274,7 @@ final class PeerListModel {
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private var refreshScheduled = false
     @ObservationIgnored private var dirtySections: RefreshSections = []
+    @ObservationIgnored private var lastVisibleDisplayNameRevision: UInt64 = 0
 
     init(
         chatViewModel: ChatViewModel,
@@ -292,6 +293,7 @@ final class PeerListModel {
         self.locationPresenceStore = locationPresenceStore ?? chatViewModel.locationPresenceStore
         self.favoritesProvider = favoritesProvider
         self.allPeers = chatViewModel.allPeers
+        self.lastVisibleDisplayNameRevision = chatViewModel.participantTracker.visibleDisplayNameRevision
 
         bind()
         refresh(sections: .all)
@@ -597,6 +599,14 @@ final class PeerListModel {
             }
             .store(in: &cancellables)
 
+        locationPresenceStore.$geoNicknames
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.setNeedsRefresh([.geohash, .recent, .inbox])
+            }
+            .store(in: &cancellables)
+
         conversations.$unreadConversations
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -672,8 +682,15 @@ final class PeerListModel {
         chatViewModel.participantTracker.$visiblePeople
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.geohashParticipantRevision &+= 1
-                self?.setNeedsRefresh([.geohash, .recent])
+                guard let self else { return }
+                self.geohashParticipantRevision &+= 1
+                var sections: RefreshSections = [.geohash, .recent]
+                let displayNameRev = self.chatViewModel.participantTracker.visibleDisplayNameRevision
+                if displayNameRev != self.lastVisibleDisplayNameRevision {
+                    self.lastVisibleDisplayNameRevision = displayNameRev
+                    sections.insert(.inbox)
+                }
+                self.setNeedsRefresh(sections)
             }
             .store(in: &cancellables)
 
