@@ -46,6 +46,20 @@ struct CommandProcessorTests {
     }
 
     @MainActor
+    @Test(arguments: ["/msg", "/m", "/msg ", "/msg @", "/msg  alice"])
+    func msgWithoutNicknameShowsUsage(command: String) {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let processor = CommandProcessor(contextProvider: nil, meshService: nil, identityManager: identityManager)
+        let result = processor.process(command)
+        switch result {
+        case .error(let message):
+            #expect(message == "usage: /msg @nickname [message]")
+        default:
+            Issue.record("Expected usage message for \(command)")
+        }
+    }
+
+    @MainActor
     @Test func msgStartsPrivateChatAndSendsMessage() async {
         let identityManager = MockIdentityManager(MockKeychain())
         let context = MockCommandContextProvider()
