@@ -171,6 +171,7 @@ final class NostrRelayManager: ObservableObject {
         var event: NostrEvent
         var pendingRelays: Set<String>
         var encodedMessage: String? = nil
+        var requiresLocationAuthorization: Bool
     }
     private var messageQueue: [PendingSend] = []
     /// Non-queued sends whose callers require relay durability. A WebSocket
@@ -249,6 +250,9 @@ final class NostrRelayManager: ObservableObject {
             .sink { [weak self] state in
                 guard let self = self else { return }
                 let authorized = (state == .authorized)
+                if !authorized {
+                    self.messageQueue.removeAll { $0.requiresLocationAuthorization }
+                }
                 if authorized == self.hasLocationPermission { return }
                 self.hasLocationPermission = authorized
                 self.applyDefaultRelayPolicy()
@@ -550,9 +554,18 @@ final class NostrRelayManager: ObservableObject {
     }
 
     /// Send an event to specified relays (or all if none specified)
-    func sendEvent(_ event: NostrEvent, to relayUrls: [String]? = nil) {
+    func sendEvent(
+        _ event: NostrEvent,
+        to relayUrls: [String]? = nil,
+        queueIfDisconnected: Bool = true,
+        requiresLocationAuthorization: Bool = false
+    ) {
         // Global network policy gate
         guard dependencies.activationAllowed() else { return }
+        if requiresLocationAuthorization,
+           !(hasLocationPermission && dependencies.hasLocationPermission()) {
+            return
+        }
         if shouldUseTor && dependencies.torEnforced() && !dependencies.torIsReady() {
             // Fail-closed: nothing touches the network until Tor is up. Queue the
             // event locally so it survives a slow bootstrap (queued sends flush
@@ -560,7 +573,13 @@ final class NostrRelayManager: ObservableObject {
             // waits for Tor readiness.
             let targetRelays = allowedRelayList(from: relayUrls ?? defaultRelays)
             guard !targetRelays.isEmpty else { return }
-            enqueuePendingSend(event, pendingRelays: Set(targetRelays))
+            if queueIfDisconnected {
+                enqueuePendingSend(
+                    event,
+                    pendingRelays: Set(targetRelays),
+                    requiresLocationAuthorization: requiresLocationAuthorization
+                )
+            }
             ensureConnections(to: targetRelays)
             return
         }
@@ -588,8 +607,12 @@ final class NostrRelayManager: ObservableObject {
                 stillPending.insert(relayUrl)
             }
         }
-        if !stillPending.isEmpty {
-            enqueuePendingSend(event, pendingRelays: stillPending)
+        if !stillPending.isEmpty && queueIfDisconnected {
+            enqueuePendingSend(
+                event,
+                pendingRelays: stillPending,
+                requiresLocationAuthorization: requiresLocationAuthorization
+            )
         }
     }
 
@@ -693,8 +716,18 @@ final class NostrRelayManager: ObservableObject {
         state.completion(false)
     }
 
-    private func enqueuePendingSend(_ event: NostrEvent, pendingRelays: Set<String>) {
-        messageQueue.append(PendingSend(event: event, pendingRelays: pendingRelays))
+    private func enqueuePendingSend(
+        _ event: NostrEvent,
+        pendingRelays: Set<String>,
+        requiresLocationAuthorization: Bool
+    ) {
+        messageQueue.append(
+            PendingSend(
+                event: event,
+                pendingRelays: pendingRelays,
+                requiresLocationAuthorization: requiresLocationAuthorization
+            )
+        )
         let overflow = messageQueue.count - TransportConfig.nostrPendingSendQueueCap
         if overflow > 0 {
             messageQueue.removeFirst(overflow)
@@ -717,12 +750,16 @@ final class NostrRelayManager: ObservableObject {
     /// preserving FIFO delivery order and encoding each event at most once.
     private func flushMessageQueue(for relayUrl: String? = nil) {
         guard !messageQueue.isEmpty else { return }
+        let locationAuthorized = hasLocationPermission && dependencies.hasLocationPermission()
         var remaining: [PendingSend] = []
         remaining.reserveCapacity(messageQueue.count)
 
         if let target = relayUrl {
             guard let conn = connectedConnection(for: target) else { return }
             for var item in messageQueue {
+                if item.requiresLocationAuthorization && !locationAuthorized {
+                    continue
+                }
                 if item.pendingRelays.contains(target) {
                     if item.encodedMessage == nil {
                         item.encodedMessage = encodeEventMessage(item.event)
@@ -743,6 +780,9 @@ final class NostrRelayManager: ObservableObject {
             }
         } else {
             for var item in messageQueue {
+                if item.requiresLocationAuthorization && !locationAuthorized {
+                    continue
+                }
                 for url in item.pendingRelays {
                     guard let conn = connectedConnection(for: url) else { continue }
                     if item.encodedMessage == nil {

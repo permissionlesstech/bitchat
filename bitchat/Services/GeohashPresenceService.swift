@@ -108,7 +108,12 @@ final class GeohashPresenceService: ObservableObject {
             GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: count)
         }
         self.relaySender = { event, relays in
-            NostrRelayManager.shared.sendEvent(event, to: relays)
+            NostrRelayManager.shared.sendEvent(
+                event,
+                to: relays,
+                queueIfDisconnected: false,
+                requiresLocationAuthorization: true
+            )
         }
         self.sleeper = { nanoseconds in
             try? await Task.sleep(nanoseconds: nanoseconds)

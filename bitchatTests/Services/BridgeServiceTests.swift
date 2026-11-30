@@ -281,6 +281,28 @@ struct BridgeServiceTests {
         #expect(fixture.published.last?.cell == Self.cell, "presence resumes")
     }
 
+    @Test func currentCellTracksWhetherItCameFromOwnLocationOrPeerAnnounce() {
+        let fixture = Fixture(enabled: true)
+        fixture.locationCell = Self.cell
+        fixture.meshAdvertisedCell = Self.cell
+        fixture.service.refreshRendezvous()
+
+        #expect(fixture.service.activeCell == Self.cell)
+        #expect(fixture.service.isCurrentCellFromOwnLocation == true)
+
+        // Revoking own location while a peer still advertises the same cell
+        // switches provenance to peer-advertised so bridging without location
+        // access is not blocked by location-authorization pruning.
+        fixture.locationCell = nil
+        fixture.service.refreshRendezvous()
+
+        #expect(fixture.service.activeCell == Self.cell)
+        #expect(fixture.service.isCurrentCellFromOwnLocation == false)
+
+        fixture.service.resetForPanic()
+        #expect(fixture.service.isCurrentCellFromOwnLocation == false)
+    }
+
     @Test func disablingClosesSubscriptionAndClearsState() {
         let fixture = Fixture(enabled: true)
         fixture.service.refreshRendezvous()

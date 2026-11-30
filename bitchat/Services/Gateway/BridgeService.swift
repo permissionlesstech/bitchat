@@ -222,6 +222,18 @@ final class BridgeService: ObservableObject {
 
     /// Cells the rendezvous subscription covers (own + neighbor ring).
     private(set) var subscribedCells: Set<String> = []
+    /// Whether `activeCell` came from this device's own location fix rather
+    /// than a nearby bridge peer's announce.
+    private var activeCellFromOwnLocation = false
+    /// Whether the active (or resolved) rendezvous cell derives from this
+    /// device's own location fix, so queued sends for it drop on revocation
+    /// while peer-advertised bridging keeps working without location access.
+    var isCurrentCellFromOwnLocation: Bool {
+        if activeCell != nil {
+            return activeCellFromOwnLocation
+        }
+        return resolveCell()?.fromOwnLocation ?? false
+    }
     private var inboundEventTimes: [Date] = []
     private var inboundEventTimesBySigner: [String: [Date]] = [:]
     private var signatureVerificationTokens = Double(Limits.signatureVerificationAttemptsPerMinute)
@@ -340,6 +352,7 @@ final class BridgeService: ObservableObject {
         nearbyOnly = false
         defaults.removeObject(forKey: Self.enabledKey)
         activeCell = nil
+        activeCellFromOwnLocation = false
         subscribedCells = []
         relayEngine.resetForPanic()
         presenceTimerTask?.cancel()
@@ -366,13 +379,16 @@ final class BridgeService: ObservableObject {
     /// Call on toggle changes, location updates, and relay connectivity
     /// changes; idempotent.
     func refreshRendezvous() {
-        let cell = isEnabled ? currentCell() : nil
+        let resolved = isEnabled ? resolveCell() : nil
+        let cell = resolved?.cell
+        let fromOwnLocation = resolved?.fromOwnLocation ?? false
         // No cell yet: ask for a fix — the availableChannels change re-enters
         // here once it lands.
         if isEnabled, cell == nil {
             requestLocationFix?()
         }
         guard cell != activeCell else {
+            activeCellFromOwnLocation = fromOwnLocation
             // The maintenance timer must run even cell-less: it is what
             // retries the location fix (launch races the permission
             // callback, so the first request can silently no-op).
@@ -384,6 +400,7 @@ final class BridgeService: ObservableObject {
             subscribedCells = []
         }
         activeCell = cell
+        activeCellFromOwnLocation = fromOwnLocation
         onActiveCellChanged?(cell)
         guard let cell else {
             if isEnabled { armPresenceTimerIfNeeded() }
@@ -414,12 +431,12 @@ final class BridgeService: ObservableObject {
 
     /// The rendezvous cell: our own location when we have it, else the cell
     /// a reachable bridge gateway advertises in its announce.
-    private func currentCell() -> String? {
+    private func resolveCell() -> (cell: String, fromOwnLocation: Bool)? {
         if let own = locationCell?(), !own.isEmpty {
-            return String(own.prefix(Limits.cellPrecision))
+            return (String(own.prefix(Limits.cellPrecision)), true)
         }
         if let advertised = meshAdvertisedCell?(), Geohash.isValidGeohash(advertised) {
-            return String(advertised.prefix(Limits.cellPrecision))
+            return (String(advertised.prefix(Limits.cellPrecision)), false)
         }
         return nil
     }
@@ -453,7 +470,7 @@ final class BridgeService: ObservableObject {
     /// send — they (with the content) derive the cross-device-stable mesh
     /// message ID that receivers dedup on.
     func bridgeOutgoing(content: String, senderPeerID: PeerID, timestamp: Date) {
-        guard isEnabled, !nearbyOnly, let cell = activeCell ?? currentCell() else { return }
+        guard isEnabled, !nearbyOnly, let cell = activeCell ?? resolveCell()?.cell else { return }
         guard content.utf8.count <= Limits.maxContentBytes else { return }
         let timestampMs = MeshMessageIdentity.millisecondTimestamp(timestamp)
         guard let identity = try? deriveIdentity?(cell),
