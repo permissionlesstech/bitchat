@@ -64,7 +64,7 @@ extension BLEService {
 
         SecureLogger.info(
             "🔄 Revalidating cached Noise session on fresh direct link to \(peerID.id.prefix(8))…",
-            category: .session
+            category: .noise
         )
         initiateNoiseReconnectHandshake(with: peerID)
     }
@@ -83,7 +83,10 @@ extension BLEService {
         }
 
         service.onPeerAuthenticatedWithGeneration = { [weak self] peerID, fingerprint, generation in
-            SecureLogger.debug("🔐 Noise session authenticated with \(peerID.id.prefix(8))…, fingerprint: \(fingerprint.prefix(16))…")
+            SecureLogger.info(
+                "🔐 Noise session authenticated peer=\(peerID.id.prefix(8))… fp=\(fingerprint.prefix(16))… gen=\(generation)",
+                category: .noise
+            )
             // Authentication can be reported while an initiator is still
             // returning XX message 3. Serialize generation-bound state and
             // every post-handshake drain behind the handshake packet handler.
@@ -154,7 +157,7 @@ extension BLEService {
                 } catch {
                     SecureLogger.error(
                         "Failed to prepare handshake recovery with \(peerID.id.prefix(8))…: \(error)",
-                        category: .session
+                        category: .noise
                     )
                 }
             }
@@ -172,7 +175,7 @@ extension BLEService {
                 }
                 SecureLogger.debug(
                     "🔐 Restored quarantined Noise session with \(peerID.id.prefix(8))…",
-                    category: .session
+                    category: .noise
                 )
                 // Re-enter the same generation-bound transition used after a
                 // successful handshake to restore authenticated protocol
@@ -352,19 +355,12 @@ extension BLEService {
                 // The generation lease (plus the engine slot this section
                 // holds) prevents rekey/session promotion from interleaving
                 // between validation and these durable mutations.
-                identityManager.bindAuthenticatedSigningPublicKey(
-                    state.signingPublicKey,
-                    fingerprint: fingerprint
-                )
-                identityManager.upsertCryptographicIdentity(
+                identityManager.applyAuthenticatedPeerState(
                     fingerprint: fingerprint,
                     noisePublicKey: publicKey,
                     signingPublicKey: state.signingPublicKey,
-                    claimedNickname: nil
+                    markPrivateMediaCapable: state.capabilities.contains(.privateMedia)
                 )
-                if state.capabilities.contains(.privateMedia) {
-                    identityManager.markPrivateMediaCapable(fingerprint: fingerprint)
-                }
 
                 peerRegistry.mutate {
                     $0.bindAuthenticatedSigningPublicKey(
@@ -465,7 +461,7 @@ extension BLEService {
         let peerID = peerID.toShort()
         guard noiseService.hasEstablishedSession(with: peerID) else {
             enqueuePendingTypedPayload(typedPayload, for: peerID)
-            SecureLogger.debug("📥 Queued \(logLabel) for \(peerID.id.prefix(8))… pending handshake", category: .session)
+            SecureLogger.debug("📥 Queued \(logLabel) for \(peerID.id.prefix(8))… pending handshake", category: .noise)
             if !initiateOnlyIfReachable || (!noiseService.hasSession(with: peerID) && isPeerReachable(peerID)) {
                 initiateNoiseHandshake(with: peerID)
             }

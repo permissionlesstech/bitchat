@@ -1,4 +1,7 @@
 import SwiftUI
+#if DEBUG
+import BitLogger
+#endif
 
 /// The sheet behind the "bitchat/" logo: a segmented Settings/Info surface.
 /// Settings gathers every user preference (appearance, voice, connectivity
@@ -10,7 +13,10 @@ struct AppInfoView: View {
     @ThemedPalette private var palette
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel: PrivateConversationModel?
     @ObservedObject private var bridgeService = BridgeService.shared
+    @ObservedObject private var pushWakeupService = PushWakeupService.shared
+    @ObservedObject private var cashuWallet = CashuWalletStore.shared
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
     /// hides the topology row entirely.
@@ -32,9 +38,23 @@ struct AppInfoView: View {
     var onTripleTapPanic: (() -> Void)? = nil
 
     @State private var showTopology = false
+    #if DEBUG
+    @State private var showDebugLogsSheet = false
+    @State private var debugLogLevel: SecureLogger.LogLevel = SecureLogger.minimumLevel
+    @State private var debugLogCount: Int = SecureLogger.bufferedEntryCount
+    #endif
+    @State private var showCashuWalletSheet = false
+    @State private var showIdentitySyncSheet = false
+    @State private var pushWakeupEnabled = PushWakeupSettings.isEnabled()
+    #if DEBUG
+    @State private var pushGatewayInput = PushWakeupSettings.effectiveGatewayURL()
+    #endif
     @State private var privacyMode = PrivacyModeSettings.mode
     @State private var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
     @State private var sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+    #if os(iOS)
+    @State private var hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+    #endif
     private let pttPreferences = PTTPreferences.shared
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
@@ -60,7 +80,7 @@ struct AppInfoView: View {
 
     /// Overwrites the remembered pane so the next presentation opens there.
     /// `selectedPane` is sticky by design; a caller whose control promises a
-    /// specific pane (e.g., the gateway globe opens settings) uses this so the
+    /// specific pane (e.g., the Chats nickname button opens settings) uses this so the
     /// sheet doesn't land first-time users on the Info default instead.
     static func setSelectedPane(_ pane: Pane) {
         UserDefaults.standard.set(pane.rawValue, forKey: selectedPaneStorageKey)
@@ -164,6 +184,11 @@ struct AppInfoView: View {
             static let privacyTitle = String(localized: "app_info.settings.privacy.title", defaultValue: "PRIVACY", comment: "Section header (uppercase) for privacy settings such as hiding notification previews")
             static let hidePreviewsTitle = String(localized: "app_info.settings.hide_previews.title", defaultValue: "Hide Message Previews", comment: "Title of the setting that keeps message text, sender names, and geohashes out of lock-screen notifications")
             static let hidePreviewsSubtitle = String(localized: "app_info.settings.hide_previews.subtitle", defaultValue: "Notifications say something arrived without showing the message, sender, or place. Anyone holding your locked phone learns nothing from the lock screen. On by default.", comment: "Subtitle explaining what hiding notification message previews does")
+            #if os(iOS)
+            static let hideAppSwitcherTitle = String(localized: "app_info.settings.hide_app_switcher.title", defaultValue: "Hide Screen in App Switcher", comment: "Title of the iOS setting that covers the screen with a placeholder when backgrounded")
+            static let hideAppSwitcherSubtitle = String(localized: "app_info.settings.hide_app_switcher.subtitle", defaultValue: "Covers the screen when you leave bitchat so iOS doesn't save a snapshot of your open chat. Off by default in Everyday Mode for faster app switching; always on in Stealth Mode or when chat history is off.", comment: "Subtitle explaining what hiding the screen in the iOS app switcher does")
+            static let ramOnlyAlwaysOnNote = String(localized: "app_info.settings.ram_only.always_on", defaultValue: "Always on while chat history is off.", comment: "Caption shown under app-switcher privacy when forced on because local chat history is disabled")
+            #endif
 
             static let dangerTitle = String(localized: "app_info.settings.danger.title", defaultValue: "DANGER ZONE", comment: "Section header (uppercase) for destructive actions in settings")
             static let panicButton = String(localized: "app_info.settings.danger.panic_button", defaultValue: "Panic Wipe", comment: "Button in the settings danger zone that erases all local data after confirmation")
@@ -341,6 +366,9 @@ struct AppInfoView: View {
             privacyMode = PrivacyModeSettings.mode
             persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
             sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+            #if os(iOS)
+            hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+            #endif
             hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -466,6 +494,9 @@ struct AppInfoView: View {
                                 )
                                 persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
                                 sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+                                #if os(iOS)
+                                hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+                                #endif
                                 hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
                             }
                         )
@@ -596,7 +627,7 @@ struct AppInfoView: View {
                 }
             }
 
-            // Connectivity: mesh bridge, internet gateway, tor routing
+            // Connectivity: mesh bridge, tor routing
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeader(verbatim: Strings.Settings.connectivityTitle)
 
@@ -733,6 +764,9 @@ struct AppInfoView: View {
                             set: { newValue in
                                 persistPrivateHistory = newValue
                                 PrivacyModeSettings.setPersistPrivateHistory(newValue)
+                                #if os(iOS)
+                                hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+                                #endif
                                 if !newValue {
                                     onClearPersistedHistory?()
                                 }
@@ -766,6 +800,7 @@ struct AppInfoView: View {
                             set: { newValue in
                                 hideMessagePreviews = newValue
                                 NotificationPrivacySettings.hideMessagePreviews = newValue
+                                PushNotificationExtensionBridge.syncHideMessagePreviews(newValue)
                             }
                         )
                     )
@@ -776,7 +811,235 @@ struct AppInfoView: View {
                             .foregroundColor(secondaryTextColor)
                     }
                 }
+
+                #if os(iOS)
+                settingsCard {
+                    let forcedOn = privacyMode == .stealth || !persistPrivateHistory
+                    settingToggle(
+                        title: Text(verbatim: Strings.Settings.hideAppSwitcherTitle),
+                        subtitle: Text(verbatim: Strings.Settings.hideAppSwitcherSubtitle),
+                        isOn: Binding(
+                            get: { hideAppSwitcherScreen || forcedOn },
+                            set: { newValue in
+                                hideAppSwitcherScreen = newValue
+                                PrivacyModeSettings.setHideAppSwitcherScreen(newValue)
+                            }
+                        )
+                    )
+                    .disabled(forcedOn)
+                    if privacyMode == .stealth {
+                        Text(verbatim: Strings.Settings.stealthAlwaysOnNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    } else if !persistPrivateHistory {
+                        Text(verbatim: Strings.Settings.ramOnlyAlwaysOnNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    }
+                }
+                #endif
             }
+
+            // Wallet, Backup & Multi-Device, and Background Push Wake-Ups
+            VStack(alignment: .leading, spacing: 12) {
+                SectionHeader(verbatim: String(localized: "app_info.settings.everyday_tools.title", defaultValue: "WALLET & SYNC", comment: "Section header for Pocket Wallet, Backup/Linked Devices, and Push Wake-Ups"))
+
+                settingsCard {
+                    Button {
+                        showCashuWalletSheet = true
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(localized: "cashu.wallet.title", defaultValue: "Pocket Wallet", comment: "Title of the built-in offline Cashu ecash wallet sheet"))
+                                    .bitchatFont(size: 13, weight: .semibold)
+                                    .foregroundColor(textColor)
+                                Text(verbatim: "\(cashuWallet.spendableBalance(unit: "sat")) sat")
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(secondaryTextColor)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(secondaryTextColor)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                settingsCard {
+                    Button {
+                        showIdentitySyncSheet = true
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(localized: "identity.sync.title", defaultValue: "Backup & Linked Devices", comment: "Title of the Identity Backup and Mac/iPhone Linking sheet"))
+                                    .bitchatFont(size: 13, weight: .semibold)
+                                    .foregroundColor(textColor)
+                                Text(String(localized: "identity.sync.subtitle", defaultValue: "Keep your keys, contacts, and groups across devices.", comment: "Subtitle of the Identity Backup and Linking sheet"))
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(secondaryTextColor)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(secondaryTextColor)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                settingsCard {
+                    settingToggle(
+                        title: Text(String(localized: "push.wakeup.title", defaultValue: "Background Push Wake-Ups", comment: "Settings toggle title for opt-in blinded background push wake-ups")),
+                        subtitle: Text(String(localized: "push.wakeup.subtitle", defaultValue: "Receives encrypted push alerts (registered over Tor unless disabled) so Nostr DMs arrive while backgrounded. Always off in Stealth Mode.", comment: "Settings toggle subtitle for blinded background push wake-ups")),
+                        isOn: Binding(
+                            get: { pushWakeupEnabled && privacyMode == .everyday },
+                            set: { newValue in
+                                pushWakeupEnabled = newValue
+                                Task {
+                                    #if DEBUG
+                                    await pushWakeupService.configure(enabled: newValue, gatewayURL: pushGatewayInput)
+                                    #else
+                                    await pushWakeupService.configure(enabled: newValue)
+                                    #endif
+                                }
+                            }
+                        )
+                    )
+                    .disabled(privacyMode == .stealth)
+
+                    if pushWakeupEnabled && privacyMode == .everyday {
+                        VStack(alignment: .leading, spacing: 6) {
+                            #if DEBUG
+                            HStack(spacing: 8) {
+                                TextField(
+                                    String(localized: "push.wakeup.gateway_placeholder", defaultValue: "https://bitchat-push.fly.dev", comment: "Placeholder for the optional push wakeup gateway URL"),
+                                    text: $pushGatewayInput
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .autocorrectionDisabled()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .keyboardType(.URL)
+                                #endif
+                                Button {
+                                    Task {
+                                        await pushWakeupService.configure(enabled: true, gatewayURL: pushGatewayInput)
+                                    }
+                                } label: {
+                                    Text(String(localized: "push.wakeup.save", defaultValue: "Save", comment: "Button to save the push wakeup gateway URL"))
+                                        .bitchatFont(size: 12, weight: .semibold)
+                                        .foregroundColor(palette.accent)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            #endif
+
+                            pushWakeupStatusLabel
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showCashuWalletSheet) {
+                CashuWalletSheetView()
+            }
+            .sheet(isPresented: $showIdentitySyncSheet) {
+                IdentitySyncSheetView(
+                    currentNickname: nicknameBinding?.wrappedValue ?? "",
+                    groupStore: privateConversationModel?.groupStore ?? GroupStore(keychain: KeychainManager.makeDefault(), persistsToDisk: false),
+                    onNicknameRestored: { newNick in
+                        nicknameBinding?.wrappedValue = newNick
+                        onCommitNickname?()
+                    },
+                    onIdentityReloaded: { previousNostrIdentity in
+                        privateConversationModel?.reloadIdentityAfterRestore(previousNostrIdentity: previousNostrIdentity)
+                    }
+                )
+            }
+
+            #if DEBUG
+            // Debug logging controls (untethered level override + ring-buffer export)
+            VStack(alignment: .leading, spacing: 12) {
+                SectionHeader(verbatim: "DEBUG LOGS")
+
+                settingsCard {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(verbatim: "Capture Level")
+                                .bitchatFont(size: 12, weight: .semibold)
+                                .foregroundColor(textColor)
+                            Spacer()
+                            Text(verbatim: "\(debugLogCount) buffered")
+                                .bitchatFont(size: 11)
+                                .foregroundColor(secondaryTextColor)
+                        }
+
+                        Picker(selection: $debugLogLevel) {
+                            Text(verbatim: "Debug").tag(SecureLogger.LogLevel.debug)
+                            Text(verbatim: "Info").tag(SecureLogger.LogLevel.info)
+                            Text(verbatim: "Warn").tag(SecureLogger.LogLevel.warning)
+                            Text(verbatim: "Error").tag(SecureLogger.LogLevel.error)
+                        } label: {
+                            Text(verbatim: "Capture Level")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .onChange(of: debugLogLevel) { _, newValue in
+                            SecureLogger.setPersistedMinimumLevel(newValue)
+                            SecureLogger.info("Debug log level set to \(newValue.rawValue)", category: .session)
+                            debugLogCount = SecureLogger.bufferedEntryCount
+                        }
+
+                        Text(
+                            verbatim: SecureLogger.hasEnvironmentLevelOverride
+                                ? "Launch env BITCHAT_LOG_LEVEL is active; changes here apply immediately and persist for untethered launches."
+                                : "Persists across untethered launches on this device. Compiled out of Release builds."
+                        )
+                        .bitchatFont(size: 11)
+                        .foregroundColor(secondaryTextColor)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 12) {
+                            Button {
+                                debugLogCount = SecureLogger.bufferedEntryCount
+                                showDebugLogsSheet = true
+                            } label: {
+                                Label {
+                                    Text(verbatim: "View & Export Logs")
+                                } icon: {
+                                    Image(systemName: "doc.text.magnifyingglass")
+                                }
+                                .bitchatFont(size: 12, weight: .semibold)
+                                .foregroundColor(palette.accent)
+                            }
+                            .buttonStyle(.plain)
+
+                            Spacer()
+
+                            Button {
+                                SecureLogger.clearBuffer()
+                                debugLogCount = SecureLogger.bufferedEntryCount
+                            } label: {
+                                Text(verbatim: "Clear")
+                                    .bitchatFont(size: 12)
+                                    .foregroundColor(palette.alertRed)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+            }
+            .onAppear {
+                debugLogLevel = SecureLogger.minimumLevel
+                debugLogCount = SecureLogger.bufferedEntryCount
+            }
+            .sheet(isPresented: $showDebugLogsSheet, onDismiss: {
+                debugLogCount = SecureLogger.bufferedEntryCount
+            }) {
+                DebugLogSheetView()
+            }
+            #endif
 
             // Danger zone
             if onPanicWipe != nil {
@@ -812,6 +1075,30 @@ struct AppInfoView: View {
             }
         }
         .padding()
+    }
+
+    @ViewBuilder
+    private var pushWakeupStatusLabel: some View {
+        switch pushWakeupService.state {
+        case .registered(let host, _):
+            Text(String(localized: "push.wakeup.status.registered", defaultValue: "Registered on \(host)", comment: "Status shown when background push wake-ups are registered with a gateway"))
+                .bitchatFont(size: 11)
+                .foregroundColor(palette.accent)
+        case .registering:
+            Text(String(localized: "push.wakeup.status.registering", defaultValue: "Registering with push gateway…", comment: "Status shown while registering with the push gateway"))
+                .bitchatFont(size: 11)
+                .foregroundColor(secondaryTextColor)
+        case .awaitingToken:
+            Text(String(localized: "push.wakeup.status.awaiting_token", defaultValue: "Waiting for APNs device token…", comment: "Status shown while waiting for iOS APNs token"))
+                .bitchatFont(size: 11)
+                .foregroundColor(secondaryTextColor)
+        case .failed(let message):
+            Text(message)
+                .bitchatFont(size: 11)
+                .foregroundColor(palette.alertRed)
+        case .disabled:
+            EmptyView()
+        }
     }
 
     private func selectLanguage(_ code: String?) {

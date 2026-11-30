@@ -1631,6 +1631,63 @@ struct MessageRouterTests {
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(sendAttempts == 2)
     }
+
+    @Test @MainActor
+    func nostrRetry_doesNotResendWhileRetryAwaitsRelayOK() async throws {
+        let peerID = PeerID(hexData: Data(repeating: 0xAA, count: 32))
+        let peerIdentity = try NostrIdentity.generate()
+        let senderIdentity = try NostrIdentity.generate()
+        let relaySubject = CurrentValueSubject<Bool, Never>(true)
+
+        var sendAttempts = 0
+        var pendingCompletions: [@MainActor (Bool) -> Void] = []
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { senderIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    sendAttempts += 1
+                    pendingCompletions.append(completion)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        nostr.updateAdditionalNostrRoutes([peerID: peerIdentity.publicKeyHex])
+        let router = MessageRouter(transports: [nostr])
+        var sentMessageIDs: [String] = []
+        router.onMessageSent = { id, _ in sentMessageIDs.append(id) }
+        nostr.onPrivateMessageSendResult = { id, peer, accepted in
+            router.handleNostrPrivateMessageSendResult(messageID: id, peerID: peer, accepted: accepted)
+        }
+
+        router.sendPrivate("hey there", to: peerID, recipientNickname: "Bob", messageID: "nostr-in-flight-1")
+        #expect(await TestHelpers.waitUntil({ sendAttempts == 1 }, timeout: TestConstants.settleTimeout))
+        pendingCompletions.removeFirst()(false)
+
+        router.retryUnconfirmedNostrMessages()
+        #expect(await TestHelpers.waitUntil({ sendAttempts == 2 }, timeout: TestConstants.settleTimeout))
+
+        // The 15 s retry timer runs this same sweep. While send 2 still waits
+        // for its relay OK, the sweep must not send the message again.
+        router.retryUnconfirmedNostrMessages()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(sendAttempts == 2)
+
+        // If send 2 is rejected, the message is retried again.
+        pendingCompletions.removeFirst()(false)
+        router.retryUnconfirmedNostrMessages()
+        #expect(await TestHelpers.waitUntil({ sendAttempts == 3 }, timeout: TestConstants.settleTimeout))
+        pendingCompletions.removeFirst()(true)
+        #expect(sentMessageIDs == ["nostr-in-flight-1"])
+    }
 }
 
 /// Mutable wall clock injected into `MessageRouter` so TTL expiry is testable

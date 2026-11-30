@@ -89,7 +89,7 @@ final class GeoPresenceTracker {
             if logged {
                 SecureLogger.info(
                     "GeoTeleport: mark peer teleported key=\(key.prefix(8))… total=\(context.teleportedGeoCount)",
-                    category: .session
+                    category: .nostr
                 )
             }
         }

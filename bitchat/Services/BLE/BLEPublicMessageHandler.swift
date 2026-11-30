@@ -66,7 +66,7 @@ final class BLEPublicMessageHandler {
         case .reject(.selfEcho):
             return false
         case .reject(.staleBroadcast(let ageSeconds)):
-            SecureLogger.debug("⏰ Ignoring stale broadcast message from \(peerID.id.prefix(8))… (age: \(ageSeconds)s)", category: .session)
+            SecureLogger.debug("⏰ Ignoring stale broadcast message from \(peerID.id.prefix(8))… (age: \(ageSeconds)s)", category: .ble)
             return false
         }
 
@@ -126,10 +126,10 @@ final class BLEPublicMessageHandler {
         }
 
         guard let content = String(data: packet.payload, encoding: .utf8) else {
-            SecureLogger.error("❌ Failed to decode message payload as UTF-8", category: .session)
+            SecureLogger.error("❌ Failed to decode message payload as UTF-8", category: .ble)
             return false
         }
-        SecureLogger.debug("💬 [\(senderNickname)] TTL:\(packet.ttl) chars=\(content.count) bytes=\(packet.payload.count)", category: .session)
+        SecureLogger.debug("💬 [\(senderNickname)] TTL:\(packet.ttl) chars=\(content.count) bytes=\(packet.payload.count)", category: .ble)
 
         let ts = Date(timeIntervalSince1970: Double(packet.timestamp) / 1000)
         let messageID: String?

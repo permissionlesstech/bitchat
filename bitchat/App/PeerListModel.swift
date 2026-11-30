@@ -153,6 +153,7 @@ enum InboxPinnedChats {
 /// Persists muted chat keys for the Chats inbox. Cleared on panic wipe.
 enum InboxMutedChats {
     static let storageKey = "inbox.mutedChatKeys"
+    static let didChangeNotification = Notification.Name("bitchat.inboxMutedChatsDidChange")
     private static let cache = LockedDefaultsKeySetCache(storageKey: storageKey)
 
     static func mutedKeys(in defaults: UserDefaults = .standard) -> Set<String> {
@@ -165,15 +166,19 @@ enum InboxMutedChats {
 
     @discardableResult
     static func toggle(_ key: String, in defaults: UserDefaults = .standard) -> Bool {
-        cache.toggle(key, in: defaults)
+        let result = cache.toggle(key, in: defaults)
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
+        return result
     }
 
     static func unmute(_ key: String, in defaults: UserDefaults = .standard) {
         cache.remove(key, in: defaults)
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 
     static func clear(in defaults: UserDefaults = .standard) {
         cache.clear(in: defaults)
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 }
 
@@ -269,6 +274,7 @@ final class PeerListModel {
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private var refreshScheduled = false
     @ObservationIgnored private var dirtySections: RefreshSections = []
+    @ObservationIgnored private var lastVisibleDisplayNameRevision: UInt64 = 0
 
     init(
         chatViewModel: ChatViewModel,
@@ -287,6 +293,7 @@ final class PeerListModel {
         self.locationPresenceStore = locationPresenceStore ?? chatViewModel.locationPresenceStore
         self.favoritesProvider = favoritesProvider
         self.allPeers = chatViewModel.allPeers
+        self.lastVisibleDisplayNameRevision = chatViewModel.participantTracker.visibleDisplayNameRevision
 
         bind()
         refresh(sections: .all)
@@ -544,11 +551,11 @@ final class PeerListModel {
                       MessageInteractionCodec.parseReaction(from: message.content) == nil else {
                     return false
                 }
-                let preview = MessageInteractionCodec.formattedPreview(
-                    for: message.content,
-                    sender: row.isGroup ? message.sender : nil
+                return MessageInteractionCodec.matchesFormattedPreview(
+                    content: message.content,
+                    sender: row.isGroup ? message.sender : nil,
+                    trimmedQuery: query
                 )
-                return preview.localizedCaseInsensitiveContains(query)
             }) {
                 if bestMessage == nil || hit.timestamp > bestMessage!.timestamp {
                     bestMessage = hit
@@ -592,6 +599,14 @@ final class PeerListModel {
             }
             .store(in: &cancellables)
 
+        locationPresenceStore.$geoNicknames
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.setNeedsRefresh([.geohash, .recent, .inbox])
+            }
+            .store(in: &cancellables)
+
         conversations.$unreadConversations
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -601,11 +616,13 @@ final class PeerListModel {
 
         // Direct-conversation changes reorder or create recent-chat and inbox
         // rows. Filtered to `.direct` so public-timeline traffic never
-        // triggers a rebuild, and scoped to `.recent`/`.inbox` so mesh and
-        // geohash rosters aren't rebuilt on every DM.
+        // triggers a rebuild, `.statusChanged` is ignored (delivery ticks don't
+        // affect inbox/recent rows), and scoped to `.recent`/`.inbox` so mesh
+        // and geohash rosters aren't rebuilt on every DM.
         conversations.changes
             .receive(on: DispatchQueue.main)
             .sink { [weak self] change in
+                if case .statusChanged = change { return }
                 guard case .direct = Self.changedConversationID(change) else { return }
                 self?.setNeedsRefresh([.recent, .inbox])
             }
@@ -628,6 +645,7 @@ final class PeerListModel {
         NotificationCenter.default.publisher(for: .favoriteStatusChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
+                self?.groupInviteCandidateRevision &+= 1
                 self?.setNeedsRefresh([.mesh, .inbox])
             }
             .store(in: &cancellables)
@@ -656,6 +674,7 @@ final class PeerListModel {
         chatViewModel.nostrPeerRouteStore.$routes
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
+                self?.groupInviteCandidateRevision &+= 1
                 self?.setNeedsRefresh([.mesh, .inbox])
             }
             .store(in: &cancellables)
@@ -663,7 +682,15 @@ final class PeerListModel {
         chatViewModel.participantTracker.$visiblePeople
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh([.geohash, .recent, .inbox])
+                guard let self else { return }
+                self.geohashParticipantRevision &+= 1
+                var sections: RefreshSections = [.geohash, .recent]
+                let displayNameRev = self.chatViewModel.participantTracker.visibleDisplayNameRevision
+                if displayNameRev != self.lastVisibleDisplayNameRevision {
+                    self.lastVisibleDisplayNameRevision = displayNameRev
+                    sections.insert(.inbox)
+                }
+                self.setNeedsRefresh(sections)
             }
             .store(in: &cancellables)
 
@@ -695,6 +722,13 @@ final class PeerListModel {
     func refreshNow() {
         dirtySections = []
         refresh(sections: .all)
+    }
+
+    /// Scoped refresh for the geohash people drawer without rebuilding mesh,
+    /// groups, recent chats, or inbox rows.
+    func refreshGeohashNow() {
+        dirtySections.remove(.geohash)
+        refresh(sections: .geohash)
     }
 
     /// Coalesces bursts of triggers into one rebuild per main-queue turn: a
@@ -761,10 +795,13 @@ final class PeerListModel {
                 }
             }
 
-            if self.meshRows != built { self.meshRows = built }
+            let meshChanged = self.meshRows != built
+            if meshChanged {
+                self.meshRows = built
+                groupInviteCandidateRevision &+= 1
+            }
             if reachableMeshPeerCount != meshCounts.reachable { reachableMeshPeerCount = meshCounts.reachable }
             if connectedMeshPeerCount != meshCounts.connected { connectedMeshPeerCount = meshCounts.connected }
-            groupInviteCandidateRevision &+= 1
             nextMeshRows = built
         } else {
             nextMeshRows = self.meshRows
@@ -773,9 +810,11 @@ final class PeerListModel {
         let nextGeohashPeople: [GeohashPersonRow]
         if sections.contains(.geohash) {
             let built = buildGeohashPeople()
-            if self.geohashPeople != built { self.geohashPeople = built }
+            if self.geohashPeople != built {
+                self.geohashPeople = built
+                geohashParticipantRevision &+= 1
+            }
             if visibleGeohashPeerCount != built.count { visibleGeohashPeerCount = built.count }
-            geohashParticipantRevision &+= 1
             nextGeohashPeople = built
         } else {
             nextGeohashPeople = self.geohashPeople

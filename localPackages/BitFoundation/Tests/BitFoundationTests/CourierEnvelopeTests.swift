@@ -94,6 +94,13 @@ struct CourierEnvelopeTests {
         #expect(decoded == makeEnvelope())
     }
 
+    @Test func decodeRejectsATrailingByte() throws {
+        let encoded = try #require(makeEnvelope().encode())
+        #expect(CourierEnvelope.decode(encoded) == makeEnvelope())
+        // A lone byte after the last TLV is shorter than a TLV header.
+        #expect(CourierEnvelope.decode(encoded + Data([0x7F])) == nil)
+    }
+
     @Test func decodeOffsetSlice() throws {
         // Decoder must handle slices with non-zero startIndex.
         let encoded = try #require(makeEnvelope().encode())

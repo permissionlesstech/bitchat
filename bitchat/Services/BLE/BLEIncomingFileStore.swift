@@ -319,7 +319,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
             try data.write(to: destination, options: options)
             return destination
         } catch {
-            SecureLogger.error("❌ Failed to persist incoming media: \(error)", category: .session)
+            SecureLogger.error("❌ Failed to persist incoming media: \(error)", category: .media)
             return nil
         }
     }
@@ -377,7 +377,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         } catch {
             SecureLogger.warning(
                 "⚠️ Failed to remove explicitly deleted legacy media: \(error)",
-                category: .session
+                category: .media
             )
             return false
         }
@@ -392,7 +392,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         } catch {
             SecureLogger.warning(
                 "⚠️ Failed to roll back uncommitted incoming media: \(error)",
-                category: .session
+                category: .media
             )
         }
     }
@@ -407,7 +407,8 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     func enforceQuota(reservingBytes: Int, isPrivate: Bool = false) {
         do {
             let base = try filesDirectory()
-            var allFiles: [(url: URL, size: Int64, modified: Date, isPrivateOwned: Bool)] = []
+            var rawFiles: [(url: URL, relativePath: String, size: Int64, modified: Date)] = []
+            var currentUsage: Int64 = 0
 
             for subdirectory in Self.incomingSubdirectories {
                 let dir = base.appendingPathComponent(subdirectory, isDirectory: true)
@@ -422,28 +423,38 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                     guard let attrs = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
                           let size = attrs.fileSize,
                           let modified = attrs.contentModificationDate else { continue }
+                    let size64 = Int64(size)
+                    currentUsage += size64
                     let relativePath = "\(subdirectory)/\(fileURL.lastPathComponent)"
-                    // Fail closed if the receipt ledger is temporarily unreadable so
-                    // public arrivals cannot evict committed private media.
-                    let isPrivateOwned = privateMediaReceipts.isPayloadOwned(relativePath: relativePath) ?? true
-                    allFiles.append((url: fileURL, size: Int64(size), modified: modified, isPrivateOwned: isPrivateOwned))
+                    rawFiles.append((url: fileURL, relativePath: relativePath, size: size64, modified: modified))
                 }
             }
 
-            let currentUsage = allFiles.reduce(0) { $0 + $1.size }
             let targetUsage = quotaBytes - Int64(reservingBytes)
+            // Fast path: when under quota, skip loading/scanning the receipt ledger completely.
             guard currentUsage > targetUsage else { return }
 
+            // Single O(R) snapshot of owned private-media paths instead of O(F * R).
+            // Fail closed (`ownedPaths == nil` => treat every file as private-owned)
+            // so public arrivals can never evict committed private media if unreadable.
+            let ownedPaths = privateMediaReceipts.ownedPayloadRelativePaths()
             let needToFree = currentUsage - targetUsage
             let protectedPaths = pendingDeliveryTracker.pendingDeliveryPathsSnapshot()
-            let candidates = allFiles
-                .filter { isPrivate || !$0.isPrivateOwned }
-                .sorted { lhs, rhs in
-                    if lhs.isPrivateOwned != rhs.isPrivateOwned {
-                        return !lhs.isPrivateOwned
-                    }
-                    return lhs.modified < rhs.modified
+
+            var candidates: [(url: URL, size: Int64, modified: Date, isPrivateOwned: Bool)] = []
+            candidates.reserveCapacity(rawFiles.count)
+            for file in rawFiles {
+                let isPrivateOwned = ownedPaths?.contains(file.relativePath) ?? true
+                if isPrivate || !isPrivateOwned {
+                    candidates.append((url: file.url, size: file.size, modified: file.modified, isPrivateOwned: isPrivateOwned))
                 }
+            }
+            candidates.sort { lhs, rhs in
+                if lhs.isPrivateOwned != rhs.isPrivateOwned {
+                    return !lhs.isPrivateOwned
+                }
+                return lhs.modified < rhs.modified
+            }
             var freedSpace: Int64 = 0
             for file in candidates {
                 guard freedSpace < needToFree else { break }

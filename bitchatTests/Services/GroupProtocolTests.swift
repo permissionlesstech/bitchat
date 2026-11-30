@@ -156,18 +156,19 @@ struct GroupProtocolTests {
     }
 
     @Test func rosterCapIsEnforcedOnTheWire() {
-        // 17 members cannot be encoded (hard cap is 16)…
-        let seventeen = (0..<17).map { TestIdentity(seed: UInt8($0 + 1)).member }
-        #expect(GroupRosterCoding.encode(seventeen) == nil)
+        let cap = BitchatGroup.maxMembers
+        // cap + 1 members cannot be encoded…
+        let overCap = (0..<(cap + 1)).map { TestIdentity(seed: UInt8($0 + 1)).member }
+        #expect(GroupRosterCoding.encode(overCap) == nil)
 
-        // …and a hand-built blob claiming 17 members fails to decode.
-        let sixteen = (0..<16).map { TestIdentity(seed: UInt8($0 + 1)).member }
-        guard var blob = GroupRosterCoding.encode(sixteen) else {
-            Issue.record("16-member roster should encode")
+        // …and a hand-built blob claiming cap + 1 members fails to decode.
+        let atCap = (0..<cap).map { TestIdentity(seed: UInt8($0 + 1)).member }
+        guard var blob = GroupRosterCoding.encode(atCap) else {
+            Issue.record("Max-cap roster should encode")
             return
         }
-        #expect(GroupRosterCoding.decode(blob)?.count == 16)
-        blob[blob.startIndex] = 17
+        #expect(GroupRosterCoding.decode(blob)?.count == cap)
+        blob[blob.startIndex] = UInt8(cap + 1)
         #expect(GroupRosterCoding.decode(blob) == nil)
     }
 

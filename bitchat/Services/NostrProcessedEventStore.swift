@@ -206,7 +206,7 @@ final class NostrProcessedEventStore {
             }
             return true
         } catch {
-            SecureLogger.error("Failed to persist processed Nostr events: \(error)", category: .session)
+            SecureLogger.error("Failed to persist processed Nostr events: \(error)", category: .nostr)
             return false
         }
     }

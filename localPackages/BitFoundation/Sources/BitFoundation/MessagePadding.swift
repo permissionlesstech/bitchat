@@ -21,30 +21,37 @@ struct MessagePadding {
     // (single-byte PKCS#7 wire format, 100% compatible with existing unpad).
     static let blockSizes = [256, 512, 768, 1024, 1280, 1536, 1792, 2048]
     
-    // Add PKCS#7-style padding to reach target size
-    static func pad(_ data: Data, toSize targetSize: Int) -> Data {
-        guard data.count < targetSize else { return data }
-        
-        let paddingNeeded = targetSize - data.count
+    // Add PKCS#7-style padding in place without triggering COW copy
+    static func padInPlace(_ data: inout Data, toSize targetSize: Int) {
+        let oldCount = data.count
+        guard oldCount < targetSize else { return }
+
+        let paddingNeeded = targetSize - oldCount
         // Constrain to 255 to fit a single-byte pad length marker
-        guard paddingNeeded > 0 && paddingNeeded <= 255 else { return data }
-        
-        var padded = data
-        let oldCount = padded.count
-        padded.count = targetSize
+        guard paddingNeeded > 0 && paddingNeeded <= 255 else { return }
+
+        data.count = targetSize
         // PKCS#7: fill tail directly via memset-equivalent without temp Array allocation.
-        padded.withUnsafeMutableBytes { raw in
+        data.withUnsafeMutableBytes { raw in
             guard let base = raw.baseAddress else { return }
             base.advanced(by: oldCount).initializeMemory(as: UInt8.self, repeating: UInt8(paddingNeeded), count: paddingNeeded)
         }
+    }
+
+    // Add PKCS#7-style padding to reach target size
+    // periphery:ignore - exercised directly by BitFoundationTests
+    static func pad(_ data: Data, toSize targetSize: Int) -> Data {
+        var padded = data
+        padInPlace(&padded, toSize: targetSize)
         return padded
     }
-    
-    // Remove padding from data
-    static func unpad(_ data: Data) -> Data {
+
+    /// Returns the unpadded length when valid PKCS#7 padding is present, or `nil`
+    /// if the buffer does not end in valid padding (zero-copy check).
+    static func unpaddedCount(for data: Data) -> Int? {
         let count = data.count
-        guard count > 0 else { return data }
-        let start = data.withUnsafeBytes { raw -> Int? in
+        guard count > 0 else { return nil }
+        return data.withUnsafeBytes { raw -> Int? in
             guard let bytes = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
             let last = bytes[count &- 1]
             let paddingLength = Int(last)
@@ -57,7 +64,12 @@ struct MessagePadding {
             }
             return startIdx
         }
-        guard let start else { return data }
+    }
+
+    // Remove padding from data
+    // periphery:ignore - exercised directly by BitFoundationTests
+    static func unpad(_ data: Data) -> Data {
+        guard let start = unpaddedCount(for: data) else { return data }
         return Data(data[data.startIndex..<(data.startIndex + start)])
     }
     

@@ -30,7 +30,6 @@ struct NoticesView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @State private var tab: Tab
-    @State private var draft: String = ""
     @State private var urgent = false
     /// Days until the notice fades; `permanentExpiry` (geo default) means no
     /// NIP-40 tag — the note stays until its relay drops it.
@@ -501,6 +500,66 @@ struct NoticesView: View {
     }
 
     private var composer: some View {
+        NoticesComposerBar(
+            tab: tab,
+            permanentExpiry: Self.permanentExpiry,
+            maxDraftLines: maxDraftLines,
+            urgent: $urgent,
+            expiryDays: $expiryDays,
+            onSubmit: { content in send(content) }
+        )
+    }
+
+    private func send(_ content: String) -> Bool {
+        guard let geohash = activeGeohash else { return false }
+
+        // ∞ (geo default): a pure relay note with no NIP-40 tag. It skips
+        // the mesh board deliberately — a board copy must fade within days,
+        // which would contradict the permanence the user just picked.
+        if tab == .geo, expiryDays == Self.permanentExpiry {
+            guard let manager = activeNotesManager else { return false }
+            manager.send(content: content, nickname: senderNickname, expiresAt: nil)
+            urgent = false
+            return true
+        }
+
+        // Expiring posts go to the board and are bridged to Nostr by
+        // BoardManager, so mesh and internet see the same notice with the
+        // chosen expiry (expiresAt on mesh, NIP-40 on the bridged note).
+        // Urgency is mesh-only.
+        let sent = board.createPost(
+            content: content,
+            geohash: geohash,
+            urgent: tab == .mesh && urgent,
+            expiryDays: expiryDays,
+            nickname: senderNickname
+        )
+        if sent {
+            urgent = false
+        }
+        return sent
+    }
+}
+
+/// Isolated composer child view so typing in the Notices sheet never
+/// invalidates `NoticesView.body` or re-merges `NoticesList`.
+private struct NoticesComposerBar: View {
+    let tab: NoticesView.Tab
+    let permanentExpiry: Int
+    let maxDraftLines: Int
+    @Binding var urgent: Bool
+    @Binding var expiryDays: Int
+    let onSubmit: (String) -> Bool
+
+    @ThemedPalette private var palette
+    @State private var draft: String = ""
+
+    private var sendEnabled: Bool {
+        let trimmed = draft.trimmed
+        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 if tab == .mesh {
@@ -510,7 +569,7 @@ struct NoticesView: View {
                         HStack(spacing: 4) {
                             Image(systemName: urgent ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
                                 .font(.system(size: 11, weight: .semibold))
-                            Text(Strings.urgentToggle)
+                            Text(NoticesView.Strings.urgentToggle)
                                 .bitchatFont(size: 11, weight: .semibold)
                         }
                         .padding(.horizontal, 9)
@@ -524,13 +583,13 @@ struct NoticesView: View {
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(Strings.urgentToggle)
+                    .accessibilityLabel(NoticesView.Strings.urgentToggle)
                 }
 
                 Spacer()
 
                 HStack(spacing: 4) {
-                    Text(Strings.expiryLabel)
+                    Text(NoticesView.Strings.expiryLabel)
                         .bitchatFont(size: 11)
                         .foregroundColor(palette.secondary)
                         .padding(.trailing, 2)
@@ -538,10 +597,10 @@ struct NoticesView: View {
                     let expiryOptions: [(tag: Int, label: String, a11y: String)] = {
                         var options: [(Int, String, String)] = []
                         if tab == .geo {
-                            options.append((Self.permanentExpiry, "∞", Strings.permanentOption))
+                            options.append((permanentExpiry, "∞", NoticesView.Strings.permanentOption))
                         }
                         for days in [1, 3, 7] {
-                            let label = Strings.expiryDaysOption(days)
+                            let label = NoticesView.Strings.expiryDaysOption(days)
                             options.append((days, label, label))
                         }
                         return options
@@ -568,7 +627,7 @@ struct NoticesView: View {
             .padding(.horizontal, 14)
 
             HStack(alignment: .bottom, spacing: 8) {
-                TextField(Strings.placeholder, text: $draft, axis: .vertical)
+                TextField(NoticesView.Strings.placeholder, text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .bitchatFont(size: 15)
                     .foregroundColor(palette.primary)
@@ -578,7 +637,12 @@ struct NoticesView: View {
                     .themedInputBackground()
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Button(action: send) {
+                Button {
+                    guard let content = draft.trimmedOrNilIfEmpty else { return }
+                    if onSubmit(content) {
+                        draft = ""
+                    }
+                } label: {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 26, weight: .medium))
                         .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
@@ -586,7 +650,7 @@ struct NoticesView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!sendEnabled)
-                .accessibilityLabel(Strings.send)
+                .accessibilityLabel(NoticesView.Strings.send)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
@@ -594,42 +658,6 @@ struct NoticesView: View {
         }
         .padding(.top, 6)
         .padding(.bottom, 4)
-    }
-
-    private var sendEnabled: Bool {
-        let trimmed = draft.trimmed
-        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes
-    }
-
-    private func send() {
-        guard let geohash = activeGeohash, let content = draft.trimmedOrNilIfEmpty else { return }
-
-        // ∞ (geo default): a pure relay note with no NIP-40 tag. It skips
-        // the mesh board deliberately — a board copy must fade within days,
-        // which would contradict the permanence the user just picked.
-        if tab == .geo, expiryDays == Self.permanentExpiry {
-            guard let manager = activeNotesManager else { return }
-            manager.send(content: content, nickname: senderNickname, expiresAt: nil)
-            draft = ""
-            urgent = false
-            return
-        }
-
-        // Expiring posts go to the board and are bridged to Nostr by
-        // BoardManager, so mesh and internet see the same notice with the
-        // chosen expiry (expiresAt on mesh, NIP-40 on the bridged note).
-        // Urgency is mesh-only.
-        let sent = board.createPost(
-            content: content,
-            geohash: geohash,
-            urgent: tab == .mesh && urgent,
-            expiryDays: expiryDays,
-            nickname: senderNickname
-        )
-        if sent {
-            draft = ""
-            urgent = false
-        }
     }
 }
 

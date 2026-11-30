@@ -1,0 +1,418 @@
+//
+// CrewRadarSheetView.swift
+// bitchat
+//
+// Offline Crew Mode radar & check-in sheet:
+// - Zero-tile offline compass/radar Canvas showing encrypted crew member pins
+//   by bearing & log-scaled distance over Bluetooth mesh or Nostr.
+// - Opt-in encrypted location sharing toggle (disabled in Stealth Mode).
+// - One-tap structured Check-In / "I'm Safe" / SOS buttons.
+// - One-tap Walkie-Talkie launch and Crew QR Invite sharing.
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import CoreLocation
+import SwiftUI
+
+struct CrewRadarSheetView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ThemedPalette private var palette
+    @ObservedObject private var radarStore = CrewRadarStore.shared
+    @ObservedObject private var locationManager = LocationStateManager.shared
+
+    let group: BitchatGroup
+    let crewInviteURL: URL?
+    let onSendLocationBeacon: (CrewLocationBeacon) -> Void
+    let onSendCheckIn: (CrewCheckInStatus, CrewLocationBeacon?) -> Void
+    let onOpenWalkieTalkie: () -> Void
+
+    @State private var showInviteCopied = false
+    @State private var statusBanner: String?
+    @State private var pendingPinBroadcast = false
+
+    private var isStealthMode: Bool {
+        PrivacyModeSettings.mode == .stealth
+    }
+
+    private var activePins: [CrewMemberPin] {
+        radarStore.activePins(for: group.groupID)
+    }
+
+    private var ownCoordinate: CLLocationCoordinate2D? {
+        locationManager.latestCrewCoordinate
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ThemedSheetHeader(
+                title: String(localized: "crew.radar.title", defaultValue: "Crew Radar", comment: "Title of the Offline Crew Mode radar sheet"),
+                subtitle: "#\(group.name) · \(group.members.count)/\(BitchatGroup.maxMembers)",
+                onClose: { dismiss() }
+            )
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    radarCanvasCard
+                    quickActionsCard
+                    checkInCard
+                    crewMembersCard
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 24)
+            }
+        }
+        .themedSheetBackground()
+        .foregroundColor(palette.primary)
+        .onAppear {
+            radarStore.pruneExpired()
+            if !isStealthMode && radarStore.isSharingLocation(for: group.groupID) {
+                locationManager.setCrewCoordinateCaptureEnabled(true)
+                locationManager.beginLiveRefresh()
+            }
+        }
+        .onDisappear {
+            pendingPinBroadcast = false
+            locationManager.endLiveRefresh()
+        }
+        .onChange(of: locationManager.permissionState) { _, newState in
+            if newState == .authorized, !isStealthMode, radarStore.isSharingLocation(for: group.groupID) {
+                locationManager.setCrewCoordinateCaptureEnabled(true)
+                locationManager.beginLiveRefresh()
+            }
+        }
+        .onChange(of: locationManager.latestCrewFixTimestamp) { _, _ in
+            guard pendingPinBroadcast,
+                  let beacon = currentBeaconIfSharing(maxAge: 30) else {
+                return
+            }
+            pendingPinBroadcast = false
+            onSendLocationBeacon(beacon)
+            statusBanner = String(localized: "crew.radar.pin_sent", defaultValue: "Encrypted pin sent to crew", comment: "Confirmation after broadcasting an encrypted location pin")
+        }
+        .task(id: radarStore.nextExpiryDate(for: group.groupID)) {
+            while !Task.isCancelled,
+                  let nextExpiry = radarStore.nextExpiryDate(for: group.groupID) {
+                let remaining = nextExpiry.timeIntervalSinceNow + 0.05
+                if remaining <= 0 {
+                    radarStore.pruneExpired()
+                    return
+                }
+                let delay = min(remaining, 3600.0)
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                radarStore.pruneExpired()
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 440, minHeight: 560)
+        #endif
+    }
+
+    private var radarCanvasCard: some View {
+        ThemedCard {
+            VStack(spacing: 10) {
+                ZStack {
+                    Canvas { ctx, size in
+                        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                        let maxRadius = min(size.width, size.height) / 2 - 16
+
+                        // Concentric range rings
+                        for ring in 1...3 {
+                            let r = maxRadius * CGFloat(ring) / 3.0
+                            let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+                            ctx.stroke(Path(ellipseIn: rect), with: .color(.secondary.opacity(0.25)), lineWidth: 1)
+                        }
+
+                        // Crosshairs
+                        var hLine = Path()
+                        hLine.move(to: CGPoint(x: center.x - maxRadius, y: center.y))
+                        hLine.addLine(to: CGPoint(x: center.x + maxRadius, y: center.y))
+                        ctx.stroke(hLine, with: .color(.secondary.opacity(0.2)), lineWidth: 1)
+
+                        var vLine = Path()
+                        vLine.move(to: CGPoint(x: center.x, y: center.y - maxRadius))
+                        vLine.addLine(to: CGPoint(x: center.x, y: center.y + maxRadius))
+                        ctx.stroke(vLine, with: .color(.secondary.opacity(0.2)), lineWidth: 1)
+
+                        // Self center dot
+                        let selfRect = CGRect(x: center.x - 5, y: center.y - 5, width: 10, height: 10)
+                        ctx.fill(Path(ellipseIn: selfRect), with: .color(.blue))
+
+                        // Plot crew pins using log-scaled distance (10m..10km)
+                        guard let me = ownCoordinate else { return }
+                        for pin in activePins {
+                            guard let loc = pin.location else { continue }
+                            let vec = CrewRadarStore.relativeVector(
+                                fromLat: me.latitude,
+                                fromLon: me.longitude,
+                                toLat: loc.latitude,
+                                toLon: loc.longitude
+                            )
+                            let norm = min(1.0, max(0.12, log10(max(10.0, vec.distanceMeters)) / 4.0))
+                            let rad = (vec.bearingDegrees - 90.0) * .pi / 180.0
+                            let px = center.x + CGFloat(cos(rad)) * maxRadius * CGFloat(norm)
+                            let py = center.y + CGFloat(sin(rad)) * maxRadius * CGFloat(norm)
+                            let dotColor: Color = (pin.checkIn?.status == .sos || pin.checkIn?.status == .needHelp) ? .red : .green
+                            let pinRect = CGRect(x: px - 6, y: py - 6, width: 12, height: 12)
+                            ctx.fill(Path(ellipseIn: pinRect), with: .color(dotColor))
+                        }
+                    }
+                    .frame(height: 210)
+
+                    VStack {
+                        Text(verbatim: "N")
+                            .bitchatFont(size: 10, weight: .bold)
+                            .foregroundColor(palette.secondary)
+                        Spacer()
+                        Text(verbatim: "S")
+                            .bitchatFont(size: 10, weight: .bold)
+                            .foregroundColor(palette.secondary)
+                    }
+                    .frame(height: 210)
+                }
+
+                if let statusBanner {
+                    Text(verbatim: statusBanner)
+                        .bitchatFont(size: 11, weight: .medium)
+                        .foregroundColor(palette.accent)
+                }
+            }
+        }
+    }
+
+    private var quickActionsCard: some View {
+        ThemedCard {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle(isOn: Binding(
+                    get: { radarStore.isSharingLocation(for: group.groupID) },
+                    set: { enabled in
+                        radarStore.setLocationSharing(enabled, for: group.groupID)
+                        locationManager.setCrewCoordinateCaptureEnabled(enabled)
+                        if enabled {
+                            locationManager.enableLocationChannels()
+                            locationManager.beginLiveRefresh()
+                            broadcastCurrentPinIfAvailable()
+                        } else {
+                            pendingPinBroadcast = false
+                            locationManager.endLiveRefresh()
+                        }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(String(localized: "crew.radar.share_pin_title", defaultValue: "Share encrypted pin with crew", comment: "Toggle to broadcast encrypted GPS pin to group members"))
+                            .bitchatFont(size: 13, weight: .semibold)
+                        Text(
+                            isStealthMode
+                                ? String(localized: "crew.radar.stealth_disabled", defaultValue: "Disabled in Stealth Mode", comment: "Notice that crew location sharing is disabled in Stealth Mode")
+                                : String(localized: "crew.radar.share_pin_subtitle", defaultValue: "End-to-end encrypted to this group only. Works offline over Bluetooth.", comment: "Subtitle explaining encrypted crew pin sharing")
+                        )
+                        .bitchatFont(size: 11)
+                        .foregroundColor(palette.secondary)
+                    }
+                }
+                .disabled(isStealthMode)
+
+                HStack(spacing: 10) {
+                    Button {
+                        broadcastCurrentPinIfAvailable()
+                    } label: {
+                        Label(
+                            String(localized: "crew.radar.ping_now", defaultValue: "Update Pin", comment: "Button to immediately broadcast an encrypted location pin to the crew"),
+                            systemImage: "location.fill"
+                        )
+                        .bitchatFont(size: 12, weight: .semibold)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(palette.accent.opacity(0.15))
+                        .foregroundColor(palette.accent)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isStealthMode)
+
+                    Button {
+                        dismiss()
+                        onOpenWalkieTalkie()
+                    } label: {
+                        Label(
+                            String(localized: "crew.radar.walkie_talkie", defaultValue: "Walkie-Talkie", comment: "Button to jump from Crew Radar straight into group push-to-talk"),
+                            systemImage: "radio"
+                        )
+                        .bitchatFont(size: 12, weight: .semibold)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(palette.accentBlue.opacity(0.15))
+                        .foregroundColor(palette.accentBlue)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let crewInviteURL {
+                    Button {
+                        ClipboardHelper.copy(crewInviteURL.absoluteString)
+                        showInviteCopied = true
+                        statusBanner = String(localized: "crew.invite.copied", defaultValue: "Crew invite link copied", comment: "Confirmation after copying a Crew invite link")
+                    } label: {
+                        Label(
+                            showInviteCopied
+                                ? String(localized: "crew.invite.copied", defaultValue: "Crew invite link copied", comment: "Confirmation after copying a Crew invite link")
+                                : String(localized: "crew.invite.copy_link", defaultValue: "Copy Crew Invite Link", comment: "Button to copy the universal Crew invite link"),
+                            systemImage: "qrcode"
+                        )
+                        .bitchatFont(size: 12, weight: .semibold)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(palette.secondary.opacity(0.14))
+                        .foregroundColor(palette.primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var checkInCard: some View {
+        ThemedCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(String(localized: "crew.checkin.title", defaultValue: "Quick Check-In", comment: "Section header for structured Crew check-in buttons"))
+                    .bitchatFont(size: 13, weight: .semibold)
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    checkInButton(.safe, label: String(localized: "crew.checkin.safe", defaultValue: "I'm Safe", comment: "Crew check-in button for safe status"), tint: .green)
+                    checkInButton(.moving, label: String(localized: "crew.checkin.moving", defaultValue: "Moving", comment: "Crew check-in button for moving status"), tint: palette.accentBlue)
+                    checkInButton(.atMeetup, label: String(localized: "crew.checkin.meetup", defaultValue: "At Meetup", comment: "Crew check-in button for meetup status"), tint: palette.accent)
+                    checkInButton(.sos, label: String(localized: "crew.checkin.sos", defaultValue: "Need Help / SOS", comment: "Crew check-in button for SOS emergency status"), tint: .red)
+                }
+            }
+        }
+    }
+
+    private func checkInButton(_ status: CrewCheckInStatus, label: String, tint: Color) -> some View {
+        Button {
+            let beacon = currentBeaconIfSharing()
+            onSendCheckIn(status, beacon)
+            statusBanner = "\(status.emoji) \(label)"
+        } label: {
+            Text(verbatim: "\(status.emoji) \(label)")
+                .bitchatFont(size: 12, weight: .semibold)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(tint.opacity(0.16))
+                .foregroundColor(tint)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var crewMembersCard: some View {
+        ThemedCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(String(localized: "crew.radar.pins_title", defaultValue: "Active Crew Pins", comment: "Section header listing crew members sharing pins or check-ins"))
+                    .bitchatFont(size: 13, weight: .semibold)
+
+                if activePins.isEmpty {
+                    Text(String(localized: "crew.radar.empty", defaultValue: "No crew pins yet. Members who tap Update Pin or Check-In appear here.", comment: "Empty state text when no crew members have shared pins"))
+                        .bitchatFont(size: 12)
+                        .foregroundColor(palette.secondary)
+                } else {
+                    ForEach(activePins) { pin in
+                        HStack(spacing: 10) {
+                            Text(verbatim: pin.checkIn?.status.emoji ?? "📍")
+                                .font(.system(size: 16))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: pin.nickname)
+                                    .bitchatFont(size: 13, weight: .semibold)
+                                Text(verbatim: detailLine(for: pin))
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(palette.secondary)
+                            }
+                            Spacer()
+                            if let battery = pin.location?.batteryPercent ?? pin.checkIn?.batteryPercent {
+                                Text(verbatim: "\(battery)%")
+                                    .bitchatFont(size: 11, weight: .medium)
+                                    .foregroundColor(battery <= 20 ? .red : palette.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func detailLine(for pin: CrewMemberPin) -> String {
+        var parts: [String] = []
+        if let loc = pin.location, let me = ownCoordinate {
+            let vec = CrewRadarStore.relativeVector(
+                fromLat: me.latitude,
+                fromLon: me.longitude,
+                toLat: loc.latitude,
+                toLon: loc.longitude
+            )
+            parts.append("\(vec.formattedDistance) \(vec.cardinalDirection)")
+        } else if pin.location != nil {
+            parts.append("GPS pin")
+        }
+        if let checkIn = pin.checkIn {
+            parts.append(checkIn.status.fallbackText)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func currentBeaconIfSharing(
+        maxAge: TimeInterval = LocationStateManager.maxCrewFixAgeSeconds
+    ) -> CrewLocationBeacon? {
+        guard !isStealthMode,
+              radarStore.isSharingLocation(for: group.groupID),
+              let fix = locationManager.freshCrewCoordinate(maxAge: maxAge) else {
+            return nil
+        }
+        let acc = UInt16(min(65_535, max(1, Int(fix.accuracyMeters))))
+        return CrewLocationBeacon(
+            latitude: fix.coordinate.latitude,
+            longitude: fix.coordinate.longitude,
+            accuracyMeters: acc,
+            headingDegrees: nil,
+            batteryPercent: Self.currentBatteryPercent(),
+            ttlSeconds: 1800
+        )
+    }
+
+    private func broadcastCurrentPinIfAvailable() {
+        guard !isStealthMode else { return }
+        if !radarStore.isSharingLocation(for: group.groupID) {
+            radarStore.setLocationSharing(true, for: group.groupID)
+        }
+        locationManager.setCrewCoordinateCaptureEnabled(true)
+        locationManager.enableLocationChannels()
+        locationManager.beginLiveRefresh()
+        locationManager.refreshChannels()
+        // Only broadcast immediately if we already have a fix from the last 10 seconds;
+        // otherwise wait for CoreLocation to deliver a fresh fix and auto-send on arrival.
+        if let beacon = currentBeaconIfSharing(maxAge: 10) {
+            pendingPinBroadcast = false
+            onSendLocationBeacon(beacon)
+            statusBanner = String(localized: "crew.radar.pin_sent", defaultValue: "Encrypted pin sent to crew", comment: "Confirmation after broadcasting an encrypted location pin")
+        } else {
+            pendingPinBroadcast = true
+            statusBanner = String(localized: "crew.radar.acquiring_gps", defaultValue: "Acquiring fresh GPS fix…", comment: "Status message while waiting for a fresh CoreLocation fix")
+        }
+    }
+
+    private static func currentBatteryPercent() -> UInt8? {
+        #if os(iOS)
+        let prev = UIDevice.current.isBatteryMonitoringEnabled
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let level = UIDevice.current.batteryLevel
+        if !prev { UIDevice.current.isBatteryMonitoringEnabled = false }
+        guard level >= 0 else { return nil }
+        return UInt8(min(100, max(0, Int((level * 100).rounded()))))
+        #else
+        return nil
+        #endif
+    }
+}

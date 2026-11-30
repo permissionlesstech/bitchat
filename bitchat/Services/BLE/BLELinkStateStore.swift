@@ -110,10 +110,23 @@ final class BLELinkStateStore {
         _ update: (inout BLEPeripheralLinkState) -> Void
     ) -> BLEPeripheralLinkState? {
         assertOwned()
-        guard var state = peripherals[peripheralID] else { return nil }
-        update(&state)
-        peripherals[peripheralID] = state
-        return state
+        guard peripherals[peripheralID] != nil else { return nil }
+        update(&peripherals[peripheralID]!)
+        return peripherals[peripheralID]
+    }
+
+    /// Mutates a peripheral's state in place (creating via `makeDefault` if absent)
+    /// without bumping COW refcounts on `assembler.buffer`.
+    func modifyPeripheral<Result>(
+        _ peripheralID: String,
+        default makeDefault: () -> BLEPeripheralLinkState,
+        _ body: (inout BLEPeripheralLinkState) -> Result
+    ) -> Result {
+        assertOwned()
+        if peripherals[peripheralID] == nil {
+            peripherals[peripheralID] = makeDefault()
+        }
+        return body(&peripherals[peripheralID]!)
     }
 
     func beginConnecting(to peripheral: CBPeripheral, at date: Date) {

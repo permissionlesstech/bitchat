@@ -104,6 +104,48 @@ final class NostrIdentityBridge {
         cacheLock.unlock()
     }
 
+    /// Imports a restored or linked Nostr identity (and optional geohash/bridge
+    /// device seed) into the Keychain and invalidates all cached derived identities.
+    @discardableResult
+    func importNostrIdentity(_ identity: NostrIdentity, deviceSeed: Data? = nil) throws -> Bool {
+        keyCreationLock.lock()
+        defer { keyCreationLock.unlock() }
+
+        let encoded = try JSONEncoder().encode(identity)
+        keychain.save(key: currentIdentityKey, data: encoded, service: keychainService, accessible: nil)
+        guard case .success(let stored) = keychain.loadWithResult(key: currentIdentityKey, service: keychainService),
+              stored == encoded else {
+            return false
+        }
+
+        if let deviceSeed, deviceSeed.count == 32 {
+            keychain.save(key: deviceSeedKey, data: deviceSeed, service: keychainService, accessible: nil)
+        }
+
+        cacheLock.lock()
+        cacheGeneration &+= 1
+        currentIdentityCache = identity
+        deviceSeedCache = (deviceSeed?.count == 32) ? deviceSeed : nil
+        derivedIdentityCache.removeAll()
+        cacheLock.unlock()
+        return true
+    }
+
+    /// Reads the persisted 32-byte Nostr device seed if already created.
+    func exportDeviceSeedIfPresent() -> Data? {
+        cacheLock.lock()
+        if let cached = deviceSeedCache {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+        if case .success(let data) = keychain.loadWithResult(key: deviceSeedKey, service: keychainService),
+           data.count == 32 {
+            return data
+        }
+        return nil
+    }
+
     /// Clear all Nostr identity associations and current identity
     func clearAllAssociations() {
         // Bump generation and drop in-memory keys before and after deleting

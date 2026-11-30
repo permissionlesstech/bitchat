@@ -22,6 +22,14 @@ final class ChatMessageFormatter {
     /// stable-ID mapping revisions so looking up colors across N rows is O(N)
     /// instead of rebuilding the seed dictionary O(N²) times.
     private var meshPaletteKey: MeshPaletteKey?
+    /// Cached normalized-name -> peerID / nostrHex indexes for O(1)
+    /// `colorForSenderName` resolution without linear scans on every quote row.
+    private var meshNameIndexRevision: UInt64 = .max
+    private var meshPeerByExactName: [String: PeerID] = [:]
+    private var meshPeerByNormalizedName: [String: PeerID] = [:]
+    private var nostrNameIndexRevision: UInt64 = .max
+    private var nostrHexByExactName: [String: String] = [:]
+    private var nostrHexByNormalizedName: [String: String] = [:]
 
     private struct NostrPaletteKey: Equatable {
         // periphery:ignore - read only via the synthesized Equatable
@@ -53,6 +61,12 @@ final class ChatMessageFormatter {
         cachedOwnGeoChatPeerID = nil
         nostrPaletteKey = nil
         meshPaletteKey = nil
+        meshNameIndexRevision = .max
+        meshPeerByExactName.removeAll(keepingCapacity: false)
+        meshPeerByNormalizedName.removeAll(keepingCapacity: false)
+        nostrNameIndexRevision = .max
+        nostrHexByExactName.removeAll(keepingCapacity: false)
+        nostrHexByNormalizedName.removeAll(keepingCapacity: false)
         meshPalette.reset()
         nostrPalette.reset()
     }
@@ -471,18 +485,52 @@ final class ChatMessageFormatter {
         if trimmed == viewModel.nickname || normalizedBase == myNormalized {
             return PeerColorContrast.selfColor(isDark: isDark)
         }
-        if let peer = viewModel.allPeers.first(where: {
-            $0.nickname == trimmed || $0.nickname.normalizedNickname == normalizedBase
-        }) {
-            return getPeerPaletteColor(for: peer.peerID, isDark: isDark)
+
+        ensureSenderNameIndexes()
+
+        if let peerID = meshPeerByExactName[trimmed] ?? meshPeerByNormalizedName[normalizedBase] {
+            return getPeerPaletteColor(for: peerID, isDark: isDark)
         }
-        if let person = viewModel.participantTracker.visiblePeople.first(where: {
-            let (personBase, _) = $0.displayName.splitSuffix()
-            return $0.displayName == trimmed || personBase.normalizedNickname == normalizedBase
-        }) {
-            return getNostrPaletteColor(for: person.id.lowercased(), isDark: isDark)
+        if let pubkeyHex = nostrHexByExactName[trimmed] ?? nostrHexByNormalizedName[normalizedBase] {
+            return getNostrPaletteColor(for: pubkeyHex, isDark: isDark)
         }
         return Color(peerSeed: trimmed.lowercased(), isDark: isDark)
+    }
+
+    private func ensureSenderNameIndexes() {
+        let meshRev = viewModel.meshPeerDisplayNameRevision
+        if meshNameIndexRevision != meshRev {
+            meshNameIndexRevision = meshRev
+            meshPeerByExactName.removeAll(keepingCapacity: true)
+            meshPeerByNormalizedName.removeAll(keepingCapacity: true)
+            for peer in viewModel.allPeers {
+                if meshPeerByExactName[peer.nickname] == nil {
+                    meshPeerByExactName[peer.nickname] = peer.peerID
+                }
+                let norm = peer.nickname.normalizedNickname
+                if meshPeerByNormalizedName[norm] == nil {
+                    meshPeerByNormalizedName[norm] = peer.peerID
+                }
+            }
+        }
+        let tracker = viewModel.participantTracker
+        let nostrRev = tracker.visibleDisplayNameRevision
+        if nostrNameIndexRevision != nostrRev {
+            nostrNameIndexRevision = nostrRev
+            nostrHexByExactName.removeAll(keepingCapacity: true)
+            nostrHexByNormalizedName.removeAll(keepingCapacity: true)
+            for person in tracker.visiblePeople {
+                let hex = person.id.lowercased()
+                if nostrHexByExactName[person.displayName] == nil {
+                    nostrHexByExactName[person.displayName] = hex
+                }
+                let (personBase, _) = person.displayName.splitSuffix()
+                let norm = personBase.normalizedNickname
+                if nostrHexByNormalizedName[norm] == nil {
+                    nostrHexByNormalizedName[norm] = hex
+                }
+            }
+        }
     }
 }
 

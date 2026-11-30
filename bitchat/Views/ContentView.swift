@@ -248,8 +248,10 @@ struct ContentView: View {
     @State private var bottomChromeHeight: CGFloat = 54
     @State private var isPublicSearchPresented = false
     @State private var publicSearchQuery = ""
+    @State private var publicSearchMatches: [String] = []
     @State private var publicSearchMatchIndex: Int? = nil
     @State private var publicSearchJumpNonce = 0
+    @State private var publicSearchTask: Task<Void, Never>?
 
     private let shouldPersistSelection: Bool
 
@@ -430,7 +432,9 @@ struct ContentView: View {
         }
         .onChange(of: locationChannelsModel.selectedChannel) { _, newChannel in
             isPublicSearchPresented = false
+            publicSearchTask?.cancel()
             publicSearchQuery = ""
+            publicSearchMatches = []
             publicSearchMatchIndex = nil
             sharedContentImportModel.updateDestination(sharedContentDestination)
             switch newChannel {
@@ -465,7 +469,9 @@ struct ContentView: View {
         .onChange(of: selectedTab) { _, newTab in
             syncNearbyViewingState()
             isPublicSearchPresented = false
+            publicSearchTask?.cancel()
             publicSearchQuery = ""
+            publicSearchMatches = []
             publicSearchMatchIndex = nil
             if shouldPersistSelection {
                 AppRootTab.persist(newTab)
@@ -880,18 +886,40 @@ struct ContentView: View {
         }
     }
 
-    private var publicSearchMatches: [String] {
+    private var activePublicSearchMessageID: String? {
         guard isPublicSearchPresented,
-              let publicMessages = appEnvironmentModels.require("ContentView.publicSearchMatches")?.publicChatModel.messages else {
-            return []
-        }
-        return MessageInteractionCodec.matchingMessageIDs(in: publicMessages, query: publicSearchQuery)
+              let idx = publicSearchMatchIndex,
+              publicSearchMatches.indices.contains(idx) else { return nil }
+        return publicSearchMatches[idx]
     }
 
-    private var activePublicSearchMessageID: String? {
-        let matches = publicSearchMatches
-        guard let idx = publicSearchMatchIndex, matches.indices.contains(idx) else { return nil }
-        return matches[idx]
+    private func schedulePublicSearch(for query: String, jumpToLatest: Bool = true) {
+        publicSearchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isPublicSearchPresented, !trimmed.isEmpty else {
+            publicSearchMatches = []
+            publicSearchMatchIndex = nil
+            return
+        }
+        let previousActiveID = activePublicSearchMessageID
+        publicSearchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled, isPublicSearchPresented else { return }
+            let latest = appEnvironmentModels.require("ContentView.publicSearchQuery").map {
+                MessageInteractionCodec.matchingMessageIDs(in: $0.publicChatModel.messages, query: query)
+            } ?? []
+            publicSearchMatches = latest
+            if latest.isEmpty {
+                publicSearchMatchIndex = nil
+            } else if jumpToLatest {
+                publicSearchMatchIndex = latest.count - 1
+                publicSearchJumpNonce &+= 1
+            } else if let previousActiveID, let keptIndex = latest.firstIndex(of: previousActiveID) {
+                publicSearchMatchIndex = keptIndex
+            } else {
+                publicSearchMatchIndex = min(publicSearchMatchIndex ?? (latest.count - 1), latest.count - 1)
+            }
+        }
     }
 
     private func headerView(
@@ -913,7 +941,9 @@ struct ContentView: View {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         isPublicSearchPresented.toggle()
                         if !isPublicSearchPresented {
+                            publicSearchTask?.cancel()
                             publicSearchQuery = ""
+                            publicSearchMatches = []
                             publicSearchMatchIndex = nil
                         }
                     }
@@ -925,6 +955,8 @@ struct ContentView: View {
             )
 
             if isPublicSearchPresented {
+                let publicMessages = appEnvironmentModels.require("ContentView.publicSearchQuery")?.publicChatModel.messages ?? []
+                let timelineToken = "\(String(describing: locationChannelsModel.selectedChannel))|\(publicMessages.count)|\(publicMessages.first?.id ?? "")|\(publicMessages.last?.id ?? "")|\(publicMessages.last?.content.utf8.count ?? 0)"
                 ChatSearchBar(
                     query: $publicSearchQuery,
                     matchCount: matches.count,
@@ -949,18 +981,19 @@ struct ContentView: View {
                     },
                     onClose: {
                         withAnimation(.easeInOut(duration: 0.18)) {
+                            publicSearchTask?.cancel()
                             isPublicSearchPresented = false
                             publicSearchQuery = ""
+                            publicSearchMatches = []
                             publicSearchMatchIndex = nil
                         }
                     }
                 )
                 .onChange(of: publicSearchQuery) { _, newQuery in
-                    let latest = appEnvironmentModels.require("ContentView.publicSearchQuery").map {
-                        MessageInteractionCodec.matchingMessageIDs(in: $0.publicChatModel.messages, query: newQuery)
-                    } ?? []
-                    publicSearchMatchIndex = latest.isEmpty ? nil : latest.count - 1
-                    publicSearchJumpNonce &+= 1
+                    schedulePublicSearch(for: newQuery, jumpToLatest: true)
+                }
+                .onChange(of: timelineToken) { _, _ in
+                    schedulePublicSearch(for: publicSearchQuery, jumpToLatest: false)
                 }
             }
 

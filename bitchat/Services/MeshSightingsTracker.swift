@@ -21,8 +21,15 @@ final class MeshSightingsTracker: ObservableObject {
         static let dayKey = "meshSightings.dayKey"
         static let salt = "meshSightings.salt"
         static let hashes = "meshSightings.hashes"
-        /// Legacy timestamp key written by earlier builds; still cleared on panic.
+        /// Legacy timestamp key written by builds up to 1.8.0. Nothing reads
+        /// it now; it is removed at launch and on panic.
         static let legacyLastSeenAt = "meshSightings.lastSeenAt"
+    }
+
+    /// Removes keys that earlier builds wrote and nothing reads now. It runs
+    /// at launch because `shared` is built only on the first mesh sighting.
+    static func removeLegacyKeys(from defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: Keys.legacyLastSeenAt)
     }
 
     /// Distinct devices seen within range today (rotating peer IDs may count
