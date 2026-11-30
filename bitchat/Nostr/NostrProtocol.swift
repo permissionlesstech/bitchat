@@ -828,7 +828,9 @@ struct NostrProtocol {
     /// across DMs in active conversations and history syncs.
     private final class SharedKeyCache {
         struct PairKey: Hashable {
+            // periphery:ignore - read only via the synthesized Hashable
             let localPubkeyHex: String
+            // periphery:ignore - read only via the synthesized Hashable
             let peerPubkeyHex: String
         }
         struct Entry {

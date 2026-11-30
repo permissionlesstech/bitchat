@@ -1421,25 +1421,6 @@ final class NostrRelayManager: ObservableObject {
         }
     }
 
-    private func sendToRelay(
-        event: NostrEvent,
-        connection: NostrRelayConnectionProtocol,
-        relayUrl: String,
-        completion: ((Bool) -> Void)? = nil
-    ) {
-        guard let message = encodeEventMessage(event) else {
-            completion?(false)
-            return
-        }
-        sendEncodedToRelay(
-            event: event,
-            encodedMessage: message,
-            connection: connection,
-            relayUrl: relayUrl,
-            completion: completion
-        )
-    }
-
     private func sendEncodedToRelay(
         event: NostrEvent,
         encodedMessage: String,

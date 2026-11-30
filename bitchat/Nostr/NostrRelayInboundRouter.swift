@@ -19,9 +19,13 @@ final class InboundFrameRouter: @unchecked Sendable {
     /// with byte-exact UTF-8 hashing so NFC/NFD variants or tampered copies never
     /// coalesce and the global router lock only compares 32 bytes.
     struct VerificationFingerprint: Hashable {
+        // periphery:ignore - read only via the synthesized Hashable
         let h0: UInt64
+        // periphery:ignore - read only via the synthesized Hashable
         let h1: UInt64
+        // periphery:ignore - read only via the synthesized Hashable
         let h2: UInt64
+        // periphery:ignore - read only via the synthesized Hashable
         let h3: UInt64
 
         init(event: NostrEvent) {

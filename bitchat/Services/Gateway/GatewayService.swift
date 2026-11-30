@@ -360,17 +360,6 @@ final class GatewayService: ObservableObject {
 
     // MARK: - Validation
 
-    /// Structural and cryptographic checks every carried event must pass
-    /// before a gateway publishes it or a receiver displays it. Ordered
-    /// cheap-first; Schnorr verification runs last.
-    private func validatedEvent(from carrier: NostrCarrierPacket) -> NostrEvent? {
-        guard let event = structurallyValidEvent(from: carrier),
-              event.isValidSignature() else {
-            return nil
-        }
-        return event
-    }
-
     /// Event kinds permitted across the BLE <-> Nostr gateway carrier:
     /// kind 20000 (ephemeral geohash chat), kind 1 (Place Feed posts & NIP-10
     /// replies), and kind 7 (NIP-25 reactions). All other kinds (DMs, profiles,

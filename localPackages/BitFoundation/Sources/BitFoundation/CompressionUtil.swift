@@ -86,15 +86,6 @@ struct CompressionUtil {
         return Data(bytesNoCopy: rawDest, count: compressedSize, deallocator: .free)
     }
 
-    // Decompress zlib compressed data
-    static func decompress(_ compressedData: Data, originalSize: Int) -> Data? {
-        guard originalSize > 0, !compressedData.isEmpty else { return nil }
-        return compressedData.withUnsafeBytes { sourceBuffer -> Data? in
-            guard let sourcePtr = sourceBuffer.bindMemory(to: UInt8.self).baseAddress else { return nil }
-            return decompress(sourcePtr, sourceCount: compressedData.count, originalSize: originalSize)
-        }
-    }
-
     // Zero-copy pointer entry point for BinaryProtocol.decode
     static func decompress(
         _ sourcePtr: UnsafePointer<UInt8>,

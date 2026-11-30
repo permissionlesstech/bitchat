@@ -311,7 +311,6 @@ private struct PlaceFeedContent: View {
 
     private let profileStore = NostrProfileStore.shared
     private let followsStore = NostrFollowsStore.shared
-    @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
 

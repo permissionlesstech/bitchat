@@ -35,7 +35,6 @@ struct BLEOutboundWriteBuffer {
         var head: Int = 0
         var totalBytes: Int = 0
 
-        var activeCount: Int { items.count &- head }
         var isEmpty: Bool { head >= items.count }
 
         mutating func compactIfNeeded() {
@@ -167,18 +166,5 @@ struct BLEOutboundWriteBuffer {
     /// fresh per-link byte cap indefinitely.
     mutating func discardAll(for peripheralID: String) {
         queuesByPeripheralID[peripheralID] = nil
-    }
-
-    mutating func prepend(_ items: [BLEPendingWrite], for peripheralID: String) {
-        guard !items.isEmpty else { return }
-        var entry = queuesByPeripheralID.removeValue(forKey: peripheralID) ?? PeripheralWriteQueue()
-        let addedBytes = items.reduce(0) { $0 + $1.data.count }
-        if entry.head > 0 {
-            entry.items.removeFirst(entry.head)
-            entry.head = 0
-        }
-        entry.items.insert(contentsOf: items, at: 0)
-        entry.totalBytes += addedBytes
-        queuesByPeripheralID[peripheralID] = entry
     }
 }

@@ -39,6 +39,7 @@ struct MessagePadding {
     }
 
     // Add PKCS#7-style padding to reach target size
+    // periphery:ignore - exercised directly by BitFoundationTests
     static func pad(_ data: Data, toSize targetSize: Int) -> Data {
         var padded = data
         padInPlace(&padded, toSize: targetSize)
@@ -66,6 +67,7 @@ struct MessagePadding {
     }
 
     // Remove padding from data
+    // periphery:ignore - exercised directly by BitFoundationTests
     static func unpad(_ data: Data) -> Data {
         guard let start = unpaddedCount(for: data) else { return data }
         return Data(data[data.startIndex..<(data.startIndex + start)])

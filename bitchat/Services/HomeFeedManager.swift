@@ -603,11 +603,21 @@ final class HomeFeedManager: ObservableObject {
         }
 
         var newAuthorPubkeys: [String] = []
-        for pubkey in authorPubkeys where requestedProfilePubkeys.insert(pubkey).inserted {
+        for pubkey in authorPubkeys where !requestedProfilePubkeys.contains(pubkey) {
             newAuthorPubkeys.append(pubkey)
         }
         if !newAuthorPubkeys.isEmpty {
-            dependencies.ensureProfiles(newAuthorPubkeys)
+            // Chunk to match NostrProfileStore's 64-key REQ cap so rebuilds with
+            // >64 newly discovered authors never silently drop the tail.
+            let batchSize = 64
+            var start = 0
+            while start < newAuthorPubkeys.count {
+                let end = min(start + batchSize, newAuthorPubkeys.count)
+                let batch = Array(newAuthorPubkeys[start..<end])
+                requestedProfilePubkeys.formUnion(batch)
+                dependencies.ensureProfiles(batch)
+                start = end
+            }
         }
 
         let sorted = mergedByID.values.sorted { lhs, rhs in

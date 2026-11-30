@@ -31,12 +31,6 @@ public extension Data {
         guard clamped > 0 else { return "" }
         return Self.hexString(from: sha256Digest, byteCount: clamped)
     }
-
-    /// Computes both the lowercase hex fingerprint and the raw 32-byte digest in a single SHA256 pass.
-    func sha256FingerprintAndHash() -> (fingerprint: String, hash: Data) {
-        let digest = sha256Digest
-        return (Self.hexString(from: digest, byteCount: SHA256.byteCount), Data(digest))
-    }
 }
 
 internal extension Data {

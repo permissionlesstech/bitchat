@@ -62,6 +62,10 @@ final class NostrFollowsStore {
     @ObservationIgnored private var pendingUnfollows: Set<String> = []
     @ObservationIgnored private var explicitFollowByHex: [String: FollowedAuthor] = [:]
     @ObservationIgnored private var cachedLocalAliasByHex: [String: String] = [:]
+    /// Observable revision bumped whenever the O(1) lookup caches mutate so
+    /// SwiftUI views reading `isFollowing`/`isExplicitlyFollowing`/`localAlias`
+    /// register observation dependencies without scanning arrays.
+    private var lookupRevision: UInt64 = 0
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
@@ -154,6 +158,7 @@ final class NostrFollowsStore {
                 explicitFollows[index].alias = cleanAlias
                 explicitFollowByHex[hex] = explicitFollows[index]
                 cachedLocalAliasByHex[hex] = cleanAlias
+                lookupRevision &+= 1
                 if loadUnavailable {
                     pendingFollows[hex] = explicitFollows[index]
                     pendingUnfollows.remove(hex)
@@ -208,11 +213,13 @@ final class NostrFollowsStore {
     }
 
     func isExplicitlyFollowing(_ pubkeyHex: String) -> Bool {
-        explicitFollowByHex[pubkeyHex] != nil || explicitFollowByHex[pubkeyHex.lowercased()] != nil
+        _ = lookupRevision
+        return explicitFollowByHex[pubkeyHex] != nil || explicitFollowByHex[pubkeyHex.lowercased()] != nil
     }
 
     /// True if followed explicitly OR via a favorited peer's exchanged Nostr pubkey.
     func isFollowing(_ pubkeyHex: String) -> Bool {
+        _ = lookupRevision
         if explicitFollowByHex[pubkeyHex] != nil || favoriteFollowPubkeys.contains(pubkeyHex) {
             return true
         }
@@ -234,7 +241,8 @@ final class NostrFollowsStore {
     }
 
     func localAlias(for pubkeyHex: String) -> String? {
-        cachedLocalAliasByHex[pubkeyHex] ?? cachedLocalAliasByHex[pubkeyHex.lowercased()]
+        _ = lookupRevision
+        return cachedLocalAliasByHex[pubkeyHex] ?? cachedLocalAliasByHex[pubkeyHex.lowercased()]
     }
 
     func refreshMergedFollows() {
@@ -275,6 +283,7 @@ final class NostrFollowsStore {
         explicitFollowByHex = explicitIndex
         cachedLocalAliasByHex = aliases
         favoriteFollowPubkeys = favSet
+        lookupRevision &+= 1
 
         var seen = Set<String>()
         var merged: [String] = []
@@ -304,6 +313,7 @@ final class NostrFollowsStore {
         cachedLocalAliasByHex.removeAll(keepingCapacity: false)
         favoriteFollowPubkeys.removeAll(keepingCapacity: false)
         allFollowedPubkeys.removeAll(keepingCapacity: false)
+        lookupRevision &+= 1
         keychain.delete(key: Self.storageKey, service: Self.keychainService)
     }
 

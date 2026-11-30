@@ -190,9 +190,6 @@ final class GeoRelayDirectory {
         let host: String
         let lat: Double
         let lon: Double
-        let latRad: Double
-        let cosLat: Double
-        let lonRad: Double
         // Precomputed 3D unit-sphere coordinates so `closestRelays` ranks by
         // 3-MAC dot product (zero `sin()`/`cos()` calls in the inner loop).
         let ux: Double
@@ -207,9 +204,6 @@ final class GeoRelayDirectory {
             let lr = lat * rad
             let nr = lon * rad
             let cl = cos(lr)
-            self.latRad = lr
-            self.cosLat = cl
-            self.lonRad = nr
             self.ux = cl * cos(nr)
             self.uy = cl * sin(nr)
             self.uz = sin(lr)

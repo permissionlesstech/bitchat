@@ -14,12 +14,6 @@ public extension Data {
         var big = value.bigEndian
         Swift.withUnsafeBytes(of: &big) { append(contentsOf: $0) }
     }
-
-    /// Encodes a fixed-width integer in network byte order (big-endian).
-    static func bigEndian<T: FixedWidthInteger>(_ value: T) -> Data {
-        var big = value.bigEndian
-        return Swift.withUnsafeBytes(of: &big) { Data($0) }
-    }
 }
 
 public extension Collection where Element == UInt8 {
