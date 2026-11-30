@@ -86,6 +86,7 @@ final class ChatMediaTransferCoordinator {
     private let prepareImagePacket: @Sendable (URL) throws -> ChatPreparedImage
     private let imagePreparationBarrier = ImagePreparationBarrier()
     private let prepareVoiceNotePacket: @Sendable (URL) throws -> BitchatFilePacket
+    private let purgeImageCache: @Sendable (URL) -> Void
     let reconnectRetryLimits: PrivateMediaReconnectRetryLimits
     let now: () -> Date
     let transferIDFactory: (String) -> String
@@ -129,6 +130,9 @@ final class ChatMediaTransferCoordinator {
         prepareVoiceNotePacket: @escaping @Sendable (URL) throws -> BitchatFilePacket = {
             try ChatMediaPreparation.prepareVoiceNotePacket(at: $0)
         },
+        purgeImageCache: @escaping @Sendable (URL) -> Void = {
+            ImageDownsampler.purge(url: $0)
+        },
         reconnectRetryLimits: PrivateMediaReconnectRetryLimits =
             PrivateMediaReconnectRetryLimits(),
         now: @escaping () -> Date = Date.init,
@@ -139,6 +143,7 @@ final class ChatMediaTransferCoordinator {
         self.context = context
         self.prepareImagePacket = prepareImagePacket
         self.prepareVoiceNotePacket = prepareVoiceNotePacket
+        self.purgeImageCache = purgeImageCache
         self.reconnectRetryLimits = reconnectRetryLimits
         self.now = now
         self.transferIDFactory = transferIDFactory
@@ -276,8 +281,7 @@ final class ChatMediaTransferCoordinator {
     func sendImage(from sourceURL: URL, cleanup: (() -> Void)? = nil) {
         let prepareImagePacket = self.prepareImagePacket
         prepareAndSendImage(logContext: "Image send preparation", cleanup: cleanup) {
-            try ImageUtils.validateImageSource(at: sourceURL)
-            return try prepareImagePacket(sourceURL)
+            try prepareImagePacket(sourceURL)
         }
     }
 
@@ -296,7 +300,8 @@ final class ChatMediaTransferCoordinator {
         let targetPeer = context.selectedPrivateChatPeer
         let generation = imagePreparationBarrier.currentGeneration
         let barrier = imagePreparationBarrier
-        Task.detached(priority: .userInitiated) { [weak self, barrier] in
+        let purgeImageCache = self.purgeImageCache
+        Task.detached(priority: .userInitiated) { [weak self, barrier, purgeImageCache] in
             defer { cleanup?() }
             do {
                 let prepared = try await runBlockingMediaPreparation {
@@ -306,10 +311,11 @@ final class ChatMediaTransferCoordinator {
                     )
                 }
                 guard let prepared else { return }
-                await MainActor.run { [weak self, barrier] in
+                await MainActor.run { [weak self, barrier, purgeImageCache] in
                     guard let self,
                           barrier.isCurrent(generation) else {
                         try? FileManager.default.removeItem(at: prepared.outputURL)
+                        purgeImageCache(prepared.outputURL)
                         return
                     }
                     self.enqueuePreparedImage(prepared, targetPeer: targetPeer)
@@ -729,6 +735,7 @@ final class ChatMediaTransferCoordinator {
             }
             do {
                 try FileManager.default.removeItem(at: target)
+                purgeImageCache(target)
             } catch CocoaError.fileNoSuchFile {
                 continue
             } catch {
