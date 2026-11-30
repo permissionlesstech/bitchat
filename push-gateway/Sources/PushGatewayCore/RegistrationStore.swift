@@ -40,40 +40,64 @@ public struct DeviceRegistration: Codable, Equatable, Sendable {
 /// Replicated state exchanged between peer machines and persisted to disk.
 /// Tombstones are keyed by `"\(pubkey.lowercased()):\(token.lowercased())"` and
 /// expire after `registrationTTL` so deleted tokens cannot resurrect during sync.
+/// `seenEventIDs` records recently seen kind-1059 event IDs with their arrival
+/// timestamp so restarts and cluster failovers never re-push already delivered DMs.
 public struct RegistrationSnapshot: Codable, Equatable, Sendable {
     public let devicesByPubkey: [String: [DeviceRegistration]]
     public let tombstones: [String: Date]
+    public let seenEventIDs: [String: Date]
+
+    enum CodingKeys: String, CodingKey {
+        case devicesByPubkey
+        case tombstones
+        case seenEventIDs
+    }
 
     public init(
         devicesByPubkey: [String: [DeviceRegistration]] = [:],
-        tombstones: [String: Date] = [:]
+        tombstones: [String: Date] = [:],
+        seenEventIDs: [String: Date] = [:]
     ) {
         self.devicesByPubkey = devicesByPubkey
         self.tombstones = tombstones
+        self.seenEventIDs = seenEventIDs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.devicesByPubkey = try container.decode([String: [DeviceRegistration]].self, forKey: .devicesByPubkey)
+        self.tombstones = try container.decode([String: Date].self, forKey: .tombstones)
+        self.seenEventIDs = try container.decodeIfPresent([String: Date].self, forKey: .seenEventIDs) ?? [:]
     }
 }
 
 public final class RegistrationStore: @unchecked Sendable {
     public static let defaultRegistrationTTL: TimeInterval = 30 * 24 * 60 * 60
+    /// Retain seen kind-1059 event IDs for 72 hours (comfortably longer than
+    /// `RelayWatcher.maxGiftWrapLookbackSeconds` of 54 hours) so restarts and
+    /// multi-region failovers never re-push already delivered DMs.
+    public static let defaultSeenEventTTL: TimeInterval = 3 * 24 * 60 * 60
 
     private let lock = NSLock()
     private let persistenceURL: URL?
     public let registrationTTL: TimeInterval
+    public let seenEventTTL: TimeInterval
     private let clock: @Sendable () -> Date
     private var devicesByPubkey: [String: [DeviceRegistration]] = [:]
     private var tombstones: [String: Date] = [:]
-    private var seenEventIDs: Set<String> = []
-    private var seenOrder: [String] = []
-    private static let maxSeenEvents = 4096
+    private var seenEventTimestamps: [String: Date] = [:]
+    private static let maxSeenEvents = 8192
     private static let maxDevicesPerPubkey = 8
 
     public init(
         persistenceURL: URL? = nil,
         registrationTTL: TimeInterval = defaultRegistrationTTL,
+        seenEventTTL: TimeInterval = defaultSeenEventTTL,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.persistenceURL = persistenceURL
         self.registrationTTL = max(60, registrationTTL)
+        self.seenEventTTL = max(60, seenEventTTL)
         self.clock = now
         load()
     }
@@ -188,14 +212,16 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    /// Returns a pruned snapshot of all registrations and active tombstones for peer sync.
+    /// Returns a pruned snapshot of all registrations, active tombstones, and
+    /// recently seen event IDs for peer sync.
     public func snapshot(now: Date? = nil) -> RegistrationSnapshot {
         let current = now ?? clock()
         return lock.withLock {
             _ = pruneLocked(at: current, persistIfChanged: true)
             return RegistrationSnapshot(
                 devicesByPubkey: devicesByPubkey,
-                tombstones: tombstones
+                tombstones: tombstones,
+                seenEventIDs: seenEventTimestamps
             )
         }
     }
@@ -224,6 +250,22 @@ public final class RegistrationStore: @unchecked Sendable {
                         mutated = true
                     }
                 }
+            }
+
+            for (eventID, seenAt) in remote.seenEventIDs {
+                guard !eventID.isEmpty, !isSeenEventExpired(seenAt, at: current) else { continue }
+                if let existing = seenEventTimestamps[eventID] {
+                    if seenAt > existing {
+                        seenEventTimestamps[eventID] = seenAt
+                        mutated = true
+                    }
+                } else {
+                    seenEventTimestamps[eventID] = seenAt
+                    mutated = true
+                }
+            }
+            if trimSeenEventsLocked() {
+                mutated = true
             }
 
             if mutated {
@@ -268,16 +310,31 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    /// Returns `true` the first time `eventID` is seen, and `false` for duplicates.
-    public func markEventSeenIfNew(_ eventID: String) -> Bool {
-        lock.withLock {
-            guard seenEventIDs.insert(eventID).inserted else { return false }
-            seenOrder.append(eventID)
-            if seenOrder.count > Self.maxSeenEvents {
-                let oldest = seenOrder.removeFirst()
-                seenEventIDs.remove(oldest)
-            }
+    /// Returns `true` the first time `eventID` is seen within `seenEventTTL`,
+    /// persisting it so restarts and failovers never re-push already seen events.
+    public func markEventSeenIfNew(_ eventID: String, now: Date? = nil) -> Bool {
+        let current = now ?? clock()
+        return lock.withLock {
+            _ = pruneSeenEventsLocked(at: current)
+            guard seenEventTimestamps[eventID] == nil else { return false }
+            seenEventTimestamps[eventID] = current
+            _ = trimSeenEventsLocked()
+            persistLocked()
             return true
+        }
+    }
+
+    /// Records `eventID` as already seen (e.g., historical pre-EOSE relay backlog)
+    /// without returning whether it was previously seen.
+    public func recordSeenEvent(_ eventID: String, now: Date? = nil) {
+        _ = markEventSeenIfNew(eventID, now: now)
+    }
+
+    public func hasSeenEvent(_ eventID: String, now: Date? = nil) -> Bool {
+        let current = now ?? clock()
+        return lock.withLock {
+            guard let seenAt = seenEventTimestamps[eventID] else { return false }
+            return !isSeenEventExpired(seenAt, at: current)
         }
     }
 
@@ -295,6 +352,33 @@ public final class RegistrationStore: @unchecked Sendable {
 
     private func isExpired(_ timestamp: Date, at date: Date) -> Bool {
         date.timeIntervalSince(timestamp) >= registrationTTL
+    }
+
+    private func isSeenEventExpired(_ timestamp: Date, at date: Date) -> Bool {
+        date.timeIntervalSince(timestamp) >= seenEventTTL
+    }
+
+    @discardableResult
+    private func pruneSeenEventsLocked(at date: Date) -> Int {
+        var removed = 0
+        for (eventID, seenAt) in seenEventTimestamps where isSeenEventExpired(seenAt, at: date) {
+            seenEventTimestamps.removeValue(forKey: eventID)
+            removed += 1
+        }
+        return removed
+    }
+
+    @discardableResult
+    private func trimSeenEventsLocked() -> Bool {
+        guard seenEventTimestamps.count > Self.maxSeenEvents else { return false }
+        let overflow = seenEventTimestamps.count - Self.maxSeenEvents
+        let oldest = seenEventTimestamps
+            .sorted { $0.value < $1.value }
+            .prefix(overflow)
+        for (eventID, _) in oldest {
+            seenEventTimestamps.removeValue(forKey: eventID)
+        }
+        return true
     }
 
     private func upsertDeviceLocked(pubkeyHex: String, device: DeviceRegistration) {
@@ -388,7 +472,9 @@ public final class RegistrationStore: @unchecked Sendable {
             removedTombstones += 1
         }
 
-        if (removedDevices > 0 || removedTombstones > 0) && persistIfChanged {
+        let removedSeenEvents = pruneSeenEventsLocked(at: date)
+
+        if (removedDevices > 0 || removedTombstones > 0 || removedSeenEvents > 0) && persistIfChanged {
             persistLocked()
         }
         return removedDevices
@@ -404,6 +490,8 @@ public final class RegistrationStore: @unchecked Sendable {
             lock.withLock {
                 devicesByPubkey = decodedSnapshot.devicesByPubkey
                 tombstones = decodedSnapshot.tombstones
+                seenEventTimestamps = decodedSnapshot.seenEventIDs
+                _ = trimSeenEventsLocked()
                 _ = pruneLocked(at: current, persistIfChanged: true)
             }
         } else if let legacy = try? JSONDecoder().decode([String: [DeviceRegistration]].self, from: data) {
@@ -411,6 +499,7 @@ public final class RegistrationStore: @unchecked Sendable {
             lock.withLock {
                 devicesByPubkey = legacy
                 tombstones = [:]
+                seenEventTimestamps = [:]
                 _ = pruneLocked(at: current, persistIfChanged: true)
             }
         }
@@ -425,7 +514,8 @@ public final class RegistrationStore: @unchecked Sendable {
             )
             let snapshot = RegistrationSnapshot(
                 devicesByPubkey: devicesByPubkey,
-                tombstones: tombstones
+                tombstones: tombstones,
+                seenEventIDs: seenEventTimestamps
             )
             let data = try JSONEncoder().encode(snapshot)
             try data.write(to: url, options: .atomic)

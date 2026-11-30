@@ -163,8 +163,10 @@ enum PushNotificationExtensionBridge {
     static let blockedPubkeysKey = "pushExt.blockedPubkeys"
     static let mutedPubkeysKey = "pushExt.mutedPubkeys"
     static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
+    static let seenEventIDsKey = "pushExt.seenEventIDs"
     static let pendingHandoffsKey = "pushExt.pendingHandoffs"
     private static let handoffTTLSeconds = 24 * 60 * 60
+    private static let maxSeenEventIDs = 256
 
     private static var sharedDefaults: UserDefaults? {
         #if DEBUG
@@ -272,6 +274,7 @@ enum PushNotificationExtensionBridge {
         store.removeObject(forKey: blockedPubkeysKey)
         store.removeObject(forKey: mutedPubkeysKey)
         store.removeObject(forKey: deliveredEventIDsKey)
+        store.removeObject(forKey: seenEventIDsKey)
         store.removeObject(forKey: pendingHandoffsKey)
     }
 
@@ -355,15 +358,42 @@ enum PushNotificationExtensionBridge {
         return matched
     }
 
-    /// Returns `true` (and consumes the marker) if `bitchatNotificationServiceExtension`
-    /// already decrypted and displayed a notification for this gift-wrap event ID.
-    static func consumeDeliveredEventID(_ eventID: String, in defaults: UserDefaults? = nil) -> Bool {
-        guard !eventID.isEmpty, let store = defaults ?? sharedDefaults else { return false }
+    /// Returns `true` (and consumes all matching markers) if
+    /// `bitchatNotificationServiceExtension` already decrypted and displayed a
+    /// notification for any of the given IDs (outer gift-wrap ID, rumor ID, or
+    /// embedded BitChat message ID).
+    static func consumeDeliveredEventIDs(_ eventIDs: [String], in defaults: UserDefaults? = nil) -> Bool {
+        let candidates = Set(eventIDs.filter { !$0.isEmpty })
+        guard !candidates.isEmpty, let store = defaults ?? sharedDefaults else { return false }
         var ids = store.stringArray(forKey: deliveredEventIDsKey) ?? []
-        guard let idx = ids.firstIndex(of: eventID) else { return false }
-        ids.remove(at: idx)
+        let originalCount = ids.count
+        ids.removeAll { candidates.contains($0) }
+        guard ids.count != originalCount else { return false }
         store.set(ids, forKey: deliveredEventIDsKey)
         return true
+    }
+
+    /// Records event/message IDs already processed by the main app into the shared
+    /// App Group ring buffer so `bitchatNotificationServiceExtension` suppresses
+    /// duplicate alerts if a relay/gateway delivers the same DM late.
+    static func recordSeenEventIDs(_ eventIDs: [String], in defaults: UserDefaults? = nil) {
+        let nonEmpty = eventIDs.filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { return }
+        if defaults == nil {
+            guard PushWakeupSettings.isEnabled() else { return }
+        }
+        guard let store = defaults ?? sharedDefaults else { return }
+        var seen = store.stringArray(forKey: seenEventIDsKey) ?? []
+        var mutated = false
+        for id in nonEmpty where !seen.contains(id) {
+            seen.append(id)
+            mutated = true
+        }
+        guard mutated else { return }
+        if seen.count > maxSeenEventIDs {
+            seen.removeFirst(seen.count - maxSeenEventIDs)
+        }
+        store.set(seen, forKey: seenEventIDsKey)
     }
 
     private static func savePrivateKeyToSharedKeychain(_ keyData: Data) {

@@ -353,6 +353,7 @@ final class AppRuntime: ObservableObject {
     func handleSilentPushWakeup(userInfo _: [AnyHashable: Any]) async -> PushWakeupFetchOutcome {
         await PushWakeupService.shared.performBackgroundWakeFetch(budgetSeconds: 18.0) { [weak self] in
             guard let self else { return 0 }
+            await self.chatViewModel.deduplicationService.waitForPersistedNostrEventsLoaded()
             let beforeUnread = self.chatViewModel.unreadPrivateMessages.count
             NostrRelayManager.shared.connect()
             self.chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()

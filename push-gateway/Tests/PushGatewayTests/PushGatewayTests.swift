@@ -256,7 +256,8 @@ struct PushGatewayTests {
 
         // Simulated kind-1059 relay arrival triggers APNs wakeup once (deduped across relays)
         let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns)
-        let frame = "[\"EVENT\",\"sub\",{\"id\":\"evt-123\",\"kind\":1059,\"tags\":[[\"p\",\"\(pubkeyHex)\"]]}]"
+        let nowEpoch = Int(Date().timeIntervalSince1970)
+        let frame = "[\"EVENT\",\"sub\",{\"id\":\"evt-123\",\"kind\":1059,\"created_at\":\(nowEpoch),\"tags\":[[\"p\",\"\(pubkeyHex)\"]]}]"
         watcher.handleRelayMessage(frame)
         watcher.handleRelayMessage(frame) // duplicate from 2nd relay
         try await Task.sleep(for: .milliseconds(80))
@@ -399,11 +400,162 @@ struct PushGatewayTests {
         // Periodic sweep must still detect the drifted subscription set and emit CLOSE.
         watcher.sweepExpiredAndRefreshIfNeeded()
         #expect(sentFrames.snapshot.count == 2)
-        #expect(sentFrames.snapshot.last == #"["CLOSE","bitchat-push-1059"]"#)
+        #expect(sentFrames.snapshot.last == #"["CLOSE","bitchat-push-1059-1"]"#)
 
         // Calling sweep again with no further change must not emit redundant frames.
         watcher.sweepExpiredAndRefreshIfNeeded()
         #expect(sentFrames.snapshot.count == 2)
+    }
+
+    @Test func relayWatcherDropsPreEOSEBacklogAndStaleGiftWrapsWithMakeBeforeBreakRefresh() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let clock = LockedValue(baseDate)
+        let store = RegistrationStore(now: { clock.value })
+        let p256 = P256.Signing.PrivateKey()
+        let deliveredEventIDs = LockedList<String>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                if let body = req.httpBody,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let eventID = json["event_id"] as? String {
+                    deliveredEventIDs.append(eventID)
+                }
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+
+        let pubkeyA = String(repeating: "a", count: 64)
+        let pubkeyB = String(repeating: "b", count: 64)
+        store.register(
+            pubkeyHex: pubkeyA,
+            device: DeviceRegistration(
+                token: "aaaa1111",
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate
+            ),
+            now: baseDate
+        )
+
+        let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns, now: { clock.value })
+        let sentToRelay = LockedList<String>()
+        let relayKey = "wss://relay.example"
+        let attachedSub1 = watcher.attachSimulatedRelay(key: relayKey) { sentToRelay.append($0) }
+        let sub1 = try #require(attachedSub1)
+
+        // Initial REQ must include both `limit: 0` and a bounded `since` floor.
+        let reqFrame = try #require(sentToRelay.snapshot.first)
+        #expect(reqFrame.contains(#""limit":0"#))
+        #expect(reqFrame.contains(#""since":"#))
+
+        let freshTS = Int(baseDate.timeIntervalSince1970) - 3600 // 1h ago (valid NIP-59 jitter)
+        let nip59MaxJitterTS = Int(baseDate.timeIntervalSince1970) - (47 * 3600) // 47h ago (still valid)
+        let staleTS = Int(baseDate.timeIntervalSince1970) - (60 * 3600) // 60h ago (> 54h cap)
+
+        // 1. Pre-EOSE historical replay must be dropped and must NOT trigger APNs.
+        watcher.handleRelayMessage(
+            #"["EVENT","\#(sub1)",{"id":"old-pre-eose","kind":1059,"created_at":\#(freshTS),"tags":[["p","\#(pubkeyA)"]]}]"#,
+            fromRelay: relayKey
+        )
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(deliveredEventIDs.snapshot.isEmpty)
+
+        // 2. After EOSE, fresh live events (including 47h NIP-59 randomized timestamps) deliver,
+        //    while stale (>54h) events are still rejected.
+        watcher.handleRelayMessage(#"["EOSE","\#(sub1)"]"#, fromRelay: relayKey)
+        watcher.handleRelayMessage(
+            #"["EVENT","\#(sub1)",{"id":"live-fresh","kind":1059,"created_at":\#(freshTS),"tags":[["p","\#(pubkeyA)"]]}]"#,
+            fromRelay: relayKey
+        )
+        watcher.handleRelayMessage(
+            #"["EVENT","\#(sub1)",{"id":"live-nip59-47h","kind":1059,"created_at":\#(nip59MaxJitterTS),"tags":[["p","\#(pubkeyA)"]]}]"#,
+            fromRelay: relayKey
+        )
+        watcher.handleRelayMessage(
+            #"["EVENT","\#(sub1)",{"id":"post-eose-stale","kind":1059,"created_at":\#(staleTS),"tags":[["p","\#(pubkeyA)"]]}]"#,
+            fromRelay: relayKey
+        )
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(Set(deliveredEventIDs.snapshot) == Set(["live-fresh", "live-nip59-47h"]))
+
+        // 3. Make-before-break refresh when a new user registers:
+        //    - sub2 opens as pending (its pre-EOSE backlog is dropped),
+        //    - sub1 stays live so existing pubkeyA has zero gap,
+        //    - once sub2 receives EOSE, sub1 is CLOSEd and sub2 takes over.
+        store.register(
+            pubkeyHex: pubkeyB,
+            device: DeviceRegistration(
+                token: "bbbb2222",
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate
+            ),
+            now: baseDate
+        )
+        watcher.refreshSubscriptionsIfNeeded()
+        let sub2 = "bitchat-push-1059-2"
+        #expect(sentToRelay.snapshot.last?.contains(sub2) == true)
+
+        watcher.handleRelayMessage(
+            #"["EVENT","\#(sub2)",{"id":"sub2-backlog","kind":1059,"created_at":\#(freshTS),"tags":[["p","\#(pubkeyB)"]]}]"#,
+            fromRelay: relayKey
+        )
+        watcher.handleRelayMessage(
+            #"["EVENT","\#(sub1)",{"id":"sub1-still-live","kind":1059,"created_at":\#(freshTS),"tags":[["p","\#(pubkeyA)"]]}]"#,
+            fromRelay: relayKey
+        )
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(deliveredEventIDs.snapshot.contains("sub1-still-live"))
+        #expect(!deliveredEventIDs.snapshot.contains("sub2-backlog"))
+
+        // EOSE on sub2 promotes sub2 and closes sub1.
+        watcher.handleRelayMessage(#"["EOSE","\#(sub2)"]"#, fromRelay: relayKey)
+        #expect(sentToRelay.snapshot.last == #"["CLOSE","\#(sub1)"]"#)
+
+        watcher.handleRelayMessage(
+            #"["EVENT","\#(sub2)",{"id":"sub2-live","kind":1059,"created_at":\#(freshTS),"tags":[["p","\#(pubkeyB)"]]}]"#,
+            fromRelay: relayKey
+        )
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(deliveredEventIDs.snapshot.contains("sub2-live"))
+    }
+
+    @Test func seenEventIDsPersistAcrossRestartAndReplicateAcrossClusterSnapshots() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let clock = LockedValue(baseDate)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-seen-\(UUID().uuidString)", isDirectory: true)
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let storeA = RegistrationStore(persistenceURL: persistURL, now: { clock.value })
+        #expect(storeA.markEventSeenIfNew("evt-persisted-1", now: baseDate))
+        #expect(!storeA.markEventSeenIfNew("evt-persisted-1", now: baseDate))
+
+        // Reloading from disk after a Fly restart remembers already-pushed event IDs.
+        let reloaded = RegistrationStore(persistenceURL: persistURL, now: { clock.value })
+        #expect(!reloaded.markEventSeenIfNew("evt-persisted-1", now: baseDate))
+
+        // Cluster anti-entropy snapshot sync transfers seenEventIDs to failover peers.
+        let storeB = RegistrationStore(now: { clock.value })
+        _ = storeB.merge(snapshot: reloaded.snapshot(now: baseDate), now: baseDate)
+        #expect(!storeB.markEventSeenIfNew("evt-persisted-1", now: baseDate))
+
+        // After seenEventTTL (72h), old seen markers expire cleanly.
+        let afterTTL = baseDate.addingTimeInterval(RegistrationStore.defaultSeenEventTTL + 60)
+        clock.value = afterTTL
+        #expect(reloaded.markEventSeenIfNew("evt-persisted-1", now: afterTTL))
     }
 
     @Test func apnsCollapseIDHeaderIsSetForNostrEventsAndBoundedTo64Bytes() async throws {
@@ -836,8 +988,9 @@ struct PushGatewayTests {
         // Deliver a kind-1059 event to ALL 3 regions simultaneously -> ONLY the Rendezvous owner pushes!
         let beforeCount = deliveredPushes.snapshot.count
         let event1 = String(repeating: "1", count: 64)
+        let nowEpoch = Int(Date().timeIntervalSince1970)
         let targetPubkey = fraOwned.first ?? pubkeys[0]
-        let frame1 = #"["EVENT","sub",{"id":"\#(event1)","kind":1059,"tags":[["p","\#(targetPubkey)"]]}]"#
+        let frame1 = #"["EVENT","sub",{"id":"\#(event1)","kind":1059,"created_at":\#(nowEpoch),"tags":[["p","\#(targetPubkey)"]]}]"#
         sjc.watcher.handleRelayMessage(frame1)
         fra.watcher.handleRelayMessage(frame1)
         sin.watcher.handleRelayMessage(frame1)
@@ -861,7 +1014,7 @@ struct PushGatewayTests {
 
         let beforeFailover = deliveredPushes.snapshot.count
         let event2 = String(repeating: "2", count: 64)
-        let frame2 = #"["EVENT","sub",{"id":"\#(event2)","kind":1059,"tags":[["p","\#(targetPubkey)"]]}]"#
+        let frame2 = #"["EVENT","sub",{"id":"\#(event2)","kind":1059,"created_at":\#(nowEpoch),"tags":[["p","\#(targetPubkey)"]]}]"#
         sjc.watcher.handleRelayMessage(frame2)
         sin.watcher.handleRelayMessage(frame2)
         try await Task.sleep(for: .milliseconds(80))
