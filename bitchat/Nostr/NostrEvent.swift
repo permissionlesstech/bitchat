@@ -51,6 +51,26 @@ struct NostrEvent: Codable, Sendable {
         self.sig = dict["sig"] as? String
     }
 
+    /// Direct memberwise initializer used by trusted internal DTO decoding
+    /// after `isWithinInboundTagLimits` has been validated.
+    init(
+        id: String,
+        pubkey: String,
+        createdAt: Int,
+        kind: Int,
+        tags: [[String]],
+        content: String,
+        sig: String?
+    ) {
+        self.id = id
+        self.pubkey = pubkey
+        self.created_at = createdAt
+        self.kind = kind
+        self.tags = tags
+        self.content = content
+        self.sig = sig
+    }
+
     /// Bounds untrusted relay tag arrays so attackers cannot force large
     /// allocations or expensive joins on the inbound hot path.
     static func isWithinInboundTagLimits(_ tags: [[String]]) -> Bool {
@@ -310,8 +330,12 @@ struct NostrEvent: Codable, Sendable {
         return encoder
     }()
 
+    func jsonData() throws -> Data {
+        try Self.sharedJSONEncoder.encode(self)
+    }
+
     func jsonString() throws -> String {
-        let data = try Self.sharedJSONEncoder.encode(self)
+        let data = try jsonData()
         return String(data: data, encoding: .utf8) ?? ""
     }
 }

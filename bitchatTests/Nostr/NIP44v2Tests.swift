@@ -211,4 +211,93 @@ struct NIP44v2Tests {
         )
         #expect(decryptedUntagged.selfCopyPeerWireMode == nil)
     }
+
+    @Test func encryptPlaintextDataAndDecryptUTF8DataRoundTripAtBoundaries() throws {
+        let sec1 = try #require(Data(hexString: "0000000000000000000000000000000000000000000000000000000000000001"))
+        let sec2 = try #require(Data(hexString: "0000000000000000000000000000000000000000000000000000000000000002"))
+        let key2 = try BitSecp256k1.SchnorrPrivateKey(dataRepresentation: sec2)
+        let convKey = try NIP44v2.conversationKey(privateKey: sec1, peerXOnlyPublicKey: key2.xonlyPublicKey)
+
+        let samples = [
+            "a",
+            String(repeating: "x", count: 32),
+            String(repeating: "y", count: 33),
+            String(repeating: "z", count: 256),
+            String(repeating: "w", count: 257),
+            "Mixed ASCII + UTF-8 🔐🌐🚀 end"
+        ]
+        for sample in samples {
+            let sampleData = Data(sample.utf8)
+            let fromString = try NIP44v2.encrypt(
+                plaintext: sample,
+                conversationKey: convKey,
+                nonce: Data(repeating: 0x42, count: 32)
+            )
+            let fromData = try NIP44v2.encrypt(
+                plaintextData: sampleData,
+                conversationKey: convKey,
+                nonce: Data(repeating: 0x42, count: 32)
+            )
+            #expect(fromString == fromData)
+            #expect(try NIP44v2.decrypt(payload: fromData, conversationKey: convKey) == sample)
+            #expect(try NIP44v2.decryptUTF8Data(payload: fromData, conversationKey: convKey) == sampleData)
+        }
+    }
+
+    @Test func decryptAndDecryptUTF8DataRejectInvalidUTF8() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let convKey = try NIP44v2.conversationKey(
+            privateKey: sender.privateKey,
+            peerXOnlyPublicKey: recipient.publicKey
+        )
+
+        let invalidUTF8Samples: [Data] = [
+            Data([0xFF]),
+            Data([0x80]),
+            Data([0xED, 0xA0, 0x80]), // UTF-16 high surrogate
+            Data("hello ".utf8) + Data([0xF0, 0x9F, 0x8C]) // truncated 4-byte emoji
+        ]
+
+        for bad in invalidUTF8Samples {
+            let payload = try NIP44v2.encrypt(plaintextData: bad, conversationKey: convKey)
+            #expect(throws: NIP44v2.Error.invalidUTF8) {
+                _ = try NIP44v2.decrypt(payload: payload, conversationKey: convKey)
+            }
+            #expect(throws: NIP44v2.Error.invalidUTF8) {
+                _ = try NIP44v2.decryptUTF8Data(payload: payload, conversationKey: convKey)
+            }
+        }
+    }
+
+    @Test func unpadHandlesNonZeroStartIndexSliceAndRejectsBadPadding() throws {
+        let plaintext = Data("hello".utf8)
+        let padded = try NIP44v2.pad(plaintext)
+        let prefixed = Data([0xAA, 0xBB, 0xCC]) + padded
+        let slice = prefixed.dropFirst(3)
+        #expect(try NIP44v2.unpad(slice) == plaintext)
+
+        var corruptedPad = padded
+        corruptedPad[corruptedPad.count - 1] = 0x01
+        #expect(throws: NIP44v2.Error.invalidPadding) {
+            _ = try NIP44v2.unpad(corruptedPad)
+        }
+    }
+
+    @Test func isValidUTF8MatchesFoundationStringValidation() {
+        let samples: [(Data, Bool)] = [
+            (Data(), true),
+            (Data("pure ascii 1234567890!@#".utf8), true),
+            (Data("ASCII prefix >16 bytes + 🚀🌐".utf8), true),
+            (Data([0xC2, 0xA2]), true),
+            (Data([0xC0, 0xAF]), false), // overlong slash
+            (Data([0xED, 0xA0, 0x80]), false), // surrogate
+            (Data([0xF4, 0x90, 0x80, 0x80]), false), // > U+10FFFF
+            (Data("0123456789abcdef".utf8) + Data([0xFF]), false)
+        ]
+        for (bytes, expected) in samples {
+            #expect(NIP44v2.isValidUTF8(bytes) == expected)
+            #expect((String(data: bytes, encoding: .utf8) != nil) == expected)
+        }
+    }
 }
