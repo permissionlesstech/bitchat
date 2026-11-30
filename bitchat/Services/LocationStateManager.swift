@@ -1,6 +1,7 @@
 import BitLogger
 import Foundation
 import Combine
+import os
 
 #if os(iOS) || os(macOS)
 import CoreLocation
@@ -123,6 +124,14 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     private var resolvingNames: Set<String> = []
     private let storage: UserDefaults
 
+    /// Monotonic counters fencing async fix and reverse-geocode commits across
+    /// permission revocations and overlapping lookups.
+    private struct AuthorizationFence {
+        var authorizationEpoch: UInt64 = 0
+        var geocodeGeneration: UInt64 = 0
+    }
+    private let fenceLock = OSAllocatedUnfairLock(initialState: AuthorizationFence())
+
     // MARK: - Initialization
 
     private override init() {
@@ -228,19 +237,11 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     }
 
     private func initializePermissionState() {
-        let status = cl.authorizationStatus
-        updatePermissionState(from: status)
+        let state = updatePermissionState(from: cl.authorizationStatus)
 
         // Fall back to persisted teleport state if no location authorization
-        switch status {
-        case .authorizedAlways, .authorizedWhenInUse, .authorized:
-            break
-        case .notDetermined, .restricted, .denied:
-            fallthrough
-        @unknown default:
-            if case .location(let ch) = selectedChannel {
-                teleported = teleportedSet.contains(ch.geohash)
-            }
+        if state != .authorized, case .location(let ch) = selectedChannel {
+            teleported = teleportedSet.contains(ch.geohash)
         }
     }
 
@@ -248,18 +249,13 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     func enableLocationChannels() {
         let status = cl.authorizationStatus
-        switch status {
-        case .notDetermined:
+        if status == .notDetermined {
             cl.requestWhenInUseAuthorization()
-        case .restricted:
-            Task { @MainActor in self.permissionState = .restricted }
-        case .denied:
-            Task { @MainActor in self.permissionState = .denied }
-        case .authorizedAlways, .authorizedWhenInUse, .authorized:
-            Task { @MainActor in self.permissionState = .authorized }
+            return
+        }
+        let newState = updatePermissionState(from: status)
+        if newState == .authorized {
             requestOneShotLocation()
-        @unknown default:
-            Task { @MainActor in self.permissionState = .restricted }
         }
     }
 
@@ -384,19 +380,22 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         // A fix CoreLocation queued before a revocation can still arrive
         // after it. It must not refill the channels the revocation cleared,
         // nor go out for geocoding.
+        let authEpoch = fenceLock.withLock { $0.authorizationEpoch }
         guard isAuthorizedNow, let loc = locations.last else { return }
         if crewCoordinateCaptureEnabled && PrivacyModeSettings.currentMode(in: storage) != .stealth {
             let coord = loc.coordinate
             let accuracy = loc.horizontalAccuracy > 0 ? loc.horizontalAccuracy : 15
             let fixTimestamp = loc.timestamp
             Task { @MainActor in
+                guard self.permissionState == .authorized,
+                      self.fenceLock.withLock({ $0.authorizationEpoch }) == authEpoch else { return }
                 self.latestCrewCoordinate = coord
                 self.latestCrewAccuracyMeters = accuracy
                 self.latestCrewFixTimestamp = fixTimestamp
             }
         }
-        computeChannels(from: loc.coordinate)
-        reverseGeocodeLocation(loc)
+        computeChannels(from: loc.coordinate, authorizationEpoch: authEpoch)
+        reverseGeocodeLocation(loc, authorizationEpoch: authEpoch)
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
@@ -405,33 +404,44 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     // MARK: - Private Helpers (Permission)
 
+    private static func permissionState(for status: CLAuthorizationStatus) -> PermissionState {
+        switch status {
+        case .notDetermined: return .notDetermined
+        case .restricted: return .restricted
+        case .denied: return .denied
+        case .authorizedAlways, .authorizedWhenInUse, .authorized: return .authorized
+        @unknown default: return .restricted
+        }
+    }
+
     /// CoreLocation's current answer. `permissionState` trails it by a
     /// main-actor hop, so a callback that arrives in between checks this.
     private var isAuthorizedNow: Bool {
-        switch cl.authorizationStatus {
-        case .authorizedAlways, .authorizedWhenInUse, .authorized: return true
-        default: return false
-        }
+        Self.permissionState(for: cl.authorizationStatus) == .authorized
     }
 
     @discardableResult
     private func updatePermissionState(from status: CLAuthorizationStatus) -> PermissionState {
-        let newState: PermissionState
-        switch status {
-        case .notDetermined: newState = .notDetermined
-        case .restricted: newState = .restricted
-        case .denied: newState = .denied
-        case .authorizedAlways, .authorizedWhenInUse, .authorized: newState = .authorized
-        @unknown default: newState = .restricted
-        }
+        let newState = Self.permissionState(for: status)
         // Do not rely on a mounted SwiftUI consumer to stop high-accuracy
         // updates. Authorization can change while the app is backgrounded,
         // and stopping here also closes the gap before the published state is
         // delivered on the main actor.
+        let epoch: UInt64
         if newState != .authorized {
+            epoch = fenceLock.withLock { fence in
+                fence.authorizationEpoch &+= 1
+                fence.geocodeGeneration &+= 1
+                return fence.authorizationEpoch
+            }
             endLiveRefresh()
+            geocoder.cancelGeocode()
+        } else {
+            epoch = fenceLock.withLock { $0.authorizationEpoch }
         }
         Task { @MainActor in
+            // Drop stale updates if a newer revocation already bumped the epoch.
+            guard self.fenceLock.withLock({ $0.authorizationEpoch }) == epoch else { return }
             // Fail closed: the last fix says where this device was, and
             // presence, the bridge and the channel list all read it. Forget
             // it here rather than rely on every reader checking permission,
@@ -452,7 +462,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     // MARK: - Private Helpers (Channel Computation)
 
-    private func computeChannels(from coord: CLLocationCoordinate2D) {
+    private func computeChannels(from coord: CLLocationCoordinate2D, authorizationEpoch: UInt64) {
         let levels = GeohashChannelLevel.allCases
         var result: [GeohashChannel] = []
         for level in levels {
@@ -460,6 +470,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             result.append(GeohashChannel(level: level, geohash: gh))
         }
         Task { @MainActor in
+            guard self.permissionState == .authorized,
+                  self.fenceLock.withLock({ $0.authorizationEpoch }) == authorizationEpoch else { return }
             self.availableChannels = result
             switch self.selectedChannel {
             case .mesh:
@@ -481,17 +493,24 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     // MARK: - Private Helpers (Geocoding)
 
-    private func reverseGeocodeLocation(_ location: CLLocation) {
+    private func reverseGeocodeLocation(_ location: CLLocation, authorizationEpoch: UInt64) {
+        let geocodeGeneration = fenceLock.withLock { fence -> UInt64 in
+            fence.geocodeGeneration &+= 1
+            return fence.geocodeGeneration
+        }
         geocoder.cancelGeocode()
         geocoder.reverseGeocodeLocation(location) { [weak self] placemarks, _ in
             guard let self = self else { return }
             if let pm = placemarks?.first {
                 let names = self.locationNamesByLevel(from: pm)
                 Task { @MainActor in
-                    // The lookup can outlast a revocation that cleared the
-                    // names. Main-actor tasks run in order, so this sees the
-                    // published state of any revocation that came first.
-                    guard self.permissionState == .authorized else { return }
+                    // Drop any lookup from before a revocation (even if access
+                    // was later re-granted) or superseded by a newer fix.
+                    let matchesFence = self.fenceLock.withLock { fence in
+                        fence.authorizationEpoch == authorizationEpoch &&
+                        fence.geocodeGeneration == geocodeGeneration
+                    }
+                    guard self.permissionState == .authorized, matchesFence else { return }
                     self.locationNames = names
                 }
             }
