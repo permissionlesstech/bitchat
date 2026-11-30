@@ -93,11 +93,12 @@ jobs:
             ${{ runner.os }}-${{ steps.swift-version.outputs.version }}-app-perf-${{ hashFiles('Package.resolved', 'Package.swift') }}-
             ${{ runner.os }}-${{ steps.swift-version.outputs.version }}-app-perf-
 
-      - name: Run local package tests (BitLogger & BitFoundation)
+      - name: Run local package tests (BitLogger, BitFoundation & BitSecp256k1)
         run: |
           set -euo pipefail
           swift test --parallel --quiet --package-path localPackages/BitLogger
           swift test --parallel --quiet --package-path localPackages/BitFoundation
+          swift test --parallel --quiet --package-path localPackages/BitSecp256k1
 
       - name: Build app tests
         # Built separately so the hang watchdog below times only test

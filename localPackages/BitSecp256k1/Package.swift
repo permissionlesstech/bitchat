@@ -14,6 +14,7 @@ let package = Package(
         )
     ],
     targets: [
+        // Vendored bitcoin-core/secp256k1 v0.7.1. See docs/SECP256K1-PROVENANCE.md.
         .target(
             name: "CLibSecp256k1",
             exclude: [
