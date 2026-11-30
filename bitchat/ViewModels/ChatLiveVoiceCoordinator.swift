@@ -448,14 +448,18 @@ final class ChatLiveVoiceCoordinator {
     /// caller skips normal handling — no duplicate row, no second notification.
     func absorbFinalizedVoiceNote(_ message: BitchatMessage, groupPeerID: PeerID? = nil) -> Bool {
         let burstID: Data?
+        let remoteDescriptor: EncryptedRemoteMediaDescriptor?
         let prefix = MimeType.Category.audio.messagePrefix
         if message.content.hasPrefix(prefix) {
             burstID = Self.burstID(fromVoiceFileName: String(message.content.dropFirst(prefix.count)))
+            remoteDescriptor = nil
         } else if let remoteMedia = EncryptedRemoteMedia.parseMarker(from: message.content),
                   remoteMedia.isAudio {
             burstID = Self.burstID(fromVoiceFileName: remoteMedia.n)
+            remoteDescriptor = remoteMedia
         } else {
             burstID = nil
+            remoteDescriptor = nil
         }
         guard let burstID else { return false }
 
@@ -501,10 +505,20 @@ final class ChatLiveVoiceCoordinator {
         let replacementID = isPrivateScope
             ? message.id
             : finished.messageID
+        // When an inbound remote-media marker arrives before its blob has been
+        // downloaded and verified locally, keep the replayable live capture so
+        // an offline BLE group member never loses playback while still adopting
+        // the finalized message ID and suppressing a duplicate bubble.
+        let preserveLocalCapture = remoteDescriptor.map {
+            BlossomMediaService.cachedDecryptedFileURL(for: $0) == nil
+        } ?? false
+        let replacementContent = preserveLocalCapture
+            ? "\(MimeType.Category.audio.messagePrefix)\(finished.fileURL.lastPathComponent)"
+            : message.content
         let replacement = BitchatMessage(
             id: replacementID,
             sender: message.sender,
-            content: message.content,
+            content: replacementContent,
             timestamp: finished.messageTimestamp,
             isRelay: false,
             originalSender: nil,
@@ -554,9 +568,11 @@ final class ChatLiveVoiceCoordinator {
             }
         }
 
-        // The complete .m4a replaces the partial live capture.
-        WaveformCache.shared.purge(url: finished.fileURL)
-        try? fileManager.removeItem(at: finished.fileURL)
+        // Only delete the partial live capture once a local replacement exists.
+        if !preserveLocalCapture {
+            WaveformCache.shared.purge(url: finished.fileURL)
+            try? fileManager.removeItem(at: finished.fileURL)
+        }
         finishedBursts.removeValue(forKey: entry.key)
 
         SecureLogger.debug("PTT: absorbed finalized note for burst \(burstID.hexEncodedString())", category: .voice)
