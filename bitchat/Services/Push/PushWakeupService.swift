@@ -368,18 +368,15 @@ final class PushWakeupService: ObservableObject {
             },
             performRequest: { request in
                 let session = TorURLSession.shared.session
-                let (bytes, response) = try await session.bytes(for: request)
-                guard let http = response as? HTTPURLResponse else {
-                    throw URLError(.badServerResponse)
+                do {
+                    return try await BlossomChunkedHTTPReader.fetchHTTPResponse(
+                        request: request,
+                        using: session,
+                        maximumBytes: PushWakeupService.maxResponseBytes
+                    )
+                } catch BlossomMediaError.payloadTooLarge {
+                    throw URLError(.dataLengthExceedsMaximum)
                 }
-                var data = Data()
-                for try await byte in bytes {
-                    data.append(byte)
-                    if data.count > PushWakeupService.maxResponseBytes {
-                        throw URLError(.dataLengthExceedsMaximum)
-                    }
-                }
-                return (data, http)
             },
             currentNostrIdentity: {
                 try? NostrIdentityBridge.shared.getCurrentNostrIdentity()

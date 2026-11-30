@@ -369,16 +369,17 @@ final class BlossomMediaService {
     }
 }
 
-/// Chunked, byte-bounded `URLSessionDataDelegate` reader for Blossom media
-/// transfers. Replaces byte-by-byte `AsyncBytes` iteration (4.2M awaits for a
-/// 4 MiB image) with chunked `Data` appends while enforcing `maximumBytes`
-/// before allocation and returning the HTTP status code.
-private final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+/// Chunked, byte-bounded `URLSessionDataDelegate` reader for Blossom, Cashu, and
+/// Push HTTP transfers. Replaces byte-by-byte `AsyncBytes` iteration with chunked
+/// `Data` appends while enforcing `maximumBytes` before allocation and rejecting
+/// non-HTTPS / private-host redirects.
+final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let maximumBytes: Int
     private let lock = NSLock()
     private var buffer = Data()
     private var statusCode = 0
-    private var continuation: CheckedContinuation<(Data, Int), Error>?
+    private var httpResponse: HTTPURLResponse?
+    private var continuation: CheckedContinuation<(Data, HTTPURLResponse?), Error>?
     private var settled = false
     private weak var task: URLSessionDataTask?
 
@@ -391,6 +392,35 @@ private final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, 
         using session: URLSession,
         maximumBytes: Int
     ) async throws -> (Data, Int) {
+        let (data, http) = try await fetchOptionalResponse(
+            request: request,
+            using: session,
+            maximumBytes: maximumBytes
+        )
+        return (data, http?.statusCode ?? 0)
+    }
+
+    static func fetchHTTPResponse(
+        request: URLRequest,
+        using session: URLSession,
+        maximumBytes: Int
+    ) async throws -> (Data, HTTPURLResponse) {
+        let (data, http) = try await fetchOptionalResponse(
+            request: request,
+            using: session,
+            maximumBytes: maximumBytes
+        )
+        guard let http else {
+            throw URLError(.badServerResponse)
+        }
+        return (data, http)
+    }
+
+    private static func fetchOptionalResponse(
+        request: URLRequest,
+        using session: URLSession,
+        maximumBytes: Int
+    ) async throws -> (Data, HTTPURLResponse?) {
         let reader = BlossomChunkedHTTPReader(maximumBytes: maximumBytes)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -402,7 +432,7 @@ private final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, 
         }
     }
 
-    private func start(task: URLSessionDataTask, continuation: CheckedContinuation<(Data, Int), Error>) {
+    private func start(task: URLSessionDataTask, continuation: CheckedContinuation<(Data, HTTPURLResponse?), Error>) {
         lock.lock()
         if settled {
             lock.unlock()
@@ -420,7 +450,7 @@ private final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, 
 
     private func cancel() {
         let activeTask: URLSessionDataTask?
-        let pendingContinuation: CheckedContinuation<(Data, Int), Error>?
+        let pendingContinuation: CheckedContinuation<(Data, HTTPURLResponse?), Error>?
         lock.lock()
         activeTask = task
         if !settled {
@@ -436,8 +466,8 @@ private final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, 
         pendingContinuation?.resume(throwing: CancellationError())
     }
 
-    private func finish(with result: Result<(Data, Int), Error>) {
-        let pendingContinuation: CheckedContinuation<(Data, Int), Error>?
+    private func finish(with result: Result<(Data, HTTPURLResponse?), Error>) {
+        let pendingContinuation: CheckedContinuation<(Data, HTTPURLResponse?), Error>?
         lock.lock()
         guard !settled else {
             lock.unlock()
@@ -487,6 +517,7 @@ private final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, 
         }
         lock.lock()
         statusCode = code
+        httpResponse = http
         if expected > 0 {
             buffer.reserveCapacity(Int(expected))
         }
@@ -519,7 +550,7 @@ private final class BlossomChunkedHTTPReader: NSObject, URLSessionDataDelegate, 
             return
         }
         lock.lock()
-        let result = (buffer, statusCode)
+        let result = (buffer, httpResponse)
         lock.unlock()
         finish(with: .success(result))
     }

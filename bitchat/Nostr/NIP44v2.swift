@@ -261,6 +261,7 @@ enum NIP44v2 {
     }
 
     /// Raw RFC 8439 ChaCha20 stream cipher (32-byte key, 12-byte nonce, 32-bit LE block counter).
+    /// Vectorized with 4 stack `SIMD4<UInt32>` rows — zero heap allocations per 64-byte block.
     static func chacha20XOR(
         data: Data,
         key: Data,
@@ -268,59 +269,95 @@ enum NIP44v2 {
         initialCounter: UInt32 = 0
     ) -> Data {
         precondition(key.count == 32 && nonce.count == 12)
-        var out = Data(count: data.count)
-        let k0 = loadLEWord(key, at: 0)
-        let k1 = loadLEWord(key, at: 4)
-        let k2 = loadLEWord(key, at: 8)
-        let k3 = loadLEWord(key, at: 12)
-        let k4 = loadLEWord(key, at: 16)
-        let k5 = loadLEWord(key, at: 20)
-        let k6 = loadLEWord(key, at: 24)
-        let k7 = loadLEWord(key, at: 28)
+        let total = data.count
+        guard total > 0 else { return Data() }
+
+        let init0 = SIMD4<UInt32>(0x61707865, 0x3320646e, 0x79622d32, 0x6b206574)
+        let init1 = SIMD4<UInt32>(
+            loadLEWord(key, at: 0),
+            loadLEWord(key, at: 4),
+            loadLEWord(key, at: 8),
+            loadLEWord(key, at: 12)
+        )
+        let init2 = SIMD4<UInt32>(
+            loadLEWord(key, at: 16),
+            loadLEWord(key, at: 20),
+            loadLEWord(key, at: 24),
+            loadLEWord(key, at: 28)
+        )
         let n0 = loadLEWord(nonce, at: 0)
         let n1 = loadLEWord(nonce, at: 4)
         let n2 = loadLEWord(nonce, at: 8)
 
+        var out = Data(count: total)
         var counter = initialCounter
-        var keystream = [UInt8](repeating: 0, count: 64)
 
         data.withUnsafeBytes { inBuf in
             out.withUnsafeMutableBytes { outBuf in
-                let inBytes = inBuf.bindMemory(to: UInt8.self)
-                let outBytes = outBuf.bindMemory(to: UInt8.self)
+                guard let inBase = inBuf.baseAddress, let outBase = outBuf.baseAddress else { return }
                 var offset = 0
-                let total = data.count
 
                 while offset < total {
-                    let initial: [UInt32] = [
-                        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
-                        k0, k1, k2, k3, k4, k5, k6, k7,
-                        counter, n0, n1, n2
-                    ]
-                    var state = initial
+                    let init3 = SIMD4<UInt32>(counter, n0, n1, n2)
+                    var r0 = init0
+                    var r1 = init1
+                    var r2 = init2
+                    var r3 = init3
+
                     for _ in 0..<10 {
-                        quarterRound(&state, 0, 4, 8, 12)
-                        quarterRound(&state, 1, 5, 9, 13)
-                        quarterRound(&state, 2, 6, 10, 14)
-                        quarterRound(&state, 3, 7, 11, 15)
-                        quarterRound(&state, 0, 5, 10, 15)
-                        quarterRound(&state, 1, 6, 11, 12)
-                        quarterRound(&state, 2, 7, 8, 13)
-                        quarterRound(&state, 3, 4, 9, 14)
-                    }
-                    for i in 0..<16 {
-                        let word = state[i] &+ initial[i]
-                        let base = i * 4
-                        keystream[base] = UInt8(word & 0xFF)
-                        keystream[base + 1] = UInt8((word >> 8) & 0xFF)
-                        keystream[base + 2] = UInt8((word >> 16) & 0xFF)
-                        keystream[base + 3] = UInt8((word >> 24) & 0xFF)
+                        // Column round
+                        r0 &+= r1; r3 ^= r0; r3 = (r3 &<< 16) | (r3 &>> 16)
+                        r2 &+= r3; r1 ^= r2; r1 = (r1 &<< 12) | (r1 &>> 20)
+                        r0 &+= r1; r3 ^= r0; r3 = (r3 &<< 8)  | (r3 &>> 24)
+                        r2 &+= r3; r1 ^= r2; r1 = (r1 &<< 7)  | (r1 &>> 25)
+
+                        // Align diagonals
+                        r1 = SIMD4<UInt32>(r1[1], r1[2], r1[3], r1[0])
+                        r2 = SIMD4<UInt32>(r2[2], r2[3], r2[0], r2[1])
+                        r3 = SIMD4<UInt32>(r3[3], r3[0], r3[1], r3[2])
+
+                        // Diagonal round
+                        r0 &+= r1; r3 ^= r0; r3 = (r3 &<< 16) | (r3 &>> 16)
+                        r2 &+= r3; r1 ^= r2; r1 = (r1 &<< 12) | (r1 &>> 20)
+                        r0 &+= r1; r3 ^= r0; r3 = (r3 &<< 8)  | (r3 &>> 24)
+                        r2 &+= r3; r1 ^= r2; r1 = (r1 &<< 7)  | (r1 &>> 25)
+
+                        // Restore column alignment
+                        r1 = SIMD4<UInt32>(r1[3], r1[0], r1[1], r1[2])
+                        r2 = SIMD4<UInt32>(r2[2], r2[3], r2[0], r2[1])
+                        r3 = SIMD4<UInt32>(r3[1], r3[2], r3[3], r3[0])
                     }
 
+                    r0 &+= init0
+                    r1 &+= init1
+                    r2 &+= init2
+                    r3 &+= init3
+
+                    var block = (
+                        r0[0].littleEndian, r0[1].littleEndian, r0[2].littleEndian, r0[3].littleEndian,
+                        r1[0].littleEndian, r1[1].littleEndian, r1[2].littleEndian, r1[3].littleEndian,
+                        r2[0].littleEndian, r2[1].littleEndian, r2[2].littleEndian, r2[3].littleEndian,
+                        r3[0].littleEndian, r3[1].littleEndian, r3[2].littleEndian, r3[3].littleEndian
+                    )
+
                     let blockLen = min(64, total - offset)
-                    for i in 0..<blockLen {
-                        outBytes[offset + i] = inBytes[offset + i] ^ keystream[i]
+                    withUnsafeBytes(of: &block) { ksBuf in
+                        guard let ksBase = ksBuf.baseAddress else { return }
+                        var i = 0
+                        while i + 8 <= blockLen {
+                            let v = inBase.loadUnaligned(fromByteOffset: offset + i, as: UInt64.self)
+                                ^ ksBase.loadUnaligned(fromByteOffset: i, as: UInt64.self)
+                            outBase.storeBytes(of: v, toByteOffset: offset + i, as: UInt64.self)
+                            i += 8
+                        }
+                        while i < blockLen {
+                            let b = inBase.load(fromByteOffset: offset + i, as: UInt8.self)
+                                ^ ksBase.load(fromByteOffset: i, as: UInt8.self)
+                            outBase.storeBytes(of: b, toByteOffset: offset + i, as: UInt8.self)
+                            i += 1
+                        }
                     }
+
                     offset += blockLen
                     counter &+= 1
                 }
@@ -329,17 +366,9 @@ enum NIP44v2 {
         return out
     }
 
-    private static func quarterRound(_ s: inout [UInt32], _ a: Int, _ b: Int, _ c: Int, _ d: Int) {
-        s[a] = s[a] &+ s[b]; s[d] ^= s[a]; s[d] = (s[d] << 16) | (s[d] >> 16)
-        s[c] = s[c] &+ s[d]; s[b] ^= s[c]; s[b] = (s[b] << 12) | (s[b] >> 20)
-        s[a] = s[a] &+ s[b]; s[d] ^= s[a]; s[d] = (s[d] << 8)  | (s[d] >> 24)
-        s[c] = s[c] &+ s[d]; s[b] ^= s[c]; s[b] = (s[b] << 7)  | (s[b] >> 25)
-    }
-
     private static func loadLEWord(_ data: Data, at offset: Int) -> UInt32 {
-        UInt32(data[offset])
-            | (UInt32(data[offset + 1]) << 8)
-            | (UInt32(data[offset + 2]) << 16)
-            | (UInt32(data[offset + 3]) << 24)
+        data.withUnsafeBytes { raw in
+            UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+        }
     }
 }

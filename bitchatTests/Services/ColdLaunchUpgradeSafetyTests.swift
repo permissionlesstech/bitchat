@@ -66,7 +66,7 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         // nor overwrite durable history on disk.
         reader.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: false)
 
-        await fulfillment(of: [exp], timeout: 5.0)
+        await fulfillment(of: [exp], timeout: TestConstants.settleTimeout)
         XCTAssertEqual(restored?.messagesByPeerID[peerID.id]?.first?.content, "persisted before upgrade")
 
         // Verify disk file is still intact on a subsequent synchronous load.

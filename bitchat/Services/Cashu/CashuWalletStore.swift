@@ -196,10 +196,31 @@ final class CashuWalletStore: ObservableObject {
         }
     }
 
-    @Published private(set) var proofs: [StoredCashuProof] = []
-    @Published private(set) var transactions: [CashuWalletTransaction] = []
+    @Published private(set) var proofs: [StoredCashuProof] = [] {
+        didSet { invalidateClaimLookupCache() }
+    }
+    @Published private(set) var transactions: [CashuWalletTransaction] = [] {
+        didSet { invalidateClaimLookupCache() }
+    }
     private(set) var pendingSwaps: [PendingSwapIntent] = []
-    private var claimedInputProofIDs: [String] = []
+    private var claimedInputProofIDs: [String] = [] {
+        didSet { invalidateClaimLookupCache() }
+    }
+    /// Lazily rebuilt O(1) lookup indexes backing `isTokenClaimed(_:)` so
+    /// SwiftUI `PaymentChipView` renders never re-decode CBOR/JSON on scroll.
+    private var claimLookupVersion: UInt64 = 0
+    private var claimIndexBuiltVersion: UInt64 = UInt64.max
+    private var cachedKnownProofIDs: Set<String> = []
+    private var cachedReceivedTokenStrings: Set<String> = []
+    private var tokenClaimedCache: [String: (version: UInt64, claimed: Bool)] = [:]
+    private static let maxTokenClaimedCacheEntries = 512
+
+    private func invalidateClaimLookupCache() {
+        claimLookupVersion &+= 1
+        if tokenClaimedCache.count > Self.maxTokenClaimedCacheEntries {
+            tokenClaimedCache.removeAll(keepingCapacity: true)
+        }
+    }
     /// In-flight swap input proof IDs reserved synchronously BEFORE any network
     /// `await` so concurrent `/pay` or reclaim tasks cannot select the same proofs.
     private var reservedProofIDs: Set<String> = []
@@ -283,18 +304,50 @@ final class CashuWalletStore: ObservableObject {
     }
 
     /// Checks whether every proof in a given bearer token string has already been claimed into this wallet.
+    /// Uses O(1) version-indexed memoization so repeated SwiftUI `body` evaluations never re-decode CBOR/JSON.
     func isTokenClaimed(_ rawToken: String) -> Bool {
+        if let cached = tokenClaimedCache[rawToken], cached.version == claimLookupVersion {
+            return cached.claimed
+        }
+        if claimIndexBuiltVersion != claimLookupVersion {
+            var known = Set<String>()
+            known.reserveCapacity(proofs.count + claimedInputProofIDs.count)
+            for proof in proofs {
+                known.insert(proof.id)
+            }
+            for id in claimedInputProofIDs {
+                known.insert(id)
+            }
+            var received = Set<String>()
+            for tx in transactions where tx.direction == .received {
+                if let tokenString = tx.tokenString {
+                    received.insert(tokenString)
+                }
+            }
+            cachedKnownProofIDs = known
+            cachedReceivedTokenStrings = received
+            claimIndexBuiltVersion = claimLookupVersion
+        }
+        if tokenClaimedCache.count >= Self.maxTokenClaimedCacheEntries {
+            tokenClaimedCache.removeAll(keepingCapacity: true)
+        }
+        // Fast O(1) check before touching CBOR/JSON decoding.
+        if cachedReceivedTokenStrings.contains(rawToken) {
+            tokenClaimedCache[rawToken] = (claimLookupVersion, true)
+            return true
+        }
         guard let decoded = try? CashuProtocol.decodeTokens(from: rawToken), !decoded.isEmpty else {
+            tokenClaimedCache[rawToken] = (claimLookupVersion, false)
             return false
         }
-        let knownIDs = Set(proofs.map(\.id)).union(claimedInputProofIDs)
+        let knownIDs = cachedKnownProofIDs
         let allProofsStored = decoded.allSatisfy { token in
             !token.proofs.isEmpty && token.proofs.allSatisfy { proof in
                 knownIDs.contains("\(token.mintURL)|\(proof.id)|\(proof.secret)")
             }
         }
-        if allProofsStored { return true }
-        return transactions.contains { $0.tokenString == rawToken && $0.direction == .received }
+        tokenClaimedCache[rawToken] = (claimLookupVersion, allProofsStored)
+        return allProofsStored
     }
 
     /// Pre-caches a mint's keyset public keys for offline NUT-12 DLEQ verification and NUT-03 swaps.
@@ -1021,6 +1074,10 @@ final class CashuWalletStore: ObservableObject {
         activeSwapIntentIDs.removeAll(keepingCapacity: false)
         cachedKeysets.removeAll(keepingCapacity: false)
         cachedKeysetFees.removeAll(keepingCapacity: false)
+        cachedKnownProofIDs.removeAll(keepingCapacity: false)
+        cachedReceivedTokenStrings.removeAll(keepingCapacity: false)
+        tokenClaimedCache.removeAll(keepingCapacity: false)
+        claimIndexBuiltVersion = UInt64.max
         encryptionKey = nil
         loadUnavailable = false
         lastSyncError = nil
