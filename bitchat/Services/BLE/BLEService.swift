@@ -1906,15 +1906,15 @@ final class BLEService: NSObject {
     }
 
     func signedSenderDisplayName(for packet: BitchatPacket, from peerID: PeerID) -> String? {
-        guard let signature = packet.signature,
-              let packetData = packet.toBinaryDataForSigning() else {
+        guard let signature = packet.signature else {
             return nil
         }
+        let preimages = packet.signingPreimagesForVerification()
 
         let candidates = identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID)
         for candidate in candidates {
             guard let signingKey = candidate.signingPublicKey,
-                  noiseService.verifySignature(signature, for: packetData, publicKey: signingKey) else {
+                  preimages.contains(where: { noiseService.verifySignature(signature, for: $0, publicKey: signingKey) }) else {
                 continue
             }
 
