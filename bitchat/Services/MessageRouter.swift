@@ -727,6 +727,9 @@ final class MessageRouter {
                     "Retry unconfirmed Nostr PM for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…",
                     category: .routing
                 )
+                // In flight until its result arrives: a reject puts the key
+                // back, so a sweep meanwhile must not send it a second time.
+                unconfirmedNostrMessages.remove(key)
                 nostr.sendPrivateMessage(
                     message.content,
                     to: peerID,
