@@ -1,5 +1,5 @@
 //
-// SecureNoiseSessionConcurrencyTests.swift
+// NoiseSessionConcurrencyTests.swift
 // bitchatTests
 //
 // This is free and unencumbered software released into the public domain.
@@ -12,7 +12,7 @@ import Testing
 import BitFoundation
 @testable import bitchat
 
-struct SecureNoiseSessionConcurrencyTests {
+struct NoiseSessionConcurrencyTests {
 
     private func makeEstablishedPair() throws -> (initiator: NoiseSession, responder: NoiseSession) {
         let aliceKey = Curve25519.KeyAgreement.PrivateKey()

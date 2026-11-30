@@ -241,6 +241,11 @@ throughput is nowhere near what one serial queue sustains.
    formalization should ride actual feature-module extractions when a
    feature earns its own module, not precede them.
 
+   **Later:** #1906 and #1971 split the engine-domain feature handlers
+   into more `BLEService+*.swift` files (for example `+Courier`,
+   `+NoiseSession` and `+Fragmentation`). The engine state they share,
+   including `noiseService` and `peerRegistry`, is now `internal`.
+
 ## What this is not
 
 No wire changes: packet formats, signing (padding is signed), the
