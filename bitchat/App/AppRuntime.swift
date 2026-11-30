@@ -280,6 +280,7 @@ final class AppRuntime: ObservableObject {
         dependencies.startGeohashPresence()
         checkForSharedContent()
         dependencies.performMediaMaintenance()
+        Task { await PushWakeupService.shared.refreshRegistrationIfNeeded() }
     }
 
     func handleOpenURL(_ url: URL) {
@@ -327,6 +328,7 @@ final class AppRuntime: ObservableObject {
             DeviceLinkingService.shared.hasLinkedDevices
         }
         Task { await CashuWalletStore.shared.syncPendingWithMints() }
+        Task { await PushWakeupService.shared.refreshRegistrationIfNeeded() }
     }
 
     #if os(macOS)
@@ -339,6 +341,7 @@ final class AppRuntime: ObservableObject {
             DeviceLinkingService.shared.hasLinkedDevices
         }
         Task { await CashuWalletStore.shared.syncPendingWithMints() }
+        Task { await PushWakeupService.shared.refreshRegistrationIfNeeded() }
     }
     #endif
 

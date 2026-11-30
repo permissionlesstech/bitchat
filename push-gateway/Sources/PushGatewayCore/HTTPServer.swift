@@ -142,7 +142,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
             silentOnly: payload.silent_only ?? false,
             updatedAt: now
         )
-        let isNew = store.register(pubkeyHex: authPubkey, device: device)
+        let isNew = store.register(pubkeyHex: authPubkey, device: device, now: now)
         if isNew {
             onSubscriptionsChanged()
         }
@@ -198,7 +198,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
             return HTTPResponse(statusCode: 401, json: ["error": error.localizedDescription])
         }
 
-        let devices = store.devices(forPubkeyHex: authPubkey)
+        let devices = store.devices(forPubkeyHex: authPubkey, now: now)
         guard !devices.isEmpty else {
             return HTTPResponse(statusCode: 404, json: ["error": "No registered device for this pubkey."])
         }

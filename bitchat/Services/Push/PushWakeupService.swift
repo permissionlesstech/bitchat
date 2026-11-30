@@ -49,7 +49,20 @@ enum PushWakeupSettings {
     static let enabledKey = "bitchat.pushWakeup.enabled"
     static let gatewayURLKey = "bitchat.pushWakeup.gatewayURL"
     static let registeredGatewayURLKey = "bitchat.pushWakeup.registeredGatewayURL"
+    static let lastSyncedAtKey = "bitchat.pushWakeup.lastSyncedAt"
     static let defaultGatewayURL = "https://bitchat-push.fly.dev"
+    /// Refresh active registrations every 7 days so they never hit the gateway's 30-day inactivity TTL.
+    static let registrationRefreshInterval: TimeInterval = 7 * 24 * 60 * 60
+    /// APNs only accepts pushes signed with the app publisher's `.p8` key, so
+    /// Release / App Store builds pin to Permissionless Tech's default gateway;
+    /// Debug builds retain custom URL overrides for local/staging development.
+    static var allowsCustomGatewayURL: Bool {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
     #if os(iOS)
     static let bgRefreshTaskIdentifier = "chat.bitchat.refresh"
     #endif
@@ -80,9 +93,28 @@ enum PushWakeupSettings {
         }
     }
 
-    /// Returns the user's configured gateway URL, or BitChat's default zero-knowledge
-    /// push gateway (`https://bitchat-push.fly.dev`) when none has been saved yet.
-    static func effectiveGatewayURL(in defaults: UserDefaults = .standard) -> String {
+    static func lastSyncedAt(in defaults: UserDefaults = .standard) -> Date? {
+        guard defaults.object(forKey: lastSyncedAtKey) != nil else { return nil }
+        let ts = defaults.double(forKey: lastSyncedAtKey)
+        return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+    }
+
+    static func setLastSyncedAt(_ date: Date?, in defaults: UserDefaults = .standard) {
+        if let date {
+            defaults.set(date.timeIntervalSince1970, forKey: lastSyncedAtKey)
+        } else {
+            defaults.removeObject(forKey: lastSyncedAtKey)
+        }
+    }
+
+    /// Returns the effective push gateway URL: pinned to Permissionless Tech's
+    /// default gateway (`https://bitchat-push.fly.dev`) in Release builds, and
+    /// user-overridable in Debug builds.
+    static func effectiveGatewayURL(
+        in defaults: UserDefaults = .standard,
+        allowCustom: Bool = allowsCustomGatewayURL
+    ) -> String {
+        guard allowCustom else { return defaultGatewayURL }
         let saved = gatewayURL(in: defaults).trimmingCharacters(in: .whitespacesAndNewlines)
         return saved.isEmpty ? defaultGatewayURL : saved
     }
@@ -95,6 +127,7 @@ enum PushWakeupSettings {
         defaults.removeObject(forKey: enabledKey)
         defaults.removeObject(forKey: gatewayURLKey)
         defaults.removeObject(forKey: registeredGatewayURLKey)
+        defaults.removeObject(forKey: lastSyncedAtKey)
     }
 }
 
@@ -523,9 +556,14 @@ final class PushWakeupService: ObservableObject {
     }
     #endif
 
-    func configure(enabled: Bool, gatewayURL: String) async {
+    func configure(enabled: Bool, gatewayURL: String = PushWakeupSettings.defaultGatewayURL) async {
         let trimmed = gatewayURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedURL = trimmed.isEmpty ? PushWakeupSettings.defaultGatewayURL : trimmed
+        let resolvedURL: String
+        if PushWakeupSettings.allowsCustomGatewayURL {
+            resolvedURL = trimmed.isEmpty ? PushWakeupSettings.defaultGatewayURL : trimmed
+        } else {
+            resolvedURL = PushWakeupSettings.defaultGatewayURL
+        }
         let normalizedNew = Self.normalizedGatewayURL(resolvedURL)
         let previousRegistered = PushWakeupSettings.registeredGatewayURL(in: defaults)
         let previousConfigured = PushWakeupSettings.gatewayURL(in: defaults)
@@ -534,6 +572,7 @@ final class PushWakeupService: ObservableObject {
         if !enabled || dependencies.isStealthMode() {
             wipeGeneration &+= 1
             PushWakeupSettings.setEnabled(false, in: defaults)
+            PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
             PushNotificationExtensionBridge.clearAll()
             dependencies.unregisterSystemPushRegistration()
             if !unregisterTarget.isEmpty {
@@ -552,6 +591,7 @@ final class PushWakeupService: ObservableObject {
             wipeGeneration &+= 1
             await unregisterFromGateway(gatewayURL: previousRegistered)
             PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
+            PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
         }
 
         PushWakeupSettings.setGatewayURL(resolvedURL, in: defaults)
@@ -570,6 +610,7 @@ final class PushWakeupService: ObservableObject {
     func handleStealthModeActivated() async {
         wipeGeneration &+= 1
         PushWakeupSettings.setEnabled(false, in: defaults)
+        PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
         PushNotificationExtensionBridge.clearAll()
         dependencies.unregisterSystemPushRegistration()
         let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
@@ -604,6 +645,7 @@ final class PushWakeupService: ObservableObject {
             )
             if wipeGeneration == gen {
                 PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
+                PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
             }
         }
 
@@ -775,6 +817,30 @@ final class PushWakeupService: ObservableObject {
             && PushWakeupSettings.isEnabled(in: defaults)
     }
 
+    /// Refreshes the gateway registration when push is enabled and either no sync
+    /// has succeeded yet or `registrationRefreshInterval` (7 days) has elapsed,
+    /// keeping active devices inside the gateway's 30-day inactivity TTL.
+    func refreshRegistrationIfNeeded() async {
+        guard !dependencies.isStealthMode(),
+              PushWakeupSettings.isEnabled(in: defaults) else {
+            return
+        }
+        if state == .registering {
+            return
+        }
+        let now = dependencies.now()
+        let expectedGateway = Self.normalizedGatewayURL(PushWakeupSettings.effectiveGatewayURL(in: defaults))
+        let registeredGateway = PushWakeupSettings.registeredGatewayURL(in: defaults)
+        let gatewayMatches = !registeredGateway.isEmpty
+            && Self.normalizedGatewayURL(registeredGateway).lowercased() == expectedGateway.lowercased()
+        if gatewayMatches,
+           let lastSynced = PushWakeupSettings.lastSyncedAt(in: defaults),
+           now.timeIntervalSince(lastSynced) < PushWakeupSettings.registrationRefreshInterval {
+            return
+        }
+        await syncRegistrationWithGateway()
+    }
+
     func syncRegistrationWithGateway() async {
         let gen = wipeGeneration
         guard !dependencies.isStealthMode(),
@@ -883,6 +949,7 @@ final class PushWakeupService: ObservableObject {
                 if (200..<300).contains(response.statusCode) {
                     SecureLogger.info("PushWakeup: registered on \(hostLabel)", category: .push)
                     PushWakeupSettings.setRegisteredGatewayURL(rawGateway, in: defaults)
+                    PushWakeupSettings.setLastSyncedAt(attemptTime, in: defaults)
                     state = .registered(gatewayHost: hostLabel, updatedAt: attemptTime)
                     return
                 } else {
