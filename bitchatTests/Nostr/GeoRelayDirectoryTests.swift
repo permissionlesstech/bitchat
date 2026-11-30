@@ -466,19 +466,21 @@ final class GeoRelayDirectoryTests: XCTestCase {
         XCTAssertEqual(requestCount, 1)
         XCTAssertEqual(directory?.debugObserverCount, 2)
 
+        // A fresh cache must not be re-fetched over Tor on a routine TorDidBecomeReady
+        // notification (avoids unnecessary GitHub fetch beacons on Tor restarts).
         harness.clock.now = harness.clock.now.addingTimeInterval(6)
         harness.notificationCenter.post(name: .TorDidBecomeReady, object: nil)
-        let torTriggered = await waitUntil { refreshCount == 2 }
-        XCTAssertTrue(torTriggered)
+        try? await Task.sleep(nanoseconds: 50_000_000)
         requestCount = await harness.fetcher.recordedRequestCount()
-        XCTAssertEqual(requestCount, 2)
+        XCTAssertEqual(requestCount, 1)
 
+        // Once the fetch interval elapses, becoming active refreshes the directory.
         harness.clock.now = harness.clock.now.addingTimeInterval(61)
         harness.notificationCenter.post(name: activeNotification, object: nil)
-        let activeTriggered = await waitUntil { refreshCount == 3 }
+        let activeTriggered = await waitUntil { refreshCount == 2 }
         XCTAssertTrue(activeTriggered)
         requestCount = await harness.fetcher.recordedRequestCount()
-        XCTAssertEqual(requestCount, 3)
+        XCTAssertEqual(requestCount, 2)
 
         weak var weakDirectory: GeoRelayDirectory?
         weakDirectory = directory
@@ -863,6 +865,85 @@ final class GeoRelayDirectoryTests: XCTestCase {
         )
         XCTAssertEqual(response.statusCode, 400)
         XCTAssertEqual(String(data: body, encoding: .utf8), "{\"detail\":\"bad\"}")
+    }
+
+    func test_boundedHTTPDataReader_validatedHTTPSRedirectsAllowUnauthenticatedGetAndRejectDowngradeOrAuth() async throws {
+        let originURL = URL(string: "https://blossom.example.com/\(UUID().uuidString).jpg")!
+        let cdnURL = URL(string: "https://cdn.example.com/\(UUID().uuidString).jpg")!
+        let httpDowngradeOrigin = URL(string: "https://blossom.example.com/\(UUID().uuidString)-http.jpg")!
+        let httpDowngradeTarget = URL(string: "http://cdn.example.com/\(UUID().uuidString).jpg")!
+        let ssrfOrigin = URL(string: "https://blossom.example.com/\(UUID().uuidString)-ssrf.jpg")!
+        let ssrfTarget = URL(string: "https://127.0.0.1/\(UUID().uuidString).jpg")!
+        let session = makeStubSession()
+        defer {
+            session.invalidateAndCancel()
+            for url in [originURL, cdnURL, httpDowngradeOrigin, httpDowngradeTarget, ssrfOrigin, ssrfTarget] {
+                BoundedReaderStubURLProtocol.unregister(url: url)
+            }
+        }
+
+        BoundedReaderStubURLProtocol.register(url: originURL, behavior: .redirect(statusCode: 302, targetURL: cdnURL))
+        BoundedReaderStubURLProtocol.register(
+            url: cdnURL,
+            behavior: .chunks(statusCode: 200, expectedContentLength: 6, chunks: [Data("imgbin".utf8)])
+        )
+        BoundedReaderStubURLProtocol.register(url: httpDowngradeOrigin, behavior: .redirect(statusCode: 302, targetURL: httpDowngradeTarget))
+        BoundedReaderStubURLProtocol.register(url: ssrfOrigin, behavior: .redirect(statusCode: 302, targetURL: ssrfTarget))
+
+        // Unauthenticated GET with opt-in follows validated remote HTTPS CDN redirect.
+        let (data, response) = try await BoundedHTTPDataReader.fetchResponse(
+            request: URLRequest(url: originURL),
+            using: session,
+            maximumBytes: 1024,
+            allowValidatedHTTPSRedirects: true
+        )
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(data, Data("imgbin".utf8))
+        XCTAssertEqual(BoundedReaderStubURLProtocol.requestCount(for: cdnURL), 1)
+
+        // Authenticated requests (e.g., BUD-02 upload or token-bearing calls) never follow redirects.
+        var authedRequest = URLRequest(url: originURL)
+        authedRequest.setValue("Nostr secret", forHTTPHeaderField: "Authorization")
+        do {
+            _ = try await BoundedHTTPDataReader.fetchResponse(
+                request: authedRequest,
+                using: session,
+                maximumBytes: 1024,
+                allowValidatedHTTPSRedirects: true
+            )
+            XCTFail("Expected authenticated redirect to be rejected")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .badServerResponse)
+        }
+        XCTAssertEqual(BoundedReaderStubURLProtocol.requestCount(for: cdnURL), 1)
+
+        // HTTPS -> HTTP downgrade redirect is rejected.
+        do {
+            _ = try await BoundedHTTPDataReader.fetchResponse(
+                request: URLRequest(url: httpDowngradeOrigin),
+                using: session,
+                maximumBytes: 1024,
+                allowValidatedHTTPSRedirects: true
+            )
+            XCTFail("Expected HTTP downgrade redirect to be rejected")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .badServerResponse)
+        }
+        XCTAssertEqual(BoundedReaderStubURLProtocol.requestCount(for: httpDowngradeTarget), 0)
+
+        // Redirect to loopback/private host is rejected.
+        do {
+            _ = try await BoundedHTTPDataReader.fetchResponse(
+                request: URLRequest(url: ssrfOrigin),
+                using: session,
+                maximumBytes: 1024,
+                allowValidatedHTTPSRedirects: true
+            )
+            XCTFail("Expected private-host redirect to be rejected")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .badServerResponse)
+        }
+        XCTAssertEqual(BoundedReaderStubURLProtocol.requestCount(for: ssrfTarget), 0)
     }
 
     func test_validatedRemoteHTTPSURL_rejectsPrivateNonGlobalIPsAndCredentials() {

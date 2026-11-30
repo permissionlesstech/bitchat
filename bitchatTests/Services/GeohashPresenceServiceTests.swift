@@ -196,6 +196,37 @@ final class GeohashPresenceServiceTests: XCTestCase {
         XCTAssertFalse(sent)
     }
 
+    func test_backgroundingDuringDecorrelationDelay_dropsThePendingBroadcast() async throws {
+        let identity = try NostrIdentity.generate()
+        var isForeground = true
+        var sleeperContinuation: CheckedContinuation<Void, Never>?
+        var sendCount = 0
+        let service = makeService(
+            scheduler: MockGeohashPresenceScheduler(),
+            torIsForeground: { isForeground },
+            deriveIdentity: { _ in identity },
+            relaySender: { _, _ in sendCount += 1 },
+            sleeper: { _ in
+                await withCheckedContinuation { continuation in
+                    sleeperContinuation = continuation
+                }
+            },
+            burstMinDelay: 1,
+            burstMaxDelay: 1
+        )
+
+        service.start()
+        service.performHeartbeat()
+        let delayStarted = await waitUntil { sleeperContinuation != nil }
+        XCTAssertTrue(delayStarted)
+
+        isForeground = false
+        sleeperContinuation?.resume()
+        let sent = await waitUntil(timeout: TestConstants.negativeWaitWindow) { sendCount > 0 }
+
+        XCTAssertFalse(sent)
+    }
+
     func test_stopForPanic_cancelsTimerAndSuppressesDelayedBroadcast() async throws {
         let identity = try NostrIdentity.generate()
         let scheduler = MockGeohashPresenceScheduler()

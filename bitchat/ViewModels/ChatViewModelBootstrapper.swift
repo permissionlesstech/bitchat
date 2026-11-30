@@ -388,7 +388,13 @@ private extension ChatViewModelBootstrapper {
         )
     }
 
-    private static func publishToGeoRelays(event: NostrEvent, geohash: String, logPrefix: String) {
+    private static func publishToGeoRelays(
+        event: NostrEvent,
+        geohash: String,
+        logPrefix: String,
+        queueIfDisconnected: Bool = true,
+        requiresLocationAuthorization: Bool = false
+    ) {
         let relays = GeoRelayDirectory.shared.closestRelays(
             toGeohash: geohash,
             count: TransportConfig.nostrGeoRelayCount
@@ -398,7 +404,12 @@ private extension ChatViewModelBootstrapper {
             SecureLogger.warning("\(logPrefix): no geo relays for #\(geohash); not publishing", category: .session)
             return
         }
-        NostrRelayManager.shared.sendEvent(event, to: relays)
+        NostrRelayManager.shared.sendEvent(
+            event,
+            to: relays,
+            queueIfDisconnected: queueIfDisconnected,
+            requiresLocationAuthorization: requiresLocationAuthorization
+        )
     }
 
     /// Wires the gateway-mode policy layer (`GatewayService`) to the mesh
@@ -483,8 +494,15 @@ private extension ChatViewModelBootstrapper {
         let bridge = BridgeService.shared
         let idBridge = viewModel.idBridge
 
-        bridge.publishToRelays = { event, cell in
-            Self.publishToGeoRelays(event: event, geohash: cell, logPrefix: "🌉 Bridge")
+        bridge.publishToRelays = { event, cell, fromOwnLocation in
+            let isPresence = event.kind == NostrProtocol.EventKind.geohashPresence.rawValue
+            Self.publishToGeoRelays(
+                event: event,
+                geohash: cell,
+                logPrefix: "🌉 Bridge",
+                queueIfDisconnected: !isPresence,
+                requiresLocationAuthorization: fromOwnLocation
+            )
         }
         bridge.openSubscription = { cells in
             guard let cell = cells.first else { return }

@@ -209,25 +209,31 @@ struct GeoChannelCoordinatorContextTests {
             locationManager.availableChannels.contains { $0.level == .building }
         })
         let building = locationManager.availableChannels.first { $0.level == .building }!.geohash
+        let neighborhood = locationManager.availableChannels.first { $0.level == .neighborhood }!.geohash
+        let block = locationManager.availableChannels.first { $0.level == .block }!.geohash
+        let coarseCount = GeohashChannelLevel.allCases.filter { $0.precision <= GeohashChannelLevel.city.precision }.count
 
-        // …but pre-reveal sampling must exclude the building-precision cell:
-        // a passive precision-8 REQ identifies a single address.
+        // …but pre-reveal passive sampling must stop at precision ≤ 5 (city)
+        // per GeohashPresenceSpec — never passively sampling neighborhood,
+        // ~153m block, or building cells while on Mesh.
         #expect(await waitUntil {
-            (context.beginSamplingCalls.last?.count ?? 0) == GeohashChannelLevel.allCases.count - 1
+            (context.beginSamplingCalls.last?.count ?? 0) == coarseCount
         })
-        #expect(context.beginSamplingCalls.allSatisfy { !$0.contains(building) })
+        #expect(context.beginSamplingCalls.allSatisfy {
+            !$0.contains(building) && !$0.contains(block) && !$0.contains(neighborhood)
+        })
 
-        // The explicit notes act widens sampling to include it.
+        // The explicit notes act widens sampling to include the building cell.
         revealed.send(true)
         #expect(await waitUntil { context.beginSamplingCalls.last?.contains(building) == true })
-        #expect(context.beginSamplingCalls.last?.count == GeohashChannelLevel.allCases.count)
+        #expect(context.beginSamplingCalls.last?.count == coarseCount + 1)
 
         // The app-info kill switch must narrow the already-live sampling set
         // immediately, without waiting for another location update.
         notesEnabled.send(false)
         #expect(await waitUntil {
             context.beginSamplingCalls.last?.contains(building) == false &&
-            context.beginSamplingCalls.last?.count == GeohashChannelLevel.allCases.count - 1
+            context.beginSamplingCalls.last?.count == coarseCount
         })
     }
 
@@ -256,8 +262,11 @@ struct GeoChannelCoordinatorContextTests {
             CLLocationManager(),
             didUpdateLocations: [CLLocation(latitude: 21.2850, longitude: -157.8357)]
         )
+        let expectedSampledCount = GeohashChannelLevel.allCases.filter {
+            $0.precision <= GeohashChannelLevel.city.precision || $0 == .building
+        }.count
         #expect(await waitUntil {
-            context.beginSamplingCalls.last?.count == GeohashChannelLevel.allCases.count
+            context.beginSamplingCalls.last?.count == expectedSampledCount
         })
         let endCountBeforeRevocation = context.endSamplingCount
 

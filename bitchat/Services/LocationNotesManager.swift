@@ -298,7 +298,7 @@ final class LocationNotesManager: ObservableObject {
         networkAvailableCancellable = dependencies.networkBecameAvailable()
             .sink { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self, self.state == .connecting else { return }
+                    guard let self, self.state == .connecting || self.state == .loading else { return }
                     self.refresh()
                 }
             }
@@ -422,6 +422,8 @@ final class LocationNotesManager: ObservableObject {
             dependencies.unsubscribe(sub)
             subscriptionID = nil
         }
+        expiryPruneTimer?.invalidate()
+        expiryPruneTimer = nil
         // Set loading state before clearing to prevent empty state flicker
         state = .loading
         initialLoadComplete = false
@@ -451,7 +453,8 @@ final class LocationNotesManager: ObservableObject {
             dependencies.unsubscribe(sub)
             subscriptionID = nil
         }
-        let subID = "locnotes-\(geohash)-\(UUID().uuidString.prefix(8))"
+        // Opaque subscription ID avoids duplicating the geohash in NIP-01 REQ IDs.
+        let subID = "notes-\(UUID().uuidString.prefix(12).lowercased())"
         let relays = dependencies.relayLookup(geohash, TransportConfig.nostrGeoRelayCount)
         guard !relays.isEmpty else {
             subscriptionID = nil
@@ -523,11 +526,13 @@ final class LocationNotesManager: ObservableObject {
             return nil
         }
 
-        // Single pass over tags: match any of our 9 cells + extract nick/expiration/urgent/teleport.
+        // Single pass over tags: match any of our 9 cells + extract nick/expiration/teleport.
+        // Note: `["t", "urgent"]` is ignored on untrusted public Nostr events so
+        // arbitrary remote authors cannot pin spam to the top of Place/Home feeds.
+        guard event.content.count <= 16_000 else { return nil }
         var matchedGeohash: String?
         var nick: String?
         var expiresAt: Date?
-        var urgent = false
         var teleported = false
         for tag in event.tags where tag.count >= 2 {
             let key = tag[0].lowercased()
@@ -541,7 +546,7 @@ final class LocationNotesManager: ObservableObject {
                 }
             case "n":
                 if nick == nil {
-                    nick = tag[1]
+                    nick = tag[1].normalizedNickname.truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes).trimmedOrNilIfEmpty
                 }
             case "expiration":
                 if expiresAt == nil, let seconds = TimeInterval(tag[1]) {
@@ -549,9 +554,7 @@ final class LocationNotesManager: ObservableObject {
                 }
             case "t":
                 let value = tag[1].lowercased()
-                if value == "urgent" {
-                    urgent = true
-                } else if value == "teleport" {
+                if value == "teleport" {
                     teleported = true
                 }
             default:
@@ -586,7 +589,7 @@ final class LocationNotesManager: ObservableObject {
             nickname: nick,
             geohash: matchedGeohash,
             expiresAt: expiresAt,
-            isUrgent: urgent,
+            isUrgent: false,
             rootEventID: threadRef?.rootEventID,
             replyToEventID: threadRef?.replyEventID,
             powDifficulty: powDifficulty,
@@ -649,9 +652,14 @@ final class LocationNotesManager: ObservableObject {
     /// pending author-scoped deletion so the target is suppressed on arrival.
     private func ingestDeletion(_ event: NostrEvent) {
         let deleterPubkey = event.pubkey.lowercased()
+        // Cap `e` tags processed per kind-5 event so a single crafted event
+        // cannot flush `pendingDeletionsByTargetID` with thousands of bogus IDs.
+        var processedTargets = 0
         for tag in event.tags where tag.count >= 2 && tag[0].lowercased() == "e" {
+            guard processedTargets < 64 else { break }
             let targetID = tag[1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard targetID.count == 64 else { continue }
+            processedTargets += 1
 
             // 1. Retract a tracked kind-7 reaction if signed by the same author.
             if let meta = reactionMetaByEventID[targetID] {
@@ -757,8 +765,23 @@ final class LocationNotesManager: ObservableObject {
         return false
     }
 
+    private static let maxTrackedReplyThreads = 500
+    private static let maxTrackedReactionTargets = 1_000
+
     private func applyReaction(targetID: String, emoji: String, actorPubkey: String, eventID: String) {
         let normalizedTarget = targetID.lowercased()
+        // Cap orphan reaction maps so a relay flooding reactions to random
+        // unknown event IDs cannot grow reaction dictionaries unboundedly.
+        if reactionActorsByTarget[normalizedTarget] == nil,
+           reactionActorsByTarget.count >= Self.maxTrackedReactionTargets {
+            let liveNoteIDs = Set(notes.map(\.id))
+            let orphanKeys = reactionActorsByTarget.keys.filter { !liveNoteIDs.contains($0) }
+            for key in orphanKeys.prefix(max(1, reactionActorsByTarget.count / 4)) {
+                reactionActorsByTarget.removeValue(forKey: key)
+                reactionEmojiOrderByTarget.removeValue(forKey: key)
+                reactionsByNoteID.removeValue(forKey: key)
+            }
+        }
         reactionMetaByEventID[eventID] = (targetID: normalizedTarget, emoji: emoji, actorPubkey: actorPubkey)
         var byEmoji = reactionActorsByTarget[normalizedTarget, default: [:]]
         var actors = byEmoji[emoji, default: []]
@@ -818,6 +841,16 @@ final class LocationNotesManager: ObservableObject {
 
     /// Inserts a NIP-10 reply in ascending `createdAt` order (oldest -> newest).
     private func insertReplySorted(_ reply: Note, forRootID rootID: String) {
+        // Cap total reply threads so replies targeting non-existent root IDs
+        // cannot grow `repliesByRootID` without bound.
+        if repliesByRootID[rootID] == nil,
+           repliesByRootID.count >= Self.maxTrackedReplyThreads {
+            let liveNoteIDs = Set(notes.map(\.id))
+            let orphanRoots = repliesByRootID.keys.filter { !liveNoteIDs.contains($0) }
+            for orphan in orphanRoots.prefix(max(1, repliesByRootID.count / 4)) {
+                repliesByRootID.removeValue(forKey: orphan)
+            }
+        }
         var thread = repliesByRootID[rootID] ?? []
         var low = 0
         var high = thread.count
@@ -1116,21 +1149,35 @@ final class LocationNotesManager: ObservableObject {
             let byEmoji = reactionActorsByTarget[targetID, default: [:]]
             let actors = byEmoji[normalizedEmoji, default: []]
 
-            if actors.contains(ownHex) {
+            // Match either per-place identity or public handle so toggling off
+            // a reaction originally created under `.publicHandle` deletes it
+            // cleanly instead of publishing a duplicate under `ownHex`.
+            let existingOwnActor: (hex: String, signer: NostrIdentity)? = {
+                if actors.contains(ownHex) {
+                    return (ownHex, identity)
+                }
+                if let publicIdentity = try? dependencies.publicIdentity(),
+                   actors.contains(publicIdentity.publicKeyHex.lowercased()) {
+                    return (publicIdentity.publicKeyHex.lowercased(), publicIdentity)
+                }
+                return nil
+            }()
+
+            if let existing = existingOwnActor {
                 guard dependencies.activationAllowed(), !relays.isEmpty else {
                     state = relays.isEmpty ? .noRelays : .connecting
                     errorMessage = Strings.noRelays
                     return false
                 }
                 // Toggle off: remove locally and emit geohash-tagged NIP-09 deletion.
-                removeReaction(targetID: targetID, emoji: normalizedEmoji, actorPubkey: ownHex)
+                removeReaction(targetID: targetID, emoji: normalizedEmoji, actorPubkey: existing.hex)
 
                 if let reactionEventID = ownReactionEventIDs.removeValue(forKey: key) {
                     reactionMetaByEventID.removeValue(forKey: reactionEventID)
                     recordDeletedEventID(reactionEventID)
                     let deletion = try NostrProtocol.createDeleteEvent(
                         ofEventID: reactionEventID,
-                        senderIdentity: identity,
+                        senderIdentity: existing.signer,
                         geohash: geohash
                     )
                     dependencies.sendEvent(deletion, relays)

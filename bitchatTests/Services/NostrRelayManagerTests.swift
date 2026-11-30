@@ -526,6 +526,132 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(cleared)
     }
 
+    func test_sendEvent_nonQueueingGeoPresenceIsDroppedWhenRelayDisconnectedAndNotFlushedOnReconnect() async throws {
+        let geoRelay = "wss://geo-presence.example"
+        let context = makeContext(
+            permission: .authorized,
+            favorites: [Data([0x01])]
+        )
+        context.sessionFactory.pingErrorByURL[geoRelay] = NSError(domain: "ping", code: 1)
+
+        let identity = try NostrIdentity.generate()
+        let presence = try NostrProtocol.createGeohashPresenceEvent(
+            geohash: "9q8yy",
+            senderIdentity: identity
+        )
+
+        context.manager.sendEvent(
+            presence,
+            to: [geoRelay],
+            queueIfDisconnected: false,
+            requiresLocationAuthorization: true
+        )
+
+        let reconnectScheduled = await waitUntil {
+            !context.scheduler.scheduled.isEmpty
+        }
+        XCTAssertTrue(reconnectScheduled)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+
+        context.permissionSubject.send(.denied)
+        context.sessionFactory.pingErrorByURL[geoRelay] = nil
+        while !context.scheduler.scheduled.isEmpty {
+            context.scheduler.runNext()
+        }
+
+        let reconnected = await waitUntil {
+            context.manager.getRelayStatuses().contains { $0.url == geoRelay && $0.isConnected }
+        }
+        XCTAssertTrue(reconnected)
+        let sentEventFrames = (context.sessionFactory.connectionsByURL[geoRelay] ?? [])
+            .flatMap(\.sentStrings)
+            .filter { $0.contains("\"EVENT\"") }
+        XCTAssertTrue(sentEventFrames.isEmpty)
+    }
+
+    func test_sendEvent_nonQueueingGeoPresenceStillSendsWhenRelayConnected() async throws {
+        let geoRelay = "wss://geo-presence-connected.example"
+        let context = makeContext(permission: .authorized)
+        context.manager.ensureConnections(to: [geoRelay])
+
+        let connected = await waitUntil {
+            context.manager.getRelayStatuses().contains { $0.url == geoRelay && $0.isConnected }
+        }
+        XCTAssertTrue(connected)
+
+        let identity = try NostrIdentity.generate()
+        let presence = try NostrProtocol.createGeohashPresenceEvent(
+            geohash: "9q8yy",
+            senderIdentity: identity
+        )
+
+        context.manager.sendEvent(
+            presence,
+            to: [geoRelay],
+            queueIfDisconnected: false,
+            requiresLocationAuthorization: true
+        )
+
+        let sent = await waitUntil {
+            context.sessionFactory.latestConnection(for: geoRelay)?.sentStrings.contains { $0.contains(presence.id) } == true
+        }
+        XCTAssertTrue(sent)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+    }
+
+    func test_sendEvent_queuedDeviceLocationEventIsPurgedOnRevocationEvenWithMutualFavorite() async throws {
+        let geoRelay = "wss://geo-bridge.example"
+        let context = makeContext(
+            permission: .authorized,
+            favorites: [Data([0x02])]
+        )
+        context.sessionFactory.pingErrorByURL[geoRelay] = NSError(domain: "ping", code: 1)
+
+        let deviceLocationEvent = try makeSignedEvent(content: "own bridge cell")
+        let explicitEvent = try makeSignedEvent(content: "explicit remote post")
+
+        context.manager.sendEvent(
+            deviceLocationEvent,
+            to: [geoRelay],
+            queueIfDisconnected: true,
+            requiresLocationAuthorization: true
+        )
+        context.manager.sendEvent(
+            explicitEvent,
+            to: [geoRelay],
+            queueIfDisconnected: true,
+            requiresLocationAuthorization: false
+        )
+
+        let queued = await waitUntil {
+            context.manager.debugPendingMessageQueueCount == 2 &&
+            !context.scheduler.scheduled.isEmpty
+        }
+        XCTAssertTrue(queued)
+
+        context.permissionSubject.send(.denied)
+        let pruned = await waitUntil {
+            context.manager.debugPendingMessageQueueCount == 1
+        }
+        XCTAssertTrue(pruned)
+
+        context.sessionFactory.pingErrorByURL[geoRelay] = nil
+        while !context.scheduler.scheduled.isEmpty {
+            context.scheduler.runNext()
+        }
+
+        let explicitFlushed = await waitUntil {
+            (context.sessionFactory.connectionsByURL[geoRelay] ?? [])
+                .flatMap(\.sentStrings)
+                .contains { $0.contains(explicitEvent.id) }
+        }
+        XCTAssertTrue(explicitFlushed)
+        let sentEventFrames = (context.sessionFactory.connectionsByURL[geoRelay] ?? [])
+            .flatMap(\.sentStrings)
+            .filter { $0.contains("\"EVENT\"") }
+        XCTAssertFalse(sentEventFrames.contains { $0.contains(deviceLocationEvent.id) })
+    }
+
     func test_connect_doesNothingWhenActivationIsDisallowed() {
         let context = makeContext(permission: .authorized, activationAllowed: false)
 
@@ -998,6 +1124,10 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(subscriptionsSent)
 
         try context.sessionFactory.latestConnection(for: firstRelayURL)?.emitEventMessage(subscriptionID: "gift-wraps", event: tampered)
+        let tamperedObserved = await waitUntil {
+            context.manager.relays.first(where: { $0.url == firstRelayURL })?.messagesReceived == 1
+        }
+        XCTAssertTrue(tamperedObserved)
         try context.sessionFactory.latestConnection(for: secondRelayURL)?.emitEventMessage(subscriptionID: "gift-wraps", event: giftWrap)
 
         // Wait on the DELIVERY-side state (second main hop, after off-main

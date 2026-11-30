@@ -134,7 +134,19 @@ private extension PublicMessagePipeline {
         var batchContentLatest: [String: Date] = [:]
 
         for item in buffer {
-            let contentKey = delegate.pipeline(self, normalizeContent: item.message.content)
+            let normalized = delegate.pipeline(self, normalizeContent: item.message.content)
+            // Scope content dedup by conversation and sender so two different
+            // people replying "gm" / "yes" within 1s (or identical text across
+            // channels) are not falsely dropped.
+            let senderScope = item.message.senderPeerID?.id ?? item.message.sender
+            let convScope: String = {
+                switch item.conversationID {
+                case .mesh: return "mesh"
+                case .geohash(let gh): return "geo:\(gh)"
+                case .direct(let peer): return "dm:\(peer.id)"
+                }
+            }()
+            let contentKey = "\(convScope)|\(senderScope)|\(normalized)"
             if let ts = delegate.pipeline(self, contentTimestampForKey: contentKey),
                abs(ts.timeIntervalSince(item.message.timestamp)) < dedupWindow {
                 continue
