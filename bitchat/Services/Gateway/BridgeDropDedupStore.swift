@@ -95,7 +95,7 @@ final class BridgeDropDedupStore {
                 isEmpty: snapshot.publishedDropKeys.isEmpty && snapshot.seenDropEventIDs.isEmpty
             )
         } catch {
-            SecureLogger.error("Failed to persist bridge drop dedup record: \(error)", category: .session)
+            SecureLogger.error("Failed to persist bridge drop dedup record: \(error)", category: .courier)
         }
     }
 

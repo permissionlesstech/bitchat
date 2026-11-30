@@ -65,20 +65,29 @@ enum ADTSFramer {
 
     /// Wraps one raw AAC-LC frame in an ADTS header.
     static func frame(_ aacFrame: Data) -> Data {
-        let frameLength = aacFrame.count + headerSize
-        var data = Data(capacity: frameLength)
-        // Syncword 0xFFF, MPEG-4, layer 00, no CRC.
-        data.append(0xFF)
-        data.append(0xF1)
-        // Profile AAC-LC (audio object type 2 -> bits 01), frequency index,
-        // private bit 0, channel config high bit.
-        data.append((0b01 << 6) | (samplingFrequencyIndex << 2) | ((channelConfiguration >> 2) & 0x1))
-        data.append(((channelConfiguration & 0x3) << 6) | UInt8((frameLength >> 11) & 0x3))
-        data.append(UInt8((frameLength >> 3) & 0xFF))
-        data.append(UInt8((frameLength & 0x7) << 5) | 0x1F)
-        // Buffer fullness 0x7FF (VBR), one AAC frame per ADTS frame.
-        data.append(0xFC)
-        data.append(aacFrame)
+        var data = Data(capacity: aacFrame.count + headerSize)
+        appendFrame(aacFrame, to: &data)
         return data
+    }
+
+    /// Appends a 7-byte ADTS header and raw AAC-LC payload directly into an
+    /// existing batch buffer with zero intermediate `Data` allocations.
+    static func appendFrame(_ aacFrame: Data, to data: inout Data) {
+        let frameLength = aacFrame.count + headerSize
+        var header: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            // Syncword 0xFFF, MPEG-4, layer 00, no CRC.
+            0xFF,
+            0xF1,
+            // Profile AAC-LC (audio object type 2 -> bits 01), frequency index,
+            // private bit 0, channel config high bit.
+            (0b01 << 6) | (samplingFrequencyIndex << 2) | ((channelConfiguration >> 2) & 0x1),
+            ((channelConfiguration & 0x3) << 6) | UInt8((frameLength >> 11) & 0x3),
+            UInt8((frameLength >> 3) & 0xFF),
+            UInt8((frameLength & 0x7) << 5) | 0x1F,
+            // Buffer fullness 0x7FF (VBR), one AAC frame per ADTS frame.
+            0xFC
+        )
+        withUnsafeBytes(of: &header) { data.append(contentsOf: $0) }
+        data.append(aacFrame)
     }
 }

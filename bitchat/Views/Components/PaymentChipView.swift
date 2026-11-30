@@ -82,7 +82,11 @@ struct PaymentChipView: View {
     /// cheap, and rows re-render often enough that lazy decode in `body`
     /// would just repeat the work.
     private let cashuInfo: CashuTokenDecoder.TokenInfo?
+    @ObservedObject private var wallet = CashuWalletStore.shared
     @State private var showWebRedeemConfirmation = false
+    @State private var isClaiming = false
+    @State private var claimStatusText: String?
+    @State private var claimErrorText: String?
 
     init(paymentType: PaymentType) {
         self.paymentType = paymentType
@@ -91,6 +95,11 @@ struct PaymentChipView: View {
         } else {
             self.cashuInfo = nil
         }
+    }
+
+    private var isAlreadyInWallet: Bool {
+        guard let token = paymentType.cashuToken else { return false }
+        return wallet.isTokenClaimed(token)
     }
 
     private var fgColor: Color { palette.primary }
@@ -112,6 +121,7 @@ struct PaymentChipView: View {
     private var memoLabel: String? { cashuInfo?.memo }
 
     var body: some View {
+        let alreadyClaimed = isAlreadyInWallet
         Button {
             primaryAction()
         } label: {
@@ -120,12 +130,29 @@ struct PaymentChipView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(primaryLabel)
                         .bitchatFont(size: 12, weight: .semibold)
-                    if let memoLabel {
+                    if let statusLine = claimStatusText ?? claimErrorText ?? (alreadyClaimed ? String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet") : nil) {
+                        Text(verbatim: statusLine)
+                            .bitchatFont(size: 10, weight: .medium)
+                            .foregroundColor(claimErrorText != nil ? .orange : palette.accent)
+                            .lineLimit(1)
+                    } else if let memoLabel {
                         Text(memoLabel)
                             .bitchatFont(size: 10)
                             .opacity(0.7)
                             .lineLimit(1)
                     }
+                }
+                if isClaiming {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if paymentType.cashuToken != nil && !alreadyClaimed {
+                    Text(String(localized: "cashu.chip.claim_action", defaultValue: "Claim", comment: "Short button label on a Cashu chip to claim into the built-in pocket wallet"))
+                        .bitchatFont(size: 11, weight: .semibold)
+                        .foregroundColor(palette.accent)
+                } else if alreadyClaimed {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.accent)
                 }
             }
             .padding(.vertical, 6)
@@ -194,13 +221,56 @@ struct PaymentChipView: View {
     private func primaryAction() {
         switch paymentType {
         case .cashu:
-            redeemCashu()
+            claimIntoNativeWallet()
         case .lightning:
             #if os(iOS)
             if let url = paymentType.url { openURL(url) }
             #else
             if let url = paymentType.url { NSWorkspace.shared.open(url) }
             #endif
+        }
+    }
+
+    private func claimIntoNativeWallet() {
+        guard let token = paymentType.cashuToken else {
+            redeemCashu()
+            return
+        }
+        guard !isClaiming, !isAlreadyInWallet else { return }
+        isClaiming = true
+        claimErrorText = nil
+        Task {
+            defer { isClaiming = false }
+            do {
+                let outcome = try await wallet.claimToken(token, attemptOnlineSwap: true)
+                switch outcome {
+                case .claimedOnline(let amount, let unit, _):
+                    claimStatusText = String(
+                        format: String(localized: "cashu.chip.claimed_amount", defaultValue: "Claimed %lld %@", comment: "Confirmation after claiming Cashu ecash online"),
+                        locale: .current,
+                        amount,
+                        unit
+                    )
+                case .savedOfflinePendingSwap(let amount, let unit, _, let verified):
+                    claimStatusText = verified
+                        ? String(
+                            format: String(localized: "cashu.chip.saved_offline_verified", defaultValue: "Saved %lld %@ offline (DLEQ ✓)", comment: "Confirmation when Cashu ecash is saved offline with DLEQ verification"),
+                            locale: .current,
+                            amount,
+                            unit
+                        )
+                        : String(
+                            format: String(localized: "cashu.chip.saved_offline", defaultValue: "Saved %lld %@ offline (pending swap)", comment: "Confirmation when Cashu ecash is saved offline awaiting online swap"),
+                            locale: .current,
+                            amount,
+                            unit
+                        )
+                case .alreadyClaimed:
+                    claimStatusText = String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet")
+                }
+            } catch {
+                claimErrorText = error.localizedDescription
+            }
         }
     }
 

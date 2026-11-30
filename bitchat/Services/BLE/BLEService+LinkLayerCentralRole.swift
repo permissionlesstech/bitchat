@@ -35,7 +35,7 @@ extension BLEService: CBCentralManagerDelegate {
 
         SecureLogger.info(
             "♻️ Central restore: peripherals=\(restoredPeripherals.count) services=\(restoredServices.count) allowDuplicates=\(String(describing: allowDuplicates))",
-            category: .session
+            category: .ble
         )
 
         for peripheral in restoredPeripherals {
@@ -93,7 +93,7 @@ extension BLEService: CBCentralManagerDelegate {
             for state in linkStateStore.peripheralStates where state.isConnected
                 && state.characteristic == nil
                 && state.peripheral.state == .connected {
-                SecureLogger.info("♻️ Rediscovering services on restored link: \(state.peripheral.identifier.uuidString.prefix(8))…", category: .session)
+                SecureLogger.info("♻️ Rediscovering services on restored link: \(state.peripheral.identifier.uuidString.prefix(8))…", category: .ble)
                 state.peripheral.discoverServices([BLEService.serviceUUID])
             }
 
@@ -104,7 +104,7 @@ extension BLEService: CBCentralManagerDelegate {
             // CoreBluetooth has already transitioned out of poweredOn. Do
             // not issue stop/cancel commands now; they are rejected as API
             // misuse. Retire our link state locally instead.
-            SecureLogger.info("📴 Bluetooth powered off - cleaning up central state", category: .session)
+            SecureLogger.info("📴 Bluetooth powered off - cleaning up central state", category: .ble)
             radio.cancelFragmentScanPauses()
             let peripheralIDs = linkStateStore.peripheralStates.map { $0.peripheral.identifier.uuidString }
             for peripheralID in peripheralIDs {
@@ -115,26 +115,26 @@ extension BLEService: CBCentralManagerDelegate {
 
         case .unauthorized:
             // User denied Bluetooth permission
-            SecureLogger.warning("🚫 Bluetooth unauthorized - user denied permission", category: .session)
+            SecureLogger.warning("🚫 Bluetooth unauthorized - user denied permission", category: .ble)
             radio.cancelFragmentScanPauses()
             linkStateStore.clearPeripherals()
             emitLinkEvent(.allPeripheralLinksEnded(peripheralIDs: [], retireProofsAndNotify: false))
 
         case .unsupported:
             // Device doesn't support BLE
-            SecureLogger.error("❌ Bluetooth LE not supported on this device", category: .session)
+            SecureLogger.error("❌ Bluetooth LE not supported on this device", category: .ble)
 
         case .resetting:
             // Bluetooth stack is resetting - will get another state update when done
-            SecureLogger.info("🔄 Bluetooth stack resetting...", category: .session)
+            SecureLogger.info("🔄 Bluetooth stack resetting...", category: .ble)
             radio.cancelFragmentScanPauses()
 
         case .unknown:
             // Initial state before we know the actual state
-            SecureLogger.debug("❓ Bluetooth state unknown (initializing)", category: .session)
+            SecureLogger.debug("❓ Bluetooth state unknown (initializing)", category: .ble)
 
         @unknown default:
-            SecureLogger.warning("⚠️ Unknown Bluetooth state: \(central.state.rawValue)", category: .session)
+            SecureLogger.warning("⚠️ Unknown Bluetooth state: \(central.state.rawValue)", category: .ble)
         }
     }
     
@@ -154,7 +154,7 @@ extension BLEService: CBCentralManagerDelegate {
         // A connect completing while backgrounded is the wake-on-proximity
         // path doing its job — worth an info line for field verification.
         if !isAppActive {
-            SecureLogger.info("🌙 Background wake: connected to \(peripheral.name ?? peripheralID) while backgrounded", category: .session)
+            SecureLogger.info("🌙 Background wake: connected to \(peripheral.name ?? peripheralID) while backgrounded", category: .ble)
         }
         #endif
 
@@ -165,7 +165,7 @@ extension BLEService: CBCentralManagerDelegate {
         // Reset backoff state on success
         radio.recordConnectionSuccess(peripheralID: peripheralID)
 
-        SecureLogger.debug("✅ Connected: \(peripheral.name ?? "Unknown") [\(peripheralID)]", category: .session)
+        SecureLogger.info("✅ Connected link=p:\(peripheralID.prefix(8))… name=\(peripheral.name ?? "Unknown")", category: .ble)
         
         // Discover services
         peripheral.discoverServices([BLEService.serviceUUID])
@@ -174,7 +174,7 @@ extension BLEService: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         let peripheralID = peripheral.identifier.uuidString
 
-        SecureLogger.debug("📱 Disconnect: \(peripheralID)\(error != nil ? " (\(error!.localizedDescription))" : "")", category: .session)
+        SecureLogger.info("📱 Disconnected link=p:\(peripheralID.prefix(8))…\(error != nil ? " err=\(error!.localizedDescription)" : "")", category: .ble)
 
         // If disconnect carried an error (often timeout), apply short backoff to avoid thrash
         if error != nil {
@@ -228,13 +228,13 @@ extension BLEService: CBCentralManagerDelegate {
 
         #if os(iOS)
         if radio.consumeExpectedCancelledConnect(peripheralID: peripheralID) {
-            SecureLogger.debug("🌅 Cleared cancelled stale pending connect: \(peripheral.name ?? "Unknown") [\(peripheralID)]", category: .session)
+            SecureLogger.debug("🌅 Cleared cancelled stale pending connect: \(peripheral.name ?? "Unknown") [\(peripheralID)]", category: .ble)
             bleQueue.async { [weak self] in self?.radio.tryConnectFromQueue() }
             return
         }
         #endif
 
-        SecureLogger.error("❌ Failed to connect to peripheral: \(peripheral.name ?? "Unknown") [\(peripheralID)] - Error: \(error?.localizedDescription ?? "Unknown")", category: .session)
+        SecureLogger.error("❌ Failed to connect to peripheral: \(peripheral.name ?? "Unknown") [\(peripheralID)] - Error: \(error?.localizedDescription ?? "Unknown")", category: .ble)
         radio.recordConnectionFailure(peripheralID: peripheralID)
         // Try next candidate
         bleQueue.async { [weak self] in self?.radio.tryConnectFromQueue() }
@@ -247,7 +247,7 @@ extension BLEService: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard !isPanicSuspended else { return }
         if let error = error {
-            SecureLogger.error("❌ Error discovering services for \(peripheral.name ?? "Unknown"): \(error.localizedDescription)", category: .session)
+            SecureLogger.error("❌ Error discovering services for \(peripheral.name ?? "Unknown"): \(error.localizedDescription)", category: .ble)
             // Retry service discovery on bleQueue after a delay
             bleQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self, !self.isPanicSuspended, peripheral.state == .connected else { return }
@@ -257,7 +257,7 @@ extension BLEService: CBPeripheralDelegate {
         }
         
         guard let services = peripheral.services else {
-            SecureLogger.warning("⚠️ No services discovered for \(peripheral.name ?? "Unknown")", category: .session)
+            SecureLogger.warning("⚠️ No services discovered for \(peripheral.name ?? "Unknown")", category: .ble)
             return
         }
         
@@ -274,12 +274,12 @@ extension BLEService: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard !isPanicSuspended else { return }
         if let error = error {
-            SecureLogger.error("❌ Error discovering characteristics for \(peripheral.name ?? "Unknown"): \(error.localizedDescription)", category: .session)
+            SecureLogger.error("❌ Error discovering characteristics for \(peripheral.name ?? "Unknown"): \(error.localizedDescription)", category: .ble)
             return
         }
         
         guard let characteristic = service.characteristics?.first(where: { $0.uuid == BLEService.characteristicUUID }) else {
-            SecureLogger.warning("⚠️ No matching characteristic found for \(peripheral.name ?? "Unknown")", category: .session)
+            SecureLogger.warning("⚠️ No matching characteristic found for \(peripheral.name ?? "Unknown")", category: .ble)
             return
         }
         
@@ -287,7 +287,7 @@ extension BLEService: CBPeripheralDelegate {
 
         // Verify characteristic supports reliable writes
         if !characteristic.properties.contains(.write) {
-            SecureLogger.warning("⚠️ Characteristic doesn't support reliable writes (withResponse)!", category: .session)
+            SecureLogger.warning("⚠️ Characteristic doesn't support reliable writes (withResponse)!", category: .ble)
         }
         
         // Store characteristic in our consolidated structure
@@ -297,7 +297,7 @@ extension BLEService: CBPeripheralDelegate {
         // Subscribe for notifications
         if characteristic.properties.contains(.notify) {
             peripheral.setNotifyValue(true, for: characteristic)
-            SecureLogger.debug("🔔 Subscribed to notifications from \(peripheral.name ?? "Unknown")", category: .session)
+            SecureLogger.debug("🔔 Subscribed to notifications from \(peripheral.name ?? "Unknown")", category: .ble)
             
             // Send announce after subscription is confirmed (force send for new connection)
             engineScheduler.schedule(after: TransportConfig.blePostSubscribeAnnounceDelaySeconds) { [weak self] in
@@ -306,19 +306,19 @@ extension BLEService: CBPeripheralDelegate {
                 self?.flushDirectedSpool()
             }
         } else {
-            SecureLogger.warning("⚠️ Characteristic does not support notifications", category: .session)
+            SecureLogger.warning("⚠️ Characteristic does not support notifications", category: .ble)
         }
     }
     
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard !isPanicSuspended else { return }
         if let error = error {
-            SecureLogger.error("❌ Error receiving notification: \(error.localizedDescription)", category: .session)
+            SecureLogger.error("❌ Error receiving notification: \(error.localizedDescription)", category: .ble)
             return
         }
         
         guard let data = characteristic.value, !data.isEmpty else {
-            SecureLogger.warning("⚠️ No data in notification", category: .session)
+            SecureLogger.warning("⚠️ No data in notification", category: .ble)
             return
         }
 
@@ -328,26 +328,29 @@ extension BLEService: CBPeripheralDelegate {
     private func bufferNotificationChunk(_ chunk: Data, from peripheral: CBPeripheral) {
         let peripheralUUID = peripheral.identifier.uuidString
 
-        var state = linkStateStore.state(forPeripheralID: peripheralUUID) ?? BLEPeripheralLinkState(
-            peripheral: peripheral,
-            characteristic: nil,
-            isConnecting: false,
-            isConnected: peripheral.state == .connected,
-            lastConnectionAttempt: nil,
-            assembler: NotificationStreamAssembler()
+        let result = linkStateStore.modifyPeripheral(
+            peripheralUUID,
+            default: {
+                BLEPeripheralLinkState(
+                    peripheral: peripheral,
+                    characteristic: nil,
+                    isConnecting: false,
+                    isConnected: peripheral.state == .connected,
+                    lastConnectionAttempt: nil,
+                    assembler: NotificationStreamAssembler()
+                )
+            },
+            { state in
+                state.assembler.append(chunk)
+            }
         )
 
-        var assembler = state.assembler
-        let result = assembler.append(chunk)
-        state.assembler = assembler
-        linkStateStore.setPeripheralState(state, for: peripheralUUID)
-
         for byte in result.droppedPrefixes {
-            SecureLogger.warning("⚠️ Dropping byte from BLE stream (unexpected prefix \(String(format: "%02x", byte)))", category: .session)
+            SecureLogger.warning("⚠️ Dropping byte from BLE stream (unexpected prefix \(String(format: "%02x", byte)))", category: .ble)
         }
 
         if result.reset {
-            SecureLogger.error("❌ Invalid BLE frame length; reset notification stream", category: .session)
+            SecureLogger.error("❌ Invalid BLE frame length; reset notification stream", category: .ble)
         }
         
         // Attribution — spoof rejection, announce binding, ingress
@@ -359,7 +362,7 @@ extension BLEService: CBPeripheralDelegate {
         for frame in result.frames {
             guard let packet = BinaryProtocol.decode(frame) else {
                 let prefix = frame.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
-                SecureLogger.error("❌ Failed to decode assembled notification frame (len=\(frame.count), prefix=\(prefix))", category: .session)
+                SecureLogger.error("❌ Failed to decode assembled notification frame (len=\(frame.count), prefix=\(prefix))", category: .ble)
                 continue
             }
             emitLinkEvent(.frameDecoded(
@@ -372,10 +375,10 @@ extension BLEService: CBPeripheralDelegate {
     
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error = error {
-            SecureLogger.error("❌ Write failed to \(peripheral.name ?? peripheral.identifier.uuidString): \(error.localizedDescription)", category: .session)
+            SecureLogger.error("❌ Write failed to \(peripheral.name ?? peripheral.identifier.uuidString): \(error.localizedDescription)", category: .ble)
             // Don't retry - just log the error
         } else {
-            SecureLogger.debug("✅ Write confirmed to \(peripheral.name ?? peripheral.identifier.uuidString)", category: .session)
+            SecureLogger.debug("✅ Write confirmed to \(peripheral.name ?? peripheral.identifier.uuidString)", category: .ble)
         }
     }
     
@@ -383,14 +386,14 @@ extension BLEService: CBPeripheralDelegate {
         guard !isPanicSuspended else { return }
         // Resume queued writes for this peripheral - called when canSendWriteWithoutResponse becomes true again
         if logRateLimiter.shouldLog(key: "peripheral-ready:\(peripheral.identifier.uuidString)") {
-            SecureLogger.debug("📤 Peripheral \(peripheral.name ?? peripheral.identifier.uuidString.prefix(8).description) ready for more writes", category: .session)
+            SecureLogger.debug("📤 Peripheral \(peripheral.name ?? peripheral.identifier.uuidString.prefix(8).description) ready for more writes", category: .ble)
         }
         drainPendingWrites(for: peripheral)
     }
     
     func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
         guard !isPanicSuspended else { return }
-        SecureLogger.warning("⚠️ Services modified for \(peripheral.name ?? peripheral.identifier.uuidString)", category: .session)
+        SecureLogger.warning("⚠️ Services modified for \(peripheral.name ?? peripheral.identifier.uuidString)", category: .ble)
 
         let shouldRediscover = BLEService.shouldRediscoverBitChatService(
             invalidatedServiceUUIDs: invalidatedServices.map(\.uuid),
@@ -405,16 +408,16 @@ extension BLEService: CBPeripheralDelegate {
             $0.assembler = NotificationStreamAssembler()
         }
 
-        SecureLogger.debug("🔄 BitChat service changed for \(peripheral.name ?? peripheral.identifier.uuidString), rediscovering", category: .session)
+        SecureLogger.debug("🔄 BitChat service changed for \(peripheral.name ?? peripheral.identifier.uuidString), rediscovering", category: .ble)
         peripheral.discoverServices([BLEService.serviceUUID])
     }
     
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         guard !isPanicSuspended else { return }
         if let error = error {
-            SecureLogger.error("❌ Error updating notification state: \(error.localizedDescription)", category: .session)
+            SecureLogger.error("❌ Error updating notification state: \(error.localizedDescription)", category: .ble)
         } else {
-            SecureLogger.debug("🔔 Notification state updated for \(peripheral.name ?? peripheral.identifier.uuidString): \(characteristic.isNotifying ? "ON" : "OFF")", category: .session)
+            SecureLogger.debug("🔔 Notification state updated for \(peripheral.name ?? peripheral.identifier.uuidString): \(characteristic.isNotifying ? "ON" : "OFF")", category: .ble)
             
             // If notifications are now on, send an announce to ensure this peer knows about us
             if characteristic.isNotifying {

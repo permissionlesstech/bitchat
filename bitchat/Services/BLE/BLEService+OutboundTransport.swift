@@ -144,7 +144,7 @@ extension BLEService {
             return
         }
         guard let data = packetToSend.toBinaryData(padding: padForBLE) else {
-            SecureLogger.error("❌ Failed to convert packet to binary data", category: .session)
+            SecureLogger.error("❌ Failed to convert packet to binary data", category: .ble)
             return
         }
         if packetToSend.type == MessageType.noiseEncrypted.rawValue {
@@ -258,7 +258,7 @@ extension BLEService {
             }
 
             if attempt >= TransportConfig.bleNotificationRetryMaxAttempts {
-                SecureLogger.error("❌ Dropping \(context) packet after exhausting retry window (pending=\(self.pendingNotifications.count))", category: .session)
+                SecureLogger.error("❌ Dropping \(context) packet after exhausting retry window (pending=\(self.pendingNotifications.count))", category: .ble)
                 return
             }
 
@@ -285,10 +285,10 @@ extension BLEService {
         )
         switch result {
         case let .enqueued(count):
-            SecureLogger.debug("📋 Queued \(context) packet for retry (pending=\(count))", category: .session)
+            SecureLogger.debug("📋 Queued \(context) packet for retry (pending=\(count))", category: .ble)
             return true
         case let .full(count):
-            SecureLogger.warning("⚠️ Rejecting \(context) packet: notification queue full (pending=\(count))", category: .session)
+            SecureLogger.warning("⚠️ Rejecting \(context) packet: notification queue full (pending=\(count))", category: .ble)
             return false
         }
     }
@@ -576,7 +576,7 @@ extension BLEService {
                 enqueuedAt: enqueuedAt,
                 ingressPeerID: ingressPeerID
             ) {
-                SecureLogger.debug("🧳 Spooling directed packet for \(recipientPeerID) mid=\(msgID.prefix(8))…", category: .session)
+                SecureLogger.debug("🧳 Spooling directed packet for \(recipientPeerID) mid=\(msgID.prefix(8))…", category: .ble)
             }
         }
     }

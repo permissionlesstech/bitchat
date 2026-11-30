@@ -247,6 +247,9 @@ final class LocationNotesManager: ObservableObject {
     private var connectivityRetryTimer: Timer?
 
     private let dependencies: LocationNotesDependencies
+    /// Center geohash + 8 immediate neighbors precomputed once at init.
+    private let allGeohashes: [String]
+    private let validGeohashes: Set<String>
     private let maxNotesInMemory = 500 // Defensive cap (relay limit is 200)
     private let maxRepliesPerThread = 200
     private let maxTrackedReactionEvents = 2_000
@@ -273,8 +276,12 @@ final class LocationNotesManager: ObservableObject {
         let norm = geohash.lowercased()
         self.geohash = norm
         self.dependencies = dependencies
+        let neighbors = Geohash.neighbors(of: norm)
+        let all = [norm] + neighbors
+        self.allGeohashes = all
+        self.validGeohashes = Set(all)
         if !Geohash.isValidGeohash(norm) {
-            SecureLogger.warning("LocationNotesManager: invalid geohash '\(norm)' (expected 1-12 valid base32 chars)", category: .session)
+            SecureLogger.warning("LocationNotesManager: invalid geohash '\(norm)' (expected 1-12 valid base32 chars)", category: .nostr)
         }
         ownPubkey = (try? dependencies.deriveIdentity(norm))?.publicKeyHex.lowercased()
         ownPublicPubkey = (try? dependencies.publicIdentity())?.publicKeyHex.lowercased()
@@ -295,6 +302,20 @@ final class LocationNotesManager: ObservableObject {
                     self.refresh()
                 }
             }
+        // `expiryPruneTimer` is armed lazily in `armExpiryPruneTimerIfNeeded()`
+        // only when at least one note/reply carries a NIP-40 `expiresAt` tag.
+    }
+
+    private func hasAnyExpiringNote() -> Bool {
+        if notes.contains(where: { $0.expiresAt != nil }) { return true }
+        for thread in repliesByRootID.values {
+            if thread.contains(where: { $0.expiresAt != nil }) { return true }
+        }
+        return false
+    }
+
+    private func armExpiryPruneTimerIfNeeded() {
+        guard expiryPruneTimer == nil else { return }
         // NIP-40 notes can expire while displayed (a 24h dead drop crossing
         // its boundary); ingest-time filtering alone would keep it visible
         // until the subscription is recreated.
@@ -305,6 +326,12 @@ final class LocationNotesManager: ObservableObject {
         }
         pruneTimer.tolerance = 10.0
         expiryPruneTimer = pruneTimer
+    }
+
+    private func disarmExpiryPruneTimerIfNoExpiringNotes() {
+        guard expiryPruneTimer != nil, !hasAnyExpiringNote() else { return }
+        expiryPruneTimer?.invalidate()
+        expiryPruneTimer = nil
     }
 
     deinit {
@@ -386,6 +413,7 @@ final class LocationNotesManager: ObservableObject {
         if repliesChanged {
             repliesByRootID = updatedReplies
         }
+        disarmExpiryPruneTimerIfNoExpiringNotes()
         pruneReactionState(forEvictedTargetIDs: evictedTargetIDs)
     }
 
@@ -430,7 +458,7 @@ final class LocationNotesManager: ObservableObject {
             initialLoadComplete = true
             state = .noRelays
             errorMessage = Strings.noRelays
-            SecureLogger.warning("LocationNotesManager: no geo relays for geohash=\(geohash)", category: .session)
+            SecureLogger.warning("LocationNotesManager: no geo relays for geohash=\(geohash)", category: .nostr)
             return
         }
 
@@ -439,12 +467,8 @@ final class LocationNotesManager: ObservableObject {
 
         // Subscribe to center + 8 neighbors (± 1 grid) for kind-1 notes/replies
         // and kind-7 NIP-25 reactions in one REQ to preserve Tor socket budget.
-        let neighbors = Geohash.neighbors(of: geohash)
-        let allGeohashes = [geohash] + neighbors
         let filter = NostrFilter.geohashFeed(allGeohashes, since: nil, limit: 200)
-
-        // Build a set of valid geohashes for tag matching (includes all 9 cells)
-        let validGeohashes = Set(allGeohashes.map { $0.lowercased() })
+        let validGeohashes = self.validGeohashes
 
         dependencies.subscribe(filter, subID, relays, { [weak self] event in
             guard let self, self.subscriptionID == subID else { return }
@@ -468,7 +492,6 @@ final class LocationNotesManager: ObservableObject {
     /// Injects a Schnorr-verified kind-1 or kind-7 event carried over BLE by a
     /// nearby Gateway peer. Never re-broadcasts back to the mesh (loop rule 1).
     func ingestCarriedEvent(_ event: NostrEvent) {
-        let validGeohashes = Set(([geohash] + Geohash.neighbors(of: geohash)).map { $0.lowercased() })
         ingestInboundEvent(event, validGeohashes: validGeohashes, fromGateway: true)
     }
 
@@ -576,6 +599,9 @@ final class LocationNotesManager: ObservableObject {
         } else {
             insertNoteSorted(note)
             enforceMemoryCap()
+        }
+        if note.expiresAt != nil {
+            armExpiryPruneTimerIfNeeded()
         }
         if state != .ready {
             state = .ready
@@ -888,7 +914,7 @@ final class LocationNotesManager: ObservableObject {
         guard dependencies.anyRelayConnected(relays) else { return }
         connectivityRetryTimer?.invalidate()
         connectivityRetryTimer = nil
-        SecureLogger.debug("LocationNotesManager: relay came up, retrying notes fetch for \(geohash)", category: .session)
+        SecureLogger.debug("LocationNotesManager: relay came up, retrying notes fetch for \(geohash)", category: .nostr)
         refresh()
     }
 
@@ -909,7 +935,7 @@ final class LocationNotesManager: ObservableObject {
         guard dependencies.activationAllowed(), !relays.isEmpty else {
             state = relays.isEmpty ? .noRelays : .connecting
             errorMessage = Strings.noRelays
-            SecureLogger.warning("LocationNotesManager: send blocked, relays unavailable for geohash=\(geohash)", category: .session)
+            SecureLogger.warning("LocationNotesManager: send blocked, relays unavailable for geohash=\(geohash)", category: .nostr)
             return
         }
         do {
@@ -937,7 +963,7 @@ final class LocationNotesManager: ObservableObject {
                 replyTo: replyTo
             )
         } catch {
-            SecureLogger.error("LocationNotesManager: failed to send note: \(error)", category: .session)
+            SecureLogger.error("LocationNotesManager: failed to send note: \(error)", category: .nostr)
             errorMessage = Strings.failedToSend(error.localizedDescription)
         }
     }
@@ -975,7 +1001,7 @@ final class LocationNotesManager: ObservableObject {
                 ownPublicPubkey = persistent.publicKeyHex.lowercased()
             }
         } catch {
-            SecureLogger.error("LocationNotesManager: failed to derive identity: \(error)", category: .session)
+            SecureLogger.error("LocationNotesManager: failed to derive identity: \(error)", category: .nostr)
             errorMessage = Strings.failedToSend(error.localizedDescription)
             return false
         }
@@ -1020,7 +1046,7 @@ final class LocationNotesManager: ObservableObject {
             )
             return true
         } catch {
-            SecureLogger.error("LocationNotesManager: failed to send feed note: \(error)", category: .session)
+            SecureLogger.error("LocationNotesManager: failed to send feed note: \(error)", category: .nostr)
             errorMessage = Strings.failedToSend(error.localizedDescription)
             return false
         }
@@ -1063,6 +1089,9 @@ final class LocationNotesManager: ObservableObject {
         } else {
             insertNoteSorted(echo)
             enforceMemoryCap()
+        }
+        if echo.expiresAt != nil {
+            armExpiryPruneTimerIfNeeded()
         }
         state = .ready
         errorMessage = nil
@@ -1138,7 +1167,7 @@ final class LocationNotesManager: ObservableObject {
                 return true
             }
         } catch {
-            SecureLogger.error("LocationNotesManager: failed to toggle reaction: \(error)", category: .session)
+            SecureLogger.error("LocationNotesManager: failed to toggle reaction: \(error)", category: .nostr)
             errorMessage = Strings.failedToSend(error.localizedDescription)
             return false
         }
@@ -1194,7 +1223,7 @@ final class LocationNotesManager: ObservableObject {
             }
             return true
         } catch {
-            SecureLogger.error("LocationNotesManager: failed to delete note: \(error)", category: .session)
+            SecureLogger.error("LocationNotesManager: failed to delete note: \(error)", category: .nostr)
             return false
         }
     }
@@ -1216,7 +1245,7 @@ final class LocationNotesManager: ObservableObject {
             }
             notes = Array(notes.prefix(maxNotesInMemory))
             pruneReactionState(forEvictedTargetIDs: evictedTargetIDs)
-            SecureLogger.debug("LocationNotesManager: trimmed \(removed) old notes (cap: \(maxNotesInMemory))", category: .session)
+            SecureLogger.debug("LocationNotesManager: trimmed \(removed) old notes (cap: \(maxNotesInMemory))", category: .nostr)
         }
     }
 
@@ -1229,7 +1258,7 @@ final class LocationNotesManager: ObservableObject {
         }
         reactionMetaByEventID = reactionMetaByEventID.filter { !evictedTargetIDs.contains($0.value.targetID) }
         ownReactionEventIDs = ownReactionEventIDs.filter { key, _ in
-            guard let sep = key.firstIndex(of: "|") else { return true }
+            guard let sep = key.firstIndex(of: "\u{0}") else { return true }
             return !evictedTargetIDs.contains(String(key[..<sep]))
         }
     }
@@ -1249,7 +1278,7 @@ final class LocationNotesManager: ObservableObject {
         let normalizedGeohash = geohash.lowercased()
         let relays = dependencies.relayLookup(normalizedGeohash, TransportConfig.nostrGeoRelayCount)
         guard dependencies.activationAllowed(), !relays.isEmpty else {
-            SecureLogger.warning("LocationNotesManager: drop blocked, relays unavailable for geohash=\(normalizedGeohash)", category: .session)
+            SecureLogger.warning("LocationNotesManager: drop blocked, relays unavailable for geohash=\(normalizedGeohash)", category: .nostr)
             return false
         }
         do {
@@ -1264,7 +1293,7 @@ final class LocationNotesManager: ObservableObject {
             dependencies.sendEvent(event, relays)
             return true
         } catch {
-            SecureLogger.error("LocationNotesManager: failed to post drop: \(error)", category: .session)
+            SecureLogger.error("LocationNotesManager: failed to post drop: \(error)", category: .nostr)
             return false
         }
     }

@@ -34,7 +34,9 @@ public final class BitchatMessage: Codable {
     /// author for an internet rendezvous) rather than over local radio.
     public let isBridged: Bool
 
-    // Cached formatted text (not included in Codable)
+    // Cached formatted text (not included in Codable), bounded to prevent
+    // unbounded growth across theme/color-scheme/nickname switches.
+    private static let maxCachedFormattedTextEntries = 6
     private var _cachedFormattedText: [String: AttributedString] = [:]
     
     public func getCachedFormattedText(isDark: Bool, isSelf: Bool, variant: String = "") -> AttributedString? {
@@ -42,7 +44,11 @@ public final class BitchatMessage: Codable {
     }
 
     public func setCachedFormattedText(_ text: AttributedString, isDark: Bool, isSelf: Bool, variant: String = "") {
-        _cachedFormattedText["\(variant)\(isDark)-\(isSelf)"] = text
+        let key = "\(variant)\(isDark)-\(isSelf)"
+        if _cachedFormattedText[key] == nil && _cachedFormattedText.count >= Self.maxCachedFormattedTextEntries {
+            _cachedFormattedText.removeAll(keepingCapacity: true)
+        }
+        _cachedFormattedText[key] = text
     }
 
     // Cached content scan for row rendering (not included in Codable).

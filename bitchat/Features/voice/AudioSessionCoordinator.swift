@@ -307,7 +307,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         // Escalating playback -> playAndRecord reconfigures the hardware
         // route; engines started against the old configuration must restart.
         if !reconfigured.isEmpty {
-            SecureLogger.info("AudioSession: category escalated to playAndRecord with \(reconfigured.count) live holder(s)", category: .session)
+            SecureLogger.info("AudioSession: category escalated to playAndRecord with \(reconfigured.count) live holder(s)", category: .voice)
             await deliver(reconfigured)
         }
         if let beforeAcquireHandoff = testingHooks.beforeAcquireHandoff {
@@ -390,7 +390,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         do {
             try session.setActive(false, notifyOthersOnDeactivation: true)
         } catch {
-            SecureLogger.error("AudioSession: deactivation failed: \(error)", category: .session)
+            SecureLogger.error("AudioSession: deactivation failed: \(error)", category: .voice)
         }
     }
 
@@ -447,7 +447,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
                 }
                 self.currentCategory = target
             } catch {
-                SecureLogger.warning("AudioSession: failed configuring category for external activation: \(error)", category: .session)
+                SecureLogger.warning("AudioSession: failed configuring category for external activation: \(error)", category: .voice)
             }
         }
     }
@@ -464,7 +464,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
                     try self.session.setCategoryForPushToTalk()
                     self.currentCategory = .playAndRecord
                 } catch {
-                    SecureLogger.warning("AudioSession: failed setting playAndRecord after external activation: \(error)", category: .session)
+                    SecureLogger.warning("AudioSession: failed setting playAndRecord after external activation: \(error)", category: .voice)
                 }
             }
         }
@@ -511,7 +511,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
                   AVAudioSession.InterruptionType(rawValue: raw) == .began,
                   let self
             else { return }
-            SecureLogger.info("AudioSession: interruption began", category: .session)
+            SecureLogger.info("AudioSession: interruption began", category: .voice)
             Task { await self.handleInterruptionBegan() }
         })
         observers.append(center.addObserver(
@@ -523,7 +523,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
                   AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable,
                   let self
             else { return }
-            SecureLogger.info("AudioSession: route device became unavailable", category: .session)
+            SecureLogger.info("AudioSession: route device became unavailable", category: .voice)
             Task { await self.handleRouteDeviceUnavailable() }
         })
         #endif

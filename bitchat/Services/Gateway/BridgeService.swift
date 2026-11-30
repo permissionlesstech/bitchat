@@ -324,7 +324,7 @@ final class BridgeService: ObservableObject {
             bridgedPeerCount = 0
             bridgedParticipants = []
         }
-        SecureLogger.info("🌉 Bridge mode \(enabled ? "enabled" : "disabled")", category: .session)
+        SecureLogger.info("🌉 Bridge mode \(enabled ? "enabled" : "disabled")", category: .courier)
         refreshRendezvous()
         onEnabledChanged?(enabled)
     }
@@ -395,7 +395,7 @@ final class BridgeService: ObservableObject {
         let cells = [cell] + Geohash.neighbors(of: cell)
         subscribedCells = Set(cells)
         openSubscription?(cells)
-        SecureLogger.info("🌉 Bridge: rendezvous open for cell \(cell)", category: .session)
+        SecureLogger.info("🌉 Bridge: rendezvous open for cell \(cell)", category: .courier)
         publishPresence()
         armPresenceTimerIfNeeded()
     }
@@ -409,7 +409,7 @@ final class BridgeService: ObservableObject {
         let cells = [cell] + Geohash.neighbors(of: cell)
         subscribedCells = Set(cells)
         openSubscription?(cells)
-        SecureLogger.info("🌉 Bridge: restored rendezvous subscription for cell \(cell)", category: .session)
+        SecureLogger.info("🌉 Bridge: restored rendezvous subscription for cell \(cell)", category: .courier)
     }
 
     /// The rendezvous cell: our own location when we have it, else the cell
@@ -465,7 +465,7 @@ final class BridgeService: ObservableObject {
                 meshSenderID: senderPeerID.id,
                 meshTimestampMs: timestampMs
               ) else {
-            SecureLogger.error("🌉 Bridge: failed to compose rendezvous event", category: .session)
+            SecureLogger.error("🌉 Bridge: failed to compose rendezvous event", category: .courier)
             return
         }
         relayEngine.publishedEventIDs.insert(event.id)
@@ -476,7 +476,7 @@ final class BridgeService: ObservableObject {
                   let payload = carrier.encode(),
                   let gateway = availableBridgePeers?().first {
             if sendToBridgePeer?(payload, gateway) ?? false {
-                SecureLogger.debug("🌉 Bridge: uplinked own event via gateway \(gateway.id.prefix(8))…", category: .session)
+                SecureLogger.debug("🌉 Bridge: uplinked own event via gateway \(gateway.id.prefix(8))…", category: .courier)
             }
         }
     }
@@ -566,7 +566,7 @@ final class BridgeService: ObservableObject {
                 // The public m-tag proves only that identical radio content is
                 // already present, not that this Nostr signer authored it.
                 // Skip the duplicate row without changing signer locality.
-                SecureLogger.debug("🌉 Bridge: authenticated radio copy already present; bridge alias skipped", category: .session)
+                SecureLogger.debug("🌉 Bridge: authenticated radio copy already present; bridge alias skipped", category: .courier)
             } else if inject(message) {
                 recordParticipant(event.pubkey, nickname: message.participantNickname)
             }
@@ -650,7 +650,7 @@ final class BridgeService: ObservableObject {
             return
         }
         guard relayEngine.allowUplinkDeposit(from: depositor) else {
-            SecureLogger.debug("🌉 Bridge: rate-limited deposit from \(depositor.id.prefix(8))…", category: .session)
+            SecureLogger.debug("🌉 Bridge: rate-limited deposit from \(depositor.id.prefix(8))…", category: .courier)
             return
         }
         guard allowSignatureVerificationAttempt(), verifyEventSignature(event) else {
@@ -677,7 +677,7 @@ final class BridgeService: ObservableObject {
     private func publish(_ event: NostrEvent, cell: String) {
         relayEngine.publishedEventIDs.insert(event.id)
         publishToRelays?(event, cell)
-        SecureLogger.info("🌉 Bridge: published carried event \(event.id.prefix(8))… for cell \(cell)", category: .session)
+        SecureLogger.info("🌉 Bridge: published carried event \(event.id.prefix(8))… for cell \(cell)", category: .courier)
     }
 
     /// Bounds relay/carrier work independently of the downlink airtime budget.
@@ -749,7 +749,7 @@ final class BridgeService: ObservableObject {
             },
             send: { [weak self] payload, event in
                 self?.broadcastToMesh?(payload)
-                SecureLogger.debug("🌉 Bridge: downlinked remote event \(event.id.prefix(8))… onto the mesh", category: .session)
+                SecureLogger.debug("🌉 Bridge: downlinked remote event \(event.id.prefix(8))… onto the mesh", category: .courier)
             },
             scheduleTimer: scheduleTimer,
             onScheduledDrain: { [weak self] in
@@ -766,6 +766,7 @@ final class BridgeService: ObservableObject {
         // the channel said. Publishing/subscribing remain opt-in.
         guard let (event, kind) = structurallyValidEvent(from: carrier),
               !relayEngine.publishedEventIDs.contains(event.id),
+              !relayEngine.meshBroadcastEventIDs.contains(event.id),
               !isOwnRendezvousEvent(event, cell: carrier.geohash),
               allowSignatureVerificationAttempt(),
               verifyEventSignature(event) else {
@@ -794,7 +795,7 @@ final class BridgeService: ObservableObject {
         guard !(message.radioMessageIDHint.map(radioCopyAlreadyPresent) ?? false) else {
             return false
         }
-        SecureLogger.info("🌉 Bridge: injected bridged message \(message.messageID.prefix(8))… from \(message.senderNickname)", category: .session)
+        SecureLogger.info("🌉 Bridge: injected bridged message \(message.messageID.prefix(8))… from \(message.senderNickname)", category: .courier)
         injectInbound?(message)
         if let radioMessageID = message.radioMessageIDHint {
             recordRadioAlias(

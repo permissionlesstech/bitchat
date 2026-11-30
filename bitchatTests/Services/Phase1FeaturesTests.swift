@@ -953,6 +953,16 @@ final class InboxPinnedChatsTests: XCTestCase {
             to: .mesh
         )
         XCTAssertEqual(model.unreadMeshMessageCount, 0)
+
+        // Switching back away from Nearby and receiving a historical GossipSync replay
+        // (e.g. from 2 hours ago) does not re-trigger the "New message in Nearby" banner.
+        model.setViewingNearbyMesh(false)
+        store.append(
+            BitchatMessage(id: "stale1", sender: "alice", content: "Old mesh note", timestamp: Date().addingTimeInterval(-7200), isRelay: false, isPrivate: false, senderPeerID: aliceID),
+            to: .mesh
+        )
+        XCTAssertEqual(model.unreadMeshMessageCount, 0)
+        XCTAssertNil(model.latestUnreadMeshPreview)
     }
 
     func test_replyCodecSanitizesColonSpaceAndLeadingQuoteInSenderNickname() {

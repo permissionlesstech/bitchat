@@ -67,23 +67,23 @@ extension BLEService {
 
         case let .queued(_, transferId, _):
             if let transferId {
-                SecureLogger.debug("🚦 Queued media transfer \(transferId.prefix(8))… waiting for slot", category: .session)
+                SecureLogger.debug("🚦 Queued media transfer \(transferId.prefix(8))… waiting for slot", category: .ble)
             } else {
-                SecureLogger.debug("🚦 Queued fragment transfer waiting for slot", category: .session)
+                SecureLogger.debug("🚦 Queued fragment transfer waiting for slot", category: .ble)
             }
             return false
 
         case let .rejectedStrict(_, transferId):
             SecureLogger.debug(
                 "🚫 Strict directed fragment transfer \(transferId?.prefix(8) ?? "?")… rejected while scheduler busy",
-                category: .session
+                category: .ble
             )
             return false
 
         case let .droppedDuplicate(_, activeTransferId):
             SecureLogger.debug(
                 "🔁 Skipping duplicate outbound transfer — same content already in flight as \(activeTransferId?.prefix(8) ?? "?")…",
-                category: .session
+                category: .ble
             )
             return false
         }
@@ -202,15 +202,20 @@ extension BLEService {
             return true
         }
 
-        var scheduledItems: [(item: DispatchWorkItem, index: Int)] = []
+        let fragments = plan.fragmentPackets
+        guard !fragments.isEmpty else { return true }
+        let spacingSeconds = Double(plan.spacingMs) / 1_000.0
 
-        for (index, fragmentPacket) in plan.fragmentPackets.enumerated() {
+        // Drive the fragment train with a single self-chaining timer instead of
+        // allocating and arming O(totalFragments) DispatchWorkItems upfront.
+        func scheduleNext(at index: Int, delay: TimeInterval) {
             let workItem = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
                 if let transferId = transferIdentifier {
                     let isActive = onEngine { self.outboundFragmentTransfers.isActive(transferId) }
                     guard isActive else { return }
                 }
+                let fragmentPacket = fragments[index]
                 if fragmentPacket.recipientID == nil || fragmentPacket.recipientID?.allSatisfy({ $0 == 0xFF }) == true {
                     self.gossipSyncManager?.onPublicPacketSeen(fragmentPacket)
                 }
@@ -218,27 +223,31 @@ extension BLEService {
                 if let transferId = transferIdentifier {
                     self.markFragmentSent(transferId: transferId)
                 }
+                let nextIndex = index + 1
+                if nextIndex < fragments.count {
+                    scheduleNext(at: nextIndex, delay: spacingSeconds)
+                }
             }
 
-            scheduledItems.append((item: workItem, index: index))
-        }
-
-        if let transferId = transferIdentifier {
-            let workItems = scheduledItems.map { $0.item }
-            messageQueue.async { [weak self] in
-                _ = self?.outboundFragmentTransfers.updateWorkItems(workItems, for: transferId)
+            if let transferId = transferIdentifier {
+                let updateWorkItem = { [weak self] in
+                    _ = self?.outboundFragmentTransfers.updateWorkItems([workItem], for: transferId)
+                }
+                if DispatchQueue.getSpecific(key: messageQueueKey) != nil {
+                    updateWorkItem()
+                } else {
+                    messageQueue.async(execute: updateWorkItem)
+                }
             }
+            engineScheduler.schedule(after: delay, execute: workItem)
         }
 
-        for (workItem, index) in scheduledItems {
-            let delayMs = index * plan.spacingMs
-            engineScheduler.schedule(after: Double(delayMs) / 1_000, execute: workItem)
-        }
+        scheduleNext(at: 0, delay: 0)
         return true
     }
-    
+
     func markFragmentSent(transferId: String) {
-        messageQueue.async { [weak self] in
+        let work = { [weak self] in
             guard let self = self else { return }
 
             let pauseToken = self.outboundFragmentTransfers.scanPauseToken(for: transferId)
@@ -260,6 +269,11 @@ extension BLEService {
                     self?.startNextPendingTransferIfNeeded()
                 }
             }
+        }
+        if DispatchQueue.getSpecific(key: messageQueueKey) != nil {
+            work()
+        } else {
+            messageQueue.async(execute: work)
         }
     }
 

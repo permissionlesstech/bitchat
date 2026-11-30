@@ -104,22 +104,38 @@ struct VoiceNoteView: View {
                 .stroke(borderColor, lineWidth: 1)
         )
         .task {
-            // Defer loading to let UI settle after view appears
+            if let cached = WaveformCache.shared.cachedWaveform(for: url) {
+                waveform = cached
+                if let cachedDur = WaveformCache.shared.cachedDuration(for: url) {
+                    playback.setDurationIfUnloaded(cachedDur)
+                }
+                return
+            }
+            // Defer cold decode briefly to let scroll settle after view appears
             try? await Task.sleep(nanoseconds: 100_000_000) // 0.1s
             guard !Task.isCancelled else { return }
-            playback.loadDuration()
             await withCheckedContinuation { continuation in
-                WaveformCache.shared.waveform(for: url, completion: { bins in
+                WaveformCache.shared.waveformAndDuration(for: url) { bins, duration in
                     waveform = bins
+                    if duration > 0 {
+                        playback.setDurationIfUnloaded(duration)
+                    } else {
+                        playback.loadDuration()
+                    }
                     continuation.resume()
-                })
+                }
             }
         }
         .onChange(of: url) { _, newValue in
-            WaveformCache.shared.waveform(for: newValue, completion: { bins in
-                self.waveform = bins
-            })
             playback.replaceURL(newValue)
+            WaveformCache.shared.waveformAndDuration(for: newValue) { bins, duration in
+                self.waveform = bins
+                if duration > 0 {
+                    playback.setDurationIfUnloaded(duration)
+                } else {
+                    playback.loadDuration()
+                }
+            }
         }
         .onDisappear {
             playback.stop()

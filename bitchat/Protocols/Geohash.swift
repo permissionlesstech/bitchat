@@ -127,18 +127,66 @@ enum Geohash {
     /// - Parameter geohash: Base32 geohash string.
     /// - Returns: Array of 8 neighboring geohashes (N, NE, E, SE, S, SW, W, NW order).
     static func neighbors(of geohash: String) -> [String] {
-        guard !geohash.isEmpty else { return [] }
+        let utf8 = geohash.utf8
+        let precision = utf8.count
+        guard precision > 0 else { return [] }
 
-        let precision = geohash.count
+        // Fast integer bit-grid path for standard precisions 1...12 (zero FP math).
+        if precision <= 12 {
+            var lonBits = 0
+            var latBits = 0
+            var lonGrid: UInt32 = 0
+            var latGrid: UInt32 = 0
+            var isEven = true
+            var valid = true
+
+            for byte in utf8 {
+                guard byte < 128 else { valid = false; break }
+                let cd = Int(base32DecodeTable[Int(byte)])
+                guard cd >= 0 else { valid = false; break }
+                var mask = 16
+                while mask > 0 {
+                    let bit: UInt32 = (cd & mask) != 0 ? 1 : 0
+                    if isEven {
+                        lonGrid = (lonGrid &<< 1) | bit
+                        lonBits &+= 1
+                    } else {
+                        latGrid = (latGrid &<< 1) | bit
+                        latBits &+= 1
+                    }
+                    isEven.toggle()
+                    mask &>>= 1
+                }
+            }
+
+            if valid {
+                let latMax = UInt32(1) &<< UInt32(latBits)
+                let lonMask = (UInt32(1) &<< UInt32(lonBits)) &- 1
+                let deltas: [(dLat: Int32, dLon: Int32)] = [
+                    (1, 0), (1, 1), (0, 1), (-1, 1),
+                    (-1, 0), (-1, -1), (0, -1), (1, -1)
+                ]
+                var result: [String] = []
+                result.reserveCapacity(8)
+                for (dLat, dLon) in deltas {
+                    let nextLatSigned = Int64(latGrid) + Int64(dLat)
+                    if nextLatSigned < 0 || nextLatSigned >= Int64(latMax) {
+                        continue
+                    }
+                    let nextLat = UInt32(nextLatSigned)
+                    let nextLon = UInt32(bitPattern: Int32(bitPattern: lonGrid) &+ dLon) & lonMask
+                    result.append(encodeGrid(latGrid: nextLat, latBits: latBits, lonGrid: nextLon, lonBits: lonBits, precision: precision))
+                }
+                return result
+            }
+        }
+
         let bounds = decodeBounds(geohash)
         let centerLat = (bounds.latMin + bounds.latMax) * 0.5
         let centerLon = (bounds.lonMin + bounds.lonMax) * 0.5
-
-        // Calculate cell dimensions
         let latHeight = bounds.latMax - bounds.latMin
         let lonWidth = bounds.lonMax - bounds.lonMin
 
-        // Helper to wrap longitude around ±180
         func wrapLongitude(_ lon: Double) -> Double {
             var wrapped = lon
             while wrapped > 180.0 { wrapped -= 360.0 }
@@ -146,29 +194,50 @@ enum Geohash {
             return wrapped
         }
 
-        // Calculate 8 neighbor centers
         let offsets: [(dLat: Double, dLon: Double)] = [
-            (latHeight, 0),            // N
-            (latHeight, lonWidth),     // NE
-            (0, lonWidth),             // E
-            (-latHeight, lonWidth),    // SE
-            (-latHeight, 0),           // S
-            (-latHeight, -lonWidth),   // SW
-            (0, -lonWidth),            // W
-            (latHeight, -lonWidth)     // NW
+            (latHeight, 0), (latHeight, lonWidth), (0, lonWidth), (-latHeight, lonWidth),
+            (-latHeight, 0), (-latHeight, -lonWidth), (0, -lonWidth), (latHeight, -lonWidth)
         ]
 
         var result: [String] = []
         result.reserveCapacity(8)
         for (dLat, dLon) in offsets {
             let rawLat = centerLat + dLat
-            // Skip if we've crossed a pole
-            if rawLat > 90.0 || rawLat < -90.0 {
-                continue
-            }
-            let lon = wrapLongitude(centerLon + dLon)
-            result.append(encode(latitude: rawLat, longitude: lon, precision: precision))
+            if rawLat > 90.0 || rawLat < -90.0 { continue }
+            result.append(encode(latitude: rawLat, longitude: wrapLongitude(centerLon + dLon), precision: precision))
         }
         return result
+    }
+
+    @inline(__always)
+    private static func encodeGrid(
+        latGrid: UInt32,
+        latBits: Int,
+        lonGrid: UInt32,
+        lonBits: Int,
+        precision: Int
+    ) -> String {
+        String(unsafeUninitializedCapacity: precision) { buffer in
+            var lonShift = lonBits &- 1
+            var latShift = latBits &- 1
+            var isEven = true
+            for idx in 0..<precision {
+                var ch = 0
+                for b in 0..<5 {
+                    let bit: Int
+                    if isEven {
+                        bit = Int((lonGrid &>> UInt32(lonShift)) & 1)
+                        lonShift &-= 1
+                    } else {
+                        bit = Int((latGrid &>> UInt32(latShift)) & 1)
+                        latShift &-= 1
+                    }
+                    ch |= bit &<< (4 &- b)
+                    isEven.toggle()
+                }
+                buffer[idx] = base32Bytes[ch]
+            }
+            return precision
+        }
     }
 }
