@@ -609,7 +609,56 @@ struct PushWakeupServiceTests {
         )
         #expect(replayed == nil)
 
-        // Disabling persisted history clears any pending handoffs immediately
+        // Routine sync with persistPrivateHistory == false preserves metadata-only handoffs
+        // (so cold-launch notification taps still route to the sender) while pruning content-bearing ones.
+        let metadataOnlyHandoff = PushAuthenticatedHandoff(
+            id: "handoff-meta",
+            recipientPubkeyHex: identityA.publicKeyHex,
+            senderPubkeyHex: sender.publicKeyHex,
+            peerID: nil,
+            rumorID: "rumor-meta",
+            rumorTimestamp: nowSec,
+            decryptedContent: nil,
+            storedAt: nowSec
+        )
+        let mixedSealed = try #require(
+            PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+                [handoff3, metadataOnlyHandoff],
+                nostrPrivateKey: identityA.privateKey
+            )
+        )
+        defaults.set(mixedSealed, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: identityA.privateKey,
+            hideMessagePreviews: true,
+            persistPrivateHistory: false,
+            in: defaults
+        )
+        let prunedContent = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "handoff-3",
+            expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            nostrPrivateKey: identityA.privateKey,
+            now: now,
+            in: defaults
+        )
+        #expect(prunedContent == nil)
+        let preservedMeta = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "handoff-meta",
+            expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            nostrPrivateKey: identityA.privateKey,
+            now: now,
+            in: defaults
+        )
+        #expect(preservedMeta == metadataOnlyHandoff)
+
+        // Disabling persisted history explicitly clears any pending handoffs immediately
+        let sealedBeforeDisable = try #require(
+            PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+                [handoff3, metadataOnlyHandoff],
+                nostrPrivateKey: identityA.privateKey
+            )
+        )
+        defaults.set(sealedBeforeDisable, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
         PushNotificationExtensionBridge.syncPersistPrivateHistory(false, in: defaults)
         #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
         let afterDisableHistory = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(

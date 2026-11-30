@@ -190,29 +190,58 @@ enum PushNotificationExtensionBridge {
         peerNames: [String: String]? = nil,
         peerIDs: [String: String]? = nil,
         blockedPubkeys: [String]? = nil,
-        mutedPubkeys: [String]? = nil
+        mutedPubkeys: [String]? = nil,
+        in defaults: UserDefaults? = nil
     ) {
-        #if DEBUG
-        if TestEnvironment.isRunningTests { return }
-        #endif
-        savePrivateKeyToSharedKeychain(nostrPrivateKey)
-        guard let defaults = sharedDefaults else { return }
-        defaults.set(hideMessagePreviews, forKey: hidePreviewsKey)
-        defaults.set(persistPrivateHistory, forKey: persistHistoryKey)
+        if defaults == nil {
+            #if DEBUG
+            if TestEnvironment.isRunningTests { return }
+            #endif
+            savePrivateKeyToSharedKeychain(nostrPrivateKey)
+        }
+        guard let store = defaults ?? sharedDefaults else { return }
+        store.set(hideMessagePreviews, forKey: hidePreviewsKey)
+        store.set(persistPrivateHistory, forKey: persistHistoryKey)
         if !persistPrivateHistory {
-            defaults.removeObject(forKey: pendingHandoffsKey)
+            pruneContentBearingHandoffs(in: store, nostrPrivateKey: nostrPrivateKey)
         }
         if let peerNames {
-            defaults.set(peerNames, forKey: peerNamesKey)
+            store.set(peerNames, forKey: peerNamesKey)
         }
         if let peerIDs {
-            defaults.set(peerIDs, forKey: peerIDsKey)
+            store.set(peerIDs, forKey: peerIDsKey)
         }
         if let blockedPubkeys {
-            defaults.set(blockedPubkeys, forKey: blockedPubkeysKey)
+            store.set(blockedPubkeys, forKey: blockedPubkeysKey)
         }
         if let mutedPubkeys {
-            defaults.set(mutedPubkeys, forKey: mutedPubkeysKey)
+            store.set(mutedPubkeys, forKey: mutedPubkeysKey)
+        }
+    }
+
+    private static func pruneContentBearingHandoffs(in store: UserDefaults, nostrPrivateKey: Data) {
+        guard let raw = store.data(forKey: pendingHandoffsKey) else { return }
+        guard nostrPrivateKey.count == 32,
+              let box = try? ChaChaPoly.SealedBox(combined: raw),
+              let plaintext = try? ChaChaPoly.open(
+                  box,
+                  using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
+              ),
+              let handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
+            store.removeObject(forKey: pendingHandoffsKey)
+            return
+        }
+        guard handoffs.contains(where: { $0.decryptedContent != nil }) else {
+            // Preserve metadata-only handoffs so cold-launch notification taps still route in RAM-only mode.
+            return
+        }
+        let metadataOnly = handoffs.filter { $0.decryptedContent == nil }
+        if metadataOnly.isEmpty {
+            store.removeObject(forKey: pendingHandoffsKey)
+        } else if let resealed = sealAuthenticatedHandoffs(metadataOnly, nostrPrivateKey: nostrPrivateKey) {
+            store.set(resealed, forKey: pendingHandoffsKey)
+        } else {
+            store.removeObject(forKey: pendingHandoffsKey)
         }
     }
 
