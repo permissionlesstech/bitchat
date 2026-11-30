@@ -166,4 +166,49 @@ struct NIP44v2Tests {
         #expect(store.mode(forPubkeyHex: pubkey) == nil)
         #expect(store.dmRelays(forPubkeyHex: pubkey).isEmpty)
     }
+
+    @Test func selfCopyPreservesExplicitPeerWireModeAndOmitsModeWhenUnspecified() throws {
+        let own = try NostrIdentity.generate()
+        let legacyPeer = try NostrIdentity.generate()
+        let nip17Peer = try NostrIdentity.generate()
+
+        let legacySelfCopy = try NostrProtocol.createNIP17SelfCopy(
+            content: "legacy bitChat outgoing copy",
+            peerRecipientPubkey: legacyPeer.publicKeyHex,
+            senderIdentity: own,
+            originalMessageID: "mid-legacy-1",
+            peerWireMode: .bitchatLegacyV2
+        )
+        let decryptedLegacy = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: legacySelfCopy,
+            recipientIdentity: own
+        )
+        #expect(decryptedLegacy.firstPeerRecipientPubkey(excluding: own.publicKeyHex) == legacyPeer.publicKeyHex.lowercased())
+        #expect(decryptedLegacy.originalMessageID == "mid-legacy-1")
+        #expect(decryptedLegacy.selfCopyPeerWireMode == .bitchatLegacyV2)
+
+        let standardSelfCopy = try NostrProtocol.createNIP17SelfCopy(
+            content: "standard NIP-17 outgoing copy",
+            peerRecipientPubkey: nip17Peer.publicKeyHex,
+            senderIdentity: own,
+            originalMessageID: "mid-nip17-1",
+            peerWireMode: .standardNIP17Plaintext
+        )
+        let decryptedStandard = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: standardSelfCopy,
+            recipientIdentity: own
+        )
+        #expect(decryptedStandard.selfCopyPeerWireMode == .standardNIP17Plaintext)
+
+        let untaggedSelfCopy = try NostrProtocol.createNIP17SelfCopy(
+            content: "third-party client self-copy",
+            peerRecipientPubkey: legacyPeer.publicKeyHex,
+            senderIdentity: own
+        )
+        let decryptedUntagged = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: untaggedSelfCopy,
+            recipientIdentity: own
+        )
+        #expect(decryptedUntagged.selfCopyPeerWireMode == nil)
+    }
 }

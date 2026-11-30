@@ -433,6 +433,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                         messageID: messageID,
                         peerRecipientHex: recipientHex,
                         senderIdentity: senderIdentity,
+                        peerWireMode: wireMode ?? .bitchatLegacyV2,
                         expectedGeneration: generation
                     )
                 }
@@ -843,6 +844,7 @@ extension NostrTransport {
                             messageID: messageID,
                             peerRecipientHex: recipientHex,
                             senderIdentity: senderIdentity,
+                            peerWireMode: .standardNIP17Plaintext,
                             expectedGeneration: expectedGeneration
                         )
                     }
@@ -857,6 +859,7 @@ extension NostrTransport {
         messageID: String,
         peerRecipientHex: String,
         senderIdentity: NostrIdentity,
+        peerWireMode: NostrPeerWireMode,
         expectedGeneration: UInt64
     ) {
         guard shouldPublishMultiDeviceSelfCopies?() == true else { return }
@@ -866,7 +869,8 @@ extension NostrTransport {
                 content: content,
                 peerRecipientPubkey: peerRecipientHex,
                 senderIdentity: senderIdentity,
-                originalMessageID: messageID
+                originalMessageID: messageID,
+                peerWireMode: peerWireMode
             ) else { return }
             await MainActor.run {
                 guard dependencies.ackPacer.currentGeneration() == expectedGeneration else { return }

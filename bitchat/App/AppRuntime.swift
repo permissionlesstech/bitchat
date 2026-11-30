@@ -36,6 +36,12 @@ struct AppRuntimeDependencies {
     var clearDeliveredNotifications: (Set<String>) -> Void = {
         NotificationService.shared.removeDeliveredNotifications(forThreadIdentifiers: $0)
     }
+    var consumePushAuthenticatedHandoff: (_ id: String, _ expectedRecipientPubkeyHex: String) -> PushAuthenticatedHandoff? = { id, expectedRecipient in
+        PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: id,
+            expectedRecipientPubkeyHex: expectedRecipient
+        )
+    }
     #if os(iOS)
     var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
     var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
@@ -467,7 +473,9 @@ final class AppRuntime: ObservableObject {
             return
         }
 
-        if (identifier.hasPrefix("private-") || identifier.hasPrefix("verify-")),
+        if (userInfo["bitchat_wakeup"] as? Bool) != true,
+           userInfo["bitchat_handoff_id"] == nil,
+           (identifier.hasPrefix("private-") || identifier.hasPrefix("verify-")),
            let peerID = PeerID(str: userInfo["peerID"] as? String) {
             appChromeModel.dismissWalkieTalkie()
             appChromeModel.requestRootTab(.chats)
@@ -476,27 +484,19 @@ final class AppRuntime: ObservableObject {
             return
         }
 
-        if (userInfo["bitchat_wakeup"] as? Bool) == true || userInfo["senderNostrPubkey"] != nil {
+        if (userInfo["bitchat_wakeup"] as? Bool) == true || userInfo["bitchat_handoff_id"] != nil {
             appChromeModel.dismissWalkieTalkie()
             appChromeModel.requestRootTab(.chats)
-            let senderHex = (userInfo["senderNostrPubkey"] as? String)?.lowercased()
-            let targetPeerID: PeerID?
-            if let mapped = PeerID(str: userInfo["peerID"] as? String) {
-                targetPeerID = mapped
-            } else if let senderHex, senderHex.count == 64 {
-                targetPeerID = PeerID(nostr_: senderHex)
-            } else {
-                targetPeerID = nil
-            }
-            if let targetPeerID {
-                if let senderHex, senderHex.count == 64 {
-                    chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
-                }
+            if let handoffID = userInfo["bitchat_handoff_id"] as? String,
+               let currentRecipientHex = (try? idBridge.getCurrentNostrIdentity())?.publicKeyHex.lowercased(),
+               let handoff = dependencies.consumePushAuthenticatedHandoff(handoffID, currentRecipientHex) {
+                let senderHex = handoff.senderPubkeyHex.lowercased()
+                let targetPeerID = PeerID(str: handoff.peerID) ?? PeerID(nostr_: senderHex)
+                chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
                 chatViewModel.startPrivateChat(with: targetPeerID)
-                if let senderHex, senderHex.count == 64,
-                   let content = userInfo["decryptedContent"] as? String, !content.isEmpty {
-                    let rumorID = (userInfo["rumorID"] as? String) ?? (userInfo["event_id"] as? String) ?? UUID().uuidString
-                    let createdAt = (userInfo["rumorTimestamp"] as? Int).map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
+                if let content = handoff.decryptedContent, !content.isEmpty {
+                    let rumorID = handoff.rumorID ?? UUID().uuidString
+                    let createdAt = handoff.rumorTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
                     chatViewModel.ingestPushDecryptedStandardNIP17Message(
                         messageID: rumorID,
                         content: content,

@@ -31,7 +31,34 @@ final class NotificationService: UNNotificationServiceExtension {
     private static let blockedPubkeysKey = "pushExt.blockedPubkeys"
     private static let mutedPubkeysKey = "pushExt.mutedPubkeys"
     private static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
+    private static let pendingHandoffsKey = "pushExt.pendingHandoffs"
     private static let maxDeliveredEventIDs = 64
+    private static let maxPendingHandoffs = 16
+    private static let handoffTTLSeconds = 7 * 24 * 60 * 60
+    private static let maxCiphertextBytes = 64 * 1024
+    private static let maxPlaintextBytes = 16 * 1024
+    private static let maxRumorLookbackSeconds = 86_400
+    private static let maxRumorClockSkewSeconds = 900
+    private static let strippedUntrustedUserInfoKeys: [String] = [
+        "senderNostrPubkey",
+        "rumorID",
+        "rumorTimestamp",
+        "decryptedContent",
+        "peerID",
+        "bitchat_handoff_id",
+        "bitchat_silent_control"
+    ]
+
+    private struct PendingAuthenticatedHandoff: Codable {
+        let id: String
+        let recipientPubkeyHex: String
+        let senderPubkeyHex: String
+        let peerID: String?
+        let rumorID: String?
+        let rumorTimestamp: Int?
+        let decryptedContent: String?
+        let storedAt: Int
+    }
 
     override func didReceive(
         _ request: UNNotificationRequest,
@@ -39,6 +66,17 @@ final class NotificationService: UNNotificationServiceExtension {
     ) {
         self.contentHandler = contentHandler
         let mutable = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
+
+        // Snapshot remote APNs fields before stripping any attacker-supplied
+        // internal handoff keys so even timeout/error paths never forward them.
+        let incomingUserInfo = mutable.userInfo as? [String: Any]
+        let incomingEventID = incomingUserInfo?["event_id"] as? String
+        let incomingGiftWrap = incomingUserInfo?["gw"] as? [String: Any]
+        var sanitizedInfo = mutable.userInfo
+        for key in Self.strippedUntrustedUserInfoKeys {
+            sanitizedInfo.removeValue(forKey: key)
+        }
+        mutable.userInfo = sanitizedInfo
         self.bestAttemptContent = mutable
 
         let appGroupID = (Bundle.main.object(forInfoDictionaryKey: "AppGroupID") as? String)
@@ -46,8 +84,7 @@ final class NotificationService: UNNotificationServiceExtension {
         let sharedDefaults = UserDefaults(suiteName: appGroupID)
         let hidePreviews = sharedDefaults?.bool(forKey: Self.hidePreviewsKey) ?? false
 
-        if let userInfo = mutable.userInfo as? [String: Any],
-           let gw = userInfo["gw"] as? [String: Any],
+        if let gw = incomingGiftWrap,
            let ephemeralPubHex = gw["p"] as? String,
            let ciphertext = gw["c"] as? String {
             if let recipientPrivateKey = Self.loadNostrPrivateKey() {
@@ -66,7 +103,7 @@ final class NotificationService: UNNotificationServiceExtension {
                     let isBlockedSender = blockedPubkeys.contains(senderHex)
                     let isMutedSender = mutedPubkeys.contains(senderHex)
                     Self.log.info("Decrypted push DM on-device (hidePreviews=\(hidePreviews), silentControl=\(decrypted.isSilentControl), blocked=\(isBlockedSender), muted=\(isMutedSender))")
-                    var updatedInfo = mutable.userInfo
+                    var updatedInfo = sanitizedInfo
                     if decrypted.isSilentControl || isBlockedSender || isMutedSender {
                         // Control traffic, blocked senders, and muted conversations must never
                         // surface as audible "New private message" alerts.
@@ -86,21 +123,31 @@ final class NotificationService: UNNotificationServiceExtension {
                     let peerNames = sharedDefaults?.dictionary(forKey: Self.peerNamesKey) as? [String: String] ?? [:]
                     let peerIDs = sharedDefaults?.dictionary(forKey: Self.peerIDsKey) as? [String: String] ?? [:]
 
-                    updatedInfo["senderNostrPubkey"] = senderHex
-                    if let rumorID = decrypted.rumorID, !rumorID.isEmpty {
-                        updatedInfo["rumorID"] = rumorID
-                    }
-                    if let createdAt = decrypted.createdAt {
-                        updatedInfo["rumorTimestamp"] = createdAt
-                    }
-                    if let fullContent = decrypted.fullContent, !fullContent.isEmpty {
-                        updatedInfo["decryptedContent"] = fullContent
-                    }
-                    if let mappedPeerID = peerIDs[senderHex], !mappedPeerID.isEmpty {
-                        updatedInfo["peerID"] = mappedPeerID
+                    let mappedPeerID = peerIDs[senderHex].flatMap { $0.isEmpty ? nil : $0 }
+                    if let mappedPeerID {
                         mutable.threadIdentifier = "private-\(mappedPeerID)"
                     } else {
                         mutable.threadIdentifier = "private-nostr_\(senderHex.prefix(16))"
+                    }
+
+                    // Store verified plaintext & sender metadata inside the app-owned
+                    // App Group container rather than APNs userInfo so the main app
+                    // never trusts untrusted push payload fields.
+                    if let sharedDefaults {
+                        let handoffID = UUID().uuidString
+                        let handoff = PendingAuthenticatedHandoff(
+                            id: handoffID,
+                            recipientPubkeyHex: decrypted.recipientPubkeyHex,
+                            senderPubkeyHex: senderHex,
+                            peerID: mappedPeerID,
+                            rumorID: decrypted.rumorID ?? incomingEventID,
+                            rumorTimestamp: decrypted.createdAt,
+                            decryptedContent: decrypted.fullContent,
+                            storedAt: Int(Date().timeIntervalSince1970)
+                        )
+                        if Self.storeAuthenticatedHandoff(handoff, in: sharedDefaults) {
+                            updatedInfo["bitchat_handoff_id"] = handoffID
+                        }
                     }
                     mutable.userInfo = updatedInfo
 
@@ -121,7 +168,7 @@ final class NotificationService: UNNotificationServiceExtension {
                     // so the main app does not post a duplicate local notification on sync.
                     if let sharedDefaults {
                         var delivered = sharedDefaults.stringArray(forKey: Self.deliveredEventIDsKey) ?? []
-                        if let eventID = userInfo["event_id"] as? String, !eventID.isEmpty, !delivered.contains(eventID) {
+                        if let eventID = incomingEventID, !eventID.isEmpty, !delivered.contains(eventID) {
                             delivered.append(eventID)
                         }
                         if let rumorID = decrypted.rumorID, !rumorID.isEmpty, !delivered.contains(rumorID) {
@@ -157,6 +204,7 @@ final class NotificationService: UNNotificationServiceExtension {
     // MARK: - NIP-17 / NIP-44 v2 Decryption
 
     struct DecryptedPushDM {
+        let recipientPubkeyHex: String
         let senderPubkeyHex: String
         let rumorID: String?
         let embeddedMessageID: String?
@@ -169,11 +217,16 @@ final class NotificationService: UNNotificationServiceExtension {
     static func decryptGiftWrap(
         ephemeralPubkeyHex: String,
         ciphertext: String,
-        recipientPrivateKey: Data
+        recipientPrivateKey: Data,
+        now: Date = Date()
     ) -> DecryptedPushDM? {
-        guard let ephemeralPubData = hexData(ephemeralPubkeyHex), ephemeralPubData.count == 32 else {
+        guard ciphertext.utf8.count <= maxCiphertextBytes,
+              let ephemeralPubData = hexData(ephemeralPubkeyHex), ephemeralPubData.count == 32,
+              let ownKey = try? BitSecp256k1.SchnorrPrivateKey(dataRepresentation: recipientPrivateKey) else {
             return nil
         }
+        let ownPubHex = ownKey.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+        let outerIsLegacy = ciphertext.hasPrefix("v2:")
 
         // Layer 1: Gift Wrap (kind 1059) -> Seal (kind 13)
         guard let sealJSON = decryptLayer(
@@ -181,12 +234,31 @@ final class NotificationService: UNNotificationServiceExtension {
             recipientPrivateKey: recipientPrivateKey,
             senderPubkeyData: ephemeralPubData
         ),
+              sealJSON.utf8.count <= maxCiphertextBytes,
               let sealData = sealJSON.data(using: .utf8),
               let sealDict = try? JSONSerialization.jsonObject(with: sealData) as? [String: Any],
               (sealDict["kind"] as? Int) == 13,
+              let sealTags = sealDict["tags"] as? [[String]],
+              sealTags.isEmpty,
               let sealPubHex = sealDict["pubkey"] as? String,
+              let sealCreatedAt = sealDict["created_at"] as? Int,
               let sealContent = sealDict["content"] as? String,
-              let sealPubData = hexData(sealPubHex), sealPubData.count == 32 else {
+              sealContent.utf8.count <= maxCiphertextBytes,
+              let sealID = sealDict["id"] as? String,
+              let sealSigHex = sealDict["sig"] as? String,
+              let sealPubData = hexData(sealPubHex), sealPubData.count == 32,
+              let sealSigData = hexData(sealSigHex), sealSigData.count == 64,
+              verifyNostrEventSignature(
+                  idHex: sealID,
+                  pubkeyHex: sealPubHex,
+                  pubkeyData: sealPubData,
+                  createdAt: sealCreatedAt,
+                  kind: 13,
+                  tags: sealTags,
+                  content: sealContent,
+                  signatureData: sealSigData
+              ),
+              sealContent.hasPrefix("v2:") == outerIsLegacy else {
             return nil
         }
 
@@ -196,22 +268,41 @@ final class NotificationService: UNNotificationServiceExtension {
             recipientPrivateKey: recipientPrivateKey,
             senderPubkeyData: sealPubData
         ),
+              rumorJSON.utf8.count <= maxCiphertextBytes,
               let rumorData = rumorJSON.data(using: .utf8),
               let rumorDict = try? JSONSerialization.jsonObject(with: rumorData) as? [String: Any],
+              (rumorDict["kind"] as? Int) == 14,
+              (rumorDict["sig"] == nil || rumorDict["sig"] is NSNull),
               let rumorPubHex = rumorDict["pubkey"] as? String,
               rumorPubHex.lowercased() == sealPubHex.lowercased(),
-              let rawContent = rumorDict["content"] as? String else {
+              let rawContent = rumorDict["content"] as? String,
+              let createdAt = rumorDict["created_at"] as? Int else {
             return nil
         }
 
+        let rumorTags = rumorDict["tags"] as? [[String]] ?? []
         let senderHex = rumorPubHex.lowercased()
+        guard validRumorTags(
+            rumorTags,
+            isLegacy: outerIsLegacy,
+            recipientPubkeyHex: ownPubHex,
+            senderPubkeyHex: senderHex
+        ) else {
+            return nil
+        }
+
+        let age = Int(now.timeIntervalSince1970) - createdAt
+        guard age >= -maxRumorClockSkewSeconds,
+              age <= maxRumorLookbackSeconds + maxRumorClockSkewSeconds else {
+            return nil
+        }
+
         let rumorID = rumorDict["id"] as? String
-        let createdAt = rumorDict["created_at"] as? Int
 
         // Multi-device NIP-17 self-copy addressed to our own pubkey is never a new-message alert.
-        if let ownKey = try? BitSecp256k1.SchnorrPrivateKey(dataRepresentation: recipientPrivateKey),
-           ownKey.xonlyPublicKey.map({ String(format: "%02x", $0) }).joined() == senderHex {
+        if ownPubHex == senderHex {
             return DecryptedPushDM(
+                recipientPubkeyHex: ownPubHex,
                 senderPubkeyHex: senderHex,
                 rumorID: rumorID,
                 embeddedMessageID: nil,
@@ -225,6 +316,7 @@ final class NotificationService: UNNotificationServiceExtension {
         if rawContent.hasPrefix("bitchat1:") {
             let classified = classifyEmbeddedBitChat(rawContent)
             return DecryptedPushDM(
+                recipientPubkeyHex: ownPubHex,
                 senderPubkeyHex: senderHex,
                 rumorID: rumorID,
                 embeddedMessageID: classified.embeddedMessageID,
@@ -235,9 +327,13 @@ final class NotificationService: UNNotificationServiceExtension {
             )
         }
 
+        guard rawContent.utf8.count <= maxPlaintextBytes else {
+            return nil
+        }
         let trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed.hasPrefix("verify:") {
             return DecryptedPushDM(
+                recipientPubkeyHex: ownPubHex,
                 senderPubkeyHex: senderHex,
                 rumorID: rumorID,
                 embeddedMessageID: nil,
@@ -250,6 +346,7 @@ final class NotificationService: UNNotificationServiceExtension {
 
         let preview = trimmed.count > 240 ? String(trimmed.prefix(240)) + "…" : trimmed
         return DecryptedPushDM(
+            recipientPubkeyHex: ownPubHex,
             senderPubkeyHex: senderHex,
             rumorID: rumorID,
             embeddedMessageID: nil,
@@ -258,6 +355,84 @@ final class NotificationService: UNNotificationServiceExtension {
             previewText: preview,
             isSilentControl: false
         )
+    }
+
+    private static func verifyNostrEventSignature(
+        idHex: String,
+        pubkeyHex: String,
+        pubkeyData: Data,
+        createdAt: Int,
+        kind: Int,
+        tags: [[String]],
+        content: String,
+        signatureData: Data
+    ) -> Bool {
+        let serialized: [Any] = [0, pubkeyHex, createdAt, kind, tags, content]
+        guard let jsonData = try? JSONSerialization.data(
+            withJSONObject: serialized,
+            options: [.withoutEscapingSlashes]
+        ) else {
+            return false
+        }
+        let digest = Data(CryptoKit.SHA256.hash(data: jsonData))
+        let computedID = digest.map { String(format: "%02x", $0) }.joined()
+        guard computedID == idHex.lowercased() else {
+            return false
+        }
+        return BitSecp256k1.verifySchnorr(
+            signature: signatureData,
+            message: [UInt8](digest),
+            xonlyPublicKey: pubkeyData
+        )
+    }
+
+    private static func validRumorTags(
+        _ tags: [[String]],
+        isLegacy: Bool,
+        recipientPubkeyHex: String,
+        senderPubkeyHex: String
+    ) -> Bool {
+        if tags.isEmpty { return true }
+        if isLegacy {
+            return tags.count == 1
+                && tags[0].count == 2
+                && tags[0][0] == "p"
+                && tags[0][1].lowercased() == recipientPubkeyHex
+        }
+        let pTags = tags.filter { $0.first == "p" }
+        guard !pTags.isEmpty else { return false }
+        let addressesRecipient = pTags.contains { tag in
+            tag.count >= 2 && tag[1].lowercased() == recipientPubkeyHex
+        }
+        let isSelfCopy = senderPubkeyHex == recipientPubkeyHex && pTags.contains { tag in
+            tag.count >= 2 && tag[1].count == 64
+        }
+        return addressesRecipient || isSelfCopy
+    }
+
+    private static func storeAuthenticatedHandoff(
+        _ handoff: PendingAuthenticatedHandoff,
+        in sharedDefaults: UserDefaults
+    ) -> Bool {
+        var handoffs: [PendingAuthenticatedHandoff] = []
+        if let raw = sharedDefaults.data(forKey: pendingHandoffsKey),
+           let decoded = try? JSONDecoder().decode([PendingAuthenticatedHandoff].self, from: raw) {
+            handoffs = decoded
+        }
+        let nowSeconds = handoff.storedAt
+        handoffs.removeAll { entry in
+            let age = nowSeconds - entry.storedAt
+            return age > handoffTTLSeconds || age < -maxRumorClockSkewSeconds
+        }
+        handoffs.append(handoff)
+        if handoffs.count > maxPendingHandoffs {
+            handoffs.removeFirst(handoffs.count - maxPendingHandoffs)
+        }
+        guard let encoded = try? JSONEncoder().encode(handoffs) else {
+            return false
+        }
+        sharedDefaults.set(encoded, forKey: pendingHandoffsKey)
+        return true
     }
 
     /// Classifies an embedded `bitchat1:` binary packet to distinguish user-visible

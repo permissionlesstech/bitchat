@@ -478,8 +478,9 @@ final class NostrInboundPipeline {
                         return
                     }
                     peerPubkey = targetPeer
-                    if NostrPeerInteropStore.shared.mode(forPubkeyHex: peerPubkey) == nil {
-                        NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerPubkey)
+                    if let hintedMode = decrypted.selfCopyPeerWireMode,
+                       NostrPeerInteropStore.shared.mode(forPubkeyHex: peerPubkey) == nil {
+                        NostrPeerInteropStore.shared.recordMode(hintedMode, forPubkeyHex: peerPubkey)
                     }
                 } else {
                     peerPubkey = senderPubkey.lowercased()

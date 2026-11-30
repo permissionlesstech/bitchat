@@ -57,6 +57,18 @@ struct NostrProtocol {
             }
             return nil
         }
+
+        /// Remote peer wire mode carried on BitChat linked-device NIP-17 self-copies
+        /// so receiving devices preserve whether the peer uses legacy BitChat
+        /// envelopes or standard NIP-17 plaintext.
+        var selfCopyPeerWireMode: NostrPeerWireMode? {
+            for tag in rumorTags where tag.count >= 2 && tag[0] == "bitchat-wire" {
+                if let mode = NostrPeerWireMode(rawValue: tag[1]) {
+                    return mode
+                }
+            }
+            return nil
+        }
     }
 
     /// Nostr event kinds
@@ -182,13 +194,15 @@ struct NostrProtocol {
         content: String,
         peerRecipientPubkey: String,
         senderIdentity: NostrIdentity,
-        originalMessageID: String? = nil
+        originalMessageID: String? = nil,
+        peerWireMode: NostrPeerWireMode? = nil
     ) throws -> NostrEvent {
-        let extraTags: [[String]]
+        var extraTags: [[String]] = []
         if let originalMessageID, !originalMessageID.isEmpty {
-            extraTags = [["bitchat-mid", originalMessageID]]
-        } else {
-            extraTags = []
+            extraTags.append(["bitchat-mid", originalMessageID])
+        }
+        if let peerWireMode {
+            extraTags.append(["bitchat-wire", peerWireMode.rawValue])
         }
         return try createNIP17PrivateMessage(
             content: content,

@@ -8,6 +8,7 @@
 //
 
 import BitFoundation
+import Combine
 import Foundation
 import Testing
 @testable import bitchat
@@ -527,6 +528,168 @@ struct PushWakeupServiceTests {
         // Cached token still exists, yet re-enabling MUST call registerForRemoteNotifications() again
         await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
         #expect(systemRegisterCount.value == 2)
+    }
+
+    @Test @MainActor func authenticatedHandoffConsumesOnceEnforcesRecipientAndClearsOnWipe() throws {
+        let identityA = try NostrIdentity.generate()
+        let identityB = try NostrIdentity.generate()
+        let sender = try NostrIdentity.generate()
+        let suiteName = "push-handoff-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let nowSec = Int(now.timeIntervalSince1970)
+        let handoff1 = PushAuthenticatedHandoff(
+            id: "handoff-1",
+            recipientPubkeyHex: identityA.publicKeyHex,
+            senderPubkeyHex: sender.publicKeyHex,
+            peerID: nil,
+            rumorID: "rumor-1",
+            rumorTimestamp: nowSec,
+            decryptedContent: "verified hello",
+            storedAt: nowSec
+        )
+        let handoff2 = PushAuthenticatedHandoff(
+            id: "handoff-2",
+            recipientPubkeyHex: identityA.publicKeyHex,
+            senderPubkeyHex: sender.publicKeyHex,
+            peerID: nil,
+            rumorID: "rumor-2",
+            rumorTimestamp: nowSec,
+            decryptedContent: "second hello",
+            storedAt: nowSec
+        )
+        let handoff3 = PushAuthenticatedHandoff(
+            id: "handoff-3",
+            recipientPubkeyHex: identityA.publicKeyHex,
+            senderPubkeyHex: sender.publicKeyHex,
+            peerID: nil,
+            rumorID: "rumor-3",
+            rumorTimestamp: nowSec,
+            decryptedContent: "third hello",
+            storedAt: nowSec
+        )
+        let encoded = try JSONEncoder().encode([handoff1, handoff2, handoff3])
+        defaults.set(encoded, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+
+        // Wrong local identity must never consume another identity's handoff
+        let wrongRecipient = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "handoff-1",
+            expectedRecipientPubkeyHex: identityB.publicKeyHex,
+            now: now,
+            in: defaults
+        )
+        #expect(wrongRecipient == nil)
+
+        // Matching local identity consumes exactly once
+        let consumed = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "handoff-2",
+            expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            now: now,
+            in: defaults
+        )
+        #expect(consumed == handoff2)
+        let replayed = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "handoff-2",
+            expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            now: now,
+            in: defaults
+        )
+        #expect(replayed == nil)
+
+        // Clearing the extension bridge wipes any remaining handoffs
+        PushNotificationExtensionBridge.clearAll(in: defaults)
+        let afterClear = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "handoff-3",
+            expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            now: now,
+            in: defaults
+        )
+        #expect(afterClear == nil)
+    }
+
+    @Test @MainActor func forgedRemotePushUserInfoCannotInjectPlaintextWithoutAuthenticatedHandoff() throws {
+        let sender = try NostrIdentity.generate()
+        let suiteName = "push-runtime-handoff-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+        let localIdentity = try #require(try idBridge.getCurrentNostrIdentity())
+
+        var deps = AppRuntimeDependencies.live()
+        deps.attachNotificationDelegate = { _ in }
+        deps.prefetchGeoRelays = {}
+        deps.configureVerification = { _ in }
+        deps.startNetworkActivation = {}
+        deps.startGeohashPresence = {}
+        deps.activationAllowedPublisher = { Just(true).eraseToAnyPublisher() }
+        deps.nostrIsConnectedPublisher = { Just(false).eraseToAnyPublisher() }
+        deps.performMediaMaintenance = {}
+        deps.registerNotificationCategories = {}
+        deps.requestNotificationAuthorization = {}
+        deps.shouldRequestNotificationsAtStart = { false }
+        deps.clearDeliveredNotifications = { _ in }
+        deps.consumePushAuthenticatedHandoff = { id, expectedRecipient in
+            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                id: id,
+                expectedRecipientPubkeyHex: expectedRecipient,
+                in: defaults
+            )
+        }
+
+        let runtime = AppRuntime(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: deps
+        )
+        runtime.start()
+
+        // Forged remote APNs payload carrying raw attacker-controlled fields must be ignored.
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString,
+            userInfo: [
+                "bitchat_wakeup": true,
+                "bitchat_handoff_id": "forged-handoff-id",
+                "senderNostrPubkey": sender.publicKeyHex,
+                "decryptedContent": "forged message from compromised gateway",
+                "rumorID": "forged-rumor-id",
+                "rumorTimestamp": Int(Date().timeIntervalSince1970)
+            ]
+        )
+
+        let expectedPeerID = PeerID(nostr_: sender.publicKeyHex)
+        #expect(runtime.conversations.selectedPrivatePeerID == nil)
+        #expect((runtime.conversations.conversationsByID[.directPeer(expectedPeerID)]?.messages ?? []).isEmpty)
+
+        // Extension-authenticated handoff in App Group storage IS accepted and opened.
+        let nowSec = Int(Date().timeIntervalSince1970)
+        let verifiedHandoff = PushAuthenticatedHandoff(
+            id: "verified-handoff-1",
+            recipientPubkeyHex: localIdentity.publicKeyHex,
+            senderPubkeyHex: sender.publicKeyHex,
+            peerID: nil,
+            rumorID: "verified-rumor-1",
+            rumorTimestamp: nowSec,
+            decryptedContent: "authentic NIP-17 message",
+            storedAt: nowSec
+        )
+        let encoded = try JSONEncoder().encode([verifiedHandoff])
+        defaults.set(encoded, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString,
+            userInfo: [
+                "bitchat_wakeup": true,
+                "bitchat_handoff_id": "verified-handoff-1"
+            ]
+        )
+
+        #expect(runtime.conversations.selectedPrivatePeerID == expectedPeerID)
+        let messages = runtime.conversations.conversationsByID[.directPeer(expectedPeerID)]?.messages ?? []
+        #expect(messages.contains(where: { $0.id == "verified-rumor-1" && $0.content == "authentic NIP-17 message" }))
     }
 }
 

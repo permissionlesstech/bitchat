@@ -98,6 +98,17 @@ enum PushWakeupSettings {
     }
 }
 
+struct PushAuthenticatedHandoff: Codable, Equatable, Sendable {
+    let id: String
+    let recipientPubkeyHex: String
+    let senderPubkeyHex: String
+    let peerID: String?
+    let rumorID: String?
+    let rumorTimestamp: Int?
+    let decryptedContent: String?
+    let storedAt: Int
+}
+
 /// Bridges minimal decryption material and display preferences between the main app
 /// and `bitchatNotificationServiceExtension` via the shared App Group and shared
 /// Keychain access group (`$(AppIdentifierPrefix)chat.bitchat.push`).
@@ -118,6 +129,8 @@ enum PushNotificationExtensionBridge {
     static let blockedPubkeysKey = "pushExt.blockedPubkeys"
     static let mutedPubkeysKey = "pushExt.mutedPubkeys"
     static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
+    static let pendingHandoffsKey = "pushExt.pendingHandoffs"
+    private static let handoffTTLSeconds = 7 * 24 * 60 * 60
 
     private static var sharedDefaults: UserDefaults? {
         #if DEBUG
@@ -168,18 +181,65 @@ enum PushNotificationExtensionBridge {
         sharedDefaults?.set(hide, forKey: hidePreviewsKey)
     }
 
-    static func clearAll() {
-        #if DEBUG
-        if TestEnvironment.isRunningTests { return }
-        #endif
-        deletePrivateKeyFromSharedKeychain()
-        guard let defaults = sharedDefaults else { return }
-        defaults.removeObject(forKey: hidePreviewsKey)
-        defaults.removeObject(forKey: peerNamesKey)
-        defaults.removeObject(forKey: peerIDsKey)
-        defaults.removeObject(forKey: blockedPubkeysKey)
-        defaults.removeObject(forKey: mutedPubkeysKey)
-        defaults.removeObject(forKey: deliveredEventIDsKey)
+    static func clearAll(in defaults: UserDefaults? = nil) {
+        if defaults == nil {
+            #if DEBUG
+            if TestEnvironment.isRunningTests { return }
+            #endif
+            deletePrivateKeyFromSharedKeychain()
+        }
+        guard let store = defaults ?? sharedDefaults else { return }
+        store.removeObject(forKey: hidePreviewsKey)
+        store.removeObject(forKey: peerNamesKey)
+        store.removeObject(forKey: peerIDsKey)
+        store.removeObject(forKey: blockedPubkeysKey)
+        store.removeObject(forKey: mutedPubkeysKey)
+        store.removeObject(forKey: deliveredEventIDsKey)
+        store.removeObject(forKey: pendingHandoffsKey)
+    }
+
+    /// Consumes a one-time authenticated push handoff stored by
+    /// `bitchatNotificationServiceExtension` inside the app-owned App Group
+    /// container after verifying the kind-13 Seal's Schnorr signature.
+    static func consumeAuthenticatedHandoff(
+        id: String,
+        expectedRecipientPubkeyHex: String,
+        now: Date = Date(),
+        in defaults: UserDefaults? = nil
+    ) -> PushAuthenticatedHandoff? {
+        let normalizedRecipient = expectedRecipientPubkeyHex.lowercased()
+        guard !id.isEmpty,
+              normalizedRecipient.count == 64,
+              let store = defaults ?? sharedDefaults,
+              let raw = store.data(forKey: pendingHandoffsKey),
+              var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: raw) else {
+            return nil
+        }
+
+        let nowSeconds = Int(now.timeIntervalSince1970)
+        let originalCount = handoffs.count
+        handoffs.removeAll { entry in
+            let age = nowSeconds - entry.storedAt
+            return age > handoffTTLSeconds || age < -900
+        }
+
+        var matched: PushAuthenticatedHandoff?
+        if let idx = handoffs.firstIndex(where: { $0.id == id }) {
+            let candidate = handoffs.remove(at: idx)
+            if candidate.recipientPubkeyHex.lowercased() == normalizedRecipient,
+               candidate.senderPubkeyHex.count == 64 {
+                matched = candidate
+            }
+        }
+
+        if matched != nil || handoffs.count != originalCount {
+            if handoffs.isEmpty {
+                store.removeObject(forKey: pendingHandoffsKey)
+            } else if let encoded = try? JSONEncoder().encode(handoffs) {
+                store.set(encoded, forKey: pendingHandoffsKey)
+            }
+        }
+        return matched
     }
 
     /// Returns `true` (and consumes the marker) if `bitchatNotificationServiceExtension`

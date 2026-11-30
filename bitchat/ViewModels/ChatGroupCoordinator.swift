@@ -535,9 +535,8 @@ final class ChatGroupCoordinator {
         } else {
             initialStatus = .failed(
                 reason: String(
-                    localized: "content.delivery.reason.unreachable",
-                    defaultValue: "no crew member reachable",
-                    comment: "Failure reason when a Crew check-in has no connected BLE member or Nostr route"
+                    localized: "content.delivery.reason.not_delivered",
+                    comment: "Failure reason shown when the router gave up delivering a message"
                 )
             )
         }
