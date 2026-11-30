@@ -648,17 +648,20 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
 
     private func persist(_ snapshot: LedgerSnapshot, to ledgerURL: URL) -> Bool {
         do {
+            let parentDir = ledgerURL.deletingLastPathComponent()
             try fileManager.createDirectory(
-                at: ledgerURL.deletingLastPathComponent(),
+                at: parentDir,
                 withIntermediateDirectories: true,
                 attributes: nil
             )
+            AppSupportFileStore.excludeFromBackup(parentDir)
             let data = try JSONEncoder().encode(snapshot)
             var options: Data.WritingOptions = [.atomic]
             #if os(iOS)
             options.insert(.completeFileProtectionUntilFirstUserAuthentication)
             #endif
             try dataWriter(data, ledgerURL, options)
+            AppSupportFileStore.excludeFromBackup(ledgerURL)
             return true
         } catch {
             SecureLogger.error("❌ Failed to persist private-media receipt ledger: \(error)", category: .media)

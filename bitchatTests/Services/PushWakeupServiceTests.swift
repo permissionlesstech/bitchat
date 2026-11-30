@@ -570,13 +570,22 @@ struct PushWakeupServiceTests {
             decryptedContent: "third hello",
             storedAt: nowSec
         )
-        let encoded = try JSONEncoder().encode([handoff1, handoff2, handoff3])
-        defaults.set(encoded, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+        let sealed = try #require(
+            PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+                [handoff1, handoff2, handoff3],
+                nostrPrivateKey: identityA.privateKey
+            )
+        )
+        // Stored bytes must be ChaCha20-Poly1305 ciphertext, never plaintext JSON.
+        #expect(sealed.range(of: Data("verified hello".utf8)) == nil)
+        #expect(sealed.range(of: Data(sender.publicKeyHex.utf8)) == nil)
+        defaults.set(sealed, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
 
-        // Wrong local identity must never consume another identity's handoff
+        // Wrong local identity (wrong pubkey / private key) must never consume another identity's handoff
         let wrongRecipient = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
             id: "handoff-1",
             expectedRecipientPubkeyHex: identityB.publicKeyHex,
+            nostrPrivateKey: identityB.privateKey,
             now: now,
             in: defaults
         )
@@ -586,6 +595,7 @@ struct PushWakeupServiceTests {
         let consumed = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
             id: "handoff-2",
             expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            nostrPrivateKey: identityA.privateKey,
             now: now,
             in: defaults
         )
@@ -593,20 +603,92 @@ struct PushWakeupServiceTests {
         let replayed = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
             id: "handoff-2",
             expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            nostrPrivateKey: identityA.privateKey,
             now: now,
             in: defaults
         )
         #expect(replayed == nil)
+
+        // Disabling persisted history clears any pending handoffs immediately
+        PushNotificationExtensionBridge.syncPersistPrivateHistory(false, in: defaults)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
+        let afterDisableHistory = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "handoff-3",
+            expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            nostrPrivateKey: identityA.privateKey,
+            now: now,
+            in: defaults
+        )
+        #expect(afterDisableHistory == nil)
+
+        // Raw unencrypted JSON stored directly in App Group defaults must be rejected
+        let rawPlaintextJSON = try JSONEncoder().encode([handoff3])
+        defaults.set(rawPlaintextJSON, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+        let rejectedPlaintext = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "handoff-3",
+            expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            nostrPrivateKey: identityA.privateKey,
+            now: now,
+            in: defaults
+        )
+        #expect(rejectedPlaintext == nil)
 
         // Clearing the extension bridge wipes any remaining handoffs
         PushNotificationExtensionBridge.clearAll(in: defaults)
         let afterClear = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
             id: "handoff-3",
             expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            nostrPrivateKey: identityA.privateKey,
             now: now,
             in: defaults
         )
         #expect(afterClear == nil)
+    }
+
+    @Test @MainActor func panicWipeWithTorEnabledFailsClosedWhenTorIsNotReady() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-panic-tor-failclosed-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let panicTorChecked = AsyncGate()
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { true },
+                awaitTorReady: { true },
+                awaitTorReadyForPanic: {
+                    await panicTorChecked.open()
+                    return false
+                },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        let plan = try #require(service.preparePanicRevocation())
+        #expect(plan.torEnabled)
+
+        service.resetForPanic(revocation: plan)
+        await panicTorChecked.wait()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // Must never fall back to clearnet when Tor is unavailable during panic wipe
+        #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
     }
 
     @Test @MainActor func forgedRemotePushUserInfoCannotInjectPlaintextWithoutAuthenticatedHandoff() throws {
@@ -632,10 +714,11 @@ struct PushWakeupServiceTests {
         deps.requestNotificationAuthorization = {}
         deps.shouldRequestNotificationsAtStart = { false }
         deps.clearDeliveredNotifications = { _ in }
-        deps.consumePushAuthenticatedHandoff = { id, expectedRecipient in
+        deps.consumePushAuthenticatedHandoff = { id, expectedRecipient, nostrPrivateKey in
             PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
                 id: id,
                 expectedRecipientPubkeyHex: expectedRecipient,
+                nostrPrivateKey: nostrPrivateKey,
                 in: defaults
             )
         }
@@ -676,8 +759,13 @@ struct PushWakeupServiceTests {
             decryptedContent: "authentic NIP-17 message",
             storedAt: nowSec
         )
-        let encoded = try JSONEncoder().encode([verifiedHandoff])
-        defaults.set(encoded, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+        let sealed = try #require(
+            PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+                [verifiedHandoff],
+                nostrPrivateKey: localIdentity.privateKey
+            )
+        )
+        defaults.set(sealed, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
 
         runtime.handleNotificationResponse(
             identifier: UUID().uuidString,

@@ -433,7 +433,7 @@ final class ChatGroupCoordinator {
     /// Broadcasts a silent, sender-signed, end-to-end encrypted Crew Radar location pin
     /// over BLE mesh + Nostr to all members of `groupPeerID`.
     func sendCrewLocationBeacon(_ beacon: CrewLocationBeacon, to groupPeerID: PeerID) {
-        guard PrivacyModeSettings.mode != .stealth,
+        guard !context.isStealthMode,
               let group = context.groupStore.group(for: groupPeerID),
               let key = context.groupStore.key(forGroupID: group.groupID) else {
             return
@@ -462,8 +462,6 @@ final class ChatGroupCoordinator {
         }
 
         let myFingerprint = context.myNoiseFingerprint()
-        let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
-        let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
 
         CrewRadarStore.shared.recordTelemetry(
             groupID: group.groupID,
@@ -474,13 +472,9 @@ final class ChatGroupCoordinator {
             timestamp: timestamp
         )
         context.broadcastGroupMessagePayload(sealed)
-        enqueueNostrFanout(
-            sealed: sealed,
-            messageID: messageID,
-            group: group,
-            hadMeshDelivery: anyMeshConnected,
-            timestamp: timestamp
-        )
+        // Privacy invariant: exact GPS coordinates are RAM-only and must never
+        // be persisted in `GroupOutboxStore` on disk or retried hours past TTL.
+        sendDirectNostrFanout(sealed: sealed, group: group)
     }
 
     /// Broadcasts a structured Crew Check-In (e.g. Safe / Moving / Meetup / SOS)
@@ -500,7 +494,7 @@ final class ChatGroupCoordinator {
         let signingKey = context.mySigningPublicKey()
         guard signingKey.count == 32 else { return }
 
-        let safeLocation = PrivacyModeSettings.mode == .stealth ? nil : location
+        let safeLocation = context.isStealthMode ? nil : location
         let checkIn = CrewCheckInPayload(status: status, batteryPercent: safeLocation?.batteryPercent)
         var text = status.fallbackText
         if let battery = checkIn.batteryPercent {
@@ -528,12 +522,14 @@ final class ChatGroupCoordinator {
         let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
         let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
         let anyNostrRoute = otherMembers.contains { resolvedNostrPubkeyHex(for: $0) != nil }
-        let hasDurableOutbox = context.groupOutboxStore != nil
+        let hasDurableOutbox = safeLocation == nil && context.groupOutboxStore != nil
         let initialStatus: DeliveryStatus
         if otherMembers.isEmpty || anyMeshConnected {
             initialStatus = .sent
-        } else if hasDurableOutbox || anyNostrRoute {
+        } else if hasDurableOutbox {
             initialStatus = .sending
+        } else if anyNostrRoute {
+            initialStatus = safeLocation == nil ? .sending : .sent
         } else {
             initialStatus = .failed(
                 reason: String(
@@ -565,13 +561,31 @@ final class ChatGroupCoordinator {
         )
         _ = context.appendPrivateMessage(localMessage, to: groupPeerID)
         context.broadcastGroupMessagePayload(sealed)
-        enqueueNostrFanout(
-            sealed: sealed,
-            messageID: messageID,
-            group: group,
-            hadMeshDelivery: anyMeshConnected,
-            timestamp: timestamp
-        )
+        if safeLocation != nil {
+            // Privacy invariant: check-ins carrying exact GPS coordinates are
+            // sent immediately in RAM only and never written to disk outbox.
+            sendDirectNostrFanout(sealed: sealed, group: group)
+        } else {
+            enqueueNostrFanout(
+                sealed: sealed,
+                messageID: messageID,
+                group: group,
+                hadMeshDelivery: anyMeshConnected,
+                timestamp: timestamp
+            )
+        }
+    }
+
+    private func sendDirectNostrFanout(sealed: Data, group: BitchatGroup) {
+        let myFP = context.myNoiseFingerprint()
+        let otherMembers = group.members.filter { $0.fingerprint != myFP }
+        for member in otherMembers {
+            if let nostrPeerID = context.nostrReachablePeerID(forFingerprint: member.fingerprint) {
+                context.sendGroupMessageViaNostr(sealed, to: nostrPeerID)
+            } else if let pubkeyHex = resolvedNostrPubkeyHex(for: member) {
+                context.sendGroupMessageViaNostr(sealed, toPubkeyHex: pubkeyHex)
+            }
+        }
     }
 
     private func enqueueNostrFanout(

@@ -69,7 +69,12 @@ private final class MockChatGroupContext: ChatGroupContext {
 
     func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) {}
     func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID) {}
-    func broadcastGroupMessagePayload(_ payload: Data) {}
+    var isStealthMode: Bool = false
+    var broadcastedGroupPayloads: [Data] = []
+
+    func broadcastGroupMessagePayload(_ payload: Data) {
+        broadcastedGroupPayloads.append(payload)
+    }
     func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
         sentNostrInvitesByPubkey.append((payload, pubkeyHex))
     }
@@ -743,6 +748,51 @@ struct ChatGroupCoordinatorContextTests {
             }
             return false
         })
+    }
+
+    @Test
+    func crewLocationBeaconsAndLocationCheckInsNeverPersistToGroupOutbox() throws {
+        let me = TestIdentity(seed: 0x31, nickname: "me")
+        let member = TestIdentity(seed: 0x32, nickname: "teammate")
+        let context = MockChatGroupContext(identity: me)
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        context.groupOutboxStore = outbox
+        context.dmRelayConnected = false
+
+        let peerPubkey = String(repeating: "cd", count: 32)
+        let peerMember = GroupMember(
+            fingerprint: member.fingerprint,
+            signingKey: member.member.signingKey,
+            nickname: member.nickname,
+            nostrPubkeyHex: peerPubkey
+        )
+        let crewGroup = BitchatGroup(
+            groupID: groupID,
+            name: "trail-crew",
+            epoch: 1,
+            members: [me.member, peerMember],
+            creatorFingerprint: me.fingerprint,
+            crewModeEnabled: true
+        )
+        #expect(context.groupStore.upsert(crewGroup, key: groupKey))
+
+        let coordinator = ChatGroupCoordinator(context: context)
+        let beacon = CrewLocationBeacon(
+            latitude: 37.7749,
+            longitude: -122.4194,
+            accuracyMeters: 10,
+            headingDegrees: 90,
+            batteryPercent: 85,
+            ttlSeconds: 1800
+        )
+
+        coordinator.sendCrewLocationBeacon(beacon, to: crewGroup.peerID)
+        #expect(outbox.entries.isEmpty)
+        #expect(context.broadcastedGroupPayloads.count == 1)
+
+        coordinator.sendCrewCheckIn(.safe, location: beacon, to: crewGroup.peerID)
+        #expect(outbox.entries.isEmpty)
+        #expect(context.broadcastedGroupPayloads.count == 2)
     }
 
     @Test

@@ -85,6 +85,27 @@ struct AppSupportFileStore {
         }
     }
 
+    /// Marks a file or directory as excluded from iCloud and local device backups.
+    static func excludeFromBackup(_ url: URL) {
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? target.setResourceValues(values)
+    }
+
+    /// Marks the app's Application Support root directory as excluded from
+    /// iCloud and local device backups so media, group state, Tor state, and
+    /// sealed stores never leave the device in a cloud backup.
+    static func excludeApplicationSupportRootFromBackup() {
+        guard let base = try? FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        ) else { return }
+        excludeFromBackup(base)
+    }
+
     func writeRaw(
         _ data: Data,
         write: (Data, URL, Data.WritingOptions) throws -> Void = { try $0.write(to: $1, options: $2) }
@@ -97,10 +118,12 @@ struct AppSupportFileStore {
                 at: directory,
                 withIntermediateDirectories: true
             )
+            Self.excludeFromBackup(directory)
             Self.createdDirectories.withLock { _ = $0.insert(directory) }
         }
         do {
             try write(data, fileURL, protection.writingOptions)
+            Self.excludeFromBackup(fileURL)
         } catch {
             // Only retry when directory creation was skipped via cache and the directory
             // was actually removed externally; rethrow genuine write failures immediately.
@@ -112,8 +135,10 @@ struct AppSupportFileStore {
                 at: directory,
                 withIntermediateDirectories: true
             )
+            Self.excludeFromBackup(directory)
             Self.createdDirectories.withLock { _ = $0.insert(directory) }
             try write(data, fileURL, protection.writingOptions)
+            Self.excludeFromBackup(fileURL)
         }
     }
 
