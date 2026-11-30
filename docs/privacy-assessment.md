@@ -18,7 +18,7 @@ The user-facing contract is `PRIVACY_POLICY.md`. This document records implement
 - Private payloads are end-to-end encrypted, but public mesh, board, bridge, and geohash content is intentionally visible to its participants.
 - Local storage is bounded where practical and included in panic wipe, but it is not wholly ephemeral. The app persists the stores listed below.
 - The app and share extension each bundle a privacy manifest declaring their actual required-reason API use.
-- A locked device discloses less than an unlocked one, but not nothing. Notification previews are hidden by default and the app-switcher snapshot is covered; see "Locked and Seized Devices".
+- A locked device discloses less than an unlocked one, but not nothing. Notification previews are hidden by default, and the app-switcher snapshot is covered in Stealth Mode, when chat history is RAM-only, or when enabled in Privacy settings; see "Locked and Seized Devices".
 
 ## BLE Discovery and Metadata
 
@@ -98,7 +98,7 @@ Residual risk: Nostr relay retention and logging are outside project control. Pu
 The realistic compromise for many of the people this app is built for is not interception but a phone taken and, often, unlocked under coercion.
 
 - Notification content is rendered by the system on the lock screen, so it is readable without unlocking. Message previews are therefore hidden by default: alerts state that a direct message, mention, or location-channel activity arrived, and withhold the message body, the sender's nickname, and the geohash until the app is opened. `userInfo` still carries the routing peer ID and deep link, neither of which the system displays. The preference is `notifications.hideMessagePreviews`; turning it off restores full previews. Panic wipe removes bitchat's notifications from Notification Center and fences in-flight posts. That is removal, not erasure: the system can keep its own record of notifications it has shown, out of the app's reach, so with previews on their text can outlive the wipe.
-- The window is covered on `willResignActive`, so the snapshot iOS stores for the app switcher shows a placeholder rather than an open conversation. The cover is opaque rather than blurred, and is added synchronously because the capture follows shortly after that notification. Panic wipe separately deletes snapshots already on disk.
+- App-switcher snapshot cover (`PrivacyScreen`): always on in Stealth Mode and whenever private history is RAM-only (`persistPrivateHistory == false`), and opt-in in Everyday Mode (`bitchat.hideAppSwitcherScreen`, off by default for faster app switching). When active, an opaque placeholder covers each window synchronously on `didEnterBackground` (with synchronous layout before UIKit's snapshot pass) and is removed on `willEnterForeground` so temporary system overlays (Control Center, alerts) do not flash the cover and returning to bitchat does not stall. Enabling the cover, switching to Stealth Mode, disabling history persistence, and panic wipe all delete cached snapshots under both `Library/SplashBoard/Snapshots` and `Library/Caches/Snapshots`.
 - Clearing a mesh timeline erases the on-disk gossip archive behind it, so cleared public history is deleted rather than hidden. The echo watermark still suppresses pre-clear messages this device hears again from peers.
 - Managed media is bounded by age as well as size, so a received photo does not outlive its conversation indefinitely.
 

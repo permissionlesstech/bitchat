@@ -13286,6 +13286,376 @@
         }
       }
     },
+    "app_info.settings.hide_app_switcher.subtitle": {
+      "comment": "Subtitle explaining what hiding the screen in the iOS app switcher does",
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "يغطي الشاشة عند مغادرة bitchat حتى لا يحفظ iOS لقطة لمحادثتك المفتوحة. معطّل افتراضيًا في وضع Everyday لتبديل أسرع بين التطبيقات؛ ومفعّل دائمًا في وضع Stealth أو عند إيقاف سجل الدردشة."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat থেকে বের হলে স্ক্রিন ঢেকে দেয় যাতে iOS আপনার খোলা চ্যাটের স্ন্যাপশট সংরক্ষণ না করে। দ্রুত অ্যাপ স্যুইচিংয়ের জন্য Everyday মোডে ডিফল্টভাবে বন্ধ; Stealth মোডে বা চ্যাট ইতিহাস বন্ধ থাকলে সর্বদা চালু।"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verdeckt den Bildschirm beim Verlassen von bitchat, damit iOS keinen Schnappschuss deines offenen Chats speichert. Im Everyday-Modus standardmäßig aus für schnelleres Wechseln; im Stealth-Modus oder bei deaktiviertem Chatverlauf immer an."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Covers the screen when you leave bitchat so iOS doesn't save a snapshot of your open chat. Off by default in Everyday Mode for faster app switching; always on in Stealth Mode or when chat history is off."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cubre la pantalla al salir de bitchat para que iOS no guarde una captura de tu chat abierto. Desactivado por defecto en modo Everyday para cambiar de app más rápido; siempre activado en modo Stealth o cuando el historial de chat está desactivado."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هنگام خروج از bitchat صفحه را می‌پوشاند تا iOS تصویری از گفتگوی باز شما ذخیره نکند. در حالت Everyday به‌طور پیش‌فرض برای جابه‌جایی سریع‌تر خاموش است؛ در حالت Stealth یا وقتی تاریخچه گفتگو خاموش باشد همیشه روشن است."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tinatakpan ang screen kapag umalis ka sa bitchat upang hindi mag-save ang iOS ng snapshot ng bukas mong chat. Naka-off nang default sa Everyday Mode para sa mas mabilis na paglipat ng app; palaging naka-on sa Stealth Mode o kapag naka-off ang history ng chat."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Masque l’écran lorsque vous quittez bitchat afin qu’iOS n’enregistre pas d’aperçu de votre conversation ouverte. Désactivé par défaut en mode Everyday pour un changement d’app plus rapide ; toujours activé en mode Stealth ou lorsque l’historique est désactivé."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "מכסה את המסך כשעוזבים את bitchat כדי ש-iOS לא ישמור צילום של הצ'אט הפתוח. כבוי כברירת מחדל במצב Everyday למעבר מהיר יותר בין אפליקציות; פעיל תמיד במצב Stealth או כששמירת היסטוריית הצ'אט כבויה."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat छोड़ने पर स्क्रीन को ढक देता है ताकि iOS आपकी खुली चैट का स्नैपशॉट न सहेजे। तेज़ ऐप स्विचिंग के लिए Everyday मोड में डिफ़ॉल्ट रूप से बंद; Stealth मोड में या चैट इतिहास बंद होने पर हमेशा चालू।"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Menutupi layar saat Anda meninggalkan bitchat agar iOS tidak menyimpan tangkapan obrolan yang terbuka. Mati secara default di Mode Everyday agar perpindahan aplikasi lebih cepat; selalu aktif di Mode Stealth atau saat riwayat obrolan mati."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copre la schermata quando esci da bitchat così iOS non salva un'istantanea della chat aperta. Disattivo di default in modalità Everyday per cambiare app più velocemente; sempre attivo in modalità Stealth o quando la cronologia chat è disattiva."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat を離れる際に画面を覆い、開いているチャットのスナップショットが iOS に保存されないようにします。素早くアプリを切り替えるため Everyday モードではデフォルトでオフ、Stealth モードまたはチャット履歴オフ時は常にオンになります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat을 나갈 때 화면을 가려 iOS가 열린 채팅의 스냅샷을 저장하지 않도록 합니다. 빠른 앱 전환을 위해 Everyday 모드에서는 기본값으로 꺼져 있으며, Stealth 모드이거나 채팅 기록이 꺼져 있으면 항상 켜집니다."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Menutup skrin apabila anda meninggalkan bitchat supaya iOS tidak menyimpan gambar skrin sembang yang terbuka. Dimatikan secara lalai dalam Mod Everyday untuk penukaran apl yang lebih pantas; sentiasa dihidupkan dalam Mod Stealth atau apabila sejarah sembang dimatikan."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat छोड्दा स्क्रिन ढाक्छ ताकि iOS ले तपाईंको खुला च्याटको स्न्यापसट सुरक्षित नगरोस्। छिटो एप स्विच गर्न Everyday मोडमा पूर्वनिर्धारित रूपमा बन्द; Stealth मोडमा वा च्याट इतिहास बन्द हुँदा सधैं चालु।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bedekt het scherm wanneer je bitchat verlaat zodat iOS geen momentopname van je open chat opslaat. Standaard uit in Everyday-modus voor sneller schakelen; altijd aan in Stealth-modus of wanneer chatgeschiedenis uitstaat."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zakrywa ekran po opuszczeniu bitchat, aby system iOS nie zapisywał zrzutu otwartego czatu. Domyślnie wyłączone w trybie Everyday dla szybszego przełączania aplikacji; zawsze włączone w trybie Stealth lub gdy historia czatu jest wyłączona."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cobre o ecrã ao sair do bitchat para que o iOS não guarde uma captura da conversa aberta. Desativado por predefinição no modo Everyday para alternar mais depressa; sempre ativo no modo Stealth ou com o histórico de conversas desativado."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cobre a tela ao sair do bitchat para que o iOS não salve uma captura da conversa aberta. Desativado por padrão no modo Everyday para alternar entre apps mais rápido; sempre ativado no modo Stealth ou quando o histórico de conversas está desativado."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Закрывает экран при выходе из bitchat, чтобы iOS не сохраняла снимок открытого чата. По умолчанию выключено в режиме Everyday для более быстрого переключения; всегда включено в режиме Stealth или при отключённой истории чатов."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Täcker skärmen när du lämnar bitchat så att iOS inte sparar en ögonblicksbild av din öppna chatt. Av som standard i Everyday-läge för snabbare appväxling; alltid på i Stealth-läge eller när chatthistoriken är av."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat-இலிருந்து வெளியேறும்போது திரையை மூடி, திறந்திருக்கும் உரையாடலின் படத்தை iOS சேமிக்காமல் தடுக்கும். வேகமாக ஆப் மாற்ற Everyday பயன்முறையில் இயல்பாக அணைக்கப்பட்டிருக்கும்; Stealth பயன்முறையில் அல்லது அரட்டை வரலாறு அணைக்கப்பட்டுள்ளபோது எப்போதும் இயக்கத்தில் இருக்கும்."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ปิดหน้าจอเมื่อคุณออกจาก bitchat เพื่อไม่ให้ iOS บันทึกภาพหน้าจอของแชทที่เปิดอยู่ ปิดไว้เป็นค่าเริ่มต้นในโหมด Everyday เพื่อสลับแอปได้เร็วขึ้น และเปิดเสมอในโหมด Stealth หรือเมื่อปิดประวัติแชท"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat'ten çıktığınızda ekranı kapatarak iOS'un açık sohbetinizin anlık görüntüsünü kaydetmesini önler. Daha hızlı uygulama geçişi için Everyday modunda varsayılan olarak kapalıdır; Stealth modunda veya sohbet geçmişi kapalıyken her zaman açıktır."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Закриває екран при виході з bitchat, щоб iOS не зберігала знімок відкритого чату. Типово вимкнено в режимі Everyday для швидшого перемикання; завжди увімкнено в режимі Stealth або коли історію чатів вимкнено."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat چھوڑنے پر اسکرین کو ڈھانپ دیتا ہے تاکہ iOS آپ کی کھلی چیٹ کا اسنیپ شاٹ محفوظ نہ کرے۔ تیز ایپ سوئچنگ کے لیے Everyday موڈ میں بطور ڈیفالٹ بند؛ Stealth موڈ میں یا چیٹ ہسٹری بند ہونے پر ہمیشہ آن۔"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Che màn hình khi bạn rời bitchat để iOS không lưu ảnh chụp cuộc trò chuyện đang mở. Mặc định tắt ở chế độ Everyday để chuyển ứng dụng nhanh hơn; luôn bật ở chế độ Stealth hoặc khi tắt lịch sử trò chuyện."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "离开 bitchat 时遮盖屏幕，防止 iOS 保存当前打开聊天的快照。Everyday 模式下默认关闭以加快应用切换；Stealth 模式或关闭聊天记录时始终开启。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "離開 bitchat 時遮蔽畫面，避免 iOS 儲存目前開啟聊天的快照。Everyday 模式下預設關閉以加快切換 App；Stealth 模式或關閉聊天記錄時始終開啟。"
+          }
+        }
+      }
+    },
+    "app_info.settings.hide_app_switcher.title": {
+      "comment": "Title of the iOS setting that covers the screen with a placeholder when backgrounded",
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "إخفاء الشاشة في مبدّل التطبيقات"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "অ্যাপ সুইচারে স্ক্রিন লুকান"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bildschirm im App-Umschalter ausblenden"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide Screen in App Switcher"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ocultar pantalla en el selector de apps"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پنهان کردن صفحه در جابه‌جاگر برنامه‌ها"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Itago ang Screen sa App Switcher"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Masquer l’écran dans le sélecteur d’apps"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "הסתרת המסך במעבר בין אפליקציות"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ऐप स्विचर में स्क्रीन छिपाएँ"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sembunyikan Layar di Pengalih Aplikasi"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nascondi schermata nel selettore app"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Appスイッチャーで画面を隠す"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "앱 전환기에서 화면 가리기"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sembunyikan Skrin dalam Penukar Apl"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "एप स्विचरमा स्क्रिन लुकाउनुहोस्"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scherm verbergen in appkiezer"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ukryj ekran w przełączniku aplikacji"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ocultar ecrã no seletor de apps"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ocultar tela no alternador de apps"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Скрывать экран в списке приложений"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dölj skärmen i appväxlaren"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ஆப் சுவிட்சரில் திரையை மறை"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ซ่อนหน้าจอในตัวสลับแอป"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uygulama Değiştiricide Ekranı Gizle"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Приховувати екран у перемикачі додатків"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ایپ سوئچر میں اسکرین چھپائیں"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ẩn màn hình trong trình chuyển ứng dụng"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在应用切换器中隐藏屏幕"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 App 切換器中隱藏畫面"
+          }
+        }
+      }
+    },
     "app_info.settings.hide_previews.subtitle": {
       "comment": "Subtitle explaining what hiding notification message previews does",
       "extractionState": "manual",
@@ -16444,6 +16814,191 @@
           "stringUnit": {
             "state": "needs_review",
             "value": "PROFILE"
+          }
+        }
+      }
+    },
+    "app_info.settings.ram_only.always_on": {
+      "comment": "Caption shown under app-switcher privacy when forced on because local chat history is disabled",
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "مفعّل دائمًا أثناء إيقاف سجل الدردشة."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "চ্যাট ইতিহাস বন্ধ থাকাকালীন সর্বদা চালু।"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Immer an, solange der Chatverlauf aus ist."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always on while chat history is off."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Siempre activado mientras el historial de chat esté desactivado."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تا زمانی که تاریخچه گفتگو خاموش است همیشه روشن است."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Palaging naka-on habang naka-off ang history ng chat."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toujours activé tant que l’historique de discussion est désactivé."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "פעיל תמיד כשהיסטוריית הצ'אט כבויה."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "चैट इतिहास बंद रहने तक हमेशा चालू।"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selalu aktif saat riwayat obrolan mati."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sempre attivo mentre la cronologia chat è disattiva."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャット履歴がオフの間は常にオン。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "채팅 기록이 꺼져 있는 동안 항상 켜짐."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sentiasa dihidupkan semasa sejarah sembang dimatikan."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "च्याट इतिहास बन्द हुँदा सधैं चालु।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Altijd aan zolang chatgeschiedenis uitstaat."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zawsze włączone, gdy historia czatu jest wyłączona."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sempre ativo enquanto o histórico de conversas estiver desativado."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sempre ativado enquanto o histórico de conversas estiver desativado."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Всегда включено, пока история чатов отключена."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alltid på medan chatthistoriken är av."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "அரட்டை வரலாறு அணைக்கப்பட்டுள்ளபோது எப்போதும் இயக்கத்தில் இருக்கும்."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปิดเสมอขณะปิดประวัติแชท"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sohbet geçmişi kapalıyken her zaman açık."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Завжди увімкнено, поки історію чатів вимкнено."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "چیٹ ہسٹری بند ہونے تک ہمیشہ آن۔"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Luôn bật khi lịch sử trò chuyện đang tắt."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭聊天记录时始终开启。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關閉聊天記錄時始終開啟。"
           }
         }
       }
