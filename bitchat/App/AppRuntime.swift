@@ -135,6 +135,7 @@ final class AppRuntime: ObservableObject {
     ) {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
+            MeshSightingsTracker.removeLegacyKeys()
         }
         let dependencies = dependencies ?? .live()
         self.idBridge = idBridge
