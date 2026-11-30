@@ -53,7 +53,8 @@ extension ChatViewModel {
         convKey: PeerID,
         id: NostrIdentity,
         messageTimestamp: Date,
-        isGeohashDM: Bool
+        isGeohashDM: Bool,
+        giftWrapID: String? = nil
     ) {
         privateConversationCoordinator.handlePrivateMessage(
             payload,
@@ -61,7 +62,8 @@ extension ChatViewModel {
             convKey: convKey,
             id: id,
             messageTimestamp: messageTimestamp,
-            isGeohashDM: isGeohashDM
+            isGeohashDM: isGeohashDM,
+            giftWrapID: giftWrapID
         )
     }
 

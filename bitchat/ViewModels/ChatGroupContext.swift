@@ -16,6 +16,7 @@ protocol ChatGroupContext: AnyObject {
     var myPeerID: PeerID { get }
     var selectedPrivateChatPeer: PeerID? { get }
     var isAppActive: Bool { get }
+    var isStealthMode: Bool { get }
     var groupStore: GroupStore { get }
     var groupOutboxStore: GroupOutboxStore? { get }
 
@@ -81,6 +82,9 @@ protocol ChatGroupContext: AnyObject {
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID)
     func notifyGroupMessage(from senderName: String, groupName: String, message: String, groupPeerID: PeerID, isCatchUp: Bool)
     func notifyGroupInvite(from inviterName: String, groupName: String, notice: String, groupPeerID: PeerID)
+    /// Reconciles an inbound group audio marker against an already-streamed
+    /// live PTT burst bubble so nearby group listeners never see a duplicate row.
+    func absorbFinalizedGroupVoiceNote(_ message: BitchatMessage, in groupPeerID: PeerID) -> Bool
 }
 
 extension ChatGroupContext {
@@ -91,6 +95,7 @@ extension ChatGroupContext {
     func notifyGroupInvite(from inviterName: String, groupName: String, notice: String, groupPeerID: PeerID) {
         notifyPrivateMessage(from: inviterName, message: notice, peerID: groupPeerID)
     }
+    var isStealthMode: Bool { PrivacyModeSettings.mode == .stealth }
     var groupOutboxStore: GroupOutboxStore? { nil }
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? { nil }
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? { nil }
@@ -113,6 +118,7 @@ extension ChatGroupContext {
         completion(true)
     }
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {}
+    func absorbFinalizedGroupVoiceNote(_ message: BitchatMessage, in groupPeerID: PeerID) -> Bool { false }
 }
 
 extension ChatViewModel: ChatGroupContext {
@@ -317,6 +323,10 @@ extension ChatViewModel: ChatGroupContext {
 
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {
         _ = conversations.setDeliveryStatus(status, forMessageID: messageID)
+    }
+
+    func absorbFinalizedGroupVoiceNote(_ message: BitchatMessage, in groupPeerID: PeerID) -> Bool {
+        liveVoiceCoordinator.absorbFinalizedVoiceNote(message, groupPeerID: groupPeerID)
     }
 
     // MARK: CommandContextProvider group commands (parsed by CommandProcessor)

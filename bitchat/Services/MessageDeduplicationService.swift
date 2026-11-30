@@ -157,8 +157,13 @@ final class MessageDeduplicationService {
     /// Cache for content-based near-duplicate detection
     private let contentCache: LRUDeduplicationCache<Date>
 
-    /// Cache for Nostr event ID deduplication
+    /// Cache for persisted private-envelope (kind-1059) Nostr event ID deduplication.
+    /// Survives geohash channel switches so old DMs are never reprocessed/re-notified.
     private let nostrEventCache: LRUDeduplicationCache<Bool>
+
+    /// Cache for ephemeral geohash (kind-20000/20001) Nostr event ID deduplication.
+    /// Cleared on geohash channel switches without disturbing private DM dedup.
+    private let ephemeralNostrEventCache: LRUDeduplicationCache<Bool>
 
     /// Optional cross-launch persistence for the Nostr event cache. BitChat
     /// randomizes private-envelope timestamps, so DM subscriptions look back 24h and
@@ -172,6 +177,10 @@ final class MessageDeduplicationService {
     private var persistTask: Task<Void, Never>?
     private var pendingPersistIDs: [String] = []
     private var clearAllGeneration: UInt64 = 0
+    #if os(iOS)
+    private var initialPersistedLoadFinished = false
+    private var persistedLoadWaiters: [CheckedContinuation<Void, Never>] = []
+    #endif
 
     /// Creates a new deduplication service with specified capacities.
     /// - Parameters:
@@ -189,22 +198,52 @@ final class MessageDeduplicationService {
     ) {
         self.contentCache = LRUDeduplicationCache(capacity: contentCapacity)
         self.nostrEventCache = LRUDeduplicationCache(capacity: nostrEventCapacity)
+        self.ephemeralNostrEventCache = LRUDeduplicationCache(capacity: nostrEventCapacity)
         self.nostrEventStore = nostrEventStore
         self.nostrEventCapacity = nostrEventCapacity
         self.persistDebounceNanoseconds = persistDebounceNanoseconds
         if let nostrEventStore {
             let generation = clearAllGeneration
             nostrEventStore.loadAsync { [weak self] eventIDs in
-                guard !eventIDs.isEmpty else { return }
                 Task { @MainActor [weak self] in
-                    guard let self, self.clearAllGeneration == generation else { return }
-                    for eventID in eventIDs where !self.nostrEventCache.contains(eventID) {
-                        self.nostrEventCache.record(eventID, value: true)
+                    guard let self else { return }
+                    if self.clearAllGeneration == generation, !eventIDs.isEmpty {
+                        for eventID in eventIDs where !self.nostrEventCache.contains(eventID) {
+                            self.nostrEventCache.record(eventID, value: true)
+                        }
                     }
+                    #if os(iOS)
+                    self.markInitialPersistedLoadFinished()
+                    #endif
                 }
             }
+        } else {
+            #if os(iOS)
+            self.initialPersistedLoadFinished = true
+            #endif
         }
     }
+
+    #if os(iOS)
+    private func markInitialPersistedLoadFinished() {
+        initialPersistedLoadFinished = true
+        let waiters = persistedLoadWaiters
+        persistedLoadWaiters.removeAll()
+        for continuation in waiters {
+            continuation.resume()
+        }
+    }
+
+    /// Awaits completion of the initial asynchronous `NostrProcessedEventStore`
+    /// preload before a background silent-push wake connects to relays, preventing
+    /// cold-start replays of already processed kind-1059 DMs.
+    func waitForPersistedNostrEventsLoaded() async {
+        guard !initialPersistedLoadFinished else { return }
+        await withCheckedContinuation { continuation in
+            persistedLoadWaiters.append(continuation)
+        }
+    }
+    #endif
 
     // MARK: - Content Deduplication
 
@@ -260,7 +299,7 @@ final class MessageDeduplicationService {
     /// - Parameter eventId: The event ID
     /// - Returns: true if already processed
     func hasProcessedNostrEvent(_ eventId: String) -> Bool {
-        nostrEventCache.contains(eventId)
+        nostrEventCache.contains(eventId) || ephemeralNostrEventCache.contains(eventId)
     }
 
     /// Records a Nostr event as processed.
@@ -270,10 +309,14 @@ final class MessageDeduplicationService {
     ///     private-envelope kind 1059 DMs; false for ephemeral geohash
     ///     chat/presence kinds 20000/20001).
     func recordNostrEvent(_ eventId: String, persist: Bool = true) {
-        nostrEventCache.record(eventId, value: true)
-        if persist, nostrEventStore != nil {
-            pendingPersistIDs.append(eventId)
-            schedulePersistIfNeeded()
+        if persist {
+            nostrEventCache.record(eventId, value: true)
+            if nostrEventStore != nil {
+                pendingPersistIDs.append(eventId)
+                schedulePersistIfNeeded()
+            }
+        } else {
+            ephemeralNostrEventCache.record(eventId, value: true)
         }
     }
 
@@ -314,15 +357,15 @@ final class MessageDeduplicationService {
         persistScheduled = false
         contentCache.clear()
         nostrEventCache.clear()
+        ephemeralNostrEventCache.clear()
         pendingPersistIDs.removeAll()
         nostrEventStore?.wipe()
     }
 
-    /// Clears only the in-memory Nostr event cache. Runs on every geohash
-    /// channel switch, so the disk record deliberately survives — wiping it
-    /// here would forfeit cross-launch private-envelope dedup each time the
-    /// user changes channels (flagged by Codex on #1398).
+    /// Clears only the ephemeral geohash Nostr event cache. Runs on every
+    /// geohash channel switch so re-entering a channel reloads public messages
+    /// while preserving private kind-1059 DM dedup both in memory and on disk.
     func clearNostrCaches() {
-        nostrEventCache.clear()
+        ephemeralNostrEventCache.clear()
     }
 }

@@ -27,6 +27,7 @@ enum PrivacyModeSettings {
     static let modeKey = "bitchat.privacyMode"
     static let persistHistoryKey = "bitchat.persistPrivateHistory"
     static let sendReadReceiptsKey = "bitchat.sendReadReceipts"
+    static let hideAppSwitcherKey = "bitchat.hideAppSwitcherScreen"
     static let migrationCompletedKey = "bitchat.privacyMode.migrationV2Completed"
     static let didChangeNotification = Notification.Name("bitchat.privacyModeDidChange")
 
@@ -169,6 +170,34 @@ enum PrivacyModeSettings {
         notificationCenter.post(name: didChangeNotification, object: nil)
     }
 
+    /// Whether the iOS app-switcher privacy cover is active.
+    /// Defaults to `false` in Everyday Mode (when local history is persisted) for
+    /// snappy app switching, and is always `true` in Stealth Mode or whenever
+    /// private history is RAM-only (`persistPrivateHistory == false`) so iOS never
+    /// writes an unencrypted screenshot of an ephemeral chat to disk.
+    static func shouldHideAppSwitcherScreen(in defaults: UserDefaults = .standard) -> Bool {
+        if currentMode(in: defaults) == .stealth || !shouldPersistPrivateHistory(in: defaults) {
+            return true
+        }
+        return defaults.object(forKey: hideAppSwitcherKey) as? Bool ?? false
+    }
+
+    #if os(iOS)
+    static var hideAppSwitcherScreen: Bool {
+        get { shouldHideAppSwitcherScreen() }
+        set { setHideAppSwitcherScreen(newValue) }
+    }
+    #endif
+
+    static func setHideAppSwitcherScreen(
+        _ enabled: Bool,
+        in defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        defaults.set(enabled, forKey: hideAppSwitcherKey)
+        notificationCenter.post(name: didChangeNotification, object: nil)
+    }
+
     /// Whether the hidden triple-tap panic wipe gesture on the top bar is armed.
     /// Armed in Stealth Mode; in Everyday Mode panic wipe remains available in Settings.
     static func isTripleTapPanicEnabled(in defaults: UserDefaults = .standard) -> Bool {
@@ -209,6 +238,10 @@ enum PrivacyModeSettings {
         case .stealth:
             activation.setUserTorEnabled(true)
             NotificationPrivacySettings.setHideMessagePreviews(true, in: defaults)
+            CrewRadarStore.shared.wipe()
+            LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
+            Task { await PushWakeupService.shared.handleStealthModeActivated() }
+            PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: defaults)
             onClearPersistedHistory?()
         }
     }
@@ -220,6 +253,7 @@ enum PrivacyModeSettings {
         defaults.removeObject(forKey: modeKey)
         defaults.removeObject(forKey: persistHistoryKey)
         defaults.removeObject(forKey: sendReadReceiptsKey)
+        defaults.removeObject(forKey: hideAppSwitcherKey)
         notificationCenter.post(name: didChangeNotification, object: nil)
     }
 
@@ -236,6 +270,7 @@ enum PrivacyModeSettings {
         defaults.removeObject(forKey: modeKey)
         defaults.removeObject(forKey: persistHistoryKey)
         defaults.removeObject(forKey: sendReadReceiptsKey)
+        defaults.removeObject(forKey: hideAppSwitcherKey)
         defaults.removeObject(forKey: NetworkActivationService.torPreferenceKey)
         defaults.set(true, forKey: migrationCompletedKey)
         if wasStealth {

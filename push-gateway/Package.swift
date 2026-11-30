@@ -1,0 +1,57 @@
+// swift-tools-version: 5.9
+
+import PackageDescription
+
+var packageDependencies: [Package.Dependency] = [
+    .package(path: "../localPackages/BitSecp256k1")
+]
+
+var coreDependencies: [Target.Dependency] = [
+    .product(name: "BitSecp256k1", package: "BitSecp256k1")
+]
+
+var testDependencies: [Target.Dependency] = [
+    "PushGatewayCore"
+]
+
+#if os(Linux)
+packageDependencies += [
+    .package(url: "https://github.com/apple/swift-crypto.git", from: "3.9.0"),
+    .package(url: "https://github.com/swift-server/async-http-client.git", from: "1.23.0"),
+    .package(url: "https://github.com/vapor/websocket-kit.git", from: "2.16.0")
+]
+coreDependencies += [
+    .product(name: "Crypto", package: "swift-crypto"),
+    .product(name: "AsyncHTTPClient", package: "async-http-client"),
+    .product(name: "WebSocketKit", package: "websocket-kit")
+]
+testDependencies += [
+    .product(name: "Crypto", package: "swift-crypto")
+]
+#endif
+
+let package = Package(
+    name: "bitchat-push-gateway",
+    platforms: [
+        .macOS(.v14)
+    ],
+    products: [
+        .library(name: "PushGatewayCore", targets: ["PushGatewayCore"]),
+        .executable(name: "bitchat-push-gateway", targets: ["bitchat-push-gateway"])
+    ],
+    dependencies: packageDependencies,
+    targets: [
+        .target(
+            name: "PushGatewayCore",
+            dependencies: coreDependencies
+        ),
+        .executableTarget(
+            name: "bitchat-push-gateway",
+            dependencies: ["PushGatewayCore"]
+        ),
+        .testTarget(
+            name: "PushGatewayTests",
+            dependencies: testDependencies
+        )
+    ]
+)

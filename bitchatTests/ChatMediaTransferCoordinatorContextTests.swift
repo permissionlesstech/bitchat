@@ -1724,6 +1724,202 @@ struct ChatMediaTransferCoordinatorContextTests {
         #expect(context.broadcastFileSends.isEmpty)
         #expect(context.appendedPublicMessages.isEmpty)
     }
+
+    @Test @MainActor
+    func cleanupLocalFile_andCleanupOutgoingLocalFile_purgeImageDownsamplerCache() throws {
+        let context = MockChatMediaTransferContext()
+        let cache = ImageDownsampler.DownsampledCache()
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            purgeImageCache: { cache.purge(url: $0) }
+        )
+        let filesRoot = try FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        ).appendingPathComponent("files", isDirectory: true)
+        let outgoingDir = filesRoot.appendingPathComponent("images/outgoing", isDirectory: true)
+        let incomingDir = filesRoot.appendingPathComponent("images/incoming", isDirectory: true)
+        try FileManager.default.createDirectory(at: outgoingDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: incomingDir, withIntermediateDirectories: true)
+
+        let imageBytes = TestImageFixtures.makeJPEG(width: 64, height: 64)
+        let pinnedDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let outgoingName = "cleanup-outgoing-\(UUID().uuidString).jpg"
+        let outgoingURL = outgoingDir.appendingPathComponent(outgoingName)
+        let incomingName = "cleanup-incoming-\(UUID().uuidString).jpg"
+        let incomingURL = incomingDir.appendingPathComponent(incomingName)
+        defer {
+            try? FileManager.default.removeItem(at: outgoingURL)
+            try? FileManager.default.removeItem(at: incomingURL)
+            cache.purge(url: outgoingURL)
+            cache.purge(url: incomingURL)
+        }
+
+        try imageBytes.write(to: outgoingURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: outgoingURL.path)
+        try imageBytes.write(to: incomingURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: incomingURL.path)
+
+        _ = try #require(cache.loadDownsampledImage(from: outgoingURL, maxPixelSize: 64))
+        _ = try #require(cache.loadDownsampledImage(from: outgoingURL, maxPixelSize: 256))
+        _ = try #require(cache.loadDownsampledImage(from: incomingURL, maxPixelSize: 64))
+
+        let outgoingMessage = BitchatMessage(
+            id: UUID().uuidString,
+            sender: "Me",
+            content: "\(MimeType.Category.image.messagePrefix)\(outgoingName)",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "Peer"
+        )
+        coordinator.cleanupOutgoingLocalFile(forMessage: outgoingMessage)
+        #expect(!FileManager.default.fileExists(atPath: outgoingURL.path))
+
+        // Rewriting the exact same size and mtime would hit a stale cache entry
+        // unless cleanupOutgoingLocalFile explicitly purged ImageDownsampler.
+        try imageBytes.write(to: outgoingURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: outgoingURL.path)
+        #expect(cache.cachedImage(for: outgoingURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: outgoingURL, maxPixelSize: 256) == nil)
+        #expect(cache.cachedImage(for: incomingURL, maxPixelSize: 64) != nil)
+
+        let incomingMessage = BitchatMessage(
+            id: UUID().uuidString,
+            sender: "Peer",
+            content: "\(MimeType.Category.image.messagePrefix)\(incomingName)",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "Me"
+        )
+        coordinator.cleanupLocalFile(forMessage: incomingMessage)
+        #expect(!FileManager.default.fileExists(atPath: incomingURL.path))
+
+        try imageBytes.write(to: incomingURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: incomingURL.path)
+        #expect(cache.cachedImage(for: incomingURL, maxPixelSize: 64) == nil)
+    }
+
+    @Test @MainActor
+    func sendImage_invokesCustomPreparerWithoutDuplicateSourceValidation() async throws {
+        let context = MockChatMediaTransferContext()
+        let peerID = PeerID(str: "1122334455667788")
+        context.selectedPrivateChatPeer = peerID
+
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("custom-prepared-\(UUID().uuidString).jpg")
+        let dummySourceURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nonexistent-source-\(UUID().uuidString).png")
+        let preparer = PausedImagePreparer(outputURL: outputURL)
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            prepareImagePacket: { url in try preparer.prepare(url) }
+        )
+        let cleanupCalled = LockBox(false)
+        defer {
+            preparer.release()
+            try? FileManager.default.removeItem(at: outputURL)
+        }
+
+        preparer.release()
+        coordinator.sendImage(from: dummySourceURL) {
+            cleanupCalled.set(true)
+        }
+
+        #expect(await TestHelpers.waitUntil(
+            { context.privateFileSends.count == 1 && cleanupCalled.get() },
+            timeout: TestConstants.settleTimeout
+        ))
+        #expect(context.systemMessages.isEmpty)
+    }
+
+    @Test @MainActor
+    func panicDuringImagePreparation_purgesPreparedOutputFromImageDownsampler() async throws {
+        let context = MockChatMediaTransferContext()
+        let peerID = PeerID(str: "99aabbccddeeff00")
+        context.selectedPrivateChatPeer = peerID
+
+        let sourceURL = try makeCoordinatorTestImageURL()
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("panic-purge-\(UUID().uuidString).jpg")
+        let imageBytes = TestImageFixtures.makeJPEG(width: 64, height: 64)
+        let pinnedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let cache = ImageDownsampler.DownsampledCache()
+
+        let preparer = PausedImagePreparer(
+            outputURL: outputURL,
+            imageBytes: imageBytes
+        ) { url in
+            try FileManager.default.setAttributes(
+                [.modificationDate: pinnedDate],
+                ofItemAtPath: url.path
+            )
+            #expect(cache.loadDownsampledImage(from: url, maxPixelSize: 64) != nil)
+        }
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            prepareImagePacket: { url in try preparer.prepare(url) },
+            purgeImageCache: { cache.purge(url: $0) }
+        )
+        defer {
+            preparer.release()
+            try? FileManager.default.removeItem(at: sourceURL)
+            try? FileManager.default.removeItem(at: outputURL)
+            cache.purge(url: outputURL)
+        }
+
+        coordinator.sendImage(from: sourceURL)
+        #expect(await TestHelpers.waitUntil(
+            { preparer.hasStarted },
+            timeout: TestConstants.settleTimeout
+        ))
+
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(
+            deadline: .now() + .milliseconds(100)
+        ) {
+            preparer.release()
+        }
+        coordinator.resetForPanic()
+
+        #expect(await TestHelpers.waitUntil(
+            { preparer.hasFinished },
+            timeout: TestConstants.settleTimeout
+        ))
+        #expect(await TestHelpers.waitUntil(
+            { !FileManager.default.fileExists(atPath: outputURL.path) },
+            timeout: TestConstants.settleTimeout
+        ))
+
+        // Rewriting the exact same bytes and mtime must still miss ImageDownsampler.
+        try imageBytes.write(to: outputURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: outputURL.path)
+        #expect(cache.cachedImage(for: outputURL, maxPixelSize: 64) == nil)
+    }
+}
+
+private final class LockBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Value) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
 }
 
 private func makeCoordinatorVoiceURL(
@@ -1747,12 +1943,20 @@ private func makeCoordinatorVoiceURL(
 private final class PausedImagePreparer: @unchecked Sendable {
     private let condition = NSCondition()
     private let outputURL: URL
+    private let imageBytes: Data
+    private let onOutputWritten: (@Sendable (URL) throws -> Void)?
     private var started = false
     private var released = false
     private var finished = false
 
-    init(outputURL: URL) {
+    init(
+        outputURL: URL,
+        imageBytes: Data = Data("prepared image".utf8),
+        onOutputWritten: (@Sendable (URL) throws -> Void)? = nil
+    ) {
         self.outputURL = outputURL
+        self.imageBytes = imageBytes
+        self.onOutputWritten = onOutputWritten
     }
 
     var hasStarted: Bool {
@@ -1776,13 +1980,13 @@ private final class PausedImagePreparer: @unchecked Sendable {
         }
         condition.unlock()
 
-        let data = Data("prepared image".utf8)
-        try data.write(to: outputURL, options: .atomic)
+        try imageBytes.write(to: outputURL, options: .atomic)
+        try onOutputWritten?(outputURL)
         let packet = BitchatFilePacket(
             fileName: outputURL.lastPathComponent,
-            fileSize: UInt64(data.count),
+            fileSize: UInt64(imageBytes.count),
             mimeType: "image/jpeg",
-            content: data
+            content: imageBytes
         )
 
         condition.lock()

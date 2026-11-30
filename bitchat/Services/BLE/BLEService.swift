@@ -611,6 +611,27 @@ final class BLEService: NSObject {
         sendAnnounce(forceSend: true)
     }
 
+    /// Atomically reloads `NoiseEncryptionService` from Keychain after an
+    /// identity restore or Mac ↔ iPhone device link (preserving the newly
+    /// imported Curve25519 static key and Ed25519 signing key).
+    func reloadIdentityFromKeychain() {
+        onEngine {
+            noisePacketHandler.resetForPanic()
+            pendingNoiseSessionQueues.removeAll()
+            noiseService.clearEphemeralStateForPanic()
+            let reloaded = NoiseEncryptionService(
+                keychain: keychain,
+                ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
+            )
+            noiseService = reloaded
+            configureNoiseServiceCallbacks(for: reloaded)
+            refreshPeerIdentity()
+            selfBroadcastTracker.removeAll()
+            announceThrottle.reset()
+        }
+        requestPeerDataPublish()
+    }
+
     func resetIdentityForPanic(
         currentNickname: String,
         restartServices: Bool = true
@@ -715,7 +736,7 @@ final class BLEService: NSObject {
         guard !isPanicSuspended else { return }
         
         guard content.count <= maxMessageLength else {
-            SecureLogger.error("Message too long: \(content.count) chars", category: .session)
+            SecureLogger.error("Message too long: \(content.count) chars", category: .ble)
             return
         }
         
@@ -881,6 +902,7 @@ final class BLEService: NSObject {
     func startServices() {
         guard let lifecycleGeneration =
                 capturePanicLifecycleGeneration() else { return }
+        logStartupIdentityBanner()
         initializeBluetoothManagersIfNeeded()
         if gossipSyncManager == nil {
             restartGossipManager()
@@ -1421,18 +1443,18 @@ final class BLEService: NSObject {
                     }
                 }
                 TransferProgressManager.shared.cancel(id: transferId)
-                SecureLogger.debug("🛑 Cancelled transfer \(id.prefix(8))…", category: .session)
+                SecureLogger.debug("🛑 Cancelled transfer \(id.prefix(8))…", category: .ble)
                 self.messageQueue.async { [weak self] in
                     self?.startNextPendingTransferIfNeeded()
                 }
 
             case let .pending(id):
                 TransferProgressManager.shared.cancel(id: transferId)
-                SecureLogger.debug("🛑 Removed pending transfer \(id.prefix(8))… before start", category: .session)
+                SecureLogger.debug("🛑 Removed pending transfer \(id.prefix(8))… before start", category: .ble)
 
             case .missing:
                 if self.pendingNoiseSessionQueues.removeTypedPayload(transferId: transferId) {
-                    SecureLogger.debug("🛑 Removed handshake-queued transfer \(transferId.prefix(8))…", category: .session)
+                    SecureLogger.debug("🛑 Removed handshake-queued transfer \(transferId.prefix(8))…", category: .ble)
                 }
             }
         }
@@ -1457,7 +1479,7 @@ final class BLEService: NSObject {
             guard let self = self else { return }
             guard !self.isPanicSuspended else { return }
             guard let payload = filePacket.encode() else {
-                SecureLogger.error("❌ Failed to encode file packet for broadcast", category: .session)
+                SecureLogger.error("❌ Failed to encode file packet for broadcast", category: .ble)
                 return
             }
             guard let packet = self.buildSignedBroadcastPacket(
@@ -1468,7 +1490,7 @@ final class BLEService: NSObject {
             ) else { return }
 
             self.markSelfBroadcastProcessed(packet)
-            SecureLogger.debug("📁 Broadcasting file transfer payload bytes=\(payload.count)", category: .session)
+            SecureLogger.debug("📁 Broadcasting file transfer payload bytes=\(payload.count)", category: .ble)
             self.broadcastPacket(packet, transferId: transferId)
             self.gossipSyncManager?.onPublicPacketSeen(packet)
         }
@@ -1641,7 +1663,7 @@ final class BLEService: NSObject {
                 return
             }
             guard let typedPayload = BLENoisePayloadFactory.privateFile(filePacket) else {
-                SecureLogger.error("❌ Failed to encode file packet for private send", category: .session)
+                SecureLogger.error("❌ Failed to encode file packet for private send", category: .ble)
                 TransferProgressManager.shared.rejectBeforeStart(
                     id: transferId,
                     reason: String(localized: "content.delivery.reason.media_encoding_failed", defaultValue: "Failed to prepare media", comment: "Failure reason when private media cannot be encoded")
@@ -1679,7 +1701,7 @@ final class BLEService: NSObject {
                     self.privateMediaTransferAdmissions.finish(transferId)
                     return
                 }
-                SecureLogger.debug("📥 Queued private file for \(targetID.id.prefix(8))… pending handshake", category: .session)
+                SecureLogger.debug("📥 Queued private file for \(targetID.id.prefix(8))… pending handshake", category: .ble)
                 guard self.privateMediaTransferAdmissions.isActive(transferId) else {
                     onEngine {
                         _ = self.pendingNoiseSessionQueues.removeTypedPayload(transferId: transferId)
@@ -1706,7 +1728,7 @@ final class BLEService: NSObject {
                     self.privateMediaTransferAdmissions.finish(transferId)
                     return
                 }
-                SecureLogger.debug("📁 Sending encrypted private file to \(targetID.id.prefix(8))… plaintextBytes=\(typedPayload.count)", category: .session)
+                SecureLogger.debug("📁 Sending encrypted private file to \(targetID.id.prefix(8))… plaintextBytes=\(typedPayload.count)", category: .ble)
                 self.broadcastPacket(
                     packet,
                     transferId: transferId,
@@ -1737,7 +1759,7 @@ final class BLEService: NSObject {
         }
         guard let payload = filePacket.encode(),
               let recipientData = Data(hexString: targetID.id) else {
-            SecureLogger.error("❌ Failed to encode legacy private file transfer", category: .session)
+            SecureLogger.error("❌ Failed to encode legacy private file transfer", category: .ble)
             TransferProgressManager.shared.rejectBeforeStart(
                 id: transferId,
                 reason: String(localized: "content.delivery.reason.media_encoding_failed", defaultValue: "Failed to prepare media", comment: "Failure reason when private media cannot be encoded")
@@ -1867,7 +1889,7 @@ final class BLEService: NSObject {
             key: "self-loopback:\(packetType)",
             minimumInterval: 30
         ) else { return }
-        SecureLogger.debug("↩️ Dropping BLE self-loopback packet type \(packetType) from \(linkDescription)", category: .session)
+        SecureLogger.debug("↩️ Dropping BLE self-loopback packet type \(packetType) from \(linkDescription)", category: .ble)
     }
 
     func recordIngressIfNew(
@@ -2083,7 +2105,7 @@ final class BLEService: NSObject {
     }
     
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
-        SecureLogger.debug("🔔 sendFavoriteNotification peer=\(peerID.id.prefix(8))… isFavorite=\(isFavorite)", category: .session)
+        SecureLogger.debug("🔔 sendFavoriteNotification peer=\(peerID.id.prefix(8))… isFavorite=\(isFavorite)", category: .ble)
         
         // Include a cryptographically bound Nostr identity bundle on [FAVORITED]
         // so the mesh peer can verify our npub belongs to our Noise static key
@@ -2104,10 +2126,10 @@ final class BLEService: NSObject {
                 content += ":" + myNostrIdentity.npub
             }
             includesNostrIdentity = true
-            SecureLogger.debug("📝 Favorite notification includes Nostr npub=\(myNostrIdentity.npub.prefix(16))…", category: .session)
+            SecureLogger.debug("📝 Favorite notification includes Nostr npub=\(myNostrIdentity.npub.prefix(16))…", category: .ble)
         }
         
-        SecureLogger.debug("📤 Sending favorite notification to \(peerID.id.prefix(8))… isFavorite=\(isFavorite) includesNostrIdentity=\(includesNostrIdentity)", category: .session)
+        SecureLogger.debug("📤 Sending favorite notification to \(peerID.id.prefix(8))… isFavorite=\(isFavorite) includesNostrIdentity=\(includesNostrIdentity)", category: .ble)
         sendPrivateMessage(content, to: peerID, messageID: UUID().uuidString)
     }
     
@@ -2215,7 +2237,7 @@ final class BLEService: NSObject {
         )
         
         guard let payload = announcement.encode() else {
-            SecureLogger.error("❌ Failed to encode announce packet", category: .session)
+            SecureLogger.error("❌ Failed to encode announce packet", category: .ble)
             return
         }
         
@@ -2316,14 +2338,14 @@ final class BLEService: NSObject {
         messageQueue.async { [weak self] in
             guard let self else { return }
             guard self.noiseService.hasEstablishedSession(with: peerID) else {
-                SecureLogger.debug("PTT: dropping voice frame — no established session with \(peerID.id.prefix(8))…", category: .session)
+                SecureLogger.debug("PTT: dropping voice frame — no established session with \(peerID.id.prefix(8))…", category: .ble)
                 return
             }
             do {
                 let typedPayload = NoisePayload(type: .voiceFrame, data: burstContent).encode()
                 self.broadcastPacket(try self.makeEncryptedNoisePacket(typedPayload, to: peerID))
             } catch {
-                SecureLogger.error("Failed to send voice frame: \(error)", category: .session)
+                SecureLogger.error("Failed to send voice frame: \(error)", category: .ble)
             }
         }
     }
@@ -2537,7 +2559,7 @@ extension BLEService {
 
         SecureLogger.info(
             "📊 BLE status [\(context)]: phase=\(appPhase) central=\(centralState) scanning=\(isScanning) peripheral=\(peripheralState) advertising=\(isAdvertising) connected=\(peerSummary.connected) known=\(peerSummary.known) candidates=\(peerSummary.candidates)\(backgroundDescriptor)",
-            category: .session
+            category: .ble
         )
     }
     #endif
@@ -2674,9 +2696,9 @@ extension BLEService {
 
                 switch result {
                 case .oversized(let bytes):
-                    SecureLogger.warning("⚠️ Dropping oversized write chunk (\(bytes)B) for peripheral \(uuid)", category: .session)
+                    SecureLogger.warning("⚠️ Dropping oversized write chunk (\(bytes)B) for peripheral \(uuid)", category: .ble)
                 case let .enqueued(trimmedBytes, remainingBytes) where trimmedBytes > 0:
-                    SecureLogger.warning("📉 Trimmed pending write buffer for \(uuid) by \(trimmedBytes)B to \(remainingBytes)B", category: .session)
+                    SecureLogger.warning("📉 Trimmed pending write buffer for \(uuid) by \(trimmedBytes)B to \(remainingBytes)B", category: .ble)
                 case .enqueued:
                     break
                 }
@@ -2728,9 +2750,9 @@ extension BLEService {
             )
             switch attempt.result {
             case .oversized(let bytes):
-                SecureLogger.warning("⚠️ Rejecting oversized write chunk (\(bytes)B) for peripheral \(uuid)", category: .session)
+                SecureLogger.warning("⚠️ Rejecting oversized write chunk (\(bytes)B) for peripheral \(uuid)", category: .ble)
             case let .enqueued(trimmedBytes, remainingBytes) where trimmedBytes > 0:
-                SecureLogger.warning("📉 Trimmed pending write buffer for \(uuid) by \(trimmedBytes)B to \(remainingBytes)B", category: .session)
+                SecureLogger.warning("📉 Trimmed pending write buffer for \(uuid) by \(trimmedBytes)B to \(remainingBytes)B", category: .ble)
             case .enqueued:
                 break
             }
@@ -2750,24 +2772,10 @@ extension BLEService {
             guard !self.isPanicSuspended else { return }
             guard let state = self.linkStateStore.state(forPeripheralID: uuid), let ch = state.characteristic else { return }
 
-            let itemsToSend = self.pendingPeripheralWrites.takeAll(for: uuid)
-            guard !itemsToSend.isEmpty else { return }
-
-            // Send as many as possible
-            var sent = 0
-            for item in itemsToSend {
-                if peripheral.canSendWriteWithoutResponse {
-                    peripheral.writeValue(item.data, for: ch, type: .withoutResponse)
-                    sent += 1
-                } else {
-                    break
-                }
-            }
-
-            // Re-enqueue any items that couldn't be sent (maintaining order)
-            let unsent = Array(itemsToSend.dropFirst(sent))
-            if !unsent.isEmpty {
-                self.pendingPeripheralWrites.prepend(unsent, for: uuid)
+            self.pendingPeripheralWrites.drain(for: uuid) { item in
+                guard peripheral.canSendWriteWithoutResponse else { return false }
+                peripheral.writeValue(item.data, for: ch, type: .withoutResponse)
+                return true
             }
         }
     }
@@ -2863,10 +2871,10 @@ extension BLEService {
         // Sessions and wire recipient IDs are keyed by the short 16-hex form;
         // callers may pass the full 64-hex noise key (mirrors sendFilePrivate).
         let recipientID = recipientID.toShort()
-        SecureLogger.debug("📨 Sending PM to \(recipientID.id.prefix(8))… id=\(messageID.prefix(8))… chars=\(content.count) bytes=\(content.utf8.count)", category: .session)
+        SecureLogger.debug("📨 Sending PM to \(recipientID.id.prefix(8))… id=\(messageID.prefix(8))… chars=\(content.count) bytes=\(content.utf8.count)", category: .ble)
 
         guard PrivateMessagePacket.contentFitsOnWire(content) else {
-            SecureLogger.error("Private message is \(content.utf8.count) UTF-8 bytes; the wire limit is \(PrivateMessagePacket.maxContentUTF8Bytes)", category: .session)
+            SecureLogger.error("Private message is \(content.utf8.count) UTF-8 bytes; the wire limit is \(PrivateMessagePacket.maxContentUTF8Bytes)", category: .ble)
             reportPrivateMessageEncodingFailure(content: content, messageID: messageID)
             return
         }
@@ -2892,7 +2900,7 @@ extension BLEService {
             }
         } else {
             // Queue message for sending after handshake completes
-            SecureLogger.debug("🤝 No session with \(recipientID.id.prefix(8))…, initiating handshake and queueing message", category: .session)
+            SecureLogger.debug("🤝 No session with \(recipientID.id.prefix(8))…, initiating handshake and queueing message", category: .ble)
             
             // Queue the message (especially important for favorite notifications)
             onEngine {
@@ -2978,7 +2986,7 @@ extension BLEService {
         } catch {
             SecureLogger.error(
                 "Failed to initiate ordinary reconnect: \(error)",
-                category: .session
+                category: .ble
             )
         }
     }
@@ -2991,7 +2999,7 @@ extension BLEService {
 
         guard !pendingMessages.isEmpty else { return }
 
-        SecureLogger.debug("📤 Sending \(pendingMessages.count) pending messages after handshake to \(peerID.id.prefix(8))…", category: .session)
+        SecureLogger.debug("📤 Sending \(pendingMessages.count) pending messages after handshake to \(peerID.id.prefix(8))…", category: .ble)
 
         // Track failed messages for re-queuing
         var failedMessages: [BLEPendingPrivateMessage] = []
@@ -3014,7 +3022,7 @@ extension BLEService {
                     self?.deliverTransportEvent(.messageDeliveryStatusUpdated(messageID: message.messageID, status: .sent))
                 }
 
-                SecureLogger.debug("✅ Sent pending message id=\(message.messageID.prefix(8))… to \(peerID.id.prefix(8))… after handshake", category: .session)
+                SecureLogger.debug("✅ Sent pending message id=\(message.messageID.prefix(8))… to \(peerID.id.prefix(8))… after handshake", category: .ble)
             } catch {
                 SecureLogger.error("Failed to send pending message after handshake: \(error)")
                 failedMessages.append(message)
@@ -3032,7 +3040,7 @@ extension BLEService {
                 guard let self = self else { return }
                 // Prepend failed messages to maintain order
                 self.pendingNoiseSessionQueues.prependPrivateMessages(failedMessages, for: peerID)
-                SecureLogger.warning("⚠️ Re-queued \(failedMessages.count) failed messages for \(peerID.id.prefix(8))…", category: .session)
+                SecureLogger.warning("⚠️ Re-queued \(failedMessages.count) failed messages for \(peerID.id.prefix(8))…", category: .ble)
             }
         }
     }
@@ -3067,12 +3075,15 @@ extension BLEService {
         case let .peripheralLinkEnded(peripheralID, runPeerBookkeeping):
             let peerID = retirePeripheralLinkIdentity(peripheralID)
             guard runPeerBookkeeping else { return }
-            if let peerID {
-                SecureLogger.debug("📱 Disconnected link was bound to \(peerID.id.prefix(8))…", category: .session)
-            }
             // Peer-disconnect bookkeeping only runs once the peer's last live
             // link is gone; retirement above already repaired the reverse map.
             let peerStillLinked = peerID.map { directLinkState(for: $0).isConnected } ?? false
+            if let peerID {
+                SecureLogger.info(
+                    "📱 Link retired link=p:\(peripheralID.prefix(8))… peer=\(peerID.id.prefix(8))… remainingLink=\(peerStillLinked)",
+                    category: .ble
+                )
+            }
             let disconnectedPeerID = peerStillLinked ? nil : peerID
             if let disconnectedPeerID {
                 peerRegistry.mutate { $0.markDisconnected(disconnectedPeerID) }
@@ -3084,7 +3095,12 @@ extension BLEService {
             linkAuth.retireLink(.central(centralUUID))
             guard let peerID = linkBindings.centralRemoved(centralUUID) else { return }
             // Only the peer's last link disconnecting counts.
-            guard linkBindings.links(to: peerID).isEmpty else { return }
+            let hasRemainingLink = !linkBindings.links(to: peerID).isEmpty
+            SecureLogger.info(
+                "📱 Link retired link=c:\(centralUUID.prefix(8))… peer=\(peerID.id.prefix(8))… remainingLink=\(hasRemainingLink)",
+                category: .ble
+            )
+            guard !hasRemainingLink else { return }
             peerRegistry.mutate { $0.markDisconnected(peerID) }
             refreshLocalTopology()
             publishPeerDisconnectToUI(peerID)
@@ -3184,7 +3200,7 @@ extension BLEService {
         guard let context else { return }
 
         if packet.type != MessageType.announce.rawValue {
-            SecureLogger.debug("📦 Decoded packet type: \(packet.type) from sender: \(claimedSenderID.id.prefix(8))… (\(linkDescription))", category: .session)
+            SecureLogger.debug("📦 Decoded packet type: \(packet.type) from sender: \(claimedSenderID.id.prefix(8))… (\(linkDescription))", category: .ble)
         }
 
         let messageID = BLEIngressLinkRegistry.messageID(for: packet)
@@ -3285,7 +3301,10 @@ extension BLEService {
         // Only log non-announce packets to reduce noise
         if context.logsHandlingDetails {
             // Log packet details for debugging
-            SecureLogger.debug("📦 Handling packet type \(packet.type) from \(senderID.id.prefix(8))…, messageID: \(messageID.prefix(24))…", category: .session)
+            SecureLogger.debug(
+                "📦 Rx pkt=\(messageID.prefix(16))… type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl) via=\(peerID.id.prefix(8))…",
+                category: .ble
+            )
         }
         
         if dropDuplicatePacketIfNeeded(
@@ -3392,7 +3411,7 @@ extension BLEService {
         case .none:
             // Drop unrecognized wire types instead of blindly relaying up to
             // the default 128 KiB payload limit with no authentication.
-            SecureLogger.warning("⚠️ Dropping unknown message type: \(packet.type)", category: .session)
+            SecureLogger.warning("⚠️ Dropping unknown message type: \(packet.type)", category: .ble)
             return
         }
         
@@ -3413,13 +3432,18 @@ extension BLEService {
         }
 
         if context.logsHandlingDetails {
-            SecureLogger.debug("⚠️ Duplicate packet ignored: \(messageID.prefix(24))…", category: .session)
+            SecureLogger.debug("⚠️ Duplicate packet ignored: \(messageID.prefix(24))…", category: .ble)
         }
 
         let connectedCount = peerRegistry.connectedCount
         if isBroadcast,
            BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: connectedCount) {
-            scheduledRelays.cancel(messageID: messageID)
+            if scheduledRelays.cancel(messageID: messageID), context.logsHandlingDetails {
+                SecureLogger.debug(
+                    "🔁 Relay cancelled (dup suppress) pkt=\(messageID.prefix(16))… deg=\(connectedCount)",
+                    category: .ble
+                )
+            }
         }
 
         return true
@@ -3434,7 +3458,26 @@ extension BLEService {
             degree: degree,
             highDegreeThreshold: highDegreeThreshold
         )
-        guard decision.shouldRelay else { return }
+        let isAnnounce = packet.type == MessageType.announce.rawValue
+        guard decision.shouldRelay else {
+            if !isAnnounce,
+               senderID != myPeerID,
+               !( !BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
+                    && PeerID(hexData: packet.recipientID) == myPeerID ) {
+                SecureLogger.debug(
+                    "🔁 Relay drop pkt=\(messageID.prefix(16))… type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl) deg=\(degree)",
+                    category: .ble
+                )
+            }
+            return
+        }
+
+        if !isAnnounce {
+            SecureLogger.debug(
+                "🔁 Relay scheduled pkt=\(messageID.prefix(16))… type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl)->\(decision.newTTL) delay=\(decision.delayMs)ms deg=\(degree)",
+                category: .ble
+            )
+        }
 
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
@@ -3449,6 +3492,30 @@ extension BLEService {
         scheduledRelays.schedule(work, messageID: messageID)
         engineScheduler.schedule(after: Double(decision.delayMs) / 1_000, execute: work)
     }
+
+    static func packetTypeLabel(_ rawType: UInt8) -> String {
+        let name = MessageType(rawValue: rawType)?.description ?? "unknown"
+        return "\(name)(0x\(String(format: "%02x", rawType)))"
+    }
+
+    static func recipientLabel(_ recipientID: Data?) -> String {
+        guard let recipientID,
+              !BLEPacketFreshnessPolicy.isBroadcastRecipient(recipientID) else {
+            return "bcast"
+        }
+        let peer = PeerID(hexData: recipientID)
+        return "\(peer.id.prefix(8))…"
+    }
+
+    private func logStartupIdentityBanner() {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let fp = noiseService.getIdentityFingerprint()
+        SecureLogger.info(
+            "🚀 Session start peer=\(myPeerID.id.prefix(8))… fp=\(fp.prefix(8))… app=\(version)(\(build)) logLevel=\(SecureLogger.minimumLevel.rawValue)",
+            category: .ble
+        )
+    }
     
     // MARK: Helper Functions
     
@@ -3457,7 +3524,7 @@ extension BLEService {
             pendingNoiseSessionQueues.takeTypedPayloads(for: peerID)
         }
         guard !payloads.isEmpty else { return }
-        SecureLogger.debug("📤 Sending \(payloads.count) pending noise payloads to \(peerID.id.prefix(8))… after handshake", category: .session)
+        SecureLogger.debug("📤 Sending \(payloads.count) pending noise payloads to \(peerID.id.prefix(8))… after handshake", category: .ble)
         for pending in payloads {
             let isPrivateMedia = NoisePayloadType.isPrivateFile(rawValue: pending.payload.first)
             let privateMediaTransferId = isPrivateMedia ? pending.transferId : nil

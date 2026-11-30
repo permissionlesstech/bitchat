@@ -9,6 +9,7 @@
 import BitLogger
 import BitFoundation
 import Foundation
+import os
 import Security
 
 enum KeychainInstallLifecycleAction: Equatable {
@@ -23,40 +24,59 @@ enum KeychainInstallLifecycleAction: Equatable {
 /// A blocked caller may perform one synchronous reconciliation attempt.
 /// Concurrent callers fail closed instead of reading while that cleanup is
 /// in flight. Once reconciliation succeeds, access remains open.
-final class KeychainInstallAccessGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var blocked = false
-    private var reconciliationInProgress = false
+final class KeychainInstallAccessGate: Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: (blocked: false, reconciliationInProgress: false))
 
     func block() {
-        lock.lock()
-        blocked = true
-        lock.unlock()
+        lock.withLock { state in
+            state.blocked = true
+        }
     }
 
+    /// Admit a caller, running reconciliation on its behalf if the install
+    /// lifecycle is blocked.
+    ///
+    /// `reconcile` is deliberately invoked outside the lock so a slow keychain
+    /// cleanup never blocks every other caller. It must not re-enter the gate
+    /// on the same thread (by calling `block()` or `allowsAccess` again):
+    /// `reconcile` runs with no lock held, so a re-entrant call fails closed
+    /// (returns false) instead of deadlocking, reporting access denied while
+    /// the cleanup it triggered is still in flight.
     func allowsAccess(reconcile: () -> Bool) -> Bool {
-        lock.lock()
-        if !blocked {
-            lock.unlock()
+        let shouldReconcile: KeychainAccessDecision = lock.withLock { state in
+            if !state.blocked {
+                return .allowed
+            }
+            if state.reconciliationInProgress {
+                return .retryLater
+            }
+            state.reconciliationInProgress = true
+            return .reconcile
+        }
+
+        switch shouldReconcile {
+        case .allowed:
             return true
-        }
-        guard !reconciliationInProgress else {
-            lock.unlock()
+        case .retryLater:
             return false
+        case .reconcile:
+            let completed = reconcile()
+            lock.withLock { state in
+                if completed {
+                    state.blocked = false
+                }
+                state.reconciliationInProgress = false
+            }
+            return completed
         }
-        reconciliationInProgress = true
-        lock.unlock()
-
-        let completed = reconcile()
-
-        lock.lock()
-        if completed {
-            blocked = false
-        }
-        reconciliationInProgress = false
-        lock.unlock()
-        return completed
     }
+}
+
+/// Internal tri-state for the reconciliation decision.
+private enum KeychainAccessDecision {
+    case allowed
+    case retryLater
+    case reconcile
 }
 
 final class KeychainManager: KeychainManagerProtocol {
@@ -131,6 +151,9 @@ final class KeychainManager: KeychainManagerProtocol {
     /// migrations and panic deletion cannot silently miss them.
     private static let additionalApplicationOwnedServices = [
         "chat.bitchat.nostr",
+        "chat.bitchat.nostr.follows",
+        "chat.bitchat.nostr.profile",
+        "chat.bitchat.pushExt",
         "chat.bitchat.favorites",
         "chat.bitchat.outbox",
         "com.bitchat.passwords",
@@ -184,9 +207,21 @@ final class KeychainManager: KeychainManagerProtocol {
 
     static func applicationOwnedKeychainServices(primaryService: String) -> [String] {
         var seen = Set<String>()
-        return ([primaryService] + additionalApplicationOwnedServices).filter {
+        return ([primaryService, "\(primaryService).pushExt"] + additionalApplicationOwnedServices).filter {
             seen.insert($0).inserted
         }
+    }
+
+    static func pushKeychainAccessGroup(
+        primaryService: String,
+        appIdentifierPrefix: String? = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String
+    ) -> String? {
+        guard let prefix = appIdentifierPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !prefix.isEmpty,
+              !prefix.contains("$(") else {
+            return nil
+        }
+        return "\(prefix)\(primaryService).push"
     }
 
     /// Runs every service update even after one failure. Successful updates
@@ -300,6 +335,7 @@ final class KeychainManager: KeychainManagerProtocol {
                 )
                 return false
             }
+            PushNotificationExtensionBridge.clearAll()
 
             defaults.set(true, forKey: Self.installMarkerDefaultsKey)
             defaults.removeObject(
@@ -668,6 +704,7 @@ final class KeychainManager: KeychainManagerProtocol {
                 primaryService: service
             )
         )
+        let pushAccessGroup = Self.pushKeychainAccessGroup(primaryService: service)
         var enumerationCompleted = true
         let searchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -700,6 +737,7 @@ final class KeychainManager: KeychainManagerProtocol {
                 let accessGroup =
                     item[kSecAttrAccessGroup as String] as? String
                 guard accessGroup == appGroup
+                        || (pushAccessGroup != nil && accessGroup == pushAccessGroup)
                         || ownedServices.contains(itemService)
                 else {
                     continue
@@ -773,7 +811,7 @@ final class KeychainManager: KeychainManagerProtocol {
             kSecAttrAccessGroup as String: appGroup
         ]
         let groupStatus = SecItemDelete(groupQuery as CFDictionary)
-        let groupCompleted = Self.completedApplicationGroupDelete(
+        var groupCompleted = Self.completedApplicationGroupDelete(
             status: groupStatus
         )
         if !groupCompleted {
@@ -782,6 +820,28 @@ final class KeychainManager: KeychainManagerProtocol {
                 context: "Unable to delete historical application-group keychain items",
                 category: .keychain
             )
+        }
+
+        // Delete the shared Notification Service Extension keychain access group
+        // (`$(AppIdentifierPrefix)chat.bitchat.push`) so a mirrored Nostr private
+        // key can never survive uninstall/reinstall or panic wipe.
+        if let pushAccessGroup {
+            let pushGroupQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrAccessGroup as String: pushAccessGroup
+            ]
+            let pushGroupStatus = SecItemDelete(pushGroupQuery as CFDictionary)
+            let pushGroupCompleted = Self.completedApplicationGroupDelete(
+                status: pushGroupStatus
+            )
+            if !pushGroupCompleted {
+                groupCompleted = false
+                SecureLogger.error(
+                    NSError(domain: "Keychain", code: Int(pushGroupStatus)),
+                    context: "Unable to delete shared push keychain access-group items",
+                    category: .keychain
+                )
+            }
         }
 
         var markerCompleted = true

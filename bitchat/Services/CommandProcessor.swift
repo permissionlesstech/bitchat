@@ -527,6 +527,50 @@ final class CommandProcessor {
         let confirmedPublic = parts.count > 1 && parts.last?.lowercased() == "public"
         if confirmedPublic { parts.removeLast() }
 
+        // Support `/pay <amount> [memo]` using the built-in offline Cashu pocket wallet.
+        if let amount = Int(parts[0]), amount > 0 {
+            let memo = parts.count > 1 ? parts.dropFirst().joined(separator: " ") : nil
+            let targetPeerID = contextProvider?.selectedPrivateChatPeer
+            if targetPeerID == nil && !confirmedPublic {
+                return .error(message: String(localized: "command.pay.public_confirm", defaultValue: "this is a public channel — anyone reading it can redeem the token. send anyway: /pay <token> public", comment: "Confirmation gate before sending a cashu token to a public channel"))
+            }
+            let wallet = CashuWalletStore.shared
+            let available = wallet.spendableBalance(unit: "sat")
+            guard available >= amount else {
+                return .error(message: CashuWalletError.insufficientBalance(available: available, requested: amount).localizedDescription)
+            }
+            let maxWireBytes: Int? = (targetPeerID != nil && targetPeerID?.isGroup != true)
+                ? PrivateMessagePacket.maxContentUTF8Bytes
+                : nil
+            Task { @MainActor in
+                do {
+                    let encodedToken = try await wallet.prepareSendToken(
+                        amount: amount,
+                        unit: "sat",
+                        memo: memo,
+                        allowOnlineSplit: true,
+                        maxEncodedUTF8Bytes: maxWireBytes
+                    )
+                    if let targetPeerID {
+                        contextProvider?.sendPrivateMessage(encodedToken, to: targetPeerID)
+                    } else {
+                        contextProvider?.sendPublicMessage(encodedToken)
+                    }
+                } catch {
+                    if let targetPeerID {
+                        contextProvider?.addLocalPrivateSystemMessage(error.localizedDescription, to: targetPeerID)
+                    } else {
+                        contextProvider?.addPublicSystemMessage(error.localizedDescription)
+                    }
+                }
+            }
+            return .success(message: String(
+                format: String(localized: "cashu.command.sending", defaultValue: "preparing %lld sat from pocket wallet…", comment: "Status message when sending Cashu from the built-in wallet via /pay"),
+                locale: .current,
+                amount
+            ))
+        }
+
         guard parts.count == 1, let token = CashuTokenDecoder.bareToken(from: parts[0]) else {
             return .error(message: String(localized: "command.pay.not_token", defaultValue: "that doesn't look like a cashu token — expected cashuA… or cashuB…", comment: "Error when /pay input has no cashu prefix"))
         }

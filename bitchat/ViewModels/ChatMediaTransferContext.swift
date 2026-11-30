@@ -101,6 +101,17 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
     /// Whether any current private-chat copy of this stable ID came from a
     /// remote peer and therefore requires a receiver tombstone.
     func requiresPrivateMediaTombstone(messageID: String) -> Bool
+
+    // MARK: Encrypted remote media (Blossom over Nostr for remote DMs & groups)
+    func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool
+    func currentNostrIdentityForMedia() -> NostrIdentity?
+    func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID)
+}
+
+extension ChatMediaTransferContext {
+    func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool { !peerID.isGroup }
+    func currentNostrIdentityForMedia() -> NostrIdentity? { nil }
+    func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID) {}
 }
 
 extension ChatViewModel: ChatMediaTransferContext {
@@ -195,6 +206,34 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     func cancelTransfer(_ transferId: String) {
         fileTransport?.cancelTransfer(transferId)
+    }
+
+    func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool {
+        guard !peerID.isGroup else { return false }
+        if meshService.isPeerConnected(peerID) || meshService.isPeerReachable(peerID) {
+            return true
+        }
+        // Only switch to encrypted Blossom over Nostr when the network gate is
+        // active and this peer actually has a direct Nostr route; otherwise keep
+        // the local BLE Noise media path (including offline BLE-only peers).
+        guard NetworkActivationService.shared.activationAllowed,
+              hasDirectNostrRoute(for: peerID) else {
+            return true
+        }
+        return false
+    }
+
+    func currentNostrIdentityForMedia() -> NostrIdentity? {
+        guard NetworkActivationService.shared.activationAllowed else { return nil }
+        return try? idBridge.getCurrentNostrIdentity()
+    }
+
+    func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID) {
+        if peerID.isGroup {
+            groupCoordinator.sendGroupMessage(marker, to: peerID)
+        } else {
+            privateConversationCoordinator.sendPrivateMessage(marker, to: peerID)
+        }
     }
 
     func removeUntombstonedMediaMessage(withID messageID: String) {

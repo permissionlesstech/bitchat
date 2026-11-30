@@ -1,0 +1,597 @@
+//
+// ClusterCoordinator.swift
+// PushGatewayCore
+//
+// Zero-dependency Fly.io 6PN multi-region clustering for bitchat-push-gateway:
+// - Discovers sibling Fly Machines via `<FLY_APP_NAME>.internal` IPv6 AAAA records
+//   (or explicit `CLUSTER_PEERS` URLs for local/custom multi-node setups).
+// - Replicates device registrations & unregistration tombstones in real time
+//   over Fly's encrypted private 6PN mesh, with boot catch-up and periodic
+//   bidirectional anti-entropy snapshot sync.
+// - Assigns each pubkey deterministically to a single active machine via
+//   Rendezvous (Highest Random Weight) hashing so only one machine subscribes
+//   and pushes per pubkey, with automatic failover if a region goes down.
+//
+// This is free and unencumbered software released into the public domain.
+//
+
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
+import Dispatch
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if os(Linux)
+import AsyncHTTPClient
+import NIOCore
+import NIOHTTP1
+#endif
+
+/// Deterministic Rendezvous (Highest Random Weight) hashing across active cluster nodes.
+public enum RendezvousHash {
+    /// Returns the winning `nodeID` for `pubkeyHex` among `nodes` (order-independent).
+    public static func owner(forPubkeyHex pubkeyHex: String, nodes: [String]) -> String? {
+        let uniqueNodes = Array(Set(nodes)).sorted()
+        guard !uniqueNodes.isEmpty else { return nil }
+        if uniqueNodes.count == 1 { return uniqueNodes[0] }
+
+        let normalizedKey = pubkeyHex.lowercased()
+        var bestNode = uniqueNodes[0]
+        var bestWeight = weight(pubkeyHex: normalizedKey, nodeID: bestNode)
+
+        for node in uniqueNodes.dropFirst() {
+            let candidateWeight = weight(pubkeyHex: normalizedKey, nodeID: node)
+            if compareBytes(candidateWeight, bestWeight) > 0 {
+                bestWeight = candidateWeight
+                bestNode = node
+            }
+        }
+        return bestNode
+    }
+
+    public static func isOwned(pubkeyHex: String, by selfNodeID: String, in nodes: [String]) -> Bool {
+        var pool = Set(nodes)
+        if !selfNodeID.isEmpty {
+            pool.insert(selfNodeID)
+        }
+        return owner(forPubkeyHex: pubkeyHex, nodes: Array(pool)) == selfNodeID
+    }
+
+    private static func weight(pubkeyHex: String, nodeID: String) -> [UInt8] {
+        let input = Data("\(pubkeyHex):\(nodeID)".utf8)
+        return Array(SHA256.hash(data: input))
+    }
+
+    private static func compareBytes(_ lhs: [UInt8], _ rhs: [UInt8]) -> Int {
+        let count = min(lhs.count, rhs.count)
+        for i in 0..<count {
+            if lhs[i] != rhs[i] {
+                return lhs[i] > rhs[i] ? 1 : -1
+            }
+        }
+        return lhs.count == rhs.count ? 0 : (lhs.count > rhs.count ? 1 : -1)
+    }
+}
+
+/// Shared-secret authentication for `/internal/*` peer replication endpoints.
+public enum ClusterAuth {
+    public static let headerName = "x-cluster-auth"
+
+    /// Deterministically derives a 64-char hex cluster secret from the shared APNs `.p8` PEM
+    /// so all machines in the same Fly app authenticate automatically with zero extra secrets.
+    public static func deriveToken(fromPrivateKeyPEM pem: String) -> String {
+        let digest = SHA256.hash(data: Data("bitchat-push-cluster-v1:\(pem)".utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Constant-time string comparison to avoid timing side-channels on bearer verification.
+    public static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        let maxLen = max(a.count, b.count)
+        var diff: UInt8 = a.count == b.count ? 0 : 1
+        for i in 0..<maxLen {
+            let ca = i < a.count ? a[i] : 0
+            let cb = i < b.count ? b[i] : 0
+            diff |= ca ^ cb
+        }
+        return diff == 0
+    }
+}
+
+public struct ClusterPeer: Equatable, Hashable, Sendable {
+    public let nodeID: String
+    public let baseURL: URL
+
+    public init(nodeID: String, baseURL: URL) {
+        self.nodeID = nodeID
+        self.baseURL = baseURL
+    }
+
+    public static func fromURL(_ url: URL) -> ClusterPeer? {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        let scheme = (url.scheme ?? "http").lowercased()
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        let canonicalHost = ClusterDNS.canonicalizeIPv6(host) ?? host
+        let nodeID = "\(canonicalHost):\(port)"
+        return ClusterPeer(nodeID: nodeID, baseURL: url)
+    }
+}
+
+public struct ClusterRegisterPayload: Codable, Equatable, Sendable {
+    public let pubkey: String
+    public let device: DeviceRegistration
+
+    public init(pubkey: String, device: DeviceRegistration) {
+        self.pubkey = pubkey
+        self.device = device
+    }
+}
+
+public struct ClusterUnregisterPayload: Codable, Equatable, Sendable {
+    public let pubkey: String
+    public let token: String
+    public let deletedAt: Date
+
+    public init(pubkey: String, token: String, deletedAt: Date) {
+        self.pubkey = pubkey
+        self.token = token
+        self.deletedAt = deletedAt
+    }
+}
+
+/// POSIX IPv6 DNS resolution helpers for Fly.io 6PN (`<app>.internal` and `fly-local-6pn`).
+public enum ClusterDNS {
+    /// Canonicalizes an IPv6 literal (RFC 5952 lowercase compressed form), returning `nil` if not IPv6.
+    public static func canonicalizeIPv6(_ raw: String) -> String? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+            trimmed = String(trimmed.dropFirst().dropLast())
+        }
+        guard !trimmed.isEmpty else { return nil }
+        var addr = in6_addr()
+        guard inet_pton(AF_INET6, trimmed, &addr) == 1 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+            return nil
+        }
+        return String(cString: buffer).lowercased()
+    }
+
+    /// Resolves all IPv6 (AAAA) addresses for `hostname` via POSIX `getaddrinfo`.
+    public static func resolveIPv6Addresses(host hostname: String) -> [String] {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET6
+        #if os(Linux)
+        hints.ai_socktype = Int32(SOCK_STREAM.rawValue)
+        #else
+        hints.ai_socktype = SOCK_STREAM
+        #endif
+
+        var resultPtr: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(hostname, nil, &hints, &resultPtr) == 0, let first = resultPtr else {
+            return []
+        }
+        defer { freeaddrinfo(first) }
+
+        var addresses = Set<String>()
+        var current: UnsafeMutablePointer<addrinfo>? = first
+        while let ptr = current {
+            let info = ptr.pointee
+            if info.ai_family == AF_INET6, let aiAddr = info.ai_addr {
+                var sin6 = UnsafeRawPointer(aiAddr).assumingMemoryBound(to: sockaddr_in6.self).pointee
+                var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                if inet_ntop(AF_INET6, &sin6.sin6_addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                    addresses.insert(String(cString: buffer).lowercased())
+                }
+            }
+            current = info.ai_next
+        }
+        return Array(addresses).sorted()
+    }
+}
+
+public struct ClusterConfiguration: Sendable {
+    public let selfPeer: ClusterPeer
+    public let authToken: String
+    public let syncIntervalSeconds: TimeInterval
+    public let maxConsecutiveFailures: Int
+    public let peerDiscovery: @Sendable () -> [ClusterPeer]
+
+    public init(
+        selfPeer: ClusterPeer,
+        authToken: String,
+        syncIntervalSeconds: TimeInterval = 15,
+        maxConsecutiveFailures: Int = 3,
+        peerDiscovery: @escaping @Sendable () -> [ClusterPeer]
+    ) {
+        self.selfPeer = selfPeer
+        self.authToken = authToken
+        self.syncIntervalSeconds = max(2, syncIntervalSeconds)
+        self.maxConsecutiveFailures = max(1, maxConsecutiveFailures)
+        self.peerDiscovery = peerDiscovery
+    }
+
+    /// Builds a Fly.io 6PN configuration using `<appName>.internal` AAAA DNS discovery.
+    public static func fly6PN(
+        appName: String,
+        port: UInt16,
+        authToken: String,
+        privateIPOverride: String? = nil,
+        syncIntervalSeconds: TimeInterval = 15
+    ) -> ClusterConfiguration? {
+        let resolvedSelfIP: String? = {
+            if let override = privateIPOverride,
+               let canonical = ClusterDNS.canonicalizeIPv6(override) {
+                return canonical
+            }
+            return ClusterDNS.resolveIPv6Addresses(host: "fly-local-6pn").first
+        }()
+
+        guard let selfIP = resolvedSelfIP,
+              let selfURL = URL(string: "http://[\(selfIP)]:\(port)") else {
+            return nil
+        }
+
+        let selfPeer = ClusterPeer(nodeID: selfIP, baseURL: selfURL)
+        let internalHost = "\(appName).internal"
+        return ClusterConfiguration(
+            selfPeer: selfPeer,
+            authToken: authToken,
+            syncIntervalSeconds: syncIntervalSeconds,
+            peerDiscovery: {
+                let ips = ClusterDNS.resolveIPv6Addresses(host: internalHost)
+                var peers: [ClusterPeer] = ips.compactMap { ip in
+                    guard let url = URL(string: "http://[\(ip)]:\(port)") else { return nil }
+                    return ClusterPeer(nodeID: ip, baseURL: url)
+                }
+                if !peers.contains(selfPeer) {
+                    peers.append(selfPeer)
+                }
+                return peers
+            }
+        )
+    }
+
+    /// Builds a static peer-list configuration (useful for local multi-node testing or custom meshes).
+    public static func staticPeers(
+        selfURL: URL,
+        peerURLs: [URL],
+        authToken: String,
+        syncIntervalSeconds: TimeInterval = 15
+    ) -> ClusterConfiguration? {
+        guard let selfPeer = ClusterPeer.fromURL(selfURL) else { return nil }
+        var peers = peerURLs.compactMap { ClusterPeer.fromURL($0) }
+        if !peers.contains(selfPeer) {
+            peers.append(selfPeer)
+        }
+        let snapshot = peers
+        return ClusterConfiguration(
+            selfPeer: selfPeer,
+            authToken: authToken,
+            syncIntervalSeconds: syncIntervalSeconds,
+            peerDiscovery: { snapshot }
+        )
+    }
+}
+
+public final class ClusterCoordinator: @unchecked Sendable {
+    public typealias PeerRequestSender = @Sendable (URLRequest) async throws -> (Data, Int)
+
+    private let config: ClusterConfiguration
+    private let store: RegistrationStore
+    private let sendRequest: PeerRequestSender
+    private let onTopologyOrStateChanged: @Sendable () -> Void
+    private let lock = NSLock()
+
+    private var discoveredPeers: [ClusterPeer]
+    private var failureCountsByNodeID: [String: Int] = [:]
+    private var activeNodes: [String]
+    private var roundRobinCursor = 0
+    private var syncTimer: DispatchSourceTimer?
+    private var isRunning = false
+
+    public init(
+        config: ClusterConfiguration,
+        store: RegistrationStore,
+        sendRequest: PeerRequestSender? = nil,
+        onTopologyOrStateChanged: @escaping @Sendable () -> Void = {}
+    ) {
+        self.config = config
+        self.store = store
+        self.onTopologyOrStateChanged = onTopologyOrStateChanged
+        self.discoveredPeers = [config.selfPeer]
+        self.activeNodes = [config.selfPeer.nodeID]
+
+        if let sendRequest {
+            self.sendRequest = sendRequest
+        } else {
+            #if os(Linux)
+            let httpClient = HTTPClient(eventLoopGroupProvider: .singleton)
+            self.sendRequest = { request in
+                guard let url = request.url else { throw URLError(.badURL) }
+                var ahcRequest = HTTPClientRequest(url: url.absoluteString)
+                ahcRequest.method = HTTPMethod(rawValue: request.httpMethod ?? "POST")
+                for (name, value) in request.allHTTPHeaderFields ?? [:] {
+                    ahcRequest.headers.add(name: name, value: value)
+                }
+                if let bodyData = request.httpBody {
+                    ahcRequest.body = .bytes(ByteBuffer(bytes: bodyData))
+                }
+                let response = try await httpClient.execute(ahcRequest, timeout: .seconds(5))
+                let collected = try await response.body.collect(upTo: 4 * 1024 * 1024)
+                return (Data(collected.readableBytesView), Int(response.status.code))
+            }
+            #else
+            let sessionConfig = URLSessionConfiguration.ephemeral
+            sessionConfig.timeoutIntervalForRequest = 5
+            sessionConfig.timeoutIntervalForResource = 5
+            let session = URLSession(configuration: sessionConfig)
+            self.sendRequest = { request in
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    throw URLError(.badServerResponse)
+                }
+                return (data, http.statusCode)
+            }
+            #endif
+        }
+    }
+
+    public var selfNodeID: String { config.selfPeer.nodeID }
+    public var authToken: String { config.authToken }
+
+    public var activeNodeIDs: [String] {
+        lock.withLock { activeNodes }
+    }
+
+    public var peerCount: Int {
+        lock.withLock { activeNodes.count }
+    }
+
+    public func owns(pubkeyHex: String) -> Bool {
+        let nodes = activeNodeIDs
+        return RendezvousHash.isOwned(pubkeyHex: pubkeyHex, by: config.selfPeer.nodeID, in: nodes)
+    }
+
+    public func ownedPubkeys(from pubkeys: [String]) -> [String] {
+        let nodes = activeNodeIDs
+        return pubkeys.filter {
+            RendezvousHash.isOwned(pubkeyHex: $0, by: config.selfPeer.nodeID, in: nodes)
+        }
+    }
+
+    public func start() {
+        lock.withLock {
+            guard !isRunning else { return }
+            isRunning = true
+
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            let intervalMs = Int(config.syncIntervalSeconds * 1000)
+            timer.schedule(
+                deadline: .now() + .milliseconds(intervalMs),
+                repeating: .milliseconds(intervalMs)
+            )
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                Task {
+                    await self.refreshDiscoveryAndSync(syncAllPeers: false)
+                }
+            }
+            timer.resume()
+            syncTimer = timer
+        }
+
+        // Immediately discover peers and pull snapshots on boot so cloned/restarted
+        // machines catch up before taking ownership of their pubkey shard.
+        Task {
+            await self.refreshDiscoveryAndSync(syncAllPeers: true)
+        }
+    }
+
+    public func stop() {
+        let timer: DispatchSourceTimer? = lock.withLock {
+            isRunning = false
+            let t = syncTimer
+            syncTimer = nil
+            return t
+        }
+        timer?.cancel()
+    }
+
+    /// Re-runs peer discovery, updates Rendezvous ownership, and runs bidirectional
+    /// snapshot anti-entropy sync with either all peers (on boot) or one round-robin peer.
+    public func refreshDiscoveryAndSync(syncAllPeers: Bool = false) async {
+        let peers = config.peerDiscovery()
+        let (topologyChanged, peersToSync) = updateDiscoveredPeers(peers, selectAll: syncAllPeers)
+
+        var stateChanged = false
+        for peer in peersToSync {
+            let changed = await syncWithPeer(peer)
+            if changed {
+                stateChanged = true
+            }
+        }
+
+        let postSyncTopologyChanged = recomputeActiveNodes()
+        if topologyChanged || postSyncTopologyChanged || stateChanged {
+            onTopologyOrStateChanged()
+        }
+    }
+
+    /// Best-effort real-time fan-out of a new or refreshed registration to all other peers.
+    public func replicateRegister(pubkeyHex: String, device: DeviceRegistration) async {
+        let targets = otherPeersSnapshot()
+        guard !targets.isEmpty else { return }
+        let payload = ClusterRegisterPayload(pubkey: pubkeyHex.lowercased(), device: device)
+        guard let body = try? JSONEncoder().encode(payload) else { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            for peer in targets {
+                group.addTask { [self] in
+                    await self.sendMutation(path: "/internal/register", body: body, to: peer)
+                }
+            }
+        }
+        if recomputeActiveNodes() {
+            onTopologyOrStateChanged()
+        }
+    }
+
+    /// Best-effort real-time fan-out of an unregistration tombstone to all other peers.
+    public func replicateUnregister(pubkeyHex: String, token: String, deletedAt: Date) async {
+        let targets = otherPeersSnapshot()
+        guard !targets.isEmpty else { return }
+        let payload = ClusterUnregisterPayload(
+            pubkey: pubkeyHex.lowercased(),
+            token: token,
+            deletedAt: deletedAt
+        )
+        guard let body = try? JSONEncoder().encode(payload) else { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            for peer in targets {
+                group.addTask { [self] in
+                    await self.sendMutation(path: "/internal/unregister", body: body, to: peer)
+                }
+            }
+        }
+        if recomputeActiveNodes() {
+            onTopologyOrStateChanged()
+        }
+    }
+
+    private func otherPeersSnapshot() -> [ClusterPeer] {
+        lock.withLock {
+            discoveredPeers.filter { $0.nodeID != config.selfPeer.nodeID }
+        }
+    }
+
+    private func updateDiscoveredPeers(
+        _ rawPeers: [ClusterPeer],
+        selectAll: Bool
+    ) -> (topologyChanged: Bool, peersToSync: [ClusterPeer]) {
+        lock.withLock {
+            var uniqueByID: [String: ClusterPeer] = [config.selfPeer.nodeID: config.selfPeer]
+            for peer in rawPeers {
+                uniqueByID[peer.nodeID] = peer
+            }
+            let sortedPeers = uniqueByID.values.sorted { $0.nodeID < $1.nodeID }
+            discoveredPeers = sortedPeers
+
+            // Drop failure tracking for peers no longer present in DNS.
+            let knownIDs = Set(uniqueByID.keys)
+            failureCountsByNodeID = failureCountsByNodeID.filter { knownIDs.contains($0.key) }
+
+            let topologyChanged = recomputeActiveNodesLocked()
+            let others = sortedPeers.filter { $0.nodeID != config.selfPeer.nodeID }
+            guard !others.isEmpty else {
+                return (topologyChanged, [])
+            }
+
+            if selectAll {
+                return (topologyChanged, others)
+            }
+
+            let idx = roundRobinCursor % others.count
+            roundRobinCursor = (roundRobinCursor + 1) % others.count
+            // Always also probe any currently evicted peer so it rejoins promptly when healthy.
+            var selected: [ClusterPeer] = [others[idx]]
+            for peer in others where (failureCountsByNodeID[peer.nodeID] ?? 0) >= config.maxConsecutiveFailures {
+                if !selected.contains(peer) {
+                    selected.append(peer)
+                }
+            }
+            return (topologyChanged, selected)
+        }
+    }
+
+    private func recomputeActiveNodes() -> Bool {
+        lock.withLock { recomputeActiveNodesLocked() }
+    }
+
+    private func recomputeActiveNodesLocked() -> Bool {
+        var next = discoveredPeers
+            .filter { peer in
+                peer.nodeID == config.selfPeer.nodeID
+                    || (failureCountsByNodeID[peer.nodeID] ?? 0) < config.maxConsecutiveFailures
+            }
+            .map(\.nodeID)
+            .sorted()
+        if !next.contains(config.selfPeer.nodeID) {
+            next.append(config.selfPeer.nodeID)
+            next.sort()
+        }
+        let changed = next != activeNodes
+        activeNodes = next
+        return changed
+    }
+
+    private func recordSuccess(for peer: ClusterPeer) {
+        lock.withLock {
+            failureCountsByNodeID[peer.nodeID] = 0
+        }
+    }
+
+    private func recordFailure(for peer: ClusterPeer) {
+        lock.withLock {
+            failureCountsByNodeID[peer.nodeID, default: 0] += 1
+        }
+    }
+
+    private func makeInternalRequest(path: String, body: Data, to peer: ClusterPeer) -> URLRequest? {
+        guard let url = URL(string: path, relativeTo: peer.baseURL)?.absoluteURL else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.setValue(config.authToken, forHTTPHeaderField: ClusterAuth.headerName)
+        request.httpBody = body
+        return request
+    }
+
+    private func sendMutation(path: String, body: Data, to peer: ClusterPeer) async {
+        guard let request = makeInternalRequest(path: path, body: body, to: peer) else { return }
+        do {
+            let (_, status) = try await sendRequest(request)
+            if (200..<300).contains(status) {
+                recordSuccess(for: peer)
+            } else {
+                recordFailure(for: peer)
+            }
+        } catch {
+            recordFailure(for: peer)
+        }
+    }
+
+    private func syncWithPeer(_ peer: ClusterPeer) async -> Bool {
+        let localSnapshot = store.snapshot()
+        guard let body = try? JSONEncoder().encode(localSnapshot),
+              let request = makeInternalRequest(path: "/internal/sync", body: body, to: peer) else {
+            return false
+        }
+        do {
+            let (data, status) = try await sendRequest(request)
+            guard (200..<300).contains(status),
+                  let remoteSnapshot = try? JSONDecoder().decode(RegistrationSnapshot.self, from: data) else {
+                recordFailure(for: peer)
+                return false
+            }
+            recordSuccess(for: peer)
+            return store.merge(snapshot: remoteSnapshot)
+        } catch {
+            recordFailure(for: peer)
+            return false
+        }
+    }
+}

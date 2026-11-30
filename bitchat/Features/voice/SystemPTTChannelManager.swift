@@ -116,7 +116,7 @@ final class SystemPTTChannelManager: ObservableObject {
             do {
                 _ = try await self.ensureChannelManager()
             } catch {
-                SecureLogger.debug("PTT: launch PTChannelManager warmup skipped: \(error.localizedDescription)", category: .session)
+                SecureLogger.debug("PTT: launch PTChannelManager warmup skipped: \(error.localizedDescription)", category: .voice)
             }
         }
         #endif
@@ -152,7 +152,7 @@ final class SystemPTTChannelManager: ObservableObject {
                 self.activeChannel = info
                 manager.requestJoinChannel(channelUUID: info.channelUUID, descriptor: descriptor)
             } catch {
-                SecureLogger.warning("PTT: system PushToTalk unavailable: \(error.localizedDescription)", category: .session)
+                SecureLogger.warning("PTT: system PushToTalk unavailable: \(error.localizedDescription)", category: .voice)
                 self.activeChannel = nil
                 self.status = .unavailable(
                     reason: String(
@@ -211,7 +211,7 @@ final class SystemPTTChannelManager: ObservableObject {
             do {
                 try await manager.setActiveRemoteParticipant(participant, channelUUID: uuid)
             } catch {
-                SecureLogger.debug("PTT: failed updating remote speaker on system banner: \(error.localizedDescription)", category: .session)
+                SecureLogger.debug("PTT: failed updating remote speaker on system banner: \(error.localizedDescription)", category: .voice)
             }
         }
         #else
@@ -247,7 +247,7 @@ final class SystemPTTChannelManager: ObservableObject {
     fileprivate func handleDidJoin(channelUUID: UUID) {
         let name = activeChannel?.displayName ?? cachedChannelName(for: channelUUID)
         status = .active(channelName: name)
-        SecureLogger.info("PTT: joined iOS system PushToTalk channel '\(name)'", category: .session)
+        SecureLogger.info("PTT: joined iOS system PushToTalk channel '\(name)'", category: .voice)
     }
 
     fileprivate func handleDidLeave(channelUUID: UUID) {
@@ -265,7 +265,7 @@ final class SystemPTTChannelManager: ObservableObject {
     }
 
     fileprivate func handleFailedToJoin(channelUUID: UUID, error: Error) {
-        SecureLogger.warning("PTT: failed to join system PushToTalk channel \(channelUUID): \(error.localizedDescription)", category: .session)
+        SecureLogger.warning("PTT: failed to join system PushToTalk channel \(channelUUID): \(error.localizedDescription)", category: .voice)
         if activeChannel?.channelUUID == channelUUID || activeChannel == nil {
             activeChannel = nil
             isSystemTransmitting = false
@@ -276,7 +276,7 @@ final class SystemPTTChannelManager: ObservableObject {
     }
 
     fileprivate func handleFailedToTransmit(channelUUID: UUID, error: Error) {
-        SecureLogger.warning("PTT: failed to transmit on system PushToTalk channel \(channelUUID): \(error.localizedDescription)", category: .session)
+        SecureLogger.warning("PTT: failed to transmit on system PushToTalk channel \(channelUUID): \(error.localizedDescription)", category: .voice)
         if activeChannel?.channelUUID == channelUUID {
             let wasCapturing = hasStartedSystemCapture
             isSystemTransmitting = false
@@ -374,7 +374,7 @@ private final class SystemPTTDelegateProxy: NSObject, PTChannelManagerDelegate, 
     }
 
     func channelManager(_ channelManager: PTChannelManager, didLeaveChannel channelUUID: UUID, reason: PTChannelLeaveReason) {
-        SecureLogger.info("PTT: system PushToTalk didLeaveChannel (uuid=\(channelUUID), reason=\(reason.rawValue))", category: .session)
+        SecureLogger.info("PTT: system PushToTalk didLeaveChannel (uuid=\(channelUUID), reason=\(reason.rawValue))", category: .voice)
         Task { @MainActor [weak owner] in
             owner?.handleDidLeave(channelUUID: channelUUID)
         }
@@ -387,7 +387,7 @@ private final class SystemPTTDelegateProxy: NSObject, PTChannelManagerDelegate, 
     }
 
     func channelManager(_ channelManager: PTChannelManager, failedToLeaveChannel channelUUID: UUID, error: Error) {
-        SecureLogger.warning("PTT: system PushToTalk failedToLeaveChannel (uuid=\(channelUUID)): \(error.localizedDescription)", category: .session)
+        SecureLogger.warning("PTT: system PushToTalk failedToLeaveChannel (uuid=\(channelUUID)): \(error.localizedDescription)", category: .voice)
     }
 
     func channelManager(_ channelManager: PTChannelManager, failedToBeginTransmittingInChannel channelUUID: UUID, error: Error) {
@@ -397,11 +397,11 @@ private final class SystemPTTDelegateProxy: NSObject, PTChannelManagerDelegate, 
     }
 
     func channelManager(_ channelManager: PTChannelManager, failedToStopTransmittingInChannel channelUUID: UUID, error: Error) {
-        SecureLogger.warning("PTT: system PushToTalk failedToStopTransmitting (uuid=\(channelUUID)): \(error.localizedDescription)", category: .session)
+        SecureLogger.warning("PTT: system PushToTalk failedToStopTransmitting (uuid=\(channelUUID)): \(error.localizedDescription)", category: .voice)
     }
 
     func channelManager(_ channelManager: PTChannelManager, channelUUID: UUID, didBeginTransmittingFrom source: PTChannelTransmitRequestSource) {
-        SecureLogger.info("PTT: system PushToTalk didBeginTransmitting (uuid=\(channelUUID), source=\(source.rawValue))", category: .session)
+        SecureLogger.info("PTT: system PushToTalk didBeginTransmitting (uuid=\(channelUUID), source=\(source.rawValue))", category: .voice)
         // Configure exclusive AVAudioSession category BEFORE iOS PushToTalk activates it
         // (must NOT call setActive(true); wait for didActivateAudioSession).
         AudioSessionCoordinator.shared.prepareForExternalActivation(.capture)
@@ -411,7 +411,7 @@ private final class SystemPTTDelegateProxy: NSObject, PTChannelManagerDelegate, 
     }
 
     func channelManager(_ channelManager: PTChannelManager, channelUUID: UUID, didEndTransmittingFrom source: PTChannelTransmitRequestSource) {
-        SecureLogger.info("PTT: system PushToTalk didEndTransmitting (uuid=\(channelUUID), source=\(source.rawValue))", category: .session)
+        SecureLogger.info("PTT: system PushToTalk didEndTransmitting (uuid=\(channelUUID), source=\(source.rawValue))", category: .voice)
         Task { @MainActor [weak owner] in
             owner?.handleTransmitEnded(channelUUID: channelUUID)
         }
@@ -422,7 +422,7 @@ private final class SystemPTTDelegateProxy: NSObject, PTChannelManagerDelegate, 
     }
 
     func channelManager(_ channelManager: PTChannelManager, didActivate audioSession: AVAudioSession) {
-        SecureLogger.info("PTT: system PushToTalk audio session activated (category=\(audioSession.category.rawValue), mode=\(audioSession.mode.rawValue))", category: .session)
+        SecureLogger.info("PTT: system PushToTalk audio session activated (category=\(audioSession.category.rawValue), mode=\(audioSession.mode.rawValue))", category: .voice)
         AudioSessionCoordinator.shared.handleExternalActivation()
         Task { @MainActor [weak owner] in
             owner?.handleAudioSessionActivated()
@@ -430,7 +430,7 @@ private final class SystemPTTDelegateProxy: NSObject, PTChannelManagerDelegate, 
     }
 
     func channelManager(_ channelManager: PTChannelManager, didDeactivate audioSession: AVAudioSession) {
-        SecureLogger.info("PTT: system PushToTalk audio session deactivated", category: .session)
+        SecureLogger.info("PTT: system PushToTalk audio session deactivated", category: .voice)
         Task { @MainActor [weak owner] in
             await owner?.handleAudioSessionDeactivated()
         }

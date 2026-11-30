@@ -10,7 +10,7 @@ extension BLEService {
     /// whether the packet is worth relaying onward.
     func handleBoardPost(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
         guard let wire = BoardWire.decode(from: packet.payload) else {
-            SecureLogger.warning("⚠️ Malformed board packet from \(peerID.id.prefix(8))…", category: .session)
+            SecureLogger.warning("⚠️ Malformed board packet from \(peerID.id.prefix(8))…", category: .ble)
             return false
         }
         // Posts are self-authenticating: the payload embeds the author's
@@ -35,7 +35,7 @@ extension BLEService {
     /// and joins gossip sync immediately.
     func sendBoardPayload(_ payload: Data) {
         guard let wire = BoardWire.decode(from: payload), wire.verifySignature() else {
-            SecureLogger.error("❌ Refusing to send invalid board payload", category: .session)
+            SecureLogger.error("❌ Refusing to send invalid board payload", category: .ble)
             return
         }
         messageQueue.async { [weak self] in
@@ -79,7 +79,7 @@ extension BLEService {
             return
         }
         guard let req = RequestSyncPacket.decode(from: packet.payload) else {
-            SecureLogger.warning("⚠️ Malformed REQUEST_SYNC from \(peerID.id.prefix(8))…", category: .session)
+            SecureLogger.warning("⚠️ Malformed REQUEST_SYNC from \(peerID.id.prefix(8))…", category: .ble)
             return
         }
         gossipSyncManager?.handleRequestSync(from: peerID, request: req)

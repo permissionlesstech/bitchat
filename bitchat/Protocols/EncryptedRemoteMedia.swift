@@ -1,0 +1,191 @@
+//
+// EncryptedRemoteMedia.swift
+// bitchat
+//
+// Client-side AES-256-GCM encryption and compact wire marker for private
+// remote media (photos and voice notes) delivered over Nostr 1:1 DMs and
+// hybrid encrypted groups via Blossom storage.
+//
+// Blossom servers only ever see opaque ciphertext (`application/octet-stream`)
+// and its SHA-256 digest. The symmetric key, plaintext digest, MIME type, and
+// filename travel strictly inside the end-to-end encrypted NIP-17 / GroupCrypto
+// message envelope.
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import CryptoKit
+import Foundation
+import Security
+
+enum EncryptedRemoteMediaError: Error, LocalizedError, Equatable {
+    case emptyPayload
+    case invalidKey
+    case invalidCiphertext
+    case cipherHashMismatch
+    case plainHashMismatch
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyPayload:
+            return "Media payload is empty."
+        case .invalidKey:
+            return "Invalid media decryption key."
+        case .invalidCiphertext:
+            return "Encrypted media could not be decrypted."
+        case .cipherHashMismatch:
+            return "Encrypted media failed integrity check."
+        case .plainHashMismatch:
+            return "Decrypted media failed integrity check."
+        }
+    }
+}
+
+struct EncryptedRemoteMediaDescriptor: Codable, Equatable, Sendable {
+    static let currentVersion = 1
+
+    /// Schema version.
+    let v: Int
+    /// Remote Blossom HTTPS URL hosting the opaque AES-256-GCM ciphertext.
+    let u: String
+    /// Base64URL-encoded 32-byte AES-256-GCM key.
+    let k: String
+    /// Lowercase hex SHA-256 digest of the uploaded ciphertext blob.
+    let h: String
+    /// Lowercase hex SHA-256 digest of the plaintext bytes.
+    let p: String
+    /// MIME type of the decrypted media (e.g. `image/jpeg`, `audio/mp4`).
+    let m: String
+    /// Sanitized basename for local caching (e.g. `photo.jpg`, `voice.m4a`).
+    let n: String
+    /// Plaintext byte length.
+    let s: Int
+
+    var isImage: Bool {
+        m.lowercased().hasPrefix("image/")
+    }
+
+    var isAudio: Bool {
+        m.lowercased().hasPrefix("audio/")
+    }
+
+    var safeFileExtension: String {
+        let ext = URL(fileURLWithPath: n).pathExtension.lowercased()
+        let allowed = Set(["jpg", "jpeg", "png", "webp", "m4a", "aac", "mp3", "ogg"])
+        if allowed.contains(ext) {
+            return ext == "jpeg" ? "jpg" : ext
+        }
+        if isImage { return "jpg" }
+        if isAudio { return "m4a" }
+        return "bin"
+    }
+}
+
+enum EncryptedRemoteMedia {
+    static let markerPrefix = "[bitchat-media:v1:"
+    static let markerSuffix = "]"
+
+    struct SealedBlob: Equatable, Sendable {
+        let ciphertext: Data
+        let keyData: Data
+        let cipherSha256Hex: String
+        let plainSha256Hex: String
+    }
+
+    /// Encrypts `plaintext` with a fresh cryptographically random 256-bit
+    /// AES-GCM key and returns the combined `nonce || ciphertext || tag` blob
+    /// alongside both ciphertext and plaintext SHA-256 digests.
+    static func seal(plaintext: Data) throws -> SealedBlob {
+        guard !plaintext.isEmpty else {
+            throw EncryptedRemoteMediaError.emptyPayload
+        }
+        var keyBytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, keyBytes.count, &keyBytes) == errSecSuccess else {
+            throw EncryptedRemoteMediaError.invalidKey
+        }
+        let keyData = Data(keyBytes)
+        let symmetricKey = SymmetricKey(data: keyData)
+        let sealedBox = try AES.GCM.seal(plaintext, using: symmetricKey)
+        guard let combined = sealedBox.combined else {
+            throw EncryptedRemoteMediaError.invalidCiphertext
+        }
+        return SealedBlob(
+            ciphertext: combined,
+            keyData: keyData,
+            cipherSha256Hex: combined.sha256Fingerprint(),
+            plainSha256Hex: plaintext.sha256Fingerprint()
+        )
+    }
+
+    /// Verifies ciphertext SHA-256, decrypts with AES-256-GCM, and verifies
+    /// plaintext SHA-256 before returning the decrypted media bytes.
+    static func open(
+        ciphertext: Data,
+        descriptor: EncryptedRemoteMediaDescriptor
+    ) throws -> Data {
+        guard !ciphertext.isEmpty else {
+            throw EncryptedRemoteMediaError.invalidCiphertext
+        }
+        guard ciphertext.sha256Fingerprint() == descriptor.h.lowercased() else {
+            throw EncryptedRemoteMediaError.cipherHashMismatch
+        }
+        guard let keyData = Base64URLCoding.decode(descriptor.k), keyData.count == 32 else {
+            throw EncryptedRemoteMediaError.invalidKey
+        }
+        let plaintext: Data
+        do {
+            let box = try AES.GCM.SealedBox(combined: ciphertext)
+            plaintext = try AES.GCM.open(box, using: SymmetricKey(data: keyData))
+        } catch {
+            throw EncryptedRemoteMediaError.invalidCiphertext
+        }
+        guard plaintext.sha256Fingerprint() == descriptor.p.lowercased() else {
+            throw EncryptedRemoteMediaError.plainHashMismatch
+        }
+        return plaintext
+    }
+
+    /// Encodes a descriptor into the compact wire marker carried inside
+    /// encrypted 1:1 DM or group messages.
+    static func encodeMarker(_ descriptor: EncryptedRemoteMediaDescriptor) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let json = try encoder.encode(descriptor)
+        return "\(markerPrefix)\(Base64URLCoding.encode(json))\(markerSuffix)"
+    }
+
+    /// Parses a standalone `[bitchat-media:v1:<base64url-json>]` marker.
+    static func parseMarker(from content: String) -> EncryptedRemoteMediaDescriptor? {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(markerPrefix), trimmed.hasSuffix(markerSuffix) else {
+            return nil
+        }
+        let payload = String(trimmed.dropFirst(markerPrefix.count).dropLast(markerSuffix.count))
+        guard !payload.isEmpty,
+              let data = Base64URLCoding.decode(payload),
+              let descriptor = try? JSONDecoder().decode(EncryptedRemoteMediaDescriptor.self, from: data),
+              descriptor.v == EncryptedRemoteMediaDescriptor.currentVersion,
+              NostrProtocol.validatedRemoteHTTPSURL(descriptor.u) != nil,
+              let keyData = Base64URLCoding.decode(descriptor.k),
+              keyData.count == 32,
+              descriptor.h.count == 64,
+              descriptor.p.count == 64,
+              descriptor.s > 0 else {
+            return nil
+        }
+        return descriptor
+    }
+
+    /// Remote encrypted media markers may only render and auto-fetch inside
+    /// private 1:1 DMs and encrypted groups — never in public BLE mesh or
+    /// public Places timelines where an untrusted sender could inject a remote
+    /// URL to probe viewers' IP addresses.
+    static func allowsAutomaticFetch(message: BitchatMessage, privatePeer: PeerID?) -> Bool {
+        guard message.isPrivate, let peer = privatePeer, !peer.isGeoChat else {
+            return false
+        }
+        return true
+    }
+}

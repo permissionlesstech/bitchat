@@ -69,7 +69,12 @@ private final class MockChatGroupContext: ChatGroupContext {
 
     func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) {}
     func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID) {}
-    func broadcastGroupMessagePayload(_ payload: Data) {}
+    var isStealthMode: Bool = false
+    var broadcastedGroupPayloads: [Data] = []
+
+    func broadcastGroupMessagePayload(_ payload: Data) {
+        broadcastedGroupPayloads.append(payload)
+    }
     func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
         sentNostrInvitesByPubkey.append((payload, pubkeyHex))
     }
@@ -699,5 +704,222 @@ struct ChatGroupCoordinatorContextTests {
         coordinator.flushPendingNostrDeliveries()
         #expect(outbox.entries.isEmpty)
         #expect(context.deliveryStatusUpdates.contains { $0.status == .sent })
+    }
+
+    @Test
+    func crewCheckIn_tracksActualTransportAvailabilityAndTransitionsToFailedWhenUndelivered() throws {
+        let context = MockChatGroupContext(identity: me)
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        context.groupOutboxStore = outbox
+        context.dmRelayConnected = false
+
+        let peerPubkey = String(repeating: "ab", count: 32)
+        let peerMember = GroupMember(
+            fingerprint: member.fingerprint,
+            signingKey: member.member.signingKey,
+            nickname: member.nickname,
+            nostrPubkeyHex: peerPubkey
+        )
+        let crewGroup = BitchatGroup(
+            groupID: groupID,
+            name: "trail-crew",
+            epoch: 1,
+            members: [me.member, peerMember],
+            creatorFingerprint: me.fingerprint,
+            crewModeEnabled: true
+        )
+        #expect(context.groupStore.upsert(crewGroup, key: groupKey))
+
+        let coordinator = ChatGroupCoordinator(context: context)
+        // Nobody connected over BLE and DM relay offline -> SOS must NOT falsely report `.sent`!
+        coordinator.sendCrewCheckIn(.sos, to: crewGroup.peerID)
+
+        let appended = try #require(context.appendedMessages.last?.message)
+        #expect(appended.deliveryStatus == .sending)
+        let queued = try #require(outbox.entries.first)
+        #expect(queued.hadMeshDeliveryAtSend == false)
+
+        // When the outbox entry expires without delivery, the SOS check-in transitions to `.failed`
+        coordinator.flushPendingNostrDeliveries(now: queued.createdAt.addingTimeInterval(GroupOutboxStore.messageTTLSeconds + 1))
+        #expect(outbox.entries.isEmpty)
+        #expect(context.deliveryStatusUpdates.contains { update in
+            if update.messageID == appended.id, case .failed = update.status {
+                return true
+            }
+            return false
+        })
+    }
+
+    @Test
+    func crewLocationBeaconsAndLocationCheckInsNeverPersistToGroupOutbox() throws {
+        let me = TestIdentity(seed: 0x31, nickname: "me")
+        let member = TestIdentity(seed: 0x32, nickname: "teammate")
+        let context = MockChatGroupContext(identity: me)
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        context.groupOutboxStore = outbox
+        context.dmRelayConnected = false
+
+        let peerPubkey = String(repeating: "cd", count: 32)
+        let peerMember = GroupMember(
+            fingerprint: member.fingerprint,
+            signingKey: member.member.signingKey,
+            nickname: member.nickname,
+            nostrPubkeyHex: peerPubkey
+        )
+        let crewGroup = BitchatGroup(
+            groupID: groupID,
+            name: "trail-crew",
+            epoch: 1,
+            members: [me.member, peerMember],
+            creatorFingerprint: me.fingerprint,
+            crewModeEnabled: true
+        )
+        #expect(context.groupStore.upsert(crewGroup, key: groupKey))
+
+        let coordinator = ChatGroupCoordinator(context: context)
+        let beacon = CrewLocationBeacon(
+            latitude: 37.7749,
+            longitude: -122.4194,
+            accuracyMeters: 10,
+            headingDegrees: 90,
+            batteryPercent: 85,
+            ttlSeconds: 1800
+        )
+
+        coordinator.sendCrewLocationBeacon(beacon, to: crewGroup.peerID)
+        #expect(outbox.entries.isEmpty)
+        #expect(context.broadcastedGroupPayloads.count == 1)
+
+        // Offline + no mesh connected -> location check-in must report `.failed`, never `.sent`,
+        // and must NOT persist coordinates to the durable outbox.
+        coordinator.sendCrewCheckIn(.sos, location: beacon, to: crewGroup.peerID)
+        #expect(outbox.entries.isEmpty)
+        #expect(context.broadcastedGroupPayloads.count == 2)
+        let offlineCheckIn = try #require(context.appendedMessages.last?.message)
+        if case .failed = offlineCheckIn.deliveryStatus {
+            // Expected
+        } else {
+            Issue.record("Expected offline location check-in to fail, got \(offlineCheckIn.deliveryStatus)")
+        }
+
+        // Online + relay rejects -> starts `.sending`, transitions to `.failed` on rejection, RAM-only.
+        context.dmRelayConnected = true
+        var pendingCallbacks: [@MainActor (Bool) -> Void] = []
+        context.confirmedNostrHandler = { _, _, completion in
+            pendingCallbacks.append(completion)
+        }
+        coordinator.sendCrewCheckIn(.safe, location: beacon, to: crewGroup.peerID)
+        #expect(outbox.entries.isEmpty)
+        let rejectedCheckIn = try #require(context.appendedMessages.last?.message)
+        #expect(rejectedCheckIn.deliveryStatus == .sending)
+        #expect(pendingCallbacks.count == 1)
+        pendingCallbacks.removeFirst()(false)
+        #expect(context.deliveryStatusUpdates.contains { update in
+            if update.messageID == rejectedCheckIn.id, case .failed = update.status {
+                return true
+            }
+            return false
+        })
+
+        // Online + relay accepts -> starts `.sending`, transitions to `.sent` on confirmation, RAM-only.
+        coordinator.sendCrewCheckIn(.moving, location: beacon, to: crewGroup.peerID)
+        #expect(outbox.entries.isEmpty)
+        let confirmedCheckIn = try #require(context.appendedMessages.last?.message)
+        #expect(confirmedCheckIn.deliveryStatus == .sending)
+        #expect(pendingCallbacks.count == 1)
+        pendingCallbacks.removeFirst()(true)
+        #expect(context.deliveryStatusUpdates.contains { update in
+            update.messageID == confirmedCheckIn.id && update.status == .sent
+        })
+    }
+
+    @Test
+    func concurrentCoAdminRotationsAtSameEpochConvergeDeterministicallyRegardlessOfArrivalOrder() throws {
+        let alice = TestIdentity(seed: 0xA1, nickname: "alice")
+        let bob = TestIdentity(seed: 0xB2, nickname: "bob")
+        let carol = TestIdentity(seed: 0xC3, nickname: "carol")
+        let dave = TestIdentity(seed: 0xD4, nickname: "dave")
+
+        let baseKey = Data(repeating: 0x10, count: 32)
+        let baseGroup = BitchatGroup(
+            groupID: groupID,
+            name: "trail-crew",
+            epoch: 1,
+            members: [alice.member, bob.member, carol.member, dave.member],
+            creatorFingerprint: alice.fingerprint,
+            adminFingerprints: [alice.fingerprint, bob.fingerprint],
+            crewModeEnabled: true
+        )
+
+        // Two distinct epoch-2 keys produced concurrently by Alice and Bob while disconnected
+        let keyA = Data(repeating: 0x20, count: 32)
+        let keyB = Data(repeating: 0x90, count: 32)
+        let winningKey = keyA.lexicographicallyPrecedes(keyB) ? keyA : keyB
+
+        let groupA = BitchatGroup(
+            groupID: groupID,
+            name: "trail-crew-a",
+            epoch: 2,
+            members: [alice.member, bob.member, carol.member, dave.member],
+            creatorFingerprint: alice.fingerprint,
+            adminFingerprints: [alice.fingerprint, bob.fingerprint],
+            crewModeEnabled: true
+        )
+        let groupB = BitchatGroup(
+            groupID: groupID,
+            name: "trail-crew-b",
+            epoch: 2,
+            members: [alice.member, bob.member, carol.member, dave.member],
+            creatorFingerprint: alice.fingerprint,
+            adminFingerprints: [alice.fingerprint, bob.fingerprint],
+            crewModeEnabled: true
+        )
+
+        let payloadA = try #require(GroupStatePayload.makeSigned(
+            group: groupA,
+            key: keyA,
+            signerFingerprint: alice.fingerprint,
+            sign: alice.sign
+        )?.encode())
+        let payloadB = try #require(GroupStatePayload.makeSigned(
+            group: groupB,
+            key: keyB,
+            signerFingerprint: bob.fingerprint,
+            sign: bob.sign
+        )?.encode())
+
+        func makeNode(identity: TestIdentity, initialGroup: BitchatGroup, initialKey: Data) -> (MockChatGroupContext, ChatGroupCoordinator) {
+            let ctx = MockChatGroupContext(identity: identity)
+            _ = ctx.groupStore.upsert(initialGroup, key: initialKey)
+            ctx.fingerprintsByPeerID[alice.peerID] = alice.fingerprint
+            ctx.fingerprintsByPeerID[bob.peerID] = bob.fingerprint
+            return (ctx, ChatGroupCoordinator(context: ctx))
+        }
+
+        // Alice already holds A and receives B; Bob already holds B and receives A
+        let (aliceCtx, aliceCoord) = makeNode(identity: alice, initialGroup: groupA, initialKey: keyA)
+        let (bobCtx, bobCoord) = makeNode(identity: bob, initialGroup: groupB, initialKey: keyB)
+        // Carol receives A then B; Dave receives B then A
+        let (carolCtx, carolCoord) = makeNode(identity: carol, initialGroup: baseGroup, initialKey: baseKey)
+        let (daveCtx, daveCoord) = makeNode(identity: dave, initialGroup: baseGroup, initialKey: baseKey)
+
+        aliceCoord.handleGroupKeyUpdatePayload(from: bob.peerID, payload: payloadB)
+        bobCoord.handleGroupKeyUpdatePayload(from: alice.peerID, payload: payloadA)
+
+        carolCoord.handleGroupKeyUpdatePayload(from: alice.peerID, payload: payloadA)
+        carolCoord.handleGroupKeyUpdatePayload(from: bob.peerID, payload: payloadB)
+
+        daveCoord.handleGroupKeyUpdatePayload(from: bob.peerID, payload: payloadB)
+        daveCoord.handleGroupKeyUpdatePayload(from: alice.peerID, payload: payloadA)
+
+        // All four nodes MUST converge to the exact same winning key and group state
+        #expect(aliceCtx.groupStore.key(forGroupID: groupID) == winningKey)
+        #expect(bobCtx.groupStore.key(forGroupID: groupID) == winningKey)
+        #expect(carolCtx.groupStore.key(forGroupID: groupID) == winningKey)
+        #expect(daveCtx.groupStore.key(forGroupID: groupID) == winningKey)
+        #expect(aliceCtx.groupStore.group(withID: groupID)?.name == "trail-crew-a")
+        #expect(bobCtx.groupStore.group(withID: groupID)?.name == "trail-crew-a")
+        #expect(carolCtx.groupStore.group(withID: groupID)?.name == "trail-crew-a")
+        #expect(daveCtx.groupStore.group(withID: groupID)?.name == "trail-crew-a")
     }
 }

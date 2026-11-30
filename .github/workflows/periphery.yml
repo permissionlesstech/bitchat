@@ -41,11 +41,28 @@ jobs:
           persist-credentials: false
 
       - name: Install Periphery
-        # homebrew-core formula; the peripheryapp tap lags years behind.
+        # The upstream release zip, checked against the SHA-256 digest that
+        # GitHub lists for the asset. Not Homebrew: the upstream repository is
+        # archived, so homebrew-core disables its periphery formula on
+        # 2027-08-12, and `brew install periphery` fails after that date.
+        # 3.8.0 is the version that formula installs. The zip holds the
+        # `periphery` binary and the libIndexStore.dylib it loads.
         env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: brew install periphery
+          PERIPHERY_VERSION: "3.8.0"
+          PERIPHERY_SHA256: "07d4e286e31dd79164df39097e0b59f533c94badbe18158464a455ea88a166d7"
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/periphery"
+          mkdir -p "$dir"
+          curl --fail --show-error --silent --location \
+            --proto "=https" --proto-redir "=https" --tlsv1.2 \
+            --max-time 120 --retry 3 --retry-all-errors \
+            --output "$dir/periphery.zip" \
+            "https://github.com/peripheryapp/periphery/releases/download/$PERIPHERY_VERSION/periphery-$PERIPHERY_VERSION.zip"
+          echo "$PERIPHERY_SHA256  $dir/periphery.zip" | shasum -a 256 -c -
+          unzip -q "$dir/periphery.zip" -d "$dir"
+          "$dir/periphery" version
+          echo "$dir" >> "$GITHUB_PATH"
 
       - name: Scan for dead code
         # Config comes from .periphery.yml; known findings (mostly iOS-only

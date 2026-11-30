@@ -110,13 +110,12 @@ struct VoiceBurstPacket: Equatable {
     }
 
     static func decode(_ data: Data) -> VoiceBurstPacket? {
-        // Work on a re-based copy so subscripting is offset-safe.
-        let data = Data(data)
+        let base = data.startIndex
         guard data.count >= baseHeaderSize,
-              let seq: UInt16 = data[burstIDSize..<(burstIDSize + 2)].readBigEndian() else { return nil }
+              let seq: UInt16 = data[(base + burstIDSize)..<(base + burstIDSize + 2)].readBigEndian() else { return nil }
 
-        let burstID = data.prefix(burstIDSize)
-        let flags = data[burstIDSize + 2]
+        let burstID = Data(data[base..<(base + burstIDSize)])
+        let flags = data[base + burstIDSize + 2]
         let isGroupScoped = (flags & Flags.groupScoped) != 0
         let kindFlags = flags & Flags.kindMask
 
@@ -125,7 +124,7 @@ struct VoiceBurstPacket: Equatable {
         if isGroupScoped {
             let groupEnd = baseHeaderSize + groupIDSize
             guard data.count >= groupEnd else { return nil }
-            groupID = Data(data[baseHeaderSize..<groupEnd])
+            groupID = Data(data[(base + baseHeaderSize)..<(base + groupEnd)])
             payloadStart = groupEnd
         } else {
             groupID = nil
