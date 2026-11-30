@@ -34,6 +34,8 @@ struct BridgeServiceTests {
         var nickname = "tester"
 
         private(set) var published: [(event: NostrEvent, cell: String)] = []
+        /// Event ID -> the `fromOwnLocation` flag it was published with.
+        private(set) var publishedFromOwnLocation: [String: Bool] = [:]
 
         /// Published chat messages only — the fixture's own presence
         /// heartbeats (kind 20001, sent on enable) are filtered out.
@@ -70,8 +72,9 @@ struct BridgeServiceTests {
                 now: { clock.now },
                 verifyEventSignature: verifyEventSignature
             )
-            service.publishToRelays = { [weak self] event, cell in
+            service.publishToRelays = { [weak self] event, cell, fromOwnLocation in
                 self?.published.append((event, cell))
+                self?.publishedFromOwnLocation[event.id] = fromOwnLocation
             }
             service.openSubscription = { [weak self] cells in
                 self?.openedSubscriptions.append(cells)
@@ -301,6 +304,48 @@ struct BridgeServiceTests {
 
         fixture.service.resetForPanic()
         #expect(fixture.service.isCurrentCellFromOwnLocation == false)
+    }
+
+    /// Only this device's own events in a cell from its own fix depend on
+    /// location access. A carried deposit is a peer's event for the peer's
+    /// cell: a revocation must not drop it, in this cell or another one.
+    @Test func onlyOwnEventsInOwnLocationCellArePublishedAsFromOwnLocation() throws {
+        let fixture = Fixture(enabled: true) // own cell; enabling publishes presence
+        let ownPresence = try #require(fixture.published.first {
+            $0.event.kind == NostrProtocol.EventKind.geohashPresence.rawValue
+        })
+        fixture.service.bridgeOutgoing(content: "mine", senderPeerID: PeerID(str: "0011223344556677"), timestamp: Date())
+        let ownMessage = try #require(fixture.publishedMessages.last)
+
+        let sameCell = try makeRemoteEvent()
+        let otherCell = try makeRemoteEvent(cell: "9q8yyk")
+        let queuedWhileOffline = try makeRemoteEvent()
+        fixture.service.handleMeshCarrier(try carrier(sameCell, direction: .toBridge), from: PeerID(str: "aabbccdd00112233"), directedToUs: true)
+        fixture.service.handleMeshCarrier(try carrier(otherCell, direction: .toBridge, cell: "9q8yyk"), from: PeerID(str: "aabbccdd00112244"), directedToUs: true)
+        fixture.relaysConnected = false
+        fixture.service.handleMeshCarrier(try carrier(queuedWhileOffline, direction: .toBridge), from: PeerID(str: "aabbccdd00112255"), directedToUs: true)
+        fixture.relaysConnected = true
+        fixture.service.flushQueuedUplinks()
+
+        #expect(fixture.publishedFromOwnLocation[ownPresence.event.id] == true)
+        #expect(fixture.publishedFromOwnLocation[ownMessage.event.id] == true)
+        for carried in [sameCell, otherCell, queuedWhileOffline] {
+            #expect(fixture.publishedFromOwnLocation[carried.id] == false)
+        }
+
+        // A cell from a bridge peer: this device's own events do not depend on
+        // location access either.
+        fixture.locationCell = nil
+        fixture.meshAdvertisedCell = "u4prux"
+        fixture.service.refreshRendezvous()
+        fixture.advance(BridgeService.Limits.presenceIntervalSeconds)
+        fixture.service.publishPresence()
+        fixture.service.bridgeOutgoing(content: "mine too", senderPeerID: PeerID(str: "0011223344556677"), timestamp: Date())
+        let inPeerCell = fixture.published.filter { $0.cell == "u4prux" }
+        #expect(inPeerCell.count == 2)
+        for item in inPeerCell {
+            #expect(fixture.publishedFromOwnLocation[item.event.id] == false)
+        }
     }
 
     @Test func disablingClosesSubscriptionAndClearsState() {

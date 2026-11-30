@@ -494,14 +494,14 @@ private extension ChatViewModelBootstrapper {
         let bridge = BridgeService.shared
         let idBridge = viewModel.idBridge
 
-        bridge.publishToRelays = { [weak bridge] event, cell in
+        bridge.publishToRelays = { event, cell, fromOwnLocation in
             let isPresence = event.kind == NostrProtocol.EventKind.geohashPresence.rawValue
             Self.publishToGeoRelays(
                 event: event,
                 geohash: cell,
                 logPrefix: "🌉 Bridge",
                 queueIfDisconnected: !isPresence,
-                requiresLocationAuthorization: bridge?.isCurrentCellFromOwnLocation ?? false
+                requiresLocationAuthorization: fromOwnLocation
             )
         }
         bridge.openSubscription = { cells in

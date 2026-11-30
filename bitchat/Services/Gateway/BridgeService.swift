@@ -147,7 +147,9 @@ final class BridgeService: ObservableObject {
     // MARK: Wiring (set once by the bootstrapper; fakes in tests)
 
     /// Publishes a signed event to the geo relays for a cell.
-    var publishToRelays: (@MainActor (NostrEvent, String) -> Void)?
+    /// `fromOwnLocation` is true only for this device's own events in a cell
+    /// from its own location fix; carried peer events pass false.
+    var publishToRelays: (@MainActor (_ event: NostrEvent, _ cell: String, _ fromOwnLocation: Bool) -> Void)?
     /// Opens the rendezvous subscription for (cell + neighbors); events are
     /// fed back via `handleRendezvousEvent`.
     var openSubscription: (@MainActor ([String]) -> Void)?
@@ -226,8 +228,9 @@ final class BridgeService: ObservableObject {
     /// than a nearby bridge peer's announce.
     private var activeCellFromOwnLocation = false
     /// Whether the active (or resolved) rendezvous cell derives from this
-    /// device's own location fix, so queued sends for it drop on revocation
-    /// while peer-advertised bridging keeps working without location access.
+    /// device's own location fix, so this device's own queued sends for it
+    /// drop on revocation while peer-advertised bridging keeps working
+    /// without location access.
     var isCurrentCellFromOwnLocation: Bool {
         if activeCell != nil {
             return activeCellFromOwnLocation
@@ -488,7 +491,7 @@ final class BridgeService: ObservableObject {
         relayEngine.publishedEventIDs.insert(event.id)
         injectedMessageIDs.insert(event.id) // our own timeline already has it
         if relaysConnected?() ?? false {
-            publishToRelays?(event, cell)
+            publishToRelays?(event, cell, isCurrentCellFromOwnLocation)
         } else if let carrier = NostrCarrierPacket(direction: .toBridge, geohash: cell, event: event),
                   let payload = carrier.encode(),
                   let gateway = availableBridgePeers?().first {
@@ -509,7 +512,7 @@ final class BridgeService: ObservableObject {
         guard let identity = try? deriveIdentity?(cell),
               let event = try? NostrProtocol.createBridgePresenceEvent(cell: cell, senderIdentity: identity) else { return }
         relayEngine.publishedEventIDs.insert(event.id)
-        publishToRelays?(event, cell)
+        publishToRelays?(event, cell, activeCellFromOwnLocation)
     }
 
     /// Maintenance heartbeat while bridging: presence, participant pruning,
@@ -693,7 +696,9 @@ final class BridgeService: ObservableObject {
 
     private func publish(_ event: NostrEvent, cell: String) {
         relayEngine.publishedEventIDs.insert(event.id)
-        publishToRelays?(event, cell)
+        // A carried event is a peer's, for the peer's cell. It says nothing
+        // about this device's location, so revocation must not drop it.
+        publishToRelays?(event, cell, false)
         SecureLogger.info("🌉 Bridge: published carried event \(event.id.prefix(8))… for cell \(cell)", category: .courier)
     }
 
