@@ -183,7 +183,6 @@ public final class RelayWatcher: @unchecked Sendable {
             let pubkeys = self.store.allRegisteredPubkeys
             self.lock.withLock {
                 self.socketsByURL[url] = ws
-                self.lastSubscribedPubkeys = pubkeys
             }
             if let msg = self.makeSubscriptionFrame(for: pubkeys) {
                 ws.send(msg)
@@ -213,7 +212,6 @@ public final class RelayWatcher: @unchecked Sendable {
         let pubkeys = store.allRegisteredPubkeys
         lock.withLock {
             tasksByURL[url] = task
-            lastSubscribedPubkeys = pubkeys
         }
         task.resume()
         if let msg = makeSubscriptionFrame(for: pubkeys) {
