@@ -752,12 +752,11 @@ private extension ChatViewModelBootstrapper {
                     }
 
                     let key = identity.publicKeyHex.lowercased()
-                    let hasRegional = !viewModel.locationManager.availableChannels.isEmpty
                     let inRegional = viewModel.locationManager.availableChannels.contains {
                         $0.geohash == channel.geohash
                     }
 
-                    if isTeleported && hasRegional && !inRegional {
+                    if isTeleported && !inRegional {
                         viewModel.locationPresenceStore.markTeleported(key)
                     } else {
                         viewModel.locationPresenceStore.clearTeleported(key)
