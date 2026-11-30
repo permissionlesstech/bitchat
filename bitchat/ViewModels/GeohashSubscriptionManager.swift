@@ -56,7 +56,7 @@ protocol GeohashSubscriptionContext: AnyObject {
 
     // MARK: Location channels
     var isTeleported: Bool { get }
-    /// True when regional channels are known and the geohash is not one of them.
+    /// True unless a current regional fix places the device in `geohash`.
     func isGeohashOutsideRegionalChannels(_ geohash: String) -> Bool
 }
 
@@ -103,8 +103,7 @@ extension ChatViewModel: GeohashSubscriptionContext {
     }
 
     func isGeohashOutsideRegionalChannels(_ geohash: String) -> Bool {
-        let channels = locationManager.availableChannels
-        return !channels.isEmpty && !channels.contains { $0.geohash == geohash }
+        !locationManager.availableChannels.contains { $0.geohash == geohash }
     }
 }
 

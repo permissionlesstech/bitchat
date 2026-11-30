@@ -149,11 +149,9 @@ struct PlacesTabView<RoomContent: View>: View {
                     onSelectPlace: { gh, title in
                         let level = GeohashCoverage.level(forLength: gh.count)
                         let channel = GeohashChannel(level: level, geohash: gh)
-                        let inRegional = locationChannelsModel.availableChannels.contains { $0.geohash == gh }
-                        locationChannelsModel.markTeleported(for: gh, !inRegional && !locationChannelsModel.availableChannels.isEmpty)
                         activeLocationTitle = title
                         activeLocationChannel = channel
-                        locationChannelsModel.select(.location(channel))
+                        locationChannelsModel.selectPlaceChannel(channel)
                     },
                     onExplorePlaces: {
                         withAnimation(.easeInOut(duration: 0.16)) {
@@ -458,11 +456,9 @@ struct PlacesTabView<RoomContent: View>: View {
                         isHighPrecision: gh.count >= 6,
                         geohash: gh
                     ) {
-                        let inRegional = locationChannelsModel.availableChannels.contains { $0.geohash == gh }
-                        locationChannelsModel.markTeleported(for: gh, !inRegional && !locationChannelsModel.availableChannels.isEmpty)
                         activeLocationTitle = resolvedName
                         activeLocationChannel = channel
-                        locationChannelsModel.select(.location(channel))
+                        locationChannelsModel.selectPlaceChannel(channel)
                     }
                     .onAppear { locationChannelsModel.resolveBookmarkNameIfNeeded(for: gh) }
 
