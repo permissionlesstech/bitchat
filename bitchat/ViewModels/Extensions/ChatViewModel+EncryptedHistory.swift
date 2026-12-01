@@ -304,11 +304,6 @@ extension ChatViewModel {
     }
 
     func restorePersistedPrivateHistoryIfEnabled() {
-        if TestEnvironment.isRunningTests {
-            guard let snapshot = encryptedHistoryStore.load() else { return }
-            applyRestoredPrivateHistory(snapshot)
-            return
-        }
         encryptedHistoryStore.loadAsync { [weak self] snapshot in
             guard let self, !self.isPanicResetting else { return }
             let hadDeferredSave = self.encryptedHistoryStore.consumeDeferredSaveDuringLoad()

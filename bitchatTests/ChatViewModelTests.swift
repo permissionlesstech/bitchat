@@ -20,7 +20,8 @@ private func makeTestableViewModel(
     panicMediaWipe: (() throws -> Void)? = nil,
     panicRecoveryOperations: PanicRecoveryOperations? = nil,
     panicNetworkLifecycle: PanicNetworkLifecycle = .noop,
-    locationManager: LocationChannelManager = .shared
+    locationManager: LocationChannelManager = .shared,
+    encryptedHistoryStore: EncryptedHistoryStore? = nil
 ) -> (viewModel: ChatViewModel, transport: MockTransport) {
     let keychain = injectedKeychain ?? MockKeychain()
     let keychainHelper = MockKeychainHelper()
@@ -34,6 +35,7 @@ private func makeTestableViewModel(
         identityManager: identityManager,
         transport: transport,
         locationManager: locationManager,
+        encryptedHistoryStore: encryptedHistoryStore,
         panicMediaWipe: panicMediaWipe,
         panicRecoveryOperations: panicRecoveryOperations,
         panicNetworkLifecycle: panicNetworkLifecycle
@@ -1203,7 +1205,11 @@ struct ChatViewModelPrivateChatTests {
         #expect(!viewModel.hasSentReadReceipt("mine-before-rename"))
 
         // Flush encrypted history and confirm UserDefaults remains completely free of plaintext IDs.
-        viewModel.flushPersistedPrivateHistorySynchronously()
+        // The async history load defers saves until it ends, so flush until the file is written.
+        #expect(await TestHelpers.waitUntil({
+            viewModel.flushPersistedPrivateHistorySynchronously()
+            return FileManager.default.fileExists(atPath: historyURL.path)
+        }))
         #expect(defaults.object(forKey: "sentReadReceipts") == nil)
 
         // Simulate app relaunch with the same encrypted history file: restored chat
@@ -1225,7 +1231,7 @@ struct ChatViewModelPrivateChatTests {
             readReceiptsDefaults: defaults,
             encryptedHistoryStore: historyStore2
         )
-        #expect(viewModel2.hasSentReadReceipt("namesake-delivered"))
+        #expect(await TestHelpers.waitUntil({ viewModel2.hasSentReadReceipt("namesake-delivered") }))
         viewModel2.startPrivateChat(with: peerID)
         await Task.yield()
         #expect(transport2.sentReadReceipts.isEmpty)
@@ -1390,6 +1396,111 @@ struct ChatViewModelPrivateChatTests {
         )
         viewModel.appendGroupLiveVoiceMessage(fgVoice, to: groupPeerID)
         #expect(!viewModel.unreadPrivateMessages.contains(groupPeerID))
+    }
+}
+
+// MARK: - Encrypted History Restore Tests
+
+/// The view model restores sealed history with `loadAsync`, the same
+/// off-main path the app uses at cold launch.
+struct ChatViewModelHistoryRestoreTests {
+
+    private static let peerID = PeerID(str: "0011223344556699")
+
+    private static func historyURL() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("restore-history-\(UUID().uuidString).sealed")
+    }
+
+    @MainActor
+    private static func makeStore(at url: URL, keychain: MockKeychain) -> EncryptedHistoryStore {
+        EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: url,
+            persistenceEnabledProvider: { true }
+        )
+    }
+
+    private static func message(_ id: String) -> BitchatMessage {
+        BitchatMessage(
+            id: id,
+            sender: "alice",
+            content: id,
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: peerID
+        )
+    }
+
+    /// Seals one direct message, and the given timer, for `peerID` at `url`.
+    @MainActor
+    private static func writeHistory(
+        messageID: String,
+        timer: DisappearingTimer = .off,
+        to url: URL,
+        keychain: MockKeychain
+    ) {
+        let conversations = ConversationStore()
+        conversations.append(message(messageID), to: .directPeer(peerID))
+        let writer = makeStore(at: url, keychain: keychain)
+        writer.setTimer(timer, for: peerID)
+        writer.save(from: conversations, nostrKeyMapping: [:], synchronous: true)
+    }
+
+    @Test @MainActor
+    func restore_appliesSnapshotFromDiskAfterAsyncLoad() async {
+        let url = Self.historyURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let keychain = MockKeychain()
+        Self.writeHistory(messageID: "on-disk", to: url, keychain: keychain)
+
+        let (viewModel, _) = makeTestableViewModel(
+            encryptedHistoryStore: Self.makeStore(at: url, keychain: keychain)
+        )
+
+        // The file is read off the main actor, so nothing is restored yet.
+        #expect(viewModel.conversations.conversationsByID[.directPeer(Self.peerID)] == nil)
+        #expect(await TestHelpers.waitUntil({
+            viewModel.conversations.conversationsByID[.directPeer(Self.peerID)]?.messages.map(\.id) == ["on-disk"]
+        }))
+    }
+
+    @Test @MainActor
+    func restore_withoutHistoryFile_keepsLiveChatAndAllowsSaves() async {
+        let url = Self.historyURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (viewModel, _) = makeTestableViewModel(
+            encryptedHistoryStore: Self.makeStore(at: url, keychain: MockKeychain())
+        )
+        viewModel.seedPrivateChat([Self.message("live")], for: Self.peerID)
+
+        // Saves wait while the load runs. After the empty load ends, a flush writes the file.
+        #expect(await TestHelpers.waitUntil({
+            viewModel.flushPersistedPrivateHistorySynchronously()
+            return FileManager.default.fileExists(atPath: url.path)
+        }))
+        #expect(viewModel.conversations.conversationsByID[.directPeer(Self.peerID)]?.messages.map(\.id) == ["live"])
+    }
+
+    @Test @MainActor
+    func restore_dropsSnapshotWhenPanicResetIsInProgress() async {
+        let url = Self.historyURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let keychain = MockKeychain()
+        Self.writeHistory(messageID: "on-disk", timer: .days7, to: url, keychain: keychain)
+        let store = Self.makeStore(at: url, keychain: keychain)
+        let (viewModel, _) = makeTestableViewModel(encryptedHistoryStore: store)
+
+        // Set only the flag: a full panic wipe also resets the store, which
+        // drops the snapshot before the view model guard runs.
+        viewModel.isPanicResetting = true
+        // The store applies the sealed timer just before it calls the view model.
+        #expect(await TestHelpers.waitUntil({ store.timer(for: Self.peerID) == .days7 }))
+        viewModel.isPanicResetting = false
+
+        #expect(viewModel.conversations.conversationsByID[.directPeer(Self.peerID)] == nil)
     }
 }
 
