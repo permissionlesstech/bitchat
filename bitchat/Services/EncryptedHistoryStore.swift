@@ -198,6 +198,7 @@ final class EncryptedHistoryStore: ObservableObject {
 
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
+    private let onTimerBecameEphemeral: () -> Void
     private let persistenceEnabledProvider: () -> Bool
     private var cachedKey: SymmetricKey?
     /// True when a transient Keychain or disk failure prevented reading durable
@@ -220,6 +221,7 @@ final class EncryptedHistoryStore: ObservableObject {
         keychain: KeychainManagerProtocol,
         persistsToDisk: Bool = true,
         fileURL: URL? = nil,
+        onTimerBecameEphemeral: @escaping () -> Void = {},
         persistenceEnabledProvider: @escaping () -> Bool = { PrivacyModeSettings.persistPrivateHistory }
     ) {
         self.keychain = keychain
@@ -230,6 +232,7 @@ final class EncryptedHistoryStore: ObservableObject {
             fileName: "private-chats.sealed",
             protection: .untilFirstUserAuthentication
         )
+        self.onTimerBecameEphemeral = onTimerBecameEphemeral
         self.persistenceEnabledProvider = persistenceEnabledProvider
     }
 
@@ -240,10 +243,14 @@ final class EncryptedHistoryStore: ObservableObject {
     }
 
     func setTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
+        let becameEphemeral = timer == .ephemeral && self.timer(for: peerID) != .ephemeral
         if timer == .off {
             timers.removeValue(forKey: peerID)
         } else {
             timers[peerID] = timer
+        }
+        if becameEphemeral {
+            onTimerBecameEphemeral()
         }
     }
 

@@ -804,7 +804,14 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         )
         self.encryptedHistoryStore = encryptedHistoryStore ?? EncryptedHistoryStore(
             keychain: keychain,
-            persistsToDisk: !TestEnvironment.isRunningTests
+            persistsToDisk: !TestEnvironment.isRunningTests,
+            onTimerBecameEphemeral: {
+                #if os(iOS)
+                if !TestEnvironment.isRunningTests {
+                    PrivacyScreen.clearCachedSnapshots()
+                }
+                #endif
+            }
         )
         self.idBridge = idBridge
         self.identityManager = identityManager

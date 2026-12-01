@@ -546,6 +546,33 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         XCTAssertEqual(store.timer(for: aliasA), .off)
         XCTAssertEqual(store.timer(for: aliasB), .hours24)
     }
+
+    func test_ramOnlyTimerTransitionNotifiesForDirectAndAliasUpdates() {
+        var transitionCount = 0
+        let store = EncryptedHistoryStore(
+            keychain: MockKeychain(),
+            persistsToDisk: false,
+            onTimerBecameEphemeral: { transitionCount += 1 }
+        )
+        let source = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let reconciled = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let migrated = PeerID(str: "cccccccccccccccc")
+
+        store.setTimer(.hours24, for: source)
+        XCTAssertEqual(transitionCount, 0)
+        store.setTimer(.ephemeral, for: source)
+        XCTAssertEqual(transitionCount, 1)
+
+        store.reconcileTimer(from: source, to: reconciled)
+        XCTAssertEqual(store.timer(for: reconciled), .ephemeral)
+        XCTAssertEqual(transitionCount, 2)
+        store.reconcileTimer(from: source, to: reconciled)
+        XCTAssertEqual(transitionCount, 2)
+
+        store.migrateTimer(from: reconciled, to: migrated)
+        XCTAssertEqual(store.timer(for: migrated), .ephemeral)
+        XCTAssertEqual(transitionCount, 3)
+    }
 }
 
 final class FriendInviteTests: XCTestCase {
