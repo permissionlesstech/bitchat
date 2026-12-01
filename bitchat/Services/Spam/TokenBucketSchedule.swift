@@ -93,7 +93,22 @@ struct TokenBucketSchedule {
     }
 
     /// Folds entries before `cutoff` into the checkpoint.
-    mutating func prune(before cutoff: TimeInterval) {
+    ///
+    /// `notAfter` is the newest time the caller still trusts (the filter's
+    /// clock). A backward step leaves a checkpoint and tail in the future.
+    /// New messages are then clamped onto that checkpoint, refill never runs,
+    /// and the sender stays hidden until wall time catches the old clock.
+    /// Those entries were stamped by a clock that no longer agrees with
+    /// `notAfter`, so the schedule starts over at full capacity.
+    mutating func prune(before cutoff: TimeInterval, notAfter: TimeInterval) {
+        if let newest = tailTime ?? checkpoint, newest > notAfter {
+            entries.removeAll()
+            checkpoint = nil
+            checkpointTokens = buckets.map(\.capacity)
+            tailTokens = checkpointTokens
+            tailTime = nil
+            return
+        }
         var folded = 0
         while folded < entries.count && entries[folded].time < cutoff {
             let entry = entries[folded]

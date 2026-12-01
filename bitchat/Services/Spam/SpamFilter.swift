@@ -157,7 +157,7 @@ final class SpamFilter: @unchecked Sendable {
         )
         activity += 1
         state.lastActive = activity
-        state.rate.prune(before: oldestTrusted)
+        state.rate.prune(before: oldestTrusted, notAfter: now)
 
         let repetition = config.repetition
         let text = isText ? RepetitionDetector.normalize(content, maxLength: repetition.maxAnalyzedLength) : nil

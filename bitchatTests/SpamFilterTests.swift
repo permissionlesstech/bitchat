@@ -449,6 +449,19 @@ import Testing
         }
     }
 
+    @Test func backwardClockStepDoesNotFreezeTheMessageBucket() {
+        let start = Date(timeIntervalSince1970: 10_000)
+        var now = start
+        let filter = SpamFilter(clock: { now })
+        for i in 0..<6 {
+            let verdict = filter.check(senderKey: "alice", messageID: "m\(i)", content: "hi \(i)", timestamp: now)
+            #expect(verdict == .allowed)
+        }
+        #expect(filter.check(senderKey: "alice", messageID: "full", content: "hi full", timestamp: now) == .messageRate)
+        now = Date(timeIntervalSince1970: 9_000)
+        #expect(filter.check(senderKey: "alice", messageID: "after-step", content: "hi again", timestamp: now) == .allowed)
+    }
+
     @Test func bucketShortcutForInOrderMessagesMatchesAFullReplay() {
         // Reference: replay every admitted message from full buckets each time.
         let configs = [TokenBucketConfig(capacity: 3, refillPerSecond: 0.2), TokenBucketConfig(capacity: 50, refillPerSecond: 2)]
