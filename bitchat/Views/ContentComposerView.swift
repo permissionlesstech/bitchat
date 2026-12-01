@@ -82,22 +82,10 @@ struct ContentComposerView: View {
             }
 
             HStack(alignment: .center, spacing: 4) {
-                TextField(
-                    "",
-                    text: $draftModel.messageText,
-                    prompt: Text(placeholderText)
-                        .foregroundColor(palette.secondary.opacity(0.6))
-                )
+                messageTextField
                 .textFieldStyle(.plain)
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
-                .focused(isTextFieldFocused)
-                .autocorrectionDisabled(
-                    Self.shouldDisableAutocorrection(
-                        for: draftModel.messageText,
-                        isAutocompleting: autocompleteModel.isShowingAutocomplete(for: draftModel.id)
-                    )
-                )
                 #if os(iOS)
                 .textInputAutocapitalization(.sentences)
                 #endif
@@ -167,12 +155,67 @@ struct ContentComposerView: View {
 }
 
 extension ContentComposerView {
-    static func shouldDisableAutocorrection(for text: String, isAutocompleting: Bool) -> Bool {
-        isAutocompleting || text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+    static func shouldDisableAutocorrection(for text: String, at insertionPoint: String.Index? = nil) -> Bool {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
+            return true
+        }
+
+        let prefix = text[..<(insertionPoint ?? text.endIndex)]
+        let reversedToken = prefix.reversed().prefix { !$0.isWhitespace }
+        let token = String(reversedToken.reversed())
+
+        if AutocompleteService.mentionPrefix(in: token, cursorPosition: token.count) != nil {
+            return true
+        }
+
+        guard let hashIndex = token.lastIndex(of: "#") else { return false }
+        let suffix = token[token.index(after: hashIndex)...]
+        if hashIndex == token.startIndex {
+            return suffix.isEmpty || Geohash.isValidGeohash(String(suffix))
+        }
+
+        // A nickname can end with a four-digit hexadecimal discriminator.
+        guard suffix.count <= 4, suffix.allSatisfy(\.isHexDigit) else { return false }
+        let nicknameEnd = token.distance(from: token.startIndex, to: hashIndex)
+        return AutocompleteService.mentionPrefix(in: token, cursorPosition: nicknameEnd)?.isEmpty == false
+    }
+}
+
+@available(iOS 18.0, macOS 15.0, *)
+private struct ComposerTextField: View {
+    @Binding var text: String
+    let prompt: Text
+    var focus: FocusState<Bool>.Binding
+    @State private var selection: TextSelection?
+
+    var body: some View {
+        TextField("", text: $text, selection: $selection, prompt: prompt)
+            .focused(focus)
+            .autocorrectionDisabled(ContentComposerView.shouldDisableAutocorrection(for: text, at: insertionPoint))
+    }
+
+    private var insertionPoint: String.Index? {
+        guard let selection, case let .selection(range) = selection.indices else { return nil }
+        let index = range.lowerBound
+        guard index >= text.startIndex, index <= text.endIndex else { return nil }
+        return index.samePosition(in: text)
     }
 }
 
 private extension ContentComposerView {
+    @ViewBuilder
+    var messageTextField: some View {
+        let prompt = Text(placeholderText).foregroundColor(palette.secondary.opacity(0.6))
+        if #available(iOS 18.0, macOS 15.0, *) {
+            ComposerTextField(text: $draftModel.messageText, prompt: prompt, focus: isTextFieldFocused)
+        } else {
+            // Older SwiftUI text fields expose the draft text without the selection.
+            TextField("", text: $draftModel.messageText, prompt: prompt)
+                .focused(isTextFieldFocused)
+                .autocorrectionDisabled(Self.shouldDisableAutocorrection(for: draftModel.messageText))
+        }
+    }
+
     /// Static localized strings hoisted out of `body` so each keystroke in the
     /// composer doesn't perform repeated bundle lookups.
     enum Strings {
