@@ -113,79 +113,23 @@ final class MeshTopologyTracker {
         guard let source = sanitize(start), let target = sanitize(goal) else { return nil }
         if source == target { return [] } // Direct connection, no intermediate hops
 
-        return queue.sync {
-            let freshnessDeadline = now.addingTimeInterval(-Self.routeFreshnessThreshold)
-            func meetsRequiredVersion(_ peer: RoutingID) -> Bool {
-                guard let requiringVersion else { return true }
-                return (observedVersions[peer]?.version ?? 1) >= requiringVersion
+        let found: [RoutingID]? = queue.sync {
+            let versions = observedVersions.mapValues {
+                MeshRouteFinder.VersionStamp(version: $0.version, seenAt: $0.seenAt)
             }
-
-            // BFS with flat (node, depth) queue and parent map to avoid
-            // copying full paths on every edge and O(n) Array.removeFirst().
-            var visited: Set<RoutingID> = [source]
-            var parent: [RoutingID: RoutingID] = [:]
-            var queueNodes: [(node: RoutingID, depth: Int)] = [(source, 0)]
-            var head = 0
-
-            while head < queueNodes.count {
-                let (last, depth) = queueNodes[head]
-                head += 1
-
-                // Limit path length (source + maxHops intermediate + target)
-                // depth == 0 is source; depth == maxHops means next hop is maxHops + 1 edges (maxHops intermediates).
-                if depth > maxHops { continue }
-
-                // Get neighbors that 'last' claims to see
-                guard let neighbors = claims[last] else { continue }
-
-                // Check if 'last' node's topology info is fresh
-                guard let lastSeenTime = lastSeen[last], lastSeenTime > freshnessDeadline else {
-                    continue // Skip stale nodes
-                }
-
-                for neighbor in neighbors {
-                    if visited.contains(neighbor) { continue }
-
-                    // Version gate: skip nodes not known to speak the
-                    // required protocol version.
-                    guard meetsRequiredVersion(neighbor) else { continue }
-
-                    // CONFIRMED EDGE CHECK:
-                    // 'last' claims 'neighbor' (checked above)
-                    // Does 'neighbor' claim 'last'?
-                    guard let neighborClaims = claims[neighbor],
-                          neighborClaims.contains(last) else {
-                        continue
-                    }
-
-                    // Check if 'neighbor' node's topology info is fresh
-                    guard let neighborSeenTime = lastSeen[neighbor], neighborSeenTime > freshnessDeadline else {
-                        continue // Skip edges to stale nodes
-                    }
-
-                    if neighbor == target {
-                        // Reconstruct only intermediate hops: [I1, I2, ...]
-                        var hops: [Data] = []
-                        hops.reserveCapacity(depth)
-                        var current = last
-                        while current != source {
-                            hops.append(unpack(current))
-                            guard let prev = parent[current] else { break }
-                            current = prev
-                        }
-                        hops.reverse()
-                        return hops
-                    }
-
-                    visited.insert(neighbor)
-                    if depth < maxHops {
-                        parent[neighbor] = last
-                        queueNodes.append((neighbor, depth + 1))
-                    }
-                }
-            }
-            return nil
+            return MeshRouteFinder.route(
+                from: source,
+                to: target,
+                claims: claims,
+                lastSeen: lastSeen,
+                observedVersions: versions,
+                maxHops: maxHops,
+                requiringVersion: requiringVersion,
+                now: now,
+                freshness: Self.routeFreshnessThreshold
+            )
         }
+        return found?.map(unpack)
     }
 
     // MARK: - Helpers
