@@ -2452,6 +2452,30 @@ struct AppLockModelTests {
     }
 
     @Test @MainActor
+    func automaticPromptRunsOncePerLock() {
+        var prompts = 0
+        let model = AppLockModel(
+            isEnabledProvider: { true },
+            authenticate: { completion in
+                prompts += 1
+                completion(false)
+            }
+        )
+
+        model.requestUnlock(automatic: true)
+        model.requestUnlock(automatic: true)
+        #expect(prompts == 1)
+        #expect(model.isLocked)
+
+        model.requestUnlock()
+        #expect(prompts == 2)
+
+        model.lockIfEnabled()
+        model.requestUnlock(automatic: true)
+        #expect(prompts == 3)
+    }
+
+    @Test @MainActor
     func appLockSettingDefaultsToOffAndResets() {
         let suite = "AppLockSettingsTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

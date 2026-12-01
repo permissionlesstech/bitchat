@@ -47,7 +47,7 @@ struct AppLockScreen: View {
             }
         }
         .onAppear {
-            model.requestUnlock()
+            model.requestUnlock(automatic: true)
         }
         .accessibilityAddTraits(.isModal)
     }

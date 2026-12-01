@@ -49,6 +49,8 @@ final class AppLockModel: ObservableObject {
     /// attempt (e.g. Face ID resolving just as the app backgrounded and
     /// re-locked) cannot clear the new lock.
     private var lockGeneration = 0
+    /// Lock generation that already received the appear-time prompt.
+    private var automaticPromptGeneration: Int?
 
     /// Providers are injectable so tests drive the lock without LAContext
     /// or the shared UserDefaults.
@@ -72,12 +74,21 @@ final class AppLockModel: ObservableObject {
     func lockIfEnabled() {
         guard isEnabledProvider() else { return }
         lockGeneration &+= 1
+        automaticPromptGeneration = nil
         isAuthenticating = false
         isLocked = true
     }
 
-    func requestUnlock() {
+    /// `automatic` is the appear-time prompt. It runs once per lock
+    /// generation so a cancelled Face ID sheet is not immediately shown
+    /// again when SwiftUI re-fires `onAppear`. The unlock button passes
+    /// `false` and can always retry.
+    func requestUnlock(automatic: Bool = false) {
         guard isLocked, !isAuthenticating else { return }
+        if automatic {
+            guard automaticPromptGeneration != lockGeneration else { return }
+            automaticPromptGeneration = lockGeneration
+        }
         isAuthenticating = true
         let generation = lockGeneration
         authenticate { [weak self] success in
