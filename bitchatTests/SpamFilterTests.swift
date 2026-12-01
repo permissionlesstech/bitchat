@@ -136,6 +136,8 @@ import Testing
         #expect(LinkCounter.count("mail me at someone@example.com e.g. today") == 0)
         #expect(LinkCounter.count("pi is 3.14, version v1.2.3") == 0)
         #expect(LinkCounter.count("https://a.example/x, www.b.example and c.example.") == 3)
+        #expect(LinkCounter.count("foo.bar-baz.com and foo.bar1") == 1)
+        #expect(LinkCounter.count("visit https://example.com/ü") == 1)
     }
 
     // MARK: - Repeated messages
