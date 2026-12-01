@@ -91,9 +91,12 @@ struct MessageRateLimiterTests {
         let future = Date(timeIntervalSince1970: 10_000)
         let stepped = Date(timeIntervalSince1970: 9_000)
 
-        #expect(limiter.allow(senderKey: "s", contentKey: "c", now: future))
-        #expect(!limiter.allow(senderKey: "s", contentKey: "c2", now: stepped))
-        #expect(limiter.allow(senderKey: "s", contentKey: "c3", now: stepped.addingTimeInterval(1)))
+        let filled = limiter.allow(senderKey: "s", contentKey: "c", now: future)
+        let atStep = limiter.allow(senderKey: "s", contentKey: "c2", now: stepped)
+        let afterOneSecond = limiter.allow(senderKey: "s", contentKey: "c3", now: stepped.addingTimeInterval(1))
+        #expect(filled)
+        #expect(!atStep)
+        #expect(afterOneSecond)
     }
 
     @Test func backwardClockStepKeepsTheActiveSenderInTheMap() {
@@ -108,15 +111,22 @@ struct MessageRateLimiterTests {
         )
         let future = Date(timeIntervalSince1970: 10_000)
         let stepped = Date(timeIntervalSince1970: 9_000)
+        let later = stepped.addingTimeInterval(1)
 
-        #expect(limiter.allow(senderKey: "active", contentKey: "a", now: future))
-        #expect(limiter.allow(senderKey: "quiet", contentKey: "b", now: future))
-        #expect(!limiter.allow(senderKey: "active", contentKey: "a2", now: stepped))
-        #expect(limiter.allow(senderKey: "third", contentKey: "c", now: stepped.addingTimeInterval(1)))
+        let activeFirst = limiter.allow(senderKey: "active", contentKey: "a", now: future)
+        let quietFirst = limiter.allow(senderKey: "quiet", contentKey: "b", now: future)
+        let activeAtStep = limiter.allow(senderKey: "active", contentKey: "a2", now: stepped)
+        let third = limiter.allow(senderKey: "third", contentKey: "c", now: later)
         // active was touched after the step, so the quiet key is the one evicted.
         // A fresh bucket would have allowed active; the surviving one is still empty.
-        #expect(!limiter.allow(senderKey: "active", contentKey: "a3", now: stepped.addingTimeInterval(1)))
-        #expect(limiter.allow(senderKey: "quiet", contentKey: "b2", now: stepped.addingTimeInterval(1)))
+        let activeStillEmpty = limiter.allow(senderKey: "active", contentKey: "a3", now: later)
+        let quietWasEvicted = limiter.allow(senderKey: "quiet", contentKey: "b2", now: later)
+        #expect(activeFirst)
+        #expect(quietFirst)
+        #expect(!activeAtStep)
+        #expect(third)
+        #expect(!activeStillEmpty)
+        #expect(quietWasEvicted)
     }
 
     @Test("Bucket maps evict entries at configured caps")
