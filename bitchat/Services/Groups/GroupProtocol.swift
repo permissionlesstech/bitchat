@@ -11,7 +11,6 @@
 //
 
 import BitFoundation
-import BitSecp256k1
 import CryptoKit
 import Foundation
 import Security

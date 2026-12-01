@@ -12,7 +12,6 @@ import Combine
 import CryptoKit
 import Foundation
 import Security
-import Tor
 #if os(iOS)
 import UIKit
 #endif
