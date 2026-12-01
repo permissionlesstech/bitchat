@@ -53,11 +53,25 @@ struct BLESourceRouteFailureCache {
         guard var state = states[recipient] else { return true }
 
         if let until = state.suppressedUntil {
-            guard now >= until else { return false }
-            state.suppressedUntil = nil
+            // A suppression is at most `suppressionSeconds` ahead of the
+            // clock that set it. A larger gap means that clock has stepped
+            // backward and `until` is no longer a live hold-down.
+            if until.timeIntervalSince(now) > config.suppressionSeconds {
+                state.suppressedUntil = nil
+            } else if now < until {
+                states[recipient] = state
+                return false
+            } else {
+                state.suppressedUntil = nil
+            }
         }
 
-        if let pending = state.pendingSince,
+        if let pending = state.pendingSince, pending > now {
+            // The routed send was stamped in the future. Leaving it pending
+            // means the confirmation window never elapses on this clock, so
+            // a dead source route never falls back to flooding.
+            state.pendingSince = nil
+        } else if let pending = state.pendingSince,
            now.timeIntervalSince(pending) > config.confirmationWindowSeconds {
             state.pendingSince = nil
             state.suppressedUntil = now.addingTimeInterval(config.suppressionSeconds)
@@ -91,7 +105,7 @@ struct BLESourceRouteFailureCache {
         let pendingRetention = config.confirmationWindowSeconds + config.suppressionSeconds
         states = states.filter { _, state in
             if let until = state.suppressedUntil, now < until { return true }
-            if let pending = state.pendingSince,
+            if let pending = state.pendingSince, pending <= now,
                now.timeIntervalSince(pending) <= pendingRetention {
                 return true
             }
