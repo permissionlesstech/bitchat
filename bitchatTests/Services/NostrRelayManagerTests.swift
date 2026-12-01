@@ -2483,6 +2483,100 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(context.sessionFactory.requestedURLs.isEmpty)
     }
 
+    @MainActor
+    func test_keepalivePing_duplicatePongCallbacksDoNotCrashOrDuplicateDisconnect() async {
+        let relayURL = "wss://keepalive-double-pong.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relayURL])
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+        guard let connection = context.sessionFactory.latestConnection(for: relayURL) else {
+            return XCTFail("Expected relay connection")
+        }
+
+        // Simulate CFNetwork invoking pongReceiveHandler twice on a background queue:
+        // first a pong, then a stale error from concurrent teardown/race.
+        connection.deferPingCompletions = true
+        context.manager.debugScheduleKeepalivePing(for: relayURL, intervalSeconds: 0.01)
+
+        let firstPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(firstPingSent)
+        let firstHandler = connection.popPendingPingHandler()
+        let transientError = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorNetworkConnectionLost,
+            userInfo: [NSLocalizedDescriptionKey: "socket dropped"]
+        )
+        await withCheckedContinuation { done in
+            DispatchQueue.global().async {
+                firstHandler?(nil)
+                firstHandler?(transientError)
+                done.resume()
+            }
+        }
+
+        // First callback (nil) won: relay stays connected and schedules the next keepalive ping.
+        let secondPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(secondPingSent)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, true)
+        XCTAssertEqual(context.scheduler.scheduled.count, 0)
+
+        // Now fail the second keepalive ping twice; must disconnect cleanly once.
+        let secondHandler = connection.popPendingPingHandler()
+        await withCheckedContinuation { done in
+            DispatchQueue.global().async {
+                secondHandler?(transientError)
+                secondHandler?(transientError)
+                done.resume()
+            }
+        }
+
+        let disconnected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == false &&
+            context.scheduler.scheduled.count == 1
+        }
+        XCTAssertTrue(disconnected)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts, 1)
+    }
+
+    @MainActor
+    func test_keepalivePing_staleCallbackAfterRetryDoesNotAffectNewConnection() async {
+        let relayURL = "wss://keepalive-stale-retry.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relayURL])
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+        guard let oldConnection = context.sessionFactory.latestConnection(for: relayURL) else {
+            return XCTFail("Expected initial connection")
+        }
+
+        oldConnection.deferPingCompletions = true
+        context.manager.debugScheduleKeepalivePing(for: relayURL, intervalSeconds: 0.01)
+        let pingSent = await waitUntil { oldConnection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(pingSent)
+        let staleHandler = oldConnection.popPendingPingHandler()
+
+        // Replace the connection before the old keepalive ping responds.
+        context.manager.retryConnection(to: relayURL)
+        let reconnected = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL) !== oldConnection &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(reconnected)
+        let newConnection = context.sessionFactory.latestConnection(for: relayURL)
+
+        // Resolving the stale ping with an error must not tear down the replacement socket.
+        staleHandler?(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertTrue(context.sessionFactory.latestConnection(for: relayURL) === newConnection)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, true)
+    }
+
     private func makeContext(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data> = [],
@@ -2761,8 +2855,20 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol {
         }
     }
 
+    var deferPingCompletions = false
+    private(set) var pendingPingHandlers: [(Error?) -> Void] = []
+
     func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
-        pongReceiveHandler(pingError)
+        if deferPingCompletions {
+            pendingPingHandlers.append(pongReceiveHandler)
+        } else {
+            pongReceiveHandler(pingError)
+        }
+    }
+
+    func popPendingPingHandler() -> ((Error?) -> Void)? {
+        guard !pendingPingHandlers.isEmpty else { return nil }
+        return pendingPingHandlers.removeFirst()
     }
 
     func fail(error: Error) {

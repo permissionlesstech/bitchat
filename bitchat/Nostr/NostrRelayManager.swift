@@ -1,6 +1,7 @@
 import BitLogger
 import Foundation
 import Combine
+import os
 
 /// Manages WebSocket connections to Nostr relays
 @MainActor
@@ -205,6 +206,8 @@ final class NostrRelayManager: ObservableObject {
     /// Per-relay keepalive ping tasks so silently dead Tor circuits / half-open
     /// mobile TCP sockets are detected without polluting `dependencies.scheduleAfter`.
     private var keepaliveTasks: [String: Task<Void, Never>] = [:]
+    /// Per-relay tokens invalidating in-flight keepalive ping callbacks when cancelled.
+    private var keepaliveTokens: [String: UUID] = [:]
 
     // Per-relay off-main inbound pipeline: raw socket frames are parsed and
     // Schnorr-verified in arrival order OFF the main actor (this is the single
@@ -1440,10 +1443,12 @@ final class NostrRelayManager: ObservableObject {
     private static let keepalivePingIntervalSeconds: TimeInterval = 45.0
 
     private func cancelKeepaliveTask(for relayUrl: String) {
+        keepaliveTokens.removeValue(forKey: relayUrl)
         keepaliveTasks.removeValue(forKey: relayUrl)?.cancel()
     }
 
     private func cancelAllKeepaliveTasks() {
+        keepaliveTokens.removeAll(keepingCapacity: false)
         for task in keepaliveTasks.values {
             task.cancel()
         }
@@ -1456,31 +1461,74 @@ final class NostrRelayManager: ObservableObject {
     private func scheduleKeepalivePing(
         for relayUrl: String,
         connection: NostrRelayConnectionProtocol,
-        generation: Int
+        generation: Int,
+        intervalSeconds: TimeInterval = keepalivePingIntervalSeconds,
+        ignoreTestGuard: Bool = false
     ) {
-        guard !TestEnvironment.isRunningTests else { return }
+        guard ignoreTestGuard || !TestEnvironment.isRunningTests else { return }
         cancelKeepaliveTask(for: relayUrl)
-        let intervalNs = UInt64(Self.keepalivePingIntervalSeconds * 1_000_000_000)
+        let token = UUID()
+        keepaliveTokens[relayUrl] = token
+        let intervalNs = UInt64(max(0, intervalSeconds) * 1_000_000_000)
         keepaliveTasks[relayUrl] = Task { @MainActor [weak self, weak connection] in
-            while !Task.isCancelled {
+            if intervalNs > 0 {
                 try? await Task.sleep(nanoseconds: intervalNs)
-                guard !Task.isCancelled,
-                      let self,
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  let connection,
+                  self.keepaliveTokens[relayUrl] == token,
+                  self.connectionGeneration == generation,
+                  self.connections[relayUrl] === connection else { return }
+            self.sendKeepalivePing(
+                for: relayUrl,
+                connection: connection,
+                generation: generation,
+                token: token,
+                intervalSeconds: intervalSeconds,
+                ignoreTestGuard: ignoreTestGuard
+            )
+        }
+    }
+
+    private func sendKeepalivePing(
+        for relayUrl: String,
+        connection: NostrRelayConnectionProtocol,
+        generation: Int,
+        token: UUID,
+        intervalSeconds: TimeInterval,
+        ignoreTestGuard: Bool
+    ) {
+        // Avoid CheckedContinuation around URLSessionWebSocketTask.sendPing:
+        // CFNetwork can invoke pongReceiveHandler more than once on concurrent
+        // pong/teardown (which fatal-errors CheckedContinuation.resume) or drop
+        // it on invalidation (which leaks the continuation). Gate the callback
+        // with a one-shot lock and reschedule the next sleep after pong returns.
+        let handled = OSAllocatedUnfairLock(initialState: false)
+        connection.sendPing { [weak self, weak connection] error in
+            let shouldHandle = handled.withLock { alreadyHandled -> Bool in
+                if alreadyHandled { return false }
+                alreadyHandled = true
+                return true
+            }
+            guard shouldHandle else { return }
+            Task { @MainActor [weak self, weak connection] in
+                guard let self,
                       let connection,
+                      self.keepaliveTokens[relayUrl] == token,
                       self.connectionGeneration == generation,
                       self.connections[relayUrl] === connection else { return }
-                let pingError: Error? = await withCheckedContinuation { continuation in
-                    connection.sendPing { error in
-                        continuation.resume(returning: error)
-                    }
-                }
-                guard !Task.isCancelled,
-                      self.connectionGeneration == generation,
-                      self.connections[relayUrl] === connection else { return }
-                if let pingError {
-                    SecureLogger.debug("💔 Relay keepalive ping failed for \(relayUrl): \(pingError.localizedDescription)", category: .nostr)
-                    self.handleDisconnection(relayUrl: relayUrl, error: pingError, connection: connection)
-                    return
+                if let error {
+                    SecureLogger.debug("💔 Relay keepalive ping failed for \(relayUrl): \(error.localizedDescription)", category: .nostr)
+                    self.handleDisconnection(relayUrl: relayUrl, error: error, connection: connection)
+                } else {
+                    self.scheduleKeepalivePing(
+                        for: relayUrl,
+                        connection: connection,
+                        generation: generation,
+                        intervalSeconds: intervalSeconds,
+                        ignoreTestGuard: ignoreTestGuard
+                    )
                 }
             }
         }
@@ -1896,6 +1944,18 @@ final class NostrRelayManager: ObservableObject {
 
     func debugFlushMessageQueue() {
         flushMessageQueue(for: nil)
+    }
+
+    func debugScheduleKeepalivePing(for relayUrl: String, intervalSeconds: TimeInterval) {
+        let normalized = NostrRelayURL.normalized(relayUrl) ?? relayUrl
+        guard let connection = connections[normalized] else { return }
+        scheduleKeepalivePing(
+            for: normalized,
+            connection: connection,
+            generation: connectionGeneration,
+            intervalSeconds: intervalSeconds,
+            ignoreTestGuard: true
+        )
     }
     #endif
     
