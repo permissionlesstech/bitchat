@@ -16,6 +16,7 @@ import SwiftUI
 struct EncryptedRemoteMediaMessageView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
+    @Environment(\.openImagePreview) private var openImagePreview
     @ThemedPalette private var palette
     @Environment(ConversationUIModel.self) private var conversationUIModel
 
@@ -23,7 +24,6 @@ struct EncryptedRemoteMediaMessageView: View {
     let descriptor: EncryptedRemoteMediaDescriptor
     let privatePeer: PeerID?
     let groupPosition: MessageGroupPosition
-    @Binding var imagePreviewURL: URL?
 
     private let deliveryStatus: DeliveryStatus
     @State private var localURL: URL?
@@ -35,15 +35,13 @@ struct EncryptedRemoteMediaMessageView: View {
         message: BitchatMessage,
         descriptor: EncryptedRemoteMediaDescriptor,
         privatePeer: PeerID?,
-        groupPosition: MessageGroupPosition = .standalone,
-        imagePreviewURL: Binding<URL?>
+        groupPosition: MessageGroupPosition = .standalone
     ) {
         self.message = message
         self.descriptor = descriptor
         self.privatePeer = privatePeer
         self.groupPosition = groupPosition
         self.deliveryStatus = message.deliveryStatus
-        self._imagePreviewURL = imagePreviewURL
         self._localURL = State(initialValue: BlossomMediaService.cachedDecryptedFileURL(for: descriptor))
     }
 
@@ -137,7 +135,7 @@ struct EncryptedRemoteMediaMessageView: View {
                     isSending: false,
                     onCancel: nil,
                     initiallyBlurred: !isFromMe,
-                    onOpen: { imagePreviewURL = localURL },
+                    onOpen: { openImagePreview(localURL) },
                     onDelete: nil
                 )
                 .frame(maxWidth: 280)

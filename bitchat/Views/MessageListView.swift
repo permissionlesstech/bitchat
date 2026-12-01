@@ -49,7 +49,6 @@ struct PublicMessageListView: View {
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
 
     @Binding var isAtBottom: Bool
-    @Binding var imagePreviewURL: URL?
     @Binding var windowCountPublic: Int
     @Binding var showSidebar: Bool
     var isTextFieldFocused: FocusState<Bool>.Binding
@@ -77,7 +76,6 @@ struct PublicMessageListView: View {
             liveWindowCount: { _ in windowCountPublic },
             setWindowCount: { count, _ in windowCountPublic = count },
             isAtBottom: $isAtBottom,
-            imagePreviewURL: $imagePreviewURL,
             showSidebar: $showSidebar,
             isTextFieldFocused: isTextFieldFocused
         )
@@ -116,7 +114,6 @@ struct PrivateMessageListView: View {
 
     let privatePeer: PeerID?
     @Binding var isAtBottom: Bool
-    @Binding var imagePreviewURL: URL?
     @Binding var windowCountPrivate: [PeerID: Int]
     @Binding var showSidebar: Bool
     var isTextFieldFocused: FocusState<Bool>.Binding
@@ -147,7 +144,6 @@ struct PrivateMessageListView: View {
                 }
             },
             isAtBottom: $isAtBottom,
-            imagePreviewURL: $imagePreviewURL,
             showSidebar: $showSidebar,
             isTextFieldFocused: isTextFieldFocused
         )
@@ -417,7 +413,6 @@ private struct MessageListContentView: View {
     let setWindowCount: (Int, PeerID?) -> Void
 
     @Binding var isAtBottom: Bool
-    @Binding var imagePreviewURL: URL?
     @Binding var showSidebar: Bool
 
     var isTextFieldFocused: FocusState<Bool>.Binding
@@ -425,7 +420,6 @@ private struct MessageListContentView: View {
     @State private var selectedProfileTarget: MessageSenderProfileTarget?
     @State private var pendingOpenConversationPeerID: PeerID?
     @State private var pendingMentionSender: String?
-    @State private var pendingImagePreviewURL: URL?
     @State private var showClearConfirmation = false
     @State private var lastScrollTime: Date = .distantPast
     @State private var scrollThrottleTimer: Timer?
@@ -524,7 +518,6 @@ private struct MessageListContentView: View {
                                         reactions: reactionSummary.reactionsByMessageID[message.id] ?? [],
                                         isHighlighted: activeHighlightID == message.id,
                                         groupPosition: item.groupPosition,
-                                        imagePreviewURL: $imagePreviewURL,
                                         showSidebar: $showSidebar,
                                         onInsertMention: insertMention,
                                         onReply: { target in
@@ -718,12 +711,8 @@ private struct MessageListContentView: View {
                             onOpenConversation: { groupPeerID in
                                 pendingOpenConversationPeerID = groupPeerID
                             },
-                            onOpenImagePreview: { url in
-                                pendingImagePreviewURL = url
-                            },
                             blockTarget: listConversationTarget
-                        ),
-                        imagePreviewURL: $imagePreviewURL
+                        )
                     )
                     .installAppEnvironment(models)
                 }
@@ -825,9 +814,6 @@ private struct MessageListContentView: View {
         } else if let mentionSender = pendingMentionSender {
             pendingMentionSender = nil
             insertMention(mentionSender)
-        } else if let previewURL = pendingImagePreviewURL {
-            pendingImagePreviewURL = nil
-            imagePreviewURL = previewURL
         }
     }
 }

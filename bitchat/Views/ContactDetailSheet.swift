@@ -26,7 +26,6 @@ struct ContactDetailActions {
     var onHug: ((String) -> Void)? = nil
     var onSlap: ((String) -> Void)? = nil
     var onOpenConversation: ((PeerID) -> Void)? = nil
-    var onOpenImagePreview: ((URL) -> Void)? = nil
     var blockTarget: ConversationTarget? = nil
 }
 
@@ -45,7 +44,6 @@ struct ContactDetailSheet: View {
     var fallbackDisplayName: String? = nil
     var isInDirectChat: Bool = false
     var actions: ContactDetailActions = ContactDetailActions()
-    @Binding var imagePreviewURL: URL?
 
     @State private var aliasDraft = ""
     @State private var didLoadAlias = false
@@ -177,6 +175,7 @@ struct ContactDetailSheet: View {
             VerificationSheetView(isPresented: $showQRVerifySheet)
                 .environment(verificationModel)
         }
+        .imagePreviewHost()
         .confirmationDialog(
             String(localized: "content.clear.confirm_title", defaultValue: "Clear This Chat?", comment: "Confirmation title before clearing DM history"),
             isPresented: $showClearConfirm,
@@ -554,14 +553,7 @@ struct ContactDetailSheet: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(urls.prefix(12), id: \.self) { url in
-                            ContactMediaThumbnail(url: url) {
-                                if let onOpenImagePreview = actions.onOpenImagePreview {
-                                    onOpenImagePreview(url)
-                                } else {
-                                    imagePreviewURL = url
-                                }
-                                dismiss()
-                            }
+                            ContactMediaThumbnail(url: url)
                         }
                     }
                 }
@@ -952,8 +944,8 @@ struct ContactDetailSheet: View {
 }
 
 private struct ContactMediaThumbnail: View {
+    @Environment(\.openImagePreview) private var openImagePreview
     let url: URL
-    let onTap: () -> Void
 
     #if os(iOS)
     @State private var image: UIImage?
@@ -962,7 +954,9 @@ private struct ContactMediaThumbnail: View {
     #endif
 
     var body: some View {
-        Button(action: onTap) {
+        Button {
+            openImagePreview(url)
+        } label: {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color.secondary.opacity(0.15))

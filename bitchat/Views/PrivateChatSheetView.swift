@@ -15,7 +15,6 @@ struct ContentPrivateChatSheetView: View {
 
     @Binding var showSidebar: Bool
     let draftModel: ComposerDraftModel
-    @Binding var imagePreviewURL: URL?
     @Binding var windowCountPrivate: [PeerID: Int]
     @Binding var isAtBottomPrivate: Bool
     var isTextFieldFocused: FocusState<Bool>.Binding
@@ -319,7 +318,6 @@ struct ContentPrivateChatSheetView: View {
         let list = PrivateMessageListView(
             privatePeer: privateConversationModel.selectedPeerID,
             isAtBottom: $isAtBottomPrivate,
-            imagePreviewURL: $imagePreviewURL,
             windowCountPrivate: $windowCountPrivate,
             showSidebar: $showSidebar,
             isTextFieldFocused: isTextFieldFocused,

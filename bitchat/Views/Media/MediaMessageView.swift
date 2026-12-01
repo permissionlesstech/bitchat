@@ -11,6 +11,7 @@ import BitFoundation
 struct MediaMessageView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
+    @Environment(\.openImagePreview) private var openImagePreview
     @Environment(ConversationUIModel.self) private var conversationUIModel
     let message: BitchatMessage
     let media: BitchatMessage.Media
@@ -24,21 +25,17 @@ struct MediaMessageView: View {
     private let deliveryStatus: DeliveryStatus
     @State private var showDeliveryDetail = false
 
-    @Binding var imagePreviewURL: URL?
-
     init(
         message: BitchatMessage,
         media: BitchatMessage.Media,
         privatePeer: PeerID? = nil,
-        groupPosition: MessageGroupPosition = .standalone,
-        imagePreviewURL: Binding<URL?>
+        groupPosition: MessageGroupPosition = .standalone
     ) {
         self.message = message
         self.media = media
         self.privatePeer = privatePeer
         self.groupPosition = groupPosition
         self.deliveryStatus = message.deliveryStatus
-        self._imagePreviewURL = imagePreviewURL
     }
 
     var body: some View {
@@ -141,7 +138,7 @@ struct MediaMessageView: View {
                 initiallyBlurred: !isFromMe,
                 onOpen: {
                     if !state.isSending {
-                        imagePreviewURL = url
+                        openImagePreview(url)
                     }
                 },
                 onDelete: !isFromMe ? { conversationUIModel.deleteMediaMessage(messageID: message.id) } : nil
