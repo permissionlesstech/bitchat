@@ -75,7 +75,12 @@ struct BLESubscriptionAnnounceLimiter {
     private mutating func pruneStaleEntries(now: Date) {
         let windowSeconds = TransportConfig.bleSubscriptionRateLimitWindowSeconds
         states = states.filter { _, state in
-            now.timeIntervalSince(state.lastAnnounceTime) < windowSeconds
+            let elapsed = now.timeIntervalSince(state.lastAnnounceTime)
+            // A backward clock step makes this negative. That is not "inside
+            // the window": the next decision would treat it as still inside
+            // the backoff and keep the central suppressed until wall time
+            // caught the old stamp. Drop it so the next announce starts clean.
+            return elapsed >= 0 && elapsed < windowSeconds
         }
     }
 }

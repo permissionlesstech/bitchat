@@ -44,6 +44,20 @@ struct BLESubscriptionAnnounceLimiterTests {
         }
     }
 
+    @Test("a backward clock step does not keep the central inside its backoff")
+    func backwardClockStepAllowsTheNextAnnounce() {
+        var limiter = BLESubscriptionAnnounceLimiter()
+        let centralID = "central-a"
+        let future = Date(timeIntervalSince1970: 10_000)
+        let stepped = Date(timeIntervalSince1970: 9_000)
+
+        let first = limiter.decision(for: centralID, now: future)
+        let atStep = limiter.decision(for: centralID, now: stepped)
+        #expect(first == .allowed)
+        #expect(atStep == .allowed)
+        #expect(limiter.trackedCentralCount == 1)
+    }
+
     @Test("stale limiter entries are pruned on the next decision")
     func staleEntriesArePruned() {
         var limiter = BLESubscriptionAnnounceLimiter()
