@@ -1388,6 +1388,43 @@ struct BLEServiceCoreTests {
         #expect(outcomes == [.rejected, .rejected])
     }
 
+    /// The pre-handshake queue keeps at most `maxTypedPayloadsPerPeer`
+    /// entries. When it drops a READ, the view model must hear about it so it
+    /// can unmark and retry that receipt. Other dropped payloads stay silent.
+    @Test
+    func pendingQueueEviction_reportsOnlyTheEvictedReadReceipt() async {
+        let ble = makeService()
+        let delegate = ReadReceiptEvictionCaptureDelegate()
+        ble.eventDelegate = delegate
+        // No Noise session and not reachable: every send waits in the
+        // pending queue, and no handshake starts.
+        let peerID = PeerID(str: "aabbccdd00112233")
+
+        // The oldest entry is a DELIVERED ack. The last READ below fills the
+        // queue past the cap, so the ack is evicted first.
+        ble.sendDeliveryAck(for: "delivered-0", to: peerID)
+        for index in 0..<BLENoiseSessionQueues.maxTypedPayloadsPerPeer {
+            ble.sendReadReceipt(
+                ReadReceipt(originalMessageID: "read-\(index)", readerID: ble.myPeerID, readerNickname: "Me"),
+                to: peerID
+            )
+        }
+        // One more READ evicts the oldest READ.
+        ble.sendReadReceipt(
+            ReadReceipt(originalMessageID: "read-overflow", readerID: ble.myPeerID, readerNickname: "Me"),
+            to: peerID
+        )
+        // Reading the count waits for every send above on the engine queue.
+        #expect(ble._test_pendingTypedPayloadCount(for: peerID) == BLENoiseSessionQueues.maxTypedPayloadsPerPeer)
+
+        let reported = await TestHelpers.waitUntil(
+            { !delegate.evictedMessageIDsSnapshot().isEmpty },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(reported)
+        #expect(delegate.evictedMessageIDsSnapshot() == ["read-0"])
+    }
+
     @Test
     func modifiedServices_rediscoverWhenBitChatServiceIsInvalidated() async throws {
         let otherService = CBUUID(string: "0000180F-0000-1000-8000-00805F9B34FB")
@@ -1755,5 +1792,20 @@ private final class TransportEventCaptureDelegate: TransportEventDelegate {
     func didReceiveTransportEvent(_ event: TransportEvent) {
         guard case .messageReceived(let message) = event else { return }
         messageIDs.append(message.id)
+    }
+}
+
+private final class ReadReceiptEvictionCaptureDelegate: TransportEventDelegate {
+    private let lock = NSLock()
+    private var evictedMessageIDs: [String] = []
+
+    @MainActor
+    func didReceiveTransportEvent(_ event: TransportEvent) {
+        guard case .readReceiptEvicted(let messageID) = event else { return }
+        lock.withLock { evictedMessageIDs.append(messageID) }
+    }
+
+    func evictedMessageIDsSnapshot() -> [String] {
+        lock.withLock { evictedMessageIDs }
     }
 }
