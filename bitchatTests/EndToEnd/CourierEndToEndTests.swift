@@ -475,6 +475,9 @@ struct CourierEndToEndTests {
         let packet = try #require(alice.signPacket(unsigned))
 
         carol._test_handlePacket(packet, fromPeerID: alicePeerID, signingPublicKey: alice.getSigningPublicKeyData())
+        // A deposit lands after a MainActor policy hop and then a second
+        // messageQueue hop; one drain can return between them.
+        await carol._test_drainAllPipelines()
         await carol._test_drainAllPipelines()
         #expect(carol.courierStore.isEmpty)
     }
@@ -510,6 +513,9 @@ struct CourierEndToEndTests {
         )
 
         carol._test_handlePacket(packet, fromPeerID: alicePeerID, signingPublicKey: alice.getSigningPublicKeyData())
+        // A deposit lands after a MainActor policy hop and then a second
+        // messageQueue hop; one drain can return between them.
+        await carol._test_drainAllPipelines()
         await carol._test_drainAllPipelines()
         #expect(carol.courierStore.isEmpty)
     }
