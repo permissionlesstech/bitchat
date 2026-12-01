@@ -853,12 +853,11 @@
 				MTL_FAST_MATH = YES;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"-Wl,-mllvm,-enable-machine-outliner=always",
 					"-Wl,-mllvm,-machine-outliner-reruns=2",
 					"-Wl,-dead_strip_dylibs",
 					"-Wl,-objc_relative_method_lists",
 				);
-				OTHER_SWIFT_FLAGS = "$(inherited) -Xfrontend -internalize-at-link -Xfrontend -mergeable-traps";
+				OTHER_SWIFT_FLAGS = "$(inherited) -Xfrontend -mergeable-traps";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				STRIP_INSTALLED_PRODUCT = YES;
