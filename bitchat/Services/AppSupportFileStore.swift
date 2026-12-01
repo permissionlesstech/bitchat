@@ -12,7 +12,6 @@ import BitLogger
 import CryptoKit
 import Foundation
 import os
-import os.log
 import Security
 
 enum AppSupportFileProtection {
