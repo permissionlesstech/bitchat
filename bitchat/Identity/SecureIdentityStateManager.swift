@@ -800,9 +800,18 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
         let unseenByToday = today.addingTimeInterval(-unseenAge)
         let agingDay = agingDayLocked(today: today, now: now)
         let unseenSince = agingDay?.addingTimeInterval(-unseenAge)
+        let previousInstant = cache.retentionPassAt ?? cache.retentionPassDay
+        let intervalElapsed = previousInstant.map {
+            now.timeIntervalSince($0) >= retentionPolicy.passInterval
+        } ?? true
         let passDayChanged = cache.retentionPassDay != today
-        cache.retentionPassDay = today
-        cache.retentionPassAt = now
+        // A launch runs a pass because the in-memory deadline is empty.
+        // Moving the persisted instant on that pass slides the aging
+        // baseline forward and age-based eviction never comes due.
+        if intervalElapsed {
+            cache.retentionPassDay = today
+            cache.retentionPassAt = now
+        }
         var heldBack = 0
 
         let vouchLinked = vouchLinkedFingerprintsLocked()
