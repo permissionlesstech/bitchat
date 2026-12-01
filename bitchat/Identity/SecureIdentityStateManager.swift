@@ -693,9 +693,11 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     /// Start of the UTC day containing `date`, by plain arithmetic: this
     /// runs on every verified announce, and a `Calendar` call would cost more
     /// than the rest of an unchanged upsert.
-    private static func retentionDay(_ date: Date) -> Date {
-        let day: TimeInterval = 24 * 60 * 60
-        return Date(timeIntervalSince1970: (date.timeIntervalSince1970 / day).rounded(.down) * day)
+    static func retentionDay(_ date: Date) -> Date {
+        let day: Int64 = 24 * 60 * 60
+        let seconds = Int64(date.timeIntervalSince1970.rounded(.down))
+        let dayIndex = seconds >= 0 ? seconds / day : -(((-seconds) + day - 1) / day)
+        return Date(timeIntervalSince1970: TimeInterval(dayIndex * day))
     }
 
     /// Requires `queue`. Whether we have a relationship with `fingerprint`

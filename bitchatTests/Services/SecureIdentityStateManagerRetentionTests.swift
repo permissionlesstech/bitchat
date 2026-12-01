@@ -19,6 +19,13 @@ final class SecureIdentityStateManagerRetentionTests: XCTestCase {
     /// A UTC midnight, and midday that day: day arithmetic never straddles
     /// midnight.
     private let today = Date(timeIntervalSince1970: 1_760_054_400)
+
+    func test_retentionDayUsesWholeUtcDays() {
+        let day: TimeInterval = 24 * 60 * 60
+        XCTAssertEqual(SecureIdentityStateManager.retentionDay(Date(timeIntervalSince1970: day)), Date(timeIntervalSince1970: day))
+        XCTAssertEqual(SecureIdentityStateManager.retentionDay(Date(timeIntervalSince1970: day - 0.1)), Date(timeIntervalSince1970: 0))
+        XCTAssertEqual(SecureIdentityStateManager.retentionDay(Date(timeIntervalSince1970: -0.1)), Date(timeIntervalSince1970: -day))
+    }
     private var now: Date { today.addingTimeInterval(Self.day / 2) }
     private let policy = SecureIdentityStateManager.RetentionPolicy(strangerHighWater: 10, strangerLowWater: 6)
 
