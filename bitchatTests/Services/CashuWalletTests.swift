@@ -20,6 +20,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     var inputFeePPK = 0
     var dropNextSwapResponse = false
     var rejectSwapOnceForMintURL: String?
+    var swapOverrideError: CashuMintError?
     var onFetchKeysets: (@Sendable () async -> Void)?
     var onSwapAfterSigning: (@Sendable () async -> Void)?
     private let lock = NSLock()
@@ -81,6 +82,9 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
 
     func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature] {
         if isOffline { throw CashuMintError.torUnavailable }
+        if let override = lock.withLock({ swapOverrideError }) {
+            throw override
+        }
         let shouldRejectOnce = lock.withLock { () -> Bool in
             if rejectSwapOnceForMintURL == mintURL {
                 rejectSwapOnceForMintURL = nil
@@ -89,7 +93,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
             return false
         }
         if shouldRejectOnce {
-            throw CashuMintError.httpError(429)
+            throw CashuMintError.mintRejected("Mint rejected inputs")
         }
         let inputTotal = inputs.reduce(0) { $0 + $1.amount }
         let outputTotal = outputs.reduce(0) { $0 + $1.amount }
@@ -1105,6 +1109,66 @@ struct CashuWalletTests {
         #expect(CashuMintClient.validatedMintBaseURL("http://examplemint123456.onion", allowOnion: false) == nil)
         #expect(CashuMintClient.validatedMintBaseURL("http://127.0.0.1:3338", allowOnion: true) == nil)
         #expect(CashuMintClient.validatedMintBaseURL("https://mint.minibits.cash", allowOnion: false) != nil)
+    }
+
+    @Test @MainActor func transientTorHTTP429DoesNotQuarantinePendingClaimProofs() async throws {
+        let mint = try MockCashuMint()
+        let proof = try mint.mintProof(amount: 16)
+        let token = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [proof]
+        ))
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-429-keep-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileStore = AppSupportFileStore(
+            fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        let store = CashuWalletStore(keychain: PreviewKeychainManager(), fileStore: fileStore, mintClient: mint)
+
+        // Claim offline first so proof sits in `.pendingClaim`
+        _ = try await store.claimToken(token, attemptOnlineSwap: false)
+        #expect(store.proofs.filter { $0.status == .pendingClaim }.reduce(0) { $0 + $1.proof.amount } == 16)
+
+        // Simulate transient Tor exit 429 during sync: proof must NOT be marked `.spent`
+        mint.swapOverrideError = .httpError(429)
+        await store.syncPendingWithMints()
+        #expect(store.proofs.filter { $0.status == .pendingClaim }.reduce(0) { $0 + $1.proof.amount } == 16)
+        #expect(store.proofs.allSatisfy { $0.status == .pendingClaim })
+
+        // Once 429 clears, subsequent sync succeeds and promotes proof to `.unspent`
+        mint.swapOverrideError = nil
+        await store.syncPendingWithMints()
+        #expect(store.spendableBalance(unit: "sat") == 16)
+        #expect(store.proofs.filter { $0.status == .pendingClaim }.isEmpty)
+    }
+
+    @Test @MainActor func corruptWalletFileFailsClosedAndIsNotOverwritten() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-corrupt-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let walletURL = tempDir.appendingPathComponent("wallet.sealed")
+        let sentinel = Data("corrupt-or-locked-ciphertext".utf8)
+        try sentinel.write(to: walletURL)
+
+        let keychain = PreviewKeychainManager()
+        _ = keychain.saveIdentityKey(Data(repeating: 0x42, count: 32), forKey: CashuWalletStore.keyAccount)
+        let fileStore = AppSupportFileStore(
+            fileURL: walletURL,
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: try MockCashuMint())
+        #expect(store.loadUnavailable)
+
+        // Subsequent cache writes must fail closed without overwriting wallet.sealed
+        store.cacheKeyset(mintURL: "https://mint.example.com", keysetID: "009a", keys: [1: "02aa"])
+        #expect(try Data(contentsOf: walletURL) == sentinel)
     }
 }
 

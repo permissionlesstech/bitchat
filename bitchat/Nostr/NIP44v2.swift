@@ -113,7 +113,14 @@ enum NIP44v2 {
             }
             hmac.update(data: info)
             hmac.update(data: Data([UInt8(counter)]))
-            previous = Data(hmac.finalize())
+            let nextBlock = Data(hmac.finalize())
+            if !previous.isEmpty {
+                let prevCount = previous.count
+                previous.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress { _ = memset_s(base, prevCount, 0, prevCount) }
+                }
+            }
+            previous = nextBlock
             okm.append(previous)
         }
         let result = Data(okm.prefix(outputByteCount))

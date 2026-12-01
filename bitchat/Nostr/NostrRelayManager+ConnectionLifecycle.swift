@@ -302,6 +302,9 @@ extension NostrRelayManager {
         keepaliveTasks.removeAll(keepingCapacity: false)
     }
 
+    /// Maximum time to wait for a WebSocket PONG before treating the circuit/socket as dead.
+    nonisolated static let keepalivePongTimeoutSeconds: TimeInterval = 15.0
+
     /// Periodically pings connected WebSockets so half-open Tor circuits or
     /// silently dropped mobile TCP connections are detected and reconnected
     /// instead of leaving `isConnected == true` indefinitely.
@@ -310,6 +313,7 @@ extension NostrRelayManager {
         connection: NostrRelayConnectionProtocol,
         generation: Int,
         intervalSeconds: TimeInterval = keepalivePingIntervalSeconds,
+        pongTimeoutSeconds: TimeInterval = keepalivePongTimeoutSeconds,
         ignoreTestGuard: Bool = false
     ) {
         guard ignoreTestGuard || !TestEnvironment.isRunningTests else { return }
@@ -333,6 +337,7 @@ extension NostrRelayManager {
                 generation: generation,
                 token: token,
                 intervalSeconds: intervalSeconds,
+                pongTimeoutSeconds: pongTimeoutSeconds,
                 ignoreTestGuard: ignoreTestGuard
             )
         }
@@ -344,14 +349,40 @@ extension NostrRelayManager {
         generation: Int,
         token: UUID,
         intervalSeconds: TimeInterval,
+        pongTimeoutSeconds: TimeInterval = keepalivePongTimeoutSeconds,
         ignoreTestGuard: Bool
     ) {
         // Avoid CheckedContinuation around URLSessionWebSocketTask.sendPing:
         // CFNetwork can invoke pongReceiveHandler more than once on concurrent
         // pong/teardown (which fatal-errors CheckedContinuation.resume) or drop
-        // it on invalidation (which leaks the continuation). Gate the callback
-        // with a one-shot lock and reschedule the next sleep after pong returns.
+        // it on invalidation (which leaks the continuation). Gate both the pong
+        // callback and a bounded pong-timeout task with a one-shot lock so a
+        // blackholed Tor stream cannot keep `isConnected == true` forever.
         let handled = OSAllocatedUnfairLock(initialState: false)
+        let timeoutNs = UInt64(max(0, pongTimeoutSeconds) * 1_000_000_000)
+        if timeoutNs > 0 {
+            keepaliveTasks[relayUrl] = Task { @MainActor [weak self, weak connection] in
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                guard !Task.isCancelled else { return }
+                let shouldHandle = handled.withLock { alreadyHandled -> Bool in
+                    if alreadyHandled { return false }
+                    alreadyHandled = true
+                    return true
+                }
+                guard shouldHandle,
+                      let self,
+                      let connection,
+                      self.keepaliveTokens[relayUrl] == token,
+                      self.connectionGeneration == generation,
+                      self.connections[relayUrl] === connection else { return }
+                SecureLogger.debug("💔 Relay keepalive pong timed out for \(relayUrl)", category: .nostr)
+                self.handleDisconnection(
+                    relayUrl: relayUrl,
+                    error: URLError(.timedOut),
+                    connection: connection
+                )
+            }
+        }
         connection.sendPing { [weak self, weak connection] error in
             let shouldHandle = handled.withLock { alreadyHandled -> Bool in
                 if alreadyHandled { return false }
@@ -365,6 +396,7 @@ extension NostrRelayManager {
                       self.keepaliveTokens[relayUrl] == token,
                       self.connectionGeneration == generation,
                       self.connections[relayUrl] === connection else { return }
+                self.keepaliveTasks.removeValue(forKey: relayUrl)?.cancel()
                 if let error {
                     SecureLogger.debug("💔 Relay keepalive ping failed for \(relayUrl): \(error.localizedDescription)", category: .nostr)
                     self.handleDisconnection(relayUrl: relayUrl, error: error, connection: connection)
@@ -374,6 +406,7 @@ extension NostrRelayManager {
                         connection: connection,
                         generation: generation,
                         intervalSeconds: intervalSeconds,
+                        pongTimeoutSeconds: pongTimeoutSeconds,
                         ignoreTestGuard: ignoreTestGuard
                     )
                 }
@@ -793,7 +826,11 @@ extension NostrRelayManager {
         flushMessageQueue(for: nil)
     }
 
-    func debugScheduleKeepalivePing(for relayUrl: String, intervalSeconds: TimeInterval) {
+    func debugScheduleKeepalivePing(
+        for relayUrl: String,
+        intervalSeconds: TimeInterval,
+        pongTimeoutSeconds: TimeInterval = keepalivePongTimeoutSeconds
+    ) {
         let normalized = NostrRelayURL.normalized(relayUrl) ?? relayUrl
         guard let connection = connections[normalized] else { return }
         scheduleKeepalivePing(
@@ -801,6 +838,7 @@ extension NostrRelayManager {
             connection: connection,
             generation: connectionGeneration,
             intervalSeconds: intervalSeconds,
+            pongTimeoutSeconds: pongTimeoutSeconds,
             ignoreTestGuard: true
         )
     }
@@ -836,3 +874,4 @@ extension NostrRelayManager {
         )
     }
 }
+

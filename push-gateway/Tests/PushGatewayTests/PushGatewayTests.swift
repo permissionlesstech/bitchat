@@ -1192,10 +1192,20 @@ struct PushGatewayTests {
         watcher.handleRelayMessage(multiFrame)
         #expect(!store.hasSeenEvent(multiID))
 
-        // 3. Valid single-recipient signed gift wrap delivers cleanly
+        // 3. Valid single-recipient signed gift wrap for an UNREGISTERED pubkey must be ignored
+        //    WITHOUT burning dedup slots in seenEventIDs.
+        let unregisteredPubkey = String(repeating: "c", count: 64)
+        let (unregisteredFrame, unregisteredID) = try makeSignedGiftWrapFrame(subID: "sub", recipientPubkeys: [unregisteredPubkey], createdAt: nowEpoch)
+        watcher.handleRelayMessage(unregisteredFrame)
+        #expect(!store.hasSeenEvent(unregisteredID))
+
+        // 4. Valid single-recipient signed gift wrap delivers cleanly
         let (validFrame, validID) = try makeSignedGiftWrapFrame(subID: "sub", recipientPubkeys: [pubkeyA], createdAt: nowEpoch)
         watcher.handleRelayMessage(validFrame)
-        try await Task.sleep(for: .milliseconds(80))
+        let deadline = Date().addingTimeInterval(2.0)
+        while delivered.snapshot.count < 1 && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         #expect(store.hasSeenEvent(validID))
         #expect(delivered.snapshot.count == 1)
     }
@@ -1591,6 +1601,102 @@ struct PushGatewayTests {
         watcher.handleRelayMessage(#"["CLOSED","sub-1","auth-required"]"#)
         watcher.handleRelayMessage(#"["OK","evt-1",true,""]"#)
         watcher.handleRelayMessage(#"["UNKNOWN","payload"]"#)
+    }
+
+    @Test func apnsDropsInlineGiftWrapWhenEscapedJSONExceeds4KiBLimit() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let capturedBodies = LockedList<Data>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                capturedBodies.append(req.httpBody ?? Data())
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        // 1,000 raw control characters are <= 2,600 UTF-8 bytes raw, but expand
+        // 6x ("\u0001") to >6,000 bytes in JSON, exceeding APNs's 4,096-byte limit.
+        let controlCiphertext = String(repeating: "\u{0001}", count: 1000)
+        let result = try await apns.sendWakeup(
+            deviceToken: "deadbeef01020304",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            eventID: String(repeating: "a", count: 64),
+            giftWrapPubkey: String(repeating: "b", count: 64),
+            giftWrapCiphertext: controlCiphertext
+        )
+        #expect(result == .delivered)
+        let body = try #require(capturedBodies.snapshot.first)
+        #expect(body.count <= 4000)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(json["gw"] == nil)
+        #expect(json["bitchat_wakeup"] as? Bool == true)
+    }
+
+    @Test func registrationStoreCapacityPreservesTombstonesAndTestPushRefreshesSubscriptionsOnInvalidToken() async throws {
+        let baseNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let store = RegistrationStore(maxPubkeys: 1, maxTombstones: 8, now: { baseNow })
+        let pub1 = String(repeating: "1", count: 64)
+        let pub2 = String(repeating: "2", count: 64)
+        let dev1 = DeviceRegistration(token: "deadbeef01020304", platform: "ios", bundleID: "chat.bitchat", sandbox: false, silentOnly: false, updatedAt: baseNow)
+        let dev2 = DeviceRegistration(token: "deadbeef090a0b0c", platform: "ios", bundleID: "chat.bitchat", sandbox: false, silentOnly: false, updatedAt: baseNow.addingTimeInterval(5))
+
+        // Record a tombstone for pub2, then fill store capacity with pub1.
+        _ = store.unregister(pubkeyHex: pub2, token: dev2.token, now: baseNow)
+        #expect(store.registerAtomically(pubkeyHex: pub1, device: dev1, now: baseNow) == .registered(isNewPubkey: true, storedDevice: dev1))
+
+        // Capacity-rejected registration AND snapshot merge must NOT delete pub2's tombstone.
+        #expect(store.registerAtomically(pubkeyHex: pub2, device: dev2, now: baseNow.addingTimeInterval(5)) == .capacityExceeded)
+        let snapshotWithPub2 = RegistrationSnapshot(
+            devicesByPubkey: [pub2: [dev2]],
+            tombstones: [:],
+            seenEventIDs: [:]
+        )
+        #expect(store.merge(snapshot: snapshotWithPub2, now: baseNow.addingTimeInterval(6)) == false)
+        let expectedTombstoneKey = RegistrationStore.tombstoneKey(pubkeyHex: pub2, token: dev2.token)
+        #expect(store.snapshot(now: baseNow.addingTimeInterval(6)).tombstones[expectedTombstoneKey] != nil)
+
+        // /v1/test-push receiving .invalidToken must invoke onSubscriptionsChanged().
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let body = Data(#"{"reason":"Unregistered"}"#.utf8)
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 410, httpVersion: nil, headerFields: nil)!
+                return (body, resp)
+            }
+        )
+        let user = try BitSecp256k1.SchnorrPrivateKey()
+        let userPub = user.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+        let subRefreshCount = LockedValue(0)
+        let routerStore = RegistrationStore(now: { baseNow })
+        let router = PushGatewayRouter(
+            store: routerStore,
+            apns: apns,
+            allowedOrigins: ["https://push.bitchat.free"],
+            onSubscriptionsChanged: { subRefreshCount.value += 1 }
+        )
+        let regBody = try JSONSerialization.data(withJSONObject: ["token": "deadbeef01020304", "pubkey": userPub, "bundle_id": "chat.bitchat"])
+        let regAuth = try makeSignedNIP98Header(key: user, url: "https://push.bitchat.free/v1/register", method: "POST", body: regBody, createdAt: Int(baseNow.timeIntervalSince1970))
+        #expect((await router.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": regAuth], body: regBody), now: baseNow)).statusCode == 200)
+        #expect(subRefreshCount.value == 1)
+
+        let tpAuth = try makeSignedNIP98Header(key: user, url: "https://push.bitchat.free/v1/test-push", method: "POST", createdAt: Int(baseNow.timeIntervalSince1970) + 1)
+        let tpResp = await router.handle(HTTPRequest(method: "POST", path: "/v1/test-push", headers: ["authorization": tpAuth], body: Data()), now: baseNow)
+        #expect(tpResp.statusCode == 502)
+        #expect(routerStore.pubkeyCount == 0)
+        #expect(subRefreshCount.value == 2)
     }
 }
 

@@ -376,18 +376,28 @@ public final class RelayWatcher: @unchecked Sendable {
             }
             let pubkeys = self.currentOwnedPubkeys()
             let now = self.clock()
-            let initialReq: String? = self.lock.withLock {
+            let connectOutcome: (stillRunning: Bool, initialReq: String?) = self.lock.withLock {
+                guard self.isRunning else {
+                    return (false, nil)
+                }
                 self.socketsByURL[url] = ws
-                self.lastSubscribedPubkeys = pubkeys
-                guard !pubkeys.isEmpty else {
+                if self.lastSubscribedPubkeys?.isEmpty ?? true {
+                    self.lastSubscribedPubkeys = pubkeys
+                }
+                let activePubkeys = self.lastSubscribedPubkeys ?? pubkeys
+                guard !activePubkeys.isEmpty else {
                     self.subStateByRelay[relayKey] = RelaySubscriptionState(liveSubID: nil, pendingSubID: nil)
-                    return nil
+                    return (true, nil)
                 }
                 let subID = self.nextSubscriptionIDLocked()
                 self.subStateByRelay[relayKey] = RelaySubscriptionState(liveSubID: nil, pendingSubID: subID)
-                return self.makeReqFrame(subID: subID, for: pubkeys, now: now)
+                return (true, self.makeReqFrame(subID: subID, for: activePubkeys, now: now))
             }
-            if let msg = initialReq {
+            guard connectOutcome.stillRunning else {
+                _ = ws.close()
+                return
+            }
+            if let msg = connectOutcome.initialReq {
                 ws.send(msg)
             }
             ws.onText { [weak self] _, text in
@@ -396,8 +406,10 @@ public final class RelayWatcher: @unchecked Sendable {
             ws.onClose.whenComplete { [weak self] _ in
                 guard let self else { return }
                 let shouldReconnect = self.lock.withLock { () -> Bool in
-                    self.socketsByURL.removeValue(forKey: url)
-                    self.subStateByRelay.removeValue(forKey: relayKey)
+                    if self.socketsByURL[url] === ws {
+                        self.socketsByURL.removeValue(forKey: url)
+                        self.subStateByRelay.removeValue(forKey: relayKey)
+                    }
                     return self.isRunning
                 }
                 guard shouldReconnect else { return }
@@ -556,6 +568,27 @@ public final class RelayWatcher: @unchecked Sendable {
         }
         guard !recipientPubkeys.isEmpty else { return }
 
+        // Check registration membership BEFORE running BIP-340 verification or writing
+        // to the persisted `seenEventIDs` dedup cache, so rogue relays cannot burn CPU,
+        // evict legitimate dedup entries, or force disk rewrites with unregistered pubkeys.
+        var deliveries: [(pubkey: String, devices: [DeviceRegistration])] = []
+        var prunedPreviouslySubscribed = false
+        let subscribedSnapshot = lock.withLock { Set(lastSubscribedPubkeys ?? []) }
+        for pubkey in recipientPubkeys {
+            let devices = store.devices(forPubkeyHex: pubkey, now: currentNow)
+            if devices.isEmpty {
+                if subscribedSnapshot.contains(pubkey) {
+                    prunedPreviouslySubscribed = true
+                }
+                continue
+            }
+            deliveries.append((pubkey: pubkey, devices: devices))
+        }
+        if prunedPreviouslySubscribed {
+            sweepExpiredAndRefreshIfNeeded()
+        }
+        guard !deliveries.isEmpty else { return }
+
         // Verify canonical NIP-01 event ID and BIP-340 Schnorr signature BEFORE accepting
         // or recording in the persisted seenEventIDs cache (stops rogue relays from
         // forging APNs spam or evicting the 8,192-entry dedup table).
@@ -574,13 +607,7 @@ public final class RelayWatcher: @unchecked Sendable {
 
         guard store.markEventSeenIfNew(eventID, now: currentNow) else { return }
 
-        var prunedOnRead = false
-        for pubkey in recipientPubkeys {
-            let devices = store.devices(forPubkeyHex: pubkey)
-            if devices.isEmpty {
-                prunedOnRead = true
-                continue
-            }
+        for (pubkey, devices) in deliveries {
             for device in devices {
                 Task {
                     do {
@@ -604,9 +631,6 @@ public final class RelayWatcher: @unchecked Sendable {
                     }
                 }
             }
-        }
-        if prunedOnRead {
-            sweepExpiredAndRefreshIfNeeded()
         }
     }
 

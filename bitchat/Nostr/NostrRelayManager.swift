@@ -684,7 +684,7 @@ final class NostrRelayManager: ObservableObject {
         }
 
         let connectedRelaySet = Set(connectedTargets.map(\.0))
-        let deferredRelays = Set(targetRelays).subtracting(connectedRelaySet)
+        let deferredRelays = Set(targetRelays.filter { !isPermanentlyFailed($0) }).subtracting(connectedRelaySet)
 
         let token = UUID()
         let eventID = event.id
@@ -760,7 +760,7 @@ final class NostrRelayManager: ObservableObject {
     /// being stranded on whichever single relay happened to connect first.
     private func fanOutConfirmedEventToDeferredRelays(_ state: ConfirmedSendState) {
         guard !state.deferredRelays.isEmpty else { return }
-        let allowed = Set(allowedRelayList(from: Array(state.deferredRelays)))
+        let allowed = Set(allowedRelayList(from: Array(state.deferredRelays)).filter { !isPermanentlyFailed($0) })
         guard !allowed.isEmpty else { return }
 
         var stillPending = Set<String>()
@@ -1180,7 +1180,9 @@ final class NostrRelayManager: ObservableObject {
     func isRelayIdle(_ relayUrl: String) -> Bool {
         let hasActiveSubs = !(subscriptions[relayUrl]?.isEmpty ?? true)
         let hasPendingSubs = !(pendingSubscriptions[relayUrl]?.isEmpty ?? true)
-        let hasConfirmedSends = confirmedSends.values.contains { $0.awaitingRelays.contains(relayUrl) }
+        let hasConfirmedSends = confirmedSends.values.contains {
+            $0.awaitingRelays.contains(relayUrl) || $0.deferredRelays.contains(relayUrl)
+        }
         return !hasActiveSubs && !hasPendingSubs && !hasConfirmedSends && !hasPendingMessages(for: relayUrl)
     }
 

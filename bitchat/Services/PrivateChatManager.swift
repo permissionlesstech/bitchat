@@ -77,6 +77,7 @@ final class PrivateChatManager {
         guard let meshService = meshService,
               let store = conversationStore,
               !peerID.isEmpty,
+              peerID.prefix == .empty,
               !peerID.isGroup,
               !peerID.isGeoDM,
               !peerID.isGeoChat else {
@@ -109,11 +110,12 @@ final class PrivateChatManager {
         for sourcePeerID in sourcePeerIDs {
             let aliasMessages = messages(for: sourcePeerID)
             guard !aliasMessages.isEmpty else {
+                // Still migrate any disappearing timer (e.g. `.ephemeral` RAM-only or
+                // expired `.hours24` chat) so privacy settings are never dropped on alias switch.
+                migrateDisappearingTimer?(sourcePeerID, peerID)
                 store.markRead(.directPeer(sourcePeerID))
                 continue
             }
-
-            migrateDisappearingTimer?(sourcePeerID, peerID)
 
             for message in aliasMessages {
                 // Rewrite the peer's senderPeerID to the target routing key so
@@ -146,6 +148,10 @@ final class PrivateChatManager {
                     }
                 }
             }
+
+            // Migrate disappearing timer AFTER appending alias messages so expiration
+            // pruning and next-sweep scheduling cover the merged timeline.
+            migrateDisappearingTimer?(sourcePeerID, peerID)
 
             if hasUnreadMessages {
                 store.markUnread(.directPeer(peerID))

@@ -965,6 +965,40 @@ struct ChatPrivateConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func accountDM_offlineShortIDDeliveryFoldsIntoStableNotBackwardsIntoShortID() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let noiseKey = Data(repeating: 0xB9, count: 32)
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+        let senderPubkey = "feedface00112233"
+        // Peer is NOT connected over BLE, but we know its Noise key for shortPeerID.
+        context.noiseKeysByPeerID[shortPeerID] = noiseKey
+        context.selectedPrivateChatPeer = stablePeerID
+        context.displayNamesByPubkey[senderPubkey] = "bob"
+        context.privateChats[stablePeerID] = [
+            makeIncomingMessage(id: "stable-history", senderPeerID: stablePeerID)
+        ]
+        context.privateChats[shortPeerID] = [
+            makeIncomingMessage(id: "short-history", senderPeerID: shortPeerID)
+        ]
+        let payloadData = PrivateMessagePacket(messageID: "late-short-msg", content: "relayed").encode()!
+
+        coordinator.handlePrivateMessage(
+            NoisePayload(type: .privateMessage, data: payloadData),
+            senderPubkey: senderPubkey,
+            convKey: shortPeerID,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date()
+        )
+
+        // Must consolidate INTO stablePeerID while offline, never backwards into shortPeerID!
+        #expect(context.privateChats[shortPeerID] == nil)
+        #expect(context.privateChats[stablePeerID]?.map(\.id) == ["stable-history", "short-history", "late-short-msg"])
+        #expect(context.selectedPrivateChatPeer == stablePeerID)
+    }
+
+    @Test @MainActor
     func accountDM_duplicateDowngradeAckStillClearsTheRetainedOutbox() async {
         let context = MockChatPrivateConversationContext()
         let coordinator = ChatPrivateConversationCoordinator(context: context)

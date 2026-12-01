@@ -97,7 +97,7 @@ public final class APNSClient: @unchecked Sendable {
             self.sendRequest = sendRequest
         } else {
             #if os(Linux)
-            let httpClient = HTTPClient(eventLoopGroupProvider: .singleton)
+            let httpClient = HTTPClient.shared
             self.sendRequest = { request in
                 guard let url = request.url else {
                     throw URLError(.badURL)
@@ -250,7 +250,15 @@ public final class APNSClient: @unchecked Sendable {
                 "c": gwCipher
             ]
         }
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        var encodedBody = try JSONSerialization.data(withJSONObject: payload)
+        // Guard against JSON escaping (e.g. control bytes) expanding the final APNs
+        // payload past Apple's 4,096-byte limit: drop optional inline `gw` so the
+        // wake-up notification still delivers reliably.
+        if encodedBody.count > 4000, payload["gw"] != nil {
+            payload.removeValue(forKey: "gw")
+            encodedBody = try JSONSerialization.data(withJSONObject: payload)
+        }
+        request.httpBody = encodedBody
 
         let (data, response) = try await sendRequest(request)
         if response.statusCode == 200 {

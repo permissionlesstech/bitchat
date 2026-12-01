@@ -166,10 +166,12 @@ final class DeviceLinkingService: ObservableObject {
         _ rawCode: String,
         pin rawPin: String
     ) throws -> (payload: IdentityBackupPayload, sourceDevice: LinkedDeviceRecord) {
+        // Reject oversized QR/URI strings before trimming, URL parsing, or Base64URL allocation.
+        guard rawCode.utf8.count <= Self.maxLinkCodeUTF8Bytes else {
+            throw DeviceLinkError.invalidCode
+        }
         let trimmed = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Reject oversized QR/URI strings before URL or Base64URL allocation.
-        guard trimmed.utf8.count <= Self.maxLinkCodeUTF8Bytes,
-              let url = URL(string: trimmed),
+        guard let url = URL(string: trimmed),
               url.scheme?.lowercased() == Self.linkScheme,
               url.host?.lowercased() == Self.linkHost,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),

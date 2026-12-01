@@ -87,7 +87,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             reconcileLiveRefresh()
             if !holdsNotesCounter {
                 holdsNotesCounter = true
-                NearbyNotesCounter.shared.activate()
+                nearbyNotes.activate()
             }
         }
         .onDisappear {
@@ -97,7 +97,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             }
             if holdsNotesCounter {
                 holdsNotesCounter = false
-                NearbyNotesCounter.shared.deactivate()
+                nearbyNotes.deactivate()
             }
         }
         .onChange(of: scenePhase) { _, _ in

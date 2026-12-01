@@ -321,11 +321,12 @@ extension ChatViewModel {
             if case .direct = id { return !conv.messages.isEmpty }
             return false
         }
+        var didConsolidateSelectedPeer = false
         isRestoringPersistedHistory = true
         defer {
             isRestoringPersistedHistory = false
             scheduleNextExpirationSweep()
-            if hadPreexistingDirectMessages {
+            if hadPreexistingDirectMessages || didConsolidateSelectedPeer {
                 schedulePersistPrivateHistory()
             }
         }
@@ -364,7 +365,12 @@ extension ChatViewModel {
         // If a chat was already open before async history restore finished,
         // fold any authenticated short/stable alias that just loaded from disk.
         if let selectedPeer = selectedPrivateChatPeer, !selectedPeer.isGroup, !selectedPeer.isGeoDM {
+            let countBefore = conversations.conversationsByID.count
             _ = consolidatePrivateMessages(for: selectedPeer)
+            didConsolidateSelectedPeer = conversations.conversationsByID.count != countBefore
+            // Keep the actively open conversation read even if the folded alias
+            // contained a recent (< 60s) incoming message without a persisted receipt.
+            conversations.markRead(.directPeer(selectedPeer))
         }
     }
 

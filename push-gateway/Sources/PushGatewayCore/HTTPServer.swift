@@ -171,7 +171,15 @@ public final class PushGatewayRouter: @unchecked Sendable {
             if rateBuckets[bucketKey] == nil && rateBuckets.count >= Self.maxRateBuckets {
                 rateBuckets = rateBuckets.filter { ($0.value.last ?? .distantPast) > cutoff }
                 if rateBuckets.count >= Self.maxRateBuckets {
-                    rateBuckets.removeAll(keepingCapacity: true)
+                    // Evict only the oldest 25% of buckets so ephemeral-key flooding
+                    // cannot reset active rate limits for targeted pubkeys.
+                    let evictCount = max(1, rateBuckets.count / 4)
+                    let oldest = rateBuckets
+                        .sorted { ($0.value.last ?? .distantPast) < ($1.value.last ?? .distantPast) }
+                        .prefix(evictCount)
+                    for (key, _) in oldest {
+                        rateBuckets.removeValue(forKey: key)
+                    }
                 }
             }
             rateBuckets[bucketKey] = timestamps
@@ -437,6 +445,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
 
         var delivered = 0
         var lastError: String?
+        var invalidatedAnyToken = false
         for device in devices {
             do {
                 let res = try await apns.sendWakeup(
@@ -454,12 +463,16 @@ public final class PushGatewayRouter: @unchecked Sendable {
                     lastError = reason
                     store.unregister(pubkeyHex: authPubkey, token: device.token, now: now)
                     onUnregisterReplicated?(authPubkey, device.token, now)
+                    invalidatedAnyToken = true
                 case .failed(let code, let reason):
                     lastError = "APNs \(code): \(reason)"
                 }
             } catch {
                 lastError = error.localizedDescription
             }
+        }
+        if invalidatedAnyToken {
+            onSubscriptionsChanged()
         }
         if delivered > 0 {
             return HTTPResponse(statusCode: 200, json: ["ok": true, "delivered": delivered])
@@ -696,11 +709,21 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             buffer.append(contentsOf: chunk[0..<n])
 
             if headerEndOffset == nil, let headerRange = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                guard headerRange.upperBound <= maxHeaderBytes else {
+                    return .payloadTooLarge
+                }
                 headerEndOffset = headerRange.upperBound
                 let headerText = String(data: buffer[..<headerRange.lowerBound], encoding: .utf8) ?? ""
                 let bodyLimit = Self.bodyLimit(forHeaderText: headerText, router: router)
                 maxTotalBytes = headerRange.upperBound + bodyLimit
-                expectedContentLength = Self.extractContentLength(from: headerText)
+                switch Self.parseContentLength(from: headerText) {
+                case .none:
+                    expectedContentLength = 0
+                case .valid(let length):
+                    expectedContentLength = length
+                case .invalid:
+                    return .malformed
+                }
                 if expectedContentLength > bodyLimit {
                     return .payloadTooLarge
                 }
@@ -714,10 +737,18 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             }
         }
 
-        if let endOffset = headerEndOffset, (buffer.count - endOffset) > (maxTotalBytes - endOffset) {
+        guard let endOffset = headerEndOffset else {
+            return .malformed
+        }
+        let bodySoFar = buffer.count - endOffset
+        guard bodySoFar >= expectedContentLength else {
+            return .malformed
+        }
+        if expectedContentLength > (maxTotalBytes - endOffset) {
             return .payloadTooLarge
         }
-        guard let req = PushGatewayRouter.parseHTTPRequest(buffer) else {
+        let exactRequestData = Data(buffer[..<(endOffset + expectedContentLength)])
+        guard let req = PushGatewayRouter.parseHTTPRequest(exactRequestData) else {
             return .malformed
         }
         return .request(req)
@@ -779,14 +810,33 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         return maxPublicBodyBytes
     }
 
-    private static func extractContentLength(from headerText: String) -> Int {
-        for line in headerText.components(separatedBy: "\r\n") {
-            let lower = line.lowercased()
-            if lower.hasPrefix("content-length:"),
-               let val = Int(lower.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) {
-                return max(0, val)
+    private enum ContentLengthResult {
+        case none
+        case valid(Int)
+        case invalid
+    }
+
+    private static func parseContentLength(from headerText: String) -> ContentLengthResult {
+        var parsed: Int?
+        for line in headerText.components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            guard name == "content-length" else { continue }
+            let rawValue = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard !rawValue.isEmpty,
+                  rawValue.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  let val = Int(rawValue),
+                  val >= 0 else {
+                return .invalid
             }
+            if let existing = parsed, existing != val {
+                return .invalid
+            }
+            parsed = val
         }
-        return 0
+        if let parsed {
+            return .valid(parsed)
+        }
+        return .none
     }
 }

@@ -2636,6 +2636,40 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, true)
     }
 
+    @MainActor
+    func test_keepalivePing_blackholedPongTimesOutAndDisconnectsDeadCircuit() async {
+        let relayURL = "wss://keepalive-pong-timeout.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relayURL])
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+        guard let connection = context.sessionFactory.latestConnection(for: relayURL) else {
+            return XCTFail("Expected relay connection")
+        }
+
+        // Simulate a blackholed Tor circuit where `sendPing` never calls back.
+        connection.deferPingCompletions = true
+        context.manager.debugScheduleKeepalivePing(
+            for: relayURL,
+            intervalSeconds: 0.01,
+            pongTimeoutSeconds: 0.05
+        )
+
+        let pingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(pingSent)
+
+        // Without invoking the pong handler, the bounded pong timeout must disconnect
+        // the relay and schedule reconnect.
+        let disconnected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == false &&
+            context.scheduler.scheduled.count == 1
+        }
+        XCTAssertTrue(disconnected)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts, 1)
+    }
+
     private func makeContext(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data> = [],

@@ -84,8 +84,9 @@ final class ChatPrivateConversationCoordinator {
         let aliases = accountConversationAliases(for: peerID)
         guard aliases.count > 1 else { return peerID }
 
-        let shortPeerID = peerID.toShort()
-        let targetPeerID = context.isPeerConnected(shortPeerID) ? shortPeerID : peerID
+        let stablePeerID = aliases.first(where: { $0.noiseKey != nil }) ?? peerID
+        let shortPeerID = stablePeerID.toShort()
+        let targetPeerID = context.isPeerConnected(shortPeerID) ? shortPeerID : stablePeerID
         let sourcePeerIDs = aliases.filter { $0 != targetPeerID }
 
         for sourcePeerID in sourcePeerIDs where !context.privateMessages(for: sourcePeerID).isEmpty {
