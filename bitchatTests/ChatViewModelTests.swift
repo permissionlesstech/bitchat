@@ -1317,6 +1317,55 @@ struct ChatViewModelPrivateChatTests {
     }
 
     @Test @MainActor
+    func leavingStealthMode_doesNotSendReadForMessagesReadInStealth() async throws {
+        let suiteName = "read-receipt-leave-stealth-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+
+        let transport = MockTransport()
+        let peerID = PeerID(str: "0011223344556699")
+        transport.connectedPeers.insert(peerID)
+        transport.reachablePeers.insert(peerID)
+
+        let keychain = MockKeychain()
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: transport,
+            readReceiptsDefaults: defaults
+        )
+        viewModel.seedPrivateChat([
+            BitchatMessage(
+                id: "read-in-stealth",
+                sender: "Alice",
+                content: "secret",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "me",
+                senderPeerID: peerID
+            )
+        ], for: peerID)
+
+        // Read in Stealth Mode: no READ goes out.
+        viewModel.startPrivateChat(with: peerID)
+        await Task.yield()
+        #expect(transport.sentReadReceipts.isEmpty)
+
+        // Back in Everyday Mode in the same run, the next read pass must not
+        // send READ for the message that was read in Stealth Mode.
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        #expect(viewModel.sendReadReceiptsEnabled)
+        viewModel.markPrivateMessagesAsRead(from: peerID)
+        await Task.yield()
+        #expect(transport.sentReadReceipts.isEmpty)
+    }
+
+    @Test @MainActor
     func evictedReadReceipt_unmarksAndRetriesWhenPeerAuthenticatesWhileViewing() async {
         let (viewModel, transport) = makeTestableViewModel()
         let noiseKey = Data(repeating: 0xAA, count: 32)

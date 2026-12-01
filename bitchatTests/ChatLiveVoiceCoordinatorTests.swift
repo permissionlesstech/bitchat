@@ -277,7 +277,8 @@ struct ChatLiveVoiceCoordinatorTests {
         )
         #expect(coordinator.absorbFinalizedVoiceNote(note2))
         #expect(context.sentReadReceipts.isEmpty)
-        #expect(!context.hasSentReadReceipt("stable-disabled-voice"))
+        // The read is recorded as handled, so turning receipts on later never sends it.
+        #expect(context.hasSentReadReceipt("stable-disabled-voice"))
     }
 
     @Test func absorbIgnoresUnrelatedVoiceNotes() throws {

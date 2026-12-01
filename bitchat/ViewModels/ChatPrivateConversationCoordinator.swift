@@ -587,8 +587,14 @@ final class ChatPrivateConversationCoordinator {
             context.markPrivateChatUnread(conversationPeerID)
         }
 
-        if isViewing && context.sendReadReceiptsEnabled {
-            sendReadReceiptIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
+        if isViewing {
+            if context.sendReadReceiptsEnabled {
+                sendReadReceiptIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
+            } else {
+                // Receipts are off: record the read as handled, so turning
+                // receipts on later never sends a READ for it after the fact.
+                context.markReadReceiptSent(messageId)
+            }
         }
 
         if !isViewing && shouldMarkUnread {
@@ -730,8 +736,11 @@ final class ChatPrivateConversationCoordinator {
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == peerID
         if isViewing {
-            if context.sendReadReceiptsEnabled,
-               !context.sentReadReceipts.contains(message.id) {
+            if !context.sendReadReceiptsEnabled {
+                // Receipts are off: record the read as handled, so turning
+                // receipts on later never sends a READ for it after the fact.
+                context.markReadReceiptSent(message.id)
+            } else if !context.sentReadReceipts.contains(message.id) {
                 let receipt = ReadReceipt(
                     originalMessageID: message.id,
                     readerID: context.myPeerID,

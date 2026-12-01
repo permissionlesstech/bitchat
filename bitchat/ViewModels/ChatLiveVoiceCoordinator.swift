@@ -569,11 +569,9 @@ final class ChatLiveVoiceCoordinator {
         case .directMessage:
             // Capture read state before rekeying. The user may have read the
             // live bubble and navigated away before the finalized .m4a lands.
-            // Never emit a read receipt while backgrounded/locked or when read
-            // receipts are disabled.
-            let shouldSendAdoptedReadReceipt = context.sendReadReceiptsEnabled
-                && (context.hasSentReadReceipt(finished.messageID)
-                    || (context.isAppActive && context.selectedPrivateChatPeer == finished.peerID))
+            // Never emit a read receipt while backgrounded/locked.
+            let wasAdoptedMessageRead = context.hasSentReadReceipt(finished.messageID)
+                || (context.isAppActive && context.selectedPrivateChatPeer == finished.peerID)
 
             // Insert first so replacing the only row in a DM never
             // transiently deletes its conversation, unread state, or current
@@ -585,15 +583,21 @@ final class ChatLiveVoiceCoordinator {
             // The live bubble may already have emitted a receiver-local READ
             // before the sender created its finalized media row. Re-emit once
             // for the adopted stable ID now that the file has arrived.
-            if shouldSendAdoptedReadReceipt,
+            if wasAdoptedMessageRead,
                !context.hasSentReadReceipt(replacementID) {
-                let receipt = ReadReceipt(
-                    originalMessageID: replacementID,
-                    readerID: context.myPeerID,
-                    readerNickname: context.nickname
-                )
-                if context.routeReadReceipt(receipt, to: finished.peerID) {
+                if !context.sendReadReceiptsEnabled {
+                    // Receipts are off: record the read as handled, so turning
+                    // receipts on later never sends a READ for it.
                     context.markReadReceiptSent(replacementID)
+                } else {
+                    let receipt = ReadReceipt(
+                        originalMessageID: replacementID,
+                        readerID: context.myPeerID,
+                        readerNickname: context.nickname
+                    )
+                    if context.routeReadReceipt(receipt, to: finished.peerID) {
+                        context.markReadReceiptSent(replacementID)
+                    }
                 }
             }
         case .publicMesh:

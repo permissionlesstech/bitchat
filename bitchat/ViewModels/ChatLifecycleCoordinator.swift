@@ -29,7 +29,7 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     /// The owner-level read pass (chat manager + receipts); used for the
     /// delayed re-run after the app becomes active.
     func markPrivateMessagesAsRead(from peerID: PeerID)
-    /// Marks the chat read in the private chat manager (sends pending mesh READ acks).
+    /// Clears the chat's unread state in the private chat manager. Sends no READ.
     func markChatAsRead(from peerID: PeerID)
     /// Schedules main-actor work after a UI-timing delay. Injected so tests
     /// can run the work synchronously instead of polling wall-clock queues.
@@ -194,9 +194,18 @@ final class ChatLifecycleCoordinator {
             // GeoDMs are always handled exclusively on the Nostr path — never
             // fall through into BLE/favorite routing even when the active
             // channel is `.mesh` or read receipts are disabled.
-            guard context.isAppActive,
-                  context.sendReadReceiptsEnabled,
-                  context.canSendGeohashReadReceipt,
+            guard context.isAppActive else { return }
+            guard context.sendReadReceiptsEnabled else {
+                // Receipts are off: record each read as handled, so turning
+                // receipts on later (or leaving Stealth Mode) never sends a
+                // READ for it after the fact.
+                for message in context.privateMessages(for: peerID)
+                where message.senderPeerID == peerID && !message.isRelay {
+                    context.markReadReceiptSent(message.id)
+                }
+                return
+            }
+            guard context.canSendGeohashReadReceipt,
                   let recipientHex = context.nostrKeyMapping[peerID],
                   NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true else {
                 return
@@ -250,8 +259,11 @@ final class ChatLifecycleCoordinator {
 
         // Unread state is already cleared above; only emit wire read receipts
         // when the app is active in the foreground and the user's privacy
-        // posture permits read receipts.
-        guard context.isAppActive, context.sendReadReceiptsEnabled else { return }
+        // posture permits read receipts. With receipts off, each read is
+        // recorded as handled instead, so turning receipts on later (or
+        // leaving Stealth Mode) never sends a READ for it after the fact.
+        guard context.isAppActive else { return }
+        let sendsReadReceipts = context.sendReadReceiptsEnabled
 
         // No Nostr-key gate here: the router picks whatever transport can
         // reach the peer (mesh included), so read receipts must flow for
@@ -267,6 +279,10 @@ final class ChatLifecycleCoordinator {
             }
 
             guard !context.sentReadReceipts.contains(message.id) else { continue }
+            guard sendsReadReceipts else {
+                context.markReadReceiptSent(message.id)
+                continue
+            }
 
             let receipt = ReadReceipt(
                 originalMessageID: message.id,
