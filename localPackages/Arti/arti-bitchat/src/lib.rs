@@ -71,37 +71,29 @@ pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int 
         _ => return -2,
     };
 
-    // Atomically claim the running slot to eliminate TOCTOU races between
-    // concurrent callers and prevent a late store(true) from clobbering a
-    // fast task exit.
+    // Runtime first, then the flag. Claiming IS_RUNNING before the mutex
+    // existed let arti_stop clear the flag and then, after a restart had
+    // already published a new shutdown channel, signal that newer run.
+    if init_state().is_err() {
+        return -3;
+    }
+
+    let state = match ARTI_STATE.get() {
+        Some(s) => s,
+        None => return -3,
+    };
+
+    let mut guard = match state.lock() {
+        Ok(g) => g,
+        Err(_) => return -3,
+    };
+
     if IS_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return -1;
     }
-
-    // Initialize runtime if needed
-    if init_state().is_err() {
-        IS_RUNNING.store(false, Ordering::SeqCst);
-        return -3;
-    }
-
-    let state = match ARTI_STATE.get() {
-        Some(s) => s,
-        None => {
-            IS_RUNNING.store(false, Ordering::SeqCst);
-            return -3;
-        }
-    };
-
-    let mut guard = match state.lock() {
-        Ok(g) => g,
-        Err(_) => {
-            IS_RUNNING.store(false, Ordering::SeqCst);
-            return -3;
-        }
-    };
 
     // Fence this run with a monotonic generation so an exiting task from an
     // earlier start cannot clear IS_RUNNING or client state for a newer run.
@@ -157,13 +149,6 @@ pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int 
 /// * -1 if not running
 #[no_mangle]
 pub extern "C" fn arti_stop() -> c_int {
-    if IS_RUNNING
-        .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return -1;
-    }
-
     let state = match ARTI_STATE.get() {
         Some(s) => s,
         None => return -1,
@@ -174,6 +159,16 @@ pub extern "C" fn arti_stop() -> c_int {
             Ok(g) => g,
             Err(_) => return -1,
         };
+
+        // Same mutex as arti_start. Clearing the flag before taking this
+        // lock let a restart claim the slot and install its shutdown
+        // channel, which this stop then signaled.
+        if IS_RUNNING
+            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return -1;
+        }
 
         // Advance generation before signaling shutdown so the exiting task
         // cannot race with a subsequent restart.
