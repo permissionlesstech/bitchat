@@ -257,6 +257,22 @@ private final class MockChatMediaTransferContext: ChatMediaTransferContext {
         let completion = pendingDeletionCompletions.removeFirst()
         completion(result ?? deletedMediaPersistenceResult)
     }
+
+    var bleMediaReachableOverride: Bool?
+    var nostrIdentityForMedia: NostrIdentity?
+    private(set) var sentRemoteEncryptedMediaMarkers: [(marker: String, peerID: PeerID)] = []
+
+    func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool {
+        bleMediaReachableOverride ?? !peerID.isGroup
+    }
+
+    func currentNostrIdentityForMedia() -> NostrIdentity? {
+        nostrIdentityForMedia
+    }
+
+    func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID) {
+        sentRemoteEncryptedMediaMarkers.append((marker, peerID))
+    }
 }
 
 private final class PausedVoiceNotePreparer: @unchecked Sendable {
@@ -1952,6 +1968,88 @@ struct ChatMediaTransferCoordinatorContextTests {
         #expect(updates.contains(.partiallyDelivered(reached: 2, total: 4)))
         #expect(updates.contains(.sent))
         #expect(coordinator.transferIdToMessageIDs[transferID] == nil)
+    }
+
+    @Test @MainActor
+    func sendEncryptedRemoteMedia_uploadsViaInjectedBlossomServiceAndHandlesFailure() async throws {
+        let senderIdentity = try NostrIdentity.generate()
+        let remotePeer = PeerID(nostr_: senderIdentity.publicKeyHex)
+        let suiteName = "blossom-coordinator-di-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let statusBox = LockBox<Int>(200)
+        let uploadCount = LockBox<Int>(0)
+        let blossom = BlossomMediaService(
+            defaults: defaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: { true },
+                isNetworkActivationAllowed: { true },
+                performRequest: { _, _ in
+                    uploadCount.set(uploadCount.get() + 1)
+                    let status = statusBox.get()
+                    guard (200...299).contains(status) else {
+                        return (Data(), status)
+                    }
+                    let json = "{\"url\":\"https://blossom.primal.net/encrypted-blob-1.bin\"}"
+                    return (Data(json.utf8), status)
+                },
+                now: Date.init
+            )
+        )
+
+        let context = MockChatMediaTransferContext()
+        context.selectedPrivateChatPeer = remotePeer
+        context.bleMediaReachableOverride = false
+        context.nostrIdentityForMedia = senderIdentity
+
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            prepareVoiceNotePacket: { url in
+                let bytes = Data("encrypted-remote-voice-note".utf8)
+                return BitchatFilePacket(
+                    fileName: url.lastPathComponent,
+                    fileSize: UInt64(bytes.count),
+                    mimeType: "audio/mp4",
+                    content: bytes
+                )
+            },
+            blossomMediaService: blossom
+        )
+
+        // 1. Success path: uploads via injected Blossom service, removes placeholder, and sends marker.
+        let okURL = try makeCoordinatorVoiceURL(fileName: "remote_ok.m4a")
+        defer { try? FileManager.default.removeItem(at: okURL.deletingLastPathComponent()) }
+        coordinator.sendVoiceNote(at: okURL)
+
+        #expect(await TestHelpers.waitUntil(
+            { !context.sentRemoteEncryptedMediaMarkers.isEmpty },
+            timeout: TestConstants.longTimeout
+        ))
+        #expect(uploadCount.get() == 1)
+        let sent = try #require(context.sentRemoteEncryptedMediaMarkers.first)
+        #expect(sent.peerID == remotePeer)
+        let decoded = try #require(EncryptedRemoteMedia.parseMarker(from: sent.marker))
+        #expect(decoded.u == "https://blossom.primal.net/encrypted-blob-1.bin")
+        #expect(decoded.m == "audio/mp4")
+        #expect(context.outgoingMediaRemovals.count == 1)
+
+        // 2. Failure path: HTTP 500 surfaces `.failed` delivery status on the placeholder.
+        statusBox.set(500)
+        let failURL = try makeCoordinatorVoiceURL(fileName: "remote_fail.m4a")
+        defer { try? FileManager.default.removeItem(at: failURL.deletingLastPathComponent()) }
+        coordinator.sendVoiceNote(at: failURL)
+
+        #expect(await TestHelpers.waitUntil(
+            {
+                context.deliveryStatusUpdates.contains {
+                    if case .failed = $0.status { return true }
+                    return false
+                }
+            },
+            timeout: TestConstants.longTimeout
+        ))
+        #expect(uploadCount.get() == 2)
     }
 }
 
