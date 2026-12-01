@@ -37,6 +37,34 @@ final class MockParticipantContext: GeohashParticipantContext {
 @MainActor
 struct GeohashParticipantTrackerTests {
 
+    @Test func aLastSeenAheadOfTheClockCanExpire() {
+        let tracker = GeohashParticipantTracker(activityCutoff: -300)
+        let future = Date(timeIntervalSince1970: 10_000)
+        let stepped = Date(timeIntervalSince1970: 9_000)
+        let recorded = tracker.recordParticipant(pubkeyHex: "ab", geohash: "u4pruy", seenAt: future, now: future)
+        let moved = tracker.recordParticipant(pubkeyHex: "ab", geohash: "u4pruy", seenAt: stepped, now: stepped)
+        let pruned = tracker.pruneExpired(now: stepped.addingTimeInterval(301))
+        #expect(recorded)
+        #expect(moved)
+        #expect(pruned)
+    }
+
+    @Test func anOlderReplayDoesNotShrinkLastSeen() {
+        let tracker = GeohashParticipantTracker(activityCutoff: -300)
+        let now = Date(timeIntervalSince1970: 10_000)
+        let first = tracker.recordParticipant(pubkeyHex: "ab", geohash: "u4pruy", seenAt: now, now: now)
+        let replay = tracker.recordParticipant(
+            pubkeyHex: "ab",
+            geohash: "u4pruy",
+            seenAt: now.addingTimeInterval(-50),
+            now: now
+        )
+        let pruned = tracker.pruneExpired(now: now.addingTimeInterval(290))
+        #expect(first)
+        #expect(replay)
+        #expect(!pruned)
+    }
+
     // MARK: - Basic Recording Tests
 
     @Test func recordParticipant_addsToActiveGeohash() async {

@@ -87,9 +87,9 @@ final class GeohashParticipantTracker: ObservableObject {
     /// Record activity from a participant in the current active geohash.
     /// Returns `false`, recording nothing, when no geohash is active.
     @discardableResult
-    func recordParticipant(pubkeyHex: String, seenAt: Date = Date()) -> Bool {
+    func recordParticipant(pubkeyHex: String, seenAt: Date = Date(), now: Date = Date()) -> Bool {
         guard let gh = activeGeohash else { return false }
-        return recordParticipant(pubkeyHex: pubkeyHex, geohash: gh, seenAt: seenAt)
+        return recordParticipant(pubkeyHex: pubkeyHex, geohash: gh, seenAt: seenAt, now: now)
     }
 
     /// Record activity from a participant in a specific geohash.
@@ -105,8 +105,7 @@ final class GeohashParticipantTracker: ObservableObject {
     /// timestamp. The roster is republished only when someone becomes
     /// visible; departures are picked up by the refresh timer.
     @discardableResult
-    func recordParticipant(pubkeyHex: String, geohash: String, seenAt: Date = Date()) -> Bool {
-        let now = Date()
+    func recordParticipant(pubkeyHex: String, geohash: String, seenAt: Date = Date(), now: Date = Date()) -> Bool {
         let cutoff = now.addingTimeInterval(activityCutoff)
         let stamp = min(seenAt, now)
         guard stamp >= cutoff else { return false }
@@ -115,7 +114,10 @@ final class GeohashParticipantTracker: ObservableObject {
         let key = pubkeyHex.lowercased()
         if context?.isBlocked(key) == true { return false }
         let previous = participants[gh]?[key]
-        if let previous, previous >= stamp { return true }
+        // An older replay must not shrink a last-seen that is still in the
+        // past. A last-seen ahead of `now` is not that case: the clock stepped
+        // backward, and keeping the future stamp means prune never drops them.
+        if let previous, previous <= now, previous >= stamp { return true }
         participants[gh, default: [:]][key] = stamp
         armRefreshTimerIfNeeded()
 
