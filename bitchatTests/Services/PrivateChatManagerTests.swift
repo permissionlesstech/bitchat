@@ -371,4 +371,138 @@ struct PrivateChatManagerTests {
         #expect(manager.privateChats[peerID]?.map(\.id) == ["first", "same"])
         #expect(manager.privateChats[peerID]?.last?.content == "Newest")
     }
+
+    @Test @MainActor
+    func consolidateMessages_mergesShortBluetoothHistoryIntoStableNostrPeerID() async {
+        // Reproduces the field bug: chatting over BLE stores history under the
+        // 16-hex short ID; once the peer goes out of BLE range, opening their
+        // Nostr chat passes the 64-hex Noise-key PeerID and must immediately
+        // show the existing BLE history (not an empty thread).
+        let transport = MockTransport()
+        transport.myPeerID = PeerID(str: "a1b2c3d4e5f60718")
+        let (manager, store) = Self.makeManager(transport: transport)
+        var migratedTimers: [(PeerID, PeerID)] = []
+        manager.migrateDisappearingTimer = { from, to in
+            migratedTimers.append((from, to))
+        }
+
+        let noiseKey = Data((0..<32).map { UInt8($0 &+ 7) })
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+        let t0 = Date().addingTimeInterval(-300)
+        let t1 = Date().addingTimeInterval(-10)
+
+        store.append(
+            BitchatMessage(
+                id: "ble-mine",
+                sender: "Me",
+                content: "smell really really bad",
+                timestamp: t0,
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "lulu",
+                senderPeerID: transport.myPeerID,
+                deliveryStatus: .delivered(to: "lulu", at: t0)
+            ),
+            to: .directPeer(shortPeerID)
+        )
+        store.append(
+            BitchatMessage(
+                id: "ble-theirs",
+                sender: "lulu",
+                content: "hello from ble",
+                timestamp: t1,
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "Me",
+                senderPeerID: shortPeerID,
+                isBridged: true
+            ),
+            to: .directPeer(shortPeerID)
+        )
+        store.markUnread(.directPeer(shortPeerID))
+
+        let hadUnread = manager.consolidateMessages(for: stablePeerID, persistedReadReceipts: [])
+
+        #expect(hadUnread)
+        #expect(migratedTimers.count == 1)
+        #expect(migratedTimers.first?.0 == shortPeerID)
+        #expect(migratedTimers.first?.1 == stablePeerID)
+        #expect(manager.privateChats[shortPeerID] == nil)
+        let merged = manager.privateChats[stablePeerID] ?? []
+        #expect(merged.map(\.id) == ["ble-mine", "ble-theirs"])
+        #expect(merged.first(where: { $0.id == "ble-mine" })?.senderPeerID == transport.myPeerID)
+        #expect(merged.first(where: { $0.id == "ble-theirs" })?.senderPeerID == stablePeerID)
+        #expect(merged.first(where: { $0.id == "ble-theirs" })?.isBridged == true)
+        #expect(manager.unreadMessages.contains(stablePeerID))
+        #expect(!manager.unreadMessages.contains(shortPeerID))
+
+        // Send a message while on Nostr, then come back on BLE and consolidate
+        // back to the short peer ID using the fallback resolver.
+        store.append(
+            BitchatMessage(
+                id: "nostr-mine",
+                sender: "Me",
+                content: "like bad man",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "lulu",
+                senderPeerID: transport.myPeerID,
+                deliveryStatus: .sent
+            ),
+            to: .directPeer(stablePeerID)
+        )
+        manager.resolveStablePeerID = { candidate in
+            candidate == shortPeerID ? stablePeerID : nil
+        }
+
+        _ = manager.consolidateMessages(for: shortPeerID, persistedReadReceipts: ["ble-theirs"])
+
+        #expect(manager.privateChats[stablePeerID] == nil)
+        #expect(manager.privateChats[shortPeerID]?.map(\.id) == ["ble-mine", "ble-theirs", "nostr-mine"])
+    }
+
+    @Test @MainActor
+    func consolidateMessages_ignoresEmptyNoiseKeyOnMeshPeer() async throws {
+        let transport = MockTransport()
+        let (manager, store) = Self.makeManager(transport: transport)
+        let identityManager = MockIdentityManager(MockKeychain())
+        let unifiedPeerService = UnifiedPeerService(meshService: transport, identityManager: identityManager)
+        manager.unifiedPeerService = unifiedPeerService
+
+        let shortPeerID = PeerID(str: "0123456789abcdef")
+        transport.updatePeerSnapshots([
+            TransportPeerSnapshot(
+                peerID: shortPeerID,
+                nickname: "Unkeyed",
+                isConnected: true,
+                noisePublicKey: nil,
+                lastSeen: Date()
+            )
+        ])
+        let loaded = await TestHelpers.waitUntil(
+            { unifiedPeerService.getPeer(by: shortPeerID) != nil },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(loaded)
+
+        store.append(
+            BitchatMessage(
+                id: "empty-key-msg",
+                sender: "Ghost",
+                content: "must not merge",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "Me",
+                senderPeerID: PeerID(str: "")
+            ),
+            to: .directPeer(PeerID(str: ""))
+        )
+
+        let hadUnread = manager.consolidateMessages(for: shortPeerID, persistedReadReceipts: [])
+        #expect(!hadUnread)
+        #expect(manager.privateChats[shortPeerID] == nil)
+    }
 }

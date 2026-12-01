@@ -146,6 +146,9 @@ struct PrivateConversationHeaderState: Equatable {
     let displayName: String
     let availability: PrivateConversationAvailability
     let encryptionStatus: EncryptionStatus?
+    /// True when the peer's Noise identity fingerprint is verified, even while
+    /// currently talking over Nostr or offline (no live BLE Noise session).
+    var isVerified: Bool = false
     var groupMeshReachableCount: Int = 0
     var groupNostrReachableCount: Int = 0
     var groupNostrQueuedCount: Int = 0
@@ -562,6 +565,13 @@ final class PrivateConversationModel {
             }
             .store(in: &cancellables)
 
+        peerIdentityStore.$verifiedFingerprints
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshSelectedConversation()
+            }
+            .store(in: &cancellables)
+
         NotificationCenter.default.publisher(for: .favoriteStatusChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -693,13 +703,21 @@ final class PrivateConversationModel {
         let encryptionStatus: EncryptionStatus? = conversationPeerID.isGeoDM
             ? nil
             : chatViewModel.getEncryptionStatus(for: headerPeerID)
+        let isVerified: Bool = {
+            guard !conversationPeerID.isGeoDM else { return false }
+            let fingerprint = chatViewModel.getFingerprint(for: headerPeerID)
+                ?? chatViewModel.getFingerprint(for: conversationPeerID)
+                ?? conversationPeerID.noiseKey?.sha256Fingerprint()
+            return fingerprint.map { peerIdentityStore.isVerified($0) } ?? false
+        }()
 
         return PrivateConversationHeaderState(
             conversationPeerID: conversationPeerID,
             headerPeerID: headerPeerID,
             displayName: displayName,
             availability: availability,
-            encryptionStatus: encryptionStatus
+            encryptionStatus: encryptionStatus,
+            isVerified: isVerified
         )
     }
 

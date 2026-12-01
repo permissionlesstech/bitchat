@@ -27,6 +27,13 @@ final class PrivateChatManager {
     /// Single source of truth for message and selection state; injected by
     /// the bootstrapper (`wireServiceGraph`).
     var conversationStore: ConversationStore?
+    /// Optional fallback resolver for mapping an offline 16-hex short peer ID
+    /// to its 64-hex Noise-key `PeerID` when `unifiedPeerService` doesn't have
+    /// a live mesh snapshot.
+    var resolveStablePeerID: ((PeerID) -> PeerID?)?
+    /// Optional hook to reconcile disappearing-message timers when folding an
+    /// authenticated alias conversation into the target peer ID.
+    var migrateDisappearingTimer: ((_ from: PeerID, _ to: PeerID) -> Void)?
 
     init(meshService: Transport? = nil, conversationStore: ConversationStore? = nil) {
         self.meshService = meshService
@@ -57,58 +64,96 @@ final class PrivateChatManager {
 
     // MARK: - Message Consolidation
 
-    /// Consolidates history stored under the peer's known Noise key into its chat.
+    /// Consolidates history across authenticated short-ID (16-hex) and
+    /// stable Noise-key (64-hex) aliases into `peerID`'s chat in both
+    /// directions (e.g., BLE 16-hex → Nostr 64-hex when a peer moves out of
+    /// radio range, and Nostr 64-hex → BLE 16-hex when they come back).
     /// - Parameters:
     ///   - peerID: The target peer ID to consolidate messages into
     ///   - persistedReadReceipts: The persisted read receipts set from ChatViewModel (UserDefaults-backed)
     /// - Returns: True if any unread messages were found during consolidation
     @MainActor
     func consolidateMessages(for peerID: PeerID, persistedReadReceipts: Set<String>) -> Bool {
-        guard let meshService = meshService, let store = conversationStore else { return false }
+        guard let meshService = meshService,
+              let store = conversationStore,
+              !peerID.isEmpty,
+              !peerID.isGroup,
+              !peerID.isGeoDM,
+              !peerID.isGeoChat else {
+            return false
+        }
+
+        var sourcePeerIDs: [PeerID] = []
+        if peerID.noiseKey != nil {
+            let shortPeerID = peerID.toShort()
+            if shortPeerID != peerID {
+                sourcePeerIDs.append(shortPeerID)
+            }
+        } else if peerID.isShort {
+            if let peer = unifiedPeerService?.getPeer(by: peerID),
+               peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                let noiseKeyHex = PeerID(hexData: peer.noisePublicKey)
+                if noiseKeyHex != peerID {
+                    sourcePeerIDs.append(noiseKeyHex)
+                }
+            } else if let stablePeerID = resolveStablePeerID?(peerID),
+                      stablePeerID.isNoiseKeyHex,
+                      stablePeerID != peerID {
+                sourcePeerIDs.append(stablePeerID)
+            }
+        }
+
+        guard !sourcePeerIDs.isEmpty else { return false }
+
         var hasUnreadMessages = false
+        for sourcePeerID in sourcePeerIDs {
+            let aliasMessages = messages(for: sourcePeerID)
+            guard !aliasMessages.isEmpty else {
+                store.markRead(.directPeer(sourcePeerID))
+                continue
+            }
 
-        if let peer = unifiedPeerService?.getPeer(by: peerID) {
-            let noiseKeyHex = PeerID(hexData: peer.noisePublicKey)
-            let nostrMessages = messages(for: noiseKeyHex)
+            migrateDisappearingTimer?(sourcePeerID, peerID)
 
-            if noiseKeyHex != peerID, !nostrMessages.isEmpty {
-                for message in nostrMessages {
-                    // Update senderPeerID for correct read receipts
-                    let updatedMessage = BitchatMessage(
-                        id: message.id,
-                        sender: message.sender,
-                        content: message.content,
-                        timestamp: message.timestamp,
-                        isRelay: message.isRelay,
-                        originalSender: message.originalSender,
-                        isPrivate: message.isPrivate,
-                        recipientNickname: message.recipientNickname,
-                        senderPeerID: message.senderPeerID == meshService.myPeerID ? meshService.myPeerID : peerID,
-                        mentions: message.mentions,
-                        deliveryStatus: message.deliveryStatus
-                    )
-                    // Store append dedups by message ID (skips ones the
-                    // target chat already has).
-                    guard store.append(updatedMessage, to: .directPeer(peerID)) else { continue }
+            for message in aliasMessages {
+                // Rewrite the peer's senderPeerID to the target routing key so
+                // read receipts and message grouping stay consistent across
+                // BLE ↔ Nostr transitions while keeping our own rows ours.
+                let updatedMessage = BitchatMessage(
+                    id: message.id,
+                    sender: message.sender,
+                    content: message.content,
+                    timestamp: message.timestamp,
+                    isRelay: message.isRelay,
+                    originalSender: message.originalSender,
+                    isPrivate: message.isPrivate,
+                    recipientNickname: message.recipientNickname,
+                    senderPeerID: message.senderPeerID == meshService.myPeerID ? meshService.myPeerID : peerID,
+                    mentions: message.mentions,
+                    deliveryStatus: message.deliveryStatus,
+                    isBridged: message.isBridged
+                )
+                // Store append dedups by message ID (skips ones the
+                // target chat already has).
+                guard store.append(updatedMessage, to: .directPeer(peerID)) else { continue }
 
-                    // Check for recent unread messages (< 60s, not sent by us, not already read)
-                    // Use persistedReadReceipts to correctly identify already-read messages after app restart
-                    if message.senderPeerID != meshService.myPeerID {
-                        let messageAge = Date().timeIntervalSince(message.timestamp)
-                        if messageAge < 60 && !persistedReadReceipts.contains(message.id) {
-                            hasUnreadMessages = true
-                        }
+                // Check for recent unread messages (< 60s, not sent by us, not already read)
+                // Use persistedReadReceipts to correctly identify already-read messages after app restart
+                if message.senderPeerID != meshService.myPeerID {
+                    let messageAge = Date().timeIntervalSince(message.timestamp)
+                    if messageAge < 60 && !persistedReadReceipts.contains(message.id) {
+                        hasUnreadMessages = true
                     }
                 }
-
-                if hasUnreadMessages {
-                    store.markUnread(.directPeer(peerID))
-                } else {
-                    store.markRead(.directPeer(noiseKeyHex))
-                }
-
-                store.removeConversation(.directPeer(noiseKeyHex))
             }
+
+            if hasUnreadMessages {
+                store.markUnread(.directPeer(peerID))
+            } else {
+                store.markRead(.directPeer(sourcePeerID))
+            }
+
+            store.removeConversation(.directPeer(sourcePeerID))
         }
 
         return hasUnreadMessages

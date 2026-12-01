@@ -147,11 +147,14 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String, nostrPublicKey: String?)
     /// Posts the incoming-private-message local notification.
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID)
+    /// True when the peer's Noise fingerprint is explicitly verified (e.g. via QR).
+    func isVerifiedFingerprint(_ fingerprint: String) -> Bool
     /// Catch-up aware private-message notification (coalesces older reconnect/courier arrivals).
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool)
 }
 
 extension ChatPrivateConversationContext {
+    func isVerifiedFingerprint(_ fingerprint: String) -> Bool { false }
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
         notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
     }
@@ -221,7 +224,15 @@ extension ChatViewModel: ChatPrivateConversationContext {
     }
 
     func noisePublicKey(for peerID: PeerID) -> Data? {
-        unifiedPeerService.getPeer(by: peerID)?.noisePublicKey
+        if let sessionKey = meshService.noiseSessionPublicKeyData(for: peerID.toShort()),
+           sessionKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return sessionKey
+        }
+        if let unifiedKey = unifiedPeerService.getPeer(by: peerID)?.noisePublicKey,
+           unifiedKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return unifiedKey
+        }
+        return peerID.noiseKey
     }
 
     func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID? {
