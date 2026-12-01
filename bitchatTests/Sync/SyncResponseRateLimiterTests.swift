@@ -47,6 +47,17 @@ struct SyncResponseRateLimiterTests {
         #expect(afterWindow)
     }
 
+    @Test func backwardClockStepDoesNotKeepTheBudgetSpent() {
+        var limiter = SyncResponseRateLimiter(maxResponses: 1, window: 30)
+        let future = Date(timeIntervalSince1970: 10_000)
+        let stepped = Date(timeIntervalSince1970: 9_000)
+
+        let first = limiter.shouldRespond(to: peer, now: future)
+        let atStep = limiter.shouldRespond(to: peer, now: stepped)
+        #expect(first)
+        #expect(atStep)
+    }
+
     @Test func pruneDropsExpiredHistory() {
         var limiter = SyncResponseRateLimiter(maxResponses: 1, window: 30)
         let now = Date()

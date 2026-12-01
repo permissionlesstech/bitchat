@@ -20,8 +20,7 @@ struct SyncResponseRateLimiter {
     /// Returns true (and records the response) if the peer is under its
     /// response budget for the current window.
     mutating func shouldRespond(to peerID: PeerID, now: Date) -> Bool {
-        let cutoff = now.addingTimeInterval(-window)
-        var recent = (history[peerID] ?? []).filter { $0 >= cutoff }
+        var recent = inWindow(history[peerID] ?? [], now: now)
         guard recent.count < maxResponses else {
             history[peerID] = recent
             return false
@@ -33,10 +32,18 @@ struct SyncResponseRateLimiter {
 
     /// Drops history outside the window so departed peers don't accumulate.
     mutating func prune(now: Date) {
-        let cutoff = now.addingTimeInterval(-window)
         history = history.compactMapValues { dates in
-            let recent = dates.filter { $0 >= cutoff }
+            let recent = inWindow(dates, now: now)
             return recent.isEmpty ? nil : recent
         }
+    }
+
+    /// Stamps strictly after `now` are not responses in this window. A
+    /// backward clock step would otherwise leave them counted until wall
+    /// time caught up, and the peer would get no sync replies for the size
+    /// of the step.
+    private func inWindow(_ dates: [Date], now: Date) -> [Date] {
+        let cutoff = now.addingTimeInterval(-window)
+        return dates.filter { $0 >= cutoff && $0 <= now }
     }
 }
