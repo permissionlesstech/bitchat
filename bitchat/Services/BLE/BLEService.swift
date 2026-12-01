@@ -7142,7 +7142,7 @@ extension BLEService {
         maintenanceCounter += 1
         lastMaintenanceAt = Date()
 
-        let now = Date()
+        let now = announceClockNow()
         let connectedCount = peerRegistry.connectedCount
         let elapsed = announceThrottle.elapsed(since: now)
         let recentSeen = recentTrafficTracker.hasTraffic(within: 5.0, now: now)
