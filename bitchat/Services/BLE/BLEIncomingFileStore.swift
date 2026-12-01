@@ -108,6 +108,10 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         )
     }
 
+    private final class StorageLock: @unchecked Sendable {
+        let lock = NSLock()
+    }
+
     private final class PendingDeliveryTracker: @unchecked Sendable {
         let lock = NSLock()
         var pendingDeliveryCounts: [String: Int] = [:]
@@ -188,6 +192,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     private let dateProvider: () -> Date
     private let panicMarkerWriter: (Data, URL) throws -> Void
     private let quotaBytes: Int64
+    private let storageLock: StorageLock
     private let privateMediaReceipts: BLEPrivateMediaReceiptStore
     private let pendingDeliveryTracker: PendingDeliveryTracker
 
@@ -205,6 +210,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         self.dateProvider = dateProvider
         self.panicMarkerWriter = panicMarkerWriter
         self.quotaBytes = max(0, quotaBytes)
+        self.storageLock = StorageLock()
         self.privateMediaReceipts = BLEPrivateMediaReceiptStore(
             fileManager: fileManager,
             baseDirectory: baseDirectory,
@@ -217,52 +223,60 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     /// returning. Recreating the directory tree keeps later capture/receive
     /// paths usable without allowing a detached cleanup task to race them.
     func panicWipe(hasDurablePendingMarker: Bool = false) throws {
-        defer {
-            privateMediaReceipts.resetForPanic()
-            pendingDeliveryTracker.removeAll()
-        }
-
-        let markerError: Error?
-        do {
-            try markPanicRecoveryPending()
-            markerError = nil
-        } catch {
-            markerError = error
-            SecureLogger.error(
-                "Could not persist file panic-recovery marker; attempting media deletion anyway: \(error)",
-                category: .security
-            )
-        }
-
-        do {
-            let filesDirectory = try rootDirectory()
-                .appendingPathComponent("files", isDirectory: true)
-            if fileManager.fileExists(atPath: filesDirectory.path) {
-                try fileManager.removeItem(at: filesDirectory)
+        try storageLock.lock.withLock {
+            defer {
+                privateMediaReceipts.resetForPanic()
+                pendingDeliveryTracker.removeAll()
             }
-            for subdirectory in Self.mediaSubdirectories {
-                try fileManager.createDirectory(
-                    at: filesDirectory.appendingPathComponent(subdirectory, isDirectory: true),
-                    withIntermediateDirectories: true,
-                    attributes: Self.mediaProtectionAttributes
+
+            let markerError: Error?
+            do {
+                try markPanicRecoveryPendingUnlocked()
+                markerError = nil
+            } catch {
+                markerError = error
+                SecureLogger.error(
+                    "Could not persist file panic-recovery marker; attempting media deletion anyway: \(error)",
+                    category: .security
                 )
             }
-        } catch {
-            if let markerError {
-                throw PanicRecoveryError.markerWriteAndMediaWipeFailed(
-                    markerError: markerError,
-                    mediaError: error
-                )
-            }
-            throw error
-        }
 
-        if let markerError, !hasDurablePendingMarker {
-            throw PanicRecoveryError.markerWriteFailed(markerError)
+            do {
+                let filesDirectory = try rootDirectory()
+                    .appendingPathComponent("files", isDirectory: true)
+                if fileManager.fileExists(atPath: filesDirectory.path) {
+                    try fileManager.removeItem(at: filesDirectory)
+                }
+                for subdirectory in Self.mediaSubdirectories {
+                    try fileManager.createDirectory(
+                        at: filesDirectory.appendingPathComponent(subdirectory, isDirectory: true),
+                        withIntermediateDirectories: true,
+                        attributes: Self.mediaProtectionAttributes
+                    )
+                }
+            } catch {
+                if let markerError {
+                    throw PanicRecoveryError.markerWriteAndMediaWipeFailed(
+                        markerError: markerError,
+                        mediaError: error
+                    )
+                }
+                throw error
+            }
+
+            if let markerError, !hasDurablePendingMarker {
+                throw PanicRecoveryError.markerWriteFailed(markerError)
+            }
         }
     }
 
     func markPanicRecoveryPending() throws {
+        try storageLock.lock.withLock {
+            try markPanicRecoveryPendingUnlocked()
+        }
+    }
+
+    private func markPanicRecoveryPendingUnlocked() throws {
         let markerURL = try panicRecoveryPendingMarkerURL()
         try fileManager.createDirectory(
             at: markerURL.deletingLastPathComponent(),
@@ -273,15 +287,19 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     }
 
     func isPanicRecoveryPending() throws -> Bool {
-        try panicRecoveryMarkerURLs().contains {
-            fileManager.fileExists(atPath: $0.path)
+        try storageLock.lock.withLock {
+            try panicRecoveryMarkerURLs().contains {
+                fileManager.fileExists(atPath: $0.path)
+            }
         }
     }
 
     func completePanicRecovery() throws {
-        for markerURL in try panicRecoveryMarkerURLs()
-        where fileManager.fileExists(atPath: markerURL.path) {
-            try fileManager.removeItem(at: markerURL)
+        try storageLock.lock.withLock {
+            for markerURL in try panicRecoveryMarkerURLs()
+            where fileManager.fileExists(atPath: markerURL.path) {
+                try fileManager.removeItem(at: markerURL)
+            }
         }
     }
 
@@ -303,30 +321,34 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         fallbackExtension: String?,
         defaultPrefix: String
     ) -> URL? {
-        do {
-            let base = try filesDirectory().appendingPathComponent(subdirectory, isDirectory: true)
-            try fileManager.createDirectory(at: base, withIntermediateDirectories: true, attributes: Self.mediaProtectionAttributes)
-            let sanitized = sanitizedFileName(
-                preferredName,
-                defaultName: "\(defaultPrefix)_\(Self.timestampString(from: dateProvider()))",
-                fallbackExtension: fallbackExtension
-            )
-            let destination = uniqueFileURL(in: base, sanitizedName: sanitized)
-            var options: Data.WritingOptions = [.atomic]
-            #if os(iOS)
-            options.insert(.completeFileProtectionUntilFirstUserAuthentication)
-            #endif
-            try data.write(to: destination, options: options)
-            return destination
-        } catch {
-            SecureLogger.error("❌ Failed to persist incoming media: \(error)", category: .media)
-            return nil
+        storageLock.lock.withLock {
+            do {
+                let base = try filesDirectory().appendingPathComponent(subdirectory, isDirectory: true)
+                try fileManager.createDirectory(at: base, withIntermediateDirectories: true, attributes: Self.mediaProtectionAttributes)
+                let sanitized = sanitizedFileName(
+                    preferredName,
+                    defaultName: "\(defaultPrefix)_\(Self.timestampString(from: dateProvider()))",
+                    fallbackExtension: fallbackExtension
+                )
+                let destination = uniqueFileURL(in: base, sanitizedName: sanitized)
+                var options: Data.WritingOptions = [.atomic]
+                #if os(iOS)
+                options.insert(.completeFileProtectionUntilFirstUserAuthentication)
+                #endif
+                try data.write(to: destination, options: options)
+                return destination
+            } catch {
+                SecureLogger.error("❌ Failed to persist incoming media: \(error)", category: .media)
+                return nil
+            }
         }
     }
 
     func resetPrivateMediaReceiptsForPanic() {
-        privateMediaReceipts.resetForPanic()
-        pendingDeliveryTracker.removeAll()
+        storageLock.lock.withLock {
+            privateMediaReceipts.resetForPanic()
+            pendingDeliveryTracker.removeAll()
+        }
     }
 
     /// Marks an incoming file as awaiting asynchronous UI delivery so quota
@@ -341,21 +363,27 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     }
 
     func privateMediaReceiptState(messageID: String) -> BLEPrivateMediaReceiptState {
-        privateMediaReceipts.state(for: messageID)
+        storageLock.lock.withLock {
+            privateMediaReceipts.state(for: messageID)
+        }
     }
 
     func commitPrivateMediaFile(messageID: String, storedURL: URL) -> Bool {
-        privateMediaReceipts.commitAccepted(messageID: messageID, storedURL: storedURL)
+        storageLock.lock.withLock {
+            privateMediaReceipts.commitAccepted(messageID: messageID, storedURL: storedURL)
+        }
     }
 
     func commitPrivateMediaDeletion(
         messageIDs: [String],
         payloadRelativePaths: [String: String]
     ) -> Bool {
-        privateMediaReceipts.recordDeleted(
-            messageIDs: messageIDs,
-            payloadRelativePaths: payloadRelativePaths
-        )
+        storageLock.lock.withLock {
+            privateMediaReceipts.recordDeleted(
+                messageIDs: messageIDs,
+                payloadRelativePaths: payloadRelativePaths
+            )
+        }
     }
 
     /// Explicit deletion of a legacy (non-stable-ID) incoming payload.
@@ -363,37 +391,41 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     /// that are not owned by any stable receipt.
     @discardableResult
     func removeLegacyIncomingFile(relativePath: String) -> Bool {
-        guard let payload = incomingPayloadURL(relativePath: relativePath),
-              privateMediaReceipts.isPayloadOwned(relativePath: relativePath) == false else {
-            return false
-        }
-        guard fileManager.fileExists(atPath: payload.path),
-              (try? payload.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
-            return false
-        }
-        do {
-            try fileManager.removeItem(at: payload)
-            return !fileManager.fileExists(atPath: payload.path)
-        } catch {
-            SecureLogger.warning(
-                "⚠️ Failed to remove explicitly deleted legacy media: \(error)",
-                category: .media
-            )
-            return false
+        storageLock.lock.withLock {
+            guard let payload = incomingPayloadURL(relativePath: relativePath),
+                  privateMediaReceipts.isPayloadOwned(relativePath: relativePath) == false else {
+                return false
+            }
+            guard fileManager.fileExists(atPath: payload.path),
+                  (try? payload.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                return false
+            }
+            do {
+                try fileManager.removeItem(at: payload)
+                return !fileManager.fileExists(atPath: payload.path)
+            } catch {
+                SecureLogger.warning(
+                    "⚠️ Failed to remove explicitly deleted legacy media: \(error)",
+                    category: .media
+                )
+                return false
+            }
         }
     }
 
     /// Best-effort rollback for a payload whose durable receipt commit failed
     /// or whose raw delivery was rejected.
     func removeIncomingFile(at storedURL: URL) {
-        guard isURLInsideFilesDirectory(storedURL) else { return }
-        do {
-            try fileManager.removeItem(at: storedURL)
-        } catch {
-            SecureLogger.warning(
-                "⚠️ Failed to roll back uncommitted incoming media: \(error)",
-                category: .media
-            )
+        storageLock.lock.withLock {
+            guard isURLInsideFilesDirectory(storedURL) else { return }
+            do {
+                try fileManager.removeItem(at: storedURL)
+            } catch {
+                SecureLogger.warning(
+                    "⚠️ Failed to roll back uncommitted incoming media: \(error)",
+                    category: .media
+                )
+            }
         }
     }
 
@@ -405,75 +437,77 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     /// media received from contacts; private arrivals evict public files first
     /// before touching older private files.
     func enforceQuota(reservingBytes: Int, isPrivate: Bool = false) {
-        do {
-            let base = try filesDirectory()
-            var rawFiles: [(url: URL, relativePath: String, size: Int64, modified: Date)] = []
-            var currentUsage: Int64 = 0
+        storageLock.lock.withLock {
+            do {
+                let base = try filesDirectory()
+                var rawFiles: [(url: URL, relativePath: String, size: Int64, modified: Date)] = []
+                var currentUsage: Int64 = 0
 
-            for subdirectory in Self.incomingSubdirectories {
-                let dir = base.appendingPathComponent(subdirectory, isDirectory: true)
-                guard fileManager.fileExists(atPath: dir.path),
-                      let contents = try? fileManager.contentsOfDirectory(
-                          at: dir,
-                          includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
-                          options: [.skipsHiddenFiles]
-                      ) else { continue }
+                for subdirectory in Self.incomingSubdirectories {
+                    let dir = base.appendingPathComponent(subdirectory, isDirectory: true)
+                    guard fileManager.fileExists(atPath: dir.path),
+                          let contents = try? fileManager.contentsOfDirectory(
+                              at: dir,
+                              includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+                              options: [.skipsHiddenFiles]
+                          ) else { continue }
 
-                for fileURL in contents {
-                    guard let attrs = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-                          let size = attrs.fileSize,
-                          let modified = attrs.contentModificationDate else { continue }
-                    let size64 = Int64(size)
-                    currentUsage += size64
-                    let relativePath = "\(subdirectory)/\(fileURL.lastPathComponent)"
-                    rawFiles.append((url: fileURL, relativePath: relativePath, size: size64, modified: modified))
+                    for fileURL in contents {
+                        guard let attrs = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                              let size = attrs.fileSize,
+                              let modified = attrs.contentModificationDate else { continue }
+                        let size64 = Int64(size)
+                        currentUsage += size64
+                        let relativePath = "\(subdirectory)/\(fileURL.lastPathComponent)"
+                        rawFiles.append((url: fileURL, relativePath: relativePath, size: size64, modified: modified))
+                    }
                 }
-            }
 
-            let targetUsage = quotaBytes - Int64(reservingBytes)
-            // Fast path: when under quota, skip loading/scanning the receipt ledger completely.
-            guard currentUsage > targetUsage else { return }
+                let targetUsage = quotaBytes - Int64(reservingBytes)
+                // Fast path: when under quota, skip loading/scanning the receipt ledger completely.
+                guard currentUsage > targetUsage else { return }
 
-            // Single O(R) snapshot of owned private-media paths instead of O(F * R).
-            // Fail closed (`ownedPaths == nil` => treat every file as private-owned)
-            // so public arrivals can never evict committed private media if unreadable.
-            let ownedPaths = privateMediaReceipts.ownedPayloadRelativePaths()
-            let needToFree = currentUsage - targetUsage
-            let protectedPaths = pendingDeliveryTracker.pendingDeliveryPathsSnapshot()
+                // Single O(R) snapshot of owned private-media paths instead of O(F * R).
+                // Fail closed (`ownedPaths == nil` => treat every file as private-owned)
+                // so public arrivals can never evict committed private media if unreadable.
+                let ownedPaths = privateMediaReceipts.ownedPayloadRelativePaths()
+                let needToFree = currentUsage - targetUsage
+                let protectedPaths = pendingDeliveryTracker.pendingDeliveryPathsSnapshot()
 
-            var candidates: [(url: URL, size: Int64, modified: Date, isPrivateOwned: Bool)] = []
-            candidates.reserveCapacity(rawFiles.count)
-            for file in rawFiles {
-                let isPrivateOwned = ownedPaths?.contains(file.relativePath) ?? true
-                if isPrivate || !isPrivateOwned {
-                    candidates.append((url: file.url, size: file.size, modified: file.modified, isPrivateOwned: isPrivateOwned))
+                var candidates: [(url: URL, size: Int64, modified: Date, isPrivateOwned: Bool)] = []
+                candidates.reserveCapacity(rawFiles.count)
+                for file in rawFiles {
+                    let isPrivateOwned = ownedPaths?.contains(file.relativePath) ?? true
+                    if isPrivate || !isPrivateOwned {
+                        candidates.append((url: file.url, size: file.size, modified: file.modified, isPrivateOwned: isPrivateOwned))
+                    }
                 }
-            }
-            candidates.sort { lhs, rhs in
-                if lhs.isPrivateOwned != rhs.isPrivateOwned {
-                    return !lhs.isPrivateOwned
+                candidates.sort { lhs, rhs in
+                    if lhs.isPrivateOwned != rhs.isPrivateOwned {
+                        return !lhs.isPrivateOwned
+                    }
+                    return lhs.modified < rhs.modified
                 }
-                return lhs.modified < rhs.modified
-            }
-            var freedSpace: Int64 = 0
-            for file in candidates {
-                guard freedSpace < needToFree else { break }
-                guard !file.url.lastPathComponent.hasPrefix(Self.liveCapturePrefix),
-                      !protectedPaths.contains(file.url.standardizedFileURL.path) else { continue }
-                do {
-                    try fileManager.removeItem(at: file.url)
-                    freedSpace += file.size
-                    SecureLogger.debug("🗑️ BCH-01-002: Deleted old incoming file to free space: \(file.url.lastPathComponent)", category: .security)
-                } catch {
-                    SecureLogger.warning("⚠️ Failed to delete old file for quota: \(error)", category: .security)
+                var freedSpace: Int64 = 0
+                for file in candidates {
+                    guard freedSpace < needToFree else { break }
+                    guard !file.url.lastPathComponent.hasPrefix(Self.liveCapturePrefix),
+                          !protectedPaths.contains(file.url.standardizedFileURL.path) else { continue }
+                    do {
+                        try fileManager.removeItem(at: file.url)
+                        freedSpace += file.size
+                        SecureLogger.debug("🗑️ BCH-01-002: Deleted old incoming file to free space: \(file.url.lastPathComponent)", category: .security)
+                    } catch {
+                        SecureLogger.warning("⚠️ Failed to delete old file for quota: \(error)", category: .security)
+                    }
                 }
-            }
 
-            if freedSpace > 0 {
-                SecureLogger.info("📊 BCH-01-002: Freed \(ByteCountFormatter.string(fromByteCount: freedSpace, countStyle: .file)) to stay within incoming files quota", category: .security)
+                if freedSpace > 0 {
+                    SecureLogger.info("📊 BCH-01-002: Freed \(ByteCountFormatter.string(fromByteCount: freedSpace, countStyle: .file)) to stay within incoming files quota", category: .security)
+                }
+            } catch {
+                SecureLogger.warning("⚠️ Could not enforce storage quota: \(error)", category: .security)
             }
-        } catch {
-            SecureLogger.warning("⚠️ Could not enforce storage quota: \(error)", category: .security)
         }
     }
 
@@ -483,87 +517,91 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     func expireAgedMedia(retention: TimeInterval = Self.defaultMediaRetention) -> Int {
         guard retention > 0 else { return 0 }
 
-        let cutoff = dateProvider().addingTimeInterval(-retention)
-        let protectedPaths = pendingDeliveryTracker.pendingDeliveryPathsSnapshot()
-        var removed = 0
-        do {
-            let base = try filesDirectory()
-            for subdirectory in Self.mediaSubdirectories {
-                let dir = base.appendingPathComponent(subdirectory, isDirectory: true)
-                guard fileManager.fileExists(atPath: dir.path),
-                      let contents = try? fileManager.contentsOfDirectory(
-                          at: dir,
-                          includingPropertiesForKeys: [.contentModificationDateKey],
-                          options: [.skipsHiddenFiles]
-                      ) else { continue }
+        return storageLock.lock.withLock {
+            let cutoff = dateProvider().addingTimeInterval(-retention)
+            let protectedPaths = pendingDeliveryTracker.pendingDeliveryPathsSnapshot()
+            var removed = 0
+            do {
+                let base = try filesDirectory()
+                for subdirectory in Self.mediaSubdirectories {
+                    let dir = base.appendingPathComponent(subdirectory, isDirectory: true)
+                    guard fileManager.fileExists(atPath: dir.path),
+                          let contents = try? fileManager.contentsOfDirectory(
+                              at: dir,
+                              includingPropertiesForKeys: [.contentModificationDateKey],
+                              options: [.skipsHiddenFiles]
+                          ) else { continue }
 
-                for fileURL in contents {
-                    guard let modified = try? fileURL.resourceValues(
-                        forKeys: [.contentModificationDateKey]
-                    ).contentModificationDate,
-                          modified < cutoff,
-                          !fileURL.lastPathComponent.hasPrefix(Self.liveCapturePrefix),
-                          !protectedPaths.contains(fileURL.standardizedFileURL.path) else {
-                        continue
-                    }
+                    for fileURL in contents {
+                        guard let modified = try? fileURL.resourceValues(
+                            forKeys: [.contentModificationDateKey]
+                        ).contentModificationDate,
+                              modified < cutoff,
+                              !fileURL.lastPathComponent.hasPrefix(Self.liveCapturePrefix),
+                              !protectedPaths.contains(fileURL.standardizedFileURL.path) else {
+                            continue
+                        }
 
-                    do {
-                        try fileManager.removeItem(at: fileURL)
-                        removed += 1
-                    } catch {
-                        SecureLogger.warning(
-                            "⚠️ Failed to expire aged media file: \(error)",
-                            category: .security
-                        )
+                        do {
+                            try fileManager.removeItem(at: fileURL)
+                            removed += 1
+                        } catch {
+                            SecureLogger.warning(
+                                "⚠️ Failed to expire aged media file: \(error)",
+                                category: .security
+                            )
+                        }
                     }
                 }
+            } catch {
+                SecureLogger.warning("⚠️ Could not expire aged media: \(error)", category: .security)
+                return removed
             }
-        } catch {
-            SecureLogger.warning("⚠️ Could not expire aged media: \(error)", category: .security)
+
+            if removed > 0 {
+                SecureLogger.info(
+                    "🗑️ Expired \(removed) media file(s) older than the retention window",
+                    category: .security
+                )
+            }
             return removed
         }
-
-        if removed > 0 {
-            SecureLogger.info(
-                "🗑️ Expired \(removed) media file(s) older than the retention window",
-                category: .security
-            )
-        }
-        return removed
     }
 
     /// Stamps media directories and resident payloads with the explicit
     /// protection class, leaving stronger classes untouched.
     @discardableResult
     func migrateFileProtectionIfNeeded() -> Int {
-        if baseDirectory == nil {
-            AppSupportFileStore.excludeApplicationSupportRootFromBackup()
-        }
-        if let filesDir = try? filesDirectory() {
-            AppSupportFileStore.excludeFromBackup(filesDir)
-        }
-        #if os(iOS)
-        guard let attributes = Self.mediaProtectionAttributes else { return 0 }
-        var stamped = 0
-        guard let base = try? filesDirectory() else { return 0 }
-        for subdirectory in Self.mediaSubdirectories {
-            let dir = base.appendingPathComponent(subdirectory, isDirectory: true)
-            guard fileManager.fileExists(atPath: dir.path) else { continue }
-            let files = (try? fileManager.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileProtectionKey],
-                options: [.skipsHiddenFiles]
-            )) ?? []
-            stamped += stampProtectionIfWeaker(dir, requireRegularFile: false, attributes: attributes)
-            for fileURL in files {
-                guard !fileURL.lastPathComponent.hasPrefix(Self.liveCapturePrefix) else { continue }
-                stamped += stampProtectionIfWeaker(fileURL, requireRegularFile: true, attributes: attributes)
+        storageLock.lock.withLock {
+            if baseDirectory == nil {
+                AppSupportFileStore.excludeApplicationSupportRootFromBackup()
             }
+            if let filesDir = try? filesDirectory() {
+                AppSupportFileStore.excludeFromBackup(filesDir)
+            }
+            #if os(iOS)
+            guard let attributes = Self.mediaProtectionAttributes else { return 0 }
+            var stamped = 0
+            guard let base = try? filesDirectory() else { return 0 }
+            for subdirectory in Self.mediaSubdirectories {
+                let dir = base.appendingPathComponent(subdirectory, isDirectory: true)
+                guard fileManager.fileExists(atPath: dir.path) else { continue }
+                let files = (try? fileManager.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileProtectionKey],
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+                stamped += stampProtectionIfWeaker(dir, requireRegularFile: false, attributes: attributes)
+                for fileURL in files {
+                    guard !fileURL.lastPathComponent.hasPrefix(Self.liveCapturePrefix) else { continue }
+                    stamped += stampProtectionIfWeaker(fileURL, requireRegularFile: true, attributes: attributes)
+                }
+            }
+            return stamped
+            #else
+            return 0
+            #endif
         }
-        return stamped
-        #else
-        return 0
-        #endif
     }
 
     #if os(iOS)

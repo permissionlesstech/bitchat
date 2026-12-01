@@ -18,6 +18,8 @@ protocol GeoPresenceContext: AnyObject {
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
     func parseMentions(from content: String) -> [String]
+    /// Hides public spam; shared with the open channel's intake.
+    var spamFilter: SpamFilter { get }
 
     func recordGeoParticipant(pubkeyHex: String, geohash: String, seenAt: Date)
     func geoParticipantCount(for geohash: String) -> Int
@@ -65,8 +67,9 @@ extension ChatViewModel: GeoPresenceContext {
 /// per-geohash notification cooldown for sampled activity.
 final class GeoPresenceTracker {
     private weak var context: (any GeoPresenceContext)?
-    private var recentGeoSamplingEventIDs = Set<String>()
-    private var recentGeoSamplingEventIDOrder: [String] = []
+    private var recentGeoSamplingEventIDs = BoundedCache<String, Void>(
+        capacity: max(1, TransportConfig.geoSamplingEventLRUCap)
+    )
 
     init(context: any GeoPresenceContext) {
         self.context = context
@@ -107,12 +110,22 @@ final class GeoPresenceTracker {
         // actor) by NostrRelayManager before delivery.
         guard shouldProcessGeoSamplingEvent(event.id) else { return }
 
+        let lowercasedPubkey = event.pubkey.lowercased()
+        if context.isNostrBlocked(pubkeyHexLowercased: lowercasedPubkey) { return }
+        let isSelf: Bool = {
+            if let my = try? context.deriveNostrIdentity(forGeohash: gh) {
+                return my.publicKeyHex.lowercased() == lowercasedPubkey
+            }
+            return false
+        }()
+        if isSelf { return }
+
         // The open channel is usually one of the sampled cells, and its own
         // subscription already records its senders; recording this copy too
         // ran the participant bookkeeping twice for every event there.
         let isOpenChannel: Bool = {
             if case .location(let channel) = context.activeChannel {
-                return channel.geohash == gh
+                return channel.geohash.lowercased() == gh.lowercased()
             }
             return false
         }()
@@ -123,15 +136,24 @@ final class GeoPresenceTracker {
             context.recordGeoParticipant(pubkeyHex: event.pubkey, geohash: gh, seenAt: Date())
         }
 
-        guard let content = event.content.trimmedOrNilIfEmpty else { return }
-        if context.isNostrBlocked(pubkeyHexLowercased: event.pubkey.lowercased()) { return }
-        if let my = try? context.deriveNostrIdentity(forGeohash: gh),
-           my.publicKeyHex.lowercased() == event.pubkey.lowercased() {
+        // Only Kind 20000 ephemeral chat events can carry chat content; reject
+        // crafted Kind 20001 presence heartbeats with non-empty payloads.
+        guard event.kind == NostrProtocol.EventKind.ephemeralEvent.rawValue else { return }
+        guard let rawContent = event.content.trimmedOrNilIfEmpty,
+              rawContent.count <= 16_000 else { return }
+        let content = rawContent
+        // Spam neither hints at a lively nearby chat nor notifies. Same
+        // event ID as the open channel's copy, so it is judged only once.
+        if context.spamFilter.check(
+            senderKey: SpamFilter.nostrSenderKey(pubkeyHex: event.pubkey),
+            messageID: event.id,
+            content: content,
+            timestamp: min(Date(timeIntervalSince1970: TimeInterval(event.created_at)), Date())
+        ).isSpam {
             return
         }
 
-        // Non-empty content on a sampled event means an actual chat message
-        // (presence events are empty) — feed the nearby-conversation hint.
+        // Non-empty content on a sampled chat event feeds the nearby-conversation hint.
         GeohashChatActivityTracker.shared.recordChatMessage(
             geohash: gh,
             senderName: Self.sampledSenderName(for: event, context: context),
@@ -159,9 +181,10 @@ final class GeoPresenceTracker {
     static func sampledSenderName(for event: NostrEvent, context: any GeoPresenceContext) -> String {
         let suffix = String(event.pubkey.suffix(4))
         let tagNick = event.tags.first { $0.count >= 2 && $0[0].lowercased() == "n" }?[1]
-        let nick = tagNick?.trimmedOrNilIfEmpty
+        let rawNick = tagNick?.trimmedOrNilIfEmpty
             ?? context.geoNicknames[event.pubkey.lowercased()]?.trimmedOrNilIfEmpty
-        return (nick ?? "anon") + "#" + suffix
+        let sanitized = rawNick?.normalizedNickname.truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes).trimmedOrNilIfEmpty
+        return (sanitized ?? "anon") + "#" + suffix
     }
 
     @MainActor
@@ -170,6 +193,8 @@ final class GeoPresenceTracker {
         let now = Date()
         let last = context.lastGeoNotificationAt[gh] ?? .distantPast
         if now.timeIntervalSince(last) < TransportConfig.uiGeoNotifyCooldownSeconds { return }
+        // Record cooldown synchronously on @MainActor to prevent check-then-act races.
+        context.lastGeoNotificationAt[gh] = now
 
         let preview: String = {
             let formatted = MessageInteractionCodec.formattedPreview(for: content)
@@ -179,53 +204,32 @@ final class GeoPresenceTracker {
             return String(formatted[..<idx]) + "…"
         }()
 
-        Task { @MainActor [weak context] in
-            guard let context else { return }
-            context.lastGeoNotificationAt[gh] = now
-            let senderSuffix = String(event.pubkey.suffix(4))
-            let nick = context.geoNicknames[event.pubkey.lowercased()]
-            let senderName = (nick?.isEmpty == false ? nick! : "anon") + "#" + senderSuffix
-
-            let rawTs = Date(timeIntervalSince1970: TimeInterval(event.created_at))
-            let ts = min(rawTs, Date())
-            let mentions = context.parseMentions(from: content)
-            let message = BitchatMessage(
-                id: event.id,
-                sender: senderName,
-                content: content,
-                timestamp: ts,
-                isRelay: false,
-                senderPeerID: PeerID(nostr: event.pubkey),
-                mentions: mentions.isEmpty ? nil : mentions
-            )
-            if context.appendGeohashMessageIfAbsent(message, toGeohash: gh) {
-                context.notifyGeohashActivity(geohash: gh, bodyPreview: preview)
-            }
+        let senderName = Self.sampledSenderName(for: event, context: context)
+        let rawTs = Date(timeIntervalSince1970: TimeInterval(event.created_at))
+        let ts = min(rawTs, now)
+        let mentions = context.parseMentions(from: content)
+        let message = BitchatMessage(
+            id: event.id,
+            sender: senderName,
+            content: content,
+            timestamp: ts,
+            isRelay: false,
+            senderPeerID: PeerID(nostr: event.pubkey),
+            mentions: mentions.isEmpty ? nil : mentions
+        )
+        if context.appendGeohashMessageIfAbsent(message, toGeohash: gh) {
+            context.notifyGeohashActivity(geohash: gh, bodyPreview: preview)
         }
     }
 
-    /// First-seen check for sampled geohash events with LRU eviction so the
-    /// dedup set stays bounded across long sampling sessions.
+    /// First-seen check for sampled geohash events with bounded FIFO eviction so
+    /// the dedup set stays bounded across long sampling sessions.
     func shouldProcessGeoSamplingEvent(_ eventID: String) -> Bool {
         guard !eventID.isEmpty else { return true }
-        guard recentGeoSamplingEventIDs.insert(eventID).inserted else {
-            return false
-        }
-        recentGeoSamplingEventIDOrder.append(eventID)
-
-        let cap = TransportConfig.geoSamplingEventLRUCap
-        if recentGeoSamplingEventIDOrder.count > cap {
-            let removeCount = recentGeoSamplingEventIDOrder.count - cap
-            for staleID in recentGeoSamplingEventIDOrder.prefix(removeCount) {
-                recentGeoSamplingEventIDs.remove(staleID)
-            }
-            recentGeoSamplingEventIDOrder.removeFirst(removeCount)
-        }
-        return true
+        return recentGeoSamplingEventIDs.set(eventID, value: (), refreshOrder: false)
     }
 
     func clearGeoSamplingEventDedup() {
         recentGeoSamplingEventIDs.removeAll()
-        recentGeoSamplingEventIDOrder.removeAll()
     }
 }

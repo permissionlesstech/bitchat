@@ -470,8 +470,8 @@ final class NoiseEncryptionService {
         )
     }
 
-    /// Verify a peer's bundle signature against their announce-bound Ed25519
-    /// signing key.
+    /// Verify a peer's bundle signature against their Noise-authenticated
+    /// Ed25519 signing key.
     func verifyPrekeyBundleSignature(_ bundle: PrekeyBundle, signingPublicKey: Data) -> Bool {
         verifySignature(bundle.signature, for: bundle.signableBytes(), publicKey: signingPublicKey)
     }
@@ -546,14 +546,11 @@ final class NoiseEncryptionService {
         }
         
         // Create canonical packet bytes for verification (without signature)
-        
-        guard let packetData = packet.toBinaryDataForSigning() else {
-            return false
-        }
-        
         // For noise public keys, we need to derive the Ed25519 key for verification
         // This assumes the noise key can be used for Ed25519 signing
-        return verifySignature(signature, for: packetData, publicKey: publicKey)
+        return packet.signingPreimagesForVerification().contains {
+            verifySignature(signature, for: $0, publicKey: publicKey)
+        }
     }
 
     

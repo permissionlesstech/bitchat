@@ -346,9 +346,19 @@ enum IdentityRecoveryKit {
     }
 
     private static func deriveKey(passphrase: String, salt: Data, iterations: UInt32) throws -> SymmetricKey {
-        let passwordBytes = Array(passphrase.utf8)
+        var passwordBytes = Array(passphrase.utf8)
         let saltBytes = Array(salt)
         var derived = [UInt8](repeating: 0, count: 32)
+        defer {
+            if !passwordBytes.isEmpty {
+                passwordBytes.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress { _ = memset_s(base, raw.count, 0, raw.count) }
+                }
+            }
+            derived.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress { _ = memset_s(base, raw.count, 0, raw.count) }
+            }
+        }
         let status = CCKeyDerivationPBKDF(
             CCPBKDFAlgorithm(kCCPBKDF2),
             passwordBytes,

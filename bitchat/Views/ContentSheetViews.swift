@@ -9,6 +9,7 @@ import AppKit
 struct ContentPeopleSheetModalPresentationState {
     var isImagePreviewPresented = false
     var isVerificationSheetPresented = false
+    var isContactDetailPresented = false
     var legacyPrivateMediaConsentRequest: LegacyPrivateMediaConsentRequest? = nil
     var isVoiceAlertPresented = false
     var isMediaPickerPresented = false
@@ -17,6 +18,7 @@ struct ContentPeopleSheetModalPresentationState {
     var hasPresentation: Bool {
         isImagePreviewPresented
             || isVerificationSheetPresented
+            || isContactDetailPresented
             || legacyPrivateMediaConsentRequest != nil
             || isVoiceAlertPresented
             || isMediaPickerPresented
@@ -28,20 +30,19 @@ struct ContentPeopleSheetView: View {
     @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.scenePhase) private var scenePhase
 
     @Binding var showSidebar: Bool
     let draftModel: ComposerDraftModel
-    @Binding var selectedMessageSender: String?
-    @Binding var selectedMessageSenderID: PeerID?
-    @Binding var imagePreviewURL: URL?
     @Binding var windowCountPrivate: [PeerID: Int]
     @Binding var isAtBottomPrivate: Bool
     var isTextFieldFocused: FocusState<Bool>.Binding
     var voiceRecordingVM: VoiceRecordingViewModel
     @State private var showVerifySheet = false
     @State private var showWalkieTalkieSheet = false
+    @State private var isImagePreviewPresented = false
     @ThemedPalette private var palette
 
     let headerHeight: CGFloat
@@ -52,8 +53,9 @@ struct ContentPeopleSheetView: View {
         includingVoiceAlert: Bool
     ) -> ContentPeopleSheetModalPresentationState {
         ContentPeopleSheetModalPresentationState(
-            isImagePreviewPresented: imagePreviewURL != nil,
+            isImagePreviewPresented: isImagePreviewPresented,
             isVerificationSheetPresented: showVerifySheet,
+            isContactDetailPresented: appChromeModel.showingFingerprintFor != nil,
             legacyPrivateMediaConsentRequest:
                 conversationUIModel.legacyPrivateMediaConsentRequest,
             isVoiceAlertPresented: includingVoiceAlert && voiceRecordingVM.showAlert,
@@ -115,139 +117,82 @@ struct ContentPeopleSheetView: View {
     }
 
     var body: some View {
-        let legacyConsentRequest = conversationUIModel.legacyPrivateMediaConsentRequest
-        NavigationStack {
-            Group {
-                if privateConversationModel.selectedPeerID != nil {
-                    ContentPrivateChatSheetView(
-                        showSidebar: $showSidebar,
-                        draftModel: draftModel,
-                        selectedMessageSender: $selectedMessageSender,
-                        selectedMessageSenderID: $selectedMessageSenderID,
-                        imagePreviewURL: $imagePreviewURL,
-                        windowCountPrivate: $windowCountPrivate,
-                        isAtBottomPrivate: $isAtBottomPrivate,
-                        isTextFieldFocused: isTextFieldFocused,
-                        voiceRecordingVM: voiceRecordingVM,
-                        showWalkieTalkieSheet: $showWalkieTalkieSheet,
-                        headerHeight: headerHeight,
-                        onSendMessage: onSendMessage,
-                        mediaPickerMode: $mediaPickerMode
-                    )
-                    #if os(iOS)
-                    .toolbar(.hidden, for: .navigationBar)
-                    #endif
-                } else {
-                    ContentPeopleListView(
-                        showSidebar: $showSidebar,
-                        showVerifySheet: $showVerifySheet
-                    )
-                    #if os(iOS)
-                    .toolbar(.hidden, for: .navigationBar)
-                    #endif
+        Group {
+            if privateConversationModel.selectedPeerID != nil {
+                ContentPrivateChatSheetView(
+                    showSidebar: $showSidebar,
+                    draftModel: draftModel,
+                    windowCountPrivate: $windowCountPrivate,
+                    isAtBottomPrivate: $isAtBottomPrivate,
+                    isTextFieldFocused: isTextFieldFocused,
+                    voiceRecordingVM: voiceRecordingVM,
+                    showWalkieTalkieSheet: $showWalkieTalkieSheet,
+                    headerHeight: headerHeight,
+                    onSendMessage: onSendMessage,
+                    mediaPickerMode: $mediaPickerMode
+                )
+            } else {
+                ContentPeopleListView(
+                    showSidebar: $showSidebar,
+                    showVerifySheet: $showVerifySheet
+                )
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { appChromeModel.showingFingerprintFor != nil && (showSidebar || privateConversationModel.selectedPeerID != nil) },
+            set: { isPresented in
+                if !isPresented {
+                    appChromeModel.clearFingerprint()
                 }
             }
-            .navigationDestination(isPresented: Binding(
-                get: { appChromeModel.showingFingerprintFor != nil && (showSidebar || privateConversationModel.selectedPeerID != nil) },
-                set: { isPresented in
-                    if !isPresented {
-                        appChromeModel.clearFingerprint()
-                    }
-                }
-            )) {
-                if let peerID = appChromeModel.showingFingerprintFor,
-                   let models = appEnvironmentModels.require("ContentPeopleSheetView.contactDetail") {
-                    ContactDetailSheet(
-                        peerID: peerID,
-                        conversationPeerID: privateConversationModel.selectedPeerID ?? peerID,
-                        imagePreviewURL: $imagePreviewURL
-                    )
-                    .installAppEnvironment(models)
-                    #if os(iOS)
-                    .toolbar(.hidden, for: .navigationBar)
-                    #endif
-                }
+        )) {
+            if let peerID = appChromeModel.showingFingerprintFor,
+               let models = appEnvironmentModels.require("ContentPeopleSheetView.contactDetail") {
+                let activeDM = privateConversationModel.selectedPeerID
+                let isInDirectChat = activeDM != nil && activeDM?.isGroup == false
+                ContactDetailSheet(
+                    peerID: peerID,
+                    conversationPeerID: isInDirectChat ? activeDM : nil,
+                    isInDirectChat: isInDirectChat,
+                    actions: isInDirectChat
+                        ? ContactDetailActions()
+                        : ContactDetailActions(
+                            onDirectMessage: {
+                                privateConversationModel.openConversation(for: peerID)
+                            }
+                        )
+                )
+                .installAppEnvironment(models)
             }
-            // This sheet covers the root header where the connectivity
-            // banner lives; a person sitting in the people list or a DM
-            // would otherwise get no persistent signal that the radio is
-            // off or tor is stalled. Mirror it here.
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if let issue = ConnectivityIssue.resolve(
-                    bluetoothState: appChromeModel.bluetoothState,
-                    torBlocked: appChromeModel.torBlocked
-                ) {
-                    ConnectivityStatusBanner(issue: issue)
-                }
+        }
+        // This sheet covers the root header where the connectivity
+        // banner lives; a person sitting in the people list or a DM
+        // would otherwise get no persistent signal that the radio is
+        // off or tor is stalled. Mirror it here.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let issue = ConnectivityIssue.resolve(
+                bluetoothState: appChromeModel.bluetoothState,
+                torBlocked: appChromeModel.torBlocked
+            ) {
+                ConnectivityStatusBanner(issue: issue)
             }
         }
         .environment(\.composerDraftModel, draftModel)
         .foregroundColor(palette.primary)
-        .confirmationDialog(
-            String(
-                localized: "content.private_media.legacy_warning.title",
-                defaultValue: "Send without end-to-end encryption?",
-                comment: "Title warning before sending private media to an older client in a clear signed envelope"
-            ),
-            isPresented: Binding(
-                get: { legacyConsentRequest != nil },
-                set: { isPresented in
-                    if !isPresented, let requestID = legacyConsentRequest?.id {
-                        conversationUIModel.resolveLegacyPrivateMediaConsent(
-                            requestID: requestID,
-                            approved: false
-                        )
-                    }
-                }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button(
-                String(
-                    localized: "content.private_media.legacy_warning.send",
-                    defaultValue: "send visible file",
-                    comment: "Destructive confirmation action for one legacy clear private-media send"
-                ),
-                role: .destructive
-            ) {
-                if let requestID = legacyConsentRequest?.id {
-                    conversationUIModel.resolveLegacyPrivateMediaConsent(
-                        requestID: requestID,
-                        approved: true
-                    )
-                }
-            }
-            Button(String(localized: "common.cancel"), role: .cancel) {
-                if let requestID = legacyConsentRequest?.id {
-                    conversationUIModel.resolveLegacyPrivateMediaConsent(
-                        requestID: requestID,
-                        approved: false
-                    )
-                }
-            }
-        } message: {
-            if let request = legacyConsentRequest {
-                Text(
-                    String(
-                        format: String(
-                            localized: "content.private_media.legacy_warning.message",
-                            defaultValue: "%@'s client does not advertise encrypted private media. This file will be signed but not end-to-end encrypted, so mesh relays can see it. Send this file anyway?",
-                            comment: "Warning explaining the confidentiality loss for one legacy private-media send; parameter is the peer name"
-                        ),
-                        locale: .current,
-                        request.peerName
-                    )
-                )
-            }
-        }
+        .modifier(LegacyPrivateMediaConsentAlertModifier(isActive: true))
         #if os(macOS)
         .frame(minWidth: 420, minHeight: 520)
         #endif
         .mediaPickerPresentation(
             mode: $mediaPickerMode,
             isActive: showSidebar || privateConversationModel.selectedPeerID != nil,
-            conversationUIModel: conversationUIModel
+            conversationUIModel: conversationUIModel,
+            destination: MediaDestination.from(
+                selectedPeerID: privateConversationModel.selectedPeerID,
+                activeChannel: locationChannelsModel.selectedChannel
+            )
         )
+        .imagePreviewHost(isPresented: $isImagePreviewPresented)
         .voiceAndBluetoothAlerts(
             voiceRecordingVM: voiceRecordingVM,
             appChromeModel: appChromeModel,
@@ -257,7 +202,7 @@ struct ContentPeopleSheetView: View {
     }
 }
 
-private struct ContentPeopleListView: View {
+struct ContentPeopleListView: View {
     @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
@@ -269,6 +214,7 @@ private struct ContentPeopleListView: View {
 
     @Binding var showSidebar: Bool
     @Binding var showVerifySheet: Bool
+    var isEmbedded: Bool = false
     @State private var searchQuery = ""
 
     private var trimmedSearchQuery: String {
@@ -304,29 +250,31 @@ private struct ContentPeopleListView: View {
 
     var body: some View {
         let activeChannelID = ConversationID(channelID: locationChannelsModel.selectedChannel)
-        VStack(spacing: 0) {
-            ThemedSheetHeader(
-                title: peopleSheetTitle,
-                subtitle: peopleSheetSubtitle,
-                trailing: {
-                    if case .mesh = locationChannelsModel.selectedChannel {
-                        TopBarIconButton(
-                            systemImage: "qrcode",
-                            accessibilityLabel: String(localized: "content.accessibility.verification", comment: "Accessibility label for the verification QR button"),
-                            action: { showVerifySheet = true }
-                        )
-                        .help(String(localized: "content.help.verification", comment: "Help text for verification button"))
+        let content = VStack(spacing: 0) {
+            if !isEmbedded {
+                ThemedSheetHeader(
+                    title: peopleSheetTitle,
+                    subtitle: peopleSheetSubtitle,
+                    trailing: {
+                        if case .mesh = locationChannelsModel.selectedChannel {
+                            TopBarIconButton(
+                                systemImage: "qrcode",
+                                accessibilityLabel: String(localized: "content.accessibility.verification", comment: "Accessibility label for the verification QR button"),
+                                action: { showVerifySheet = true }
+                            )
+                            .help(String(localized: "content.help.verification", comment: "Help text for verification button"))
+                        }
+                    },
+                    onClose: {
+                        withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                            dismiss()
+                            showSidebar = false
+                            showVerifySheet = false
+                            privateConversationModel.endConversation()
+                        }
                     }
-                },
-                onClose: {
-                    withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                        dismiss()
-                        showSidebar = false
-                        showVerifySheet = false
-                        privateConversationModel.endConversation()
-                    }
-                }
-            )
+                )
+            }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -354,7 +302,9 @@ private struct ContentPeopleListView: View {
                     } else if case .location = locationChannelsModel.selectedChannel {
                         GeohashPeopleList(
                             onTapPerson: {
-                                showSidebar = true
+                                if !isEmbedded {
+                                    showSidebar = true
+                                }
                             },
                             searchQuery: searchQuery
                         )
@@ -368,7 +318,9 @@ private struct ContentPeopleListView: View {
                             chats: peerListModel.recentChatRows,
                             onTapChat: { peerID in
                                 peerListModel.startConversation(with: peerID)
-                                showSidebar = true
+                                if !isEmbedded {
+                                    showSidebar = true
+                                }
                             },
                             searchQuery: searchQuery
                         )
@@ -376,7 +328,9 @@ private struct ContentPeopleListView: View {
                         MeshPeerList(
                             onTapPeer: { peerID in
                                 peerListModel.startConversation(with: peerID)
-                                showSidebar = true
+                                if !isEmbedded {
+                                    showSidebar = true
+                                }
                             },
                             onShowFingerprint: { peerID in
                                 appChromeModel.showFingerprint(for: peerID)
@@ -386,7 +340,11 @@ private struct ContentPeopleListView: View {
                                 if peer.isBlocked {
                                     uiModel?.unblock(peerID: peer.peerID, displayName: peer.displayName)
                                 } else {
-                                    uiModel?.block(peerID: peer.peerID, displayName: peer.displayName)
+                                    uiModel?.block(
+                                        peerID: peer.peerID,
+                                        displayName: peer.displayName,
+                                        from: .publicChannel(.mesh)
+                                    )
                                 }
                             },
                             searchQuery: searchQuery
@@ -398,7 +356,9 @@ private struct ContentPeopleListView: View {
                             groups: peerListModel.groupRows,
                             onTapGroup: { peerID in
                                 peerListModel.startConversation(with: peerID)
-                                showSidebar = true
+                                if !isEmbedded {
+                                    showSidebar = true
+                                }
                             },
                             searchQuery: searchQuery
                         )
@@ -409,7 +369,9 @@ private struct ContentPeopleListView: View {
                             chats: peerListModel.recentChatRows,
                             onTapChat: { peerID in
                                 peerListModel.startConversation(with: peerID)
-                                showSidebar = true
+                                if !isEmbedded {
+                                    showSidebar = true
+                                }
                             },
                             searchQuery: searchQuery
                         )
@@ -433,7 +395,14 @@ private struct ContentPeopleListView: View {
             .scrollDismissesKeyboard(.interactively)
             #endif
         }
-        .themedSheetBackground()
+
+        Group {
+            if isEmbedded {
+                content
+            } else {
+                content.themedSheetBackground()
+            }
+        }
         .onChange(of: activeChannelID) { _, _ in
             searchQuery = ""
         }
@@ -464,5 +433,75 @@ private extension ContentPeopleListView {
             return "#mesh · \(nearbyCount)"
         }
         return "#mesh"
+    }
+}
+
+/// Modal alert asking for explicit consent before sending one private media
+/// file in a clear signed envelope to a legacy client.
+///
+/// Uses `.alert` (never `.confirmationDialog`): on regular-width displays such
+/// as iPhone Duo's inner screen, UIKit presents `.confirmationDialog` as a
+/// popover and omits `.cancel` buttons, so outside taps bypass the cancel
+/// action. A modal `.alert` always presents explicit Cancel / Send buttons and
+/// never deadlocks root presentations.
+struct LegacyPrivateMediaConsentAlertModifier: ViewModifier {
+    @Environment(ConversationUIModel.self) private var conversationUIModel
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        let request = conversationUIModel.legacyPrivateMediaConsentRequest
+        content.alert(
+            String(
+                localized: "content.private_media.legacy_warning.title",
+                defaultValue: "Send without end-to-end encryption?",
+                comment: "Title warning before sending private media to an older client in a clear signed envelope"
+            ),
+            isPresented: Binding(
+                get: { isActive && request != nil },
+                set: { presented in
+                    if !presented, isActive, let requestID = request?.id {
+                        Task { @MainActor in
+                            conversationUIModel.resolveLegacyPrivateMediaConsent(
+                                requestID: requestID,
+                                approved: false
+                            )
+                        }
+                    }
+                }
+            ),
+            presenting: request
+        ) { req in
+            Button(
+                String(
+                    localized: "content.private_media.legacy_warning.send",
+                    defaultValue: "send visible file",
+                    comment: "Destructive confirmation action for one legacy clear private-media send"
+                ),
+                role: .destructive
+            ) {
+                conversationUIModel.resolveLegacyPrivateMediaConsent(
+                    requestID: req.id,
+                    approved: true
+                )
+            }
+            Button(String(localized: "common.cancel"), role: .cancel) {
+                conversationUIModel.resolveLegacyPrivateMediaConsent(
+                    requestID: req.id,
+                    approved: false
+                )
+            }
+        } message: { req in
+            Text(
+                String(
+                    format: String(
+                        localized: "content.private_media.legacy_warning.message",
+                        defaultValue: "%@'s client does not advertise encrypted private media. This file will be signed but not end-to-end encrypted, so mesh relays can see it. Send this file anyway?",
+                        comment: "Warning explaining the confidentiality loss for one legacy private-media send; parameter is the peer name"
+                    ),
+                    locale: .current,
+                    req.peerName
+                )
+            )
+        }
     }
 }

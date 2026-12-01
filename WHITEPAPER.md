@@ -18,7 +18,7 @@ bitchat is a decentralized, peer-to-peer messaging application for secure, priva
 * **Authentication:** peers are identified by cryptographic keys; announcements are signed and verified.
 * **Resilience:** the network functions in lossy, low-bandwidth, partitioned environments with churning membership.
 * **Eventual delivery:** a message to an out-of-range peer should still arrive — relayed by the mesh, carried by a moving person, or resting on an internet relay — within a bounded retention window.
-* **Ephemerality by default:** conversation timelines live in memory only. Everything the store-and-forward stack persists is either sealed ciphertext or already-public broadcast traffic, and all of it dies with the panic wipe. Media is the exception: accepted images and voice notes are written to disk unsealed, protected by the platform's data-protection class rather than by app-layer encryption, and bounded by a storage quota.
+* **Configurable persistence & ephemerality:** fresh 2.x installs start in **Everyday Mode**, sealing private DM and group timelines at rest (`private-chats.sealed`) under a Keychain-held ChaCha20-Poly1305 key; **Stealth Mode** keeps conversation timelines in RAM only (and 1.x upgrades preserve their prior RAM-only posture until the user chooses a mode). Everything persisted by the app and store-and-forward stack dies with the panic wipe. Accepted media files are protected by the platform's data-protection class and bounded by a storage quota and 7-day age limit.
 
 ## 2. Architecture Overview
 
@@ -46,7 +46,7 @@ Signed announcements additionally carry the nickname, the Noise static public ke
 
 A compact binary header (version, type, TTL, timestamp, flags) is followed by an 8-byte sender ID, an optional 8-byte recipient ID, the payload, and an optional Ed25519 signature. Version 2 packets may carry an explicit source route. Signatures exclude the TTL byte so relays can decrement it without invalidating them.
 
-Only `noiseEncrypted` and `noiseHandshake` packets are padded, toward 256/512/1024/2048-byte buckets; every other type — public messages, announcements, board posts, group messages, fragments, files, and voice frames — goes out at its natural length. Padding is PKCS#7-style with pad bytes equal to the pad length, and because that length must fit one byte, a frame needing more than 255 bytes to reach its bucket is emitted unpadded. Payload length is therefore observable for most traffic.
+Only `noiseEncrypted` and `noiseHandshake` packets are padded, toward a 256-byte stride of buckets `[256, 512, 768, 1024, 1280, 1536, 1792, 2048]` (`MessagePadding`); every other type — public messages, announcements, board posts, group messages, fragments, files, and voice frames — goes out at its natural length. Padding is PKCS#7-style with pad bytes equal to the pad length (1–255 bytes), covering every frame length up to 2,048 bytes without gaps. Frames larger than 2,048 bytes and non-Noise packet types are emitted at their natural length.
 
 ### 4.2 Flood Control
 
@@ -76,15 +76,15 @@ Signed announcements propagate multi-hop: every 4 s while isolated, backing off 
 
 Connected peers establish sessions with the Noise `XX` pattern (Curve25519 / ChaCha20-Poly1305 / SHA-256), providing mutual authentication and forward secrecy. All private payloads — messages, delivery acks, read receipts — ride inside the session as typed ciphertext. Intermediate relays see only opaque `noiseEncrypted` packets.
 
-### 5.2 Offline Seals: Noise X
+### 5.2 Offline Seals: Noise X + One-Time Prekeys
 
-Courier envelopes are sealed to the recipient's *static* key with the one-way Noise `X` pattern; the sender's identity is authenticated inside the ciphertext. **This path has no forward secrecy** — compromise of the recipient's static key exposes sealed-but-undelivered mail. A prekey scheme is future work.
+Courier envelopes are sealed with the one-way Noise `X` pattern; the sender's identity is authenticated inside the ciphertext. When a verified **one-time prekey bundle** has been gossiped by the recipient (`PrekeyBundleStore` / `LocalPrekeyStore`), the envelope is sealed to an ephemeral Curve25519 one-time prekey, providing **forward secrecy** once the recipient consumes and deletes that prekey (after a bounded 48-hour redelivery grace window). When no prekey bundle is cached for the recipient, sealing falls back to the recipient's *static* key without forward secrecy.
 
 ### 5.3 Nostr Path
 
-Private messages to mutual favorites use BitChat's proprietary private-envelope protocol. An unsigned inner message (kind 14) is encrypted and placed in a sender-signed seal (kind 13); that seal is encrypted again inside a public envelope (kind 1059) signed by a one-time key, so relays learn neither the stable sender identity nor the content. Each encrypted content field is `v2:` followed by base64url of a 24-byte nonce, XChaCha20-Poly1305 ciphertext, and its 16-byte tag. Keys come from secp256k1 ECDH and HKDF-SHA256 (the derivation reuses a "nip44-v2" info label but is not the NIP-44 key schedule).
+Private messages over Nostr support **both** standard **NIP-17 / NIP-44 v2 / NIP-59** encrypted envelopes (for interoperability with standard Nostr clients and linked-device self-copies) and BitChat's legacy `v2:` XChaCha20-Poly1305 format for backward compatibility with older BitChat clients. In both formats, an unsigned inner rumor (kind 14) is encrypted inside a sender-signed seal (kind 13), which is encrypted again inside an outer gift wrap (kind 1059) signed by a one-time key so relays learn neither the stable sender identity nor the content.
 
-This format reuses NIP-17/NIP-59 kind numbers but is **not NIP-17, NIP-44, or NIP-59 compatible** and interoperates only with BitChat clients. The outer `p` tag exposes the recipient's Nostr public key to relays; the plaintext and stable sender identity remain inside authenticated ciphertext. Public seal and envelope timestamps are randomized by up to ±15 minutes, while the actual message timestamp is encrypted. The protocol does not provide forward secrecy: compromise of the recipient's static Nostr private key can expose stored envelopes addressed to that key.
+The outer `p` tag exposes the recipient's Nostr public key to relays; the plaintext and stable sender identity remain inside authenticated ciphertext. When Tor routing is enabled, `TorURLSession` assigns distinct RFC 1929 SOCKS5 circuit-isolation contexts across Nostr relays, relay directories, Blossom media, Cashu mints, and push gateway traffic. Neither Nostr envelope format provides forward secrecy against later compromise of the recipient's static Nostr private key.
 
 ## 6. Store and Forward
 
@@ -113,10 +113,6 @@ Public broadcast messages are cached (1000 packets) and reconciled between peers
 
 BitChat private envelopes rest on Nostr relays; clients re-subscribe with a 24-hour lookback on reconnect, covering the both-devices-offline case for mutual favorites whenever either side touches the internet.
 
-### 6.5 Delivery Metrics
-
-Bare local counters (deposits, handovers, sprays, opens, outbox flushes and drops — no identities, message IDs, or timestamps) let delivery behavior be measured on-device. They never leave the device and are cleared by the panic wipe.
-
 ## 7. Application Layer
 
 * **Public chat** — signed broadcast messages within the mesh, backed by the gossip-synced history above.
@@ -124,7 +120,7 @@ Bare local counters (deposits, handovers, sprays, opens, outbox flushes and drop
 * **Location channels** — geohash-scoped public rooms carried over Nostr relays for regional chat beyond radio range.
 * **Favorites** — the mutual-trust relationship that unlocks Nostr delivery and the larger courier quota.
 * **Media** — files and images fragment over the mesh (1 MiB cap, automatic validation before anything touches disk); couriers carry text only.
-* **Panic wipe** — clears identity keys, favorites, carried courier mail, the sealed outbox, archived public history, and metrics.
+* **Panic wipe** — clears identity keys, favorites, carried courier mail, the sealed outbox, and archived public history.
 
 ## 8. Security Considerations
 
@@ -133,16 +129,15 @@ Bare local counters (deposits, handovers, sprays, opens, outbox flushes and drop
 * **Flooding abuse** is bounded by TTL clamps, deduplication, per-depositor quotas, connect-rate limits, and announce-rate limiting.
 * **Replay** of public broadcasts is bounded by the 6-hour acceptance window plus deduplication; private payloads are protected by Noise nonces.
 * **Metadata is the weakest part of this design, and the peer ID does not help.** The 8-byte sender ID in every packet header is derived from a never-rotating key (§3), and announcements publish the static keys and nickname in cleartext, so a passive listener can enumerate participants and follow a device between places. Announcements also carry up to ten direct-neighbor IDs (§4.3), which hands a single sniffer the local adjacency graph. Origin packets leave at the default TTL, so hop distance identifies the originator. Daily-rotating courier tags do limit correlation of carried mail, and Nostr traffic can ride Tor. Addressing the radio-layer exposure is future work (§9).
-* **No forward secrecy for sealed mail or Nostr private envelopes** (§5.2–5.3) means compromise of a recipient's static key can expose retained ciphertext addressed to that key.
+* **No forward secrecy for static-key fallback courier mail or Nostr private envelopes** (§5.2–5.3) means compromise of a recipient's static key can expose retained ciphertext not sealed under a consumed one-time prekey.
 
 ## 9. Future Work
 
-* Prekey-based forward secrecy for courier envelopes.
 * Couriered media beyond the 16 KiB text cap.
 * Probabilistic relay and edge-of-network TTL boosting for very dense and very sparse graphs.
 * Multi-hop courier routing informed by encounter history.
 * **Rotating on-air identity.** Epoch-rotating peer IDs, with static-key disclosure moved inside the encrypted handshake and mutual favorites recognising each other through a tag derived from their shared secret, so presence stops being linkable across sessions (§3, §8).
-* **Padding for non-Noise packet types**, and closing the gap where a frame needing more than 255 bytes of padding is emitted unpadded (§4.1).
+* **Padding for non-Noise packet types** beyond the 256-byte Noise stride (§4.1).
 * Making the neighbor list in announcements optional, or restricted to authenticated links (§4.3).
 
 ---

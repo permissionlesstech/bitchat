@@ -18,7 +18,7 @@ import UIKit
 /// (selected cell and its neighbors) and the city dots are not part of this: both
 /// are cheap next to the land geometry, and making them vanish while dragging and
 /// pop back on release read as a rendering bug.
-enum GlobeMotionDetail: Equatable, Comparable {
+enum GlobeMotionDetail: Equatable, Comparable, Hashable, CaseIterable {
     case full
     case balanced
     case fast
@@ -150,8 +150,8 @@ struct GlobeMotionGovernor {
     }
 }
 
-/// High-frequency camera state observed only by `GlobeView`, isolating 120 FPS drags,
-/// flings, and zooms from `GeohashPickerView`'s chrome overlays.
+/// High-frequency camera state observed only by `GlobeCanvasView` and `GlobeCrosshairOverlay`,
+/// isolating 120 FPS drags, flings, and zooms from `GlobeView` and `GeohashPickerView`'s chrome overlays.
 @MainActor
 final class GlobeCameraState: ObservableObject {
     fileprivate(set) var centerLat: Double
@@ -161,6 +161,18 @@ final class GlobeCameraState: ObservableObject {
     fileprivate(set) var isAnimating = false
     /// Detail level for moving frames; `.full` whenever the globe is at rest.
     fileprivate(set) var motionDetail: GlobeMotionDetail = .full
+
+    var isInMotion: Bool { isInteracting || isAnimating }
+
+    /// Effective detail level the next frame should draw (`.full` whenever at rest).
+    var resolvedDetail: GlobeMotionDetail {
+        isInMotion ? motionDetail : .full
+    }
+
+    /// Detail the next frame should draw.
+    var frameDetail: GlobeMotionDetail.Frame {
+        resolvedDetail.frame
+    }
 
     init(centerLat: Double, centerLon: Double, zoom: Double) {
         self.centerLat = centerLat
@@ -207,19 +219,12 @@ final class GlobeCameraState: ObservableObject {
 /// gestures and buttons stay in sync.
 @MainActor
 final class GlobeState: ObservableObject {
-    /// Observed by `GlobeView` for per-frame rendering without invalidating outer chrome.
+    /// Observed by `GlobeCanvasView` and `GlobeCrosshairOverlay` for per-frame rendering
+    /// without invalidating outer chrome or touch layers.
     let camera: GlobeCameraState
 
     @Published private(set) var precision: Int
     @Published private(set) var selectedGeohash = ""
-
-    var centerLat: Double { camera.centerLat }
-    var centerLon: Double { camera.centerLon }
-    var zoom: Double { camera.zoom }
-    var isInteracting: Bool { camera.isInteracting }
-    var isAnimating: Bool { camera.isAnimating }
-    /// Detail level for moving frames; `.full` whenever the globe is at rest.
-    var motionDetail: GlobeMotionDetail { camera.motionDetail }
 
     private(set) var baseRadius: Double = 0
     private(set) var screenMin: Double = 0
@@ -276,19 +281,15 @@ final class GlobeState: ObservableObject {
         }
     }
 
-    var globeRadius: Double { baseRadius * zoom }
-
-    var isInMotion: Bool { isInteracting || isAnimating }
-
-    /// Detail the next frame should draw.
-    var frameDetail: GlobeMotionDetail.Frame {
-        (isInMotion ? motionDetail : .full).frame
-    }
+    var globeRadius: Double { baseRadius * camera.zoom }
 
     func setViewport(baseRadius: Double, screenMin: Double, animateIntro: Bool = true) {
         guard baseRadius > 0, screenMin > 0 else { return }
         let firstLayout = self.baseRadius <= 0
-        self.baseRadius = baseRadius
+        if self.baseRadius != baseRadius {
+            objectWillChange.send()
+            self.baseRadius = baseRadius
+        }
         self.screenMin = screenMin
         if firstLayout, let target = introTarget {
             introTarget = nil
@@ -328,10 +329,10 @@ final class GlobeState: ObservableObject {
         let r = globeRadius
         guard r > 0 else { return }
         let degPerPoint = 180 / (Double.pi * r)
-        let nextLon = GlobeMath.normalizeLon(centerLon - dx * degPerPoint)
+        let nextLon = GlobeMath.normalizeLon(camera.centerLon - dx * degPerPoint)
         // A view already past the drag limit (a polar target) may move toward the
         // equator but not further out, and never snaps back to the limit.
-        let nextLat = clampedLat(centerLat + dy * degPerPoint, reaching: centerLat)
+        let nextLat = clampedLat(camera.centerLat + dy * degPerPoint, reaching: camera.centerLat)
         camera.update(lat: nextLat, lon: nextLon)
         syncSelection()
     }
@@ -339,7 +340,7 @@ final class GlobeState: ObservableObject {
     /// Continuous zoom from pinch gestures; precision follows automatically.
     func zoomBy(_ factor: Double) {
         guard factor != 1, factor.isFinite, factor > 0 else { return }
-        camera.setZoom(min(max(zoom * factor, GlobeMath.minZoom), GlobeMath.maxZoom))
+        camera.setZoom(min(max(camera.zoom * factor, GlobeMath.minZoom), GlobeMath.maxZoom))
         syncPrecisionFromZoom()
         syncSelection()
     }
@@ -357,7 +358,7 @@ final class GlobeState: ObservableObject {
     /// Single tap focuses the tapped point; double tap also zooms in.
     func focus(lat: Double, lon: Double, zoomIn: Bool) {
         if zoomIn {
-            animateTo(lat: lat, lon: lon, zoom: min(zoom * 1.9, GlobeMath.maxZoom), duration: 0.5)
+            animateTo(lat: lat, lon: lon, zoom: min(camera.zoom * 1.9, GlobeMath.maxZoom), duration: 0.5)
         } else {
             animateTo(lat: lat, lon: lon, duration: 0.45)
         }
@@ -367,13 +368,13 @@ final class GlobeState: ObservableObject {
 
     /// Animate the view to a lat/lon, optionally to a zoom and precision.
     func animateTo(lat: Double, lon: Double, zoom targetZoom: Double? = nil, precision targetPrecision: Int? = nil, duration: CFTimeInterval = 0.55) {
-        let endZoom = min(max(targetZoom ?? zoom, GlobeMath.minZoom), GlobeMath.maxZoom)
+        let endZoom = min(max(targetZoom ?? camera.zoom, GlobeMath.minZoom), GlobeMath.maxZoom)
         start(.tween(Tween(
-            startLat: centerLat,
-            startLon: centerLon,
+            startLat: camera.centerLat,
+            startLon: camera.centerLon,
             endLat: lat,
-            dLon: GlobeMath.normalizeLon(lon - centerLon),
-            startZoom: zoom,
+            dLon: GlobeMath.normalizeLon(lon - camera.centerLon),
+            startZoom: camera.zoom,
             endZoom: endZoom,
             targetPrecision: targetPrecision,
             duration: duration
@@ -385,12 +386,12 @@ final class GlobeState: ObservableObject {
         let p = min(max(newPrecision, 1), GlobeMath.maxPrecision)
         guard p != precision, baseRadius > 0 else { return }
         let targetZoom = GlobeMath.zoomForPrecision(p, baseRadius: baseRadius, screenMin: screenMin)
-        animateTo(lat: centerLat, lon: centerLon, zoom: targetZoom, precision: p, duration: 0.45)
+        animateTo(lat: camera.centerLat, lon: camera.centerLon, zoom: targetZoom, precision: p, duration: 0.45)
     }
 
     func cancelAnimations() {
         motion = nil
-        if isAnimating {
+        if camera.isAnimating {
             camera.setAnimating(false)
             motionStateChanged()
         }
@@ -398,7 +399,7 @@ final class GlobeState: ObservableObject {
 
     private func start(_ newMotion: Motion) {
         motion = newMotion
-        if !isAnimating {
+        if !camera.isAnimating {
             camera.setAnimating(true)
             motionStateChanged()
         }
@@ -448,12 +449,12 @@ final class GlobeState: ObservableObject {
             break
         }
 
-        if isInMotion, let previous {
+        if camera.isInMotion, let previous {
             governor.recordFrame(millis: (timestamp - previous) * 1000)
             publishMotionDetail()
         }
 
-        if motion == nil && !isInteracting {
+        if motion == nil && !camera.isInteracting {
             clock.stop()
             lastTick = nil
         }
@@ -479,7 +480,7 @@ final class GlobeState: ObservableObject {
     /// Starts a motion session when the globe begins moving and ends it once both the
     /// touch and any animation are done (see `GlobeMotionGovernor`).
     private func motionStateChanged() {
-        if isInMotion {
+        if camera.isInMotion {
             guard !governor.isSessionActive else { return }
             governor.beginSession()
             lastTick = nil
@@ -509,7 +510,7 @@ final class GlobeState: ObservableObject {
 
     private func syncSelection() {
         guard baseRadius > 0 else { return }
-        let gh = Geohash.encode(latitude: centerLat, longitude: centerLon, precision: precision)
+        let gh = Geohash.encode(latitude: camera.centerLat, longitude: camera.centerLon, precision: precision)
         if gh != selectedGeohash { selectedGeohash = gh }
     }
 }

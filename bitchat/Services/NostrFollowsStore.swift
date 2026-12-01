@@ -280,27 +280,40 @@ final class NostrFollowsStore {
                 }
             }
         }
-        explicitFollowByHex = explicitIndex
-        cachedLocalAliasByHex = aliases
-        favoriteFollowPubkeys = favSet
-        lookupRevision &+= 1
-
         var seen = Set<String>()
         var merged: [String] = []
-        for entry in explicitFollows {
-            if seen.insert(entry.pubkeyHex).inserted {
-                merged.append(entry.pubkeyHex)
-            }
-        }
+        // Prioritize mutual favorites / direct contact routes first so hitting
+        // `maxExplicitFollows` never silently drops friends from Home Feed.
         for fav in favSet.sorted() {
             if seen.insert(fav).inserted {
                 merged.append(fav)
             }
         }
-        if merged.count > Self.maxExplicitFollows {
-            merged = Array(merged.prefix(Self.maxExplicitFollows))
+        for entry in explicitFollows {
+            if seen.insert(entry.pubkeyHex).inserted {
+                merged.append(entry.pubkeyHex)
+            }
         }
-        allFollowedPubkeys = merged
+        let maxMergedFollows = max(Self.maxExplicitFollows, favSet.count)
+        if merged.count > maxMergedFollows {
+            merged = Array(merged.prefix(maxMergedFollows))
+        }
+
+        let aliasesChanged = cachedLocalAliasByHex != aliases
+        let explicitChanged = explicitFollowByHex.keys != explicitIndex.keys
+        let favsChanged = favoriteFollowPubkeys != favSet
+        let mergedChanged = allFollowedPubkeys != merged
+        explicitFollowByHex = explicitIndex
+        cachedLocalAliasByHex = aliases
+        if favsChanged {
+            favoriteFollowPubkeys = favSet
+        }
+        if mergedChanged {
+            allFollowedPubkeys = merged
+        }
+        if aliasesChanged || explicitChanged || favsChanged || mergedChanged {
+            lookupRevision &+= 1
+        }
     }
 
     /// Panic-wipe hook: erase all explicitly followed pubkeys from memory and Keychain.

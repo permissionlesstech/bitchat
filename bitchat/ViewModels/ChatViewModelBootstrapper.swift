@@ -26,9 +26,13 @@ struct ChatViewModelServiceBundle {
             meshService: meshService,
             identityManager: identityManager
         )
+        struct WeakTransportBox: @unchecked Sendable {
+            weak var value: Transport?
+        }
+        let meshBox = WeakTransportBox(value: meshService)
         let nostrTransport = NostrTransport(keychain: keychain, idBridge: idBridge)
-        nostrTransport.senderPeerIDProvider = { [weak meshService] in
-            meshService?.myPeerID ?? PeerID(str: "")
+        nostrTransport.senderPeerIDProvider = {
+            meshBox.value?.myPeerID ?? PeerID(str: "")
         }
         let messageRouter = MessageRouter(
             transports: [meshService, nostrTransport],
@@ -103,6 +107,31 @@ private extension ChatViewModelBootstrapper {
         NostrFollowsStore.shared.configureContactRoutesStore(viewModel.nostrPeerRouteStore)
         viewModel.privateChatManager.conversationStore = viewModel.conversations
         viewModel.privateChatManager.unifiedPeerService = viewModel.unifiedPeerService
+        viewModel.privateChatManager.resolveStablePeerID = { [weak viewModel] shortPeerID in
+            guard let viewModel, shortPeerID.isShort else { return nil }
+            if let cached = viewModel.cachedStablePeerID(for: shortPeerID), cached.isNoiseKeyHex {
+                return cached
+            }
+            if let fav = FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: shortPeerID),
+               fav.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                return PeerID(hexData: fav.peerNoisePublicKey)
+            }
+            if let route = viewModel.nostrPeerRouteStore.routes.values.first(where: {
+                PeerID(publicKey: $0.peerNoisePublicKey) == shortPeerID
+            }) {
+                return PeerID(hexData: route.peerNoisePublicKey)
+            }
+            if case .resolved(let noiseKey) = viewModel.resolveKnownNoiseKey(forShortPeerID: shortPeerID) {
+                return PeerID(hexData: noiseKey)
+            }
+            return nil
+        }
+        viewModel.privateChatManager.migrateDisappearingTimer = { [weak viewModel] sourcePeerID, targetPeerID in
+            guard let viewModel else { return }
+            viewModel.encryptedHistoryStore.migrateTimer(from: sourcePeerID, to: targetPeerID)
+            viewModel.pruneExpiredPrivateMessages(for: targetPeerID)
+            viewModel.scheduleNextExpirationSweep()
+        }
         viewModel.unifiedPeerService.messageRouter = viewModel.messageRouter
         viewModel.unifiedPeerService.configureNostrPeerRouteStore(viewModel.nostrPeerRouteStore)
         // Surface silent outbox drops (attempt cap, TTL expiry, overflow
@@ -235,9 +264,12 @@ private extension ChatViewModelBootstrapper {
     func configureTransport() {
         viewModel.meshService.eventDelegate = viewModel
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + TransportConfig.uiStartupInitialDelaySeconds) { [weak viewModel] in
-            guard let viewModel else { return }
-            _ = viewModel.getMyFingerprint()
+        let initialDelay = TransportConfig.uiStartupInitialDelaySeconds
+        Task { @MainActor [weak viewModel] in
+            if initialDelay > 0 {
+                try? await Task.sleep(for: .seconds(initialDelay))
+            }
+            _ = viewModel?.getMyFingerprint()
         }
 
         viewModel.meshService.setNickname(viewModel.nickname)
@@ -388,7 +420,13 @@ private extension ChatViewModelBootstrapper {
         )
     }
 
-    private static func publishToGeoRelays(event: NostrEvent, geohash: String, logPrefix: String) {
+    private static func publishToGeoRelays(
+        event: NostrEvent,
+        geohash: String,
+        logPrefix: String,
+        queueIfDisconnected: Bool = true,
+        requiresLocationAuthorization: Bool = false
+    ) {
         let relays = GeoRelayDirectory.shared.closestRelays(
             toGeohash: geohash,
             count: TransportConfig.nostrGeoRelayCount
@@ -398,7 +436,12 @@ private extension ChatViewModelBootstrapper {
             SecureLogger.warning("\(logPrefix): no geo relays for #\(geohash); not publishing", category: .session)
             return
         }
-        NostrRelayManager.shared.sendEvent(event, to: relays)
+        NostrRelayManager.shared.sendEvent(
+            event,
+            to: relays,
+            queueIfDisconnected: queueIfDisconnected,
+            requiresLocationAuthorization: requiresLocationAuthorization
+        )
     }
 
     /// Wires the gateway-mode policy layer (`GatewayService`) to the mesh
@@ -483,8 +526,15 @@ private extension ChatViewModelBootstrapper {
         let bridge = BridgeService.shared
         let idBridge = viewModel.idBridge
 
-        bridge.publishToRelays = { event, cell in
-            Self.publishToGeoRelays(event: event, geohash: cell, logPrefix: "🌉 Bridge")
+        bridge.publishToRelays = { event, cell, fromOwnLocation in
+            let isPresence = event.kind == NostrProtocol.EventKind.geohashPresence.rawValue
+            Self.publishToGeoRelays(
+                event: event,
+                geohash: cell,
+                logPrefix: "🌉 Bridge",
+                queueIfDisconnected: !isPresence,
+                requiresLocationAuthorization: fromOwnLocation
+            )
         }
         bridge.openSubscription = { cells in
             guard let cell = cells.first else { return }
@@ -752,12 +802,11 @@ private extension ChatViewModelBootstrapper {
                     }
 
                     let key = identity.publicKeyHex.lowercased()
-                    let hasRegional = !viewModel.locationManager.availableChannels.isEmpty
                     let inRegional = viewModel.locationManager.availableChannels.contains {
                         $0.geohash == channel.geohash
                     }
 
-                    if isTeleported && hasRegional && !inRegional {
+                    if isTeleported && !inRegional {
                         viewModel.locationPresenceStore.markTeleported(key)
                     } else {
                         viewModel.locationPresenceStore.clearTeleported(key)

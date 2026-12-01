@@ -724,6 +724,31 @@ struct ChatViewModelFormattingTests {
         #expect(viewModel.formatMessageHeader(message, colorScheme: .dark, theme: .matrix) == header)
         #expect(viewModel.formatMessageAsText(message, colorScheme: .dark, theme: .matrix) == fullText)
     }
+
+    /// The full text and the header each build the sender's
+    /// `bitchat://user/` link. Both give the same URL, with `:` escaped.
+    @Test @MainActor
+    func senderLink_isTheSameInTheTextAndTheHeader() async throws {
+        let (viewModel, _) = makeTestableViewModel()
+        let senders: [(PeerID, String)] = [
+            (PeerID(str: "00000000000000b4"), "bitchat://user/00000000000000b4"),
+            (PeerID(nostr: "a1b2c3d4" + String(repeating: "0", count: 56)), "bitchat://user/nostr%3Aa1b2c3d4")
+        ]
+        for (index, (peerID, expected)) in senders.enumerated() {
+            let message = BitchatMessage(
+                id: "fmt-link-\(index)",
+                sender: "pat",
+                content: "hello",
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: peerID
+            )
+            let url = try #require(URL(string: expected))
+
+            #expect(viewModel.formatMessageAsText(message, colorScheme: .dark).runs.first?.link == url)
+            #expect(viewModel.formatMessageHeader(message, colorScheme: .dark).runs.first?.link == url)
+        }
+    }
 }
 
 // MARK: - Verification Tests
@@ -791,6 +816,9 @@ struct ChatViewModelRateLimitingTests {
     @Test @MainActor
     func handlePublicMessage_rateLimitsBurstBySender() async {
         let (viewModel, _) = makeTestableViewModel()
+        // "rate-msg-N" are near-copies the spam filter would hide; this
+        // measures the per-sender limiter alone.
+        viewModel.spamFilter.enabled = false
         let senderID = PeerID(str: "1122334455667788")
         let now = Date()
 

@@ -59,9 +59,11 @@ final class GeohashParticipantTracker: ObservableObject {
     /// Context for display name resolution and block checking
     private weak var context: GeohashParticipantContext?
 
-    /// Timer for periodic refresh (armed only while at least one participant is tracked).
+    /// Timer for periodic refresh (armed automatically whenever at least one
+    /// participant is tracked, including while on `.mesh` so sampled geohashes
+    /// stay bounded and expire promptly).
     private var refreshTimer: Timer?
-    private var configuredRefreshInterval: TimeInterval?
+    private var configuredRefreshInterval: TimeInterval? = 30.0
 
     init(activityCutoff: TimeInterval = -300) { // default 5 minutes
         self.activityCutoff = activityCutoff
@@ -74,8 +76,8 @@ final class GeohashParticipantTracker: ObservableObject {
 
     /// Set the currently active geohash
     func setActiveGeohash(_ geohash: String?) {
-        activeGeohash = geohash
-        if geohash == nil {
+        activeGeohash = geohash?.lowercased()
+        if activeGeohash == nil {
             publishVisiblePeople([])
         } else {
             refresh()
@@ -109,10 +111,12 @@ final class GeohashParticipantTracker: ObservableObject {
         let stamp = min(seenAt, now)
         guard stamp >= cutoff else { return false }
 
+        let gh = geohash.lowercased()
         let key = pubkeyHex.lowercased()
-        let previous = participants[geohash]?[key]
+        if context?.isBlocked(key) == true { return false }
+        let previous = participants[gh]?[key]
         if let previous, previous >= stamp { return true }
-        participants[geohash, default: [:]][key] = stamp
+        participants[gh, default: [:]][key] = stamp
         armRefreshTimerIfNeeded()
 
         let wasActive = previous.map { $0 >= cutoff } ?? false
@@ -121,7 +125,7 @@ final class GeohashParticipantTracker: ObservableObject {
         // this geohash changed (sampled channels included). When this is the
         // active geohash, `refresh()` publishes `visiblePeople` (which already
         // emits `objectWillChange`), avoiding a double invalidation per join.
-        if activeGeohash == geohash {
+        if activeGeohash == gh {
             if !refresh() {
                 objectWillChange.send()
             }
@@ -141,32 +145,49 @@ final class GeohashParticipantTracker: ObservableObject {
     /// Remove a participant from all geohashes (used when blocking)
     func removeParticipant(pubkeyHex: String) {
         let key = pubkeyHex.lowercased()
-        for geohash in participants.keys {
-            participants[geohash]?.removeValue(forKey: key)
+        var removedAny = false
+        for geohash in Array(participants.keys) {
+            if participants[geohash]?.removeValue(forKey: key) != nil {
+                removedAny = true
+                if participants[geohash]?.isEmpty == true {
+                    participants.removeValue(forKey: geohash)
+                }
+            }
         }
-        refresh()
+        if !refresh(), removedAny {
+            objectWillChange.send()
+        }
     }
 
     /// Get participant count for a specific geohash
     func participantCount(for geohash: String) -> Int {
         let cutoff = Date().addingTimeInterval(activityCutoff)
-        let map = participants[geohash] ?? [:]
-        return map.values.reduce(0) { $1 >= cutoff ? $0 + 1 : $0 }
+        let map = participants[geohash.lowercased()] ?? [:]
+        return map.reduce(0) { count, entry in
+            guard entry.value >= cutoff else { return count }
+            if context?.isBlocked(entry.key) == true { return count }
+            return count + 1
+        }
     }
 
     /// Drops entries that aged out of the activity window, in every geohash
     /// (sampled ones included) so a long session doesn't keep every pubkey
     /// it ever saw.
-    func pruneExpired(now: Date = Date()) {
+    @discardableResult
+    func pruneExpired(now: Date = Date()) -> Bool {
         let cutoff = now.addingTimeInterval(activityCutoff)
+        var prunedAny = false
         for (geohash, map) in participants {
             let active = map.filter { $0.value >= cutoff }
             if active.isEmpty {
                 participants.removeValue(forKey: geohash)
+                prunedAny = true
             } else if active.count != map.count {
                 participants[geohash] = active
+                prunedAny = true
             }
         }
+        return prunedAny
     }
 
     /// Get the visible people list for the active geohash (read-only query)
@@ -192,7 +213,7 @@ final class GeohashParticipantTracker: ObservableObject {
     @discardableResult
     func refresh() -> Bool {
         let people = getVisiblePeople()
-        guard Self.rosterKey(people) != Self.rosterKey(visiblePeople) else { return false }
+        guard Self.rosterKey(people) != visibleDisplayNameByID else { return false }
         publishVisiblePeople(people)
         return true
     }
@@ -237,8 +258,11 @@ final class GeohashParticipantTracker: ObservableObject {
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.pruneExpired()
-                self.refresh()
+                let pruned = self.pruneExpired()
+                let refreshed = self.refresh()
+                if pruned && !refreshed {
+                    self.objectWillChange.send()
+                }
                 if self.participants.isEmpty {
                     self.invalidateTimerOnly()
                 }
@@ -253,10 +277,13 @@ final class GeohashParticipantTracker: ObservableObject {
         refreshTimer = nil
     }
 
-    /// Stop the periodic refresh timer
+    /// Stop the periodic refresh timer. If background sampling is still tracking
+    /// participants on other geohashes, keep expiry pruning armed so sampled
+    /// maps stay bounded; otherwise pause immediately.
     func stopRefreshTimer() {
-        configuredRefreshInterval = nil
-        invalidateTimerOnly()
+        if participants.isEmpty {
+            invalidateTimerOnly()
+        }
     }
 
     /// Clear all participant data
@@ -268,8 +295,9 @@ final class GeohashParticipantTracker: ObservableObject {
 
     /// Clear participant data for a specific geohash
     func clear(geohash: String) {
-        participants.removeValue(forKey: geohash)
-        if activeGeohash == geohash {
+        let gh = geohash.lowercased()
+        participants.removeValue(forKey: gh)
+        if activeGeohash == gh {
             publishVisiblePeople([])
         }
     }

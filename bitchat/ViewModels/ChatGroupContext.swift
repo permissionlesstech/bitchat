@@ -65,7 +65,7 @@ protocol ChatGroupContext: AnyObject {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
 
     // MARK: Conversation intents (group chats are direct-keyed)
@@ -112,7 +112,7 @@ extension ChatGroupContext {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         sendGroupMessageViaNostr(payload, toPubkeyHex: pubkeyHex)
         completion(true)
@@ -312,7 +312,7 @@ extension ChatViewModel: ChatGroupContext {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         guard let nostrTransport = messageRouter.nostrTransport else {
             completion(false)

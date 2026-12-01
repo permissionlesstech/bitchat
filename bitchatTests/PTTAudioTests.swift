@@ -107,6 +107,78 @@ struct PTTAudioTests {
         #expect(totalDecodedSamples >= 8 * Int(PTTAudioFormat.samplesPerFrame))
     }
 
+    // MARK: - Capture PCM copy
+
+    @Test func copyPCMBufferProducesIndependentCopy() throws {
+        let format = try #require(PTTAudioFormat.pcmFormat)
+        let frames: AVAudioFrameCount = 64
+        let source = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        source.frameLength = frames
+        let srcChannel = try #require(source.floatChannelData?[0])
+        for i in 0..<Int(frames) {
+            srcChannel[i] = Float(i) * 0.01
+        }
+
+        let copy = try #require(PTTCaptureEngine.copyPCMBuffer(source))
+        #expect(copy.frameLength == frames)
+        let dstChannel = try #require(copy.floatChannelData?[0])
+        for i in 0..<Int(frames) {
+            #expect(dstChannel[i] == Float(i) * 0.01)
+            // Mutate source after copy to prove storage is independent.
+            srcChannel[i] = -999
+        }
+        for i in 0..<Int(frames) {
+            #expect(dstChannel[i] == Float(i) * 0.01)
+        }
+    }
+
+    private final class OversizedByteCountPCMBuffer: AVAudioPCMBuffer {
+        private let backingSamples: UnsafeMutablePointer<Float>
+        private let customBufferList: UnsafeMutablePointer<AudioBufferList>
+
+        init?(pcmFormat format: AVAudioFormat, frameCapacity: AVAudioFrameCount, reportedByteSize: UInt32) {
+            let sampleCount = max(Int(frameCapacity), Int(reportedByteSize) / MemoryLayout<Float>.size + 1)
+            let samples = UnsafeMutablePointer<Float>.allocate(capacity: sampleCount)
+            samples.initialize(repeating: 0, count: sampleCount)
+            let list = UnsafeMutablePointer<AudioBufferList>.allocate(capacity: 1)
+            list.initialize(to: AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(
+                    mNumberChannels: format.channelCount,
+                    mDataByteSize: reportedByteSize,
+                    mData: UnsafeMutableRawPointer(samples)
+                )
+            ))
+            self.backingSamples = samples
+            self.customBufferList = list
+            super.init(pcmFormat: format, frameCapacity: frameCapacity)
+        }
+
+        deinit {
+            customBufferList.deinitialize(count: 1)
+            customBufferList.deallocate()
+            backingSamples.deallocate()
+        }
+
+        override var mutableAudioBufferList: UnsafeMutablePointer<AudioBufferList> {
+            customBufferList
+        }
+    }
+
+    @Test func copyPCMBufferRejectsOversizedSourceByteCount() throws {
+        let format = try #require(PTTAudioFormat.pcmFormat)
+        let frameLength: AVAudioFrameCount = 16
+        let expectedBytes = UInt32(Int(frameLength) * MemoryLayout<Float>.size)
+        let source = try #require(OversizedByteCountPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: 64,
+            reportedByteSize: expectedBytes * 2
+        ))
+        source.frameLength = frameLength
+
+        #expect(PTTCaptureEngine.copyPCMBuffer(source) == nil)
+    }
+
     // MARK: - Helpers
 
     private func encodeSineFrames(seconds: Double) throws -> [Data] {

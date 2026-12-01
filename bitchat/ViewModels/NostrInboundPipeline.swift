@@ -7,7 +7,7 @@ import Foundation
 /// Split out of `ChatNostrContext`: member names are shared with the sibling
 /// component contexts so `ChatViewModel` provides a single witness for each.
 @MainActor
-protocol NostrInboundPipelineContext: AnyObject {
+protocol NostrInboundPipelineContext: AnyObject, Sendable {
     var currentGeohash: String? { get }
 
     // MARK: Event dedup
@@ -185,7 +185,7 @@ extension NostrInboundPipelineContext {
     }
 }
 
-extension ChatViewModel: NostrInboundPipelineContext {
+extension ChatViewModel {
     // `currentGeohash`, the identity/blocking members, key mapping, and the
     // inbound message handlers already have witnesses on `ChatViewModel`.
     // The members below flatten nested service accesses into intent-named calls.
@@ -287,7 +287,7 @@ extension ChatViewModel: NostrInboundPipelineContext {
 /// (cheap main-actor lookups) and moves NIP-17 gift-wrap decryption — two
 /// ECDH+ChaCha layers — off the main actor with an atomic main-actor
 /// check-and-record.
-final class NostrInboundPipeline {
+final class NostrInboundPipeline: @unchecked Sendable {
     private weak var context: (any NostrInboundPipelineContext)?
     private let presence: GeoPresenceTracker
     private var geoEventLogCount = 0

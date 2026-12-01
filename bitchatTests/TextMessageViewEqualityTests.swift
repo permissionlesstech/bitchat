@@ -72,4 +72,16 @@ struct TextMessageViewEqualityTests {
 
         #expect(before != after)
     }
+
+    @Test
+    func changedGroupPositionComparesDifferent() {
+        let message = makeMessage()
+        let before = TextMessageView(message: message, groupPosition: .standalone)
+        let after = TextMessageView(
+            message: message,
+            groupPosition: MessageGroupPosition(isFirstInGroup: true, isLastInGroup: false)
+        )
+
+        #expect(before != after)
+    }
 }

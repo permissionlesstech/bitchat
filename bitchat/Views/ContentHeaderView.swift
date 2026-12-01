@@ -31,9 +31,10 @@ struct ContentHeaderView: View {
     var isSearchActive: Bool = false
     var onToggleSearch: (() -> Void)? = nil
     var onOpenWalkieTalkie: (() -> Void)? = nil
+    var onPeopleTap: (() -> Void)? = nil
 
     @State private var boardPosts: [BoardPostPacket] = []
-    @ObservedObject private var nearbyNotes = NearbyNotesCounter.shared
+    @Environment(NearbyNotesCounter.self) private var nearbyNotes
 
     @State private var pendingShareGeohash: String?
     @State private var showSharePrecisionWarning = false
@@ -98,8 +99,12 @@ struct ContentHeaderView: View {
         } trailing: {
             if onBack == nil {
                 Button {
-                    withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                        showSidebar.toggle()
+                    if let onPeopleTap {
+                        onPeopleTap()
+                    } else {
+                        withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                            showSidebar.toggle()
+                        }
                     }
                 } label: {
                     StablePeerCountPill(

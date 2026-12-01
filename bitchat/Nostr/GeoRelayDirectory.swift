@@ -90,7 +90,7 @@ private extension GeoRelayDirectoryDependencies {
                 return await TorManager.shared.awaitReady()
             },
             makeFetchData: {
-                let session = TorURLSession.shared.session
+                let session = TorURLSession.shared.session(for: .directory)
                 let maximumBytes = validationPolicy.maximumBytes
                 return { request in
                     try await BoundedHTTPDataReader.fetch(
@@ -416,6 +416,12 @@ final class GeoRelayDirectory {
 
     private func fetchRemote() {
         guard !isFetching else { return }
+        // Ensure bundled/cached baseline entries are loaded before snapshotting
+        // `baselineEntries`, so cold-start remote fetches cannot bypass the
+        // `minimumRetainedFraction` anti-poisoning overlap check with an empty baseline.
+        if !didCompleteLocalLoad && entries.isEmpty {
+            ensureLocalEntriesLoaded()
+        }
         isFetching = true
         let generation = panicGeneration
 
@@ -591,44 +597,13 @@ final class GeoRelayDirectory {
 
     // MARK: - Loading
     private func loadLocalEntries() -> [Entry] {
-        // Prefer cached file if present
-        if let cache = dependencies.cacheURL(),
-           let data = dependencies.readData(cache),
-           let entries = Self.validatedEntries(
-               from: data,
-               policy: dependencies.validationPolicy,
-               minimumEntries: 1
-           ) {
-            return entries
-        }
-
-        // Try bundled resource(s)
-        let bundleCandidates = dependencies.bundledCSVURLs()
-
-        for url in bundleCandidates {
-            if let data = dependencies.readData(url),
-               let entries = Self.validatedEntries(
-                   from: data,
-                   policy: dependencies.validationPolicy,
-                   minimumEntries: 1
-               ) {
-                return entries
-            }
-        }
-
-        // Try filesystem path (development/test)
-        if let cwd = dependencies.currentDirectoryPath(),
-           let data = dependencies.readData(URL(fileURLWithPath: cwd).appendingPathComponent("relays/online_relays_gps.csv")),
-           let entries = Self.validatedEntries(
-               from: data,
-               policy: dependencies.validationPolicy,
-               minimumEntries: 1
-           ) {
-            return entries
-        }
-
-        SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .nostr)
-        return []
+        Self.loadLocalEntries(
+            cacheURL: dependencies.cacheURL(),
+            bundleURLs: dependencies.bundledCSVURLs(),
+            currentDirectoryPath: dependencies.currentDirectoryPath(),
+            policy: dependencies.validationPolicy,
+            readData: dependencies.readData
+        )
     }
 
     nonisolated private static func loadLocalEntriesOffMain(
@@ -637,21 +612,37 @@ final class GeoRelayDirectory {
         currentDirectoryPath: String?,
         policy: GeoRelayDirectoryValidationPolicy
     ) -> [Entry] {
+        loadLocalEntries(
+            cacheURL: cacheURL,
+            bundleURLs: bundleURLs,
+            currentDirectoryPath: currentDirectoryPath,
+            policy: policy,
+            readData: { try? Data(contentsOf: $0) }
+        )
+    }
+
+    nonisolated private static func loadLocalEntries(
+        cacheURL: URL?,
+        bundleURLs: [URL],
+        currentDirectoryPath: String?,
+        policy: GeoRelayDirectoryValidationPolicy,
+        readData: (URL) -> Data?
+    ) -> [Entry] {
         if let cacheURL,
-           let data = try? Data(contentsOf: cacheURL),
+           let data = readData(cacheURL),
            let entries = validatedEntries(from: data, policy: policy, minimumEntries: 1) {
             return entries
         }
 
         for url in bundleURLs {
-            if let data = try? Data(contentsOf: url),
+            if let data = readData(url),
                let entries = validatedEntries(from: data, policy: policy, minimumEntries: 1) {
                 return entries
             }
         }
 
         if let cwd = currentDirectoryPath,
-           let data = try? Data(contentsOf: URL(fileURLWithPath: cwd).appendingPathComponent("relays/online_relays_gps.csv")),
+           let data = readData(URL(fileURLWithPath: cwd).appendingPathComponent("relays/online_relays_gps.csv")),
            let entries = validatedEntries(from: data, policy: policy, minimumEntries: 1) {
             return entries
         }
@@ -791,10 +782,7 @@ final class GeoRelayDirectory {
         let host = hostPart.lowercased()
         guard !host.isEmpty, host.count <= 253,
               !host.hasSuffix("."),
-              host != "localhost",
-              !host.hasSuffix(".localhost"),
-              !host.hasSuffix(".local"),
-              !host.hasSuffix(".internal") else {
+              !NostrProtocol.isDisallowedRemoteHost(host) else {
             return nil
         }
 
@@ -827,7 +815,10 @@ final class GeoRelayDirectory {
         ) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in
-                self.prefetchIfNeeded(force: true)
+                // Only force-refresh on Tor readiness if an earlier fetch failed
+                // while Tor was down; avoid re-downloading a fresh 24h CSV from
+                // GitHub on every Tor restart.
+                self.prefetchIfNeeded(force: self.retryAttempt > 0)
             }
         }
         cleanupState.observers.append(torReady)

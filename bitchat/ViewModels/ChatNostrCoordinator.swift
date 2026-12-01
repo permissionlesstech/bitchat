@@ -82,11 +82,11 @@ final class ChatNostrCoordinator {
     }
 
     @MainActor
-    func startGeohashDM(withPubkeyHex hex: String) {
+    func startGeohashDM(withPubkeyHex hex: String, inGeohash explicitGeohash: String? = nil) {
         guard let context else { return }
         let convKey = PeerID(nostr_: hex)
         context.registerNostrKeyMapping(hex, for: convKey)
-        if let geohash = context.currentGeohash {
+        if let geohash = explicitGeohash ?? context.currentGeohash {
             context.registerGeoDMGeohash(geohash, for: convKey)
         }
         context.startPrivateChat(with: convKey)

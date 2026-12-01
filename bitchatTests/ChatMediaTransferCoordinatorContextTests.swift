@@ -40,10 +40,6 @@ private final class MockChatMediaTransferContext: ChatMediaTransferContext {
         nicknamesByPeerID[peerID] ?? "user"
     }
 
-    func currentPublicSender() -> (name: String, peerID: PeerID) {
-        (nickname, myPeerID)
-    }
-
     // Message state
     var privateChats: [PeerID: [BitchatMessage]] = [:]
 
@@ -242,7 +238,7 @@ private final class MockChatMediaTransferContext: ChatMediaTransferContext {
 
     func persistDeletedPrivateMedia(
         messageIDs: [String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         persistedDeletionBatches.append(messageIDs)
         if deferDeletedMediaPersistence {

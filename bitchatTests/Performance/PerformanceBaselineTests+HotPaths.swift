@@ -122,10 +122,11 @@ extension PerformanceBaselineTests {
                         eventID: eventID,
                         relayUrl: relayURL
                     ) {
-                    case .proceed(let generation):
+                    case .proceed(let resetEpoch, let generation):
                         switch router.recordVerifiedInboundEvent(
                             subscriptionID: "geo-perf",
                             eventID: eventID,
+                            expectedResetEpoch: resetEpoch,
                             expectedGeneration: generation
                         ) {
                         case .recorded:

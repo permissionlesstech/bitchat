@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import Tor
 
 protocol NostrRelayConnectionProtocol: AnyObject {
@@ -38,7 +39,18 @@ private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol
     }
 
     func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
-        base.sendPing(pongReceiveHandler: pongReceiveHandler)
+        // Guard against URLSessionWebSocketTask invoking pongReceiveHandler more
+        // than once (e.g. concurrent pong and socket teardown/cancellation).
+        let completed = OSAllocatedUnfairLock(initialState: false)
+        base.sendPing { error in
+            let shouldInvoke = completed.withLock { alreadyCompleted -> Bool in
+                if alreadyCompleted { return false }
+                alreadyCompleted = true
+                return true
+            }
+            guard shouldInvoke else { return }
+            pongReceiveHandler(error)
+        }
     }
 }
 
@@ -114,7 +126,7 @@ extension NostrRelayManagerDependencies {
                     }
                 }
             },
-            makeSession: { URLSessionAdapter(base: TorURLSession.shared.session) },
+            makeSession: { URLSessionAdapter(base: TorURLSession.shared.session(for: .nostr)) },
             scheduleAfter: { delay, action in
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
             },

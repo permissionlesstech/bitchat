@@ -38,7 +38,8 @@ final class PrekeyBundleStore {
         var assignments: [String: UInt32]
         var updatedAt: Date
         /// Noise-authenticated Ed25519 signing key that verified this bundle.
-        /// Nil only for legacy on-disk entries written before signing-key tracking.
+        /// Nil only for legacy on-disk entries written before signing-key
+        /// tracking; `loadFromDiskLocked` drops those.
         var signingPublicKey: Data?
     }
 
@@ -225,7 +226,11 @@ final class PrekeyBundleStore {
 
     private func loadFromDiskLocked() {
         guard let stored = try? fileStore.loadJSON([StoredBundle].self) else { return }
-        for bundle in stored where bundle.prekeyIDs.count == bundle.prekeyPublicKeys.count {
+        // A legacy entry has no signing key: it was verified only against a
+        // self-asserted announce key. Drop it, so mail is sealed only to
+        // bundles that a Noise-authenticated signing key verified.
+        for bundle in stored
+        where bundle.prekeyIDs.count == bundle.prekeyPublicKeys.count && bundle.signingPublicKey != nil {
             bundles[bundle.noiseKey] = bundle
         }
     }

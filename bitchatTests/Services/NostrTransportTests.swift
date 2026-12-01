@@ -710,6 +710,45 @@ struct NostrTransportTests {
         }
         return message
     }
+
+    @Test("Empty favorite npub falls back to learned direct Nostr route")
+    @MainActor
+    func emptyFavoriteNpubFallsBackToAdditionalDirectNostrRoute() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((40..<72).map(UInt8.init))
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: "   ",
+            peerNickname: "Lulu"
+        )
+        let probe = NostrTransportProbe()
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: makeDependencies(
+                favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: probe.record(event:)
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+        transport.updateAdditionalNostrRoutes([fullPeerID: recipient.publicKeyHex])
+
+        transport.sendPrivateMessage("like bad man", to: fullPeerID, recipientNickname: "Lulu", messageID: "pm-fallback-1")
+
+        let sent = await TestHelpers.waitUntil({ probe.sentEvents.count == 1 }, timeout: TestConstants.settleTimeout)
+        #expect(sent)
+        let result = try decodeEmbeddedPayload(from: probe.sentEvents[0], recipient: recipient)
+        let pm = try decodePrivateMessage(from: result.payload)
+        #expect(pm.messageID == "pm-fallback-1")
+        #expect(pm.content == "like bad man")
+    }
 }
 
 private enum NostrTransportTestError: Error {

@@ -1057,7 +1057,7 @@ private final class SessionCallbackRecorder: @unchecked Sendable {
     }
 }
 
-private final class FailingNoiseSession: NoiseSession {
+private final class FailingNoiseSession: NoiseSession, @unchecked Sendable {
     enum Error: Swift.Error {
         case synthetic
     }
