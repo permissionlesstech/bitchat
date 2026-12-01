@@ -78,6 +78,47 @@ struct MessageRateLimiterTests {
         #expect(limiter.bucketCountsForTesting.content == 1)
     }
 
+    @Test func backwardClockStepRefillsFromTheNewTime() {
+        var limiter = MessageRateLimiter(
+            senderCapacity: 1,
+            senderRefillPerSec: 1,
+            contentCapacity: 10,
+            contentRefillPerSec: 1,
+            maxSenderBuckets: 4,
+            maxContentBuckets: 4,
+            bucketIdleTTL: 60
+        )
+        let future = Date(timeIntervalSince1970: 10_000)
+        let stepped = Date(timeIntervalSince1970: 9_000)
+
+        #expect(limiter.allow(senderKey: "s", contentKey: "c", now: future))
+        #expect(!limiter.allow(senderKey: "s", contentKey: "c2", now: stepped))
+        #expect(limiter.allow(senderKey: "s", contentKey: "c3", now: stepped.addingTimeInterval(1)))
+    }
+
+    @Test func backwardClockStepKeepsTheActiveSenderInTheMap() {
+        var limiter = MessageRateLimiter(
+            senderCapacity: 1,
+            senderRefillPerSec: 0,
+            contentCapacity: 1,
+            contentRefillPerSec: 0,
+            maxSenderBuckets: 2,
+            maxContentBuckets: 2,
+            bucketIdleTTL: 60
+        )
+        let future = Date(timeIntervalSince1970: 10_000)
+        let stepped = Date(timeIntervalSince1970: 9_000)
+
+        #expect(limiter.allow(senderKey: "active", contentKey: "a", now: future))
+        #expect(limiter.allow(senderKey: "quiet", contentKey: "b", now: future))
+        #expect(!limiter.allow(senderKey: "active", contentKey: "a2", now: stepped))
+        #expect(limiter.allow(senderKey: "third", contentKey: "c", now: stepped.addingTimeInterval(1)))
+        // active was touched after the step, so the quiet key is the one evicted.
+        // A fresh bucket would have allowed active; the surviving one is still empty.
+        #expect(!limiter.allow(senderKey: "active", contentKey: "a3", now: stepped.addingTimeInterval(1)))
+        #expect(limiter.allow(senderKey: "quiet", contentKey: "b2", now: stepped.addingTimeInterval(1)))
+    }
+
     @Test("Bucket maps evict entries at configured caps")
     func bucketMapsEvictAtConfiguredCaps() {
         let maxEntries = 3

@@ -19,6 +19,12 @@ struct MessageRateLimiter {
             if dt > 0 {
                 tokens = min(capacity, tokens + dt * refillPerSec)
                 lastRefill = now
+            } else if dt < 0 {
+                // The clock stepped backward. Leaving lastRefill in the future
+                // skips every refill until wall time catches that stamp, so a
+                // sender who just spent the bucket stays blocked for the size
+                // of the step. Rebase without granting the backward gap.
+                lastRefill = now
             }
             if tokens >= cost {
                 tokens -= cost
@@ -67,9 +73,11 @@ struct MessageRateLimiter {
             now: Date
         ) -> Bool {
             if let idx = indexByKey[key] {
-                let advanced = now.timeIntervalSince(nodes[idx].bucket.lastRefill) > 0
+                let elapsed = now.timeIntervalSince(nodes[idx].bucket.lastRefill)
                 let allowed = nodes[idx].bucket.allow(now: now)
-                if advanced {
+                // A backward step is still a use of this key. Leaving it at
+                // the LRU head lets a full map evict the sender who just spoke.
+                if elapsed != 0 {
                     moveToTail(idx)
                 }
                 return allowed
