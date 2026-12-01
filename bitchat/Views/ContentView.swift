@@ -250,8 +250,8 @@ struct ContentView: View {
     @State private var showOnboardingSheet = false
     @State private var showWalkieTalkieSheet = false
     @State private var showSidebar = false
-    @State private var selectedMessageSender: String?
-    @State private var selectedMessageSenderID: PeerID?
+    @State private var pendingRootOpenConversationPeerID: PeerID?
+    @State private var pendingRootImagePreviewURL: URL?
     @State private var isAtBottomPublic = true
     @State private var isAtBottomPrivate = true
     @State private var imagePreviewURL: URL?
@@ -305,10 +305,6 @@ struct ContentView: View {
             selectedPeerID: selectedPrivatePeerID,
             activeChannel: locationChannelsModel.selectedChannel
         )
-    }
-
-    private var isInlinePrivateDetailActive: Bool {
-        isSplitLayout && selectedPrivatePeerID != nil && selectedTab != .settings
     }
 
     private func rootModalPresentationState(
@@ -456,6 +452,9 @@ struct ContentView: View {
         .frame(minWidth: 600, minHeight: 400)
         #endif
         .onChange(of: selectedPrivatePeerID) { _, newValue in
+            if newValue == nil && !showSidebar {
+                appChromeModel.clearFingerprint()
+            }
             syncNearbyViewingState()
             sharedContentImportModel.updateDestination(sharedContentDestination)
             let models = appEnvironmentModels.require("ContentView.selectedPrivatePeerID")
@@ -503,6 +502,9 @@ struct ContentView: View {
             }
         }
         .onChange(of: selectedTab) { _, newTab in
+            if isSplitLayout {
+                appChromeModel.clearFingerprint()
+            }
             syncNearbyViewingState()
             isPublicSearchPresented = false
             publicSearchTask?.cancel()
@@ -554,6 +556,15 @@ struct ContentView: View {
                 set: { isPresented in
                     if !isPresented {
                         showSidebar = false
+                        if PeopleSheetPresentationPolicy.shouldClearContactDetailOnPeopleSheetDismiss(
+                            scenePhase: scenePhase,
+                            isBluetoothAlertPresented: appChromeModel.showBluetoothAlert,
+                            isVoiceAlertPresented: voiceRecordingVM.showAlert,
+                            isSplitLayout: isSplitLayout,
+                            selectedPrivatePeerID: selectedPrivatePeerID
+                        ) {
+                            appChromeModel.clearFingerprint()
+                        }
                         // Layout-driven dismissal (unfolding into book split)
                         // and scene/alert reconciliation are not user requests
                         // to leave the conversation.
@@ -573,8 +584,6 @@ struct ContentView: View {
                 ContentPeopleSheetView(
                     showSidebar: $showSidebar,
                     draftModel: draftModel,
-                    selectedMessageSender: $selectedMessageSender,
-                    selectedMessageSenderID: $selectedMessageSenderID,
                     imagePreviewURL: $imagePreviewURL,
                     windowCountPrivate: $windowCountPrivate,
                     isAtBottomPrivate: $isAtBottomPrivate,
@@ -627,14 +636,56 @@ struct ContentView: View {
                     #endif
             }
         }
-        .sheet(isPresented: Binding(
-            get: { appChromeModel.showingFingerprintFor != nil && !isPeopleSheetPresented && !isInlinePrivateDetailActive },
-            set: { _ in appChromeModel.clearFingerprint() }
-        )) {
+        .sheet(
+            isPresented: Binding(
+                get: {
+                    PeopleSheetPresentationPolicy.shouldPresentRootContactDetailSheet(
+                        showingContactFor: appChromeModel.showingFingerprintFor,
+                        isPeopleSheetPresented: isPeopleSheetPresented,
+                        showWalkieTalkieSheet: showWalkieTalkieSheet
+                    )
+                },
+                set: { isPresented in
+                    if !isPresented {
+                        appChromeModel.clearFingerprint()
+                    }
+                }
+            ),
+            onDismiss: {
+                if let peerToOpen = pendingRootOpenConversationPeerID {
+                    pendingRootOpenConversationPeerID = nil
+                    privateConversationModel.openConversation(for: peerToOpen)
+                    if !isSplitLayout {
+                        showSidebar = true
+                    }
+                } else if let previewURL = pendingRootImagePreviewURL {
+                    pendingRootImagePreviewURL = nil
+                    imagePreviewURL = previewURL
+                }
+            }
+        ) {
             if let peerID = appChromeModel.showingFingerprintFor,
-               let verificationModel = appEnvironmentModels.require("ContentView.fingerprintSheet")?.verificationModel {
-                FingerprintView(peerID: peerID)
-                    .environment(verificationModel)
+               let models = appEnvironmentModels.require("ContentView.contactDetailSheet") {
+                let activeDM = selectedPrivatePeerID
+                let isInDirectChat = activeDM != nil && activeDM?.isGroup == false
+                ContactDetailSheet(
+                    peerID: peerID,
+                    conversationPeerID: isInDirectChat ? activeDM : nil,
+                    isInDirectChat: isInDirectChat,
+                    actions: ContactDetailActions(
+                        onDirectMessage: isInDirectChat ? nil : {
+                            pendingRootOpenConversationPeerID = peerID
+                        },
+                        onOpenConversation: { targetPeerID in
+                            pendingRootOpenConversationPeerID = targetPeerID
+                        },
+                        onOpenImagePreview: { url in
+                            pendingRootImagePreviewURL = url
+                        }
+                    ),
+                    imagePreviewURL: $imagePreviewURL
+                )
+                .installAppEnvironment(models)
             }
         }
         .sheet(isPresented: $showPlacePeopleSheet) {
@@ -870,8 +921,6 @@ struct ContentView: View {
         InlinePrivateDetailPane(
             showSidebar: $showSidebar,
             draftModel: draftModel,
-            selectedMessageSender: $selectedMessageSender,
-            selectedMessageSenderID: $selectedMessageSenderID,
             imagePreviewURL: $imagePreviewURL,
             windowCountPrivate: $windowCountPrivate,
             isAtBottomPrivate: $isAtBottomPrivate,
@@ -1294,8 +1343,6 @@ struct ContentView: View {
     private var publicMessageList: some View {
         PublicMessageListView(
             isAtBottom: $isAtBottomPublic,
-            selectedMessageSender: $selectedMessageSender,
-            selectedMessageSenderID: $selectedMessageSenderID,
             imagePreviewURL: $imagePreviewURL,
             windowCountPublic: $windowCountPublic,
             showSidebar: $showSidebar,

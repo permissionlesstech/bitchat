@@ -136,8 +136,6 @@ private func installSmokeEnvironment<V: View>(
 private struct ContentPeopleSheetHarness: View {
     let draftModel = ComposerDraftModel()
     @State private var showSidebar = true
-    @State private var selectedMessageSender: String?
-    @State private var selectedMessageSenderID: PeerID?
     @State private var imagePreviewURL: URL?
     @State private var windowCountPrivate: [PeerID: Int] = [:]
     @State private var isAtBottomPrivate = true
@@ -149,8 +147,6 @@ private struct ContentPeopleSheetHarness: View {
         ContentPeopleSheetView(
             showSidebar: $showSidebar,
             draftModel: draftModel,
-            selectedMessageSender: $selectedMessageSender,
-            selectedMessageSenderID: $selectedMessageSenderID,
             imagePreviewURL: $imagePreviewURL,
             windowCountPrivate: $windowCountPrivate,
             isAtBottomPrivate: $isAtBottomPrivate,
@@ -267,15 +263,61 @@ struct ViewSmokeTests {
 
         viewModel.verifiedFingerprints.insert(verifiedFingerprint)
 
-        let verifiedView = FingerprintView(peerID: verifiedPeer)
-            .environment(featureModels.verificationModel)
-        let pendingView = FingerprintView(peerID: pendingPeer)
-            .environment(featureModels.verificationModel)
+        var previewURL: URL?
+        let previewBinding = Binding(
+            get: { previewURL },
+            set: { previewURL = $0 }
+        )
+
+        let verifiedView = installSmokeEnvironment(
+            ContactDetailSheet(
+                peerID: verifiedPeer,
+                conversationPeerID: verifiedPeer,
+                isInDirectChat: true,
+                imagePreviewURL: previewBinding
+            ),
+            featureModels: featureModels
+        )
+        let pendingView = installSmokeEnvironment(
+            ContactDetailSheet(
+                peerID: pendingPeer,
+                conversationPeerID: nil,
+                fallbackDisplayName: "Bob",
+                actions: ContactDetailActions(
+                    onDirectMessage: {},
+                    onMention: { _ in },
+                    onHug: { _ in },
+                    onSlap: { _ in }
+                ),
+                imagePreviewURL: previewBinding
+            ),
+            featureModels: featureModels
+        )
+        let bridgedPeer = PeerID(str: "bridge:0102030405060708")
+        let bridgedSummary = featureModels.privateConversationModel.contactProfileSummary(
+            for: bridgedPeer,
+            fallbackDisplayName: "BridgeAlice"
+        )
+        let bridgedView = installSmokeEnvironment(
+            ContactDetailSheet(
+                peerID: bridgedPeer,
+                conversationPeerID: nil,
+                fallbackDisplayName: "BridgeAlice",
+                actions: ContactDetailActions(onMention: { _ in }),
+                imagePreviewURL: previewBinding
+            ),
+            featureModels: featureModels
+        )
 
         _ = mount(verifiedView)
         _ = mount(pendingView)
+        _ = mount(bridgedView)
 
         #expect(viewModel.verifiedFingerprints.contains(verifiedFingerprint))
+        #expect(bridgedSummary.isBridgedPeer)
+        #expect(!bridgedSummary.canDirectMessage)
+        #expect(!bridgedSummary.canBlock)
+        #expect(bridgedSummary.displayName == "BridgeAlice")
     }
 
     @Test

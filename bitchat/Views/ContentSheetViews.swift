@@ -9,6 +9,7 @@ import AppKit
 struct ContentPeopleSheetModalPresentationState {
     var isImagePreviewPresented = false
     var isVerificationSheetPresented = false
+    var isContactDetailPresented = false
     var legacyPrivateMediaConsentRequest: LegacyPrivateMediaConsentRequest? = nil
     var isVoiceAlertPresented = false
     var isMediaPickerPresented = false
@@ -17,6 +18,7 @@ struct ContentPeopleSheetModalPresentationState {
     var hasPresentation: Bool {
         isImagePreviewPresented
             || isVerificationSheetPresented
+            || isContactDetailPresented
             || legacyPrivateMediaConsentRequest != nil
             || isVoiceAlertPresented
             || isMediaPickerPresented
@@ -34,8 +36,6 @@ struct ContentPeopleSheetView: View {
 
     @Binding var showSidebar: Bool
     let draftModel: ComposerDraftModel
-    @Binding var selectedMessageSender: String?
-    @Binding var selectedMessageSenderID: PeerID?
     @Binding var imagePreviewURL: URL?
     @Binding var windowCountPrivate: [PeerID: Int]
     @Binding var isAtBottomPrivate: Bool
@@ -55,6 +55,7 @@ struct ContentPeopleSheetView: View {
         ContentPeopleSheetModalPresentationState(
             isImagePreviewPresented: imagePreviewURL != nil,
             isVerificationSheetPresented: showVerifySheet,
+            isContactDetailPresented: appChromeModel.showingFingerprintFor != nil,
             legacyPrivateMediaConsentRequest:
                 conversationUIModel.legacyPrivateMediaConsentRequest,
             isVoiceAlertPresented: includingVoiceAlert && voiceRecordingVM.showAlert,
@@ -116,69 +117,66 @@ struct ContentPeopleSheetView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if privateConversationModel.selectedPeerID != nil {
-                    ContentPrivateChatSheetView(
-                        showSidebar: $showSidebar,
-                        draftModel: draftModel,
-                        selectedMessageSender: $selectedMessageSender,
-                        selectedMessageSenderID: $selectedMessageSenderID,
-                        imagePreviewURL: $imagePreviewURL,
-                        windowCountPrivate: $windowCountPrivate,
-                        isAtBottomPrivate: $isAtBottomPrivate,
-                        isTextFieldFocused: isTextFieldFocused,
-                        voiceRecordingVM: voiceRecordingVM,
-                        showWalkieTalkieSheet: $showWalkieTalkieSheet,
-                        headerHeight: headerHeight,
-                        onSendMessage: onSendMessage,
-                        mediaPickerMode: $mediaPickerMode
-                    )
-                    #if os(iOS)
-                    .toolbar(.hidden, for: .navigationBar)
-                    #endif
-                } else {
-                    ContentPeopleListView(
-                        showSidebar: $showSidebar,
-                        showVerifySheet: $showVerifySheet
-                    )
-                    #if os(iOS)
-                    .toolbar(.hidden, for: .navigationBar)
-                    #endif
+        Group {
+            if privateConversationModel.selectedPeerID != nil {
+                ContentPrivateChatSheetView(
+                    showSidebar: $showSidebar,
+                    draftModel: draftModel,
+                    imagePreviewURL: $imagePreviewURL,
+                    windowCountPrivate: $windowCountPrivate,
+                    isAtBottomPrivate: $isAtBottomPrivate,
+                    isTextFieldFocused: isTextFieldFocused,
+                    voiceRecordingVM: voiceRecordingVM,
+                    showWalkieTalkieSheet: $showWalkieTalkieSheet,
+                    headerHeight: headerHeight,
+                    onSendMessage: onSendMessage,
+                    mediaPickerMode: $mediaPickerMode
+                )
+            } else {
+                ContentPeopleListView(
+                    showSidebar: $showSidebar,
+                    showVerifySheet: $showVerifySheet
+                )
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { appChromeModel.showingFingerprintFor != nil && (showSidebar || privateConversationModel.selectedPeerID != nil) },
+            set: { isPresented in
+                if !isPresented {
+                    appChromeModel.clearFingerprint()
                 }
             }
-            .navigationDestination(isPresented: Binding(
-                get: { appChromeModel.showingFingerprintFor != nil && (showSidebar || privateConversationModel.selectedPeerID != nil) },
-                set: { isPresented in
-                    if !isPresented {
-                        appChromeModel.clearFingerprint()
-                    }
-                }
-            )) {
-                if let peerID = appChromeModel.showingFingerprintFor,
-                   let models = appEnvironmentModels.require("ContentPeopleSheetView.contactDetail") {
-                    ContactDetailSheet(
-                        peerID: peerID,
-                        conversationPeerID: privateConversationModel.selectedPeerID ?? peerID,
-                        imagePreviewURL: $imagePreviewURL
-                    )
-                    .installAppEnvironment(models)
-                    #if os(iOS)
-                    .toolbar(.hidden, for: .navigationBar)
-                    #endif
-                }
+        )) {
+            if let peerID = appChromeModel.showingFingerprintFor,
+               let models = appEnvironmentModels.require("ContentPeopleSheetView.contactDetail") {
+                let activeDM = privateConversationModel.selectedPeerID
+                let isInDirectChat = activeDM != nil && activeDM?.isGroup == false
+                ContactDetailSheet(
+                    peerID: peerID,
+                    conversationPeerID: isInDirectChat ? activeDM : nil,
+                    isInDirectChat: isInDirectChat,
+                    actions: isInDirectChat
+                        ? ContactDetailActions()
+                        : ContactDetailActions(
+                            onDirectMessage: {
+                                privateConversationModel.openConversation(for: peerID)
+                            }
+                        ),
+                    imagePreviewURL: $imagePreviewURL
+                )
+                .installAppEnvironment(models)
             }
-            // This sheet covers the root header where the connectivity
-            // banner lives; a person sitting in the people list or a DM
-            // would otherwise get no persistent signal that the radio is
-            // off or tor is stalled. Mirror it here.
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if let issue = ConnectivityIssue.resolve(
-                    bluetoothState: appChromeModel.bluetoothState,
-                    torBlocked: appChromeModel.torBlocked
-                ) {
-                    ConnectivityStatusBanner(issue: issue)
-                }
+        }
+        // This sheet covers the root header where the connectivity
+        // banner lives; a person sitting in the people list or a DM
+        // would otherwise get no persistent signal that the radio is
+        // off or tor is stalled. Mirror it here.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let issue = ConnectivityIssue.resolve(
+                bluetoothState: appChromeModel.bluetoothState,
+                torBlocked: appChromeModel.torBlocked
+            ) {
+                ConnectivityStatusBanner(issue: issue)
             }
         }
         .environment(\.composerDraftModel, draftModel)

@@ -59,6 +59,64 @@ final class DuoSplitPolicyTests: XCTestCase {
         )
     }
 
+    func test_peopleSheetDismissClearsContactDetailExceptOnSplitUnfold() {
+        let peer = PeerID(str: "0102030405060708")
+
+        // User swipes down on the people/DM sheet: contact detail must clear so
+        // it never falls through and re-presents on the root view.
+        XCTAssertTrue(
+            PeopleSheetPresentationPolicy.shouldClearContactDetailOnPeopleSheetDismiss(
+                scenePhase: .active,
+                isBluetoothAlertPresented: false,
+                isVoiceAlertPresented: false,
+                isSplitLayout: false,
+                selectedPrivatePeerID: peer
+            )
+        )
+        // Dismissing the People list (no DM open) always clears contact detail.
+        XCTAssertTrue(
+            PeopleSheetPresentationPolicy.shouldClearContactDetailOnPeopleSheetDismiss(
+                scenePhase: .inactive,
+                isBluetoothAlertPresented: false,
+                isVoiceAlertPresented: false,
+                isSplitLayout: false,
+                selectedPrivatePeerID: nil
+            )
+        )
+        // Unfolding into split layout preserves the contact detail for the inline pane.
+        XCTAssertFalse(
+            PeopleSheetPresentationPolicy.shouldClearContactDetailOnPeopleSheetDismiss(
+                scenePhase: .active,
+                isBluetoothAlertPresented: false,
+                isVoiceAlertPresented: false,
+                isSplitLayout: true,
+                selectedPrivatePeerID: peer
+            )
+        )
+        // Root contact sheet is suppressed while people sheet or walkie-talkie is up.
+        XCTAssertFalse(
+            PeopleSheetPresentationPolicy.shouldPresentRootContactDetailSheet(
+                showingContactFor: peer,
+                isPeopleSheetPresented: true,
+                showWalkieTalkieSheet: false
+            )
+        )
+        XCTAssertFalse(
+            PeopleSheetPresentationPolicy.shouldPresentRootContactDetailSheet(
+                showingContactFor: peer,
+                isPeopleSheetPresented: false,
+                showWalkieTalkieSheet: true
+            )
+        )
+        XCTAssertTrue(
+            PeopleSheetPresentationPolicy.shouldPresentRootContactDetailSheet(
+                showingContactFor: peer,
+                isPeopleSheetPresented: false,
+                showWalkieTalkieSheet: false
+            )
+        )
+    }
+
     func test_splitTransitionPolicyClearsDMOnRootTabSwitchOnlyWhenSplit() {
         let peer = PeerID(str: "0102030405060708")
         XCTAssertTrue(

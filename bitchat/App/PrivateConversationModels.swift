@@ -107,6 +107,37 @@ enum PrivateConversationAvailability: Equatable {
     case offline
 }
 
+enum ContactAvailability: Equatable {
+    case bluetoothConnected
+    case meshReachable
+    case nostrAvailable
+    case nostrQueued
+    case bridged
+    case offline
+}
+
+struct ContactProfileSummary: Equatable {
+    let peerID: PeerID
+    let conversationPeerID: PeerID?
+    let displayName: String
+    let availability: ContactAvailability
+    let isGeoPeer: Bool
+    let isBridgedPeer: Bool
+    let nostrPubkeyHex: String?
+    let canDirectMessage: Bool
+    let canBlock: Bool
+    let hasDirectConversation: Bool
+
+    var npub: String? {
+        guard let nostrPubkeyHex,
+              let keyData = Data(hexString: nostrPubkeyHex),
+              keyData.count == 32 else {
+            return nil
+        }
+        return try? Bech32.encode(hrp: "npub", data: keyData)
+    }
+}
+
 struct PrivateConversationHeaderState: Equatable {
     let conversationPeerID: PeerID
     let headerPeerID: PeerID
@@ -135,6 +166,9 @@ final class PrivateConversationModel {
     /// `GroupInfoSheet` and `ContactDetailSheet` views invalidate under
     /// `@Observable` whenever `groupStore.groups` updates.
     private var groupRevision: UInt64 = 0
+    /// Tracked revision read by `contactProfileSummary(for:...)` so an open
+    /// `ContactDetailSheet` refreshes live even when no DM is currently selected.
+    private var contactStatusRevision: UInt64 = 0
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let conversations: ConversationStore
@@ -284,6 +318,114 @@ final class PrivateConversationModel {
 
     // MARK: - Contact Detail Helpers
 
+    func contactProfileSummary(
+        for peerID: PeerID,
+        conversationPeerID explicitConversationPeerID: PeerID? = nil,
+        fallbackDisplayName: String? = nil
+    ) -> ContactProfileSummary {
+        _ = contactStatusRevision
+        _ = settingsRevision
+
+        let trimmedFallback = fallbackDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyFallback = (trimmedFallback?.isEmpty == false) ? trimmedFallback : nil
+
+        if peerID.isBridge {
+            let bridgedName = nonEmptyFallback ?? peerID.bare
+            return ContactProfileSummary(
+                peerID: peerID,
+                conversationPeerID: nil,
+                displayName: bridgedName,
+                availability: .bridged,
+                isGeoPeer: false,
+                isBridgedPeer: true,
+                nostrPubkeyHex: nil,
+                canDirectMessage: false,
+                canBlock: false,
+                hasDirectConversation: false
+            )
+        }
+
+        let isGeoPeer = peerID.isGeoDM || peerID.isGeoChat
+        if isGeoPeer {
+            let fullHex = chatViewModel.fullNostrHex(forSenderPeerID: peerID)
+            let convPeerID: PeerID? = {
+                if let explicitConversationPeerID, !explicitConversationPeerID.isGroup, explicitConversationPeerID.isGeoDM {
+                    return explicitConversationPeerID
+                }
+                if peerID.isGeoDM { return peerID }
+                return fullHex.map { PeerID(nostr_: $0) }
+            }()
+            let resolvedGeoName = chatViewModel.geohashDisplayName(for: peerID)
+            let displayName: String
+            if !resolvedGeoName.isEmpty && resolvedGeoName != peerID.bare {
+                displayName = resolvedGeoName
+            } else if let nonEmptyFallback {
+                displayName = nonEmptyFallback
+            } else if !resolvedGeoName.isEmpty {
+                displayName = resolvedGeoName
+            } else {
+                displayName = String(localized: "common.unknown", comment: "Fallback label for unknown peer")
+            }
+            let availability: ContactAvailability = chatViewModel.isNostrDMRelayConnected() ? .nostrAvailable : .nostrQueued
+            let hasDirect = convPeerID.map { !(conversations.conversationsByID[.directPeer($0)]?.messages.isEmpty ?? true) } ?? false
+            return ContactProfileSummary(
+                peerID: peerID,
+                conversationPeerID: convPeerID,
+                displayName: displayName,
+                availability: availability,
+                isGeoPeer: true,
+                isBridgedPeer: false,
+                nostrPubkeyHex: fullHex,
+                canDirectMessage: peerID.isGeoDM || fullHex != nil,
+                canBlock: fullHex != nil,
+                hasDirectConversation: hasDirect
+            )
+        }
+
+        let headerPeerID = chatViewModel.getShortIDForNoiseKey(peerID)
+        let convPeerID: PeerID = {
+            if let explicitConversationPeerID, !explicitConversationPeerID.isGroup {
+                return explicitConversationPeerID
+            }
+            if conversations.conversationsByID[.directPeer(peerID)] != nil {
+                return peerID
+            }
+            if conversations.conversationsByID[.directPeer(headerPeerID)] != nil {
+                return headerPeerID
+            }
+            return peerID
+        }()
+        let peer = chatViewModel.getPeer(byID: headerPeerID)
+        let unknownFallback = String(localized: "common.unknown", comment: "Fallback label for unknown peer")
+        let resolvedName = resolveDisplayName(for: convPeerID, headerPeerID: headerPeerID, peer: peer)
+        let displayName = (resolvedName == unknownFallback ? nil : resolvedName) ?? nonEmptyFallback ?? resolvedName
+        let availability: ContactAvailability = {
+            switch resolveAvailability(for: headerPeerID, peer: peer) {
+            case .bluetoothConnected: return .bluetoothConnected
+            case .meshReachable: return .meshReachable
+            case .nostrAvailable: return .nostrAvailable
+            case .nostrQueued: return .nostrQueued
+            case .offline: return .offline
+            }
+        }()
+        let hasFingerprint = chatViewModel.getFingerprint(for: headerPeerID) != nil
+            || chatViewModel.getFingerprint(for: peerID) != nil
+        let hasDirect = !(conversations.conversationsByID[.directPeer(convPeerID)]?.messages.isEmpty ?? true)
+
+        return ContactProfileSummary(
+            peerID: peerID,
+            conversationPeerID: convPeerID,
+            displayName: displayName,
+            availability: availability,
+            isGeoPeer: false,
+            isBridgedPeer: false,
+            nostrPubkeyHex: nil,
+            canDirectMessage: true,
+            canBlock: hasFingerprint,
+            hasDirectConversation: hasDirect
+        )
+    }
+
     func sharedGroups(for peerID: PeerID) -> [BitchatGroup] {
         _ = groupRevision
         guard let fingerprint = chatViewModel.getFingerprint(for: peerID) else { return [] }
@@ -328,18 +470,18 @@ final class PrivateConversationModel {
         return chatViewModel.isPeerBlocked(peerID)
     }
 
-    func toggleBlock(for peerID: PeerID, displayName: String) {
+    func toggleBlock(for peerID: PeerID, displayName: String, target: ConversationTarget? = nil) {
         if isBlocked(peerID: peerID) {
             if peerID.isGeoDM || peerID.isGeoChat,
                let hex = chatViewModel.fullNostrHex(forSenderPeerID: peerID) {
-                chatViewModel.unblockGeohashUser(pubkeyHexLowercased: hex, displayName: displayName)
+                chatViewModel.unblockGeohashUser(pubkeyHexLowercased: hex, displayName: displayName, target: target)
             } else {
                 chatViewModel.unblockMeshPeer(peerID: peerID, displayName: displayName)
             }
         } else {
             if peerID.isGeoDM || peerID.isGeoChat,
                let hex = chatViewModel.fullNostrHex(forSenderPeerID: peerID) {
-                chatViewModel.blockGeohashUser(pubkeyHexLowercased: hex, displayName: displayName)
+                chatViewModel.blockGeohashUser(pubkeyHexLowercased: hex, displayName: displayName, target: target)
             } else {
                 chatViewModel.blockMeshPeer(peerID: peerID, displayName: displayName)
             }
@@ -432,6 +574,7 @@ final class PrivateConversationModel {
     }
 
     private func refreshSelectedConversation() {
+        contactStatusRevision &+= 1
         let nextPeerID = conversations.selectedPrivatePeerID
         let nextHeaderState = nextPeerID.flatMap { peerID in
             makeHeaderState(for: peerID)
