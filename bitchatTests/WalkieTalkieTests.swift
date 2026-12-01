@@ -11,6 +11,7 @@
 //
 
 import BitFoundation
+import Combine
 import Foundation
 import Testing
 @testable import bitchat
@@ -378,6 +379,148 @@ struct WalkieTalkieTests {
         manager.leaveCurrentChannel()
         #expect(manager.status == .idle)
         #expect(manager.activeChannel == nil)
+    }
+
+    @Test("SystemPTTChannelManager redacts Lock-Screen channel and speaker labels in Stealth Mode")
+    func test_systemPTTStealthRedaction() {
+        #expect(
+            SystemPTTChannelManager.lockScreenChannelName(for: "@alice", isStealthMode: false) == "@alice · PTT"
+        )
+        let stealthChannel = SystemPTTChannelManager.lockScreenChannelName(for: "@alice", isStealthMode: true)
+        #expect(stealthChannel == SystemPTTChannelManager.redactedChannelName)
+        #expect(!stealthChannel.contains("alice"))
+        #expect(!stealthChannel.lowercased().contains("bitchat"))
+
+        #expect(
+            SystemPTTChannelManager.lockScreenSpeakerName(for: "alice", isStealthMode: false) == "alice"
+        )
+        let stealthSpeaker = SystemPTTChannelManager.lockScreenSpeakerName(for: "alice", isStealthMode: true)
+        #expect(stealthSpeaker == SystemPTTChannelManager.redactedSpeakerName)
+        #expect(stealthSpeaker?.contains("alice") == false)
+        #expect(SystemPTTChannelManager.lockScreenSpeakerName(for: nil, isStealthMode: true) == nil)
+        #expect(SystemPTTChannelManager.lockScreenSpeakerName(for: nil, isStealthMode: false) == nil)
+
+        // Joining in Stealth Mode caches only the redacted label for restoration.
+        let dm = SystemPTTChannelInfo(
+            channelKey: "fp-alice-stealth",
+            displayName: "@alice",
+            target: .privateChat(PeerID(str: "aaaabbbbcccc0002"))
+        )
+        let stealthManager = SystemPTTChannelManager(
+            isRuntimeAvailable: { true },
+            isStealthModeProvider: { true }
+        )
+        stealthManager.joinChannel(dm)
+        let restored = stealthManager.restoredChannelDescriptorName(for: dm.channelUUID)
+        #expect(restored == SystemPTTChannelManager.redactedChannelName)
+        #expect(!restored.contains("alice"))
+    }
+
+    @Test("SystemPTTChannelManager leaves restored channels and clears cached names on leave/wipe")
+    func test_systemPTTRestoredChannelLeaveAndCacheClear() {
+        var leftUUIDs: [UUID] = []
+        let manager = SystemPTTChannelManager(
+            isRuntimeAvailable: { true },
+            isStealthModeProvider: { false },
+            leaveSystemChannelHandler: { leftUUIDs.append($0) }
+        )
+
+        // Normal join caches the Everyday Mode label and clears it on leave.
+        let group = SystemPTTChannelInfo(
+            channelKey: "group-medics",
+            displayName: "North Gate Medics",
+            target: .privateChat(PeerID(str: "aaaabbbbcccc0003"))
+        )
+        manager.joinChannel(group)
+        #expect(manager.restoredChannelDescriptorName(for: group.channelUUID) == "North Gate Medics · PTT")
+        manager.leaveCurrentChannel()
+        #expect(leftUUIDs == [group.channelUUID])
+        #expect(manager.restoredChannelDescriptorName(for: group.channelUUID) == "bitchat")
+
+        // Restored channel (iOS called didJoinChannel after relaunch while activeChannel is nil)
+        // must still be left by leaveCurrentChannel() (e.g., on panic wipe).
+        let restoredUUID = UUID()
+        manager.handleDidJoin(channelUUID: restoredUUID)
+        #expect(manager.isActive)
+        #expect(manager.activeChannel == nil)
+
+        manager.leaveCurrentChannel()
+        #expect(!manager.isActive)
+        #expect(leftUUIDs == [group.channelUUID, restoredUUID])
+
+        // Leaving a restored channel via iOS delegate callback also returns status to .idle.
+        let secondRestoredUUID = UUID()
+        manager.handleDidJoin(channelUUID: secondRestoredUUID)
+        #expect(manager.isActive)
+        manager.handleDidLeave(channelUUID: secondRestoredUUID)
+        #expect(!manager.isActive)
+        #expect(manager.status == .idle)
+    }
+
+    @Test("Switching into Stealth Mode unpins any active Lock-Screen PTT channel")
+    func test_applyStealthModeLeavesActiveSystemPTTChannel() {
+        let suiteName = "bitchat.tests.walkie.stealth.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var leftUUIDs: [UUID] = []
+        let manager = SystemPTTChannelManager(
+            isRuntimeAvailable: { true },
+            isStealthModeProvider: { false },
+            leaveSystemChannelHandler: { leftUUIDs.append($0) }
+        )
+        let dm = SystemPTTChannelInfo(
+            channelKey: "fp-bob",
+            displayName: "@bob",
+            target: .privateChat(PeerID(str: "aaaabbbbcccc0004"))
+        )
+        manager.joinChannel(dm)
+        #expect(manager.isActive)
+
+        let isolatedActivation = makeIsolatedNetworkActivation(storage: defaults)
+
+        PrivacyModeSettings.applyMode(
+            .stealth,
+            in: defaults,
+            networkActivation: isolatedActivation,
+            systemPTT: manager
+        )
+        #expect(!manager.isActive)
+        #expect(leftUUIDs == [dm.channelUUID])
+        #expect(manager.restoredChannelDescriptorName(for: dm.channelUUID) == "bitchat")
+    }
+
+    private func makeIsolatedNetworkActivation(storage: UserDefaults) -> NetworkActivationService {
+        final class NoopReachability: NetworkReachabilityMonitoring {
+            var isReachable: Bool { true }
+            var reachabilityPublisher: AnyPublisher<Bool, Never> { Empty().eraseToAnyPublisher() }
+            func start() {}
+            func stop() {}
+        }
+        final class NoopTor: NetworkActivationTorControlling {
+            func setAutoStartAllowed(_ allowed: Bool) {}
+            func startIfNeeded() {}
+            func shutdownCompletely() {}
+        }
+        final class NoopRelays: NetworkActivationRelayControlling {
+            func connect() {}
+            func disconnect() {}
+        }
+        final class NoopProxy: NetworkActivationProxyControlling {
+            func setProxyMode(useTor: Bool) {}
+        }
+        return NetworkActivationService(
+            storage: storage,
+            locationPermissionPublisher: Empty().eraseToAnyPublisher(),
+            mutualFavoritesPublisher: Empty().eraseToAnyPublisher(),
+            permissionProvider: { .authorized },
+            mutualFavoritesProvider: { [] },
+            reachabilityMonitor: NoopReachability(),
+            torController: NoopTor(),
+            relayController: NoopRelays(),
+            proxyController: NoopProxy(),
+            notificationCenter: NotificationCenter()
+        )
     }
     #endif
 }
