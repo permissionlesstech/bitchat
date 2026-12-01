@@ -88,4 +88,14 @@ struct MessagePadding {
         // (will be fragmented anyway)
         return dataSize
     }
+
+    /// Block size for the Ed25519 signing preimage: the rule from before the
+    /// 256-byte stride, which iOS 1.x and Android still sign and verify with.
+    static func signingBlockSize(for dataSize: Int) -> Int {
+        let totalSize = dataSize + 16
+        for blockSize in [256, 512, 1024, 2048] where totalSize <= blockSize {
+            return blockSize
+        }
+        return dataSize
+    }
 }
