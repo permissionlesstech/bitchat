@@ -372,7 +372,6 @@ jobs:
             # pushes to main run the full suite.
             for suite in \
               AppArchitectureTests \
-              ChatViewModelExtensionsTests \
               ComposerActionFrameTests \
               ViewSmokeTests \
               PrivacyScreenTests \
@@ -391,7 +390,6 @@ jobs:
               LocationStateManagerTests \
               NotificationServiceTests \
               NotificationServiceProcessorTests \
-              Phase1FeaturesTests \
               SharedContentHandoffTests \
               BLEServiceCoreTests; do
               test_filters+=("-only-testing:bitchatTests_iOS/$suite")
