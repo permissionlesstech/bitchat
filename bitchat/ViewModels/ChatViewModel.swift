@@ -1264,10 +1264,8 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, SynchronousMessage
 
     func saveNickname() {
         userDefaults.set(nickname, forKey: nicknameKey)
-        // Persist nickname; no need to force synchronize
-
-        // Send announce with new nickname to all peers
-        meshService.sendBroadcastAnnounce()
+        // The nickname didSet already calls setNickname, which owes one
+        // announce. A second broadcast here is an extra forced presence.
     }
 
     /// Commits an edited nickname: its canonical form becomes the nickname,
