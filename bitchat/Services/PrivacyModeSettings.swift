@@ -239,9 +239,7 @@ enum PrivacyModeSettings {
         case .stealth:
             activation.setUserTorEnabled(true)
             NotificationPrivacySettings.setHideMessagePreviews(true, in: defaults)
-            notificationService.removeDeliveredNotifications(
-                forThreadIdentifiers: [NotificationService.nearbyThreadID]
-            )
+            notificationService.clearNearbyNotificationsForStealth()
             CrewRadarStore.shared.wipe()
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
             Task { await PushWakeupService.shared.handleStealthModeActivated() }

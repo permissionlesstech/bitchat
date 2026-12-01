@@ -284,6 +284,57 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(center.removedPending, ["dm-1"])
     }
 
+    func test_clearNearbyNotificationsForStealth_invalidatesGenerationBeforeRemovingFixedID() {
+        let nearbyGeneration = NotificationPostGeneration()
+        let postedBefore = nearbyGeneration.current
+        var stillCurrentAtRemoval: Bool?
+        var removedIDs: [[String]] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.removeNotificationsByIDs = { ids in
+            stillCurrentAtRemoval = nearbyGeneration.isCurrent(postedBefore)
+            removedIDs.append(ids)
+        }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            nearbyGeneration: nearbyGeneration
+        )
+
+        service.clearNearbyNotificationsForStealth()
+
+        XCTAssertEqual(stillCurrentAtRemoval, false)
+        XCTAssertEqual(removedIDs, [[NotificationService.nearbyNotificationID]])
+    }
+
+    func test_deliver_takesBackNearbyRequestWhenStealthActivationOvertakesInFlight() async {
+        let center = FakeNotificationCenter()
+        let addStarted = expectation(description: "the center started taking the nearby request")
+        center.holdAdds { addStarted.fulfill() }
+        let generation = NotificationPostGeneration()
+        let nearbyGeneration = NotificationPostGeneration()
+        let postedIn = generation.current
+        let nearbyPostedIn = nearbyGeneration.current
+
+        let delivery = Task {
+            await NotificationService.deliver(
+                Self.request(NotificationService.nearbyNotificationID),
+                postedIn: postedIn,
+                to: center,
+                generation: generation,
+                nearbyPostedIn: nearbyPostedIn,
+                nearbyGeneration: nearbyGeneration
+            )
+        }
+        await fulfillment(of: [addStarted], timeout: TestConstants.settleTimeout)
+        nearbyGeneration.invalidate()
+        center.releaseHeldAdd()
+        await delivery.value
+
+        XCTAssertEqual(center.added, [NotificationService.nearbyNotificationID])
+        XCTAssertEqual(center.removedDelivered, [NotificationService.nearbyNotificationID])
+        XCTAssertEqual(center.removedPending, [NotificationService.nearbyNotificationID])
+    }
+
     func test_groupAndGroupInviteNotifications_populateGroupCopyRedactionAndThread() {
         var requests: [UNNotificationRequest] = []
         var deps = NotificationService.Dependencies.noop
