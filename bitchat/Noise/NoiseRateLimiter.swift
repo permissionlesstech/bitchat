@@ -20,10 +20,19 @@ final class NoiseRateLimiter {
         var count: Int { buffer.count - head }
         var isEmpty: Bool { head >= buffer.count }
 
-        mutating func trim(olderThanOrEqualTo cutoff: Date) {
+        mutating func trim(olderThanOrEqualTo cutoff: Date, notAfter now: Date) {
             // Fast path for monotonic clocks: advance head past expired entries.
             while head < buffer.count && buffer[head] <= cutoff {
                 head += 1
+            }
+            // Appends are in order, so a head ahead of `now` means the clock
+            // stepped backward and every remaining stamp is in the future.
+            // Those still count toward the budget, which holds the peer at
+            // the limit until wall time catches the old clock.
+            if head < buffer.count && buffer[head] > now {
+                buffer.removeAll(keepingCapacity: true)
+                head = 0
+                return
             }
             // Handle non-monotonic backwards clock steps if any remain after head.
             if head < buffer.count, let last = buffer.last, last <= cutoff {
@@ -65,14 +74,14 @@ final class NoiseRateLimiter {
         ) -> Bool {
             let cutoff = now.addingTimeInterval(-window)
 
-            global.trim(olderThanOrEqualTo: cutoff)
+            global.trim(olderThanOrEqualTo: cutoff, notAfter: now)
             if global.count >= globalLimit {
                 SecureLogger.warning("Global \(label) rate limit exceeded: \(global.count)/\(globalLimit) per \(unit)", category: .security)
                 return false
             }
 
             var timestamps = byPeer[peerID] ?? TimestampDeque()
-            timestamps.trim(olderThanOrEqualTo: cutoff)
+            timestamps.trim(olderThanOrEqualTo: cutoff, notAfter: now)
             if timestamps.count >= perPeerLimit {
                 byPeer[peerID] = timestamps
                 SecureLogger.warning("Per-peer \(label) rate limit exceeded for \(peerID): \(timestamps.count)/\(perPeerLimit) per \(unit)", category: .security)
@@ -90,10 +99,10 @@ final class NoiseRateLimiter {
         /// lifetime of the process.
         mutating func prune(now: Date, window: TimeInterval) {
             let cutoff = now.addingTimeInterval(-window)
-            global.trim(olderThanOrEqualTo: cutoff)
+            global.trim(olderThanOrEqualTo: cutoff, notAfter: now)
             var stalePeers: [PeerID] = []
             for key in byPeer.keys {
-                byPeer[key]?.trim(olderThanOrEqualTo: cutoff)
+                byPeer[key]?.trim(olderThanOrEqualTo: cutoff, notAfter: now)
                 if byPeer[key]?.isEmpty ?? true {
                     stalePeers.append(key)
                 }

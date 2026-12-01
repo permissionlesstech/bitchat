@@ -161,6 +161,23 @@ final class NoiseRateLimiterTests: XCTestCase {
         XCTAssertEqual(limiter.trackedHandshakePeerCount, 1)
     }
 
+    func test_messageBudgetDoesNotStaySpentAfterBackwardClockStep() {
+        let clock = TestClock(Date(timeIntervalSince1970: 10_000))
+        let limiter = NoiseRateLimiter(now: { clock.now })
+        let peerID = makePeerID(3)
+
+        for _ in 0..<NoiseSecurityConstants.maxMessagesPerSecond {
+            XCTAssertTrue(limiter.allowMessage(from: peerID))
+        }
+        XCTAssertFalse(limiter.allowMessage(from: peerID))
+
+        clock.advance(-100)
+        XCTAssertTrue(
+            limiter.allowMessage(from: peerID),
+            "a backwards step must not keep the one-second message budget spent"
+        )
+    }
+
     func test_pruneRecoversAfterBackwardClockStep() {
         let clock = TestClock(Date(timeIntervalSince1970: 40_000))
         let limiter = NoiseRateLimiter(now: { clock.now })
