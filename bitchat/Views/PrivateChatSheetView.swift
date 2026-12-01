@@ -564,6 +564,17 @@ private struct ContentPrivateHeaderInfoButton: View {
                                 encryptionStatus.accessibilityDescription
                             )
                         )
+                } else if !headerState.isGroupConversation && headerState.isVerified {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(palette.secondary)
+                        .accessibilityLabel(
+                            String(
+                                format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
+                                locale: .current,
+                                EncryptionStatus.noiseVerified.accessibilityDescription
+                            )
+                        )
                 } else if headerState.isGroupConversation {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 13, weight: .medium))

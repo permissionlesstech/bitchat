@@ -500,6 +500,65 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(results, [false])
     }
 
+    func test_sendEventImmediately_fansOutConfirmedEventToLateConnectingRelays() async throws {
+        let fastRelay = "wss://confirmed-fast.example"
+        let slowRelay = "wss://confirmed-slow.example"
+        let context = makeContext(permission: .denied)
+        context.sessionFactory.deferPingCompletionsByURL.insert(slowRelay)
+        context.manager.ensureConnections(to: [fastRelay])
+        let fastConnected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == fastRelay })?.isConnected == true
+        }
+        XCTAssertTrue(fastConnected)
+
+        let event = try makeSignedEvent(content: "fan out after OK")
+        var results: [Bool] = []
+        context.manager.sendEventImmediately(event, to: [fastRelay, slowRelay]) { results.append($0) }
+
+        try context.sessionFactory.latestConnection(for: fastRelay)?.emitOK(
+            eventID: event.id,
+            success: true,
+            reason: "accepted"
+        )
+        let confirmed = await waitUntil { results == [true] }
+        XCTAssertTrue(confirmed)
+        // Slow relay is still connecting, so the confirmed event must be queued
+        // for it rather than stranded solely on fastRelay.
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 1)
+
+        // When slowRelay completes its ping handshake, the queued event flushes to it.
+        let slowConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: slowRelay))
+        slowConnection.popPendingPingHandler()?(nil)
+        let slowFlushed = await waitUntil {
+            context.manager.debugPendingMessageQueueCount == 0
+                && slowConnection.sentStrings.contains(where: { $0.contains(event.id) })
+        }
+        XCTAssertTrue(slowFlushed)
+    }
+
+    func test_subscribe_emptyTargetSetDoesNotPoisonCoalesceWindow() async throws {
+        let context = makeContext(permission: .denied, favorites: [])
+        let filter = NostrFilter.giftWrapsFor(
+            pubkey: String(repeating: "a", count: 64),
+            since: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+
+        // While default relays are disallowed, subscribing to "chat-messages"
+        // yields an empty target set and cannot register.
+        context.manager.subscribe(filter: filter, id: "chat-messages") { _ in }
+        XCTAssertFalse(context.manager.hasRegisteredSubscription(id: "chat-messages"))
+
+        // Immediately afterward (within the 1s coalesce window), policy opens
+        // default relays: retrying the exact same subscription ID must succeed
+        // instead of being dropped by the coalesce window.
+        context.permissionSubject.send(.authorized)
+        let policyOpened = await waitUntil { context.manager.allowDefaultRelays }
+        XCTAssertTrue(policyOpened)
+
+        context.manager.subscribe(filter: filter, id: "chat-messages") { _ in }
+        XCTAssertTrue(context.manager.hasRegisteredSubscription(id: "chat-messages"))
+    }
+
     func test_sendEvent_queueIsPrunedWhenDefaultRelaysAreRevoked() async throws {
         let context = makeContext(
             permission: .authorized,
@@ -2775,6 +2834,7 @@ private final class MockRelaySessionFactory: NostrRelaySessionProtocol {
     private(set) var connectionsByURL: [String: [MockRelayConnection]] = [:]
     var pingErrorByURL: [String: Error?] = [:]
     var sendErrorByURL: [String: Error?] = [:]
+    var deferPingCompletionsByURL: Set<String> = []
 
     var allConnections: [MockRelayConnection] {
         connectionsByURL.values.flatMap { $0 }
@@ -2787,6 +2847,7 @@ private final class MockRelaySessionFactory: NostrRelaySessionProtocol {
             pingError: pingErrorByURL[url.absoluteString] ?? nil,
             sendError: sendErrorByURL[url.absoluteString] ?? nil
         )
+        connection.deferPingCompletions = deferPingCompletionsByURL.contains(url.absoluteString)
         connectionsByURL[url.absoluteString, default: []].append(connection)
         return connection
     }

@@ -237,14 +237,20 @@ final class ChatLifecycleCoordinator {
 
         var noiseKeyHex: PeerID?
 
-        if let noiseKey = Data(hexString: peerID.id),
-           context.favoriteRelationship(forNoiseKey: noiseKey) != nil {
+        if let noiseKey = peerID.noiseKey {
             noiseKeyHex = peerID
-        } else if let peer = context.unifiedPeer(for: peerID) {
-            noiseKeyHex = PeerID(hexData: peer.noisePublicKey)
+            let shortAlias = peerID.toShort()
+            if shortAlias != peerID, context.unreadPrivateMessages.contains(shortAlias) {
+                context.markPrivateChatRead(shortAlias)
+            }
+            _ = noiseKey
+        } else if let peer = context.unifiedPeer(for: peerID),
+                  peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            let derivedNoiseKeyHex = PeerID(hexData: peer.noisePublicKey)
+            noiseKeyHex = derivedNoiseKeyHex
 
-            if let noiseKeyHex, context.unreadPrivateMessages.contains(noiseKeyHex) {
-                context.markPrivateChatRead(noiseKeyHex)
+            if context.unreadPrivateMessages.contains(derivedNoiseKeyHex) {
+                context.markPrivateChatRead(derivedNoiseKeyHex)
             }
         }
 
@@ -291,7 +297,13 @@ final class ChatLifecycleCoordinator {
 
         combined.append(contentsOf: context.privateMessages(for: peerID))
 
-        if let peer = context.unifiedPeer(for: peerID) {
+        if peerID.noiseKey != nil {
+            let shortPeerID = peerID.toShort()
+            if shortPeerID != peerID {
+                combined.append(contentsOf: context.privateMessages(for: shortPeerID))
+            }
+        } else if let peer = context.unifiedPeer(for: peerID),
+                  peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
             let noiseKeyHex = PeerID(hexData: peer.noisePublicKey)
             if noiseKeyHex != peerID {
                 combined.append(contentsOf: context.privateMessages(for: noiseKeyHex))

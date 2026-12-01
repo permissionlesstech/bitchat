@@ -171,7 +171,10 @@ final class NostrRelayManager: ObservableObject {
     /// accept/reject acknowledgment.
     struct ConfirmedSendState {
         let token: UUID
+        let event: NostrEvent
+        let encodedMessage: String
         var awaitingRelays: Set<String>
+        var deferredRelays: Set<String>
         let completion: (Bool) -> Void
     }
     var confirmedSends: [String: ConfirmedSendState] = [:]
@@ -680,6 +683,9 @@ final class NostrRelayManager: ObservableObject {
             return
         }
 
+        let connectedRelaySet = Set(connectedTargets.map(\.0))
+        let deferredRelays = Set(targetRelays).subtracting(connectedRelaySet)
+
         let token = UUID()
         let eventID = event.id
         if let replaced = confirmedSends.removeValue(forKey: eventID) {
@@ -687,13 +693,22 @@ final class NostrRelayManager: ObservableObject {
         }
         confirmedSends[eventID] = ConfirmedSendState(
             token: token,
-            awaitingRelays: Set(connectedTargets.map(\.0)),
+            event: event,
+            encodedMessage: encodedMessage,
+            awaitingRelays: connectedRelaySet,
+            deferredRelays: deferredRelays,
             completion: completion
         )
         dependencies.scheduleAfter(TransportConfig.nostrConfirmedSendAckTimeoutSeconds) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.timeoutConfirmedSend(eventID: eventID, token: token)
             }
+        }
+
+        if !deferredRelays.isEmpty {
+            // Bring up remaining target relays so they can receive the gift
+            // wrap once confirmed instead of stranding DMs on a single relay.
+            ensureConnections(to: Array(deferredRelays))
         }
 
         for (relayUrl, connection) in connectedTargets {
@@ -730,6 +745,7 @@ final class NostrRelayManager: ObservableObject {
               state.awaitingRelays.remove(relayURL) != nil else { return }
         if accepted {
             confirmedSends.removeValue(forKey: eventID)
+            fanOutConfirmedEventToDeferredRelays(state)
             state.completion(true)
         } else if state.awaitingRelays.isEmpty {
             confirmedSends.removeValue(forKey: eventID)
@@ -739,9 +755,59 @@ final class NostrRelayManager: ObservableObject {
         }
     }
 
+    /// Fans out a relay-confirmed event to any remaining target relays that were
+    /// still connecting when `sendEventImmediately` fired, preventing DMs from
+    /// being stranded on whichever single relay happened to connect first.
+    private func fanOutConfirmedEventToDeferredRelays(_ state: ConfirmedSendState) {
+        guard !state.deferredRelays.isEmpty else { return }
+        let allowed = Set(allowedRelayList(from: Array(state.deferredRelays)))
+        guard !allowed.isEmpty else { return }
+
+        var stillPending = Set<String>()
+        for relayUrl in allowed {
+            if let connection = connectedConnection(for: relayUrl) {
+                sendEncodedToRelay(
+                    event: state.event,
+                    encodedMessage: state.encodedMessage,
+                    connection: connection,
+                    relayUrl: relayUrl
+                )
+            } else {
+                stillPending.insert(relayUrl)
+            }
+        }
+        if !stillPending.isEmpty {
+            enqueuePendingSend(
+                state.event,
+                pendingRelays: stillPending,
+                requiresLocationAuthorization: false
+            )
+        }
+    }
+
     func timeoutConfirmedSend(eventID: String, token: UUID) {
         guard let state = confirmedSends[eventID], state.token == token else { return }
         confirmedSends.removeValue(forKey: eventID)
+        // A confirmed send that timed out with no NIP-01 OK may have hit a
+        // silently dead / half-open Tor circuit or mobile socket. Probe the
+        // silent relay(s) immediately instead of waiting for the 45s keepalive.
+        if !TestEnvironment.isRunningTests {
+            let gen = connectionGeneration
+            for relayUrl in state.awaitingRelays {
+                guard let connection = connectedConnection(for: relayUrl) else { continue }
+                let probeToken = UUID()
+                cancelKeepaliveTask(for: relayUrl)
+                keepaliveTokens[relayUrl] = probeToken
+                sendKeepalivePing(
+                    for: relayUrl,
+                    connection: connection,
+                    generation: gen,
+                    token: probeToken,
+                    intervalSeconds: Self.keepalivePingIntervalSeconds,
+                    ignoreTestGuard: false
+                )
+            }
+        }
         state.completion(false)
     }
 
@@ -922,6 +988,9 @@ final class NostrRelayManager: ObservableObject {
             if targetSet.isEmpty {
                 subscriptionRequestState.removeValue(forKey: id)
                 messageHandlers.removeValue(forKey: id)
+                // Clear coalesce timestamp so an immediate retry after
+                // `allowDefaultRelays` opens or relays recover is not dropped.
+                subscribeCoalesce.removeValue(forKey: id)
                 onEOSE?()
                 return
             }

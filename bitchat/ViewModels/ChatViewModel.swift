@@ -1206,6 +1206,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         let hasHybridNostr = groupStore.hasActiveMultiMemberGroup || !routes.isEmpty
         if networkActivationAllowed && !TestEnvironment.isRunningTests {
             NetworkActivationService.shared.setHasNostrGroups(hasHybridNostr)
+            if hasHybridNostr && NetworkActivationService.shared.activationAllowed {
+                ensureNostrMessageHandlingSubscribed()
+            }
         }
     }
 
@@ -1449,6 +1452,14 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     func setupNoiseCallbacks() {
         verificationCoordinator.setupNoiseCallbacks()
         vouchCoordinator.setupNoiseCallbacks()
+        meshService.installNoiseSessionCallbacks(
+            onPeerAuthenticated: { [weak self] peerID, _ in
+                Task { @MainActor [weak self] in
+                    self?.privateConversationCoordinator.exchangeNostrRouteIfEligible(with: peerID)
+                }
+            },
+            onHandshakeRequired: { _ in }
+        )
     }
 
     /// Whether the fingerprint currently counts as vouched (≥1 valid vouch

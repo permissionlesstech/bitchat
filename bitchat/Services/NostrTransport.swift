@@ -977,14 +977,14 @@ extension NostrTransport {
 
     @MainActor
     private func resolveRecipientNpub(for peerID: PeerID) -> String? {
-        if let noiseKey = Data(hexString: peerID.id),
+        if let noiseKey = peerID.noiseKey,
            let fav = dependencies.favoriteStatusForNoiseKey(noiseKey),
-           let npub = fav.peerNostrPublicKey {
+           let npub = FavoritesPersistenceService.normalizeNostrNpub(fav.peerNostrPublicKey) {
             return npub
         }
         if peerID.id.count == 16,
            let fav = dependencies.favoriteStatusForPeerID(peerID),
-           let npub = fav.peerNostrPublicKey {
+           let npub = FavoritesPersistenceService.normalizeNostrNpub(fav.peerNostrPublicKey) {
             return npub
         }
         let short = peerID.toShort()
