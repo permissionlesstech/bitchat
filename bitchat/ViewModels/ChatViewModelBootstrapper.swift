@@ -121,7 +121,7 @@ private extension ChatViewModelBootstrapper {
             }) {
                 return PeerID(hexData: route.peerNoisePublicKey)
             }
-            if case .resolved(let noiseKey) = viewModel.resolveKnownNoiseKey(forShortPeerID: shortPeerID) {
+            if let noiseKey = viewModel.resolveKnownNoiseKey(forShortPeerID: shortPeerID) {
                 return PeerID(hexData: noiseKey)
             }
             return nil
