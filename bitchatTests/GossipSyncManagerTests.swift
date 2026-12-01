@@ -563,7 +563,7 @@ struct GossipSyncManagerTests {
         #expect(!mediaTypes.contains(.message))
     }
 
-    @Test func handleRequestSyncHonorsTypeFilter() async throws {
+    @Test func handleRequestSyncHonorsTypeFilter() throws {
         var config = GossipSyncManager.Config()
         config.seenCapacity = 5
         config.fragmentCapacity = 5
@@ -575,6 +575,7 @@ struct GossipSyncManagerTests {
         let requestSyncManager = RequestSyncManager()
         let manager = GossipSyncManager(myPeerID: myPeerID, config: config, requestSyncManager: requestSyncManager)
         let delegate = RecordingDelegate()
+        delegate.syncTargetsAvailable = false
         manager.delegate = delegate
 
         let sender = try #require(Data(hexString: "aabbccddeeff0011"))
@@ -607,10 +608,12 @@ struct GossipSyncManagerTests {
         let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: .fragment)
         manager.handleRequestSync(from: peer, request: request)
 
-        try await TestHelpers.waitFor({ delegate.packets.count == 1 }, timeout: TestConstants.settleTimeout)
+        // Drain the sync queue before reading the recording delegate.
+        manager._performMaintenanceSynchronously()
         let sentPackets = delegate.packets
         #expect(sentPackets.count == 1)
-        #expect(sentPackets[0].type == MessageType.fragment.rawValue)
+        let sent = try #require(sentPackets.first)
+        #expect(sent.type == MessageType.fragment.rawValue)
     }
 
     // MARK: - Fragment-ID filter (targeted resync)
