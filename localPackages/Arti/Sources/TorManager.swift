@@ -24,7 +24,7 @@ private func arti_is_running() -> Int32
 private func arti_bootstrap_progress() -> Int32
 
 @_silgen_name("arti_bootstrap_summary")
-private func arti_bootstrap_summary(_ buf: UnsafeMutablePointer<CChar>, _ len: Int32) -> Int32
+private func arti_bootstrap_summary(_: UnsafeMutablePointer<CChar>, _: Int32) -> Int32
 
 struct ArtiRuntime: Sendable {
     var start: @Sendable (String, UInt16) -> Int32
