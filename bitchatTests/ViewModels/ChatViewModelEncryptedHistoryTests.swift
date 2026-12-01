@@ -190,7 +190,7 @@ struct ChatViewModelEncryptedHistoryTests {
     }
 
     @Test("Persisted history restore and clearPersistedPrivateHistory round-trip direct messages and metadata")
-    func restoreAndClearPersistedPrivateHistory() throws {
+    func restoreAndClearPersistedPrivateHistory() async throws {
         let keychain = MockKeychain()
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("cvm-restore-\(UUID().uuidString)", isDirectory: true)
@@ -210,13 +210,18 @@ struct ChatViewModelEncryptedHistoryTests {
             to: convID
         )
         vm1.conversations.markUnread(convID)
-        vm1.flushPersistedPrivateHistorySynchronously()
+        // Cold-launch `loadAsync` defers saves until it settles, so flush until sealed on disk.
+        #expect(await TestHelpers.waitUntil({
+            vm1.flushPersistedPrivateHistorySynchronously()
+            return FileManager.default.fileExists(atPath: url.path)
+        }, timeout: TestConstants.settleTimeout))
 
         let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
         defer { d2.removePersistentDomain(forName: s2) }
-        vm2.restorePersistedPrivateHistoryIfEnabled()
-
-        #expect(vm2.conversations.conversationsByID[convID]?.messages.map(\.id) == ["persist-1"])
+        #expect(await TestHelpers.waitUntil(
+            { vm2.conversations.conversationsByID[convID]?.messages.map(\.id) == ["persist-1"] },
+            timeout: TestConstants.settleTimeout
+        ))
         #expect(vm2.conversations.unreadConversations.contains(convID))
         #expect(vm2.geoDMGeohashByPeerID[peer] == "u4pru")
         #expect(vm2.nostrKeyMapping[peer] == sender.publicKeyHex)
