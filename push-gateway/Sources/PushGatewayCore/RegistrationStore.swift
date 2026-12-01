@@ -77,11 +77,15 @@ public final class RegistrationStore: @unchecked Sendable {
     /// `RelayWatcher.maxGiftWrapLookbackSeconds` of 54 hours) so restarts and
     /// multi-region failovers never re-push already delivered DMs.
     public static let defaultSeenEventTTL: TimeInterval = 3 * 24 * 60 * 60
+    public static let defaultMaxPubkeys = 50_000
+    public static let defaultMaxTombstones = 50_000
 
     private let lock = NSLock()
     private let persistenceURL: URL?
     public let registrationTTL: TimeInterval
     public let seenEventTTL: TimeInterval
+    public let maxPubkeys: Int
+    public let maxTombstones: Int
     private let clock: @Sendable () -> Date
     private var devicesByPubkey: [String: [DeviceRegistration]] = [:]
     private var tombstones: [String: Date] = [:]
@@ -93,13 +97,26 @@ public final class RegistrationStore: @unchecked Sendable {
         persistenceURL: URL? = nil,
         registrationTTL: TimeInterval = defaultRegistrationTTL,
         seenEventTTL: TimeInterval = defaultSeenEventTTL,
+        maxPubkeys: Int = defaultMaxPubkeys,
+        maxTombstones: Int = defaultMaxTombstones,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.persistenceURL = persistenceURL
         self.registrationTTL = max(60, registrationTTL)
         self.seenEventTTL = max(60, seenEventTTL)
+        self.maxPubkeys = max(1, maxPubkeys)
+        self.maxTombstones = max(1, maxTombstones)
         self.clock = now
         load()
+    }
+
+    public func canAcceptRegistration(forPubkeyHex pubkeyHex: String, now: Date? = nil) -> Bool {
+        let key = pubkeyHex.lowercased()
+        let current = now ?? clock()
+        return lock.withLock {
+            _ = pruneLocked(at: current, persistIfChanged: false)
+            return devicesByPubkey[key] != nil || devicesByPubkey.count < maxPubkeys
+        }
     }
 
     @discardableResult
@@ -148,6 +165,7 @@ public final class RegistrationStore: @unchecked Sendable {
             } else {
                 tombstones[pairKey] = current
             }
+            _ = trimTombstonesLocked()
 
             guard var list = devicesByPubkey[key] else {
                 persistLocked()
@@ -381,7 +399,23 @@ public final class RegistrationStore: @unchecked Sendable {
         return true
     }
 
+    @discardableResult
+    private func trimTombstonesLocked() -> Bool {
+        guard tombstones.count > maxTombstones else { return false }
+        let overflow = tombstones.count - maxTombstones
+        let oldest = tombstones
+            .sorted { $0.value < $1.value }
+            .prefix(overflow)
+        for (pairKey, _) in oldest {
+            tombstones.removeValue(forKey: pairKey)
+        }
+        return true
+    }
+
     private func upsertDeviceLocked(pubkeyHex: String, device: DeviceRegistration) {
+        if devicesByPubkey[pubkeyHex] == nil && devicesByPubkey.count >= maxPubkeys {
+            return
+        }
         var list = devicesByPubkey[pubkeyHex] ?? []
         list.removeAll { $0.token.caseInsensitiveCompare(device.token) == .orderedSame }
         list.append(device)
@@ -430,6 +464,7 @@ public final class RegistrationStore: @unchecked Sendable {
             }) ?? false
             if !newerDeviceExists {
                 tombstones[pairKey] = deletedAt
+                _ = trimTombstonesLocked()
                 mutated = true
             }
         }
@@ -492,6 +527,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 tombstones = decodedSnapshot.tombstones
                 seenEventTimestamps = decodedSnapshot.seenEventIDs
                 _ = trimSeenEventsLocked()
+                _ = trimTombstonesLocked()
                 _ = pruneLocked(at: current, persistIfChanged: true)
             }
         } else if let legacy = try? JSONDecoder().decode([String: [DeviceRegistration]].self, from: data) {

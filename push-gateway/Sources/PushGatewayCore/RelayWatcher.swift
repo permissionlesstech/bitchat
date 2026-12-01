@@ -482,6 +482,9 @@ public final class RelayWatcher: @unchecked Sendable {
               arr.count >= 3,
               let event = arr[2] as? [String: Any],
               let eventID = event["id"] as? String,
+              let ephemeralPubkey = event["pubkey"] as? String,
+              let sig = event["sig"] as? String,
+              let ciphertext = event["content"] as? String,
               (event["kind"] as? Int) == 1059,
               let tags = event["tags"] as? [[String]] else {
             return
@@ -503,26 +506,36 @@ public final class RelayWatcher: @unchecked Sendable {
 
         // Enforce NIP-59 `created_at` freshness: outer timestamps are randomized up to
         // 48h in the past, so anything older than 54h cannot be a newly sent DM.
-        let createdAtSeconds: TimeInterval
+        let createdAtInt: Int
         if let intVal = event["created_at"] as? Int {
-            createdAtSeconds = TimeInterval(intVal)
-        } else if let doubleVal = event["created_at"] as? Double {
-            createdAtSeconds = doubleVal
+            createdAtInt = intVal
+        } else if let doubleVal = event["created_at"] as? Double,
+                  doubleVal.isFinite,
+                  doubleVal.rounded(.towardZero) == doubleVal,
+                  doubleVal >= Double(Int.min),
+                  doubleVal <= Double(Int.max) {
+            createdAtInt = Int(doubleVal)
         } else {
             return
         }
-        let age = currentNow.timeIntervalSince1970 - createdAtSeconds
+        let age = currentNow.timeIntervalSince1970 - TimeInterval(createdAtInt)
         guard age >= -Self.maxGiftWrapFutureSkewSeconds,
               age <= Self.maxGiftWrapLookbackSeconds else {
             return
         }
 
+        // NIP-59 gift wraps target a single recipient `#p` tag; rejecting multi-recipient
+        // events prevents a single forged/spam event from fanning out across all users.
         let allRecipients = Set(
             tags.compactMap { tag -> String? in
-                guard tag.count >= 2, tag[0] == "p", tag[1].count == 64 else { return nil }
+                guard tag.count >= 2, tag[0] == "p",
+                      NIP98Verifier.isStrictLowercaseHex(tag[1].lowercased(), expectedLength: 64) else {
+                    return nil
+                }
                 return tag[1].lowercased()
             }
         )
+        guard allRecipients.count == 1 else { return }
         let recipientPubkeys: [String]
         if let filter = ownedPubkeysFilter {
             recipientPubkeys = filter(Array(allRecipients))
@@ -531,10 +544,23 @@ public final class RelayWatcher: @unchecked Sendable {
         }
         guard !recipientPubkeys.isEmpty else { return }
 
-        guard store.markEventSeenIfNew(eventID, now: currentNow) else { return }
+        // Verify canonical NIP-01 event ID and BIP-340 Schnorr signature BEFORE accepting
+        // or recording in the persisted seenEventIDs cache (stops rogue relays from
+        // forging APNs spam or evicting the 8,192-entry dedup table).
+        guard NIP98Verifier.verifyNostrEventSignature(
+            id: eventID,
+            pubkey: ephemeralPubkey,
+            createdAt: createdAtInt,
+            kind: 1059,
+            tags: tags,
+            content: ciphertext,
+            sig: sig,
+            requireStrictLowercaseHex: true
+        ) else {
+            return
+        }
 
-        let ephemeralPubkey = event["pubkey"] as? String
-        let ciphertext = event["content"] as? String
+        guard store.markEventSeenIfNew(eventID, now: currentNow) else { return }
 
         var prunedOnRead = false
         for pubkey in recipientPubkeys {
