@@ -352,6 +352,48 @@ struct BLEFragmentAssemblyBufferTests {
     }
 
     @Test
+    func backwardClockStepRestartsTheStallTimer() throws {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let fragmentID = Data(repeating: 0x44, count: 8)
+        let header = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 0,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x01])
+        )))
+        let future = Date(timeIntervalSince1970: 10_000)
+        _ = buffer.append(header, maxInFlightAssemblies: 8, now: future)
+
+        let stepped = Date(timeIntervalSince1970: 9_000)
+        let immediate = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: stepped)
+        #expect(immediate.isEmpty)
+        let afterRestart = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: stepped.addingTimeInterval(5))
+        #expect(afterRestart == [fragmentID])
+    }
+
+    @Test
+    func backwardClockStepDoesNotHonorAFutureResyncStamp() throws {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let fragmentID = Data(repeating: 0x45, count: 8)
+        let header = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 0,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x01])
+        )))
+        let started = Date(timeIntervalSince1970: 8_000)
+        _ = buffer.append(header, maxInFlightAssemblies: 8, now: started)
+        let requested = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 30, now: Date(timeIntervalSince1970: 10_000))
+        #expect(requested == [fragmentID])
+
+        let stepped = Date(timeIntervalSince1970: 9_000)
+        let again = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 30, now: stepped)
+        #expect(again == [fragmentID])
+    }
+
+    @Test
     func directedAssembliesAreNeverReportedAsStalled() throws {
         var buffer = BLEFragmentAssemblyBuffer()
         let fragment = makeFragmentPacket(

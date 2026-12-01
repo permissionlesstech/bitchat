@@ -229,14 +229,29 @@ struct BLEFragmentAssemblyBuffer {
         now: Date = Date()
     ) -> [Data] {
         var candidates: [(key: BLEFragmentKey, lastFragmentAt: Date)] = []
+        var rebased: [BLEFragmentKey] = []
         for (key, assembly) in assembliesByKey {
             guard assembly.isBroadcast,
                   assembly.originalType != MessageType.requestSync.rawValue,
-                  assembly.receivedCount < assembly.total,
-                  now.timeIntervalSince(assembly.lastFragmentAt) >= stalledAfter else { continue }
-            if let lastRequest = assembly.lastResyncRequestAt,
-               now.timeIntervalSince(lastRequest) < retryAfter { continue }
+                  assembly.receivedCount < assembly.total else { continue }
+            // A backward step leaves lastFragmentAt in the future, so the
+            // stall age stays negative and the stream is never requested.
+            // Restart the timer at the new clock instead of waiting it out.
+            if now < assembly.lastFragmentAt {
+                rebased.append(key)
+                continue
+            }
+            guard now.timeIntervalSince(assembly.lastFragmentAt) >= stalledAfter else { continue }
+            if let lastRequest = assembly.lastResyncRequestAt {
+                let sinceRequest = now.timeIntervalSince(lastRequest)
+                // A future request stamp is not a retry window. Suppressing
+                // on it would hide the stream until wall time passed that stamp.
+                if sinceRequest >= 0 && sinceRequest < retryAfter { continue }
+            }
             candidates.append((key: key, lastFragmentAt: assembly.lastFragmentAt))
+        }
+        for key in rebased {
+            assembliesByKey[key]?.lastFragmentAt = now
         }
 
         // Mark only the streams that will actually go on the wire, so the
