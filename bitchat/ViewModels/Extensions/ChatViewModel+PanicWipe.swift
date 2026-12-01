@@ -93,6 +93,7 @@ extension ChatViewModel {
         // Clear UserDefaults identity data
         userDefaults.removeObject(forKey: "bitchat.noiseIdentityKey")
         userDefaults.removeObject(forKey: "bitchat.messageRetentionKey")
+        PostExpiry.clearPersisted(in: userDefaults)
 
         // Wipe persisted location state (selected channel, teleport set,
         // bookmarks). For an activist-safety wipe, where the user has been is
