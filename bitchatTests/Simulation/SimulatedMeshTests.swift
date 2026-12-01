@@ -48,7 +48,10 @@ struct SimulatedMeshTests {
 
     @Test
     func publicMessageRelaysAcrossLineTopologyWithinTTLBudget() async {
-        let mesh = SimulatedMesh()
+        // Wall-clock discovery re-announces after the baseline and the frame
+        // count flakes. Announce accounting uses the virtual clock; a traced
+        // run of this topology delivered 4 frames for the message.
+        let mesh = SimulatedMesh(announceAccounting: true)
         let a = mesh.addNode(nickname: "alice")
         _ = mesh.addNode(nickname: "bob")
         let c = mesh.addNode(nickname: "carol")
@@ -86,7 +89,7 @@ struct SimulatedMeshTests {
         #expect(arrived)
         // Storm bound: a single public message across one relay hop must
         // not multiply into more than a handful of frames.
-        #expect(mesh.deliveredFrameCount - baseline <= 12)
+        #expect(mesh.deliveredFrameCount - baseline <= 6)
     }
 
     @Test
