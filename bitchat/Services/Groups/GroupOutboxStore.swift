@@ -153,30 +153,13 @@ final class GroupOutboxStore {
 
     @discardableResult
     func enqueue(_ entry: Entry) -> [Entry] {
-        guard !entry.pendingMemberFingerprints.isEmpty else { return [] }
         if loadUnavailable {
             loadFromDisk()
         }
-        entries.removeAll { $0.groupID == entry.groupID && $0.messageID == entry.messageID }
-        entries.append(entry)
-
-        var evicted: [Entry] = []
-        // Enforce per-group FIFO cap.
-        let groupIndices = entries.indices.filter { entries[$0].groupID == entry.groupID }
-        if groupIndices.count > Self.maxMessagesPerGroup {
-            let overflowCount = groupIndices.count - Self.maxMessagesPerGroup
-            let indicesToDrop = Set(groupIndices.prefix(overflowCount))
-            for idx in indicesToDrop.sorted() {
-                evicted.append(entries[idx])
-            }
-            entries = entries.enumerated().compactMap { indicesToDrop.contains($0.offset) ? nil : $0.element }
-        }
-        // Enforce global FIFO cap.
-        if entries.count > Self.maxTotalMessages {
-            let overflow = entries.count - Self.maxTotalMessages
-            evicted.append(contentsOf: entries.prefix(overflow))
-            entries.removeFirst(overflow)
-        }
+        guard !entry.pendingMemberFingerprints.isEmpty else { return [] }
+        var book = makeBook()
+        let evicted = book.enqueue(entry)
+        entries = book.entries
         persist()
         return evicted
     }
@@ -190,26 +173,12 @@ final class GroupOutboxStore {
         groupID: Data,
         memberFingerprint: String
     ) -> (remainingEntry: Entry?, shouldMarkSent: Bool) {
-        guard let idx = entries.firstIndex(where: { $0.groupID == groupID && $0.messageID == messageID }) else {
-            return (nil, false)
-        }
-        var entry = entries[idx]
-        guard entry.pendingMemberFingerprints.remove(memberFingerprint) != nil else {
-            return (entry, false)
-        }
-        entry.attemptsByMember.removeValue(forKey: memberFingerprint)
-        let wasFirstNostrConfirm = !entry.hadAnyNostrConfirmation
-        entry.hadAnyNostrConfirmation = true
-        let remaining: Entry?
-        if entry.pendingMemberFingerprints.isEmpty {
-            entries.remove(at: idx)
-            remaining = nil
-        } else {
-            entries[idx] = entry
-            remaining = entry
-        }
-        persist()
-        return (remaining, wasFirstNostrConfirm)
+        var book = makeBook()
+        let result = book.markDelivered(messageID: messageID, groupID: groupID, memberFingerprint: memberFingerprint)
+        let changed = book.entries != entries
+        entries = book.entries
+        if changed { persist() }
+        return result
     }
 
     /// Increments the confirmed-relay failure count for `memberFingerprint`.
@@ -223,65 +192,40 @@ final class GroupOutboxStore {
         groupID: Data,
         memberFingerprint: String
     ) -> Entry? {
-        guard let idx = entries.firstIndex(where: { $0.groupID == groupID && $0.messageID == messageID }),
-              entries[idx].pendingMemberFingerprints.contains(memberFingerprint) else {
-            return nil
-        }
-        let nextAttempts = (entries[idx].attemptsByMember[memberFingerprint] ?? 0) + 1
-        if nextAttempts >= Self.maxSendAttempts {
-            entries[idx].pendingMemberFingerprints.remove(memberFingerprint)
-            entries[idx].attemptsByMember.removeValue(forKey: memberFingerprint)
-            if entries[idx].pendingMemberFingerprints.isEmpty {
-                let dropped = entries.remove(at: idx)
-                persist()
-                return dropped
-            }
-        } else {
-            entries[idx].attemptsByMember[memberFingerprint] = nextAttempts
-        }
-        persist()
-        return nil
+        var book = makeBook()
+        let dropped = book.recordRelayAttemptFailure(
+            messageID: messageID,
+            groupID: groupID,
+            memberFingerprint: memberFingerprint
+        )
+        let changed = book.entries != entries
+        entries = book.entries
+        if changed { persist() }
+        return dropped
     }
 
     /// Prunes entries for removed groups, removed members, or expired TTLs.
     /// Returns dropped entries that had neither mesh delivery nor any Nostr confirmation.
     @discardableResult
     func prune(now: Date, validMembersByGroupID: [Data: Set<String>]) -> [Entry] {
-        var failedEntries: [Entry] = []
-        var changed = false
-        var kept: [Entry] = []
-        kept.reserveCapacity(entries.count)
+        var book = makeBook()
+        let failed = book.prune(now: now, validMembersByGroupID: validMembersByGroupID)
+        let changed = book.entries != entries
+        entries = book.entries
+        if changed { persist() }
+        return failed
+    }
 
-        for var entry in entries {
-            guard let validMembers = validMembersByGroupID[entry.groupID] else {
-                changed = true
-                continue
-            }
-            if now.timeIntervalSince(entry.createdAt) > Self.messageTTLSeconds {
-                changed = true
-                if !entry.hadMeshDeliveryAtSend && !entry.hadAnyNostrConfirmation {
-                    failedEntries.append(entry)
-                }
-                continue
-            }
-            let filteredMembers = entry.pendingMemberFingerprints.intersection(validMembers)
-            if filteredMembers.count != entry.pendingMemberFingerprints.count {
-                changed = true
-                entry.pendingMemberFingerprints = filteredMembers
-                entry.attemptsByMember = entry.attemptsByMember.filter { filteredMembers.contains($0.key) }
-            }
-            if entry.pendingMemberFingerprints.isEmpty {
-                changed = true
-                continue
-            }
-            kept.append(entry)
-        }
-
-        if changed {
-            entries = kept
-            persist()
-        }
-        return failedEntries
+    private func makeBook() -> GroupOutboxBook {
+        GroupOutboxBook(
+            entries: entries,
+            limits: GroupOutboxBook.Limits(
+                maxMessagesPerGroup: Self.maxMessagesPerGroup,
+                maxTotalMessages: Self.maxTotalMessages,
+                messageTTLSeconds: Self.messageTTLSeconds,
+                maxSendAttempts: Self.maxSendAttempts
+            )
+        )
     }
 
     func removeGroup(withID groupID: Data) {
