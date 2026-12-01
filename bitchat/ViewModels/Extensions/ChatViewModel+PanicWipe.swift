@@ -143,11 +143,11 @@ extension ChatViewModel {
         messageRouter.wipeOutbox()
         GossipMessageArchive.wipeDefault()
 
-        // Ambient-liveliness bookkeeping: sampled nearby-chat previews, the
-        // daily sightings tally, and legacy persisted activity keys
+        // Ambient-liveliness bookkeeping: sampled nearby-chat previews and
+        // legacy persisted activity keys
         GeohashChatActivityTracker.shared.clear()
-        MeshSightingsTracker.shared.clear()
         UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
+        ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
         MeshEchoSettings.reset()
         NotificationPrivacySettings.reset()
         // The spam filter keeps recent message text and sender keys for its repeat checks

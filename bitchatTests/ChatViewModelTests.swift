@@ -47,6 +47,33 @@ private func makeTestableViewModel(
 struct ChatViewModelInitializationTests {
 
     @Test @MainActor
+    func initialization_deletesRetiredMeshSightingsData() throws {
+        let suiteName = "chat.bitchat.tests.retiredSightings.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let retiredKeys = [
+            "meshSightings.dayKey",
+            "meshSightings.salt",
+            "meshSightings.hashes",
+            "meshSightings.lastSeenAt"
+        ]
+        retiredKeys.forEach { defaults.set(Data([1, 2, 3]), forKey: $0) }
+        let keychain = MockKeychain()
+
+        _ = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            userDefaults: defaults
+        )
+
+        for key in retiredKeys {
+            #expect(defaults.object(forKey: key) == nil)
+        }
+    }
+
+    @Test @MainActor
     func initialization_setsDelegate() async {
         let (viewModel, transport) = makeTestableViewModel()
 
@@ -2671,6 +2698,31 @@ struct ChatViewModelPanicTests {
         #expect(locationManager.bookmarks.isEmpty)
         #expect(storage.object(forKey: "locationChannel.teleportedSet") == nil)
         #expect(storage.object(forKey: "locationChannel.bookmarks") == nil)
+    }
+
+    @Test @MainActor
+    func panicClearAllData_clearsLegacyMeshSightingsKeys() {
+        let legacyKeys = [
+            "meshSightings.dayKey",
+            "meshSightings.salt",
+            "meshSightings.hashes",
+            "meshSightings.lastSeenAt"
+        ]
+        defer {
+            legacyKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        }
+        // Startup deletes these keys too, so write them after the view model exists.
+        let (viewModel, _) = makeTestableViewModel()
+        UserDefaults.standard.set("2026-11-28", forKey: "meshSightings.dayKey")
+        UserDefaults.standard.set(Data([1, 2, 3]), forKey: "meshSightings.salt")
+        UserDefaults.standard.set(["abc"], forKey: "meshSightings.hashes")
+        UserDefaults.standard.set(1_700_000_000.0, forKey: "meshSightings.lastSeenAt")
+
+        viewModel.panicClearAllData()
+
+        for key in legacyKeys {
+            #expect(UserDefaults.standard.object(forKey: key) == nil)
+        }
     }
 }
 

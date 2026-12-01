@@ -80,6 +80,19 @@ final class ChatViewModelBootstrapper {
         return Set(receipts)
     }
 
+    /// Earlier builds saved a salt and salted peer hashes under these keys.
+    /// Nothing reads them now, so launch and panic wipe delete them.
+    static func deleteRetiredMeshSightingsData(from userDefaults: UserDefaults) {
+        for key in [
+            "meshSightings.dayKey",
+            "meshSightings.salt",
+            "meshSightings.hashes",
+            "meshSightings.lastSeenAt"
+        ] {
+            userDefaults.removeObject(forKey: key)
+        }
+    }
+
     func configure() {
         wireServiceGraph()
         bindFeatureObjectChanges()
@@ -257,6 +270,7 @@ private extension ChatViewModelBootstrapper {
     }
 
     func loadPersistedViewState() {
+        Self.deleteRetiredMeshSightingsData(from: viewModel.userDefaults)
         viewModel.loadNickname()
         viewModel.loadVerifiedFingerprints()
     }

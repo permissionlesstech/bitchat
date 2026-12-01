@@ -173,7 +173,7 @@ final class AppRuntime {
     ) {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
-            MeshSightingsTracker.removeLegacyKeys()
+            ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
         }
         let dependencies = dependencies ?? .live()
         self.idBridge = idBridge
