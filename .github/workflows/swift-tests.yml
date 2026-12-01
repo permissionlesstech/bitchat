@@ -294,8 +294,8 @@ jobs:
   # slow xcodebuild -showdestinations fallback), disable unused iOS coverage, and
   # let xcodebuild compile with all runner cores before booting the simulator
   # (pre-booting during compilation starved the 3-vCPU runner and doubled build
-  # time). Pull requests run the 18 iOS-conditional / iOS-framework suites for
-  # fast feedback; pushes to main run the full simulator suite (minus
+  # time). Pull requests run only the iOS suites listed below for fast
+  # feedback; pushes to main run the full simulator suite (minus
   # PerformanceBaselineTests, which is already gated in Run Swift Tests).
   ios-tests:
     name: Run iOS simulator tests
@@ -364,15 +364,17 @@ jobs:
               -skip-testing:bitchatTests_iOS/PerformanceBaselineTests
             )
           else
-            # iOS-conditional (#if os(iOS) / UIKit) and iOS framework
-            # (AVFoundation, CoreLocation, UserNotifications, CoreBluetooth,
-            # Share Extension) suites. Cross-platform tests already ran in
-            # parallel in Run Swift Tests; pushes to main run the full suite.
+            # Every suite with a test under #if os(iOS) or canImport(UIKit)
+            # (scripts/tests/test_ios_pr_suite_list.py checks this), plus
+            # iOS framework suites (AVFoundation, CoreLocation,
+            # UserNotifications, CoreBluetooth, Share Extension).
+            # Cross-platform tests already ran in parallel in Run Swift Tests;
+            # pushes to main run the full suite.
             for suite in \
               AppArchitectureTests \
-              ChatViewModelExtensionsTests \
               ComposerActionFrameTests \
               ViewSmokeTests \
+              PrivacyScreenTests \
               ImageUtilsTests \
               ChatMediaPreparationTests \
               ChatMediaTransferCoordinatorContextTests \
@@ -388,7 +390,6 @@ jobs:
               LocationStateManagerTests \
               NotificationServiceTests \
               NotificationServiceProcessorTests \
-              Phase1FeaturesTests \
               SharedContentHandoffTests \
               BLEServiceCoreTests; do
               test_filters+=("-only-testing:bitchatTests_iOS/$suite")
