@@ -38,6 +38,8 @@ struct ChatViewModelEncryptedHistoryTests {
             idBridge: idBridge,
             identityManager: identityManager,
             transport: transport,
+            locationManager: LocationChannelManager(storage: defaults),
+            userDefaults: defaults,
             readReceiptsDefaults: defaults,
             encryptedHistoryStore: historyStore
         )

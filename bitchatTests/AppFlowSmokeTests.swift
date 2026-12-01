@@ -60,7 +60,9 @@ struct AppFlowSmokeTests {
         let runtime = AppRuntime(
             keychain: MockKeychain(),
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
-            dependencies: deps
+            dependencies: deps,
+            transport: MockTransport(),
+            userDefaults: storage
         )
         runtime.start()
         return (runtime, locationManager, suiteName)
@@ -152,6 +154,7 @@ struct AppFlowSmokeTests {
     func privacyModeEverydayToStealthAndBack() throws {
         let suiteName = "privacy-mode-flow-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let notificationCenter = NotificationCenter()
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         // Default posture: Everyday Mode.
@@ -162,7 +165,7 @@ struct AppFlowSmokeTests {
         #expect(PrivacyModeSettings.isTripleTapPanicEnabled(in: defaults) == false)
 
         // Switch to Stealth Mode: enforces ephemeral history, no read receipts, app-switcher cover, and triple-tap panic.
-        PrivacyModeSettings.setMode(.stealth, in: defaults)
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: notificationCenter)
         #expect(PrivacyModeSettings.currentMode(in: defaults) == .stealth)
         #expect(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) == false)
         #expect(PrivacyModeSettings.shouldSendReadReceipts(in: defaults) == false)
@@ -170,7 +173,7 @@ struct AppFlowSmokeTests {
         #expect(PrivacyModeSettings.isTripleTapPanicEnabled(in: defaults) == true)
 
         // Return to Everyday Mode.
-        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: notificationCenter)
         #expect(PrivacyModeSettings.currentMode(in: defaults) == .everyday)
         #expect(PrivacyModeSettings.isTripleTapPanicEnabled(in: defaults) == false)
     }
