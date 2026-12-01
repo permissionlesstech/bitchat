@@ -117,9 +117,11 @@ enum ContactAvailability: Equatable {
 }
 
 struct ContactProfileSummary: Equatable {
-    let peerID: PeerID
     let conversationPeerID: PeerID?
     let displayName: String
+    /// Public/announced handle suitable for `@mention`, `/hug`, and `/slap`
+    /// (never the user's private local alias).
+    let mentionName: String
     let availability: ContactAvailability
     let isGeoPeer: Bool
     let isBridgedPeer: Bool
@@ -332,9 +334,9 @@ final class PrivateConversationModel {
         if peerID.isBridge {
             let bridgedName = nonEmptyFallback ?? peerID.bare
             return ContactProfileSummary(
-                peerID: peerID,
                 conversationPeerID: nil,
                 displayName: bridgedName,
+                mentionName: bridgedName,
                 availability: .bridged,
                 isGeoPeer: false,
                 isBridgedPeer: true,
@@ -369,9 +371,9 @@ final class PrivateConversationModel {
             let availability: ContactAvailability = chatViewModel.isNostrDMRelayConnected() ? .nostrAvailable : .nostrQueued
             let hasDirect = convPeerID.map { !(conversations.conversationsByID[.directPeer($0)]?.messages.isEmpty ?? true) } ?? false
             return ContactProfileSummary(
-                peerID: peerID,
                 conversationPeerID: convPeerID,
                 displayName: displayName,
+                mentionName: displayName,
                 availability: availability,
                 isGeoPeer: true,
                 isBridgedPeer: false,
@@ -399,6 +401,10 @@ final class PrivateConversationModel {
         let unknownFallback = String(localized: "common.unknown", comment: "Fallback label for unknown peer")
         let resolvedName = resolveDisplayName(for: convPeerID, headerPeerID: headerPeerID, peer: peer)
         let displayName = (resolvedName == unknownFallback ? nil : resolvedName) ?? nonEmptyFallback ?? resolvedName
+        let mentionName = resolveAnnouncedNickname(
+            headerPeerID: headerPeerID,
+            fallbackDisplayName: nonEmptyFallback
+        ) ?? displayName
         let availability: ContactAvailability = {
             switch resolveAvailability(for: headerPeerID, peer: peer) {
             case .bluetoothConnected: return .bluetoothConnected
@@ -413,9 +419,9 @@ final class PrivateConversationModel {
         let hasDirect = !(conversations.conversationsByID[.directPeer(convPeerID)]?.messages.isEmpty ?? true)
 
         return ContactProfileSummary(
-            peerID: peerID,
             conversationPeerID: convPeerID,
             displayName: displayName,
+            mentionName: mentionName,
             availability: availability,
             isGeoPeer: false,
             isBridgedPeer: false,
@@ -424,6 +430,44 @@ final class PrivateConversationModel {
             canBlock: hasFingerprint,
             hasDirectConversation: hasDirect
         )
+    }
+
+    private func resolveAnnouncedNickname(
+        headerPeerID: PeerID,
+        fallbackDisplayName: String?
+    ) -> String? {
+        if let announced = chatViewModel.meshService.peerNickname(peerID: headerPeerID), !announced.isEmpty {
+            return announced
+        }
+        if let fallbackDisplayName, !fallbackDisplayName.isEmpty {
+            return fallbackDisplayName
+        }
+        let favoriteStatus = headerPeerID.noiseKey.flatMap {
+            FavoritesPersistenceService.shared.getFavoriteStatus(for: $0)
+        } ?? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: headerPeerID)
+        if let favorite = favoriteStatus, !favorite.peerNickname.isEmpty {
+            return favorite.peerNickname
+        }
+        if let fingerprint = chatViewModel.getFingerprint(for: headerPeerID),
+           let social = chatViewModel.identityManager.getSocialIdentity(for: fingerprint),
+           !social.claimedNickname.isEmpty {
+            return social.claimedNickname
+        }
+        if headerPeerID.id.count == 16 {
+            let candidates = chatViewModel.identityManager.getCryptoIdentitiesByPeerIDPrefix(headerPeerID)
+            if let identity = candidates.first,
+               let social = chatViewModel.identityManager.getSocialIdentity(for: identity.fingerprint),
+               !social.claimedNickname.isEmpty {
+                return social.claimedNickname
+            }
+        } else if let noiseKey = headerPeerID.noiseKey {
+            let fingerprint = noiseKey.sha256Fingerprint()
+            if let social = chatViewModel.identityManager.getSocialIdentity(for: fingerprint),
+               !social.claimedNickname.isEmpty {
+                return social.claimedNickname
+            }
+        }
+        return nil
     }
 
     func sharedGroups(for peerID: PeerID) -> [BitchatGroup] {
@@ -668,6 +712,11 @@ final class PrivateConversationModel {
             return "#\(channel.geohash)/@\(chatViewModel.geohashDisplayName(for: conversationPeerID))"
         }
         // Local alias wins over a live peer row's announced nickname.
+        if let fingerprint = chatViewModel.getFingerprint(for: headerPeerID),
+           let social = chatViewModel.identityManager.getSocialIdentity(for: fingerprint),
+           let pet = social.localPetname, !pet.isEmpty {
+            return pet
+        }
         if headerPeerID.id.count == 16 {
             let candidates = chatViewModel.identityManager.getCryptoIdentitiesByPeerIDPrefix(headerPeerID)
             if let identity = candidates.first,

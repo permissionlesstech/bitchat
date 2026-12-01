@@ -318,6 +318,14 @@ struct ViewSmokeTests {
         #expect(!bridgedSummary.canDirectMessage)
         #expect(!bridgedSummary.canBlock)
         #expect(bridgedSummary.displayName == "BridgeAlice")
+
+        featureModels.verificationModel.setLocalPetname("PrivateAlias", for: verifiedPeer)
+        let aliasedSummary = featureModels.privateConversationModel.contactProfileSummary(
+            for: verifiedPeer,
+            fallbackDisplayName: "Alice"
+        )
+        #expect(aliasedSummary.displayName == "PrivateAlias")
+        #expect(aliasedSummary.mentionName == "Alice")
     }
 
     @Test

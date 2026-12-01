@@ -110,7 +110,7 @@ struct ContactDetailSheet: View {
                     )
 
                     if showsQuickActions {
-                        quickActionsBar(displayName: displayName, summary: summary)
+                        quickActionsBar(summary: summary)
                     }
 
                     if showsControlsCard, let convPeerID = resolvedConvPeerID {
@@ -229,10 +229,10 @@ struct ContactDetailSheet: View {
     }
 
     private func quickActionsBar(
-        displayName: String,
         summary: ContactProfileSummary
     ) -> some View {
-        HStack(spacing: 8) {
+        let mentionTarget = summary.mentionName
+        return HStack(spacing: 8) {
             if let onDirectMessage = actions.onDirectMessage, summary.canDirectMessage {
                 quickActionTile(
                     title: String(localized: "content.actions.direct_message", defaultValue: "Direct Message", comment: "Quick action to open a direct message"),
@@ -253,7 +253,7 @@ struct ContactDetailSheet: View {
                     tint: palette.primary
                 ) {
                     commitAlias()
-                    onMention(displayName)
+                    onMention(mentionTarget)
                     dismiss()
                 }
             }
@@ -265,7 +265,7 @@ struct ContactDetailSheet: View {
                     tint: .pink
                 ) {
                     commitAlias()
-                    onHug(displayName)
+                    onHug(mentionTarget)
                     dismiss()
                 }
             }
@@ -277,7 +277,7 @@ struct ContactDetailSheet: View {
                     tint: .orange
                 ) {
                     commitAlias()
-                    onSlap(displayName)
+                    onSlap(mentionTarget)
                     dismiss()
                 }
             }
