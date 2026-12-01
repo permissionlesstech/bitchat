@@ -22,6 +22,30 @@ final class SecureIdentityStateManagerRetentionTests: XCTestCase {
     private var now: Date { today.addingTimeInterval(Self.day / 2) }
     private let policy = SecureIdentityStateManager.RetentionPolicy(strangerHighWater: 10, strangerLowWater: 6)
 
+    func test_renamingClaimedNicknameMovesTheIndex() throws {
+        let fixture = try IdentityCacheFixture(count: 0)
+        let manager = SecureIdentityStateManager(fixture.keychain, retentionPolicy: policy)
+        let fingerprint = "ab"
+        func social(_ name: String) -> SocialIdentity {
+            SocialIdentity(
+                fingerprint: fingerprint,
+                localPetname: nil,
+                claimedNickname: name,
+                trustLevel: .unknown,
+                isFavorite: false,
+                isBlocked: false,
+                notes: nil
+            )
+        }
+
+        manager.updateSocialIdentity(social("alice"))
+        XCTAssertEqual(manager.debugNicknameIndex["alice"], [fingerprint])
+
+        manager.updateSocialIdentity(social("bob"))
+        XCTAssertNil(manager.debugNicknameIndex["alice"])
+        XCTAssertEqual(manager.debugNicknameIndex["bob"], [fingerprint])
+    }
+
     func test_retention_evictsStrangersUnseenForThirtyDaysPlusTheRefreshInterval() throws {
         let ages: [Double] = [38, 37, 36, 1]
         let fixture = try IdentityCacheFixture(count: ages.count) { cache, strangers in

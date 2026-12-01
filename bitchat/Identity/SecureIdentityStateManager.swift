@@ -1000,17 +1000,16 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             // Update nickname index
             if let previousClaimedNickname,
                previousClaimedNickname != identity.claimedNickname {
-                self.cache.nicknameIndex[previousClaimedNickname]?.remove(identity.fingerprint)
-                if self.cache.nicknameIndex[previousClaimedNickname]?.isEmpty == true {
-                    self.cache.nicknameIndex.removeValue(forKey: previousClaimedNickname)
-                }
+                // Dictionary subscript returns a copy of the set. Mutating
+                // that copy does not update the index.
+                var previousMembers = self.cache.nicknameIndex[previousClaimedNickname] ?? []
+                previousMembers.remove(identity.fingerprint)
+                self.cache.nicknameIndex[previousClaimedNickname] = previousMembers.isEmpty ? nil : previousMembers
             }
-            
-            // Add new nickname to index
-            if self.cache.nicknameIndex[identity.claimedNickname] == nil {
-                self.cache.nicknameIndex[identity.claimedNickname] = Set<String>()
-            }
-            self.cache.nicknameIndex[identity.claimedNickname]?.insert(identity.fingerprint)
+
+            var members = self.cache.nicknameIndex[identity.claimedNickname] ?? []
+            members.insert(identity.fingerprint)
+            self.cache.nicknameIndex[identity.claimedNickname] = members
             
             // Save to keychain
             self.saveIdentityCache()
