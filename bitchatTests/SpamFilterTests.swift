@@ -566,6 +566,13 @@ import Testing
         ]
     }()
 
+    @Test func asciiChatFoldsCaseAndWhitespaceWithoutCompatibilityDecomposition() {
+        let folded = RepetitionDetector.normalize("Hello  WORLD\n\ttabs", maxLength: 1000)
+        #expect(folded == Array("hello world tabs".unicodeScalars.map { Int($0.value) }))
+        let capped = RepetitionDetector.normalize("ABCDEFGHIJ", maxLength: 4)
+        #expect(capped == Array("abcd".unicodeScalars.map { Int($0.value) }))
+    }
+
     @Test func normalizationFoldsDisguisesToTheTextAReaderSees() {
         let plain = RepetitionDetector.normalize(Self.disguiseBase, maxLength: 1000)
         for (label, text) in Self.disguises {
