@@ -242,6 +242,71 @@ struct GossipPacketStoreTests {
         #expect(store.payloadBytes == 30)
     }
 
+    @Test func capacityOneKeepsOnlyTheLatestNewId() {
+        var store = GossipPacketStore()
+        store.insert(idHex: "a", hash64: 1, packet: packet(bytes: 12, marker: 1), capacity: 1, byteBudget: 40)
+        store.insert(idHex: "b", hash64: 2, packet: packet(bytes: 12, marker: 2), capacity: 1, byteBudget: 40)
+        #expect(store.packets.count == 1)
+        #expect(store.packets["b"] != nil)
+        #expect(store.payloadBytes == 12)
+    }
+
+    @Test func capacityOneRefreshReplacesBytesInPlace() {
+        var store = GossipPacketStore()
+        store.insert(idHex: "a", hash64: 1, packet: packet(bytes: 10, marker: 1), capacity: 1, byteBudget: 40)
+        store.insert(idHex: "a", hash64: 2, packet: packet(bytes: 25, marker: 4), capacity: 1, byteBudget: 40)
+        #expect(store.packets.count == 1)
+        #expect(store.packets["a"]?.packet.payload.count == 25)
+        #expect(store.packets["a"]?.hash64 == 2)
+        #expect(store.payloadBytes == 25)
+    }
+
+    @Test func freshEntriesAfterAByteEvictionStayOldestFirst() {
+        var store = GossipPacketStore()
+        store.insert(idHex: "a", hash64: 1, packet: packet(bytes: 20, marker: 1), capacity: 5, byteBudget: 45)
+        store.insert(idHex: "b", hash64: 2, packet: packet(bytes: 15, marker: 2), capacity: 5, byteBudget: 45)
+        store.insert(idHex: "c", hash64: 3, packet: packet(bytes: 10, marker: 3), capacity: 5, byteBudget: 45)
+        store.insert(idHex: "d", hash64: 4, packet: packet(bytes: 30, marker: 4), capacity: 5, byteBudget: 45)
+        var seen: [UInt8] = []
+        store.forEachFreshEntry(isFresh: { _ in true }) { entry in
+            seen.append(entry.packet.payload.first ?? 0)
+        }
+        #expect(seen == [3, 4])
+        #expect(store.payloadBytes == 40)
+    }
+
+    @Test func removingAMiddlePacketDoesNotCorruptTheByteSum() {
+        var store = GossipPacketStore()
+        store.insert(idHex: "a", hash64: 1, packet: packet(bytes: 11, marker: 1), capacity: 5, byteBudget: 200)
+        store.insert(idHex: "b", hash64: 2, packet: packet(bytes: 13, marker: 2), capacity: 5, byteBudget: 200)
+        store.insert(idHex: "c", hash64: 3, packet: packet(bytes: 17, marker: 3), capacity: 5, byteBudget: 200)
+        store.remove { $0.payload.first == 2 }
+        let summed = store.packets.values.reduce(0) { $0 + $1.packet.payload.count }
+        #expect(summed == 28)
+        #expect(store.payloadBytes == summed)
+        var seen: [UInt8] = []
+        store.forEachFreshEntry(isFresh: { _ in true }) { entry in
+            seen.append(entry.packet.payload.first ?? 0)
+        }
+        #expect(seen == [1, 3])
+    }
+
+    @Test func repeatedRefreshOfTheSameIdNeverDuplicatesIt() {
+        var store = GossipPacketStore()
+        for round in 1...12 {
+            store.insert(
+                idHex: "only",
+                hash64: UInt64(round),
+                packet: packet(bytes: 5 + round, marker: UInt8(round)),
+                capacity: 3,
+                byteBudget: 80
+            )
+            #expect(store.packets.count == 1)
+            #expect(store.payloadBytes == 5 + round)
+        }
+        #expect(store.packets["only"]?.hash64 == 12)
+    }
+
     @Test func aRejectedOversizePacketDoesNotDisturbWhatIsStored() {
         var store = GossipPacketStore()
         store.insert(idHex: "a", hash64: 1, packet: packet(bytes: 10, marker: 1), capacity: 2, byteBudget: 30)
