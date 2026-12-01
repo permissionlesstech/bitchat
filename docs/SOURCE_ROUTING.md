@@ -2,7 +2,7 @@
 
 This document specifies the Source-Based Routing extension (v2) for the BitChat protocol. This upgrade enables efficient unicast routing across the mesh by allowing senders to specify an explicit path of intermediate relays.
 
-**Status:** Implemented in Android and iOS: both decode routed packets, forward along routes, and originate routes. iOS origination is policy-gated (see §8). Backward compatible (v1 clients never receive routed frames from iOS: routes are only originated when every node on the path has been observed speaking v2).
+**Status:** Implemented in Android and iOS: both decode routed packets, forward along routes, and originate routes. iOS origination is policy-gated (see §8). Backward compatible (v1 clients never receive routed frames from iOS: routes are only originated when every node on the path is known to speak v2, see §8).
 
 ---
 
@@ -168,9 +168,12 @@ iOS attaches a route (upgrading the packet to v2 and re-signing it) only when
     (`MeshTopologyTracker`, built from verified announce `directNeighbors`
     claims, entries expiring after 60 s) finds a path with **at most 4
     intermediate hops** where every intermediate hop **and the recipient**
-    has been observed originating or relaying a v2 packet. Nodes never seen
-    speaking v2 are assumed v1-only and are excluded — a v1 client cannot
-    decode a v2 frame, so routing through it would silently drop the packet.
+    has been observed originating or relaying a v2 packet, or has sent a
+    verified announce that carries the `PeerCapabilities` TLV (0x05). That
+    TLV shipped after v2 framing, so a peer that sends it decodes v2. Nodes
+    with neither signal are assumed v1-only and are excluded — a v1 client
+    cannot decode a v2 frame, so routing through it would silently drop the
+    packet.
 6.  **No recent route failure.** See below.
 
 If any gate fails, behavior is exactly the pre-routing flood/direct-write
