@@ -436,6 +436,7 @@ struct WalkieTalkieTests {
         manager.leaveCurrentChannel()
         #expect(leftUUIDs == [group.channelUUID])
         #expect(manager.restoredChannelDescriptorName(for: group.channelUUID) == "bitchat")
+        manager.handleDidLeave(channelUUID: group.channelUUID)
 
         // Restored channel (iOS called didJoinChannel after relaunch while activeChannel is nil)
         // must still be left by leaveCurrentChannel() (e.g., on panic wipe).
@@ -448,6 +449,16 @@ struct WalkieTalkieTests {
         #expect(!manager.isActive)
         #expect(leftUUIDs == [group.channelUUID, restoredUUID])
 
+        // If iOS rejects leaveChannel, the UUID stays queued so a subsequent
+        // leave/wipe retries it until didLeaveChannel confirms removal.
+        struct FakeLeaveError: Error {}
+        manager.handleFailedToLeave(channelUUID: restoredUUID, error: FakeLeaveError())
+        manager.leaveCurrentChannel()
+        #expect(leftUUIDs == [group.channelUUID, restoredUUID, restoredUUID])
+        manager.handleDidLeave(channelUUID: restoredUUID)
+        manager.leaveCurrentChannel()
+        #expect(leftUUIDs == [group.channelUUID, restoredUUID, restoredUUID])
+
         // Leaving a restored channel via iOS delegate callback also returns status to .idle.
         let secondRestoredUUID = UUID()
         manager.handleDidJoin(channelUUID: secondRestoredUUID)
@@ -455,6 +466,39 @@ struct WalkieTalkieTests {
         manager.handleDidLeave(channelUUID: secondRestoredUUID)
         #expect(!manager.isActive)
         #expect(manager.status == .idle)
+    }
+
+    @Test("Late callbacks from a superseded channel do not clear the active channel")
+    func test_systemPTTIgnoresSupersededChannelCallbacks() {
+        var leftUUIDs: [UUID] = []
+        let manager = SystemPTTChannelManager(
+            isRuntimeAvailable: { true },
+            isStealthModeProvider: { false },
+            leaveSystemChannelHandler: { leftUUIDs.append($0) }
+        )
+        let channelA = SystemPTTChannelInfo(
+            channelKey: "fp-channel-a",
+            displayName: "@alice",
+            target: .privateChat(PeerID(str: "aaaabbbbcccc0005"))
+        )
+        let channelB = SystemPTTChannelInfo(
+            channelKey: "fp-channel-b",
+            displayName: "@bob",
+            target: .privateChat(PeerID(str: "aaaabbbbcccc0006"))
+        )
+
+        manager.joinChannel(channelA)
+        manager.joinChannel(channelB)
+        #expect(manager.activeChannel == channelB)
+
+        // Late join/leave for channel A must not overwrite or wipe channel B.
+        manager.handleDidJoin(channelUUID: channelA.channelUUID)
+        manager.handleDidLeave(channelUUID: channelA.channelUUID)
+
+        #expect(manager.isActive)
+        #expect(manager.activeChannel == channelB)
+        #expect(manager.restoredChannelDescriptorName(for: channelB.channelUUID) == "@bob · PTT")
+        #expect(leftUUIDs.isEmpty)
     }
 
     @Test("Switching into Stealth Mode unpins any active Lock-Screen PTT channel")

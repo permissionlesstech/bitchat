@@ -95,6 +95,7 @@ final class SystemPTTChannelManager: ObservableObject {
     private nonisolated let isStealthModeProvider: @Sendable () -> Bool
     private let leaveSystemChannelHandler: ((UUID) -> Void)?
     private var joinedChannelUUID: UUID?
+    private var pendingLeaveUUIDs: Set<UUID> = []
     private var joinGeneration: UInt64 = 0
 
     /// Returns `true` when Apple's iOS `PushToTalk` runtime classes are present.
@@ -215,6 +216,7 @@ final class SystemPTTChannelManager: ObservableObject {
             for: info.displayName,
             isStealthMode: isStealthModeProvider()
         )
+        pendingLeaveUUIDs.remove(info.channelUUID)
 
         guard !TestEnvironment.isRunningTests else {
             cacheChannelName(descriptorName, for: info.channelUUID)
@@ -240,7 +242,8 @@ final class SystemPTTChannelManager: ObservableObject {
                 let manager = try await self.ensureChannelManager()
                 guard self.joinGeneration == generation else { return }
                 if let previousUUID, previousUUID != info.channelUUID {
-                    manager.leaveChannel(channelUUID: previousUUID)
+                    self.pendingLeaveUUIDs.insert(previousUUID)
+                    self.requestSystemLeave(for: previousUUID)
                 }
                 let descriptor = PTChannelDescriptor(
                     name: descriptorName,
@@ -275,7 +278,11 @@ final class SystemPTTChannelManager: ObservableObject {
     func leaveCurrentChannel() {
         #if os(iOS) && canImport(PushToTalk)
         joinGeneration &+= 1
-        let previousUUID = activeChannel?.channelUUID ?? joinedChannelUUID
+        var uuidsToLeave = pendingLeaveUUIDs
+        if let currentUUID = activeChannel?.channelUUID ?? joinedChannelUUID {
+            uuidsToLeave.insert(currentUUID)
+            pendingLeaveUUIDs.insert(currentUUID)
+        }
         let wasCapturing = hasStartedSystemCapture
         activeChannel = nil
         joinedChannelUUID = nil
@@ -287,23 +294,23 @@ final class SystemPTTChannelManager: ObservableObject {
         if wasCapturing {
             onSystemTransmitEnded?()
         }
-        if let uuid = previousUUID {
-            if let leaveSystemChannelHandler {
-                leaveSystemChannelHandler(uuid)
-            } else if let manager = channelManager {
-                manager.leaveChannel(channelUUID: uuid)
-            }
+        for uuid in uuidsToLeave {
+            requestSystemLeave(for: uuid)
         }
         #elseif os(iOS)
         joinGeneration &+= 1
-        let previousUUID = activeChannel?.channelUUID ?? joinedChannelUUID
+        var uuidsToLeave = pendingLeaveUUIDs
+        if let currentUUID = activeChannel?.channelUUID ?? joinedChannelUUID {
+            uuidsToLeave.insert(currentUUID)
+            pendingLeaveUUIDs.insert(currentUUID)
+        }
         activeChannel = nil
         joinedChannelUUID = nil
         channelNameCache.clear()
         isSystemTransmitting = false
         status = .idle
-        if let uuid = previousUUID {
-            leaveSystemChannelHandler?(uuid)
+        for uuid in uuidsToLeave {
+            requestSystemLeave(for: uuid)
         }
         #endif
     }
@@ -311,10 +318,12 @@ final class SystemPTTChannelManager: ObservableObject {
     /// Updates the Dynamic Island / Lock Screen active remote speaker banner.
     func reportRemoteSpeaker(_ nickname: String?) {
         #if os(iOS) && canImport(PushToTalk)
+        // Require `activeChannel` (known channel scope) so an iOS-restored
+        // channel never displays an unrelated conversation's speaker nickname.
         guard !TestEnvironment.isRunningTests,
               isRuntimeAvailable(),
               let manager = channelManager,
-              let uuid = activeChannel?.channelUUID ?? joinedChannelUUID else { return }
+              let uuid = activeChannel?.channelUUID else { return }
         let speakerName = Self.lockScreenSpeakerName(
             for: nickname,
             isStealthMode: isStealthModeProvider()
@@ -335,6 +344,18 @@ final class SystemPTTChannelManager: ObservableObject {
     }
 
     #if os(iOS)
+    private func requestSystemLeave(for uuid: UUID) {
+        #if canImport(PushToTalk)
+        if let leaveSystemChannelHandler {
+            leaveSystemChannelHandler(uuid)
+        } else if let manager = channelManager {
+            manager.leaveChannel(channelUUID: uuid)
+        }
+        #else
+        leaveSystemChannelHandler?(uuid)
+        #endif
+    }
+
     nonisolated func restoredChannelDescriptorName(for uuid: UUID) -> String {
         if isStealthModeProvider() {
             return Self.redactedChannelName
@@ -363,6 +384,13 @@ final class SystemPTTChannelManager: ObservableObject {
     }
 
     internal func handleDidJoin(channelUUID: UUID) {
+        if pendingLeaveUUIDs.contains(channelUUID) {
+            requestSystemLeave(for: channelUUID)
+            return
+        }
+        if let active = activeChannel, active.channelUUID != channelUUID {
+            return
+        }
         joinedChannelUUID = channelUUID
         let name = activeChannel?.displayName ?? restoredChannelDescriptorName(for: channelUUID)
         status = .active(channelName: name)
@@ -370,7 +398,8 @@ final class SystemPTTChannelManager: ObservableObject {
     }
 
     internal func handleDidLeave(channelUUID: UUID) {
-        if activeChannel?.channelUUID == channelUUID || joinedChannelUUID == channelUUID {
+        pendingLeaveUUIDs.remove(channelUUID)
+        if (activeChannel?.channelUUID ?? joinedChannelUUID) == channelUUID {
             let wasCapturing = hasStartedSystemCapture
             activeChannel = nil
             joinedChannelUUID = nil
@@ -385,9 +414,25 @@ final class SystemPTTChannelManager: ObservableObject {
         }
     }
 
+    internal func handleFailedToLeave(channelUUID: UUID, error: Error) {
+        SecureLogger.warning("PTT: system PushToTalk failedToLeaveChannel (uuid=\(channelUUID)): \(error.localizedDescription)", category: .voice)
+        pendingLeaveUUIDs.insert(channelUUID)
+        if isStealthModeProvider(), let manager = channelManager {
+            let redacted = PTChannelDescriptor(
+                name: Self.redactedChannelName,
+                image: Self.channelAvatarImage()
+            )
+            Task {
+                try? await manager.setChannelDescriptor(redacted, channelUUID: channelUUID)
+                try? await manager.setActiveRemoteParticipant(nil, channelUUID: channelUUID)
+            }
+        }
+    }
+
     fileprivate func handleFailedToJoin(channelUUID: UUID, error: Error) {
         SecureLogger.warning("PTT: failed to join system PushToTalk channel \(channelUUID): \(error.localizedDescription)", category: .voice)
-        if activeChannel?.channelUUID == channelUUID || joinedChannelUUID == channelUUID || (activeChannel == nil && joinedChannelUUID == nil) {
+        pendingLeaveUUIDs.remove(channelUUID)
+        if (activeChannel?.channelUUID ?? joinedChannelUUID) == channelUUID || (activeChannel == nil && joinedChannelUUID == nil) {
             activeChannel = nil
             joinedChannelUUID = nil
             channelNameCache.clear()
@@ -512,7 +557,9 @@ private final class SystemPTTDelegateProxy: NSObject, PTChannelManagerDelegate, 
     }
 
     func channelManager(_ channelManager: PTChannelManager, failedToLeaveChannel channelUUID: UUID, error: Error) {
-        SecureLogger.warning("PTT: system PushToTalk failedToLeaveChannel (uuid=\(channelUUID)): \(error.localizedDescription)", category: .voice)
+        Task { @MainActor [weak owner] in
+            owner?.handleFailedToLeave(channelUUID: channelUUID, error: error)
+        }
     }
 
     func channelManager(_ channelManager: PTChannelManager, failedToBeginTransmittingInChannel channelUUID: UUID, error: Error) {
