@@ -101,7 +101,13 @@ pub async fn handle_socks_connection(
             let mut port_buf = [0u8; 2];
             stream.read_exact(&mut port_buf).await?;
             let port = u16::from_be_bytes(port_buf);
-            let host = String::from_utf8_lossy(&domain).to_string();
+            let host = match decode_domain(&domain) {
+                Ok(host) => host,
+                Err(error) => {
+                    send_reply(&mut stream, SOCKS5_REP_FAILURE).await?;
+                    return Err(error);
+                }
+            };
             (host, port)
         }
         SOCKS5_ATYP_IPV6 => {
@@ -185,6 +191,23 @@ where
     tokio::io::copy_bidirectional(a, b).await
 }
 
+/// SOCKS domain names are raw bytes. `from_utf8_lossy` would turn an invalid
+/// name into a different host (U+FFFD) and still connect. Empty names and
+/// embedded NULs are rejected for the same reason: the Tor address must be
+/// the name the client sent.
+fn decode_domain(bytes: &[u8]) -> io::Result<String> {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty or NUL SOCKS domain",
+        ));
+    }
+    let host = std::str::from_utf8(bytes).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "SOCKS domain is not UTF-8")
+    })?;
+    Ok(host.to_string())
+}
+
 async fn send_reply(stream: &mut TcpStream, rep: u8) -> io::Result<()> {
     let reply = [
         SOCKS5_VERSION,
@@ -200,6 +223,14 @@ async fn send_reply(stream: &mut TcpStream, rep: u8) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_domain_rejects_empty_nul_and_invalid_utf8() {
+        assert!(decode_domain(b"").is_err());
+        assert!(decode_domain(b"relay\0.onion").is_err());
+        assert!(decode_domain(&[0xFF, 0xFE]).is_err());
+        assert_eq!(decode_domain(b"example.onion").unwrap(), "example.onion");
+    }
 
     #[tokio::test]
     async fn proxy_bidirectional_preserves_response_after_client_half_close() {
