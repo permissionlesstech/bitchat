@@ -470,6 +470,45 @@ struct SimulatedMeshTests {
         #expect(afterSamePeerDup.count == 1)
         _ = carol
     }
+
+    /// Gossip sync never stores voice frames or gateway/bridge carriers, so
+    /// a cancelled relay would leave dave (whose only link is the hub)
+    /// without them for good. A distinct-peer duplicate must not cancel.
+    @Test(arguments: [MessageType.voiceFrame.rawValue, MessageType.nostrCarrier.rawValue])
+    func denseGraphDistinctDuplicateKeepsRelayForUnsyncedLiveTypes(packetType: UInt8) {
+        let mesh = SimulatedMesh()
+        let hub = mesh.addNode(nickname: "hub")
+        let alice = mesh.addNode(nickname: "alice")
+        mesh.addNode(nickname: "carol")
+        mesh.addNode(nickname: "dave")
+        mesh.connect(0, 1)
+        mesh.connect(0, 2)
+        mesh.connect(0, 3)
+
+        mesh.announceAll()
+        mesh.advanceTime(by: 2)
+        #expect(hub.service.getConnectedPeers().count == 3)
+
+        let packet = alice.service.signPacketForBroadcast(BitchatPacket(
+            type: packetType,
+            senderID: Data(hexString: alice.service.myPeerID.id) ?? Data(),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: Data("live-keep".utf8),
+            signature: nil,
+            ttl: 5
+        ))
+        hub.service._test_ingestFrame(packet, link: .central(mesh.linkUUID(from: 1, at: 0)))
+        mesh.pump()
+        hub.service._test_ingestFrame(packet, link: .central(mesh.linkUUID(from: 2, at: 0)))
+        mesh.pump()
+        mesh.advanceTime(by: 2)
+
+        let relayed = mesh.emittedPackets(from: 0).filter {
+            $0.type == packetType && $0.payload == packet.payload
+        }
+        #expect(relayed.count == 1)
+    }
 }
 
 /// Captures `.publicMessageReceived` transport events. Delivery crosses the main
