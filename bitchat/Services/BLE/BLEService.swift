@@ -4868,20 +4868,21 @@ extension BLEService {
     /// freshness or poison attribution. Only after that does the packet enter
     /// our own gossip store, so we never help spread a bundle we couldn't
     /// attribute.
-    private func handlePrekeyBundle(_ packet: BitchatPacket, from peerID: PeerID) {
+    @discardableResult
+    private func handlePrekeyBundle(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
         guard let bundle = PrekeyBundle.decode(packet.payload) else {
             SecureLogger.debug("🔑 Ignoring malformed prekey bundle from \(peerID.id.prefix(8))…", category: .security)
-            return
+            return false
         }
         // Our own bundle is tracked at send time; a copy echoing back adds nothing.
-        guard bundle.noiseStaticPublicKey != noiseService.getStaticPublicKeyData() else { return }
+        guard bundle.noiseStaticPublicKey != noiseService.getStaticPublicKeyData() else { return false }
         let owner = PeerID(publicKey: bundle.noiseStaticPublicKey)
         // The owner's genuine bundle (direct or relayed) always carries the
         // owner's senderID + outer signature; gossip resends preserve both. A
         // packet whose senderID isn't the owner can't be authenticated here.
         guard PeerID(hexData: packet.senderID) == owner else {
             SecureLogger.debug("🔑 Ignoring prekey bundle whose sender ≠ owner \(owner.id.prefix(8))…", category: .security)
-            return
+            return false
         }
         // Look up the announce-bound signing key and stash-if-unbound in ONE
         // barrier: the receive queue is concurrent, so this bundle can race
@@ -4909,23 +4910,25 @@ extension BLEService {
         }
         guard let signingKey else {
             SecureLogger.debug("🔑 Deferring prekey bundle without a bound signing key (owner \(owner.id.prefix(8))…)", category: .security)
-            return
+            return false
         }
-        ingestVerifiedPrekeyBundle(bundle, packet: packet, owner: owner, signingKey: signingKey)
+        return ingestVerifiedPrekeyBundle(bundle, packet: packet, owner: owner, signingKey: signingKey)
     }
 
     /// Verify a bundle's inner + outer signatures against the owner's bound
     /// signing key and, on success, cache it and let it enter our gossip store.
-    private func ingestVerifiedPrekeyBundle(_ bundle: PrekeyBundle, packet: BitchatPacket, owner: PeerID, signingKey: Data) {
+    @discardableResult
+    private func ingestVerifiedPrekeyBundle(_ bundle: PrekeyBundle, packet: BitchatPacket, owner: PeerID, signingKey: Data) -> Bool {
         guard noiseService.verifyPrekeyBundleSignature(bundle, signingPublicKey: signingKey),
               noiseService.verifyPacketSignature(packet, publicKey: signingKey) else {
             SecureLogger.debug("🔑 Ignoring prekey bundle without verifiable signature (owner \(owner.id.prefix(8))…)", category: .security)
-            return
+            return false
         }
         if prekeyBundleStore.ingest(bundle) {
             SecureLogger.debug("🔑 Cached prekey bundle for \(owner.id.prefix(8))… (\(bundle.prekeys.count) prekeys)", category: .security)
         }
         gossipSyncManager?.onPublicPacketSeen(packet)
+        return true
     }
 
     /// Re-attempt any prekey bundle that arrived before this owner's announce
@@ -6015,7 +6018,9 @@ extension BLEService {
             handleGroupMessage(packet, from: senderID)
 
         case .prekeyBundle:
-            handlePrekeyBundle(packet, from: senderID)
+            // An unbound or unverified bundle is stashed, not flooded.
+            // Relaying it here spread a packet this device could not attribute.
+            guard handlePrekeyBundle(packet, from: senderID) else { return }
 
         case .boardPost:
             // Invalid or deleted posts must not spread; skip the relay step.
