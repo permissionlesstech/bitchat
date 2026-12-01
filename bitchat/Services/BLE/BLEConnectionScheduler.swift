@@ -167,32 +167,54 @@ final class BLEConnectionScheduler<Peripheral> {
         // Sort once by descending score only when actually selecting a connection target.
         let ordered = candidatesByID.values.sorted { score($0, now: now) > score($1, now: now) }
 
+        // A peer that must wait (weak-link cooldown, disconnect settle, or a
+        // redundant-link hold) used to abort the scan and return that delay.
+        // Everyone sorted behind them waited too, and anyone already removed
+        // from the map was gone. Keep walking. Remember the soonest delay
+        // only if nobody can connect on this pass.
+        var soonestDelay: TimeInterval?
+        func noteDelay(_ delay: TimeInterval) {
+            if let current = soonestDelay {
+                soonestDelay = min(current, delay)
+            } else {
+                soonestDelay = delay
+            }
+        }
+
         for candidate in ordered {
-            candidatesByID.removeValue(forKey: candidate.peripheralID)
-            guard candidate.isConnectable else { continue }
+            guard candidate.isConnectable else {
+                candidatesByID.removeValue(forKey: candidate.peripheralID)
+                continue
+            }
 
             if let cooldownUntil = redundantLinkCooldownUntil[candidate.peripheralID],
                now < cooldownUntil {
+                noteDelay(cooldownUntil.timeIntervalSince(now))
                 continue
             }
 
             if let delay = weakLinkRetryDelay(for: candidate, now: now) {
-                enqueue(candidate)
-                return .retryAfter(delay)
-            }
-
-            if let delay = disconnectSettleDelay(for: candidate, now: now) {
-                enqueue(candidate)
-                return .retryAfter(delay)
-            }
-
-            if isAlreadyConnectingOrConnected(candidate.peripheralID) {
+                noteDelay(delay)
                 continue
             }
 
+            if let delay = disconnectSettleDelay(for: candidate, now: now) {
+                noteDelay(delay)
+                continue
+            }
+
+            if isAlreadyConnectingOrConnected(candidate.peripheralID) {
+                candidatesByID.removeValue(forKey: candidate.peripheralID)
+                continue
+            }
+
+            candidatesByID.removeValue(forKey: candidate.peripheralID)
             return .connect(candidate)
         }
 
+        if let soonestDelay {
+            return .retryAfter(soonestDelay)
+        }
         return .none
     }
 
