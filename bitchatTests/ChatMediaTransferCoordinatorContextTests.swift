@@ -1895,6 +1895,64 @@ struct ChatMediaTransferCoordinatorContextTests {
         try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: outputURL.path)
         #expect(cache.cachedImage(for: outputURL, maxPixelSize: 64) == nil)
     }
+
+    @Test @MainActor
+    func offlineGroupMediaSendAndTransferProgressEventsUpdateDeliveryStatus() async throws {
+        let context = MockChatMediaTransferContext()
+        let coordinator = ChatMediaTransferCoordinator(context: context)
+        let groupPeer = PeerID(str: "group_" + String(repeating: "a", count: 32))
+        context.selectedPrivateChatPeer = groupPeer
+
+        // 1. Offline group classic voice note (not live-streamed ptt_) fails honestly.
+        let classicURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice_classic_\(UUID().uuidString).m4a")
+        try (Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypM4A voice".utf8)).write(to: classicURL)
+        defer { try? FileManager.default.removeItem(at: classicURL) }
+        coordinator.sendVoiceNote(at: classicURL)
+        #expect(await TestHelpers.waitUntil(
+            {
+                context.deliveryStatusUpdates.contains {
+                    if case .failed = $0.status { return true }
+                    return false
+                }
+            },
+            timeout: TestConstants.longTimeout
+        ))
+
+        // 2. Offline group live-streamed PTT voice burst (`voice_<16hex>...`) marks `.sent`.
+        let burstFileName = "voice_0123456789abcdef_live.m4a"
+        let liveURL = FileManager.default.temporaryDirectory.appendingPathComponent(burstFileName)
+        try (Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypM4A live".utf8)).write(to: liveURL)
+        defer { try? FileManager.default.removeItem(at: liveURL) }
+        coordinator.sendVoiceNote(at: liveURL)
+        #expect(await TestHelpers.waitUntil(
+            { context.deliveryStatusUpdates.contains { $0.status == .sent } },
+            timeout: TestConstants.longTimeout
+        ))
+
+        // 3. handleTransferEvent(.started, .updated, .completed) drives progress -> .sent on a tracked transfer.
+        let meshPeer = PeerID(str: "aabbccddeeff0011")
+        context.selectedPrivateChatPeer = meshPeer
+        let meshURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice_progress_\(UUID().uuidString).m4a")
+        try (Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypM4A mesh".utf8)).write(to: meshURL)
+        defer { try? FileManager.default.removeItem(at: meshURL) }
+
+        coordinator.sendVoiceNote(at: meshURL)
+        #expect(await TestHelpers.waitUntil({ context.privateFileSends.count == 1 }, timeout: TestConstants.longTimeout))
+        let transferID = try #require(context.privateFileSends.first?.transferId)
+        let messageID = try #require(coordinator.transferIdToMessageIDs[transferID]?.first)
+
+        coordinator.handleTransferEvent(.started(id: transferID, totalFragments: 4))
+        coordinator.handleTransferEvent(.updated(id: transferID, sentFragments: 2, totalFragments: 4))
+        coordinator.handleTransferEvent(.completed(id: transferID, totalFragments: 4))
+
+        let updates = context.deliveryStatusUpdates.filter { $0.messageID == messageID }.map(\.status)
+        #expect(updates.contains(.partiallyDelivered(reached: 0, total: 4)))
+        #expect(updates.contains(.partiallyDelivered(reached: 2, total: 4)))
+        #expect(updates.contains(.sent))
+        #expect(coordinator.transferIdToMessageIDs[transferID] == nil)
+    }
 }
 
 private final class LockBox<Value>: @unchecked Sendable {

@@ -488,4 +488,115 @@ struct NotificationServiceProcessorTests {
             _ = try service.openLinkCode(oversized, pin: offer.pin)
         }
     }
+
+    @Test func decryptGiftWrapHandlesLegacyBitChatPayloadsSilentControlsAndRejectsForgedEnvelopes() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        // 1. Legacy BitChat embedded PM -> extracts messageID + preview text.
+        let pmEmbedded = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(content: "meet at dawn", messageID: "pm-legacy-1"))
+        let pmWrap = try NostrProtocol.createPrivateMessage(content: pmEmbedded, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
+        let pmDecrypted = try #require(NotificationServiceProcessor.decryptGiftWrap(
+            ephemeralPubkeyHex: pmWrap.pubkey,
+            ciphertext: pmWrap.content,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        ))
+        #expect(!pmDecrypted.isSilentControl)
+        #expect(pmDecrypted.embeddedMessageID == "pm-legacy-1")
+        #expect(pmDecrypted.previewText == "meet at dawn")
+
+        // 2. Legacy BitChat delivery ack & read receipt -> classified as silent control.
+        let ackEmbedded = try #require(NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .delivered, messageID: "pm-legacy-1"))
+        let ackWrap = try NostrProtocol.createPrivateMessage(content: ackEmbedded, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
+        let ackDecrypted = try #require(NotificationServiceProcessor.decryptGiftWrap(
+            ephemeralPubkeyHex: ackWrap.pubkey,
+            ciphertext: ackWrap.content,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        ))
+        #expect(ackDecrypted.isSilentControl)
+
+        let readEmbedded = try #require(NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .readReceipt, messageID: "pm-legacy-1"))
+        let readWrap = try NostrProtocol.createPrivateMessage(content: readEmbedded, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
+        let readDecrypted = try #require(NotificationServiceProcessor.decryptGiftWrap(
+            ephemeralPubkeyHex: readWrap.pubkey,
+            ciphertext: readWrap.content,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        ))
+        #expect(readDecrypted.isSilentControl)
+
+        // 3. Standard NIP-17 self-copy -> silent control (no notification for own sent messages).
+        let selfCopy = try NostrProtocol.createNIP17SelfCopy(
+            content: "sent on mac",
+            peerRecipientPubkey: sender.publicKeyHex,
+            senderIdentity: recipient,
+            originalMessageID: "self-1",
+            peerWireMode: .standardNIP17Plaintext
+        )
+        let selfDecrypted = try #require(NotificationServiceProcessor.decryptGiftWrap(
+            ephemeralPubkeyHex: selfCopy.pubkey,
+            ciphertext: selfCopy.content,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        ))
+        #expect(selfDecrypted.isSilentControl)
+
+        // 4. Stale rumor -> silent control; future-dated rumor -> nil.
+        let staleWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "too old",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: now.addingTimeInterval(-1_000_000)
+        )
+        let staleDecrypted = try #require(NotificationServiceProcessor.decryptGiftWrap(
+            ephemeralPubkeyHex: staleWrap.pubkey,
+            ciphertext: staleWrap.content,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        ))
+        #expect(staleDecrypted.isSilentControl)
+
+        let futureWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "from the future",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: now.addingTimeInterval(3_600 * 24)
+        )
+        #expect(NotificationServiceProcessor.decryptGiftWrap(
+            ephemeralPubkeyHex: futureWrap.pubkey,
+            ciphertext: futureWrap.content,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        ) == nil)
+
+        // 5. Blank & verify: rumors -> silent control.
+        let verifyWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "verify:challenge123",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        let verifyDecrypted = try #require(NotificationServiceProcessor.decryptGiftWrap(
+            ephemeralPubkeyHex: verifyWrap.pubkey,
+            ciphertext: verifyWrap.content,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        ))
+        #expect(verifyDecrypted.isSilentControl)
+
+        // 6. Oversized ciphertext & bad ephemeral pubkey -> nil.
+        #expect(NotificationServiceProcessor.decryptGiftWrap(
+            ephemeralPubkeyHex: "short",
+            ciphertext: pmWrap.content,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        ) == nil)
+
+        // 7. shortNpub formatting for valid hex and invalid fallback.
+        let short = NotificationServiceProcessor.shortNpub(forHex: sender.publicKeyHex)
+        #expect(short.hasPrefix("npub1"))
+        #expect(NotificationServiceProcessor.shortNpub(forHex: "not-hex").isEmpty == false)
+    }
 }

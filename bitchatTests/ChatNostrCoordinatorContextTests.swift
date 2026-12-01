@@ -648,17 +648,69 @@ struct ChatNostrCoordinatorContextTests {
         #expect(context.geoSamplingSubs.isEmpty)
     }
 
+    @Test @MainActor
+    func geohashSubscriptionManager_resubscribeEnsureAndSendGeohash() async throws {
+        let context = MockChatNostrContext()
+        let relayManager = makeIsolatedRelayManager(hasLocationPermission: true)
+        context.nostrRelayManager = relayManager
+        let coordinator = ChatNostrCoordinator(context: context)
+
+        let channel = GeohashChannel(level: .city, geohash: "u4pru")
+        context.geohashIdentities[channel.geohash] = try NostrIdentity.generate()
+        // 1. Switching to location channel subscribes both geo chat and geo DM with opaque IDs.
+        coordinator.subscriptions.switchLocationChannel(to: .location(channel))
+        let initialGeoSub = try #require(context.geoSubscriptionID)
+        let initialDmSub = try #require(context.geoDmSubscriptionID)
+        #expect(relayManager.hasRegisteredSubscription(id: initialGeoSub))
+        #expect(relayManager.hasRegisteredSubscription(id: initialDmSub))
+
+        // 2. ensureCurrentGeohashSubscribed is a no-op when both subs are already registered.
+        coordinator.subscriptions.ensureCurrentGeohashSubscribed()
+        #expect(context.geoSubscriptionID == initialGeoSub)
+        #expect(context.geoDmSubscriptionID == initialDmSub)
+
+        // 3. Unsubscribing DM sub makes ensureCurrentGeohashSubscribed trigger resubscribeCurrentGeohash.
+        relayManager.unsubscribe(id: initialDmSub)
+        coordinator.subscriptions.ensureCurrentGeohashSubscribed()
+        let refreshedGeoSub = try #require(context.geoSubscriptionID)
+        let refreshedDmSub = try #require(context.geoDmSubscriptionID)
+        #expect(refreshedGeoSub != initialGeoSub)
+        #expect(refreshedDmSub != initialDmSub)
+        #expect(relayManager.hasRegisteredSubscription(id: refreshedGeoSub))
+        #expect(relayManager.hasRegisteredSubscription(id: refreshedDmSub))
+
+        // 4. sendGeohash records participant, key mapping, processed event ID, and marks self teleported when outside region.
+        let identity = try NostrIdentity.generate()
+        let event = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "hello teleport",
+            geohash: channel.geohash,
+            senderIdentity: identity,
+            nickname: "me"
+        )
+        let geoCtx = ChatViewModel.GeoOutgoingContext(
+            channel: channel,
+            event: event,
+            identity: identity,
+            teleported: true
+        )
+        coordinator.subscriptions.sendGeohash(context: geoCtx)
+
+        #expect(context.nostrKeyMapping[PeerID(nostr: identity.publicKeyHex)] == identity.publicKeyHex)
+        #expect(context.recordedNostrEventIDs.contains(event.id))
+        #expect(context.teleportedKeys.contains(identity.publicKeyHex.lowercased()))
+    }
+
     @MainActor
-    private func makeIsolatedRelayManager() -> NostrRelayManager {
+    private func makeIsolatedRelayManager(hasLocationPermission: Bool = false) -> NostrRelayManager {
         let session = StubRelaySession()
         return NostrRelayManager(
             dependencies: NostrRelayManagerDependencies(
                 activationAllowed: { true },
                 userTorEnabled: { false },
                 hasMutualFavorites: { false },
-                hasLocationPermission: { false },
+                hasLocationPermission: { hasLocationPermission },
                 mutualFavoritesPublisher: Just(Set<Data>()).eraseToAnyPublisher(),
-                locationPermissionPublisher: Just(.denied).eraseToAnyPublisher(),
+                locationPermissionPublisher: Just(hasLocationPermission ? .authorized : .denied).eraseToAnyPublisher(),
                 torEnforced: { false },
                 torIsReady: { true },
                 torIsForeground: { true },

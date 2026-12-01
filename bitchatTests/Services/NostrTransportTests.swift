@@ -642,6 +642,326 @@ struct NostrTransportTests {
         withExtendedLifetime(transport) {}
     }
 
+    @Test("Standard NIP-17 plaintext DM pins rumor timestamp across retries, clears on OK, and sends self-copy")
+    @MainActor
+    func standardNIP17PlaintextRetryPinningAndSelfCopy() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((160..<192).map(UInt8.init))
+        let peerID = PeerID(hexData: noiseKey)
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "DamusUser"
+        )
+        let interopStore = NostrPeerInteropStore()
+        interopStore.recordMode(.standardNIP17Plaintext, forPubkeyHex: recipient.publicKeyHex)
+
+        let probe = NostrTransportProbe()
+        var relayAccepts = false
+        var results: [(String, PeerID, Bool)] = []
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [noiseKey: relationship] },
+                favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: probe.record(event:),
+                sendEventImmediately: { event, completion in
+                    probe.record(event: event)
+                    completion(relayAccepts)
+                },
+                scheduleAfter: { delay, action in
+                    probe.enqueueScheduledAction(delay: delay, action: action)
+                },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: interopStore
+            )
+        )
+        transport.shouldPublishMultiDeviceSelfCopies = { true }
+        transport.onPrivateMessageSendResult = { mid, pid, ok in
+            results.append((mid, pid, ok))
+        }
+
+        // Attempt 1: relay rejects -> rumorCreatedAt stays pinned, no self-copy sent.
+        transport.sendPrivateMessage("hello nip17", to: peerID, recipientNickname: "DamusUser", messageID: "nip17-msg-1")
+        let sentFirst = await TestHelpers.waitUntil({ results.count == 1 }, timeout: TestConstants.longTimeout)
+        #expect(sentFirst)
+        #expect(results[0].2 == false)
+        #expect(probe.sentEvents.count == 1)
+
+        // Attempt 2: relay accepts -> same rumorCreatedAt + self-copy dispatched to sender.
+        relayAccepts = true
+        transport.sendPrivateMessage("hello nip17", to: peerID, recipientNickname: "DamusUser", messageID: "nip17-msg-1")
+        let sentSecondAndSelfCopy = await TestHelpers.waitUntil(
+            { results.count == 2 && probe.sentEvents.count == 3 },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(sentSecondAndSelfCopy)
+        #expect(results[1].2 == true)
+
+        let firstDecrypted = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: probe.sentEvents[0],
+            recipientIdentity: recipient
+        )
+        let secondDecrypted = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: probe.sentEvents[1],
+            recipientIdentity: recipient
+        )
+        #expect(firstDecrypted.content == "hello nip17")
+        #expect(secondDecrypted.content == "hello nip17")
+        #expect(firstDecrypted.timestamp == secondDecrypted.timestamp)
+        #expect(firstDecrypted.rumorID == secondDecrypted.rumorID)
+
+        let selfCopyDecrypted = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: probe.sentEvents[2],
+            recipientIdentity: sender
+        )
+        #expect(selfCopyDecrypted.content == "hello nip17")
+        #expect(selfCopyDecrypted.originalMessageID == "nip17-msg-1")
+        #expect(selfCopyDecrypted.selfCopyPeerWireMode == .standardNIP17Plaintext)
+        #expect(selfCopyDecrypted.firstPeerRecipientPubkey(excluding: sender.publicKeyHex) == recipient.publicKeyHex)
+
+        // Read receipts and delivery acks must be suppressed for standard NIP-17 plaintext peers.
+        transport.sendDeliveryAck(for: "nip17-msg-1", to: peerID)
+        transport.sendReadReceipt(ReadReceipt(originalMessageID: "nip17-msg-1", readerID: PeerID(str: "0123456789abcdef"), readerNickname: "Me"), to: peerID)
+        while probe.runNextScheduledAction() {}
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(probe.sentEvents.count == 3)
+    }
+
+    @Test("Group message, invite, key update, and confirmed group send encode and verify relay OK")
+    @MainActor
+    func groupMessageAndStateSendsOverNostr() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((192..<224).map(UInt8.init))
+        let peerID = PeerID(hexData: noiseKey)
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "GroupPeer"
+        )
+        let probe = NostrTransportProbe()
+        var relayAccepts = true
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [noiseKey: relationship] },
+                favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: probe.record(event:),
+                sendEventImmediately: { event, completion in
+                    probe.record(event: event)
+                    completion(relayAccepts)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() }
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+
+        #expect(transport.hasConnectedDMRelay)
+        #expect(transport.canDeliverSecurely(to: peerID))
+
+        let groupPayload = Data("sealed-group-envelope".utf8)
+        let invitePayload = Data("sealed-group-invite".utf8)
+        let keyUpdatePayload = Data("sealed-group-key-update".utf8)
+
+        transport.sendGroupMessage(groupPayload, to: peerID)
+        transport.sendGroupMessage(groupPayload, toPubkeyHex: "  \(recipient.publicKeyHex.uppercased()) \n")
+        transport.sendGroupInvite(invitePayload, to: peerID)
+        transport.sendGroupInvite(invitePayload, toPubkeyHex: recipient.publicKeyHex)
+        transport.sendGroupKeyUpdate(keyUpdatePayload, to: peerID)
+        transport.sendGroupKeyUpdate(keyUpdatePayload, toPubkeyHex: recipient.publicKeyHex)
+        // Invalid hex must silently drop without sending.
+        transport.sendGroupMessage(groupPayload, toPubkeyHex: "bad-hex")
+        transport.sendGroupInvite(invitePayload, toPubkeyHex: "bad-hex")
+
+        let allSixSent = await TestHelpers.waitUntil({ probe.sentEvents.count == 6 }, timeout: TestConstants.longTimeout)
+        #expect(allSixSent)
+
+        // Confirmed group send: valid hex + relay OK -> true.
+        var confirmedResults: [Bool] = []
+        transport.sendGroupMessageConfirmed(groupPayload, toPubkeyHex: recipient.publicKeyHex) { ok in
+            confirmedResults.append(ok)
+        }
+        let confirmedOK = await TestHelpers.waitUntil({ confirmedResults.count == 1 }, timeout: TestConstants.longTimeout)
+        #expect(confirmedOK)
+        #expect(confirmedResults[0] == true)
+
+        // Confirmed group send: relay rejects -> false.
+        relayAccepts = false
+        transport.sendGroupMessageConfirmed(groupPayload, toPubkeyHex: recipient.publicKeyHex) { ok in
+            confirmedResults.append(ok)
+        }
+        let confirmedFail = await TestHelpers.waitUntil({ confirmedResults.count == 2 }, timeout: TestConstants.longTimeout)
+        #expect(confirmedFail)
+        #expect(confirmedResults[1] == false)
+
+        // Confirmed group send: invalid hex -> false immediately.
+        transport.sendGroupMessageConfirmed(groupPayload, toPubkeyHex: "short") { ok in
+            confirmedResults.append(ok)
+        }
+        let confirmedInvalid = await TestHelpers.waitUntil({ confirmedResults.count == 3 }, timeout: TestConstants.longTimeout)
+        #expect(confirmedInvalid)
+        #expect(confirmedResults[2] == false)
+    }
+
+    @Test("Friend invite acceptance and confirmed GeoDM wrap, register pending IDs, and report relay OK")
+    @MainActor
+    func friendInviteAcceptanceAndConfirmedGeoDM() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((224..<256).map(UInt8.init))
+        let peerID = PeerID(hexData: noiseKey)
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "Inviter"
+        )
+        let probe = NostrTransportProbe()
+        var relayAccepts = true
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [noiseKey: relationship] },
+                favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: probe.record(event:),
+                sendEventImmediately: { event, completion in
+                    probe.record(event: event)
+                    completion(relayAccepts)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() }
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+
+        transport.sendFriendInviteAcceptance(to: peerID, payload: "[FAVORITED]:signed-bundle")
+        let inviteSent = await TestHelpers.waitUntil({ probe.sentEvents.count == 1 }, timeout: TestConstants.longTimeout)
+        #expect(inviteSent)
+        let inviteResult = try decodeEmbeddedPayload(from: probe.sentEvents[0], recipient: recipient)
+        let invitePM = try decodePrivateMessage(from: inviteResult.payload)
+        #expect(invitePM.content == "[FAVORITED]:signed-bundle")
+
+        // Confirmed GeoDM: empty hex -> false; valid hex -> true + registers pending gift wrap.
+        var geoResults: [Bool] = []
+        transport.sendPrivateMessageGeohashConfirmed(
+            content: "geo ping",
+            toRecipientHex: "",
+            from: sender,
+            messageID: "geo-empty"
+        ) { ok in
+            geoResults.append(ok)
+        }
+        transport.sendPrivateMessageGeohashConfirmed(
+            content: "geo ping",
+            toRecipientHex: recipient.publicKeyHex,
+            from: sender,
+            messageID: "geo-ok"
+        ) { ok in
+            geoResults.append(ok)
+        }
+        let geoDone = await TestHelpers.waitUntil({ geoResults.count == 2 }, timeout: TestConstants.longTimeout)
+        #expect(geoDone)
+        #expect(geoResults == [false, true])
+        #expect(probe.sentEvents.count == 2)
+        #expect(probe.pendingGiftWrapIDs.contains(probe.sentEvents[1].id))
+
+        relayAccepts = false
+        transport.sendPrivateMessageGeohashConfirmed(
+            content: "geo fail",
+            toRecipientHex: recipient.publicKeyHex,
+            from: sender,
+            messageID: "geo-fail"
+        ) { ok in
+            geoResults.append(ok)
+        }
+        let geoFailDone = await TestHelpers.waitUntil({ geoResults.count == 3 }, timeout: TestConstants.longTimeout)
+        #expect(geoFailDone)
+        #expect(geoResults[2] == false)
+    }
+
+    @Test("BitChat PM triggers multi-device self-copy when linked devices are enabled")
+    @MainActor
+    func bitchatPMDispatchesMultiDeviceSelfCopyWhenEnabled() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((10..<42).map(UInt8.init))
+        let peerID = PeerID(hexData: noiseKey)
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "LinkedPeer"
+        )
+        let probe = NostrTransportProbe()
+        var pmResults: [Bool] = []
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [noiseKey: relationship] },
+                favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: probe.record(event:),
+                sendEventImmediately: { event, completion in
+                    probe.record(event: event)
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() }
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+        transport.shouldPublishMultiDeviceSelfCopies = { true }
+        transport.onPrivateMessageSendResult = { _, _, ok in pmResults.append(ok) }
+
+        transport.sendPrivateMessage("sync me", to: peerID, recipientNickname: "LinkedPeer", messageID: "sync-pm-1")
+        let done = await TestHelpers.waitUntil(
+            { pmResults == [true] && probe.sentEvents.count == 2 },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(done)
+
+        let selfCopy = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: probe.sentEvents[1],
+            recipientIdentity: sender
+        )
+        #expect(selfCopy.content == "sync me")
+        #expect(selfCopy.originalMessageID == "sync-pm-1")
+        #expect(selfCopy.firstPeerRecipientPubkey(excluding: sender.publicKeyHex) == recipient.publicKeyHex)
+        #expect(probe.pendingGiftWrapIDs.contains(probe.sentEvents[1].id))
+    }
+
     @MainActor
     private func makeDependencies(
         notificationCenter: NotificationCenter = NotificationCenter(),
