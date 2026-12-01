@@ -16,7 +16,6 @@ struct MessageRowView: View, Equatable {
     let reactions: [AggregatedReaction]
     let isHighlighted: Bool
     let groupPosition: MessageGroupPosition
-    @Binding var imagePreviewURL: URL?
     @Binding var showSidebar: Bool
     let onInsertMention: (String) -> Void
     let onReply: (MessageReplyTarget) -> Void
@@ -30,7 +29,6 @@ struct MessageRowView: View, Equatable {
         reactions: [AggregatedReaction],
         isHighlighted: Bool,
         groupPosition: MessageGroupPosition = .standalone,
-        imagePreviewURL: Binding<URL?>,
         showSidebar: Binding<Bool>,
         onInsertMention: @escaping (String) -> Void,
         onReply: @escaping (MessageReplyTarget) -> Void,
@@ -44,7 +42,6 @@ struct MessageRowView: View, Equatable {
         self.reactions = reactions
         self.isHighlighted = isHighlighted
         self.groupPosition = groupPosition
-        self._imagePreviewURL = imagePreviewURL
         self._showSidebar = showSidebar
         self.onInsertMention = onInsertMention
         self.onReply = onReply
@@ -168,8 +165,7 @@ struct MessageRowView: View, Equatable {
                     message: message,
                     descriptor: remoteMedia,
                     privatePeer: privatePeer,
-                    groupPosition: groupPosition,
-                    imagePreviewURL: $imagePreviewURL
+                    groupPosition: groupPosition
                 )
                 if !reactions.isEmpty {
                     MessageReactionChipsView(reactions: reactions, onToggleReaction: onReact)
@@ -190,8 +186,7 @@ struct MessageRowView: View, Equatable {
                     message: message,
                     media: media,
                     privatePeer: privatePeer,
-                    groupPosition: groupPosition,
-                    imagePreviewURL: $imagePreviewURL
+                    groupPosition: groupPosition
                 )
                 if !reactions.isEmpty {
                     MessageReactionChipsView(reactions: reactions, onToggleReaction: onReact)

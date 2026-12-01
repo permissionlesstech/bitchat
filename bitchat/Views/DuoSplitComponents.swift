@@ -307,7 +307,6 @@ struct PlaceFeedTrailingPane: View {
 struct InlinePrivateDetailPane: View {
     @Binding var showSidebar: Bool
     let draftModel: ComposerDraftModel
-    @Binding var imagePreviewURL: URL?
     @Binding var windowCountPrivate: [PeerID: Int]
     @Binding var isAtBottomPrivate: Bool
     var isTextFieldFocused: FocusState<Bool>.Binding
@@ -321,7 +320,6 @@ struct InlinePrivateDetailPane: View {
         ContentPrivateChatSheetView(
             showSidebar: $showSidebar,
             draftModel: draftModel,
-            imagePreviewURL: $imagePreviewURL,
             windowCountPrivate: $windowCountPrivate,
             isAtBottomPrivate: $isAtBottomPrivate,
             isTextFieldFocused: isTextFieldFocused,

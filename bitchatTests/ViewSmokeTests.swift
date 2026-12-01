@@ -136,7 +136,6 @@ private func installSmokeEnvironment<V: View>(
 private struct ContentPeopleSheetHarness: View {
     let draftModel = ComposerDraftModel()
     @State private var showSidebar = true
-    @State private var imagePreviewURL: URL?
     @State private var windowCountPrivate: [PeerID: Int] = [:]
     @State private var isAtBottomPrivate = true
     @State private var voiceRecordingVM = VoiceRecordingViewModel()
@@ -147,7 +146,6 @@ private struct ContentPeopleSheetHarness: View {
         ContentPeopleSheetView(
             showSidebar: $showSidebar,
             draftModel: draftModel,
-            imagePreviewURL: $imagePreviewURL,
             windowCountPrivate: $windowCountPrivate,
             isAtBottomPrivate: $isAtBottomPrivate,
             isTextFieldFocused: $isTextFieldFocused,
@@ -263,18 +261,11 @@ struct ViewSmokeTests {
 
         viewModel.verifiedFingerprints.insert(verifiedFingerprint)
 
-        var previewURL: URL?
-        let previewBinding = Binding(
-            get: { previewURL },
-            set: { previewURL = $0 }
-        )
-
         let verifiedView = installSmokeEnvironment(
             ContactDetailSheet(
                 peerID: verifiedPeer,
                 conversationPeerID: verifiedPeer,
-                isInDirectChat: true,
-                imagePreviewURL: previewBinding
+                isInDirectChat: true
             ),
             featureModels: featureModels
         )
@@ -288,8 +279,7 @@ struct ViewSmokeTests {
                     onMention: { _ in },
                     onHug: { _ in },
                     onSlap: { _ in }
-                ),
-                imagePreviewURL: previewBinding
+                )
             ),
             featureModels: featureModels
         )
@@ -303,8 +293,7 @@ struct ViewSmokeTests {
                 peerID: bridgedPeer,
                 conversationPeerID: nil,
                 fallbackDisplayName: "BridgeAlice",
-                actions: ContactDetailActions(onMention: { _ in }),
-                imagePreviewURL: previewBinding
+                actions: ContactDetailActions(onMention: { _ in })
             ),
             featureModels: featureModels
         )
@@ -856,8 +845,7 @@ struct ViewSmokeTests {
 
         let mediaRow = MediaMessageView(
             message: message,
-            media: .image(URL(fileURLWithPath: "/tmp/never-loaded.jpg")),
-            imagePreviewURL: .constant(nil)
+            media: .image(URL(fileURLWithPath: "/tmp/never-loaded.jpg"))
         )
         #expect(deliveryStatusSnapshot(of: mediaRow) == read)
     }
@@ -1219,4 +1207,88 @@ struct ViewSmokeTests {
         _ = mount(verify)
     }
     #endif
+
+    @Test("ImagePreviewZoomPolicy clamps pan offsets, anchors double-tap zoom, and evaluates swipe-down dismiss")
+    func imagePreviewZoomPolicy_geometryAndGestures() {
+        let container = CGSize(width: 400, height: 800)
+        let landscape = CGSize(width: 1600, height: 800) // fits to 400 x 200
+
+        let fitted = ImagePreviewZoomPolicy.fittedImageSize(imageSize: landscape, in: container)
+        #expect(fitted == CGSize(width: 400, height: 200))
+
+        // At 1x zoom, pan is always clamped to zero.
+        let unzoomed = ImagePreviewZoomPolicy.clampedOffset(
+            CGSize(width: 120, height: -80),
+            scale: 1.0,
+            imageSize: landscape,
+            containerSize: container
+        )
+        #expect(unzoomed == .zero)
+
+        // At 2.5x zoom on 400x200 in 400x800: scaled is 1000x500 -> maxX = 300, maxY = 0.
+        let clampedLandscape = ImagePreviewZoomPolicy.clampedOffset(
+            CGSize(width: 500, height: 200),
+            scale: 2.5,
+            imageSize: landscape,
+            containerSize: container
+        )
+        #expect(clampedLandscape == CGSize(width: 300, height: 0))
+
+        // Double-tapping right of center shifts image left (negative x) and clamps within bounds.
+        let rightTapOffset = ImagePreviewZoomPolicy.doubleTapZoomOffset(
+            tapLocation: CGPoint(x: 350, y: 400),
+            containerSize: container,
+            targetScale: ImagePreviewZoomPolicy.doubleTapScale,
+            imageSize: landscape
+        )
+        #expect(rightTapOffset.width < 0)
+        #expect(rightTapOffset.width >= -300)
+        #expect(rightTapOffset.height == 0)
+
+        // Swipe-down dismiss requires downward predominantly-vertical motion past threshold.
+        #expect(ImagePreviewZoomPolicy.shouldDismiss(
+            translation: CGSize(width: 10, height: 120),
+            predictedEndTranslation: CGSize(width: 10, height: 130)
+        ))
+        #expect(ImagePreviewZoomPolicy.shouldDismiss(
+            translation: CGSize(width: 0, height: 45),
+            predictedEndTranslation: CGSize(width: 0, height: 180)
+        ))
+        #expect(!ImagePreviewZoomPolicy.shouldDismiss(
+            translation: CGSize(width: 140, height: 60),
+            predictedEndTranslation: CGSize(width: 220, height: 80)
+        ))
+        #expect(!ImagePreviewZoomPolicy.shouldDismiss(
+            translation: CGSize(width: 0, height: -150),
+            predictedEndTranslation: CGSize(width: 0, height: -220)
+        ))
+
+        // Backdrop dims and image subtly shrinks during downward drag.
+        #expect(ImagePreviewZoomPolicy.dismissBackdropOpacity(for: 0) == 1.0)
+        #expect(ImagePreviewZoomPolicy.dismissBackdropOpacity(for: 150) < 1.0)
+        #expect(ImagePreviewZoomPolicy.dismissBackdropOpacity(for: 600) == 0.25)
+        #expect(ImagePreviewZoomPolicy.dismissScale(for: 0) == 1.0)
+        #expect(ImagePreviewZoomPolicy.dismissScale(for: 300) < 1.0)
+    }
+
+    @Test("Image preview host and lightbox mount cleanly and route OpenImagePreviewAction")
+    func imagePreviewHost_andActionSmoke() throws {
+        var openedURL: URL?
+        let sampleURL = try makeTemporaryImageURL()
+        defer { try? FileManager.default.removeItem(at: sampleURL) }
+
+        let action = OpenImagePreviewAction { openedURL = $0 }
+        action(sampleURL)
+        #expect(openedURL == sampleURL)
+
+        #expect(
+            ContentRootModalPresentationState(isImagePreviewPresented: true).hasPresentation
+        )
+        #expect(
+            ContentPeopleSheetModalPresentationState(isImagePreviewPresented: true).hasPresentation
+        )
+
+        _ = mount(ImagePreviewView(url: sampleURL))
+        _ = mount(Text("Hosted").imagePreviewHost(isPresented: .constant(false)))
+    }
 }

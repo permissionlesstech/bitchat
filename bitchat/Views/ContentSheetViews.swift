@@ -36,13 +36,13 @@ struct ContentPeopleSheetView: View {
 
     @Binding var showSidebar: Bool
     let draftModel: ComposerDraftModel
-    @Binding var imagePreviewURL: URL?
     @Binding var windowCountPrivate: [PeerID: Int]
     @Binding var isAtBottomPrivate: Bool
     var isTextFieldFocused: FocusState<Bool>.Binding
     var voiceRecordingVM: VoiceRecordingViewModel
     @State private var showVerifySheet = false
     @State private var showWalkieTalkieSheet = false
+    @State private var isImagePreviewPresented = false
     @ThemedPalette private var palette
 
     let headerHeight: CGFloat
@@ -53,7 +53,7 @@ struct ContentPeopleSheetView: View {
         includingVoiceAlert: Bool
     ) -> ContentPeopleSheetModalPresentationState {
         ContentPeopleSheetModalPresentationState(
-            isImagePreviewPresented: imagePreviewURL != nil,
+            isImagePreviewPresented: isImagePreviewPresented,
             isVerificationSheetPresented: showVerifySheet,
             isContactDetailPresented: appChromeModel.showingFingerprintFor != nil,
             legacyPrivateMediaConsentRequest:
@@ -122,7 +122,6 @@ struct ContentPeopleSheetView: View {
                 ContentPrivateChatSheetView(
                     showSidebar: $showSidebar,
                     draftModel: draftModel,
-                    imagePreviewURL: $imagePreviewURL,
                     windowCountPrivate: $windowCountPrivate,
                     isAtBottomPrivate: $isAtBottomPrivate,
                     isTextFieldFocused: isTextFieldFocused,
@@ -161,8 +160,7 @@ struct ContentPeopleSheetView: View {
                             onDirectMessage: {
                                 privateConversationModel.openConversation(for: peerID)
                             }
-                        ),
-                    imagePreviewURL: $imagePreviewURL
+                        )
                 )
                 .installAppEnvironment(models)
             }
@@ -194,6 +192,7 @@ struct ContentPeopleSheetView: View {
                 activeChannel: locationChannelsModel.selectedChannel
             )
         )
+        .imagePreviewHost(isPresented: $isImagePreviewPresented)
         .voiceAndBluetoothAlerts(
             voiceRecordingVM: voiceRecordingVM,
             appChromeModel: appChromeModel,

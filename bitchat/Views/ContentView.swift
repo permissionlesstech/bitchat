@@ -251,10 +251,9 @@ struct ContentView: View {
     @State private var showWalkieTalkieSheet = false
     @State private var showSidebar = false
     @State private var pendingRootOpenConversationPeerID: PeerID?
-    @State private var pendingRootImagePreviewURL: URL?
     @State private var isAtBottomPublic = true
     @State private var isAtBottomPrivate = true
-    @State private var imagePreviewURL: URL?
+    @State private var isImagePreviewPresented = false
     @State private var mediaPickerMode: MediaPickerMode?
     @ScaledMetric(relativeTo: .body) private var headerHeight: CGFloat = 44
     @State private var windowCountPublic: Int = TransportConfig.uiWindowInitialCountPublic
@@ -313,7 +312,7 @@ struct ContentView: View {
         ContentRootModalPresentationState(
             appChromeModel: appChromeModel,
             isPeopleSheetPresented: isPeopleSheetPresented,
-            isImagePreviewPresented: imagePreviewURL != nil,
+            isImagePreviewPresented: isImagePreviewPresented,
             isVoiceAlertPresented: includingVoiceAlert && voiceRecordingVM.showAlert,
             isMediaPickerPresented: mediaPickerMode != nil,
             isOnboardingPresented: showOnboardingSheet,
@@ -584,7 +583,6 @@ struct ContentView: View {
                 ContentPeopleSheetView(
                     showSidebar: $showSidebar,
                     draftModel: draftModel,
-                    imagePreviewURL: $imagePreviewURL,
                     windowCountPrivate: $windowCountPrivate,
                     isAtBottomPrivate: $isAtBottomPrivate,
                     isTextFieldFocused: $isTextFieldFocused,
@@ -658,9 +656,6 @@ struct ContentView: View {
                     if !isSplitLayout {
                         showSidebar = true
                     }
-                } else if let previewURL = pendingRootImagePreviewURL {
-                    pendingRootImagePreviewURL = nil
-                    imagePreviewURL = previewURL
                 }
             }
         ) {
@@ -678,12 +673,8 @@ struct ContentView: View {
                         },
                         onOpenConversation: { targetPeerID in
                             pendingRootOpenConversationPeerID = targetPeerID
-                        },
-                        onOpenImagePreview: { url in
-                            pendingRootImagePreviewURL = url
                         }
-                    ),
-                    imagePreviewURL: $imagePreviewURL
+                    )
                 )
                 .installAppEnvironment(models)
             }
@@ -704,18 +695,7 @@ struct ContentView: View {
             destination: currentMediaDestination
         )
         .modifier(LegacyPrivateMediaConsentAlertModifier(isActive: !isPeopleSheetPresented))
-        .sheet(isPresented: Binding(
-            get: { imagePreviewURL != nil },
-            set: { presenting in
-                if !presenting {
-                    imagePreviewURL = nil
-                }
-            }
-        )) {
-            if let url = imagePreviewURL {
-                ImagePreviewView(url: url)
-            }
-        }
+        .imagePreviewHost(isPresented: $isImagePreviewPresented)
         .voiceAndBluetoothAlerts(
             voiceRecordingVM: voiceRecordingVM,
             appChromeModel: appChromeModel,
@@ -921,7 +901,6 @@ struct ContentView: View {
         InlinePrivateDetailPane(
             showSidebar: $showSidebar,
             draftModel: draftModel,
-            imagePreviewURL: $imagePreviewURL,
             windowCountPrivate: $windowCountPrivate,
             isAtBottomPrivate: $isAtBottomPrivate,
             isTextFieldFocused: $isTextFieldFocused,
@@ -1343,7 +1322,6 @@ struct ContentView: View {
     private var publicMessageList: some View {
         PublicMessageListView(
             isAtBottom: $isAtBottomPublic,
-            imagePreviewURL: $imagePreviewURL,
             windowCountPublic: $windowCountPublic,
             showSidebar: $showSidebar,
             isTextFieldFocused: $isTextFieldFocused,

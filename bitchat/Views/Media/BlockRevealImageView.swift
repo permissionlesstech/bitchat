@@ -21,7 +21,7 @@ struct BlockRevealImageView: View {
 
     @State private var platformImage: PlatformImage?
     @State private var aspectRatio: CGFloat = 1
-    @State private var isBlurred: Bool = false
+    @State private var isBlurred: Bool
     @State private var showDeleteConfirmation = false
     @State private var loadFailed = false
     @State private var loadGeneration: Int = 0
@@ -60,6 +60,7 @@ struct BlockRevealImageView: View {
         self.initiallyBlurred = initiallyBlurred
         self.onOpen = onOpen
         self.onDelete = onDelete
+        self._isBlurred = State(initialValue: initiallyBlurred)
     }
 
     private var fraction: Double {
@@ -96,8 +97,12 @@ struct BlockRevealImageView: View {
         }
         .simultaneousGesture(hideSwipe)
         .onAppear {
-            isBlurred = initiallyBlurred
-            loadImage(maxPixelSize: initiallyBlurred ? ImageDownsampler.blurredPreviewMaxPixelSize : ImageDownsampler.inlineMaxPixelSize)
+            let targetMaxPixelSize = isBlurred
+                ? ImageDownsampler.blurredPreviewMaxPixelSize
+                : ImageDownsampler.inlineMaxPixelSize
+            if platformImage == nil || loadedMaxPixelSize < targetMaxPixelSize {
+                loadImage(maxPixelSize: targetMaxPixelSize)
+            }
         }
         .onChange(of: url) {
             isBlurred = initiallyBlurred
