@@ -159,7 +159,6 @@ extension ChatPrivateConversationContext {
         notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
     }
     var sendReadReceiptsEnabled: Bool { true }
-    var isNostrRelayConnected: Bool { true }
     var usesConfirmedNostrPrivateSend: Bool { false }
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }

@@ -27,14 +27,6 @@ protocol NetworkActivationRelayControlling: AnyObject {
     func recoverFailedRelays()
 }
 
-extension NetworkActivationRelayControlling {
-    func resetForNetworkRecovery() {
-        connect()
-    }
-
-    func recoverFailedRelays() {}
-}
-
 protocol NetworkActivationProxyControlling: AnyObject {
     func setProxyMode(useTor: Bool)
 }
