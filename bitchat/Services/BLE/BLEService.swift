@@ -101,11 +101,10 @@ final class BLEService: NSObject {
     // (engine-confined).
     var lastPrekeyBundleSentAt: Date?
     // Prekey bundles that arrived before Noise authentication (0x21) bound
-    // their owner's signing key. We retain the latest such bundle per owner
-    // (bounded) and re-attempt attribution when that key arrives.
+    // their owner's signing key. Latest bundle per owner, capped, and aged
+    // out so unattributable entries cannot fill the stash forever.
     // Engine-confined.
-    var pendingPrekeyBundles: [PeerID: BitchatPacket] = [:]
-    static let pendingPrekeyBundleCap = 64
+    var pendingPrekeyBundles = BLEPendingPrekeyBundleStore()
     // Gateway mode: sink for received nostrCarrier packets (set by app
     // wiring, called on the main actor after transport-level checks) and the
     // runtime-toggled capability bits ORed into `PeerCapabilities.localSupported`

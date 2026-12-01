@@ -464,10 +464,7 @@ extension BLEService {
             // prekey sealing uses Noise X against the prekey alone, so a forged
             // first-contact announce + bundle would let an attacker decrypt mail
             // that static-key sealing would have protected.
-            if pendingPrekeyBundles[owner] != nil
-                || pendingPrekeyBundles.count < Self.pendingPrekeyBundleCap {
-                pendingPrekeyBundles[owner] = packet
-            }
+            pendingPrekeyBundles.stash(packet, for: owner)
             SecureLogger.debug("🔑 Deferring prekey bundle without a Noise-authenticated signing key (owner \(owner.id.prefix(8))…)", category: .security)
             return false
         }
@@ -495,10 +492,13 @@ extension BLEService {
     /// bound this owner's signing key. Called from `handleAnnounce` and
     /// `handleAuthenticatedPeerState` on messageQueue.
     func drainPendingPrekeyBundles(for owner: PeerID) {
-        guard let packet = pendingPrekeyBundles[owner],
-              let bundle = PrekeyBundle.decode(packet.payload),
-              let signingKey = authenticatedSigningKey(forNoiseKey: bundle.noiseStaticPublicKey) else { return }
-        pendingPrekeyBundles.removeValue(forKey: owner)
+        guard let packet = pendingPrekeyBundles.peek(for: owner) else { return }
+        guard let bundle = PrekeyBundle.decode(packet.payload) else {
+            pendingPrekeyBundles.remove(for: owner)
+            return
+        }
+        guard let signingKey = authenticatedSigningKey(forNoiseKey: bundle.noiseStaticPublicKey) else { return }
+        pendingPrekeyBundles.remove(for: owner)
         ingestVerifiedPrekeyBundle(bundle, packet: packet, owner: owner, signingKey: signingKey)
     }
 

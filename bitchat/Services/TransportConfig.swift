@@ -453,4 +453,10 @@ enum TransportConfig {
     // announces, keep it alive in peers' gossip stores; changed bundles are
     // sent immediately.
     static let prekeyBundleRebroadcastSeconds: TimeInterval = 60 * 60
+    // Bundles that arrive before their owner's announce are unverified, and
+    // anyone can mint one for an owner that never announces. Cap the stash
+    // and age it out. TTL stays above messageDedupMaxAgeSeconds so a delayed
+    // announce can still drain a bundle after duplicate gossip stops.
+    static let prekeyBundlePendingCap: Int = 64
+    static let prekeyBundlePendingTTLSeconds: TimeInterval = 600.0
 }
