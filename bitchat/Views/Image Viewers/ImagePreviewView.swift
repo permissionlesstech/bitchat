@@ -2,15 +2,196 @@
 // ImagePreviewView.swift
 // bitchat
 //
-// Fullscreen media viewer with pinch/double-tap zoom, pan, native share,
-// and floating Liquid Glass controls.
+// Fullscreen media lightbox with scoped presentation host, pinch/double-tap
+// zoom, bounded pan, interactive swipe-down dismiss, native share/save, and
+// floating Liquid Glass controls.
 // This is free and unencumbered software released into the public domain.
 //
 
 import SwiftUI
-#if os(macOS)
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
 import BitLogger
 #endif
+
+/// Identifiable payload passed to item-based modal presenters so opening an
+/// image never races with SwiftUI's boolean `.sheet`/`.fullScreenCover` state.
+struct PresentedImagePreview: Identifiable, Equatable {
+    let id: UUID
+    let url: URL
+
+    init(id: UUID = UUID(), url: URL) {
+        self.id = id
+        self.url = url
+    }
+}
+
+/// Environment action resolved by the nearest ancestor `.imagePreviewHost(...)`
+/// modal boundary (root view, DM/people sheet, or contact detail sheet), so
+/// opening an image always presents directly on top of the active surface
+/// instead of deadlocking behind an open parent sheet.
+struct OpenImagePreviewAction {
+    private let handler: (URL) -> Void
+
+    init(_ handler: @escaping (URL) -> Void = { _ in }) {
+        self.handler = handler
+    }
+
+    func callAsFunction(_ url: URL) {
+        handler(url)
+    }
+}
+
+private struct OpenImagePreviewActionKey: EnvironmentKey {
+    static let defaultValue = OpenImagePreviewAction()
+}
+
+extension EnvironmentValues {
+    var openImagePreview: OpenImagePreviewAction {
+        get { self[OpenImagePreviewActionKey.self] }
+        set { self[OpenImagePreviewActionKey.self] = newValue }
+    }
+}
+
+private struct ImagePreviewHostModifier: ViewModifier {
+    var isPresented: Binding<Bool>?
+    @State private var presentedImage: PresentedImagePreview?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openImagePreview, OpenImagePreviewAction { url in
+                #if os(iOS)
+                UIApplication.shared.sendAction(
+                    #selector(UIResponder.resignFirstResponder),
+                    to: nil,
+                    from: nil,
+                    for: nil
+                )
+                #endif
+                presentedImage = PresentedImagePreview(url: url)
+            })
+            .onChange(of: presentedImage != nil) { _, newValue in
+                isPresented?.wrappedValue = newValue
+            }
+            .onDisappear {
+                if isPresented?.wrappedValue == true {
+                    isPresented?.wrappedValue = false
+                }
+            }
+            .background {
+                // Attach the modal presentation on a dedicated background node
+                // so it never collides with sibling `.fullScreenCover` or
+                // `.sheet` modifiers (e.g. `mediaPickerPresentation`) on the
+                // host view.
+                #if os(iOS)
+                Color.clear
+                    .fullScreenCover(item: $presentedImage) { item in
+                        ImagePreviewView(url: item.url)
+                            .presentationBackground(.clear)
+                    }
+                #else
+                Color.clear
+                    .sheet(item: $presentedImage) { item in
+                        ImagePreviewView(url: item.url)
+                    }
+                #endif
+            }
+    }
+}
+
+extension View {
+    /// Installs a local fullscreen image lightbox host at this modal boundary.
+    /// Descendants trigger it via `@Environment(\.openImagePreview)`.
+    func imagePreviewHost(isPresented: Binding<Bool>? = nil) -> some View {
+        modifier(ImagePreviewHostModifier(isPresented: isPresented))
+    }
+}
+
+/// Pure geometry and gesture decision rules for `ImagePreviewView` so zoom,
+/// pan clamping, and interactive drag-to-dismiss are deterministic and testable.
+enum ImagePreviewZoomPolicy {
+    static let minScale: CGFloat = 1.0
+    static let rubberBandMinScale: CGFloat = 0.85
+    static let maxScale: CGFloat = 5.0
+    static let doubleTapScale: CGFloat = 2.5
+    static let zoomedThreshold: CGFloat = 1.01
+    static let dismissDragDistanceThreshold: CGFloat = 110
+    static let dismissPredictedDistanceThreshold: CGFloat = 160
+
+    static func fittedImageSize(imageSize: CGSize, in containerSize: CGSize) -> CGSize {
+        guard imageSize.width > 0, imageSize.height > 0,
+              containerSize.width > 0, containerSize.height > 0,
+              imageSize.width.isFinite, imageSize.height.isFinite,
+              containerSize.width.isFinite, containerSize.height.isFinite else {
+            return .zero
+        }
+        let scale = min(containerSize.width / imageSize.width, containerSize.height / imageSize.height)
+        return CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+    }
+
+    static func clampedOffset(
+        _ offset: CGSize,
+        scale: CGFloat,
+        imageSize: CGSize,
+        containerSize: CGSize
+    ) -> CGSize {
+        let effectiveScale = max(minScale, scale)
+        guard effectiveScale > zoomedThreshold else { return .zero }
+        let fitted = fittedImageSize(imageSize: imageSize, in: containerSize)
+        guard fitted.width > 0, fitted.height > 0 else { return .zero }
+
+        let maxX = max(0, (fitted.width * effectiveScale - containerSize.width) / 2)
+        let maxY = max(0, (fitted.height * effectiveScale - containerSize.height) / 2)
+        return CGSize(
+            width: min(max(offset.width, -maxX), maxX),
+            height: min(max(offset.height, -maxY), maxY)
+        )
+    }
+
+    /// Computes the clamped pan offset that keeps the double-tapped point
+    /// anchored under the tap location when zooming from 1x to `targetScale`.
+    static func doubleTapZoomOffset(
+        tapLocation: CGPoint,
+        containerSize: CGSize,
+        targetScale: CGFloat,
+        imageSize: CGSize
+    ) -> CGSize {
+        guard containerSize.width > 0, containerSize.height > 0, targetScale > minScale else {
+            return .zero
+        }
+        let dx = tapLocation.x - (containerSize.width / 2)
+        let dy = tapLocation.y - (containerSize.height / 2)
+        let raw = CGSize(
+            width: -dx * (targetScale - 1),
+            height: -dy * (targetScale - 1)
+        )
+        return clampedOffset(raw, scale: targetScale, imageSize: imageSize, containerSize: containerSize)
+    }
+
+    static func shouldDismiss(
+        translation: CGSize,
+        predictedEndTranslation: CGSize
+    ) -> Bool {
+        guard translation.height > 0 else { return false }
+        guard abs(translation.height) >= abs(translation.width) * 0.8 else { return false }
+        return translation.height >= dismissDragDistanceThreshold
+            || predictedEndTranslation.height >= dismissPredictedDistanceThreshold
+    }
+
+    static func dismissBackdropOpacity(for dragHeight: CGFloat) -> Double {
+        guard dragHeight > 0 else { return 1.0 }
+        let progress = min(1.0, Double(dragHeight) / 300.0)
+        return 1.0 - (progress * 0.75)
+    }
+
+    static func dismissScale(for dragHeight: CGFloat) -> CGFloat {
+        guard dragHeight > 0 else { return 1.0 }
+        let progress = min(1.0, dragHeight / 300.0)
+        return 1.0 - (progress * 0.14)
+    }
+}
 
 struct ImagePreviewView: View {
     let url: URL
@@ -22,124 +203,207 @@ struct ImagePreviewView: View {
     #else
     @State private var platformImage: NSImage?
     #endif
-    @State private var zoomScale: CGFloat = 1.0
-    @State private var lastZoomScale: CGFloat = 1.0
+    @State private var loadFailed = false
+    @State private var isChromeVisible = true
+    @State private var zoomScale: CGFloat = ImagePreviewZoomPolicy.minScale
+    @State private var lastZoomScale: CGFloat = ImagePreviewZoomPolicy.minScale
     @State private var panOffset: CGSize = .zero
     @State private var lastPanOffset: CGSize = .zero
+    @State private var dismissDragOffset: CGSize = .zero
+    @State private var isDraggingToDismiss = false
+
+    init(url: URL) {
+        self.url = url
+        // Seed immediately with the cached full-screen or inline bitmap so the
+        // lightbox opens without a blank spinner flash while full-res decodes.
+        let seeded = ImageDownsampler.cachedImage(
+            for: url,
+            maxPixelSize: ImageDownsampler.fullScreenMaxPixelSize
+        ) ?? ImageDownsampler.cachedImage(
+            for: url,
+            maxPixelSize: ImageDownsampler.inlineMaxPixelSize
+        )
+        _platformImage = State(initialValue: seeded)
+    }
+
+    private var isZoomed: Bool {
+        zoomScale > ImagePreviewZoomPolicy.zoomedThreshold
+    }
+
+    private var backdropOpacity: Double {
+        ImagePreviewZoomPolicy.dismissBackdropOpacity(for: dismissDragOffset.height)
+    }
+
+    private var activeImageSize: CGSize {
+        platformImage?.size ?? .zero
+    }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { proxy in
+            let containerSize = proxy.size
+            let dragScale = ImagePreviewZoomPolicy.dismissScale(for: dismissDragOffset.height)
 
-            Group {
-                if let image = platformImage {
-                    Image(platformImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                } else {
-                    ProgressView()
-                        .progressViewStyle(.circular)
-                        .tint(.white)
-                }
-            }
-            .scaleEffect(zoomScale)
-            .offset(panOffset)
-            .padding()
-            .gesture(
-                MagnificationGesture()
-                    .onChanged { value in
-                        let next = lastZoomScale * value
-                        zoomScale = min(max(next, 1.0), 4.0)
-                    }
-                    .onEnded { _ in
-                        lastZoomScale = zoomScale
-                        if zoomScale <= 1.02 {
-                            resetZoom()
-                        }
-                    }
-            )
-            .simultaneousGesture(
-                DragGesture()
-                    .onChanged { value in
-                        guard zoomScale > 1.01 else { return }
-                        panOffset = CGSize(
-                            width: lastPanOffset.width + value.translation.width,
-                            height: lastPanOffset.height + value.translation.height
-                        )
-                    }
-                    .onEnded { _ in
-                        guard zoomScale > 1.01 else { return }
-                        lastPanOffset = panOffset
-                    }
-            )
-            .onTapGesture(count: 2) {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                    if zoomScale > 1.05 {
-                        resetZoom()
-                    } else {
-                        zoomScale = 2.5
-                        lastZoomScale = 2.5
-                    }
-                }
-            }
+            ZStack {
+                Color.black
+                    .opacity(backdropOpacity)
+                    .ignoresSafeArea()
 
-            VStack {
-                HStack {
-                    Spacer()
-                    Button(action: { dismiss() }) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.white)
-                            .frame(width: 36, height: 36)
-                            .background(.ultraThinMaterial, in: Circle())
-                            .overlay(
-                                Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
+                Group {
+                    if let image = platformImage {
+                        Image(platformImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: containerSize.width, maxHeight: containerSize.height)
+                    } else if loadFailed {
+                        VStack(spacing: 10) {
+                            Image(systemName: "photo")
+                                .font(.system(size: 32, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.7))
+                            Text(
+                                String(
+                                    localized: "media.image.accessibility.unavailable",
+                                    defaultValue: "Image unavailable",
+                                    comment: "Fallback label when a full-screen image file could not be loaded"
+                                )
                             )
+                            .bitchatFont(size: 14, weight: .medium)
+                            .foregroundColor(.white.opacity(0.75))
+                        }
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .tint(.white)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(String(localized: "close", defaultValue: "Close", comment: "Button to dismiss fullscreen media viewer"))
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 16)
+                .scaleEffect(zoomScale * dragScale)
+                .offset(
+                    x: panOffset.width + dismissDragOffset.width,
+                    y: panOffset.height + dismissDragOffset.height
+                )
+                .frame(width: containerSize.width, height: containerSize.height)
+                .contentShape(Rectangle())
+                .gesture(
+                    SpatialTapGesture(count: 2)
+                        .onEnded { value in
+                            handleDoubleTap(at: value.location, in: containerSize)
+                        }
+                        .exclusively(
+                            before: TapGesture(count: 1).onEnded {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    isChromeVisible.toggle()
+                                }
+                            }
+                        )
+                )
+                .simultaneousGesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            guard platformImage != nil, !isDraggingToDismiss else { return }
+                            let raw = lastZoomScale * value.magnification
+                            let nextScale = min(
+                                max(raw, ImagePreviewZoomPolicy.rubberBandMinScale),
+                                ImagePreviewZoomPolicy.maxScale
+                            )
+                            zoomScale = nextScale
+                            panOffset = ImagePreviewZoomPolicy.clampedOffset(
+                                lastPanOffset,
+                                scale: nextScale,
+                                imageSize: activeImageSize,
+                                containerSize: containerSize
+                            )
+                        }
+                        .onEnded { _ in
+                            guard platformImage != nil else { return }
+                            if zoomScale <= ImagePreviewZoomPolicy.zoomedThreshold {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    resetZoom()
+                                }
+                            } else {
+                                lastZoomScale = zoomScale
+                                let clamped = ImagePreviewZoomPolicy.clampedOffset(
+                                    panOffset,
+                                    scale: zoomScale,
+                                    imageSize: activeImageSize,
+                                    containerSize: containerSize
+                                )
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                                    panOffset = clamped
+                                    lastPanOffset = clamped
+                                }
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 8)
+                        .onChanged { value in
+                            if isZoomed {
+                                let proposed = CGSize(
+                                    width: lastPanOffset.width + value.translation.width,
+                                    height: lastPanOffset.height + value.translation.height
+                                )
+                                panOffset = ImagePreviewZoomPolicy.clampedOffset(
+                                    proposed,
+                                    scale: zoomScale,
+                                    imageSize: activeImageSize,
+                                    containerSize: containerSize
+                                )
+                            } else {
+                                #if os(iOS)
+                                if !isDraggingToDismiss {
+                                    guard value.translation.height > 0,
+                                          abs(value.translation.height) >= abs(value.translation.width) * 0.8 else {
+                                        return
+                                    }
+                                    isDraggingToDismiss = true
+                                }
+                                dismissDragOffset = CGSize(
+                                    width: value.translation.width * 0.35,
+                                    height: max(0, value.translation.height)
+                                )
+                                #endif
+                            }
+                        }
+                        .onEnded { value in
+                            if isZoomed {
+                                lastPanOffset = panOffset
+                            } else if isDraggingToDismiss {
+                                #if os(iOS)
+                                if ImagePreviewZoomPolicy.shouldDismiss(
+                                    translation: value.translation,
+                                    predictedEndTranslation: value.predictedEndTranslation
+                                ) {
+                                    dismiss()
+                                } else {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                        dismissDragOffset = .zero
+                                        isDraggingToDismiss = false
+                                    }
+                                }
+                                #endif
+                            }
+                        }
+                )
 
-                Spacer()
-
-                HStack(spacing: 12) {
-                    ShareLink(item: url) {
-                        Label(
-                            String(localized: "common.share", defaultValue: "Share", comment: "Button to share media"),
-                            systemImage: "square.and.arrow.up"
-                        )
-                        .font(.bitchatSystem(size: 14, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(
-                            Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    Button(action: saveCopy) {
-                        Label(
-                            String(localized: "save", defaultValue: "Save", comment: "Button to save media to device"),
-                            systemImage: "square.and.arrow.down"
-                        )
-                        .font(.bitchatSystem(size: 14, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(
-                            Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.bottom, 28)
+                chromeOverlay(containerSize: containerSize)
+                    .opacity(isChromeVisible && !isDraggingToDismiss ? 1 : 0)
+                    .allowsHitTesting(isChromeVisible && !isDraggingToDismiss)
+            }
+            .onChange(of: containerSize) { _, newSize in
+                guard isZoomed else { return }
+                let clamped = ImagePreviewZoomPolicy.clampedOffset(
+                    panOffset,
+                    scale: zoomScale,
+                    imageSize: activeImageSize,
+                    containerSize: newSize
+                )
+                panOffset = clamped
+                lastPanOffset = clamped
             }
         }
+        .preferredColorScheme(.dark)
+        #if os(macOS)
+        .frame(minWidth: 520, idealWidth: 760, minHeight: 420, idealHeight: 580)
+        #endif
         .onAppear(perform: loadImage)
         #if os(iOS)
         .sheet(isPresented: $showExporter) {
@@ -148,9 +412,169 @@ struct ImagePreviewView: View {
         #endif
     }
 
+    @ViewBuilder
+    private func chromeOverlay(containerSize: CGSize) -> some View {
+        VStack {
+            HStack {
+                if isZoomed {
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                            resetZoom()
+                        }
+                    } label: {
+                        Text(verbatim: "\(Int((zoomScale * 100).rounded()))%")
+                            .bitchatFont(size: 12, weight: .semibold)
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(
+                                Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+
+                Button(action: { dismiss() }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(
+                            Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel(String(localized: "close", defaultValue: "Close", comment: "Button to dismiss fullscreen media viewer"))
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+
+            Spacer()
+
+            HStack(spacing: 12) {
+                #if os(macOS)
+                HStack(spacing: 4) {
+                    Button {
+                        stepZoom(by: -0.5, containerSize: containerSize)
+                    } label: {
+                        Image(systemName: "minus.magnifyingglass")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(zoomScale <= ImagePreviewZoomPolicy.minScale)
+
+                    Button {
+                        stepZoom(by: 0.5, containerSize: containerSize)
+                    } label: {
+                        Image(systemName: "plus.magnifyingglass")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(zoomScale >= ImagePreviewZoomPolicy.maxScale)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
+                )
+                #endif
+
+                ShareLink(item: url) {
+                    Label(
+                        String(localized: "common.share", defaultValue: "Share", comment: "Button to share media"),
+                        systemImage: "square.and.arrow.up"
+                    )
+                    .font(.bitchatSystem(size: 14, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(
+                        Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Button(action: saveCopy) {
+                    Label(
+                        String(localized: "save", defaultValue: "Save", comment: "Button to save media to device"),
+                        systemImage: "square.and.arrow.down"
+                    )
+                    .font(.bitchatSystem(size: 14, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(
+                        Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.bottom, 28)
+        }
+    }
+
+    private func handleDoubleTap(at location: CGPoint, in containerSize: CGSize) {
+        guard platformImage != nil else { return }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            if isZoomed {
+                resetZoom()
+            } else {
+                let targetScale = ImagePreviewZoomPolicy.doubleTapScale
+                let targetOffset = ImagePreviewZoomPolicy.doubleTapZoomOffset(
+                    tapLocation: location,
+                    containerSize: containerSize,
+                    targetScale: targetScale,
+                    imageSize: activeImageSize
+                )
+                zoomScale = targetScale
+                lastZoomScale = targetScale
+                panOffset = targetOffset
+                lastPanOffset = targetOffset
+            }
+        }
+    }
+
+    #if os(macOS)
+    private func stepZoom(by delta: CGFloat, containerSize: CGSize) {
+        guard platformImage != nil else { return }
+        let targetScale = min(
+            max(zoomScale + delta, ImagePreviewZoomPolicy.minScale),
+            ImagePreviewZoomPolicy.maxScale
+        )
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+            if targetScale <= ImagePreviewZoomPolicy.zoomedThreshold {
+                resetZoom()
+            } else {
+                zoomScale = targetScale
+                lastZoomScale = targetScale
+                let clamped = ImagePreviewZoomPolicy.clampedOffset(
+                    panOffset,
+                    scale: targetScale,
+                    imageSize: activeImageSize,
+                    containerSize: containerSize
+                )
+                panOffset = clamped
+                lastPanOffset = clamped
+            }
+        }
+    }
+    #endif
+
     private func resetZoom() {
-        zoomScale = 1.0
-        lastZoomScale = 1.0
+        zoomScale = ImagePreviewZoomPolicy.minScale
+        lastZoomScale = ImagePreviewZoomPolicy.minScale
         panOffset = .zero
         lastPanOffset = .zero
     }
@@ -162,15 +586,21 @@ struct ImagePreviewView: View {
             maxPixelSize: ImageDownsampler.fullScreenMaxPixelSize
         ) {
             self.platformImage = cached
+            self.loadFailed = false
             return
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let image = ImageDownsampler.loadDownsampledImage(
+            let image = ImageDownsampler.loadDownsampledImage(
                 from: imageURL,
                 maxPixelSize: ImageDownsampler.fullScreenMaxPixelSize
-            ) else { return }
+            )
             DispatchQueue.main.async {
-                self.platformImage = image
+                if let image {
+                    self.platformImage = image
+                    self.loadFailed = false
+                } else if self.platformImage == nil {
+                    self.loadFailed = true
+                }
             }
         }
     }

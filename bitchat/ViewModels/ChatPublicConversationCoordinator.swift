@@ -76,6 +76,8 @@ protocol ChatPublicConversationContext: ChatIdentityContext {
     func processActionMessage(_ message: BitchatMessage) -> BitchatMessage
     func isMessageBlocked(_ message: BitchatMessage) -> Bool
     func allowPublicMessage(senderKey: String, contentKey: String) -> Bool
+    /// Hides public spam (floods, repeats, link bursts); see `SpamFilter`.
+    var spamFilter: SpamFilter { get }
     /// Buffers a visible-channel message for the batched (~80 ms) pipeline
     /// flush, which commits it to `conversationID` in the store.
     func enqueuePublicMessage(_ message: BitchatMessage, to conversationID: ConversationID)
@@ -423,12 +425,15 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
                         nickname: capturedNickname,
                         teleported: capturedTeleported
                     )
-                    let targetRelays = GeoRelayDirectory.shared.closestRelays(toGeohash: channel.geohash, count: 5)
-                    if targetRelays.isEmpty {
-                        NostrRelayManager.shared.sendEvent(event)
-                    } else {
-                        NostrRelayManager.shared.sendEvent(event, to: targetRelays)
+                    let targetRelays = GeoRelayDirectory.shared.closestRelays(
+                        toGeohash: channel.geohash,
+                        count: TransportConfig.nostrGeoRelayCount
+                    )
+                    guard !targetRelays.isEmpty else {
+                        SecureLogger.warning("Geo: no geohash relays available for \(channel.geohash); refusing default-relay fallback", category: .nostr)
+                        return
                     }
+                    NostrRelayManager.shared.sendEvent(event, to: targetRelays)
                 } catch {
                     SecureLogger.error("❌ Failed to send geohash raw message: \(error)", category: .session)
                 }
@@ -519,6 +524,17 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             if archivedEchoKeys.contains(key) { return false }
         }
 
+        // Local notices carry no sender ID and my own gossip or relay echoes
+        // are not spam, so neither is judged. Duplicates of a judged message
+        // get its first verdict without being counted again.
+        if shouldRateLimit, !isOwnMessage(finalMessage) {
+            let senderKey = normalizedSenderKey(for: finalMessage)
+            if context.spamFilter.shouldHide(finalMessage, senderKey: senderKey) {
+                SecureLogger.debug("🧹 Hiding public spam \(finalMessage.id.prefix(8))…", category: .session)
+                return false
+            }
+        }
+
         let channelMatches: Bool = {
             switch context.activeChannel {
             case .mesh: return !isGeo || isSystem
@@ -576,7 +592,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
 
         let isMentioned = mentions.contains { myTokens.contains($0.normalizedNickname.lowercased()) }
 
-        if isMentioned && !isOwnMessage(message) {
+        if isMentioned && !isOwnMessage(message) && !context.spamFilter.wasHidden(messageID: message.id) {
             let mentionChannel: ChannelID = {
                 if isGeoMessage {
                     if case .location(let channel) = context.activeChannel {
@@ -602,6 +618,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         let hasHugEmoji = message.content.contains("🫂")
         let hasSlapEmoji = message.content.contains("🐟")
         guard hasHugEmoji || hasSlapEmoji else { return }
+        guard !context.spamFilter.wasHidden(messageID: message.id) else { return }
 
         var tokens: [String] = [context.nickname]
         switch context.activeChannel {

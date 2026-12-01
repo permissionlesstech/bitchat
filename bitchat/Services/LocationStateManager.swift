@@ -1,6 +1,7 @@
 import BitLogger
 import Foundation
 import Combine
+import os
 
 #if os(iOS) || os(macOS)
 import CoreLocation
@@ -60,6 +61,14 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     private let cl: LocationStateManaging
     private let geocoder: LocationStateGeocoding
+    /// Dedicated geocoder for bookmark names so live GPS reverse-geocoding
+    /// (`geocoder.cancelGeocode()`) never cancels in-flight bookmark lookups.
+    private let bookmarkGeocoder: LocationStateGeocoding
+    /// Active owner tokens holding `beginLiveRefresh(owner:)` leases so
+    /// repeated calls from the same owner (e.g., Crew Radar "Update Pin")
+    /// remain idempotent while independent surfaces (`NoticesView`,
+    /// `PlacesTabView`, `CrewRadarSheetView`) cannot stop each other's GPS.
+    private var liveRefreshOwners: Set<String> = []
 
     // MARK: - Persistence Keys
 
@@ -121,7 +130,24 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     private var teleportedSet: Set<String> = []
     private var bookmarkMembership: Set<String> = []
     private var resolvingNames: Set<String> = []
+    /// Geohashes whose resolved names were populated in-memory for an active,
+    /// unbookmarked remote destination (teleport/invite) and must not be
+    /// persisted to `bookmarkNamesKey` unless explicitly bookmarked.
+    private var transientDestinationGeohashes: Set<String> = []
+    /// Tracks the latest channel requested via `select(_:)` synchronously so
+    /// fast geocoder completions before the main-actor selection Task finishes
+    /// still recognize the active destination.
+    private var pendingSelectedChannel: ChannelID?
+    private var panicGeneration: UInt64 = 0
     private let storage: UserDefaults
+
+    /// Monotonic counters fencing async fix and reverse-geocode commits across
+    /// permission revocations, panic wipes, and overlapping lookups.
+    private struct AuthorizationFence {
+        var authorizationEpoch: UInt64 = 0
+        var geocodeGeneration: UInt64 = 0
+    }
+    private let fenceLock = OSAllocatedUnfairLock(initialState: AuthorizationFence())
 
     // MARK: - Initialization
 
@@ -129,6 +155,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         self.storage = .standard
         self.cl = CLLocationManager()
         self.geocoder = CLGeocoderAdapter()
+        self.bookmarkGeocoder = CLGeocoderAdapter()
         super.init()
 
         // Skip CoreLocation setup in test environments
@@ -150,6 +177,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         self.storage = storage
         self.cl = CLLocationManager()
         self.geocoder = CLGeocoderAdapter()
+        self.bookmarkGeocoder = CLGeocoderAdapter()
         super.init()
         loadPersistedState()
     }
@@ -158,11 +186,13 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         storage: UserDefaults,
         locationManager: LocationStateManaging,
         geocoder: LocationStateGeocoding,
+        bookmarkGeocoder: LocationStateGeocoding? = nil,
         shouldInitializeCoreLocation: Bool
     ) {
         self.storage = storage
         self.cl = locationManager
         self.geocoder = geocoder
+        self.bookmarkGeocoder = bookmarkGeocoder ?? geocoder
         super.init()
         loadPersistedState()
         guard shouldInitializeCoreLocation else { return }
@@ -228,19 +258,11 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     }
 
     private func initializePermissionState() {
-        let status = cl.authorizationStatus
-        updatePermissionState(from: status)
+        let state = updatePermissionState(from: cl.authorizationStatus)
 
         // Fall back to persisted teleport state if no location authorization
-        switch status {
-        case .authorizedAlways, .authorizedWhenInUse, .authorized:
-            break
-        case .notDetermined, .restricted, .denied:
-            fallthrough
-        @unknown default:
-            if case .location(let ch) = selectedChannel {
-                teleported = teleportedSet.contains(ch.geohash)
-            }
+        if state != .authorized, case .location(let ch) = selectedChannel {
+            teleported = teleportedSet.contains(ch.geohash)
         }
     }
 
@@ -248,18 +270,13 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     func enableLocationChannels() {
         let status = cl.authorizationStatus
-        switch status {
-        case .notDetermined:
+        if status == .notDetermined {
             cl.requestWhenInUseAuthorization()
-        case .restricted:
-            Task { @MainActor in self.permissionState = .restricted }
-        case .denied:
-            Task { @MainActor in self.permissionState = .denied }
-        case .authorizedAlways, .authorizedWhenInUse, .authorized:
-            Task { @MainActor in self.permissionState = .authorized }
+            return
+        }
+        let newState = updatePermissionState(from: status)
+        if newState == .authorized {
             requestOneShotLocation()
-        @unknown default:
-            Task { @MainActor in self.permissionState = .restricted }
         }
     }
 
@@ -269,15 +286,25 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         }
     }
 
-    func beginLiveRefresh() {
+    func beginLiveRefresh(owner: String = "default") {
         guard permissionState == .authorized else { return }
-        cl.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
-        cl.distanceFilter = TransportConfig.locationDistanceFilterLiveMeters
-        cl.startUpdatingLocation()
+        let wasEmpty = liveRefreshOwners.isEmpty
+        liveRefreshOwners.insert(owner)
+        if wasEmpty {
+            cl.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+            cl.distanceFilter = TransportConfig.locationDistanceFilterLiveMeters
+            cl.startUpdatingLocation()
+        }
         requestOneShotLocation()
     }
 
-    func endLiveRefresh() {
+    func endLiveRefresh(owner: String = "default", force: Bool = false) {
+        if force {
+            liveRefreshOwners.removeAll()
+        } else {
+            liveRefreshOwners.remove(owner)
+            guard liveRefreshOwners.isEmpty else { return }
+        }
         cl.stopUpdatingLocation()
         cl.desiredAccuracy = kCLLocationAccuracyHundredMeters
         cl.distanceFilter = TransportConfig.locationDistanceFilterMeters
@@ -286,8 +313,15 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     // MARK: - Public API (Channel Selection)
 
     func select(_ channel: ChannelID) {
+        let generation = panicGeneration
+        pendingSelectedChannel = channel
         Task { @MainActor in
+            guard self.panicGeneration == generation else { return }
             self.selectedChannel = channel
+            if self.pendingSelectedChannel == channel {
+                self.pendingSelectedChannel = nil
+            }
+            self.pruneStaleTransientDestinationNames()
             if let data = try? JSONEncoder().encode(channel) {
                 self.storage.set(data, forKey: self.selectedChannelKey)
             }
@@ -343,6 +377,9 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         bookmarks.insert(gh, at: 0)
         bookmarkMembership.insert(gh)
         persistBookmarks()
+        if transientDestinationGeohashes.remove(gh) != nil, bookmarkNames[gh] != nil {
+            persistBookmarkNames()
+        }
         resolveBookmarkNameIfNeeded(for: gh)
     }
 
@@ -353,6 +390,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             bookmarks.remove(at: idx)
         }
         bookmarkMembership.remove(gh)
+        transientDestinationGeohashes.remove(gh)
         if bookmarkNames.removeValue(forKey: gh) != nil {
             persistBookmarkNames()
         }
@@ -384,19 +422,22 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         // A fix CoreLocation queued before a revocation can still arrive
         // after it. It must not refill the channels the revocation cleared,
         // nor go out for geocoding.
+        let authEpoch = fenceLock.withLock { $0.authorizationEpoch }
         guard isAuthorizedNow, let loc = locations.last else { return }
         if crewCoordinateCaptureEnabled && PrivacyModeSettings.currentMode(in: storage) != .stealth {
             let coord = loc.coordinate
             let accuracy = loc.horizontalAccuracy > 0 ? loc.horizontalAccuracy : 15
             let fixTimestamp = loc.timestamp
             Task { @MainActor in
+                guard self.permissionState == .authorized,
+                      self.fenceLock.withLock({ $0.authorizationEpoch }) == authEpoch else { return }
                 self.latestCrewCoordinate = coord
                 self.latestCrewAccuracyMeters = accuracy
                 self.latestCrewFixTimestamp = fixTimestamp
             }
         }
-        computeChannels(from: loc.coordinate)
-        reverseGeocodeLocation(loc)
+        computeChannels(from: loc.coordinate, authorizationEpoch: authEpoch)
+        reverseGeocodeLocation(loc, authorizationEpoch: authEpoch)
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
@@ -405,33 +446,46 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     // MARK: - Private Helpers (Permission)
 
+    private static func permissionState(for status: CLAuthorizationStatus) -> PermissionState {
+        switch status {
+        case .notDetermined: return .notDetermined
+        case .restricted: return .restricted
+        case .denied: return .denied
+        case .authorizedAlways, .authorizedWhenInUse, .authorized: return .authorized
+        @unknown default: return .restricted
+        }
+    }
+
     /// CoreLocation's current answer. `permissionState` trails it by a
     /// main-actor hop, so a callback that arrives in between checks this.
     private var isAuthorizedNow: Bool {
-        switch cl.authorizationStatus {
-        case .authorizedAlways, .authorizedWhenInUse, .authorized: return true
-        default: return false
-        }
+        Self.permissionState(for: cl.authorizationStatus) == .authorized
     }
 
     @discardableResult
     private func updatePermissionState(from status: CLAuthorizationStatus) -> PermissionState {
-        let newState: PermissionState
-        switch status {
-        case .notDetermined: newState = .notDetermined
-        case .restricted: newState = .restricted
-        case .denied: newState = .denied
-        case .authorizedAlways, .authorizedWhenInUse, .authorized: newState = .authorized
-        @unknown default: newState = .restricted
-        }
+        let newState = Self.permissionState(for: status)
         // Do not rely on a mounted SwiftUI consumer to stop high-accuracy
         // updates. Authorization can change while the app is backgrounded,
         // and stopping here also closes the gap before the published state is
         // delivered on the main actor.
+        let epoch: UInt64
         if newState != .authorized {
-            endLiveRefresh()
+            epoch = fenceLock.withLock { fence in
+                fence.authorizationEpoch &+= 1
+                fence.geocodeGeneration &+= 1
+                return fence.authorizationEpoch
+            }
+            endLiveRefresh(force: true)
+            // Do not cancel `geocoder` here: when tests inject a single shared
+            // mock geocoder, bookmark name lookups do not depend on location
+            // access. The epoch bump already drops any in-flight device lookup.
+        } else {
+            epoch = fenceLock.withLock { $0.authorizationEpoch }
         }
         Task { @MainActor in
+            // Drop stale updates if a newer revocation already bumped the epoch.
+            guard self.fenceLock.withLock({ $0.authorizationEpoch }) == epoch else { return }
             // Fail closed: the last fix says where this device was, and
             // presence, the bridge and the channel list all read it. Forget
             // it here rather than rely on every reader checking permission,
@@ -452,7 +506,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     // MARK: - Private Helpers (Channel Computation)
 
-    private func computeChannels(from coord: CLLocationCoordinate2D) {
+    private func computeChannels(from coord: CLLocationCoordinate2D, authorizationEpoch: UInt64) {
         let levels = GeohashChannelLevel.allCases
         var result: [GeohashChannel] = []
         for level in levels {
@@ -460,6 +514,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             result.append(GeohashChannel(level: level, geohash: gh))
         }
         Task { @MainActor in
+            guard self.permissionState == .authorized,
+                  self.fenceLock.withLock({ $0.authorizationEpoch }) == authorizationEpoch else { return }
             self.availableChannels = result
             switch self.selectedChannel {
             case .mesh:
@@ -481,17 +537,31 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     // MARK: - Private Helpers (Geocoding)
 
-    private func reverseGeocodeLocation(_ location: CLLocation) {
+    private func reverseGeocodeLocation(_ location: CLLocation, authorizationEpoch: UInt64) {
+        // Stealth Mode never sends device coordinates to Apple's clearnet
+        // CLGeocoder service (which bypasses Tor by OS design).
+        guard PrivacyModeSettings.currentMode(in: storage) != .stealth else { return }
+        let generation = panicGeneration
+        let geocodeGeneration = fenceLock.withLock { fence -> UInt64 in
+            fence.geocodeGeneration &+= 1
+            return fence.geocodeGeneration
+        }
         geocoder.cancelGeocode()
         geocoder.reverseGeocodeLocation(location) { [weak self] placemarks, _ in
             guard let self = self else { return }
             if let pm = placemarks?.first {
                 let names = self.locationNamesByLevel(from: pm)
                 Task { @MainActor in
-                    // The lookup can outlast a revocation that cleared the
-                    // names. Main-actor tasks run in order, so this sees the
-                    // published state of any revocation that came first.
-                    guard self.permissionState == .authorized else { return }
+                    // Drop any lookup from before a revocation (even if access
+                    // was later re-granted), superseded by a newer fix, or
+                    // invalidated by a panic wipe.
+                    let matchesFence = self.fenceLock.withLock { fence in
+                        fence.authorizationEpoch == authorizationEpoch &&
+                        fence.geocodeGeneration == geocodeGeneration
+                    }
+                    guard self.panicGeneration == generation,
+                          self.permissionState == .authorized,
+                          matchesFence else { return }
                     self.locationNames = names
                 }
             }
@@ -534,9 +604,13 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     }
 
     func resolveBookmarkNameIfNeeded(for geohash: String) {
+        // Stealth Mode avoids clearnet Apple Maps reverse geocoding for
+        // bookmarked coordinates as well.
+        guard PrivacyModeSettings.currentMode(in: storage) != .stealth else { return }
         let gh = Self.normalizeGeohash(geohash)
         guard !gh.isEmpty, bookmarkNames[gh] == nil, !resolvingNames.contains(gh) else { return }
         resolvingNames.insert(gh)
+        let generation = panicGeneration
 
         if gh.count <= 2 {
             let b = Geohash.decodeBounds(gh)
@@ -547,66 +621,73 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
                 CLLocation(latitude: b.latMax, longitude: b.lonMin),
                 CLLocation(latitude: b.latMax, longitude: b.lonMax)
             ]
-            resolveCompositeAdminName(geohash: gh, points: pts)
+            resolveCompositeAdminName(geohash: gh, points: pts, generation: generation)
         } else {
             let center = Geohash.decodeCenter(gh)
             let loc = CLLocation(latitude: center.lat, longitude: center.lon)
-            geocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
-                guard let self = self else { return }
-                defer { self.resolvingNames.remove(gh) }
-                if let pm = placemarks?.first,
-                   let name = Self.nameForGeohashLength(gh.count, from: pm),
-                   !name.isEmpty {
-                    DispatchQueue.main.async {
-                        self.bookmarkNames[gh] = name
-                        self.persistBookmarkNames()
-                    }
+            bookmarkGeocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
+                let resolvedName = placemarks?.first.flatMap { Self.nameForGeohashLength(gh.count, from: $0) }
+                DispatchQueue.main.async {
+                    self?.applyResolvedBookmarkName(resolvedName, for: gh, generation: generation)
                 }
             }
         }
     }
 
-    private func resolveCompositeAdminName(geohash gh: String, points: [CLLocation]) {
-        var uniqueRegions: [String] = []
-        var seenRegions = Set<String>()
-        var idx = 0
+    private func resolveCompositeAdminName(geohash gh: String, points: [CLLocation], generation: UInt64) {
+        resolveCompositeAdminNameStep(
+            geohash: gh,
+            points: points,
+            index: 0,
+            uniqueRegions: [],
+            seenRegions: [],
+            generation: generation
+        )
+    }
 
-        func step() {
-            if idx >= points.count {
-                let finalName: String? = {
-                    if uniqueRegions.count >= 2 { return uniqueRegions[0] + " and " + uniqueRegions[1] }
-                    return uniqueRegions.first
-                }()
-                if let finalName = finalName, !finalName.isEmpty {
-                    DispatchQueue.main.async {
-                        self.bookmarkNames[gh] = finalName
-                        self.persistBookmarkNames()
-                    }
-                }
-                self.resolvingNames.remove(gh)
-                return
+    private func resolveCompositeAdminNameStep(
+        geohash gh: String,
+        points: [CLLocation],
+        index: Int,
+        uniqueRegions: [String],
+        seenRegions: Set<String>,
+        generation: UInt64
+    ) {
+        if index >= points.count {
+            let finalName: String? = {
+                if uniqueRegions.count >= 2 { return uniqueRegions[0] + " and " + uniqueRegions[1] }
+                return uniqueRegions.first
+            }()
+            DispatchQueue.main.async { [weak self] in
+                self?.applyResolvedBookmarkName(finalName, for: gh, generation: generation)
             }
-            let loc = points[idx]
-            idx += 1
-            geocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
-                guard self != nil else { return }
-                if let pm = placemarks?.first {
-                    if let country = pm.country, !country.isEmpty {
-                        if !seenRegions.contains(country) {
-                            seenRegions.insert(country)
-                            uniqueRegions.append(country)
-                        }
-                    } else if let admin = pm.administrativeArea,
-                              !admin.isEmpty,
-                              !seenRegions.contains(admin) {
-                        seenRegions.insert(admin)
-                        uniqueRegions.append(admin)
-                    }
-                }
-                step()
-            }
+            return
         }
-        step()
+        let loc = points[index]
+        bookmarkGeocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
+            guard let self else { return }
+            var nextUnique = uniqueRegions
+            var nextSeen = seenRegions
+            if let pm = placemarks?.first {
+                if let country = pm.country, !country.isEmpty {
+                    if nextSeen.insert(country).inserted {
+                        nextUnique.append(country)
+                    }
+                } else if let admin = pm.administrativeArea,
+                          !admin.isEmpty,
+                          nextSeen.insert(admin).inserted {
+                    nextUnique.append(admin)
+                }
+            }
+            self.resolveCompositeAdminNameStep(
+                geohash: gh,
+                points: points,
+                index: index + 1,
+                uniqueRegions: nextUnique,
+                seenRegions: nextSeen,
+                generation: generation
+            )
+        }
     }
 
     private static func nameForGeohashLength(_ len: Int, from pm: CLPlacemark) -> String? {
@@ -632,6 +713,51 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         }
     }
 
+    private func applyResolvedBookmarkName(_ name: String?, for geohash: String, generation: UInt64) {
+        resolvingNames.remove(geohash)
+        guard panicGeneration == generation,
+              let name, !name.isEmpty else { return }
+        let isBookmarked = bookmarkMembership.contains(geohash)
+        guard isBookmarked || isSelectedOrPendingLocationGeohash(geohash) else { return }
+        bookmarkNames[geohash] = name
+        if isBookmarked {
+            transientDestinationGeohashes.remove(geohash)
+            persistBookmarkNames()
+        } else {
+            transientDestinationGeohashes.insert(geohash)
+        }
+    }
+
+    private func isSelectedOrPendingLocationGeohash(_ geohash: String) -> Bool {
+        if case .location(let pending) = pendingSelectedChannel,
+           Self.normalizeGeohash(pending.geohash) == geohash {
+            return true
+        }
+        if case .location(let current) = selectedChannel,
+           Self.normalizeGeohash(current.geohash) == geohash {
+            return true
+        }
+        return false
+    }
+
+    private func pruneStaleTransientDestinationNames() {
+        guard !transientDestinationGeohashes.isEmpty else { return }
+        var removedAny = false
+        for gh in Array(transientDestinationGeohashes) {
+            if bookmarkMembership.contains(gh) {
+                transientDestinationGeohashes.remove(gh)
+            } else if !isSelectedOrPendingLocationGeohash(gh) {
+                transientDestinationGeohashes.remove(gh)
+                if bookmarkNames.removeValue(forKey: gh) != nil {
+                    removedAny = true
+                }
+            }
+        }
+        if removedAny {
+            persistBookmarkNames()
+        }
+    }
+
     private func persistBookmarks() {
         if let data = try? JSONEncoder().encode(bookmarks) {
             storage.set(data, forKey: bookmarksKey)
@@ -639,21 +765,39 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     }
 
     private func persistBookmarkNames() {
-        if let data = try? JSONEncoder().encode(bookmarkNames) {
+        let persisted = bookmarkNames.filter { !transientDestinationGeohashes.contains($0.key) }
+        if let data = try? JSONEncoder().encode(persisted) {
             storage.set(data, forKey: bookmarkNamesKey)
         }
     }
 
     /// Removes all persisted location state and resets the in-memory view.
-    /// Used by the panic wipe — selected channel, teleport set and bookmarks
-    /// (which reveal where the user has been) must not survive on device.
+    /// Used by the panic wipe — selected channel, teleport set, live GPS fixes,
+    /// and bookmarks (which reveal where the user has been) must not survive.
     func panicWipe() {
+        panicGeneration &+= 1
+        fenceLock.withLock { fence in
+            fence.authorizationEpoch &+= 1
+            fence.geocodeGeneration &+= 1
+        }
+        endLiveRefresh(force: true)
+        geocoder.cancelGeocode()
+        bookmarkGeocoder.cancelGeocode()
+        crewCoordinateCaptureEnabled = false
         storage.removeObject(forKey: selectedChannelKey)
         storage.removeObject(forKey: teleportedStoreKey)
         storage.removeObject(forKey: bookmarksKey)
         storage.removeObject(forKey: bookmarkNamesKey)
         teleportedSet.removeAll()
         bookmarkMembership.removeAll()
+        resolvingNames.removeAll()
+        transientDestinationGeohashes.removeAll()
+        pendingSelectedChannel = nil
+        availableChannels = []
+        locationNames = [:]
+        latestCrewCoordinate = nil
+        latestCrewAccuracyMeters = nil
+        latestCrewFixTimestamp = nil
         bookmarks = []
         bookmarkNames = [:]
         teleported = false

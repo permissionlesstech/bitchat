@@ -31,6 +31,7 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
     private(set) var talkerUpdates: [String?] = []
     private(set) var privateMutationLog: [String] = []
     private var readReceiptMessageIDs: Set<String> = []
+    var onRemovePrivateMessage: (() -> Void)?
 
     func isPeerBlocked(_ peerID: PeerID) -> Bool { blockedPeers.contains(peerID) }
     func resolveNickname(for peerID: PeerID) -> String { "alice" }
@@ -47,6 +48,7 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
     func removePrivateMessage(withID messageID: String) -> BitchatMessage? {
         removedMessageIDs.append(messageID)
         privateMutationLog.append("remove:\(messageID)")
+        onRemovePrivateMessage?()
         return nil
     }
     func hasSentReadReceipt(_ messageID: String) -> Bool {
@@ -600,7 +602,7 @@ struct ChatLiveVoiceCoordinatorTests {
         #expect(!coordinator.absorbFinalizedVoiceNote(note))
     }
 
-    @Test func liveBurstEnforcesIncomingMediaQuota() throws {
+    @Test func liveBurstEnforcesIncomingMediaQuota() async throws {
         let (store, incoming, cleanup) = try makeTempStore()
         defer { cleanup() }
 
@@ -614,10 +616,13 @@ struct ChatLiveVoiceCoordinatorTests {
         try setModificationDate(Date(timeIntervalSinceNow: -60), at: newURL)
 
         let context = MockChatLiveVoiceContext()
-        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store)
+        // Use a generous idle timeout so draining the quota eviction queue under loaded
+        // parallel CI runners never fires the default 3s burst idle timeout and deletes `liveURL`.
+        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, idleTimeoutSeconds: 60)
         coordinator.liveVoiceEnabled = { true }
         let burstID = makeBurstID(0x76)
         send(try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
+        await coordinator._test_drainQuotaQueue()
 
         // Oldest evicted, newer survivor + reservation fit under the quota,
         // and the capture file lives under the injected store's base.
@@ -631,16 +636,19 @@ struct ChatLiveVoiceCoordinatorTests {
         #expect(remaining + TransportConfig.pttMaxBurstBytes <= 100 * 1024 * 1024)
     }
 
-    @Test func inFlightLiveCaptureIsNeverEvicted() throws {
+    @Test func inFlightLiveCaptureIsNeverEvicted() async throws {
         let (store, incoming, cleanup) = try makeTempStore()
         defer { cleanup() }
 
         let context = MockChatLiveVoiceContext()
-        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store)
+        // Use a generous idle timeout so writing the 105 MiB quota-trigger file on loaded
+        // CI runners never fires the default 3s burst idle timeout and promotes `liveURL`.
+        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, idleTimeoutSeconds: 60)
         coordinator.liveVoiceEnabled = { true }
         let burstID = makeBurstID(0x77)
         send(try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
         send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 8, count: 60)]))), to: coordinator, from: peer)
+        await coordinator._test_drainQuotaQueue()
         let liveURL = incoming.appendingPathComponent(liveCaptureName(burstID: burstID, peerID: peer))
         #expect(FileManager.default.fileExists(atPath: liveURL.path))
 
@@ -650,10 +658,103 @@ struct ChatLiveVoiceCoordinatorTests {
         let bigURL = incoming.appendingPathComponent("voice_big.m4a")
         try Data(count: 105 * 1024 * 1024).write(to: bigURL)
         send(try #require(VoiceBurstPacket(burstID: makeBurstID(0x78), seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
+        await coordinator._test_drainQuotaQueue()
 
         // Eviction skipped the in-flight partial and deleted the big file.
         #expect(FileManager.default.fileExists(atPath: liveURL.path))
         #expect(!FileManager.default.fileExists(atPath: bigURL.path))
+    }
+
+    @Test func resetForPanicDrainsInFlightAndFencesQueuedQuotaEnforcement() async throws {
+        final class BlockingQuotaFileManager: FileManager, @unchecked Sendable {
+            private let lock = NSLock()
+            private let allowFirstScanExit = DispatchSemaphore(value: 0)
+            private var _scanCount = 0
+            private var _firstScanStarted = false
+            private var _firstScanFinished = false
+
+            var scanCount: Int { lock.withLock { _scanCount } }
+            var firstScanStarted: Bool { lock.withLock { _firstScanStarted } }
+            var firstScanFinished: Bool { lock.withLock { _firstScanFinished } }
+
+            func allowFirstScanToFinish() {
+                allowFirstScanExit.signal()
+            }
+
+            override func contentsOfDirectory(
+                at url: URL,
+                includingPropertiesForKeys keys: [URLResourceKey]?,
+                options mask: FileManager.DirectoryEnumerationOptions = []
+            ) throws -> [URL] {
+                if url.lastPathComponent == "incoming",
+                   url.deletingLastPathComponent().lastPathComponent == "voicenotes" {
+                    let isFirst: Bool = lock.withLock {
+                        _scanCount += 1
+                        return _scanCount == 1
+                    }
+                    if isFirst {
+                        lock.withLock { _firstScanStarted = true }
+                        _ = allowFirstScanExit.wait(timeout: .now() + TestConstants.settleTimeout)
+                        lock.withLock { _firstScanFinished = true }
+                    }
+                }
+                return try super.contentsOfDirectory(
+                    at: url,
+                    includingPropertiesForKeys: keys,
+                    options: mask
+                )
+            }
+        }
+
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ptt-panic-quota-\(UUID().uuidString)", isDirectory: true)
+        let fileManager = BlockingQuotaFileManager()
+        defer {
+            fileManager.allowFirstScanToFinish()
+            try? FileManager.default.removeItem(at: base)
+        }
+        let store = BLEIncomingFileStore(fileManager: fileManager, baseDirectory: base)
+        _ = try store.incomingDirectory(subdirectory: "voicenotes/incoming")
+
+        let context = MockChatLiveVoiceContext()
+        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, sweepsOnInit: false)
+        coordinator.liveVoiceEnabled = { true }
+
+        // Start burst 1 so its quota scan is actively in flight on quotaQueue.
+        send(try #require(VoiceBurstPacket(burstID: makeBurstID(0x81), seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
+        let started = await TestHelpers.waitUntil(
+            { fileManager.firstScanStarted },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(started)
+
+        // Start burst 2 while burst 1 blocks quotaQueue, so burst 2's quota task is queued behind it.
+        send(try #require(VoiceBurstPacket(burstID: makeBurstID(0x82), seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
+
+        var released = false
+        context.onRemovePrivateMessage = {
+            guard !released else { return }
+            released = true
+            DispatchQueue.global().async {
+                Thread.sleep(forTimeInterval: 0.05)
+                fileManager.allowFirstScanToFinish()
+            }
+        }
+
+        coordinator.resetForPanic()
+
+        // The in-flight scan must finish before resetForPanic() returns, and the
+        // queued pre-panic quota closure from burst 2 must be fenced out.
+        #expect(fileManager.firstScanFinished)
+        #expect(fileManager.scanCount == 1)
+
+        await coordinator._test_drainQuotaQueue()
+        #expect(fileManager.scanCount == 1)
+
+        // Post-panic bursts continue enforcing quota normally.
+        send(try #require(VoiceBurstPacket(burstID: makeBurstID(0x83), seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
+        await coordinator._test_drainQuotaQueue()
+        #expect(fileManager.scanCount == 2)
     }
 
     @Test func startupSweepRemovesStaleLiveCapturesOnly() throws {
@@ -792,5 +893,144 @@ struct ChatLiveVoiceCoordinatorTests {
         store.enforceQuota(reservingBytes: 0)
 
         #expect(!FileManager.default.fileExists(atPath: fallbackURL.path))
+    }
+
+    @Test func idleTimeoutFinalizesUnendedBurstAndPromotesFallback() async throws {
+        let (store, incoming, cleanup) = try makeTempStore()
+        defer { cleanup() }
+
+        let context = MockChatLiveVoiceContext()
+        let coordinator = ChatLiveVoiceCoordinator(
+            context: context,
+            fileStore: store,
+            sweepsOnInit: false,
+            idleTimeoutSeconds: 0.05
+        )
+        coordinator.liveVoiceEnabled = { true }
+
+        let burstID = makeBurstID(0x91)
+        let frame = Data(repeating: 0x05, count: 40)
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([frame]))), to: coordinator, from: peer)
+        let bubble = try #require(context.handledPrivateMessages.first)
+        #expect(coordinator.isLiveVoiceMessage(bubble))
+
+        let finalized = await TestHelpers.waitUntil(
+            { !coordinator.isLiveVoiceMessage(bubble) },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(finalized)
+
+        let fallbackURL = incoming.appendingPathComponent(fallbackName(burstID: burstID, peerID: peer))
+        #expect(try Data(contentsOf: fallbackURL) == ADTSFramer.frame(frame))
+    }
+
+    @Test func rescheduleIdleTimeoutExtendsMonotonicDeadlineAndFinalizesAllFrames() async throws {
+        let (store, incoming, cleanup) = try makeTempStore()
+        defer { cleanup() }
+
+        let context = MockChatLiveVoiceContext()
+        let coordinator = ChatLiveVoiceCoordinator(
+            context: context,
+            fileStore: store,
+            sweepsOnInit: false,
+            idleTimeoutSeconds: 0.05
+        )
+        coordinator.liveVoiceEnabled = { true }
+
+        let burstID = makeBurstID(0x94)
+        let frame1 = Data(repeating: 0x05, count: 40)
+        let frame2 = Data(repeating: 0x06, count: 44)
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([frame1]))), to: coordinator, from: peer)
+        let bubble = try #require(context.handledPrivateMessages.first)
+        let firstDeadline = try #require(coordinator._test_idleDeadline(forBurstID: burstID, peerID: peer))
+
+        // Ensure at least one monotonic tick elapses without yielding off MainActor
+        // so the test cannot flake even if the runner stalls before packet 2.
+        let mark = ContinuousClock.now
+        while ContinuousClock.now == mark {
+            continue
+        }
+
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 2, kind: .frames([frame2]))), to: coordinator, from: peer)
+        let extendedDeadline = try #require(coordinator._test_idleDeadline(forBurstID: burstID, peerID: peer))
+        #expect(extendedDeadline > firstDeadline)
+        #expect(coordinator.isLiveVoiceMessage(bubble))
+
+        let finalized = await TestHelpers.waitUntil(
+            { !coordinator.isLiveVoiceMessage(bubble) },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(finalized)
+        #expect(ContinuousClock.now >= extendedDeadline)
+        #expect(coordinator._test_idleDeadline(forBurstID: burstID, peerID: peer) == nil)
+
+        let fallbackURL = incoming.appendingPathComponent(fallbackName(burstID: burstID, peerID: peer))
+        #expect(try Data(contentsOf: fallbackURL) == ADTSFramer.frame(frame1) + ADTSFramer.frame(frame2))
+    }
+
+    @Test func canceledAssemblyIdleTaskDoesNotFinalizeReplacementWithSameBurstID() async throws {
+        let (store, incoming, cleanup) = try makeTempStore()
+        defer { cleanup() }
+
+        let context = MockChatLiveVoiceContext()
+        let coordinator = ChatLiveVoiceCoordinator(
+            context: context,
+            fileStore: store,
+            sweepsOnInit: false,
+            idleTimeoutSeconds: 0.05
+        )
+        coordinator.liveVoiceEnabled = { true }
+
+        let burstID = makeBurstID(0x92)
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
+        let firstBubble = try #require(context.handledPrivateMessages.first)
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .canceled)), to: coordinator, from: peer)
+        #expect(context.removedMessageIDs == [firstBubble.id])
+
+        // Re-open with the same (peer, scope, burstID) and verify the replacement
+        // stays independent and finalizes its own frame cleanly at its deadline.
+        let frame = Data(repeating: 0x07, count: 48)
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([frame]))), to: coordinator, from: peer)
+        let replacementBubble = try #require(context.handledPrivateMessages.last)
+        #expect(replacementBubble.id != firstBubble.id)
+        #expect(coordinator.isLiveVoiceMessage(replacementBubble))
+
+        let finalized = await TestHelpers.waitUntil(
+            { !coordinator.isLiveVoiceMessage(replacementBubble) },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(finalized)
+
+        let fallbackURL = incoming.appendingPathComponent(fallbackName(burstID: burstID, peerID: peer))
+        #expect(try Data(contentsOf: fallbackURL) == ADTSFramer.frame(frame))
+    }
+
+    @Test func idleTaskDoesNotRetainCoordinatorAcrossSleep() async throws {
+        let (store, _, cleanup) = try makeTempStore()
+        defer { cleanup() }
+
+        var context: MockChatLiveVoiceContext? = MockChatLiveVoiceContext()
+        var coordinator: ChatLiveVoiceCoordinator? = ChatLiveVoiceCoordinator(
+            context: try #require(context),
+            fileStore: store,
+            sweepsOnInit: false,
+            idleTimeoutSeconds: 0.05
+        )
+        coordinator?.liveVoiceEnabled = { true }
+        let weakCoordinator = { [weak coordinator] in coordinator }
+
+        let burstID = makeBurstID(0x93)
+        send(
+            try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 0x09, count: 40)]))),
+            to: try #require(coordinator),
+            from: peer
+        )
+        // Let idleTask enter Task.sleep, then drop coordinator and its unowned context.
+        await Task.yield()
+        coordinator = nil
+        context = nil
+        #expect(weakCoordinator() == nil)
+
+        try? await Task.sleep(nanoseconds: 80_000_000)
     }
 }

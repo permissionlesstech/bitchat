@@ -15,7 +15,7 @@ struct MessageRowView: View, Equatable {
     let privatePeer: PeerID?
     let reactions: [AggregatedReaction]
     let isHighlighted: Bool
-    @Binding var imagePreviewURL: URL?
+    let groupPosition: MessageGroupPosition
     @Binding var showSidebar: Bool
     let onInsertMention: (String) -> Void
     let onReply: (MessageReplyTarget) -> Void
@@ -28,7 +28,7 @@ struct MessageRowView: View, Equatable {
         privatePeer: PeerID?,
         reactions: [AggregatedReaction],
         isHighlighted: Bool,
-        imagePreviewURL: Binding<URL?>,
+        groupPosition: MessageGroupPosition = .standalone,
         showSidebar: Binding<Bool>,
         onInsertMention: @escaping (String) -> Void,
         onReply: @escaping (MessageReplyTarget) -> Void,
@@ -41,7 +41,7 @@ struct MessageRowView: View, Equatable {
         self.privatePeer = privatePeer
         self.reactions = reactions
         self.isHighlighted = isHighlighted
-        self._imagePreviewURL = imagePreviewURL
+        self.groupPosition = groupPosition
         self._showSidebar = showSidebar
         self.onInsertMention = onInsertMention
         self.onReply = onReply
@@ -55,6 +55,7 @@ struct MessageRowView: View, Equatable {
             && lhs.privatePeer == rhs.privatePeer
             && lhs.reactions == rhs.reactions
             && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.groupPosition == rhs.groupPosition
     }
 
     var body: some View {
@@ -135,7 +136,8 @@ struct MessageRowView: View, Equatable {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 2)
+            .padding(.top, theme.usesGlassChrome ? (groupPosition.isFirstInGroup ? 4 : 1) : 2)
+            .padding(.bottom, theme.usesGlassChrome ? (groupPosition.isLastInGroup ? 4 : 1) : 2)
     }
 
     @ViewBuilder
@@ -163,7 +165,7 @@ struct MessageRowView: View, Equatable {
                     message: message,
                     descriptor: remoteMedia,
                     privatePeer: privatePeer,
-                    imagePreviewURL: $imagePreviewURL
+                    groupPosition: groupPosition
                 )
                 if !reactions.isEmpty {
                     MessageReactionChipsView(reactions: reactions, onToggleReaction: onReact)
@@ -184,7 +186,7 @@ struct MessageRowView: View, Equatable {
                     message: message,
                     media: media,
                     privatePeer: privatePeer,
-                    imagePreviewURL: $imagePreviewURL
+                    groupPosition: groupPosition
                 )
                 if !reactions.isEmpty {
                     MessageReactionChipsView(reactions: reactions, onToggleReaction: onReact)
@@ -204,6 +206,7 @@ struct MessageRowView: View, Equatable {
                 privatePeer: privatePeer,
                 reactions: reactions,
                 isHighlighted: isHighlighted,
+                groupPosition: groupPosition,
                 onToggleReaction: onReact,
                 onTapQuote: onTapQuote
             )

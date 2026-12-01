@@ -232,8 +232,9 @@ struct SimulatedMeshTests {
         let centralLink = BLEIngressLinkID.central(mesh.linkUUID(from: 1, at: 0))
         let duplicateLink = BLEIngressLinkID.central(mesh.duplicateLinkUUID(from: 1, at: 0))
         let oldBobID = b.service.myPeerID
-        // Both links bind to bob: raw direct announces bind unbound links,
-        // and that happens before duplicate suppression.
+        // Both links bind to bob: the verified announce binds the link it
+        // came in on, and its duplicate copy on the second link binds that
+        // link through `verifiedDirectAnnounceOwners`.
         #expect(a.service._test_linkBinding(centralLink) == oldBobID)
         #expect(a.service._test_linkBinding(duplicateLink) == oldBobID)
 

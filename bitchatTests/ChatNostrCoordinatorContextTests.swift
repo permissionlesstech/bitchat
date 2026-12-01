@@ -10,8 +10,10 @@
 //
 
 import Testing
+import Combine
 import Foundation
 import BitFoundation
+import Tor
 @testable import bitchat
 
 // MARK: - Mock Context
@@ -28,7 +30,7 @@ private final class MockChatNostrContext: ChatNostrContext {
     var geoDmSubscriptionID: String?
     var geoSamplingSubs: [String: String] = [:]
     var lastGeoNotificationAt: [String: Date] = [:]
-    var nostrRelayManager: NostrRelayManager? { nil }
+    var nostrRelayManager: NostrRelayManager?
 
     func setGeoChatSubscriptionID(_ id: String?) { geoSubscriptionID = id }
     func setGeoDmSubscriptionID(_ id: String?) { geoDmSubscriptionID = id }
@@ -78,6 +80,7 @@ private final class MockChatNostrContext: ChatNostrContext {
     func checkForMentions(_ message: BitchatMessage) { mentionCheckedMessageIDs.append(message.id) }
     func sendHapticFeedback(for message: BitchatMessage) { hapticMessageIDs.append(message.id) }
     func parseMentions(from content: String) -> [String] { [] }
+    let spamFilter = SpamFilter()
 
     // Inbound private (geohash DM) payloads
     var nostrKeyMapping: [PeerID: String] = [:]
@@ -603,6 +606,74 @@ struct ChatNostrCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func switchLocationChannel_dropsActiveSamplingAndRestoresDepartedGeohash() async throws {
+        TorManager.shared.setAppForeground(true)
+        let relayManager = makeIsolatedRelayManager()
+        let context = MockChatNostrContext()
+        context.nostrRelayManager = relayManager
+        let coordinator = ChatNostrCoordinator(context: context)
+
+        // Start sampling two bookmarked geohashes while on Mesh.
+        coordinator.subscriptions.beginGeohashSampling(for: ["u4pru", "dr5ru"])
+        #expect(Set(context.geoSamplingSubs.values) == ["u4pru", "dr5ru"])
+        let u4pruInitialSubID = try #require(context.geoSamplingSubs.first { $0.value == "u4pru" }?.key)
+        #expect(relayManager.hasRegisteredSubscription(id: u4pruInitialSubID))
+
+        // Opening u4pru drops its duplicate sampling subscription while keeping dr5ru.
+        coordinator.subscriptions.switchLocationChannel(
+            to: .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        )
+        #expect(Set(context.geoSamplingSubs.values) == ["dr5ru"])
+        #expect(!relayManager.hasRegisteredSubscription(id: u4pruInitialSubID))
+
+        // Switching to dr5ru drops dr5ru's sampling subscription and restores u4pru.
+        coordinator.subscriptions.switchLocationChannel(
+            to: .location(GeohashChannel(level: .city, geohash: "dr5ru"))
+        )
+        #expect(Set(context.geoSamplingSubs.values) == ["u4pru"])
+        let u4pruRestoredSubID = try #require(context.geoSamplingSubs.first { $0.value == "u4pru" }?.key)
+        #expect(relayManager.hasRegisteredSubscription(id: u4pruRestoredSubID))
+
+        // Returning to Mesh restores dr5ru as well.
+        coordinator.subscriptions.switchLocationChannel(to: .mesh)
+        #expect(Set(context.geoSamplingSubs.values) == ["u4pru", "dr5ru"])
+        for subID in context.geoSamplingSubs.keys {
+            #expect(relayManager.hasRegisteredSubscription(id: subID))
+        }
+
+        // Ending sampling clears desired geohashes so later switches stay quiet.
+        coordinator.subscriptions.endGeohashSampling()
+        #expect(context.geoSamplingSubs.isEmpty)
+        coordinator.subscriptions.switchLocationChannel(to: .mesh)
+        #expect(context.geoSamplingSubs.isEmpty)
+    }
+
+    @MainActor
+    private func makeIsolatedRelayManager() -> NostrRelayManager {
+        let session = StubRelaySession()
+        return NostrRelayManager(
+            dependencies: NostrRelayManagerDependencies(
+                activationAllowed: { true },
+                userTorEnabled: { false },
+                hasMutualFavorites: { false },
+                hasLocationPermission: { false },
+                mutualFavoritesPublisher: Just(Set<Data>()).eraseToAnyPublisher(),
+                locationPermissionPublisher: Just(.denied).eraseToAnyPublisher(),
+                torEnforced: { false },
+                torIsReady: { true },
+                torIsForeground: { true },
+                awaitTorReady: { $0(true) },
+                makeSession: { session },
+                scheduleAfter: { _, _ in },
+                now: { Date() },
+                jitterUnit: { 0.5 },
+                notificationCenter: NotificationCenter(),
+                customRelays: { [] }
+            )
+        )
+    }
+
+    @Test @MainActor
     func geohashDMKeyMappingHelpers_resolveAndStartChats() async {
         let context = MockChatNostrContext()
         let coordinator = ChatNostrCoordinator(context: context)
@@ -803,4 +874,22 @@ struct GeoPresenceTrackerTests {
         #expect(context.hapticMessageIDs.isEmpty)
     }
 
+}
+
+private final class StubRelaySession: NostrRelaySessionProtocol {
+    func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
+        StubRelayConnection()
+    }
+}
+
+private final class StubRelayConnection: NostrRelayConnectionProtocol {
+    func resume() {}
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void) {
+        completionHandler(nil)
+    }
+    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {}
+    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
+        pongReceiveHandler(nil)
+    }
 }

@@ -41,7 +41,12 @@ struct CashuTokenDecoderTests {
         ]
         if let unit { json["unit"] = unit }
         if let memo { json["memo"] = memo }
-        let data = try! JSONSerialization.data(withJSONObject: json)
+        let data: Data
+        do {
+            data = try JSONSerialization.data(withJSONObject: json)
+        } catch {
+            fatalError("Failed to encode test V3 Cashu token: \(error)")
+        }
         return "cashuA" + base64URL(data)
     }
 
@@ -139,7 +144,7 @@ struct CashuTokenDecoderTests {
         #expect(info?.displayAmount == "5 sat")
     }
 
-    @Test func v3RejectsNonsenseAmounts() {
+    @Test func v3RejectsNonsenseAmounts() throws {
         // Negative and absurd amounts must not poison the sum
         let json: [String: Any] = [
             "token": [[
@@ -150,7 +155,7 @@ struct CashuTokenDecoderTests {
                 ]
             ] as [String: Any]]
         ]
-        let token = "cashuA" + base64URL(try! JSONSerialization.data(withJSONObject: json))
+        let token = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: json))
         #expect(CashuTokenDecoder.decode(token)?.amount == 3)
     }
 
@@ -219,7 +224,7 @@ struct CashuTokenDecoderTests {
         #expect(CashuTokenDecoder.decode(truncated, strict: true) == nil)
     }
 
-    @Test func strictRejectsAmountlessToken() {
+    @Test func strictRejectsAmountlessToken() throws {
         // A well-formed V3 token that carries no positive proof amount.
         let json: [String: Any] = [
             "token": [[
@@ -227,7 +232,7 @@ struct CashuTokenDecoderTests {
                 "proofs": [["amount": 0, "id": "x", "secret": "s", "C": "c"] as [String: Any]]
             ] as [String: Any]]
         ]
-        let token = "cashuA" + base64URL(try! JSONSerialization.data(withJSONObject: json))
+        let token = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: json))
         #expect(CashuTokenDecoder.decode(token)?.amount == nil)
         #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
     }
@@ -285,7 +290,7 @@ struct CashuTokenDecoderTests {
         #expect(CashuTokenDecoder.decode(huge) == nil)
     }
 
-    @Test func absurdAmountsFailClosed() {
+    @Test func absurdAmountsFailClosed() throws {
         // Each proof exceeds the per-proof sanity cap: skipped, no amount.
         let perProofJSON: [String: Any] = [
             "token": [[
@@ -293,7 +298,7 @@ struct CashuTokenDecoderTests {
                 "proofs": [["amount": Int64.max / 2, "id": "x", "secret": "s", "C": "c"] as [String: Any]]
             ] as [String: Any]]
         ]
-        let perProofToken = "cashuA" + base64URL(try! JSONSerialization.data(withJSONObject: perProofJSON))
+        let perProofToken = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: perProofJSON))
         #expect(CashuTokenDecoder.decode(perProofToken)?.amount == nil)
 
         // Individually plausible proofs whose *sum* overflows the cap: the
@@ -306,7 +311,7 @@ struct CashuTokenDecoderTests {
                 }
             ] as [String: Any]]
         ]
-        let sumToken = "cashuA" + base64URL(try! JSONSerialization.data(withJSONObject: sumJSON))
+        let sumToken = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: sumJSON))
         #expect(CashuTokenDecoder.decode(sumToken) == nil)
     }
 

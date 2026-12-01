@@ -118,14 +118,31 @@ final class NostrIdentityBridge {
             return false
         }
 
+        let persistedSeed: Data?
         if let deviceSeed, deviceSeed.count == 32 {
-            keychain.save(key: deviceSeedKey, data: deviceSeed, service: keychainService, accessible: nil)
+            keychain.save(
+                key: deviceSeedKey,
+                data: deviceSeed,
+                service: keychainService,
+                accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            )
+            if case .success(let storedSeed) = keychain.loadWithResult(key: deviceSeedKey, service: keychainService),
+               storedSeed == deviceSeed {
+                persistedSeed = deviceSeed
+            } else {
+                persistedSeed = nil
+            }
+        } else {
+            // Clear any prior device seed from Keychain so a subsequent
+            // `getOrCreateDeviceSeed()` cannot resurrect the pre-import seed.
+            keychain.delete(key: deviceSeedKey, service: keychainService)
+            persistedSeed = nil
         }
 
         cacheLock.lock()
         cacheGeneration &+= 1
         currentIdentityCache = identity
-        deviceSeedCache = (deviceSeed?.count == 32) ? deviceSeed : nil
+        deviceSeedCache = persistedSeed
         derivedIdentityCache.removeAll()
         cacheLock.unlock()
         return true
@@ -148,9 +165,11 @@ final class NostrIdentityBridge {
 
     /// Clear all Nostr identity associations and current identity
     func clearAllAssociations() {
-        // Bump generation and drop in-memory keys before and after deleting
-        // Keychain items so concurrent callers spanning the wipe cannot
-        // repopulate the cache with pre-wipe private keys.
+        // Serialize against cold-start `getCurrentNostrIdentity()` /
+        // `getOrCreateDeviceSeed()` so a concurrent Keychain save cannot
+        // complete after `deleteAll` and resurrect pre-wipe private keys.
+        keyCreationLock.lock()
+        defer { keyCreationLock.unlock() }
         clearInMemoryCaches()
         // Must go through the injected keychain, not raw SecItem calls:
         // under test that keychain is in-memory, and a direct delete here
@@ -239,21 +258,36 @@ final class NostrIdentityBridge {
         try deriveIdentity(forGeohash: "bridge|" + cell)
     }
 
+    private static let maxDerivedIdentityCacheCount = 256
+
     /// Derive a deterministic, unlinkable Nostr identity for a given geohash.
     /// Uses HMAC-SHA256(deviceSeed, geohash) as private key material, with fallback rehashing
     /// if the candidate is not a valid secp256k1 private key.
     func deriveIdentity(forGeohash geohash: String) throws -> NostrIdentity {
+        let normalizedGeohash = geohash.lowercased()
         // Check cache first to avoid repeated crypto + keychain I/O during view rendering
         cacheLock.lock()
-        if let cached = derivedIdentityCache[geohash] {
+        if let cached = derivedIdentityCache[normalizedGeohash] {
             cacheLock.unlock()
             return cached
         }
         cacheLock.unlock()
 
         let (seed, durable, generation) = try getOrCreateDeviceSeed()
-        guard let msg = geohash.data(using: .utf8) else {
+        guard let msg = normalizedGeohash.data(using: .utf8) else {
             throw NSError(domain: "NostrIdentity", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid geohash string"])
+        }
+
+        func storeDerivedInCache(_ identity: NostrIdentity) {
+            guard durable else { return }
+            cacheLock.lock()
+            if cacheGeneration == generation {
+                if derivedIdentityCache.count >= Self.maxDerivedIdentityCacheCount {
+                    derivedIdentityCache.removeAll(keepingCapacity: true)
+                }
+                derivedIdentityCache[normalizedGeohash] = identity
+            }
+            cacheLock.unlock()
         }
 
         func candidateKey(iteration: UInt32) -> Data {
@@ -270,13 +304,7 @@ final class NostrIdentityBridge {
         for i in 0..<10 {
             let keyData = candidateKey(iteration: UInt32(i))
             if let identity = try? NostrIdentity(privateKeyData: keyData) {
-                if durable {
-                    cacheLock.lock()
-                    if cacheGeneration == generation {
-                        derivedIdentityCache[geohash] = identity
-                    }
-                    cacheLock.unlock()
-                }
+                storeDerivedInCache(identity)
                 return identity
             }
         }
@@ -284,13 +312,7 @@ final class NostrIdentityBridge {
         let fallback = (seed + msg).sha256Hash()
         let identity = try NostrIdentity(privateKeyData: fallback)
 
-        if durable {
-            cacheLock.lock()
-            if cacheGeneration == generation {
-                derivedIdentityCache[geohash] = identity
-            }
-            cacheLock.unlock()
-        }
+        storeDerivedInCache(identity)
 
         return identity
     }

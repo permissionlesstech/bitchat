@@ -27,7 +27,7 @@ This project is released into the public domain. See the [LICENSE](LICENSE) file
 - **Intelligent Message Routing**: Automatically chooses best transport (Bluetooth → Nostr fallback)
 - **Decentralized Mesh Network**: Automatic peer discovery and multi-hop message relay over Bluetooth LE
 - **Privacy First**: No accounts, no phone numbers, no servers. Note that the mesh does use a persistent per-device identifier derived from your identity key — see [the whitepaper](WHITEPAPER.md) on identity and metadata for what a nearby radio can observe
-- **Private Message End-to-End Encryption**: [Noise Protocol](https://noiseprotocol.org) for mesh, BitChat private envelopes for Nostr fallback
+- **Private Message End-to-End Encryption**: [Noise Protocol](https://noiseprotocol.org) for mesh (with one-time prekeys for forward-secret courier mail), and NIP-17 / NIP-44 v2 / NIP-59 (plus legacy `v2:` fallback) over Nostr
 - **IRC-Style Commands**: Familiar `/slap`, `/msg`, `/who` style interface
 - **Universal App**: Native support for iOS and macOS
 - **Emergency Wipe**: Triple-tap to instantly clear all data
@@ -42,7 +42,7 @@ BitChat uses a **hybrid messaging architecture** with two complementary transpor
 - **Local Communication**: Direct peer-to-peer within Bluetooth range
 - **Multi-hop Relay**: Messages route through nearby devices (max 7 hops)
 - **No Internet Required**: Works completely offline in disaster scenarios
-- **Noise Protocol Encryption**: End-to-end encryption, with forward secrecy for live sessions (store-and-forward mail is sealed without it — see the whitepaper)
+- **Noise Protocol Encryption**: End-to-end encryption with forward secrecy for live sessions, and one-time prekey bundles for forward-secret store-and-forward courier mail (falling back to static Noise X when no prekey bundle is cached — see the whitepaper)
 - **Binary Protocol**: Compact packet format optimized for Bluetooth LE constraints
 - **Automatic Discovery**: Peer discovery and connection management
 - **Adaptive Power**: Battery-optimized duty cycling
@@ -52,14 +52,13 @@ BitChat uses a **hybrid messaging architecture** with two complementary transpor
 - **Global Reach**: Connect with users worldwide via internet relays
 - **Location Channels**: Geographic chat rooms using geohash coordinates
 - **440+ Relay Network**: Distributed across the globe for reliability
-- **BitChat Private Envelopes**: App-specific encrypted private messages over Nostr relays
+- **Encrypted Private Envelopes**: Standard NIP-17 / NIP-44 v2 / NIP-59 gift-wrapped private messages over Nostr relays, with backward-compatible support for BitChat's legacy `v2:` XChaCha20-Poly1305 envelopes
 - **Ephemeral Keys**: Fresh cryptographic identity per geohash area
 
-BitChat's private-envelope format is proprietary and is **not** NIP-17,
-NIP-44, or NIP-59 compatible. It uses Nostr as a relay transport but only
-interoperates with BitChat clients: private payloads travel inside kind-1059
-events whose `v2:`-prefixed content is a BitChat-specific XChaCha20-Poly1305
-construction, not NIP-44 encryption.
+BitChat supports **both** standard **NIP-17 / NIP-44 v2 / NIP-59** encrypted
+envelopes (for interoperability with standard Nostr clients and linked-device
+self-copies) and BitChat's legacy `v2:`-prefixed XChaCha20-Poly1305 format
+inside kind-1059 events for backward compatibility with older BitChat clients.
 
 ### Channel Types
 

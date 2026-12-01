@@ -167,6 +167,11 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         storedNostrPeerRoutes.append((noiseKey, nostrPubkey, nickname))
     }
 
+    var verifiedFingerprints: Set<String> = []
+    func isVerifiedFingerprint(_ fingerprint: String) -> Bool {
+        verifiedFingerprints.contains(fingerprint)
+    }
+
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         blockedNostrPubkeys.contains(pubkeyHexLowercased)
     }
@@ -1960,5 +1965,45 @@ struct ChatPrivateConversationCoordinatorContextTests {
         )
         #expect(context.privateMessageNotifications.count == 2)
         #expect(context.privateMessageCatchUpFlags.last == true)
+    }
+
+    @Test @MainActor
+    func nostrRouteExchange_sharesOnVerifiedOrAuthReconnectAndRetriesAfterDisconnect() async throws {
+        let context = MockChatPrivateConversationContext()
+        let myIdentity = try NostrIdentity.generate()
+        context.myNostrIdentityOverride = myIdentity
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+
+        let peerNoiseKey = Data((0..<32).map { UInt8($0 &+ 19) })
+        let shortPeerID = PeerID(publicKey: peerNoiseKey)
+        context.noiseKeysByPeerID[shortPeerID] = peerNoiseKey
+        context.connectedPeers = [shortPeerID]
+
+        // 1. Unverified stranger with only 1-way outgoing DM: must NOT leak our npub yet.
+        coordinator.sendPrivateMessage("hey", to: shortPeerID)
+        #expect(context.sentNostrRouteExchanges.isEmpty)
+
+        // 2. Once explicitly verified (e.g. QR) or on Noise auth, exchanges immediately
+        // even without waiting for a reply.
+        context.verifiedFingerprints.insert(peerNoiseKey.sha256Fingerprint())
+        coordinator.exchangeNostrRouteIfEligible(with: shortPeerID)
+        #expect(context.sentNostrRouteExchanges.count == 1)
+        #expect(context.sentNostrRouteExchanges.first?.peerID == shortPeerID)
+
+        // Duplicate call during the same BLE connection is suppressed.
+        coordinator.exchangeNostrRouteIfEligible(with: shortPeerID)
+        #expect(context.sentNostrRouteExchanges.count == 1)
+
+        // 3. Clearing on BLE disconnect allows re-exchange on the next BLE reconnect.
+        coordinator.clearNostrRouteExchangeSent(for: peerNoiseKey)
+        coordinator.exchangeNostrRouteIfEligible(with: shortPeerID)
+        #expect(context.sentNostrRouteExchanges.count == 2)
+
+        // 4. Blocked peers (short OR stable ID) must never receive our signed
+        // Nostr bundle, even with retained mutual DM history or verified status.
+        coordinator.clearNostrRouteExchangeSent(for: peerNoiseKey)
+        context.blockedPeers.insert(PeerID(hexData: peerNoiseKey))
+        coordinator.exchangeNostrRouteIfEligible(with: shortPeerID)
+        #expect(context.sentNostrRouteExchanges.count == 2)
     }
 }

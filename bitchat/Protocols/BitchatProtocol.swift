@@ -65,7 +65,6 @@
 ///
 
 import Foundation
-import CoreBluetooth
 
 // MARK: - Noise Payload Types
 

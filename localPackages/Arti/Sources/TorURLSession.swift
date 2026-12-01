@@ -1,43 +1,70 @@
 import Foundation
-#if os(macOS)
 import CFNetwork
-#endif
 
-/// Provides a shared URLSession that routes traffic via Tor's SOCKS5 proxy
-/// when Tor is enforced/ready. Allows swapping between proxied and direct
-/// sessions so UI can toggle Tor usage at runtime.
+/// Provides shared URLSessions that route traffic via Tor's SOCKS5 proxy
+/// when Tor is enforced/ready, with RFC 1929 per-context stream isolation so
+/// Nostr relays, relay directories, Blossom media, Cashu mints, and Push Gateway
+/// requests do not share Tor circuits.
 public final class TorURLSession: @unchecked Sendable {
+    public enum IsolationContext: String, Hashable, Sendable, CaseIterable {
+        case defaultContext = "default"
+        case nostr = "nostr"
+        case directory = "directory"
+        case blossom = "blossom"
+        case cashu = "cashu"
+        case push = "push"
+    }
+
     public static let shared = TorURLSession()
+
+    public init() {}
 
     private let lock = NSLock()
 
-    // Ephemeral (no proxy) session for direct Nostr access when Tor is explicitly disabled.
-    private var defaultSession: URLSession = TorURLSession.makeDefaultSession()
-
-    // Proxied (SOCKS5) session that routes through Tor.
-    private var torSession: URLSession = TorURLSession.makeTorSession()
+    // Lazily instantiated so an unused clearnet (or Tor) session is never
+    // allocated until that mode is actually active.
+    private var defaultSession: URLSession?
+    private var torSessions: [IsolationContext: URLSession] = [:]
+    private var isolationEpochNonce: String = UUID().uuidString
     private var useTorProxy: Bool = true
 
+    // periphery:ignore - public convenience accessor on Tor package
     public var session: URLSession {
-        lock.lock()
-        defer { lock.unlock() }
-        return useTorProxy ? torSession : defaultSession
+        session(for: .defaultContext)
     }
 
-    // Recreate sessions so new clients bind to the fresh SOCKS/control ports after a Tor restart.
-    public func rebuild() {
-        let newDefault = TorURLSession.makeDefaultSession()
-        let newTor = TorURLSession.makeTorSession()
+    public func session(for context: IsolationContext) -> URLSession {
+        lock.lock()
+        defer { lock.unlock() }
+        if useTorProxy {
+            if let existing = torSessions[context] { return existing }
+            let created = Self.makeTorSession(context: context, epochNonce: isolationEpochNonce)
+            torSessions[context] = created
+            return created
+        } else {
+            if let existing = defaultSession { return existing }
+            let created = Self.makeDefaultSession()
+            defaultSession = created
+            return created
+        }
+    }
 
+    // Invalidate existing sessions and rotate the SOCKS5 isolation epoch nonce so
+    // new clients bind cleanly to fresh Tor circuits after a Tor restart, proxy
+    // mode transition, or panic wipe.
+    public func rebuild() {
         lock.lock()
         let oldDefault = defaultSession
-        let oldTor = torSession
-        defaultSession = newDefault
-        torSession = newTor
+        let oldTorSessions = Array(torSessions.values)
+        defaultSession = nil
+        torSessions.removeAll()
+        isolationEpochNonce = UUID().uuidString
         lock.unlock()
 
-        oldDefault.finishTasksAndInvalidate()
-        oldTor.finishTasksAndInvalidate()
+        oldDefault?.finishTasksAndInvalidate()
+        for oldTor in oldTorSessions {
+            oldTor.finishTasksAndInvalidate()
+        }
     }
 
     public func setProxyMode(useTor: Bool) {
@@ -51,24 +78,27 @@ public final class TorURLSession: @unchecked Sendable {
         rebuild()
     }
 
-    private static func makeTorSession() -> URLSession {
+    private static func makeTorSession(context: IsolationContext, epochNonce: String) -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.waitsForConnectivity = true
-        // Keep in sync with TorManager defaults
-        let host = "127.0.0.1"
-        let port = 39050
+        let host = TorProxyDefaults.host
+        let port = TorProxyDefaults.port
         #if os(macOS)
         cfg.connectionProxyDictionary = [
             kCFNetworkProxiesSOCKSEnable as String: 1,
             kCFNetworkProxiesSOCKSProxy as String: host,
-            kCFNetworkProxiesSOCKSPort as String: port
+            kCFNetworkProxiesSOCKSPort as String: port,
+            kCFProxyUsernameKey as String: context.rawValue,
+            kCFProxyPasswordKey as String: epochNonce
         ]
         #else
         // iOS: CFNetwork SOCKS proxy keys are unavailable at compile time.
         cfg.connectionProxyDictionary = [
             "SOCKSEnable": 1,
             "SOCKSProxy": host,
-            "SOCKSPort": port
+            "SOCKSPort": port,
+            kCFProxyUsernameKey as String: context.rawValue,
+            kCFProxyPasswordKey as String: epochNonce
         ]
         #endif
         return URLSession(configuration: cfg)

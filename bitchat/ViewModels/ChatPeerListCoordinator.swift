@@ -195,7 +195,7 @@ private extension ChatPeerListCoordinator {
     @MainActor
     func scheduleOneShotTimer(
         interval: TimeInterval,
-        handler: @escaping @MainActor (ChatPeerListCoordinator) -> Void
+        handler: @escaping @MainActor @Sendable (ChatPeerListCoordinator) -> Void
     ) -> Timer {
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { [weak self] in

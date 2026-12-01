@@ -171,7 +171,7 @@ throughput is nowhere near what one serial queue sustains.
      frames and hands `(packet, linkID)` up through
      `ingestDecodedPacket` (which captures the panic lifecycle at the
      handoff); `attributeAndHandlePacket` resolves the sender binding,
-     admits or rejects the claimed sender, applies raw-announce
+     admits or rejects the claimed sender, applies verified-announce
      binding, and records ingress — all on the engine. Per-link frame
      order is preserved end to end (both queues are serial), which
      supersedes the old batch-local TOCTOU binding.
@@ -240,6 +240,11 @@ throughput is nowhere near what one serial queue sustains.
    (one queue, one rule set) and mechanically guarded. The effect
    formalization should ride actual feature-module extractions when a
    feature earns its own module, not precede them.
+
+   **Later:** #1906 and #1971 split the engine-domain feature handlers
+   into more `BLEService+*.swift` files (for example `+Courier`,
+   `+NoiseSession` and `+Fragmentation`). The engine state they share,
+   including `noiseService` and `peerRegistry`, is now `internal`.
 
 ## What this is not
 

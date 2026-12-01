@@ -9,18 +9,14 @@ on:
       - "docs/**"
       - "plans/**"
       - "LICENSE"
-  pull_request:
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "plans/**"
-      - "LICENSE"
+  pull_request: {}
 
 permissions:
   contents: read
 
+# Same rule as swift-tests.yml: per pull request, else one group per run.
 concurrency:
-  group: periphery-${{ github.event.pull_request.number || github.ref }}
+  group: periphery-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

@@ -46,8 +46,9 @@ extension BLEService {
             initiateNoiseHandshake(with: result.peerID)
         }
 
-        // A verified announce is the moment a signing key becomes bound to this
-        // owner's noise key: retry any prekey bundle that raced ahead of it.
+        // Retry any prekey bundle still pending for this owner. Bundles verify
+        // only under the signing key that 0x21 binds, and
+        // `handleAuthenticatedPeerState` also drains when that key arrives.
         drainPendingPrekeyBundles(for: result.peerID)
 
         // Bridge courier watch: a verified announce may add a peer whose
@@ -245,7 +246,7 @@ extension BLEService {
     /// the first case and a win in the second.
     ///
     /// Released links then converge through the ordinary unbound-link path:
-    /// the next raw direct announce on the link binds it to whoever it
+    /// the next verified direct announce on the link binds it to whoever it
     /// actually carries. Until then the link's frames attribute to their
     /// claimed sender rather than to a dead ID.
     ///

@@ -8,6 +8,11 @@ protocol NetworkActivationTorControlling: AnyObject {
     func setAutoStartAllowed(_ allowed: Bool)
     func startIfNeeded()
     func shutdownCompletely()
+    func handleNetworkPathChange(interfaceChanged: Bool)
+}
+
+extension NetworkActivationTorControlling {
+    func handleNetworkPathChange(interfaceChanged _: Bool) {}
 }
 
 @MainActor
@@ -234,11 +239,15 @@ final class NetworkActivationService: ObservableObject {
 
         // React to interface transitions or brief (<debounce) offline blips
         // while staying reachable: clear transient DNS/backoff failures so
-        // relays recover immediately without disturbing healthy sockets.
-        reachabilityMonitor.pathDidChangePublisher
+        // relays recover immediately, and notify Tor so an interface switch
+        // (Wi-Fi ↔ Cellular) rebuilds blackholed guard connections.
+        reachabilityMonitor.pathChangeEventPublisher
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] in
+            .sink { [weak self] event in
                 guard let self, self.started, self.activationAllowed else { return }
+                if self.userTorEnabled && self.torAutoStartDesired {
+                    self.torController.handleNetworkPathChange(interfaceChanged: event == .interfaceChanged)
+                }
                 self.relayController.recoverFailedRelays()
             }
             .store(in: &cancellables)
@@ -318,7 +327,9 @@ final class NetworkActivationService: ObservableObject {
         }
 
         if allowed {
-            if statusChanged {
+            if statusChanged || proxyPreferenceChanged {
+                // Clear stale transport-specific bans (e.g. a relay that failed
+                // under direct vs Tor) immediately on gate reopen or proxy toggle.
                 relayController.resetForNetworkRecovery()
             } else {
                 relayController.connect()

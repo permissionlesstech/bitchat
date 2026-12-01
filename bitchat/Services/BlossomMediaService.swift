@@ -30,6 +30,7 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
     case invalidImage
     case payloadTooLarge
     case uploadFailed(Int)
+    case downloadFailed(Int)
     case invalidResponse
     case hashMismatch
 
@@ -47,6 +48,8 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
             return "Media exceeds size limit"
         case .uploadFailed(let status):
             return "Upload failed (HTTP \(status))"
+        case .downloadFailed(let status):
+            return "Download failed (HTTP \(status))"
         case .invalidResponse:
             return "Invalid Blossom server response"
         case .hashMismatch:
@@ -70,16 +73,21 @@ struct BlossomMediaDependencies {
             NetworkActivationService.shared.activationAllowed
         },
         performRequest: { request, maxBytes in
-            let session = await MainActor.run { TorURLSession.shared.session }
+            let session = await MainActor.run { TorURLSession.shared.session(for: .blossom) }
+            let isUnauthenticatedGet = (request.httpMethod ?? "GET").uppercased() == "GET"
+                && request.value(forHTTPHeaderField: "Authorization") == nil
             do {
                 let (data, http) = try await BoundedHTTPDataReader.fetchResponse(
                     request: request,
                     using: session,
-                    maximumBytes: maxBytes
+                    maximumBytes: maxBytes,
+                    allowValidatedHTTPSRedirects: isUnauthenticatedGet
                 )
                 return (data, http.statusCode)
             } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
                 throw BlossomMediaError.payloadTooLarge
+            } catch let error as URLError where error.code == .badServerResponse {
+                throw BlossomMediaError.invalidResponse
             }
         },
         now: Date.init
@@ -239,11 +247,18 @@ final class BlossomMediaService {
         rawData: Data,
         senderIdentity: NostrIdentity
     ) async throws -> NostrProtocol.MediaAttachment {
+        let generation = panicGeneration
         guard dependencies.isNetworkActivationAllowed() else {
             throw BlossomMediaError.networkDisabled
         }
         guard await dependencies.awaitTorReady() else {
             throw BlossomMediaError.torNotReady
+        }
+        guard panicGeneration == generation else {
+            throw CancellationError()
+        }
+        guard dependencies.isNetworkActivationAllowed() else {
+            throw BlossomMediaError.networkDisabled
         }
         guard let baseURL = NostrProtocol.validatedRemoteHTTPSURL(serverURLString) else {
             throw BlossomMediaError.invalidServerURL
@@ -252,6 +267,12 @@ final class BlossomMediaService {
             Self.stripMetadataAndCompressJPEG(from: rawData)
         }).value else {
             throw BlossomMediaError.invalidImage
+        }
+        guard panicGeneration == generation else {
+            throw CancellationError()
+        }
+        guard dependencies.isNetworkActivationAllowed() else {
+            throw BlossomMediaError.networkDisabled
         }
 
         let sha256Hex = processed.jpegData.sha256Fingerprint()
@@ -274,6 +295,9 @@ final class BlossomMediaService {
         request.setValue(authHeader, forHTTPHeaderField: "Authorization")
 
         let (responseData, statusCode) = try await dependencies.performRequest(request, 64 * 1024)
+        guard panicGeneration == generation else {
+            throw CancellationError()
+        }
         guard (200...299).contains(statusCode) else {
             throw BlossomMediaError.uploadFailed(statusCode)
         }
@@ -305,12 +329,19 @@ final class BlossomMediaService {
             return cached
         }
         let generation = lookup.generation
+        let wipeGen = panicGeneration
 
         guard dependencies.isNetworkActivationAllowed() else {
             throw BlossomMediaError.networkDisabled
         }
         guard await dependencies.awaitTorReady() else {
             throw BlossomMediaError.torNotReady
+        }
+        guard panicGeneration == wipeGen else {
+            throw CancellationError()
+        }
+        guard dependencies.isNetworkActivationAllowed() else {
+            throw BlossomMediaError.networkDisabled
         }
         guard NostrProtocol.validatedRemoteHTTPSURL(attachment.url.absoluteString) != nil else {
             throw BlossomMediaError.invalidServerURL
@@ -321,8 +352,11 @@ final class BlossomMediaService {
         request.timeoutInterval = 30
 
         let (data, statusCode) = try await dependencies.performRequest(request, Self.maxDownloadBytes)
+        guard panicGeneration == wipeGen else {
+            throw CancellationError()
+        }
         guard (200...299).contains(statusCode) else {
-            throw BlossomMediaError.uploadFailed(statusCode)
+            throw BlossomMediaError.downloadFailed(statusCode)
         }
         guard data.sha256Fingerprint() == key else {
             throw BlossomMediaError.hashMismatch
@@ -475,6 +509,9 @@ final class BlossomMediaService {
         guard panicGeneration == generation else {
             throw CancellationError()
         }
+        guard dependencies.isNetworkActivationAllowed() else {
+            throw BlossomMediaError.networkDisabled
+        }
         guard let baseURL = NostrProtocol.validatedRemoteHTTPSURL(serverURLString) else {
             throw BlossomMediaError.invalidServerURL
         }
@@ -484,6 +521,9 @@ final class BlossomMediaService {
         }.value
         guard panicGeneration == generation else {
             throw CancellationError()
+        }
+        guard dependencies.isNetworkActivationAllowed() else {
+            throw BlossomMediaError.networkDisabled
         }
 
         let now = dependencies.now()
@@ -555,6 +595,9 @@ final class BlossomMediaService {
         guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
             throw CancellationError()
         }
+        guard dependencies.isNetworkActivationAllowed() else {
+            throw BlossomMediaError.networkDisabled
+        }
         guard let url = NostrProtocol.validatedRemoteHTTPSURL(descriptor.u) else {
             throw BlossomMediaError.invalidServerURL
         }
@@ -568,7 +611,7 @@ final class BlossomMediaService {
             throw CancellationError()
         }
         guard (200...299).contains(statusCode) else {
-            throw BlossomMediaError.uploadFailed(statusCode)
+            throw BlossomMediaError.downloadFailed(statusCode)
         }
 
         let plaintext = try await Task.detached(priority: .userInitiated) {

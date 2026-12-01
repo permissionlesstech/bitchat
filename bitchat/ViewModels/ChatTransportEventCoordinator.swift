@@ -91,6 +91,13 @@ protocol ChatTransportEventContext: AnyObject {
     func handleGroupKeyUpdatePayload(from peerID: PeerID, payload: Data)
     func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data)
     func handleVouchPayload(from peerID: PeerID, payload: Data)
+    /// Clears the per-connection Nostr route exchange sent guard on disconnect
+    /// so a subsequent BLE reconnect can retry if either side missed the exchange.
+    func clearNostrRouteExchangeSent(for peerNoiseKey: Data)
+}
+
+extension ChatTransportEventContext {
+    func clearNostrRouteExchangeSent(for peerNoiseKey: Data) {}
 }
 
 extension ChatViewModel: ChatTransportEventContext {
@@ -182,6 +189,10 @@ extension ChatViewModel: ChatTransportEventContext {
     func handleVouchPayload(from peerID: PeerID, payload: Data) {
         vouchCoordinator.handleVouchPayload(from: peerID, payload: payload)
     }
+
+    func clearNostrRouteExchangeSent(for peerNoiseKey: Data) {
+        privateConversationCoordinator.clearNostrRouteExchangeSent(for: peerNoiseKey)
+    }
 }
 
 final class ChatTransportEventCoordinator {
@@ -239,7 +250,8 @@ final class ChatTransportEventCoordinator {
         SecureLogger.debug("🤝 Peer connected: \(peerID)", category: .session)
 
         var aliases = [peerID]
-        if let peer = context.unifiedPeer(for: peerID) {
+        if let peer = context.unifiedPeer(for: peerID),
+           peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
             let stablePeerID = PeerID(hexData: peer.noisePublicKey)
             context.cacheStablePeerID(stablePeerID, for: peerID)
             if stablePeerID != peerID {
@@ -257,9 +269,20 @@ final class ChatTransportEventCoordinator {
         SecureLogger.debug("👋 Peer disconnected: \(peerID)", category: .session)
 
         var stablePeerID = context.cachedStablePeerID(for: peerID)
+        if let cached = stablePeerID, !cached.isNoiseKeyHex {
+            stablePeerID = nil
+        }
         if stablePeerID == nil,
-           let key = context.noiseSessionPublicKeyData(for: peerID) {
+           let key = context.noiseSessionPublicKeyData(for: peerID),
+           key.count == FavoritesPersistenceService.expectedNoiseKeyLength {
             let derivedPeerID = PeerID(hexData: key)
+            context.cacheStablePeerID(derivedPeerID, for: peerID)
+            stablePeerID = derivedPeerID
+        }
+        if stablePeerID == nil,
+           let peer = context.unifiedPeer(for: peerID),
+           peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            let derivedPeerID = PeerID(hexData: peer.noisePublicKey)
             context.cacheStablePeerID(derivedPeerID, for: peerID)
             stablePeerID = derivedPeerID
         }
@@ -292,6 +315,9 @@ final class ChatTransportEventCoordinator {
         var aliases = [peerID]
         if let stablePeerID, stablePeerID != peerID {
             aliases.append(stablePeerID)
+        }
+        if let peerNoiseKey = stablePeerID?.noiseKey {
+            context.clearNostrRouteExchangeSent(for: peerNoiseKey)
         }
         context.failOverRouterOutboxAfterMeshDisconnect(for: aliases)
     }
@@ -373,7 +399,8 @@ private extension ChatTransportEventCoordinator {
                         ? context.myPeerID
                         : stablePeerID,
                     mentions: message.mentions,
-                    deliveryStatus: message.deliveryStatus
+                    deliveryStatus: message.deliveryStatus,
+                    isBridged: message.isBridged
                 )
                 context.appendPrivateMessage(migrated, to: stablePeerID)
             }

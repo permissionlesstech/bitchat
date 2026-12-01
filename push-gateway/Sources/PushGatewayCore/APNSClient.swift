@@ -75,6 +75,7 @@ public final class APNSClient: @unchecked Sendable {
     public typealias RequestSender = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
     private let config: APNSConfiguration
+    public var defaultBundleID: String { config.defaultBundleID }
     private let signingKey: P256.Signing.PrivateKey
     private let sendRequest: RequestSender
     private let lock = NSLock()
@@ -161,6 +162,18 @@ public final class APNSClient: @unchecked Sendable {
         return jwt
     }
 
+    /// Validates a bundle identifier suitable for the `apns-topic` header (no control/whitespace chars).
+    public static func isValidBundleID(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 128 else { return false }
+        return value.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) // 0-9
+                || (b >= 0x41 && b <= 0x5A) // A-Z
+                || (b >= 0x61 && b <= 0x7A) // a-z
+                || b == 0x2E // .
+                || b == 0x2D // -
+        }
+    }
+
     /// Sends a zero-knowledge wake-up push to APNs.
     /// Never includes message plaintext or sender identity.
     /// Optionally forwards the already-encrypted opaque kind-1059 gift-wrap fields
@@ -187,7 +200,12 @@ public final class APNSClient: @unchecked Sendable {
         }
 
         let jwt = try providerJWT(now: now)
-        let topic = (bundleID?.isEmpty == false) ? bundleID! : config.defaultBundleID
+        let topic: String
+        if let candidate = bundleID, Self.isValidBundleID(candidate) {
+            topic = candidate
+        } else {
+            topic = config.defaultBundleID
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"

@@ -678,7 +678,7 @@ final class HybridGroupDeliveryTests: XCTestCase {
         func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {}
     }
 
-    func test_inviteAndSendGroupMessageViaNostrForRemoteFriend() {
+    func test_inviteAndSendGroupMessageViaNostrForRemoteFriend() throws {
         let keychain = MockKeychain()
         let groupStore = GroupStore(keychain: keychain, persistsToDisk: false)
         let context = MockHybridGroupContext(groupStore: groupStore)
@@ -703,7 +703,7 @@ final class HybridGroupDeliveryTests: XCTestCase {
         XCTAssertEqual(context.nostrInvites.count, 1)
         XCTAssertEqual(context.nostrInvites.first?.1, remotePeerID)
 
-        let group = try! XCTUnwrap(groupStore.groups.first)
+        let group = try XCTUnwrap(groupStore.groups.first)
         XCTAssertEqual(group.members.count, 2)
 
         coordinator.sendGroupMessage("See everyone at 6!", to: group.peerID)

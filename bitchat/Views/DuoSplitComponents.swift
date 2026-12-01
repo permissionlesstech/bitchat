@@ -302,19 +302,11 @@ struct PlaceFeedTrailingPane: View {
     }
 }
 
-/// Hosts an open DM or group inline inside iPhone Duo's trailing pane, with its
-/// own `NavigationStack` so tapping the peer header pushes `ContactDetailSheet`
-/// cleanly inside the trailing column without colliding with the root view.
+/// Hosts an open DM or group inline inside iPhone Duo's trailing pane.
+/// Contact detail is presented as a modal sheet by `ContentView`.
 struct InlinePrivateDetailPane: View {
-    @Environment(AppChromeModel.self) private var appChromeModel
-    @Environment(PrivateConversationModel.self) private var privateConversationModel
-    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
-
     @Binding var showSidebar: Bool
     let draftModel: ComposerDraftModel
-    @Binding var selectedMessageSender: String?
-    @Binding var selectedMessageSenderID: PeerID?
-    @Binding var imagePreviewURL: URL?
     @Binding var windowCountPrivate: [PeerID: Int]
     @Binding var isAtBottomPrivate: Bool
     var isTextFieldFocused: FocusState<Bool>.Binding
@@ -325,48 +317,19 @@ struct InlinePrivateDetailPane: View {
     @Binding var mediaPickerMode: MediaPickerMode?
 
     var body: some View {
-        NavigationStack {
-            ContentPrivateChatSheetView(
-                showSidebar: $showSidebar,
-                draftModel: draftModel,
-                selectedMessageSender: $selectedMessageSender,
-                selectedMessageSenderID: $selectedMessageSenderID,
-                imagePreviewURL: $imagePreviewURL,
-                windowCountPrivate: $windowCountPrivate,
-                isAtBottomPrivate: $isAtBottomPrivate,
-                isTextFieldFocused: isTextFieldFocused,
-                voiceRecordingVM: voiceRecordingVM,
-                showWalkieTalkieSheet: $showWalkieTalkieSheet,
-                headerHeight: headerHeight,
-                onSendMessage: onSendMessage,
-                mediaPickerMode: $mediaPickerMode,
-                isInline: true
-            )
-            #if os(iOS)
-            .toolbar(.hidden, for: .navigationBar)
-            #endif
-            .navigationDestination(isPresented: Binding(
-                get: { appChromeModel.showingFingerprintFor != nil && privateConversationModel.selectedPeerID != nil },
-                set: { presented in
-                    if !presented {
-                        appChromeModel.clearFingerprint()
-                    }
-                }
-            )) {
-                if let peerID = appChromeModel.showingFingerprintFor,
-                   let models = appEnvironmentModels.require("InlinePrivateDetailPane.contactDetail") {
-                    ContactDetailSheet(
-                        peerID: peerID,
-                        conversationPeerID: privateConversationModel.selectedPeerID ?? peerID,
-                        imagePreviewURL: $imagePreviewURL
-                    )
-                    .installAppEnvironment(models)
-                    #if os(iOS)
-                    .toolbar(.hidden, for: .navigationBar)
-                    #endif
-                }
-            }
-        }
+        ContentPrivateChatSheetView(
+            showSidebar: $showSidebar,
+            draftModel: draftModel,
+            windowCountPrivate: $windowCountPrivate,
+            isAtBottomPrivate: $isAtBottomPrivate,
+            isTextFieldFocused: isTextFieldFocused,
+            voiceRecordingVM: voiceRecordingVM,
+            showWalkieTalkieSheet: $showWalkieTalkieSheet,
+            headerHeight: headerHeight,
+            onSendMessage: onSendMessage,
+            mediaPickerMode: $mediaPickerMode,
+            isInline: true
+        )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

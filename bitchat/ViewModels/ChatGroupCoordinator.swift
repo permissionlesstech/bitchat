@@ -1090,7 +1090,20 @@ private extension ChatGroupCoordinator {
             SecureLogger.warning("Dropping group state with invalid name length (\(state.name.count) chars, \(state.name.utf8.count) bytes) from \(peerID.id.prefix(8))…", category: .security)
             return
         }
-        guard state.verifyAuthorizedSignature(authorizedAdmins: authorizedAdmins) else {
+        let pinnedSignerSigningKey: Data?
+        if let existing {
+            guard let storedSigner = existing.members.first(where: { $0.fingerprint == state.signerFingerprint }) else {
+                SecureLogger.warning("Dropping group state whose signer \(state.signerFingerprint.prefix(8))… is not in the stored roster", category: .security)
+                return
+            }
+            pinnedSignerSigningKey = storedSigner.signingKey
+        } else {
+            pinnedSignerSigningKey = nil
+        }
+        guard state.verifyAuthorizedSignature(
+            authorizedAdmins: authorizedAdmins,
+            pinnedSignerSigningKey: pinnedSignerSigningKey
+        ) else {
             SecureLogger.warning("Dropping group state with invalid admin signature", category: .security)
             return
         }

@@ -112,7 +112,8 @@ struct PanicNetworkLifecycle {
 /// Manages the application state and business logic for BitChat.
 /// Acts as the primary coordinator between UI components and backend services,
 /// implementing `SynchronousMessageTransportEventDelegate` to handle network events.
-final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDelegate, CommandContextProvider, GeohashParticipantContext {
+@MainActor
+final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDelegate, CommandContextProvider, GeohashParticipantContext, NostrInboundPipelineContext {
     // Use MessageFormattingEngine.Patterns for regex matching (shared, precompiled)
     typealias Patterns = MessageFormattingEngine.Patterns
 
@@ -137,6 +138,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         contentCapacity: TransportConfig.uiContentRateBucketCapacity,
         contentRefillPerSec: TransportConfig.uiContentRateBucketRefillPerSec
     )
+
+    /// Hides public spam on the mesh and geohash timelines. Under test each
+    /// view model gets its own, so parallel tests don't share sender history.
+    let spamFilter: SpamFilter = TestEnvironment.isRunningTests ? SpamFilter() : .shared
 
     // MARK: - Published Properties
 
@@ -206,8 +211,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     lazy var liveVoiceCoordinator = ChatLiveVoiceCoordinator(
         context: self,
         sweepsOnInit: !TestEnvironment.isRunningTests,
-        asyncStartupSweep: true,
-        asyncQuotaEnforcement: !TestEnvironment.isRunningTests
+        asyncStartupSweep: true
     )
     lazy var verificationCoordinator = ChatVerificationCoordinator(context: self)
     lazy var groupCoordinator = ChatGroupCoordinator(context: self)
@@ -418,17 +422,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     private var pendingLegacyPrivateMediaConsents: [PendingLegacyPrivateMediaConsent] = []
 
     private func performDeliveryUpdate(_ update: @escaping @MainActor (ChatDeliveryCoordinator) -> Void) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                update(deliveryCoordinator)
-            }
-            return
-        }
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            update(self.deliveryCoordinator)
-        }
+        update(deliveryCoordinator)
     }
     // Geohash participant tracker
     let participantTracker = GeohashParticipantTracker(activityCutoff: -TransportConfig.uiRecentCutoffFiveMinutesSeconds)
@@ -1206,6 +1200,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         let hasHybridNostr = groupStore.hasActiveMultiMemberGroup || !routes.isEmpty
         if networkActivationAllowed && !TestEnvironment.isRunningTests {
             NetworkActivationService.shared.setHasNostrGroups(hasHybridNostr)
+            if hasHybridNostr && NetworkActivationService.shared.activationAllowed {
+                ensureNostrMessageHandlingSubscribed()
+            }
         }
     }
 
@@ -1449,6 +1446,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     func setupNoiseCallbacks() {
         verificationCoordinator.setupNoiseCallbacks()
         vouchCoordinator.setupNoiseCallbacks()
+        meshService.addPeerAuthenticatedObserver { [weak self] peerID, _ in
+            Task { @MainActor [weak self] in
+                self?.privateConversationCoordinator.exchangeNostrRouteIfEligible(with: peerID)
+            }
+        }
     }
 
     /// Whether the fingerprint currently counts as vouched (≥1 valid vouch

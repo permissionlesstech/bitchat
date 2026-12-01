@@ -513,15 +513,21 @@ final class PushWakeupService: ObservableObject {
                 await TorManager.shared.awaitReady()
             },
             awaitTorReadyForPanic: {
-                // Non-blocking check: never register a 75s Tor waiter that pins
-                // pre-wipe pubkey + APNs token in RAM after panic wipe returns.
-                await TorManager.shared.awaitReady(timeout: 0)
+                // Bounded check: if Tor is already ready, proceed immediately; if a
+                // fresh post-panic Tor bootstrap is actively starting, allow up to 15s
+                // so the pre-signed revocation transmits over a clean Tor circuit; if
+                // Tor is stopped/not starting, return false immediately without pinning RAM.
+                let isReadyOrStarting = await MainActor.run {
+                    TorManager.shared.isReadyOrStarting
+                }
+                guard isReadyOrStarting else { return false }
+                return await TorManager.shared.awaitReady(timeout: 15.0)
             },
             isStealthMode: {
                 PrivacyModeSettings.mode == .stealth
             },
             performRequest: { request in
-                let session = TorURLSession.shared.session
+                let session = TorURLSession.shared.session(for: .push)
                 return try await BoundedHTTPDataReader.fetchResponse(
                     request: request,
                     using: session,
@@ -533,7 +539,7 @@ final class PushWakeupService: ObservableObject {
                 let shouldInvalidate: Bool
                 if torEnabled {
                     // Strictly fail-closed over Tor; never fall back to clearnet.
-                    session = TorURLSession.shared.session
+                    session = TorURLSession.shared.session(for: .push)
                     shouldInvalidate = false
                 } else {
                     // `NetworkActivationService.stopForPanic()` synchronously switches
@@ -842,8 +848,9 @@ final class PushWakeupService: ObservableObject {
         return PanicRevocationPlan(request: request, torEnabled: torEnabled)
     }
 
-    func resetForPanic(revocation explicitRevocation: PanicRevocationPlan? = nil) {
-        let plan = explicitRevocation ?? preparePanicRevocation()
+    /// Synchronously clears all local push settings, NSE bridge state, stored APNs
+    /// device token, and OS push registration without performing any network work.
+    func wipeLocalStateForPanic() {
         wipeGeneration &+= 1
         PushWakeupSettings.reset(in: defaults)
         PushNotificationExtensionBridge.clearAll()
@@ -853,22 +860,31 @@ final class PushWakeupService: ObservableObject {
         state = .disabled
         // Immediately shut down APNs delivery at the OS level regardless of network state.
         dependencies.unregisterSystemPushRegistration()
+    }
 
-        // Best-effort asynchronous gateway revocation using the pre-signed request so
-        // local panic wipe never blocks on network availability.
-        if let plan {
-            let deps = dependencies
-            Task.detached(priority: .utility) {
-                if plan.torEnabled {
-                    guard await deps.awaitTorReadyForPanic() else { return }
-                }
-                if let performPanic = deps.performPanicRevocationRequest {
-                    _ = try? await performPanic(plan.request, plan.torEnabled)
-                } else {
-                    _ = try? await deps.performRequest(plan.request)
-                }
+    /// Best-effort asynchronous gateway revocation using a pre-signed request so
+    /// local panic wipe never blocks on network availability. Call AFTER
+    /// `panicNetworkLifecycle.restart()` when Tor is enabled so a freshly-restarted
+    /// Tor instance can deliver the revocation over a clean circuit.
+    func dispatchPanicRevocation(_ plan: PanicRevocationPlan?) {
+        guard let plan else { return }
+        let deps = dependencies
+        Task.detached(priority: .utility) {
+            if plan.torEnabled {
+                guard await deps.awaitTorReadyForPanic() else { return }
+            }
+            if let performPanic = deps.performPanicRevocationRequest {
+                _ = try? await performPanic(plan.request, plan.torEnabled)
+            } else {
+                _ = try? await deps.performRequest(plan.request)
             }
         }
+    }
+
+    func resetForPanic(revocation explicitRevocation: PanicRevocationPlan? = nil) {
+        let plan = explicitRevocation ?? preparePanicRevocation()
+        wipeLocalStateForPanic()
+        dispatchPanicRevocation(plan)
     }
 
     func configureExtensionSyncProviders(
@@ -1183,15 +1199,14 @@ final class PushWakeupService: ObservableObject {
               await dependencies.isNetworkActivationAllowed() else {
             return .noData
         }
-        if dependencies.isTorEnabled() {
-            let ready = await dependencies.awaitTorReady()
-            guard ready else { return .failed }
-        }
-        guard wipeGeneration == gen else { return .noData }
-
         let receivedCount = await withTaskGroup(of: Int?.self) { group in
             group.addTask { @MainActor in
-                await fetchAction()
+                if self.dependencies.isTorEnabled() {
+                    let ready = await self.dependencies.awaitTorReady()
+                    guard ready, !Task.isCancelled, self.wipeGeneration == gen else { return nil }
+                }
+                guard self.wipeGeneration == gen else { return nil }
+                return await fetchAction()
             }
             group.addTask {
                 try? await Task.sleep(nanoseconds: UInt64(max(1.0, budgetSeconds) * 1_000_000_000))
@@ -1199,9 +1214,10 @@ final class PushWakeupService: ObservableObject {
             }
             let first = await group.next() ?? nil
             group.cancelAll()
-            return first ?? 0
+            return first
         }
 
+        guard let receivedCount else { return .failed }
         guard wipeGeneration == gen else { return .noData }
         lastWakeupAt = dependencies.now()
         return receivedCount > 0 ? .newData : .noData

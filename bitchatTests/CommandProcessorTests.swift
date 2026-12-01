@@ -530,7 +530,12 @@ struct CommandProcessorTests {
             ]],
             "unit": "sat"
         ]
-        let data = try! JSONSerialization.data(withJSONObject: json)
+        let data: Data
+        do {
+            data = try JSONSerialization.data(withJSONObject: json)
+        } catch {
+            fatalError("Failed to encode test V3 Cashu token: \(error)")
+        }
         let b64 = data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")

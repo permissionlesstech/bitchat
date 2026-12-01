@@ -2,35 +2,46 @@
 
 ## Overview
 
-When Tor routing is enabled — in **Stealth Mode**, via the Settings toggle, or preserved automatically on upgrades from 1.x — all internet traffic (Nostr relay sockets and the geo-relay directory fetch) is routed through Tor, fail-closed: when Tor is wanted but not ready, requests queue rather than falling back to clearnet.
-
-On fresh 2.0 installs, **Everyday Mode** starts with Tor off so Nostr relays connect directly without Tor bootstrap latency (users can pick Stealth Mode during first-run onboarding before any relay connection opens, or switch anytime in Settings). Existing 1.x installs migrating to 2.0 preserve their prior Tor behavior — keeping Tor explicitly on for users who relied on 1.x's Tor-on default — until the user chooses a mode.
+Tor routing **defaults ON everywhere** — in both **Everyday Mode** and **Stealth Mode** (disabling it is an explicit opt-out in Settings → Connectivity; Stealth Mode locks Tor ON). When Tor routing is enabled, all app-managed internet traffic is routed fail-closed through Tor: when Tor is wanted but not ready, requests queue or abort rather than falling back to clearnet.
 
 Tor is provided by **Arti, in-process**, vendored as a Swift package under `localPackages/Arti` wrapping a Rust static-library xcframework. There is no `tor` binary, no `torrc`, and no control port. A SOCKS5 listener on `127.0.0.1:39050` is the only interface.
 
 ## Key pieces
 
-- **`TorManager`** — owns the Arti client and its data directory under Application Support, exposes the SOCKS port, and provides `awaitReady()`.
+- **`TorManager`** — owns the Arti client and its data directory under Application Support, exposes the SOCKS port (`TorProxyDefaults`), tracks foreground/dormant state, and provides `awaitReady()` (default timeout `TorManager.defaultBootstrapTimeout` = 75s).
   - `torEnforced` is compile-time: true unless `BITCHAT_DEV_ALLOW_CLEARNET` is defined. It is not set anywhere in `Configs/` or the project file, so release builds enforce.
   - `isStarting` and `bootstrapProgress` describe an attempt in flight.
   - `bootstrapDidStall` becomes true when an attempt spends its whole 75-second deadline without completing, and posts `.TorBootstrapDidStall`. This is the state a network that blocks Tor produces, and it is deliberately distinct from `isStarting`: without it the UI says "starting tor…" indefinitely. It is cleared on each new start or restart.
-- **`TorURLSession`** — a shared `URLSession` with the SOCKS proxy configured when proxying is on, and an unproxied session when it is off. `setProxyMode(useTor:)` is the switch, driven by `NetworkActivationService`.
-- **`NetworkActivationService`** — decides whether Tor may run at all. Tor starts when the activation policy permits it *and* the Tor preference is on. `persistedTorPreference(in:)` is a `nonisolated` read of that preference for callers off the main actor.
+  - Interface transitions (e.g. Wi-Fi ↔ Cellular) and macOS system wake trigger `handleNetworkPathChange(interfaceChanged:)` / `restartArti()` via `NetworkActivationService` and `AppRuntime` so stalled circuits recover cleanly without duplicate `NWPathMonitor` instances.
+- **`TorURLSession`** — lazily creates an ephemeral `URLSession` with the SOCKS5 proxy configured when Tor is on, and an unproxied ephemeral session only if Tor is explicitly turned off. `setProxyMode(useTor:)` is driven by `NetworkActivationService`.
+- **`NetworkActivationService`** — decides whether Tor and Nostr networking may run at all. Tor starts when the activation policy permits it *and* the Tor preference is on. `persistedTorPreference(in:)` is a `nonisolated` read of that preference for callers off the main actor.
 
-Both network call sites go through `TorURLSession`: `NostrRelayManager` (relay websockets) and `GeoRelayDirectory` (directory CSV refresh). There is no other outbound network in the app or the share extension.
+## Complete outbound network inventory
+
+Every app-initiated HTTP/WebSocket call site routes through `TorURLSession`:
+
+1. **`NostrRelayManager`** — Nostr relay WebSockets (private messages, geochat, Place Feed, Home Feed, presence heartbeats, profile metadata, NIP-65 relay lists), with periodic WebSocket keepalive pings to detect dead Tor circuits.
+2. **`GeoRelayDirectory`** — geohash relay directory CSV refresh (only forces refresh after retry backoff, avoiding routine restart beacons).
+3. **`BlossomMediaService`** — Blossom media uploads and downloads (with tap-to-load in `BlossomMediaAttachmentView` to prevent zero-click media fetches).
+4. **`CashuMintClient`** — Cashu ecash mint API requests.
+5. **`PushWakeupService`** — silent push relay webhook registration (disabled in Stealth Mode; panic-wipe unregister uses an ephemeral session only when Tor was already off).
+
+Non-`URLSession` OS-level network surfaces:
+- **Apple Maps reverse geocoding (`CLGeocoder` in `LocationStateManager`)** — resolves human-readable place names for GPS/bookmarked geohashes. **Suppressed in Stealth Mode** so coordinates never leave the device via Apple clearnet services.
+- **Apple Push Notification service (APNs)** — OS-managed push wakeup delivery when opted in; disabled in Stealth Mode.
 
 ## The Tor preference is user-visible
 
 There is a **Tor Routing** toggle in Settings, persisted under `networkActivationService.userTorEnabled`, coordinated with Privacy Mode (`Everyday` vs `Stealth`):
 
-- Fresh 2.0 installs default to **Everyday Mode** (`userTorEnabled` unset → direct relays, with no outbound network calls before the user grants location permission, adds a mutual friend, or opens a location channel).
-- **Stealth Mode** enables Tor (`userTorEnabled = true`, fail-closed).
-- Upgrades from 1.x run `PrivacyModeSettings.migrateLegacyInstallIfNeeded()` before startup networking, pinning `userTorEnabled = true` and `.stealth` mode for installs that relied on 1.x's Tor-on default (or preserving `false` if the user had explicitly turned Tor off).
+- Fresh installs default to **Everyday Mode** with **Tor ON** (`userTorEnabled` unset → defaults `true`, fail-closed). No outbound network calls run until the user grants location permission, adds a mutual friend, or opens a location channel.
+- **Stealth Mode** enforces Tor ON (`userTorEnabled = true`, fail-closed), disables disk history persistence, disables read receipts and push wakeups, suppresses clearnet `CLGeocoder`, and arms triple-tap panic wipe.
+- Upgrades from 1.x run `PrivacyModeSettings.migrateLegacyInstallIfNeeded()` before startup networking, pinning `.stealth` + RAM-only history for 1.x users who relied on 1.x's defaults (or preserving explicit `userTorEnabled = false`).
 
-Turning it off is a real change in exposure, not a performance tweak. Every fail-closed guard is conditioned on the preference, so with it off:
+Turning Tor off is a real change in exposure, not a performance tweak. Every fail-closed guard is conditioned on the preference, so with it off:
 
-- relay websockets connect directly, and every relay operator sees the device IP — including relays carrying private messages;
-- the geo-relay directory fetch also goes direct.
+- relay WebSockets connect directly, and every relay operator sees the device IP — including relays carrying private messages;
+- Blossom media fetches (still tap-to-load), Cashu mint requests, push webhook registration, and the geo-relay directory fetch also go direct.
 
 The settings UI states this while the toggle is off.
 
@@ -38,7 +49,7 @@ The settings UI states this while the toggle is off.
 
 ## Relays
 
-Private messages target the built-in relay set plus any relays added by hand (`NostrRelaySettings`, capped at 8). The built-in set is four well-known clearnet hostnames, so adding custom `wss://` relays lets users work around filters blocking those hosts. `.onion` onion-service relays are not yet supported because `arti-client` is built without the `onion-service-client` feature.
+Private messages target the built-in relay set plus any relays added by hand (`NostrRelaySettings`, capped at 8). The built-in set is four well-known clearnet hostnames, so adding custom `wss://` or `.onion` relays lets users work around filters blocking those hosts. Cleartext `ws://` is rejected on clearnet hosts and only permitted for `.onion` addresses; `arti-client` is built with `onion-service-client` (`allow_onion_addrs(true)`) so v3 `.onion` relays route natively over Tor.
 
 ## Artifact maintenance
 
@@ -46,13 +57,10 @@ Private messages target the built-in relay set plus any relays added by hand (`N
 - The xcframework must include iOS device, iOS simulator, and macOS arm64 slices.
 - Any refresh reviews the Rust source, `Cargo.lock`, generated header, build script, and new hashes together. A binary-only update is not acceptable.
 
-## Known gap: no bridges or pluggable transports
+## Known gaps in Arti (`localPackages/Arti/arti-bitchat`)
 
-`arti-client` is built with `default-features = false` and features `["tokio", "rustls"]` only — no `pt-client`, no `bridge-client` — and `arti-bitchat/src/lib.rs` bootstraps from stock configuration with no bridge lines and no configurable directory authorities.
-
-So in a country that blocks Tor by blocking the public relays and directory authorities, bootstrap never completes. The app reports that clearly now instead of appearing to start forever, and the BLE mesh is unaffected, but there is no circumvention path: obfs4, snowflake, and meek are all unavailable.
-
-Closing this means enabling the pluggable-transport features, plumbing bridge configuration through the FFI and a settings surface, and rebuilding the xcframework under the pinned toolchain with a provenance-manifest update. That is the single largest remaining gap in censorship resilience for the internet transport.
+1. **No bridges or pluggable transports:** `arti-client` is built with `default-features = false` and features `["tokio", "rustls", "onion-service-client"]` — no `pt-client`, no `bridge-client` — and `arti-bitchat/src/lib.rs` bootstraps from stock configuration with no bridge lines and no configurable directory authorities. In a network that blocks public Tor relays/authorities, bootstrap stalls at 75s (reported cleanly to the user while BLE mesh continues working), and obfs4/snowflake/meek are not yet available.
+2. **Swift-side per-context stream isolation:** `arti-bitchat/src/socks.rs` supports RFC 1929 username/password credentials mapped to Arti `StreamPrefs::set_isolation(...)` tokens (with handshake timeouts, typed `TorAddr` validation, and full-duplex `copy_bidirectional`), and `lib.rs` supports `DormantMode::Soft`/`Normal` and interruptible bootstrap; wiring distinct RFC 1929 isolation credentials per Swift transport context (DM / geohash / Blossom / directory) on iOS/macOS `URLSession` remains a follow-up.
 
 ## Dev bypass (local only)
 

@@ -57,7 +57,9 @@ struct NostrRelayEOSETracker {
 
     /// Records an EOSE frame from `relayURL`. An EOSE proves the relay
     /// received the REQ even if the local send completion hasn't run yet.
+    /// Untracked relays are ignored so an unsolicited EOSE cannot complete the tracker.
     mutating func recordEOSE(from relayURL: String) {
+        guard tracks(relayURL: relayURL) else { return }
         awaitingSend.remove(relayURL)
         awaitingEOSE.remove(relayURL)
         didSend = true

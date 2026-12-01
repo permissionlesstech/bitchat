@@ -41,7 +41,9 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     @State private var tabMode: PlacesTabMode = .explore
     @State private var showPublicProfileSheet = false
     @State private var holdsNotesCounter = false
-    @ObservedObject private var nearbyNotes = NearbyNotesCounter.shared
+    @State private var holdsLiveRefresh = false
+    @State private var locationNotesEnabled = LocationNotesSettings.enabled
+    @Environment(NearbyNotesCounter.self) private var nearbyNotes
     private let profileStore = NostrProfileStore.shared
 
     var body: some View {
@@ -81,25 +83,34 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             }
         }
         .onAppear {
-            locationChannelsModel.beginLiveRefresh()
+            locationNotesEnabled = LocationNotesSettings.enabled
+            reconcileLiveRefresh()
             if !holdsNotesCounter {
                 holdsNotesCounter = true
                 NearbyNotesCounter.shared.activate()
             }
         }
         .onDisappear {
-            locationChannelsModel.endLiveRefresh()
+            if holdsLiveRefresh {
+                holdsLiveRefresh = false
+                locationChannelsModel.endLiveRefresh(owner: "placesTab")
+            }
             if holdsNotesCounter {
                 holdsNotesCounter = false
                 NearbyNotesCounter.shared.deactivate()
             }
         }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
-                locationChannelsModel.beginLiveRefresh()
-            } else {
-                locationChannelsModel.endLiveRefresh()
-            }
+        .onChange(of: scenePhase) { _, _ in
+            reconcileLiveRefresh()
+        }
+        .onChange(of: tabMode) { _, _ in
+            reconcileLiveRefresh()
+        }
+        .onChange(of: activeLocationChannel) { _, _ in
+            reconcileLiveRefresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
+            locationNotesEnabled = LocationNotesSettings.enabled
         }
         .onChange(of: locationChannelsModel.permissionState) { _, newValue in
             if newValue == .authorized {
@@ -363,10 +374,23 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
         }
     }
 
+    private func reconcileLiveRefresh() {
+        let shouldHold = scenePhase == .active
+            && tabMode == .explore
+            && activeLocationChannel == nil
+        if shouldHold && !holdsLiveRefresh {
+            holdsLiveRefresh = true
+            locationChannelsModel.beginLiveRefresh(owner: "placesTab")
+        } else if !shouldHold && holdsLiveRefresh {
+            holdsLiveRefresh = false
+            locationChannelsModel.endLiveRefresh(owner: "placesTab")
+        }
+    }
+
     @ViewBuilder
     private var localPlaceNotesCard: some View {
         if locationChannelsModel.permissionState == .authorized,
-           LocationNotesSettings.enabled {
+           locationNotesEnabled {
             let count = nearbyNotes.noteCount
             let subtitle: String = {
                 if count == 1 {
@@ -576,8 +600,8 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                         }
                         customError = nil
                         activeLocationTitle = nil
-                        locationChannelsModel.resolveBookmarkNameIfNeeded(for: normalized)
                         locationChannelsModel.teleport(to: normalized)
+                        locationChannelsModel.resolveBookmarkNameIfNeeded(for: normalized)
                         let level = GeohashCoverage.level(forLength: normalized.count)
                         activeLocationChannel = GeohashChannel(level: level, geohash: normalized)
                     } label: {
@@ -714,8 +738,8 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     private func enterPickedGeohash(_ geohash: String) {
         guard Geohash.isValidGeohash(geohash) else { return }
         activeLocationTitle = nil
-        locationChannelsModel.resolveBookmarkNameIfNeeded(for: geohash)
         locationChannelsModel.teleport(to: geohash)
+        locationChannelsModel.resolveBookmarkNameIfNeeded(for: geohash)
         let level = GeohashCoverage.level(forLength: geohash.count)
         activeLocationChannel = GeohashChannel(level: level, geohash: geohash)
     }

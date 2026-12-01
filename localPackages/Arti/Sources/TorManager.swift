@@ -4,15 +4,11 @@ import Foundation
 import Network
 #endif
 
-#if !canImport(Network)
-private final class NWPathMonitor {
-    var pathUpdateHandler: ((Any) -> Void)?
-
-    func start(queue: DispatchQueue) {
-        // Path monitoring is unavailable on this platform; nothing to do.
-    }
+/// Shared SOCKS5 loopback defaults for `TorManager` and `TorURLSession`.
+enum TorProxyDefaults {
+    static let host: String = "127.0.0.1"
+    static let port: Int = 39050
 }
-#endif
 
 // FFI declarations for Arti (Rust)
 @_silgen_name("arti_start")
@@ -36,12 +32,26 @@ public final class TorManager: ObservableObject {
     public static let shared = TorManager()
 
     // SOCKS endpoint where Arti listens
-    let socksHost: String = "127.0.0.1"
-    let socksPort: Int = 39050
+    let socksHost: String = TorProxyDefaults.host
+    let socksPort: Int = TorProxyDefaults.port
+
+    /// Matches the bootstrap monitor deadline (75s); callers awaiting readiness
+    /// should use this default so slow-but-valid bootstraps are not cut short.
+    public nonisolated static let defaultBootstrapTimeout: TimeInterval = 75.0
+
+    // Shared utility queue for loopback SOCKS probes (avoids allocating a new
+    // DispatchQueue every second while Arti bootstraps).
+    nonisolated private static let socksProbeQueue = DispatchQueue(
+        label: "chat.bitchat.tor.socks-probe",
+        qos: .utility
+    )
 
     // State
     @Published private(set) public var isReady: Bool = false
-    private(set) var isStarting: Bool = false
+    public private(set) var isStarting: Bool = false
+    /// True when Tor is currently ready, actively bootstrapping, or queued to start
+    /// immediately after an in-flight shutdown completes.
+    public var isReadyOrStarting: Bool { isReady || isStarting || startPendingAfterShutdown }
     private(set) var bootstrapProgress: Int = 0
     /// True once a bootstrap attempt has spent its whole deadline without
     /// completing.
@@ -73,6 +83,9 @@ public final class TorManager: ObservableObject {
     }
 
     private var didStart = false
+    /// Set by `goDormantOnBackground()` because Arti has no real dormant/wake
+    /// path and must be restarted once the app returns to foreground.
+    private var isDormant = false
     // shutdownCompletely() resets `didStart` asynchronously (after Arti has
     // actually stopped). A startIfNeeded() arriving in that window must not be
     // dropped — it is recorded here and honored when the shutdown finishes.
@@ -84,7 +97,6 @@ public final class TorManager: ObservableObject {
     // shutdown, dormancy, and restart each bump this, so work from a previous
     // attempt cannot overwrite state owned by a newer lifecycle event.
     private var bootstrapGeneration = 0
-    private var pathMonitor: NWPathMonitor?
     private var isAppForeground: Bool = true
     private var lastRestartAt: Date? = nil
     private var startedAt: Date? = nil  // Tracks initial startup time for grace period
@@ -110,8 +122,17 @@ public final class TorManager: ObservableObject {
             startPendingAfterShutdown = true
             return
         }
-        guard !didStart else { return }
+        if didStart {
+            // If we went dormant in background and a caller requests readiness
+            // directly (before or instead of ensureRunningOnForeground), kick
+            // off the foreground restart rather than silently returning.
+            if isDormant && !isReady && !isStarting && !restarting {
+                ensureRunningOnForeground()
+            }
+            return
+        }
         didStart = true
+        isDormant = false
         isStarting = true
         bootstrapDidStall = false
         startedAt = Date()  // Track startup time for grace period
@@ -120,7 +141,6 @@ public final class TorManager: ObservableObject {
         bootstrapGeneration += 1
         let generation = bootstrapGeneration
         startArti(generation: generation)
-        startPathMonitorIfNeeded()
     }
 
     public func setAppForeground(_ foreground: Bool) {
@@ -132,7 +152,7 @@ public final class TorManager: ObservableObject {
     nonisolated
     // Default matches the bootstrap monitor deadline (75s); a shorter wait here
     // reports "not ready" while Arti is still legitimately bootstrapping.
-    public func awaitReady(timeout: TimeInterval = 75.0) async -> Bool {
+    public func awaitReady(timeout: TimeInterval = TorManager.defaultBootstrapTimeout) async -> Bool {
         let alreadyPermitted: Bool = await MainActor.run {
             if self.isAppForeground { self.startIfNeeded() }
             return self.networkPermitted
@@ -268,7 +288,7 @@ public final class TorManager: ObservableObject {
             // after dormancy or an overlapping restart.
             // Timeout exceeds bootstrapPollLoop's 75s deadline because Arti
             // binds the SOCKS port only after bootstrap reaches 100%.
-            let ready = await self.waitForSocksReady(port: port, timeout: 80.0)
+            let ready = await self.waitForSocksReady(port: port, timeout: 80.0, generation: generation)
             await MainActor.run {
                 guard generation == self.bootstrapGeneration else { return }
                 self.socksReady = ready
@@ -281,10 +301,13 @@ public final class TorManager: ObservableObject {
         }
     }
 
-    nonisolated private func waitForSocksReady(port: Int, timeout: TimeInterval) async -> Bool {
+    nonisolated private func waitForSocksReady(port: Int, timeout: TimeInterval, generation: Int) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         var attempts = 0
         while Date() < deadline {
+            if Task.isCancelled { return false }
+            let stillCurrent = await MainActor.run { self.bootstrapGeneration == generation }
+            if !stillCurrent { return false }
             if arti_is_running() == 0 {
                 return false
             }
@@ -311,7 +334,7 @@ public final class TorManager: ObservableObject {
             }
             let endpoint = NWEndpoint.hostPort(host: host, port: port)
             let conn = NWConnection(to: endpoint, using: params)
-            let probeQueue = DispatchQueue(label: "chat.bitchat.tor.socks-probe", qos: .utility)
+            let probeQueue = socksProbeQueue
 
             let resumed = AtomicOnceFlag()
             let resumeOnce: @Sendable (Bool) -> Void = { value in
@@ -402,24 +425,18 @@ public final class TorManager: ObservableObject {
 
     // MARK: - Foreground/Background
 
-    public func ensureRunningOnForeground() {
+    public func ensureRunningOnForeground(forceRestart: Bool = false) {
         if !allowAutoStart { return }
-        SecureLogger.debug("TorManager: ensureRunningOnForeground() started", category: .tor)
+        SecureLogger.debug("TorManager: ensureRunningOnForeground(forceRestart=\(forceRestart)) started", category: .tor)
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
             let claimed: Bool = await MainActor.run {
                 if self.isStarting || self.restarting { return false }
+                if !forceRestart && self.isReady { return false }
                 self.restarting = true
                 return true
             }
             if !claimed { return }
-
-            // Check if already ready
-            let alreadyReady = await MainActor.run { self.isReady }
-            if alreadyReady {
-                await MainActor.run { self.restarting = false }
-                return
-            }
 
             // Arti doesn't support dormant/wake (it's a no-op stub), so always do full restart
             await self.restartArti()
@@ -433,6 +450,7 @@ public final class TorManager: ObservableObject {
         // Clear isStarting so foreground recovery can proceed if bootstrap was interrupted.
         SecureLogger.debug("TorManager: goDormantOnBackground() called", category: .tor)
         bootstrapGeneration += 1
+        isDormant = true
         isReady = false
         socksReady = false
         isStarting = false
@@ -441,6 +459,7 @@ public final class TorManager: ObservableObject {
     public func shutdownCompletely() {
         SecureLogger.debug("TorManager: shutdownCompletely() called", category: .tor)
         startPendingAfterShutdown = false
+        isDormant = false
         bootstrapGeneration += 1
         // Mark not-ready synchronously so no caller awaiting Tor readiness can
         // observe `networkPermitted == true` while Arti is tearing down.
@@ -468,6 +487,7 @@ public final class TorManager: ObservableObject {
                 self.bootstrapProgress = 0
                 self.isStarting = false
                 self.didStart = false
+                self.isDormant = false
                 self.restarting = false
                 self.bootstrapMonitorStarted = false
                 // Note: Don't clear startedAt here - it will be set fresh on next startIfNeeded()
@@ -493,6 +513,7 @@ public final class TorManager: ObservableObject {
     public func wipeStateDirectoryForPanic() {
         bootstrapGeneration += 1
         startPendingAfterShutdown = false
+        isDormant = false
         for (_, waiter) in readyWaiters {
             waiter.timeoutTask.cancel()
             waiter.continuation.resume(returning: false)
@@ -529,21 +550,34 @@ public final class TorManager: ObservableObject {
 
     nonisolated private func restartArti() async {
         SecureLogger.debug("TorManager: restartArti() starting", category: .tor)
-        let executor = await MainActor.run { () -> ArtiLifecycleExecutor in
+        let (executor, generation) = await MainActor.run { () -> (ArtiLifecycleExecutor, Int) in
             NotificationCenter.default.post(name: .TorWillRestart, object: nil)
             self.bootstrapGeneration += 1
+            self.isDormant = false
             self.isReady = false
             self.socksReady = false
             self.bootstrapProgress = 0
             self.isStarting = true
             self.bootstrapDidStall = false
             self.lastRestartAt = Date()
-            return self.artiExecutor
+            return (self.artiExecutor, self.bootstrapGeneration)
         }
 
         await executor.stop(maxPolls: 40)
 
         await MainActor.run {
+            // Fence against shutdown, dormancy, or a newer lifecycle change
+            // arriving while `executor.stop` was awaiting Rust teardown.
+            guard generation == self.bootstrapGeneration,
+                  self.allowAutoStart,
+                  self.isAppForeground else {
+                if generation == self.bootstrapGeneration {
+                    self.isStarting = false
+                    self.bootstrapMonitorStarted = false
+                    self.didStart = false
+                }
+                return
+            }
             self.bootstrapMonitorStarted = false
             self.didStart = false
             self.startIfNeeded()
@@ -564,42 +598,34 @@ public final class TorManager: ObservableObject {
         }
     }
 
-    private func startPathMonitorIfNeeded() {
-        #if canImport(Network)
-        guard pathMonitor == nil else { return }
-        let monitor = NWPathMonitor()
-        pathMonitor = monitor
-        let queue = DispatchQueue(label: "TorPathMonitor")
-        monitor.pathUpdateHandler = { [weak self] _ in
-            Task { @MainActor in
-                guard let self = self else { return }
-                if self.isAppForeground {
-                    self.pokeTorOnPathChange()
-                }
-            }
-        }
-        monitor.start(queue: queue)
-        #endif
-    }
-
-    private func pokeTorOnPathChange() {
+    /// Driven by `NetworkActivationService`'s single `NWPathReachabilityMonitor`
+    /// (avoiding a second OS `NWPathMonitor`). Restarts Arti when either:
+    /// - Arti is not ready yet (e.g. previously stalled on a dead/captive link), or
+    /// - The active network interface switched (e.g. Wi-Fi ↔ Cellular) while
+    ///   Arti was running, because existing guard TCP connections on the old
+    ///   interface otherwise hang silently until TCP timeout.
+    public func handleNetworkPathChange(interfaceChanged: Bool = false) {
+        guard allowAutoStart, isAppForeground else { return }
         // Skip if we recently restarted
         if let last = lastRestartAt, Date().timeIntervalSince(last) < 3.0 {
-            SecureLogger.debug("TorManager: pokeTorOnPathChange() skipped - recent restart", category: .tor)
+            SecureLogger.debug("TorManager: handleNetworkPathChange() skipped - recent restart", category: .tor)
             return
         }
         // Skip during initial startup grace period (15s) to avoid race conditions
         if let started = startedAt, Date().timeIntervalSince(started) < 15.0 {
-            SecureLogger.debug("TorManager: pokeTorOnPathChange() skipped - startup grace period (\(Int(Date().timeIntervalSince(started)))s)", category: .tor)
+            SecureLogger.debug("TorManager: handleNetworkPathChange() skipped - startup grace period (\(Int(Date().timeIntervalSince(started)))s)", category: .tor)
             return
         }
         if isStarting || restarting {
-            SecureLogger.debug("TorManager: pokeTorOnPathChange() skipped - isStarting=\(isStarting) restarting=\(restarting)", category: .tor)
+            SecureLogger.debug("TorManager: handleNetworkPathChange() skipped - isStarting=\(isStarting) restarting=\(restarting)", category: .tor)
             return
         }
-        if isReady { return }
-        SecureLogger.debug("TorManager: pokeTorOnPathChange() - Arti not ready, initiating recovery", category: .tor)
-        ensureRunningOnForeground()
+        if isReady && !interfaceChanged { return }
+        SecureLogger.debug(
+            "TorManager: handleNetworkPathChange(interfaceChanged=\(interfaceChanged)) - initiating recovery",
+            category: .tor
+        )
+        ensureRunningOnForeground(forceRestart: interfaceChanged)
     }
 }
 

@@ -10,52 +10,88 @@ import Foundation
 import BitFoundation
 @testable import bitchat
 
-final class MockKeychain: KeychainManagerProtocol {
+final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
+    private let lock = NSLock()
     private var storage: [String: Data] = [:]
     private var serviceStorage: [String: [String: Data]] = [:]
 
     // BCH-01-009: Configurable error simulation for testing
-    var simulatedReadError: KeychainReadResult?
-    var simulatedReadErrorKeys: Set<String>?
-    var simulatedSaveError: KeychainSaveResult?
-    var simulatedGenericReadError: KeychainReadResult?
-    var simulatedDeleteAllResult = true
-    private(set) var deleteAllCallCount = 0
-    private(set) var saveIdentityKeyCallCount = 0
-    private(set) var getIdentityKeyCallCount = 0
-    private(set) var loadCallCount = 0
+    private var _simulatedReadError: KeychainReadResult?
+    private var _simulatedReadErrorKeys: Set<String>?
+    private var _simulatedSaveError: KeychainSaveResult?
+    private var _simulatedGenericReadError: KeychainReadResult?
+    private var _simulatedDeleteAllResult = true
+    private var _deleteAllCallCount = 0
+    private var _saveIdentityKeyCallCount = 0
+    private var _getIdentityKeyCallCount = 0
+    private var _loadCallCount = 0
+
+    var simulatedReadError: KeychainReadResult? {
+        get { lock.withLock { _simulatedReadError } }
+        set { lock.withLock { _simulatedReadError = newValue } }
+    }
+    var simulatedReadErrorKeys: Set<String>? {
+        get { lock.withLock { _simulatedReadErrorKeys } }
+        set { lock.withLock { _simulatedReadErrorKeys = newValue } }
+    }
+    // periphery:ignore - test double fault-injection API
+    var simulatedSaveError: KeychainSaveResult? {
+        get { lock.withLock { _simulatedSaveError } }
+        set { lock.withLock { _simulatedSaveError = newValue } }
+    }
+    var simulatedGenericReadError: KeychainReadResult? {
+        get { lock.withLock { _simulatedGenericReadError } }
+        set { lock.withLock { _simulatedGenericReadError = newValue } }
+    }
+    var simulatedDeleteAllResult: Bool {
+        get { lock.withLock { _simulatedDeleteAllResult } }
+        set { lock.withLock { _simulatedDeleteAllResult = newValue } }
+    }
+    var deleteAllCallCount: Int { lock.withLock { _deleteAllCallCount } }
+    // periphery:ignore - test double call-count inspection API
+    var saveIdentityKeyCallCount: Int { lock.withLock { _saveIdentityKeyCallCount } }
+    var getIdentityKeyCallCount: Int { lock.withLock { _getIdentityKeyCallCount } }
+    var loadCallCount: Int { lock.withLock { _loadCallCount } }
 
     func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool {
-        saveIdentityKeyCallCount += 1
-        storage[key] = keyData
-        return true
+        lock.withLock {
+            _saveIdentityKeyCallCount += 1
+            storage[key] = keyData
+            return true
+        }
     }
 
     func getIdentityKey(forKey key: String) -> Data? {
-        getIdentityKeyCallCount += 1
-        if simulatedReadFault(forKey: key) != nil {
-            return nil
+        lock.withLock {
+            _getIdentityKeyCallCount += 1
+            if simulatedReadFaultLocked(forKey: key) != nil {
+                return nil
+            }
+            return storage[key]
         }
-        return storage[key]
     }
 
     /// The simulated read error for `key`. With no key filter, it applies to every key.
-    private func simulatedReadFault(forKey key: String) -> KeychainReadResult? {
-        guard simulatedReadErrorKeys?.contains(key) ?? true else { return nil }
-        return simulatedReadError
+    private func simulatedReadFaultLocked(forKey key: String) -> KeychainReadResult? {
+        guard _simulatedReadErrorKeys?.contains(key) ?? true else { return nil }
+        return _simulatedReadError
     }
 
     func deleteIdentityKey(forKey key: String) -> Bool {
-        storage.removeValue(forKey: key)
-        return true
+        lock.withLock {
+            storage.removeValue(forKey: key)
+            return true
+        }
     }
 
     func deleteAllKeychainData() -> Bool {
-        deleteAllCallCount += 1
-        guard simulatedDeleteAllResult else { return false }
-        storage.removeAll()
-        serviceStorage.removeAll()
-        return true
+        lock.withLock {
+            _deleteAllCallCount += 1
+            guard _simulatedDeleteAllResult else { return false }
+            storage.removeAll()
+            serviceStorage.removeAll()
+            return true
+        }
     }
 
     func secureClear(_ data: inout Data) {
@@ -63,64 +99,80 @@ final class MockKeychain: KeychainManagerProtocol {
     }
 
     func verifyIdentityKeyExists() -> Bool {
-        storage["identity_noiseStaticKey"] != nil
+        lock.withLock {
+            storage["identity_noiseStaticKey"] != nil
+        }
     }
 
     // BCH-01-009: New methods with proper error classification
     func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult {
-        getIdentityKeyCallCount += 1
-        if let simulated = simulatedReadFault(forKey: key) {
-            return simulated
+        lock.withLock {
+            _getIdentityKeyCallCount += 1
+            if let simulated = simulatedReadFaultLocked(forKey: key) {
+                return simulated
+            }
+            if let data = storage[key] {
+                return .success(data)
+            }
+            return .itemNotFound
         }
-        if let data = storage[key] {
-            return .success(data)
-        }
-        return .itemNotFound
     }
 
     func saveIdentityKeyWithResult(_ keyData: Data, forKey key: String) -> KeychainSaveResult {
-        saveIdentityKeyCallCount += 1
-        if let simulated = simulatedSaveError {
-            return simulated
+        lock.withLock {
+            _saveIdentityKeyCallCount += 1
+            if let simulated = _simulatedSaveError {
+                return simulated
+            }
+            storage[key] = keyData
+            return .success
         }
-        storage[key] = keyData
-        return .success
     }
 
     // MARK: - Generic Data Storage (consolidated from KeychainHelper)
 
     func save(key: String, data: Data, service: String, accessible: CFString?) {
-        if serviceStorage[service] == nil {
-            serviceStorage[service] = [:]
+        lock.withLock {
+            if serviceStorage[service] == nil {
+                serviceStorage[service] = [:]
+            }
+            serviceStorage[service]?[key] = data
         }
-        serviceStorage[service]?[key] = data
     }
 
     func load(key: String, service: String) -> Data? {
-        loadCallCount += 1
-        if simulatedGenericReadError != nil {
-            return nil
+        lock.withLock {
+            _loadCallCount += 1
+            if _simulatedGenericReadError != nil {
+                return nil
+            }
+            return serviceStorage[service]?[key]
         }
-        return serviceStorage[service]?[key]
     }
 
     func loadWithResult(key: String, service: String) -> KeychainReadResult {
-        loadCallCount += 1
-        if let simulatedGenericReadError {
-            return simulatedGenericReadError
+        lock.withLock {
+            _loadCallCount += 1
+            if let simulated = _simulatedGenericReadError {
+                return simulated
+            }
+            if let data = serviceStorage[service]?[key] {
+                return .success(data)
+            }
+            return .itemNotFound
         }
-        if let data = serviceStorage[service]?[key] {
-            return .success(data)
-        }
-        return .itemNotFound
     }
 
     func delete(key: String, service: String) {
-        serviceStorage[service]?.removeValue(forKey: key)
+        lock.withLock {
+            _ = serviceStorage[service]?.removeValue(forKey: key)
+        }
     }
 
     func deleteAll(service: String) {
-        serviceStorage.removeValue(forKey: service)
+        lock.withLock {
+            _ = serviceStorage.removeValue(forKey: service)
+        }
     }
 }
 
@@ -128,100 +180,115 @@ final class MockKeychain: KeychainManagerProtocol {
 typealias MockKeychainHelper = MockKeychain
 
 /// Mock keychain that tracks secureClear calls for testing DH secret clearing
-final class TrackingMockKeychain: KeychainManagerProtocol {
+final class TrackingMockKeychain: KeychainManagerProtocol, @unchecked Sendable {
+    private let lock = NSLock()
     private var storage: [String: Data] = [:]
     private var serviceStorage: [String: [String: Data]] = [:]
-
-    /// Thread-safe counter for secureClear calls
-    private let lock = NSLock()
     private var _secureClearDataCallCount = 0
 
     // BCH-01-009: Configurable error simulation for testing
-    var simulatedReadError: KeychainReadResult?
-    var simulatedSaveError: KeychainSaveResult?
+    private var _simulatedReadError: KeychainReadResult?
+    private var _simulatedSaveError: KeychainSaveResult?
+
+    // periphery:ignore - test double fault-injection API
+    var simulatedReadError: KeychainReadResult? {
+        get { lock.withLock { _simulatedReadError } }
+        set { lock.withLock { _simulatedReadError = newValue } }
+    }
+    // periphery:ignore - test double fault-injection API
+    var simulatedSaveError: KeychainSaveResult? {
+        get { lock.withLock { _simulatedSaveError } }
+        set { lock.withLock { _simulatedSaveError = newValue } }
+    }
 
     var secureClearDataCallCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return _secureClearDataCallCount
+        lock.withLock { _secureClearDataCallCount }
     }
 
     var totalSecureClearCallCount: Int {
-        return secureClearDataCallCount
+        secureClearDataCallCount
     }
 
     func resetCounts() {
-        lock.lock()
-        defer { lock.unlock() }
-        _secureClearDataCallCount = 0
+        lock.withLock { _secureClearDataCallCount = 0 }
     }
 
     func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool {
-        storage[key] = keyData
-        return true
+        lock.withLock {
+            storage[key] = keyData
+            return true
+        }
     }
 
     func getIdentityKey(forKey key: String) -> Data? {
-        storage[key]
+        lock.withLock { storage[key] }
     }
 
     func deleteIdentityKey(forKey key: String) -> Bool {
-        storage.removeValue(forKey: key)
-        return true
+        lock.withLock {
+            storage.removeValue(forKey: key)
+            return true
+        }
     }
 
     func deleteAllKeychainData() -> Bool {
-        storage.removeAll()
-        serviceStorage.removeAll()
-        return true
+        lock.withLock {
+            storage.removeAll()
+            serviceStorage.removeAll()
+            return true
+        }
     }
 
     func secureClear(_ data: inout Data) {
-        lock.lock()
-        _secureClearDataCallCount += 1
-        lock.unlock()
+        lock.withLock { _secureClearDataCallCount += 1 }
         data = Data()
     }
 
     func verifyIdentityKeyExists() -> Bool {
-        storage["identity_noiseStaticKey"] != nil
+        lock.withLock { storage["identity_noiseStaticKey"] != nil }
     }
 
     // BCH-01-009: New methods with proper error classification
     func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult {
-        if let simulated = simulatedReadError {
-            return simulated
+        lock.withLock {
+            if let simulated = _simulatedReadError {
+                return simulated
+            }
+            if let data = storage[key] {
+                return .success(data)
+            }
+            return .itemNotFound
         }
-        if let data = storage[key] {
-            return .success(data)
-        }
-        return .itemNotFound
     }
 
     func saveIdentityKeyWithResult(_ keyData: Data, forKey key: String) -> KeychainSaveResult {
-        if let simulated = simulatedSaveError {
-            return simulated
+        lock.withLock {
+            if let simulated = _simulatedSaveError {
+                return simulated
+            }
+            storage[key] = keyData
+            return .success
         }
-        storage[key] = keyData
-        return .success
     }
 
     func save(key: String, data: Data, service: String, accessible: CFString?) {
-        if serviceStorage[service] == nil {
-            serviceStorage[service] = [:]
+        lock.withLock {
+            if serviceStorage[service] == nil {
+                serviceStorage[service] = [:]
+            }
+            serviceStorage[service]?[key] = data
         }
-        serviceStorage[service]?[key] = data
     }
 
     func load(key: String, service: String) -> Data? {
-        serviceStorage[service]?[key]
+        lock.withLock { serviceStorage[service]?[key] }
     }
 
     func delete(key: String, service: String) {
-        serviceStorage[service]?.removeValue(forKey: key)
+        lock.withLock { _ = serviceStorage[service]?.removeValue(forKey: key) }
     }
 
     func deleteAll(service: String) {
-        serviceStorage.removeValue(forKey: service)
+        lock.withLock { _ = serviceStorage.removeValue(forKey: service) }
     }
 }

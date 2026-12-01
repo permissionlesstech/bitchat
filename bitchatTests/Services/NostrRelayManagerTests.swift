@@ -500,6 +500,65 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(results, [false])
     }
 
+    func test_sendEventImmediately_fansOutConfirmedEventToLateConnectingRelays() async throws {
+        let fastRelay = "wss://confirmed-fast.example"
+        let slowRelay = "wss://confirmed-slow.example"
+        let context = makeContext(permission: .denied)
+        context.sessionFactory.deferPingCompletionsByURL.insert(slowRelay)
+        context.manager.ensureConnections(to: [fastRelay])
+        let fastConnected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == fastRelay })?.isConnected == true
+        }
+        XCTAssertTrue(fastConnected)
+
+        let event = try makeSignedEvent(content: "fan out after OK")
+        var results: [Bool] = []
+        context.manager.sendEventImmediately(event, to: [fastRelay, slowRelay]) { results.append($0) }
+
+        try context.sessionFactory.latestConnection(for: fastRelay)?.emitOK(
+            eventID: event.id,
+            success: true,
+            reason: "accepted"
+        )
+        let confirmed = await waitUntil { results == [true] }
+        XCTAssertTrue(confirmed)
+        // Slow relay is still connecting, so the confirmed event must be queued
+        // for it rather than stranded solely on fastRelay.
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 1)
+
+        // When slowRelay completes its ping handshake, the queued event flushes to it.
+        let slowConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: slowRelay))
+        slowConnection.popPendingPingHandler()?(nil)
+        let slowFlushed = await waitUntil {
+            context.manager.debugPendingMessageQueueCount == 0
+                && slowConnection.sentStrings.contains(where: { $0.contains(event.id) })
+        }
+        XCTAssertTrue(slowFlushed)
+    }
+
+    func test_subscribe_emptyTargetSetDoesNotPoisonCoalesceWindow() async throws {
+        let context = makeContext(permission: .denied, favorites: [])
+        let filter = NostrFilter.giftWrapsFor(
+            pubkey: String(repeating: "a", count: 64),
+            since: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+
+        // While default relays are disallowed, subscribing to "chat-messages"
+        // yields an empty target set and cannot register.
+        context.manager.subscribe(filter: filter, id: "chat-messages") { _ in }
+        XCTAssertFalse(context.manager.hasRegisteredSubscription(id: "chat-messages"))
+
+        // Immediately afterward (within the 1s coalesce window), policy opens
+        // default relays: retrying the exact same subscription ID must succeed
+        // instead of being dropped by the coalesce window.
+        context.permissionSubject.send(.authorized)
+        let policyOpened = await waitUntil { context.manager.allowDefaultRelays }
+        XCTAssertTrue(policyOpened)
+
+        context.manager.subscribe(filter: filter, id: "chat-messages") { _ in }
+        XCTAssertTrue(context.manager.hasRegisteredSubscription(id: "chat-messages"))
+    }
+
     func test_sendEvent_queueIsPrunedWhenDefaultRelaysAreRevoked() async throws {
         let context = makeContext(
             permission: .authorized,
@@ -524,6 +583,173 @@ final class NostrRelayManagerTests: XCTestCase {
             context.manager.relays.isEmpty
         }
         XCTAssertTrue(cleared)
+    }
+
+    func test_sendEvent_nonQueueingGeoPresenceIsDroppedWhenRelayDisconnectedAndNotFlushedOnReconnect() async throws {
+        let geoRelay = "wss://geo-presence.example"
+        let context = makeContext(
+            permission: .authorized,
+            favorites: [Data([0x01])]
+        )
+        context.sessionFactory.pingErrorByURL[geoRelay] = NSError(domain: "ping", code: 1)
+
+        let identity = try NostrIdentity.generate()
+        let presence = try NostrProtocol.createGeohashPresenceEvent(
+            geohash: "9q8yy",
+            senderIdentity: identity
+        )
+
+        context.manager.sendEvent(
+            presence,
+            to: [geoRelay],
+            queueIfDisconnected: false,
+            requiresLocationAuthorization: true
+        )
+
+        let reconnectScheduled = await waitUntil {
+            !context.scheduler.scheduled.isEmpty
+        }
+        XCTAssertTrue(reconnectScheduled)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+
+        context.permissionSubject.send(.denied)
+        context.sessionFactory.pingErrorByURL[geoRelay] = nil
+        while !context.scheduler.scheduled.isEmpty {
+            context.scheduler.runNext()
+        }
+
+        let reconnected = await waitUntil {
+            context.manager.getRelayStatuses().contains { $0.url == geoRelay && $0.isConnected }
+        }
+        XCTAssertTrue(reconnected)
+        let sentEventFrames = (context.sessionFactory.connectionsByURL[geoRelay] ?? [])
+            .flatMap(\.sentStrings)
+            .filter { $0.contains("\"EVENT\"") }
+        XCTAssertTrue(sentEventFrames.isEmpty)
+    }
+
+    func test_sendEvent_nonQueueingGeoPresenceStillSendsWhenRelayConnected() async throws {
+        let geoRelay = "wss://geo-presence-connected.example"
+        let context = makeContext(permission: .authorized)
+        context.manager.ensureConnections(to: [geoRelay])
+
+        let connected = await waitUntil {
+            context.manager.getRelayStatuses().contains { $0.url == geoRelay && $0.isConnected }
+        }
+        XCTAssertTrue(connected)
+
+        let identity = try NostrIdentity.generate()
+        let presence = try NostrProtocol.createGeohashPresenceEvent(
+            geohash: "9q8yy",
+            senderIdentity: identity
+        )
+
+        context.manager.sendEvent(
+            presence,
+            to: [geoRelay],
+            queueIfDisconnected: false,
+            requiresLocationAuthorization: true
+        )
+
+        let sent = await waitUntil {
+            context.sessionFactory.latestConnection(for: geoRelay)?.sentStrings.contains { $0.contains(presence.id) } == true
+        }
+        XCTAssertTrue(sent)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+    }
+
+    func test_sendEvent_queuedDeviceLocationEventIsPurgedOnRevocationEvenWithMutualFavorite() async throws {
+        let geoRelay = "wss://geo-bridge.example"
+        let context = makeContext(
+            permission: .authorized,
+            favorites: [Data([0x02])]
+        )
+        context.sessionFactory.pingErrorByURL[geoRelay] = NSError(domain: "ping", code: 1)
+
+        let deviceLocationEvent = try makeSignedEvent(content: "own bridge cell")
+        let explicitEvent = try makeSignedEvent(content: "explicit remote post")
+
+        context.manager.sendEvent(
+            deviceLocationEvent,
+            to: [geoRelay],
+            queueIfDisconnected: true,
+            requiresLocationAuthorization: true
+        )
+        context.manager.sendEvent(
+            explicitEvent,
+            to: [geoRelay],
+            queueIfDisconnected: true,
+            requiresLocationAuthorization: false
+        )
+
+        let queued = await waitUntil {
+            context.manager.debugPendingMessageQueueCount == 2 &&
+            !context.scheduler.scheduled.isEmpty
+        }
+        XCTAssertTrue(queued)
+
+        context.permissionSubject.send(.denied)
+        let pruned = await waitUntil {
+            context.manager.debugPendingMessageQueueCount == 1
+        }
+        XCTAssertTrue(pruned)
+
+        context.sessionFactory.pingErrorByURL[geoRelay] = nil
+        while !context.scheduler.scheduled.isEmpty {
+            context.scheduler.runNext()
+        }
+
+        let explicitFlushed = await waitUntil {
+            (context.sessionFactory.connectionsByURL[geoRelay] ?? [])
+                .flatMap(\.sentStrings)
+                .contains { $0.contains(explicitEvent.id) }
+        }
+        XCTAssertTrue(explicitFlushed)
+        let sentEventFrames = (context.sessionFactory.connectionsByURL[geoRelay] ?? [])
+            .flatMap(\.sentStrings)
+            .filter { $0.contains("\"EVENT\"") }
+        XCTAssertFalse(sentEventFrames.contains { $0.contains(deviceLocationEvent.id) })
+    }
+
+    func test_defaultRelayPolicyClosurePreservesAndReplaysDefaultSubscriptionOnReopen() async throws {
+        let context = makeContext(permission: .authorized)
+        context.manager.connect()
+
+        let defaultURL = try XCTUnwrap(NostrRelayManager.builtInRelayURLs.first)
+        let initialConnected = await waitUntil {
+            context.manager.getRelayStatuses().contains { $0.url == defaultURL && $0.isConnected }
+        }
+        XCTAssertTrue(initialConnected)
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "home-following",
+            relayUrls: nil
+        ) { _ in }
+
+        let initialSubSent = await waitUntil {
+            context.sessionFactory.latestConnection(for: defaultURL)?.sentStrings.contains {
+                $0.contains("\"REQ\",\"home-following\"")
+            } == true
+        }
+        XCTAssertTrue(initialSubSent)
+
+        // Temporarily revoke location permission (on Mesh with no favorites/groups),
+        // which closes default relays without unsubscribing Home Feed Following.
+        context.permissionSubject.send(.denied)
+        let closed = await waitUntil {
+            !context.manager.getRelayStatuses().contains { $0.url == defaultURL }
+        }
+        XCTAssertTrue(closed)
+
+        // Restore location permission: default relays reopen and must replay
+        // the preserved default-relay subscription automatically.
+        context.permissionSubject.send(.authorized)
+        let replayed = await waitUntil {
+            guard let conn = context.sessionFactory.latestConnection(for: defaultURL) else { return false }
+            return conn.sentStrings.contains { $0.contains("\"REQ\",\"home-following\"") }
+        }
+        XCTAssertTrue(replayed)
     }
 
     func test_connect_doesNothingWhenActivationIsDisallowed() {
@@ -727,7 +953,9 @@ final class NostrRelayManagerTests: XCTestCase {
 
         context.manager.subscribe(filter: filter, id: "sub", relayUrls: [relayURL], handler: { _ in })
         let initialSubscribeSent = await waitUntil {
-            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+            // Pending drops to 0 only after the REQ send completion marks it active.
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1 &&
+            context.manager.debugPendingSubscriptionCount(for: relayURL) == 0
         }
         XCTAssertTrue(initialSubscribeSent)
 
@@ -753,7 +981,9 @@ final class NostrRelayManagerTests: XCTestCase {
 
         context.manager.subscribe(filter: filter, id: "geo-sub", relayUrls: [relayURL], handler: { _ in })
         let subscribed = await waitUntil {
-            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+            // Pending drops to 0 only after the REQ send completion marks it active.
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1 &&
+            context.manager.debugPendingSubscriptionCount(for: relayURL) == 0
         }
         XCTAssertTrue(subscribed)
 
@@ -779,7 +1009,9 @@ final class NostrRelayManagerTests: XCTestCase {
 
         context.manager.subscribe(filter: filter, id: "geo-sub", relayUrls: [relayURL], handler: { _ in })
         let subscribed = await waitUntil {
-            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+            // Pending drops to 0 only after the REQ send completion marks it active.
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1 &&
+            context.manager.debugPendingSubscriptionCount(for: relayURL) == 0
         }
         XCTAssertTrue(subscribed)
 
@@ -998,6 +1230,10 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(subscriptionsSent)
 
         try context.sessionFactory.latestConnection(for: firstRelayURL)?.emitEventMessage(subscriptionID: "gift-wraps", event: tampered)
+        let tamperedObserved = await waitUntil {
+            context.manager.relays.first(where: { $0.url == firstRelayURL })?.messagesReceived == 1
+        }
+        XCTAssertTrue(tamperedObserved)
         try context.sessionFactory.latestConnection(for: secondRelayURL)?.emitEventMessage(subscriptionID: "gift-wraps", event: giftWrap)
 
         // Wait on the DELIVERY-side state (second main hop, after off-main
@@ -2306,6 +2542,100 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(context.sessionFactory.requestedURLs.isEmpty)
     }
 
+    @MainActor
+    func test_keepalivePing_duplicatePongCallbacksDoNotCrashOrDuplicateDisconnect() async {
+        let relayURL = "wss://keepalive-double-pong.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relayURL])
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+        guard let connection = context.sessionFactory.latestConnection(for: relayURL) else {
+            return XCTFail("Expected relay connection")
+        }
+
+        // Simulate CFNetwork invoking pongReceiveHandler twice on a background queue:
+        // first a pong, then a stale error from concurrent teardown/race.
+        connection.deferPingCompletions = true
+        context.manager.debugScheduleKeepalivePing(for: relayURL, intervalSeconds: 0.01)
+
+        let firstPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(firstPingSent)
+        let firstHandler = connection.popPendingPingHandler()
+        let transientError = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorNetworkConnectionLost,
+            userInfo: [NSLocalizedDescriptionKey: "socket dropped"]
+        )
+        await withCheckedContinuation { done in
+            DispatchQueue.global().async {
+                firstHandler?(nil)
+                firstHandler?(transientError)
+                done.resume()
+            }
+        }
+
+        // First callback (nil) won: relay stays connected and schedules the next keepalive ping.
+        let secondPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(secondPingSent)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, true)
+        XCTAssertEqual(context.scheduler.scheduled.count, 0)
+
+        // Now fail the second keepalive ping twice; must disconnect cleanly once.
+        let secondHandler = connection.popPendingPingHandler()
+        await withCheckedContinuation { done in
+            DispatchQueue.global().async {
+                secondHandler?(transientError)
+                secondHandler?(transientError)
+                done.resume()
+            }
+        }
+
+        let disconnected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == false &&
+            context.scheduler.scheduled.count == 1
+        }
+        XCTAssertTrue(disconnected)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts, 1)
+    }
+
+    @MainActor
+    func test_keepalivePing_staleCallbackAfterRetryDoesNotAffectNewConnection() async {
+        let relayURL = "wss://keepalive-stale-retry.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relayURL])
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+        guard let oldConnection = context.sessionFactory.latestConnection(for: relayURL) else {
+            return XCTFail("Expected initial connection")
+        }
+
+        oldConnection.deferPingCompletions = true
+        context.manager.debugScheduleKeepalivePing(for: relayURL, intervalSeconds: 0.01)
+        let pingSent = await waitUntil { oldConnection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(pingSent)
+        let staleHandler = oldConnection.popPendingPingHandler()
+
+        // Replace the connection before the old keepalive ping responds.
+        context.manager.retryConnection(to: relayURL)
+        let reconnected = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL) !== oldConnection &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(reconnected)
+        let newConnection = context.sessionFactory.latestConnection(for: relayURL)
+
+        // Resolving the stale ping with an error must not tear down the replacement socket.
+        staleHandler?(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertTrue(context.sessionFactory.latestConnection(for: relayURL) === newConnection)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, true)
+    }
+
     private func makeContext(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data> = [],
@@ -2504,6 +2834,7 @@ private final class MockRelaySessionFactory: NostrRelaySessionProtocol {
     private(set) var connectionsByURL: [String: [MockRelayConnection]] = [:]
     var pingErrorByURL: [String: Error?] = [:]
     var sendErrorByURL: [String: Error?] = [:]
+    var deferPingCompletionsByURL: Set<String> = []
 
     var allConnections: [MockRelayConnection] {
         connectionsByURL.values.flatMap { $0 }
@@ -2516,6 +2847,7 @@ private final class MockRelaySessionFactory: NostrRelaySessionProtocol {
             pingError: pingErrorByURL[url.absoluteString] ?? nil,
             sendError: sendErrorByURL[url.absoluteString] ?? nil
         )
+        connection.deferPingCompletions = deferPingCompletionsByURL.contains(url.absoluteString)
         connectionsByURL[url.absoluteString, default: []].append(connection)
         return connection
     }
@@ -2584,8 +2916,20 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol {
         }
     }
 
+    var deferPingCompletions = false
+    private(set) var pendingPingHandlers: [(Error?) -> Void] = []
+
     func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
-        pongReceiveHandler(pingError)
+        if deferPingCompletions {
+            pendingPingHandlers.append(pongReceiveHandler)
+        } else {
+            pongReceiveHandler(pingError)
+        }
+    }
+
+    func popPendingPingHandler() -> ((Error?) -> Void)? {
+        guard !pendingPingHandlers.isEmpty else { return nil }
+        return pendingPingHandlers.removeFirst()
     }
 
     func fail(error: Error) {
