@@ -195,11 +195,11 @@ struct UnifiedNoticesTests {
         )
 
         // Invalid geohash must be rejected before signing or bridging.
-        #expect(!manager.createPost(content: "bad", geohash: "INVALID!", urgent: false, expiryDays: 1, nickname: "alice"))
+        #expect(!manager.createPost(content: "bad", geohash: "INVALID!", urgent: false, lifetime: PostExpiry.hours24.duration!, nickname: "alice"))
         #expect(bridgedGeohashes.isEmpty)
 
         // Uppercase valid geohash is normalized to lowercase in both wire packet and Nostr bridge.
-        #expect(manager.createPost(content: "ok", geohash: "9Q8YY", urgent: false, expiryDays: 1, nickname: "alice"))
+        #expect(manager.createPost(content: "ok", geohash: "9Q8YY", urgent: false, lifetime: PostExpiry.hours1.duration!, nickname: "alice"))
         #expect(bridgedGeohashes == ["9q8yy"])
         let encoded = try #require(transport.sentBoardPayloads.last)
         guard case .post(let createdPost) = BoardWire.decode(from: encoded) else {
@@ -207,6 +207,7 @@ struct UnifiedNoticesTests {
             return
         }
         #expect(createdPost.geohash == "9q8yy")
+        #expect(createdPost.expiresAt - createdPost.createdAt == 60 * 60 * 1000)
 
         // Wipe clears bridgedEventIDs so a subsequent delete cannot leak pre-wipe Nostr event IDs.
         store.wipe()

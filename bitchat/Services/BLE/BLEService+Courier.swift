@@ -434,7 +434,7 @@ extension BLEService {
     /// packet must originate from the bundle owner (fabricated sender IDs, used
     /// to multiply cache/gossip entries, are rejected), and BOTH the inner
     /// bundle signature and the outer packet signature must verify against the
-    /// owner's announce-bound signing key. Verifying the outer packet — whose
+    /// owner's Noise-authenticated signing key. Verifying the outer packet — whose
     /// signed bytes cover senderID and timestamp — stops a valid bundle from
     /// being replayed under a fresh timestamp or spoofed sender to pass
     /// freshness or poison attribution. Only after that does the packet enter

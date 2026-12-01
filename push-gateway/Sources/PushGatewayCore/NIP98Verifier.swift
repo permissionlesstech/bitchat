@@ -44,8 +44,64 @@ public enum NIP98Error: Error, Equatable, LocalizedError {
 }
 
 public enum NIP98Verifier {
+    public struct VerifiedAuth: Equatable, Sendable {
+        public let pubkey: String
+        public let eventID: String
+
+        public init(pubkey: String, eventID: String) {
+            self.pubkey = pubkey
+            self.eventID = eventID
+        }
+    }
+
     public static let expectedKind = 27235
     public static let maxClockSkewSeconds: Int = 180
+
+    /// Returns `true` iff `value` has exact `expectedLength` and contains only lowercase ASCII hex digits.
+    public static func isStrictLowercaseHex(_ value: String, expectedLength: Int) -> Bool {
+        guard value.utf8.count == expectedLength else { return false }
+        return value.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)
+        }
+    }
+
+    /// Verifies a canonical NIP-01 event ID (SHA-256) and BIP-340 Schnorr signature.
+    public static func verifyNostrEventSignature(
+        id: String,
+        pubkey: String,
+        createdAt: Int,
+        kind: Int,
+        tags: [[String]],
+        content: String,
+        sig: String,
+        requireStrictLowercaseHex: Bool = true
+    ) -> Bool {
+        if requireStrictLowercaseHex {
+            guard isStrictLowercaseHex(id, expectedLength: 64),
+                  isStrictLowercaseHex(pubkey, expectedLength: 64),
+                  isStrictLowercaseHex(sig, expectedLength: 128) else {
+                return false
+            }
+        }
+        let serialized: [Any] = [0, pubkey, createdAt, kind, tags, content]
+        guard let jsonBytes = try? JSONSerialization.data(withJSONObject: serialized, options: [.withoutEscapingSlashes]) else {
+            return false
+        }
+        let digest = Data(SHA256.hash(data: jsonBytes))
+        let computedID = digest.map { String(format: "%02x", $0) }.joined()
+        guard computedID == id.lowercased() else {
+            return false
+        }
+        guard let sigData = hexData(sig), sigData.count == 64,
+              let pubData = hexData(pubkey), pubData.count == 32 else {
+            return false
+        }
+        return BitSecp256k1.verifySchnorr(
+            signature: sigData,
+            message: Array(digest),
+            xonlyPublicKey: pubData
+        )
+    }
 
     /// Canonical lowercase `scheme://host[:port]` origin string (eliding default 80/443 ports).
     public static func normalizedOrigin(from url: URL) -> String? {
@@ -113,6 +169,28 @@ public enum NIP98Verifier {
         requirePayloadHash: Bool = false,
         now: Date = Date()
     ) throws -> String {
+        try verifyDetailed(
+            authorizationHeader: authorizationHeader,
+            expectedMethod: expectedMethod,
+            expectedPath: expectedPath,
+            allowedOrigins: allowedOrigins,
+            requestHost: requestHost,
+            requestBody: requestBody,
+            requirePayloadHash: requirePayloadHash,
+            now: now
+        ).pubkey
+    }
+
+    public static func verifyDetailed(
+        authorizationHeader: String?,
+        expectedMethod: String,
+        expectedPath: String,
+        allowedOrigins: Set<String> = [],
+        requestHost: String? = nil,
+        requestBody: Data? = nil,
+        requirePayloadHash: Bool = false,
+        now: Date = Date()
+    ) throws -> VerifiedAuth {
         guard let header = authorizationHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
               header.hasPrefix("Nostr ") else {
             throw NIP98Error.missingAuthHeader
@@ -184,31 +262,20 @@ public enum NIP98Verifier {
             throw NIP98Error.payloadMismatch
         }
 
-        // Compute canonical NIP-01 event ID: SHA256([0, pubkey, created_at, kind, tags, content])
-        let serialized: [Any] = [0, pubkey, createdAt, kind, tags, content]
-        guard let jsonBytes = try? JSONSerialization.data(withJSONObject: serialized, options: [.withoutEscapingSlashes]) else {
-            throw NIP98Error.invalidEventJSON
-        }
-        let digest = Data(SHA256.hash(data: jsonBytes))
-        let computedID = digest.map { String(format: "%02x", $0) }.joined()
-        guard computedID == id.lowercased() else {
-            throw NIP98Error.invalidSignature
-        }
-
-        guard let sigData = hexData(sig), sigData.count == 64,
-              let pubData = hexData(pubkey), pubData.count == 32 else {
-            throw NIP98Error.invalidSignature
-        }
-
-        guard BitSecp256k1.verifySchnorr(
-            signature: sigData,
-            message: Array(digest),
-            xonlyPublicKey: pubData
+        guard verifyNostrEventSignature(
+            id: id,
+            pubkey: pubkey,
+            createdAt: createdAt,
+            kind: kind,
+            tags: tags,
+            content: content,
+            sig: sig,
+            requireStrictLowercaseHex: false
         ) else {
             throw NIP98Error.invalidSignature
         }
 
-        return pubkey.lowercased()
+        return VerifiedAuth(pubkey: pubkey.lowercased(), eventID: id.lowercased())
     }
 
     public static func hexData(_ hex: String) -> Data? {

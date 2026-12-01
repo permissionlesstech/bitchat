@@ -1,6 +1,7 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
 import SwiftUI
 import Tor
 import UserNotifications
@@ -46,8 +47,41 @@ struct AppRuntimeDependencies {
     var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
     var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
     var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
+    #if os(iOS)
+    var connectNostrRelays: () -> Void = { NostrRelayManager.shared.connect() }
+    #endif
     var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
     var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
+    var configurePushExtensionSyncProviders: (
+        _ blockedNostrPubkeys: @escaping () -> Set<String>,
+        _ isFingerprintBlocked: @escaping (String) -> Bool,
+        _ nostrKeyMapping: @escaping () -> [PeerID: String]
+    ) -> Void = { blocked, fpBlocked, keyMap in
+        PushWakeupService.shared.configureExtensionSyncProviders(
+            blockedNostrPubkeys: blocked,
+            isFingerprintBlocked: fpBlocked,
+            nostrKeyMapping: keyMap
+        )
+    }
+    var refreshPushRegistrationIfNeeded: () async -> Void = {
+        await PushWakeupService.shared.refreshRegistrationIfNeeded()
+    }
+    var addCrewInviteFavorite: (_ noiseKey: Data, _ nostrNpub: String?, _ nickname: String) -> Void = { noiseKey, npub, nickname in
+        FavoritesPersistenceService.shared.addFavorite(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: npub,
+            peerNickname: nickname
+        )
+    }
+    var hasLinkedDevices: () -> Bool = { DeviceLinkingService.shared.hasLinkedDevices }
+    var syncPendingCashuWithMints: () async -> Void = {
+        await CashuWalletStore.shared.syncPendingWithMints()
+    }
+    #if os(iOS)
+    var performPushBackgroundWakeFetch: (_ budgetSeconds: TimeInterval, _ work: @escaping () async -> Int) async -> PushWakeupFetchOutcome = { budget, work in
+        await PushWakeupService.shared.performBackgroundWakeFetch(budgetSeconds: budget, fetchAction: work)
+    }
+    #endif
     #if os(iOS)
     var torIsReady: () -> Bool = { TorManager.shared.isReady }
     var setTorAppForeground: (Bool) -> Void = { TorManager.shared.setAppForeground($0) }
@@ -97,8 +131,9 @@ struct AppRuntimeDependencies {
     }
 }
 
+@Observable
 @MainActor
-final class AppRuntime: ObservableObject {
+final class AppRuntime {
     let chatViewModel: ChatViewModel
     /// Single source of truth for conversation message state and selection
     /// (docs/CONVERSATION-STORE-DESIGN.md). Owned here; the feature models
@@ -159,10 +194,10 @@ final class AppRuntime: ObservableObject {
             locationManager: locationManager
         )
         let chatVMForPush = self.chatViewModel
-        PushWakeupService.shared.configureExtensionSyncProviders(
-            blockedNostrPubkeys: { identityManager.getBlockedNostrPubkeys() },
-            isFingerprintBlocked: { identityManager.isBlocked(fingerprint: $0) },
-            nostrKeyMapping: { [weak chatVMForPush] in chatVMForPush?.nostrKeyMapping ?? [:] }
+        dependencies.configurePushExtensionSyncProviders(
+            { identityManager.getBlockedNostrPubkeys() },
+            { identityManager.isBlocked(fingerprint: $0) },
+            { [weak chatVMForPush] in chatVMForPush?.nostrKeyMapping ?? [:] }
         )
         let chatVMForPublicModel = self.chatViewModel
         self.publicChatModel = PublicChatModel(
@@ -267,15 +302,10 @@ final class AppRuntime: ObservableObject {
         dependencies.configureVerification(chatViewModel.meshService)
 
         let buildQR = dependencies.buildMyQRString
-        Task(priority: .utility) { [weak self] in
-            guard let self else { return }
-            let nickname = await MainActor.run { self.chatViewModel.nickname }
-            let npub = await MainActor.run {
-                try? self.idBridge.getCurrentNostrIdentity()?.npub
-            }
-            await MainActor.run {
-                _ = buildQR(nickname, npub)
-            }
+        let initialNickname = chatViewModel.nickname
+        let initialNpub = try? idBridge.getCurrentNostrIdentity()?.npub
+        Task { @MainActor in
+            _ = buildQR(initialNickname, initialNpub)
         }
 
         dependencies.startNetworkActivation()
@@ -283,7 +313,8 @@ final class AppRuntime: ObservableObject {
         dependencies.startGeohashPresence()
         checkForSharedContent()
         dependencies.performMediaMaintenance()
-        Task { await PushWakeupService.shared.refreshRegistrationIfNeeded() }
+        let refreshPush = dependencies.refreshPushRegistrationIfNeeded
+        Task { await refreshPush() }
     }
 
     func handleOpenURL(_ url: URL) {
@@ -296,10 +327,10 @@ final class AppRuntime: ObservableObject {
             return
         }
         if let crewInvite = CrewInvite.parse(url: url) {
-            FavoritesPersistenceService.shared.addFavorite(
-                peerNoisePublicKey: crewInvite.inviterNoisePublicKey,
-                peerNostrPublicKey: crewInvite.inviterNostrNpub,
-                peerNickname: crewInvite.inviterNickname
+            dependencies.addCrewInviteFavorite(
+                crewInvite.inviterNoisePublicKey,
+                crewInvite.inviterNostrNpub,
+                crewInvite.inviterNickname
             )
             chatViewModel.addSystemMessage(
                 String(
@@ -327,24 +358,20 @@ final class AppRuntime: ObservableObject {
         guard chatViewModel.networkActivationAllowed else { return }
         chatViewModel.handleDidBecomeActive()
         checkForSharedContent()
+        let hasLinked = dependencies.hasLinkedDevices
         chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
-            DeviceLinkingService.shared.hasLinkedDevices
+            hasLinked()
         }
-        Task { await CashuWalletStore.shared.syncPendingWithMints() }
-        Task { await PushWakeupService.shared.refreshRegistrationIfNeeded() }
+        let syncCashu = dependencies.syncPendingCashuWithMints
+        let refreshPush = dependencies.refreshPushRegistrationIfNeeded
+        Task { await syncCashu() }
+        Task { await refreshPush() }
     }
 
     #if os(macOS)
     func handleMacDidBecomeActiveNotification() {
         chatViewModel.setAppActive(true)
-        guard chatViewModel.networkActivationAllowed else { return }
-        chatViewModel.handleDidBecomeActive()
-        checkForSharedContent()
-        chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
-            DeviceLinkingService.shared.hasLinkedDevices
-        }
-        Task { await CashuWalletStore.shared.syncPendingWithMints() }
-        Task { await PushWakeupService.shared.refreshRegistrationIfNeeded() }
+        handleDidBecomeActiveNotification()
     }
     #endif
 
@@ -353,16 +380,18 @@ final class AppRuntime: ObservableObject {
     /// Nostr DM relays, lets inbound kind-1059 envelopes decrypt & post local
     /// notifications, flushes encrypted history, and disconnects cleanly.
     func handleSilentPushWakeup(userInfo _: [AnyHashable: Any]) async -> PushWakeupFetchOutcome {
-        await PushWakeupService.shared.performBackgroundWakeFetch(budgetSeconds: 18.0) { [weak self] in
+        let connectRelays = dependencies.connectNostrRelays
+        let disconnectRelays = dependencies.disconnectNostrRelays
+        return await dependencies.performPushBackgroundWakeFetch(18.0) { [weak self] in
             guard let self else { return 0 }
             await self.chatViewModel.deduplicationService.waitForPersistedNostrEventsLoaded()
             let beforeUnread = self.chatViewModel.unreadPrivateMessages.count
-            NostrRelayManager.shared.connect()
+            connectRelays()
             self.chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
             try? await Task.sleep(for: .seconds(6))
             self.chatViewModel.flushPersistedPrivateHistorySynchronously()
             if !self.chatViewModel.isAppActive {
-                NostrRelayManager.shared.disconnect()
+                disconnectRelays()
             }
             let afterUnread = self.chatViewModel.unreadPrivateMessages.count
             return max(0, afterUnread - beforeUnread)

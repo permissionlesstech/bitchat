@@ -44,6 +44,23 @@ public struct BitchatPacket: Codable, Sendable {
     /// Create binary representation for signing (without signature and TTL fields)
     /// TTL is excluded because it changes during packet relay operations
     public func toBinaryDataForSigning() -> Data? {
+        guard var preimage = unsignedEncoding() else { return nil }
+        MessagePadding.padInPlace(&preimage, toSize: MessagePadding.signingBlockSize(for: preimage.count))
+        return preimage
+    }
+
+    /// Preimages a verifier accepts. The second, padded like the wire, is what
+    /// iOS 2.0.0 and 2.1.0 signed; it exists only for some frame sizes.
+    public func signingPreimagesForVerification() -> [Data] {
+        guard let unsigned = unsignedEncoding() else { return [] }
+        var preimage = unsigned
+        MessagePadding.padInPlace(&preimage, toSize: MessagePadding.signingBlockSize(for: unsigned.count))
+        var wirePadded = unsigned
+        MessagePadding.padInPlace(&wirePadded, toSize: MessagePadding.optimalBlockSize(for: unsigned.count))
+        return wirePadded.count == preimage.count ? [preimage] : [preimage, wirePadded]
+    }
+
+    private func unsignedEncoding() -> Data? {
         // Create a copy without signature and with fixed TTL for signing
         // TTL must be excluded because it changes during relay
         let unsignedPacket = BitchatPacket(
@@ -58,7 +75,7 @@ public struct BitchatPacket: Codable, Sendable {
             route: route,
             isRSR: false // RSR flag is mutable and not part of the signature
         )
-        return BinaryProtocol.encode(unsignedPacket)
+        return BinaryProtocol.encode(unsignedPacket, padding: false)
     }
     
     public static func from(_ data: Data) -> BitchatPacket? {

@@ -54,8 +54,8 @@ struct BLEFileTransferHandlerEnvironment {
     /// Delivers `.messageReceived` as one main-actor hop while
     /// `shouldDeliver` remains true before and after the synchronous sink.
     /// The completion authorizes the stable-media ACK. Finalization runs after
-    /// every delivery attempt, including rejection, so allocator ownership
-    /// cannot leak indefinitely.
+    /// every delivery attempt, including rejection, so the file's protection
+    /// from quota eviction cannot leak indefinitely.
     let deliverMessage: (
         _ message: BitchatMessage,
         _ shouldDeliver: @escaping () -> Bool,

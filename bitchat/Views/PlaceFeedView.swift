@@ -33,8 +33,8 @@ struct PlaceFeedView: View {
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var sort: PlaceFeedSort = .latest
     @State private var filter: PlaceFeedFilter = .all
-    /// Days until the post fades; `0` means permanent (no NIP-40 expiration tag).
-    @State private var expiryDays = 0
+    /// Lifetime until the post fades; defaults to the user's last choice (or permanent `∞`).
+    @State private var expiry: PostExpiry = PostExpiry.lastUsed(allowsPermanent: true)
     @State private var identityMode: PostingIdentityMode = .placePersona
     @State private var showPublicProfileSheet = false
     @State private var selectedThreadRoot: LocationNotesManager.Note?
@@ -94,7 +94,7 @@ struct PlaceFeedView: View {
                     usesOverlayChrome: usesOverlayChrome,
                     sort: $sort,
                     filter: $filter,
-                    expiryDays: $expiryDays,
+                    expiry: $expiry,
                     identityMode: $identityMode,
                     showPublicProfileSheet: $showPublicProfileSheet,
                     selectedThreadRoot: $selectedThreadRoot,
@@ -339,7 +339,7 @@ private struct PlaceFeedContent: View {
     let usesOverlayChrome: Bool
     @Binding var sort: PlaceFeedSort
     @Binding var filter: PlaceFeedFilter
-    @Binding var expiryDays: Int
+    @Binding var expiry: PostExpiry
     @Binding var identityMode: PostingIdentityMode
     @Binding var showPublicProfileSheet: Bool
     @Binding var selectedThreadRoot: LocationNotesManager.Note?
@@ -674,7 +674,7 @@ private struct PlaceFeedContent: View {
             isTeleported: isTeleported,
             isSending: manager.isSending,
             maxDraftLines: maxDraftLines,
-            expiryDays: $expiryDays,
+            expiry: $expiry,
             pendingAttachments: $pendingAttachments,
             isUploadingMedia: isUploadingMedia,
             mediaUploadError: $mediaUploadError,
@@ -702,10 +702,8 @@ private struct PlaceFeedContent: View {
             ? (profileStore.ownProfile.displayName.trimmedOrNilIfEmpty ?? senderNickname)
             : senderNickname
 
-        if expiryDays == 0 || activeMode == .publicHandle || !pendingAttachments.isEmpty {
-            let expiresAt = expiryDays > 0
-                ? Date().addingTimeInterval(TimeInterval(expiryDays * 24 * 60 * 60))
-                : nil
+        if expiry.isPermanent || activeMode == .publicHandle || !pendingAttachments.isEmpty {
+            let expiresAt = expiry.expirationDate()
             if manager.sendFeedPost(
                 content: content,
                 nickname: postNickname,
@@ -722,7 +720,7 @@ private struct PlaceFeedContent: View {
             return false
         } else {
             // Expiring per-place post: bridges to both mesh board (when nearby) and Nostr with NIP-40 expiry.
-            let expiresAt = Date().addingTimeInterval(TimeInterval(expiryDays * 24 * 60 * 60))
+            let expiresAt = expiry.expirationDate()
             if isTeleported {
                 return manager.sendFeedPost(
                     content: content,
@@ -734,11 +732,12 @@ private struct PlaceFeedContent: View {
                     identityMode: .placePersona
                 )
             } else {
+                guard let lifetime = expiry.duration else { return false }
                 return board.createPost(
                     content: content,
                     geohash: geohash,
                     urgent: false,
-                    expiryDays: expiryDays,
+                    lifetime: lifetime,
                     nickname: senderNickname
                 )
             }
@@ -800,7 +799,7 @@ private struct PlaceFeedComposerBar: View {
     let isTeleported: Bool
     let isSending: Bool
     let maxDraftLines: Int
-    @Binding var expiryDays: Int
+    @Binding var expiry: PostExpiry
     @Binding var pendingAttachments: [NostrProtocol.MediaAttachment]
     let isUploadingMedia: Bool
     @Binding var mediaUploadError: String?
@@ -859,39 +858,7 @@ private struct PlaceFeedComposerBar: View {
 
                 Spacer(minLength: 4)
 
-                HStack(spacing: 4) {
-                    let expiryOptions: [(tag: Int, label: String, a11y: String)] = {
-                        var options: [(Int, String, String)] = [
-                            (0, "∞", String(localized: "notices.expiry.permanent", defaultValue: "permanent", comment: "Accessibility label for permanent post option"))
-                        ]
-                        for days in [1, 3, 7] {
-                            let label = String(
-                                format: String(localized: "board.compose.expiry_days", defaultValue: "%lldd", comment: "Expiry picker option, number of days abbreviated"),
-                                locale: .current,
-                                days
-                            )
-                            options.append((days, label, label))
-                        }
-                        return options
-                    }()
-
-                    ForEach(expiryOptions, id: \.tag) { option in
-                        let isSelected = expiryDays == option.tag
-                        Button {
-                            expiryDays = option.tag
-                        } label: {
-                            Text(verbatim: option.label)
-                                .bitchatFont(size: 11, weight: isSelected ? .semibold : .medium)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(isSelected ? palette.accent : palette.cardBackground)
-                                .foregroundColor(isSelected ? palette.accentForeground : palette.secondary)
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(option.a11y)
-                    }
-                }
+                PostExpiryMenu(selection: $expiry, allowsPermanent: true)
             }
             .padding(.horizontal, 12)
 

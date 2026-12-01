@@ -391,15 +391,22 @@ final class PanicWipeCoverageTests: XCTestCase {
     }
 
     func test_nostrTransport_senderPeerIDProvider_tracksRotatedIdentityAfterPanic() {
-        var currentPeerID = PeerID(str: "0123456789abcdef")
+        final class LockedPeerID: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: PeerID
+            init(_ initial: PeerID) { self.value = initial }
+            func get() -> PeerID { lock.withLock { value } }
+            func set(_ next: PeerID) { lock.withLock { value = next } }
+        }
+        let currentPeerID = LockedPeerID(PeerID(str: "0123456789abcdef"))
         let transport = NostrTransport(
             keychain: PreviewKeychainManager(),
             idBridge: NostrIdentityBridge(keychain: PreviewKeychainManager())
         )
-        transport.senderPeerIDProvider = { currentPeerID }
+        transport.senderPeerIDProvider = { currentPeerID.get() }
         XCTAssertEqual(transport.senderPeerID, PeerID(str: "0123456789abcdef"))
 
-        currentPeerID = PeerID(str: "fedcba9876543210")
+        currentPeerID.set(PeerID(str: "fedcba9876543210"))
         XCTAssertEqual(transport.senderPeerID, PeerID(str: "fedcba9876543210"))
     }
 

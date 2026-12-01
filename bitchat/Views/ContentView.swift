@@ -250,11 +250,10 @@ struct ContentView: View {
     @State private var showOnboardingSheet = false
     @State private var showWalkieTalkieSheet = false
     @State private var showSidebar = false
-    @State private var selectedMessageSender: String?
-    @State private var selectedMessageSenderID: PeerID?
+    @State private var pendingRootOpenConversationPeerID: PeerID?
     @State private var isAtBottomPublic = true
     @State private var isAtBottomPrivate = true
-    @State private var imagePreviewURL: URL?
+    @State private var isImagePreviewPresented = false
     @State private var mediaPickerMode: MediaPickerMode?
     @ScaledMetric(relativeTo: .body) private var headerHeight: CGFloat = 44
     @State private var windowCountPublic: Int = TransportConfig.uiWindowInitialCountPublic
@@ -307,17 +306,13 @@ struct ContentView: View {
         )
     }
 
-    private var isInlinePrivateDetailActive: Bool {
-        isSplitLayout && selectedPrivatePeerID != nil && selectedTab != .settings
-    }
-
     private func rootModalPresentationState(
         includingVoiceAlert: Bool
     ) -> ContentRootModalPresentationState {
         ContentRootModalPresentationState(
             appChromeModel: appChromeModel,
             isPeopleSheetPresented: isPeopleSheetPresented,
-            isImagePreviewPresented: imagePreviewURL != nil,
+            isImagePreviewPresented: isImagePreviewPresented,
             isVoiceAlertPresented: includingVoiceAlert && voiceRecordingVM.showAlert,
             isMediaPickerPresented: mediaPickerMode != nil,
             isOnboardingPresented: showOnboardingSheet,
@@ -456,6 +451,9 @@ struct ContentView: View {
         .frame(minWidth: 600, minHeight: 400)
         #endif
         .onChange(of: selectedPrivatePeerID) { _, newValue in
+            if newValue == nil && !showSidebar {
+                appChromeModel.clearFingerprint()
+            }
             syncNearbyViewingState()
             sharedContentImportModel.updateDestination(sharedContentDestination)
             let models = appEnvironmentModels.require("ContentView.selectedPrivatePeerID")
@@ -503,6 +501,9 @@ struct ContentView: View {
             }
         }
         .onChange(of: selectedTab) { _, newTab in
+            if isSplitLayout {
+                appChromeModel.clearFingerprint()
+            }
             syncNearbyViewingState()
             isPublicSearchPresented = false
             publicSearchTask?.cancel()
@@ -554,6 +555,15 @@ struct ContentView: View {
                 set: { isPresented in
                     if !isPresented {
                         showSidebar = false
+                        if PeopleSheetPresentationPolicy.shouldClearContactDetailOnPeopleSheetDismiss(
+                            scenePhase: scenePhase,
+                            isBluetoothAlertPresented: appChromeModel.showBluetoothAlert,
+                            isVoiceAlertPresented: voiceRecordingVM.showAlert,
+                            isSplitLayout: isSplitLayout,
+                            selectedPrivatePeerID: selectedPrivatePeerID
+                        ) {
+                            appChromeModel.clearFingerprint()
+                        }
                         // Layout-driven dismissal (unfolding into book split)
                         // and scene/alert reconciliation are not user requests
                         // to leave the conversation.
@@ -573,9 +583,6 @@ struct ContentView: View {
                 ContentPeopleSheetView(
                     showSidebar: $showSidebar,
                     draftModel: draftModel,
-                    selectedMessageSender: $selectedMessageSender,
-                    selectedMessageSenderID: $selectedMessageSenderID,
-                    imagePreviewURL: $imagePreviewURL,
                     windowCountPrivate: $windowCountPrivate,
                     isAtBottomPrivate: $isAtBottomPrivate,
                     isTextFieldFocused: $isTextFieldFocused,
@@ -627,14 +634,49 @@ struct ContentView: View {
                     #endif
             }
         }
-        .sheet(isPresented: Binding(
-            get: { appChromeModel.showingFingerprintFor != nil && !isPeopleSheetPresented && !isInlinePrivateDetailActive },
-            set: { _ in appChromeModel.clearFingerprint() }
-        )) {
+        .sheet(
+            isPresented: Binding(
+                get: {
+                    PeopleSheetPresentationPolicy.shouldPresentRootContactDetailSheet(
+                        showingContactFor: appChromeModel.showingFingerprintFor,
+                        isPeopleSheetPresented: isPeopleSheetPresented,
+                        showWalkieTalkieSheet: showWalkieTalkieSheet
+                    )
+                },
+                set: { isPresented in
+                    if !isPresented {
+                        appChromeModel.clearFingerprint()
+                    }
+                }
+            ),
+            onDismiss: {
+                if let peerToOpen = pendingRootOpenConversationPeerID {
+                    pendingRootOpenConversationPeerID = nil
+                    privateConversationModel.openConversation(for: peerToOpen)
+                    if !isSplitLayout {
+                        showSidebar = true
+                    }
+                }
+            }
+        ) {
             if let peerID = appChromeModel.showingFingerprintFor,
-               let verificationModel = appEnvironmentModels.require("ContentView.fingerprintSheet")?.verificationModel {
-                FingerprintView(peerID: peerID)
-                    .environment(verificationModel)
+               let models = appEnvironmentModels.require("ContentView.contactDetailSheet") {
+                let activeDM = selectedPrivatePeerID
+                let isInDirectChat = activeDM != nil && activeDM?.isGroup == false
+                ContactDetailSheet(
+                    peerID: peerID,
+                    conversationPeerID: isInDirectChat ? activeDM : nil,
+                    isInDirectChat: isInDirectChat,
+                    actions: ContactDetailActions(
+                        onDirectMessage: isInDirectChat ? nil : {
+                            pendingRootOpenConversationPeerID = peerID
+                        },
+                        onOpenConversation: { targetPeerID in
+                            pendingRootOpenConversationPeerID = targetPeerID
+                        }
+                    )
+                )
+                .installAppEnvironment(models)
             }
         }
         .sheet(isPresented: $showPlacePeopleSheet) {
@@ -653,18 +695,7 @@ struct ContentView: View {
             destination: currentMediaDestination
         )
         .modifier(LegacyPrivateMediaConsentAlertModifier(isActive: !isPeopleSheetPresented))
-        .sheet(isPresented: Binding(
-            get: { imagePreviewURL != nil },
-            set: { presenting in
-                if !presenting {
-                    imagePreviewURL = nil
-                }
-            }
-        )) {
-            if let url = imagePreviewURL {
-                ImagePreviewView(url: url)
-            }
-        }
+        .imagePreviewHost(isPresented: $isImagePreviewPresented)
         .voiceAndBluetoothAlerts(
             voiceRecordingVM: voiceRecordingVM,
             appChromeModel: appChromeModel,
@@ -870,9 +901,6 @@ struct ContentView: View {
         InlinePrivateDetailPane(
             showSidebar: $showSidebar,
             draftModel: draftModel,
-            selectedMessageSender: $selectedMessageSender,
-            selectedMessageSenderID: $selectedMessageSenderID,
-            imagePreviewURL: $imagePreviewURL,
             windowCountPrivate: $windowCountPrivate,
             isAtBottomPrivate: $isAtBottomPrivate,
             isTextFieldFocused: $isTextFieldFocused,
@@ -1294,9 +1322,6 @@ struct ContentView: View {
     private var publicMessageList: some View {
         PublicMessageListView(
             isAtBottom: $isAtBottomPublic,
-            selectedMessageSender: $selectedMessageSender,
-            selectedMessageSenderID: $selectedMessageSenderID,
-            imagePreviewURL: $imagePreviewURL,
             windowCountPublic: $windowCountPublic,
             showSidebar: $showSidebar,
             isTextFieldFocused: $isTextFieldFocused,

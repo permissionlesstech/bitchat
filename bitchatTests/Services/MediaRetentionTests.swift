@@ -224,6 +224,43 @@ struct MediaRetentionTests {
         #expect(FileManager.default.fileExists(atPath: second.path))
     }
 
+    @Test
+    func concurrentMutationsAcrossCopiesShareStorageLockAndPanicWipe() async throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = BLEIncomingFileStore(baseDirectory: root, quotaBytes: 64)
+        let copy = store
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for idx in 0..<8 {
+                let targetStore = idx.isMultiple(of: 2) ? store : copy
+                group.addTask {
+                    for iter in 0..<10 {
+                        if let saved = targetStore.save(
+                            data: Data(repeating: UInt8((idx + iter) & 0xFF), count: 32),
+                            preferredName: "item-\(idx)-\(iter).jpg",
+                            subdirectory: "images/incoming",
+                            fallbackExtension: "jpg",
+                            defaultPrefix: "img"
+                        ) {
+                            if iter.isMultiple(of: 3) {
+                                targetStore.removeIncomingFile(at: saved)
+                            }
+                        }
+                        targetStore.enforceQuota(reservingBytes: 16)
+                        _ = targetStore.expireAgedMedia()
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+
+        try copy.panicWipe()
+        let incoming = root.appendingPathComponent("files/images/incoming", isDirectory: true)
+        let remaining = try FileManager.default.contentsOfDirectory(at: incoming, includingPropertiesForKeys: nil)
+        #expect(remaining.isEmpty)
+    }
+
     #if os(iOS)
     /// Media was the one persistence layer that never stated a protection
     /// class at its write site, so payloads inherited the container

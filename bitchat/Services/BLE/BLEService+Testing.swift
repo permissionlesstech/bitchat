@@ -37,7 +37,7 @@ extension BLEService {
     }
 
     /// Simulated-link ingress: the full production attribution path —
-    /// binding lookup, spoof rejection, raw-announce binding, ingress
+    /// binding lookup, spoof rejection, verified-announce binding, ingress
     /// recording — for a frame arriving on a synthetic link. The
     /// SimulatedMesh harness feeds every node through this, so multi-node
     /// tests exercise the same engine code as CoreBluetooth ingress.

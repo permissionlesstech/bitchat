@@ -117,6 +117,13 @@ enum XChaCha20Poly1305Compat {
             r0[0].littleEndian, r0[1].littleEndian, r0[2].littleEndian, r0[3].littleEndian,
             r3[0].littleEndian, r3[1].littleEndian, r3[2].littleEndian, r3[3].littleEndian
         )
+        defer {
+            withUnsafeMutableBytes(of: &outWords) { raw in
+                if let base = raw.baseAddress {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+        }
         return withUnsafeBytes(of: &outWords) { raw in
             SymmetricKey(data: raw)
         }

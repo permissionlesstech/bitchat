@@ -81,7 +81,7 @@ private final class MockChatGroupContext: ChatGroupContext {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         confirmedNostrSends.append((payload, pubkeyHex))
         if let handler = confirmedNostrHandler {

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 import BitFoundation
@@ -50,6 +51,30 @@ struct NoiseEncryptionServiceTests {
         var tampered = signedPacket
         tampered.signature = Data(repeating: 0xFF, count: 64)
         #expect(!service.verifyPacketSignature(tampered, publicKey: signingPublicKey))
+    }
+
+    @Test("Signatures from iOS 1.8.1 and from 2.0.0–2.1.0 both verify")
+    func packetSignaturesFromBothPaddingRulesVerify() throws {
+        let service = makeNoiseService()
+        // Test key (seed 0x42…) and a 600-byte public message, as in SigningPreimageTests.
+        let publicKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 0x42, count: 32))
+            .publicKey.rawRepresentation
+        var payload = Data()
+        var block = Data("bitchat-f1".utf8)
+        while payload.count < 578 {
+            block = Data(SHA256.hash(data: block))
+            payload.append(block)
+        }
+        var packet = BitchatPacket(type: 0x02, senderID: Data(repeating: 0xAB, count: 8), recipientID: nil,
+                                   timestamp: 1_764_460_800_000, payload: payload.prefix(578),
+                                   signature: nil, ttl: 7)
+        for signature in [
+            "KWktSMU5TUSvAQOM1tOcWXR5Piu3X2DuAHIiAN6gmykpAfMYG9XyPwcQhcvTp4wiYvIA0k7jWoouYYZ1zqRYAA==", // 1.8.1
+            "0sI07qzyyMakZIQCgvlYNUvVQwmbqEXp7goAg6FbH3vmVb6Stah3I9TRjwkcS3crLOfT5nFWJK8nhVqs8v/1BA==" // 2.0.0–2.1.0
+        ] {
+            packet.signature = Data(base64Encoded: signature)
+            #expect(service.verifyPacketSignature(packet, publicKey: publicKey))
+        }
     }
 
     @Test("Service-level handshake, encryption, and fingerprint lifecycle work")
