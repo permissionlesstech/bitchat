@@ -165,8 +165,6 @@ extension ChatPrivateConversationContext {
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
     func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID) {}
     func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {}
-    func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? { nil }
-    func myNoisePublicKey() -> Data { Data() }
     func mySigningPublicKey() -> Data { Data() }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {}
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String) {}

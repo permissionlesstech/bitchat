@@ -98,24 +98,17 @@ struct AppArchitectureTests {
         let store = PeerIdentityStore()
         let shortPeerID = PeerID(str: "peer-short")
         let stablePeerID = PeerID(str: "peer-stable")
-        let canonicalPeerID = PeerID(str: "peer-canonical")
 
         store.setStablePeerID(stablePeerID, forShortID: shortPeerID)
         store.setFingerprint("fp-1", for: shortPeerID)
+        store.setSelectedPrivateChatFingerprint("fp-1")
         store.setCachedEncryptionStatus(.noiseHandshaking, for: shortPeerID)
         store.setEncryptionStatus(.noiseSecured, for: shortPeerID)
         store.setVerified("fp-1", verified: true)
 
-        let migratedFingerprint = store.migrateFingerprintMapping(
-            from: shortPeerID,
-            to: canonicalPeerID
-        )
-
         #expect(store.stablePeerID(forShortID: shortPeerID) == stablePeerID)
         #expect(store.shortPeerID(forStablePeerID: stablePeerID) == shortPeerID)
-        #expect(migratedFingerprint == "fp-1")
-        #expect(store.fingerprint(for: shortPeerID) == nil)
-        #expect(store.fingerprint(for: canonicalPeerID) == "fp-1")
+        #expect(store.fingerprint(for: shortPeerID) == "fp-1")
         #expect(store.selectedPrivateChatFingerprint == "fp-1")
         #expect(store.encryptionStatuses[shortPeerID] == .noiseSecured)
         #expect(store.cachedEncryptionStatus(for: shortPeerID) == nil)
