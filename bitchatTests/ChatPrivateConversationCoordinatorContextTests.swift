@@ -1998,5 +1998,12 @@ struct ChatPrivateConversationCoordinatorContextTests {
         coordinator.clearNostrRouteExchangeSent(for: peerNoiseKey)
         coordinator.exchangeNostrRouteIfEligible(with: shortPeerID)
         #expect(context.sentNostrRouteExchanges.count == 2)
+
+        // 4. Blocked peers (short OR stable ID) must never receive our signed
+        // Nostr bundle, even with retained mutual DM history or verified status.
+        coordinator.clearNostrRouteExchangeSent(for: peerNoiseKey)
+        context.blockedPeers.insert(PeerID(hexData: peerNoiseKey))
+        coordinator.exchangeNostrRouteIfEligible(with: shortPeerID)
+        #expect(context.sentNostrRouteExchanges.count == 2)
     }
 }

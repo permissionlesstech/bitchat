@@ -53,10 +53,6 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     // MARK: Nostr & geohash
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
 
-    // MARK: Favorites (shared with `ChatPrivateConversationContext`)
-    /// The persisted favorite relationship for the peer's Noise static key, if any.
-    func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship?
-
     // MARK: Identity persistence
     /// Forces the identity manager to persist its state now.
     func forceSaveIdentity()
@@ -79,9 +75,8 @@ extension ChatViewModel: ChatLifecycleContext {
     // `markPrivateMessagesAsRead(from:)`, `appendPrivateMessage(_:to:)`,
     // `markPrivateChatRead(_:)`,
     // `peerNickname(for:)`, `unifiedPeer(for:)`, `noiseSessionState(for:)`,
-    // the routing/ack members,
-    // `deriveNostrIdentity(forGeohash:)`,
-    // and `favoriteRelationship(forNoiseKey:)`
+    // the routing/ack members, and
+    // `deriveNostrIdentity(forGeohash:)`
     // are shared requirements with the other contexts or satisfied by
     // existing `ChatViewModel` members. The members below flatten nested
     // service accesses into intent-named calls.
@@ -237,13 +232,12 @@ final class ChatLifecycleCoordinator {
 
         var noiseKeyHex: PeerID?
 
-        if let noiseKey = peerID.noiseKey {
+        if peerID.noiseKey != nil {
             noiseKeyHex = peerID
             let shortAlias = peerID.toShort()
             if shortAlias != peerID, context.unreadPrivateMessages.contains(shortAlias) {
                 context.markPrivateChatRead(shortAlias)
             }
-            _ = noiseKey
         } else if let peer = context.unifiedPeer(for: peerID),
                   peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
             let derivedNoiseKeyHex = PeerID(hexData: peer.noisePublicKey)

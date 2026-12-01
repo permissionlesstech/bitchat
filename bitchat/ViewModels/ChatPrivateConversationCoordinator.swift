@@ -833,7 +833,14 @@ final class ChatPrivateConversationCoordinator {
               let peerNoiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID),
               peerNoiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
               peerNoiseKey != context.myNoisePublicKey(),
-              !sentNostrRouteExchanges.contains(peerNoiseKey),
+              !sentNostrRouteExchanges.contains(peerNoiseKey) else {
+            return
+        }
+        let shortPeerID = peerID.toShort()
+        let stablePeerID = PeerID(hexData: peerNoiseKey)
+        guard !context.isPeerBlocked(peerID),
+              !context.isPeerBlocked(shortPeerID),
+              !context.isPeerBlocked(stablePeerID),
               isEligibleForNostrRouteExchange(with: peerID, peerNoiseKey: peerNoiseKey) else {
             return
         }
