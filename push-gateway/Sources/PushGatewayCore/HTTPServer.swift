@@ -335,10 +335,6 @@ public final class PushGatewayRouter: @unchecked Sendable {
         } else {
             resolvedBundleID = nil
         }
-        guard store.canAcceptRegistration(forPubkeyHex: authPubkey, now: now) else {
-            return HTTPResponse(statusCode: 503, json: ["error": "Gateway registration capacity reached."])
-        }
-
         let device = DeviceRegistration(
             token: cleanToken,
             platform: payload.platform ?? "ios",
@@ -347,9 +343,15 @@ public final class PushGatewayRouter: @unchecked Sendable {
             silentOnly: payload.silent_only ?? false,
             updatedAt: now
         )
-        let isNew = store.register(pubkeyHex: authPubkey, device: device, now: now)
-        let storedDevice = store.devices(forPubkeyHex: authPubkey, now: now)
-            .first(where: { $0.token.caseInsensitiveCompare(cleanToken) == .orderedSame }) ?? device
+        let isNew: Bool
+        let storedDevice: DeviceRegistration
+        switch store.registerAtomically(pubkeyHex: authPubkey, device: device, now: now) {
+        case .registered(let isNewPubkey, let effectiveDevice):
+            isNew = isNewPubkey
+            storedDevice = effectiveDevice
+        case .capacityExceeded:
+            return HTTPResponse(statusCode: 503, json: ["error": "Gateway registration capacity reached."])
+        }
         onRegisterReplicated?(authPubkey, storedDevice)
         if isNew {
             onSubscriptionsChanged()

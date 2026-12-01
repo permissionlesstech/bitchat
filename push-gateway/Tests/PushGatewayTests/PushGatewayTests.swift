@@ -1248,13 +1248,20 @@ struct PushGatewayTests {
         let replayResp = await router.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": goodAuth], body: goodBody), now: baseNow)
         #expect(replayResp.statusCode == 401)
 
-        // Second user exceeds maxPubkeys (1) -> 503
+        // Second user exceeds maxPubkeys (1) -> 503 (enforced atomically inside RegistrationStore)
         let user2 = try BitSecp256k1.SchnorrPrivateKey()
         let pub2 = user2.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
         let user2Body = try JSONSerialization.data(withJSONObject: ["token": "deadbeef090a0b0c", "pubkey": pub2, "bundle_id": "chat.bitchat"])
         let user2Auth = try makeSignedNIP98Header(key: user2, url: "https://push.bitchat.free/v1/register", method: "POST", body: user2Body, createdAt: Int(baseNow.timeIntervalSince1970) + 3)
         let capResp = await router.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": user2Auth], body: user2Body), now: baseNow)
         #expect(capResp.statusCode == 503)
+        let atomicDirect = store.registerAtomically(
+            pubkeyHex: pub2,
+            device: DeviceRegistration(token: "deadbeef090a0b0c", platform: "ios", bundleID: "chat.bitchat", sandbox: false, silentOnly: false, updatedAt: baseNow),
+            now: baseNow
+        )
+        #expect(atomicDirect == .capacityExceeded)
+        #expect(store.devices(forPubkeyHex: pub2, now: baseNow).isEmpty)
 
         // /v1/test-push rate limit (1/min) -> first 200, second 429
         let tp1 = try makeSignedNIP98Header(key: user1, url: "https://push.bitchat.free/v1/test-push", method: "POST", createdAt: Int(baseNow.timeIntervalSince1970) + 4)

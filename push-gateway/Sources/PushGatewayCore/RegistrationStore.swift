@@ -110,22 +110,24 @@ public final class RegistrationStore: @unchecked Sendable {
         load()
     }
 
-    public func canAcceptRegistration(forPubkeyHex pubkeyHex: String, now: Date? = nil) -> Bool {
-        let key = pubkeyHex.lowercased()
-        let current = now ?? clock()
-        return lock.withLock {
-            _ = pruneLocked(at: current, persistIfChanged: false)
-            return devicesByPubkey[key] != nil || devicesByPubkey.count < maxPubkeys
-        }
+    public enum RegistrationOutcome: Equatable, Sendable {
+        case registered(isNewPubkey: Bool, storedDevice: DeviceRegistration)
+        case capacityExceeded
     }
 
-    @discardableResult
-    public func register(pubkeyHex: String, device: DeviceRegistration, now: Date? = nil) -> Bool {
+    public func registerAtomically(
+        pubkeyHex: String,
+        device: DeviceRegistration,
+        now: Date? = nil
+    ) -> RegistrationOutcome {
         let key = pubkeyHex.lowercased()
         let current = now ?? clock()
         return lock.withLock {
             _ = pruneLocked(at: current, persistIfChanged: false)
             let existed = devicesByPubkey[key]?.isEmpty == false
+            if !existed && devicesByPubkey.count >= maxPubkeys {
+                return .capacityExceeded
+            }
             let pairKey = Self.tombstoneKey(pubkeyHex: key, token: device.token)
 
             // Ensure a local re-registration always strictly beats any prior local tombstone.
@@ -147,7 +149,17 @@ public final class RegistrationStore: @unchecked Sendable {
             )
             upsertDeviceLocked(pubkeyHex: key, device: effectiveDevice)
             persistLocked()
-            return !existed
+            return .registered(isNewPubkey: !existed, storedDevice: effectiveDevice)
+        }
+    }
+
+    @discardableResult
+    public func register(pubkeyHex: String, device: DeviceRegistration, now: Date? = nil) -> Bool {
+        switch registerAtomically(pubkeyHex: pubkeyHex, device: device, now: now) {
+        case .registered(let isNewPubkey, _):
+            return isNewPubkey
+        case .capacityExceeded:
+            return false
         }
     }
 
