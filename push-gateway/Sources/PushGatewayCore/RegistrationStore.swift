@@ -440,6 +440,9 @@ public final class RegistrationStore: @unchecked Sendable {
 
     private func mergeDeviceLocked(pubkeyHex: String, device: DeviceRegistration, at current: Date) -> Bool {
         guard !isExpired(device.updatedAt, at: current) else { return false }
+        guard devicesByPubkey[pubkeyHex] != nil || devicesByPubkey.count < maxPubkeys else {
+            return false
+        }
         let pairKey = Self.tombstoneKey(pubkeyHex: pubkeyHex, token: device.token)
         if let deletedAt = tombstones[pairKey], deletedAt >= device.updatedAt {
             return false

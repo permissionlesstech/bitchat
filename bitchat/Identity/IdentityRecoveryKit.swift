@@ -373,6 +373,6 @@ enum IdentityRecoveryKit {
         guard status == kCCSuccess else {
             throw IdentityRecoveryError.decryptionFailed
         }
-        return SymmetricKey(data: Data(derived))
+        return SymmetricKey(data: derived)
     }
 }

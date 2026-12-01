@@ -131,11 +131,10 @@ struct BoundedCache<Key: Hashable, Value> {
     }
 
     mutating func mutateAllValues(_ body: (inout Value) -> Void) {
-        for key in storage.keys {
-            if var entry = storage[key] {
-                body(&entry.value)
-                storage[key] = entry
-            }
+        var index = storage.startIndex
+        while index < storage.endIndex {
+            body(&storage.values[index].value)
+            storage.formIndex(after: &index)
         }
     }
 

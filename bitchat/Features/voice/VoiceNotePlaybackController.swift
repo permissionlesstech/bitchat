@@ -333,6 +333,20 @@ final class VoiceNotePlaybackCoordinator {
         return latestReservation
     }
 
+    /// Stops any active or reserved voice playback during panic wipe so unlinked
+    /// audio files cannot continue playing in memory.
+    func stopAllForPanic() {
+        latestReservation = Reservation(generation: latestReservation.generation &+ 1)
+        let active = activeController
+        let reserved = latestReservedController
+        activeController = nil
+        latestReservedController = nil
+        active?.pauseForExclusivity()
+        if let reserved, reserved !== active {
+            reserved.pauseForExclusivity()
+        }
+    }
+
     /// Immediate activation for synchronous/user-initiated playback.
     @discardableResult
     func activate(_ controller: any ExclusivePlayback) -> Reservation {

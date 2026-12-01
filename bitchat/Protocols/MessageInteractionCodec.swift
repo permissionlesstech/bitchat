@@ -509,11 +509,14 @@ enum MessageInteractionCodec {
         sender: String? = nil,
         trimmedQuery query: String
     ) -> Bool {
-        // Plain single-line message fast path (no reply header, no media marker, no newlines).
+        // Plain single-line message fast path (no reply header, no media marker, no newlines,
+        // and no Cashu bearer token that `formattedPreview` redacts to "Cashu ecash").
         let firstByte = content.utf8.first
         let isPlainSingleLine = firstByte != 0x3E /* '>' */
             && firstByte != 0x5B /* '[' */
             && !content.utf8.contains { $0 == 0x0A || $0 == 0x0D }
+            && !content.contains("cashuA")
+            && !content.contains("cashuB")
         if isPlainSingleLine {
             if content.localizedCaseInsensitiveContains(query) {
                 return true

@@ -505,4 +505,31 @@ struct PrivateChatManagerTests {
         #expect(!hadUnread)
         #expect(manager.privateChats[shortPeerID] == nil)
     }
+
+    @Test @MainActor
+    func consolidateMessages_migratesDisappearingTimerEvenWhenSourceAliasIsEmptyAndIgnoresBridgePrefix() {
+        let transport = MockTransport()
+        let (manager, _) = Self.makeManager(transport: transport)
+        var migratedTimers: [(PeerID, PeerID)] = []
+        manager.migrateDisappearingTimer = { from, to in
+            migratedTimers.append((from, to))
+        }
+
+        let noiseKey = Data((0..<32).map { UInt8($0 &+ 19) })
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+
+        // Source short alias has 0 messages (e.g. `.ephemeral` RAM-only chat after restart),
+        // yet its disappearing timer must still migrate to the stable Noise-key ID.
+        _ = manager.consolidateMessages(for: stablePeerID, persistedReadReceipts: [])
+        #expect(migratedTimers.count == 1)
+        #expect(migratedTimers.first?.0 == shortPeerID)
+        #expect(migratedTimers.first?.1 == stablePeerID)
+
+        // Bridge-prefixed 16-hex peer ID must NOT trigger bare-key alias consolidation.
+        migratedTimers.removeAll()
+        let bridgePeer = PeerID(str: "bridge:\(shortPeerID.bare)")
+        _ = manager.consolidateMessages(for: bridgePeer, persistedReadReceipts: [])
+        #expect(migratedTimers.isEmpty)
+    }
 }

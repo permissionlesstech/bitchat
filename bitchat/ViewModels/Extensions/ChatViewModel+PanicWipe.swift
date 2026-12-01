@@ -167,6 +167,8 @@ extension ChatViewModel {
         NostrProfileStore.shared.resetForPanic()
         BlossomMediaService.shared.resetForPanic()
         WaveformCache.shared.resetForPanic()
+        VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
+        LocalWebOfTrustService.shared.resetForPanic()
         ImageDownsampler.resetForPanic()
         CashuTokenDecoder.resetForPanic()
         CashuWalletStore.shared.wipe()

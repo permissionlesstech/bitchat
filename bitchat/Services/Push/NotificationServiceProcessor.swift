@@ -99,6 +99,22 @@ enum NotificationServiceProcessor {
         return extID
     }
 
+    private static let sharedDefaultsLock = NSLock()
+
+    /// Strips untrusted gateway userInfo keys and resets alert text and thread grouping
+    /// to safe generic fallbacks so rogue gateways cannot spoof banners or threads.
+    static func sanitizeUntrustedContent(_ mutable: UNMutableNotificationContent) {
+        var sanitizedInfo = mutable.userInfo
+        for key in strippedUntrustedUserInfoKeys {
+            sanitizedInfo.removeValue(forKey: key)
+        }
+        mutable.userInfo = sanitizedInfo
+        mutable.title = fallbackTitle
+        mutable.subtitle = ""
+        mutable.body = fallbackBody
+        mutable.threadIdentifier = genericPrivateThreadID
+    }
+
     /// Processes an incoming APNs notification content in-place.
     /// Always strips untrusted internal userInfo keys and overwrites remote alert
     /// title/body with safe generic defaults first so a rogue gateway can never
@@ -114,26 +130,15 @@ enum NotificationServiceProcessor {
         let incomingEventID = incomingUserInfo?["event_id"] as? String
         let incomingGiftWrap = incomingUserInfo?["gw"] as? [String: Any]
 
-        var sanitizedInfo = mutable.userInfo
-        for key in strippedUntrustedUserInfoKeys {
-            sanitizedInfo.removeValue(forKey: key)
-        }
-        mutable.userInfo = sanitizedInfo
-
-        // Unconditionally replace gateway-supplied banner strings before decryption
-        // so missing `gw`, decrypt failure, timeout, or `hidePreviews == true` can
-        // never surface attacker-controlled phishing text.
-        mutable.title = fallbackTitle
-        mutable.subtitle = ""
-        mutable.body = fallbackBody
+        // Unconditionally sanitize gateway-supplied userInfo, banner strings, and
+        // thread grouping before decryption so missing `gw`, decrypt failure,
+        // timeout, or `hidePreviews == true` can never surface spoofed fields.
+        sanitizeUntrustedContent(mutable)
+        let sanitizedInfo = mutable.userInfo
 
         // Fail closed: default to hiding previews whenever preference is unsynced.
         let hidePreviews = (sharedDefaults?.object(forKey: hidePreviewsKey) as? Bool) ?? true
         let persistPrivateHistory = (sharedDefaults?.object(forKey: persistHistoryKey) as? Bool) ?? false
-
-        if hidePreviews {
-            mutable.threadIdentifier = genericPrivateThreadID
-        }
 
         guard let gw = incomingGiftWrap,
               let ephemeralPubHex = gw["p"] as? String,
@@ -229,6 +234,8 @@ enum NotificationServiceProcessor {
         }
 
         if let sharedDefaults {
+            sharedDefaultsLock.lock()
+            defer { sharedDefaultsLock.unlock() }
             var delivered = sharedDefaults.stringArray(forKey: deliveredEventIDsKey) ?? []
             if let eventID = incomingEventID, !eventID.isEmpty, !delivered.contains(eventID) {
                 delivered.append(eventID)
@@ -262,6 +269,13 @@ enum NotificationServiceProcessor {
                 text = after
             }
         }
+        // Strip BitChat wire quoted-reply prefix (`> @sender: snippet\nbody`) if present.
+        if text.hasPrefix("> @"), let newlineIdx = text.firstIndex(of: "\n") {
+            let after = text[text.index(after: newlineIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !after.isEmpty {
+                text = after
+            }
+        }
 
         if text.contains("[bitchat-media:") {
             return "Encrypted media"
@@ -288,15 +302,26 @@ enum NotificationServiceProcessor {
     }
 
     static func containsCashuBearerToken(_ text: String) -> Bool {
-        guard let range = text.range(of: "cashuA") ?? text.range(of: "cashuB") else {
-            return false
+        for prefix in ["cashuA", "cashuB"] {
+            var searchStart = text.startIndex
+            while let range = text.range(of: prefix, range: searchStart..<text.endIndex) {
+                var idx = range.upperBound
+                var validCount = 0
+                while idx < text.endIndex && validCount < 12 {
+                    let ch = text[idx]
+                    guard ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_" || ch == "+" || ch == "/" || ch == "=") else {
+                        break
+                    }
+                    validCount += 1
+                    idx = text.index(after: idx)
+                }
+                if validCount >= 12 {
+                    return true
+                }
+                searchStart = range.upperBound
+            }
         }
-        let tail = text[range.upperBound...]
-        let tokenChars = tail.prefix(20)
-        guard tokenChars.count >= 12 else { return false }
-        return tokenChars.allSatisfy { ch in
-            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_" || ch == "+" || ch == "/" || ch == "=")
-        }
+        return false
     }
 
     // MARK: - NIP-17 / NIP-44 v2 Decryption
@@ -425,8 +450,21 @@ enum NotificationServiceProcessor {
             )
         }
 
-        guard rawContent.utf8.count <= maxPlaintextBytes else {
-            return nil
+        if rawContent.utf8.count > maxPlaintextBytes {
+            // Preserve authenticated sender metadata so blocked/muted/already-seen
+            // suppression still runs even when full content exceeds handoff limits.
+            let truncated = String(rawContent.prefix(512))
+            let preview = sanitizePreviewText(truncated)
+            return DecryptedPushDM(
+                recipientPubkeyHex: ownPubHex,
+                senderPubkeyHex: senderHex,
+                rumorID: rumorID,
+                embeddedMessageID: nil,
+                createdAt: createdAt,
+                fullContent: nil,
+                previewText: preview.isEmpty ? nil : preview,
+                isSilentControl: false
+            )
         }
         let trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed.hasPrefix("verify:") {
@@ -523,6 +561,8 @@ enum NotificationServiceProcessor {
         nostrPrivateKey: Data
     ) -> Bool {
         guard nostrPrivateKey.count == 32 else { return false }
+        sharedDefaultsLock.lock()
+        defer { sharedDefaultsLock.unlock() }
         let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
         var handoffs: [PendingAuthenticatedHandoff] = []
         if let raw = sharedDefaults.data(forKey: pendingHandoffsKey),

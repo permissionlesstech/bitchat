@@ -707,11 +707,14 @@ final class EncryptedHistoryStore: ObservableObject {
     // MARK: - Internals
 
     private func applyLoadedTimers(_ stored: [String: DisappearingTimer]) {
-        var loaded: [PeerID: DisappearingTimer] = [:]
         for (rawPeerID, timer) in stored where timer != .off {
-            loaded[PeerID(str: rawPeerID)] = timer
+            let peerID = PeerID(str: rawPeerID)
+            if let existing = timers[peerID] {
+                timers[peerID] = DisappearingTimer.stricter(existing, timer)
+            } else {
+                timers[peerID] = timer
+            }
         }
-        timers = loaded
     }
 
     private func clearDiskFileOnly() {

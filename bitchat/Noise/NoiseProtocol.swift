@@ -417,9 +417,11 @@ final class NoiseSymmetricState {
     }
     
     func mixKey(_ inputKeyMaterial: Data) {
-        let output = hkdf(chainingKey: chainingKey, inputKeyMaterial: inputKeyMaterial, numOutputs: 2)
+        var output = hkdf(chainingKey: chainingKey, inputKeyMaterial: inputKeyMaterial, numOutputs: 2)
+        Self.zeroize(&chainingKey)
         chainingKey = output[0]
         let tempKey = SymmetricKey(data: output[1])
+        Self.zeroize(&output[1])
         cipherState.initializeKey(tempKey)
     }
     
@@ -431,10 +433,13 @@ final class NoiseSymmetricState {
     }
     
     func mixKeyAndHash(_ inputKeyMaterial: Data) {
-        let output = hkdf(chainingKey: chainingKey, inputKeyMaterial: inputKeyMaterial, numOutputs: 3)
+        var output = hkdf(chainingKey: chainingKey, inputKeyMaterial: inputKeyMaterial, numOutputs: 3)
+        Self.zeroize(&chainingKey)
         chainingKey = output[0]
         mixHash(output[1])
+        Self.zeroize(&output[1])
         let tempKey = SymmetricKey(data: output[2])
+        Self.zeroize(&output[2])
         cipherState.initializeKey(tempKey)
     }
     
@@ -519,19 +524,16 @@ final class NoiseSymmetricState {
         defer { Self.zeroize(&tempKeyData) }
         
         var outputs: [Data] = []
-        var currentOutput = Data()
-        defer { Self.zeroize(&currentOutput) }
+        outputs.reserveCapacity(numOutputs)
         
         for i in 1...numOutputs {
-            var input = currentOutput
+            var input = outputs.last ?? Data()
             input.append(UInt8(i))
             let next = Data(HMAC<SHA256>.authenticationCode(
                 for: input,
                 using: SymmetricKey(data: tempKeyData)
             ))
             Self.zeroize(&input)
-            Self.zeroize(&currentOutput)
-            currentOutput = next
             outputs.append(next)
         }
         

@@ -244,6 +244,7 @@ struct ContentView: View {
                 appChromeModel.setPanicPreparation({ [weak voiceRecordingVM, weak draftModel] in
                     SystemPTTChannelManager.shared.leaveCurrentChannel()
                     voiceRecordingVM?.panicWipe()
+                    isImagePreviewPresented = false
                     // Drop in-memory composer text before ChatViewModel resets
                     // persisted drafts — otherwise the next inactive/background
                     // transition would write the pre-wipe draft back.

@@ -114,7 +114,9 @@ final class CashuWalletStore: ObservableObject {
     @Published var transactions: [CashuWalletTransaction] = [] {
         didSet { invalidateClaimLookupCache() }
     }
-    var pendingSwaps: [PendingSwapIntent] = []
+    var pendingSwaps: [PendingSwapIntent] = [] {
+        didSet { invalidateClaimLookupCache() }
+    }
     var claimedInputProofIDs: [String] = [] {
         didSet { invalidateClaimLookupCache() }
     }
@@ -135,7 +137,9 @@ final class CashuWalletStore: ObservableObject {
     }
     /// In-flight swap input proof IDs reserved synchronously BEFORE any network
     /// `await` so concurrent `/pay` or reclaim tasks cannot select the same proofs.
-    var reservedProofIDs: Set<String> = []
+    var reservedProofIDs: Set<String> = [] {
+        didSet { invalidateClaimLookupCache() }
+    }
     /// IDs of `PendingSwapIntent` entries currently owned by a live `swapProofsWithMint`
     /// task so `recoverPendingSwaps` never races with an in-flight online swap.
     var activeSwapIntentIDs: Set<String> = []
@@ -223,13 +227,16 @@ final class CashuWalletStore: ObservableObject {
         }
         if claimIndexBuiltVersion != claimLookupVersion {
             var known = Set<String>()
-            known.reserveCapacity(proofs.count + claimedInputProofIDs.count)
+            let pendingIDs = pendingSwapInputIDs
+            known.reserveCapacity(proofs.count + claimedInputProofIDs.count + pendingIDs.count + reservedProofIDs.count)
             for proof in proofs {
                 known.insert(proof.id)
             }
             for id in claimedInputProofIDs {
                 known.insert(id)
             }
+            known.formUnion(pendingIDs)
+            known.formUnion(reservedProofIDs)
             var received = Set<String>()
             for tx in transactions where tx.direction == .received {
                 if let tokenString = tx.tokenString {
@@ -296,10 +303,18 @@ final class CashuWalletStore: ObservableObject {
         }
 
         // Deduplicate per entry (against stored proofs, previously swapped inputs,
-        // and earlier proofs within the same incoming token) and validate aggregate
-        // sum with checked arithmetic.
-        var knownIDs = Set(proofs.map(\.id)).union(claimedInputProofIDs)
+        // ambiguous in-flight/pending swap intents, and earlier proofs within the
+        // same incoming token) and validate aggregate sum with checked arithmetic.
+        var knownIDs = Set(proofs.map(\.id))
+            .union(claimedInputProofIDs)
+            .union(pendingSwapInputIDs)
+            .union(reservedProofIDs)
         var seenSecrets = Set(proofs.map { "\($0.mintURL)|\($0.proof.secret)" })
+        for intent in pendingSwaps {
+            for input in intent.inputProofs {
+                seenSecrets.insert("\(intent.mintURL)|\(input.secret)")
+            }
+        }
         var entriesToClaim: [(token: CashuToken, newProofs: [CashuProof], amount: Int)] = []
         var totalClaimAmount = 0
         for token in decodedTokens {
