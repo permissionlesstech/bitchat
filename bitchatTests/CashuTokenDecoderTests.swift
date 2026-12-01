@@ -87,6 +87,16 @@ struct CashuTokenDecoderTests {
         memo: String? = nil,
         amounts: [UInt64] = [1, 4]
     ) -> String {
+        "cashuB" + base64URL(makeV4Payload(mint: mint, unit: unit, memo: memo, amounts: amounts))
+    }
+
+    private func makeV4Payload(
+        mint: String = "https://mint.example.com",
+        unit: String = "sat",
+        memo: String? = nil,
+        amounts: [UInt64] = [1, 4],
+        extensions: [(String, [UInt8])] = []
+    ) -> Data {
         var pairs: [(String, [UInt8])] = [
             ("m", CBOREncode.text(mint)),
             ("u", CBOREncode.text(unit))
@@ -96,7 +106,7 @@ struct CashuTokenDecoderTests {
             CBOREncode.map([
                 ("a", CBOREncode.uint(amount)),
                 ("s", CBOREncode.text("secret")),
-                ("c", CBOREncode.bytes([0x02, 0xAB, 0xCD]))
+                ("c", CBOREncode.bytes([0x02] + Array(repeating: 0xAB, count: 32)))
             ])
         }
         pairs.append(("t", CBOREncode.array([
@@ -105,7 +115,7 @@ struct CashuTokenDecoderTests {
                 ("p", CBOREncode.array(proofs))
             ])
         ])))
-        return "cashuB" + base64URL(Data(CBOREncode.map(pairs)))
+        return Data(CBOREncode.map(pairs + extensions))
     }
 
     // MARK: - V3 Decode
@@ -351,16 +361,24 @@ struct CashuTokenDecoderTests {
     }
 
     @Test func v4RejectsTrailingBytes() {
-        let token = makeV4Token()
-        let encoded = String(token.dropFirst(6))
-        let padded = encoded + String(repeating: "=", count: (4 - encoded.count % 4) % 4)
-        let payload = Data(base64Encoded: padded.replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/"))!
+        let payload = makeV4Payload()
         for suffix in [[UInt8(0)], CBOREncode.map([])] {
             let malformed = "cashuB" + base64URL(payload + Data(suffix))
             #expect(CashuTokenDecoder.decode(malformed, strict: true) == nil)
             #expect(CashuTokenDecoder.decode(malformed)?.amount == nil)
         }
+    }
+
+    @Test func v4AcceptsByteDistinctExtensionKeys() throws {
+        // Swift considers these keys canonically equivalent. CBOR compares their UTF-8 bytes.
+        let payload = makeV4Payload(extensions: [
+            ("\u{212B}", CBOREncode.uint(1)), ("\u{00C5}", CBOREncode.uint(2))
+        ])
+        let token = "cashuB" + base64URL(payload)
+
+        #expect(CashuTokenDecoder.decode(token)?.amount == 5)
+        #expect(CashuTokenDecoder.decode(token, strict: true)?.amount == 5)
+        #expect(try CashuProtocol.decodeTokens(from: token).first?.totalAmount == 5)
     }
 
     @Test func v4RejectsDuplicateKeysAtEveryDepth() {
