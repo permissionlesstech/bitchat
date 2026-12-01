@@ -164,6 +164,18 @@ struct BLEFragmentAssemblyBuffer {
             }
             assembly = existing
         } else {
+            // Reject a first fragment that can never fit before evicting
+            // anyone else. Otherwise one oversized frame deletes the oldest
+            // honest assembly and then is discarded itself.
+            let limit = Self.assemblyLimit(for: header.originalType)
+            if header.fragmentData.count > limit {
+                return .oversized(
+                    header: header,
+                    projectedSize: header.fragmentData.count,
+                    limit: limit,
+                    started: false
+                )
+            }
             if assembliesByKey.count >= maxInFlightAssemblies,
                let oldest = assembliesByKey.min(by: { $0.value.timestamp < $1.value.timestamp })?.key,
                let evicted = assembliesByKey.removeValue(forKey: oldest) {
