@@ -51,22 +51,6 @@ final class PeerIdentityStore: ObservableObject {
         peerFingerprintsByPeerID = mappings
     }
 
-    @discardableResult
-    func migrateFingerprintMapping(
-        from oldPeerID: PeerID,
-        to newPeerID: PeerID,
-        fallback: String? = nil
-    ) -> String? {
-        let fingerprint = peerFingerprintsByPeerID.removeValue(forKey: oldPeerID) ?? fallback
-        if let fingerprint {
-            peerFingerprintsByPeerID[newPeerID] = fingerprint
-            if selectedPrivateChatFingerprint == nil {
-                selectedPrivateChatFingerprint = fingerprint
-            }
-        }
-        return fingerprint
-    }
-
     func setSelectedPrivateChatFingerprint(_ fingerprint: String?) {
         selectedPrivateChatFingerprint = fingerprint
     }
