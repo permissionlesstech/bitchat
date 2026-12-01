@@ -28,6 +28,7 @@ struct TextMessageView: View, Equatable {
     private let privatePeer: PeerID?
     private let reactions: [AggregatedReaction]
     private let isHighlighted: Bool
+    private let groupPosition: MessageGroupPosition
     private let onToggleReaction: ((String) -> Void)?
     private let onTapQuote: ((String, String) -> Void)?
     @State private var expandedMessageIDs: Set<String> = []
@@ -38,6 +39,7 @@ struct TextMessageView: View, Equatable {
         privatePeer: PeerID? = nil,
         reactions: [AggregatedReaction] = [],
         isHighlighted: Bool = false,
+        groupPosition: MessageGroupPosition = .standalone,
         onToggleReaction: ((String) -> Void)? = nil,
         onTapQuote: ((String, String) -> Void)? = nil
     ) {
@@ -47,6 +49,7 @@ struct TextMessageView: View, Equatable {
         self.privatePeer = privatePeer
         self.reactions = reactions
         self.isHighlighted = isHighlighted
+        self.groupPosition = groupPosition
         self.onToggleReaction = onToggleReaction
         self.onTapQuote = onTapQuote
     }
@@ -57,6 +60,7 @@ struct TextMessageView: View, Equatable {
             && lhs.privatePeer == rhs.privatePeer
             && lhs.reactions == rhs.reactions
             && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.groupPosition == rhs.groupPosition
     }
 
     var body: some View {
@@ -99,7 +103,18 @@ struct TextMessageView: View, Equatable {
         let isSelf = conversationUIModel.isSentByCurrentUser(message)
         let isExpanded = expandedMessageIDs.contains(message.id)
         let isOneToOneDM = (privatePeer != nil) && (privatePeer?.isGroup == false)
-        let showSenderLabel = !isSelf && !isOneToOneDM
+        let metadataVisibility = MessageGroupingPolicy.metadataVisibility(
+            isSelf: isSelf,
+            isOneToOneDM: isOneToOneDM,
+            isBridged: message.isBridged,
+            groupPosition: groupPosition,
+            deliveryStatus: deliveryStatus,
+            showsDeliveryStatus: showsDeliveryStatus
+        )
+        let bubbleShape = UnevenRoundedRectangle(
+            cornerRadii: groupPosition.bubbleCornerRadii(isSelf: isSelf),
+            style: .continuous
+        )
 
         return HStack(alignment: .bottom, spacing: 0) {
             if isSelf {
@@ -107,13 +122,8 @@ struct TextMessageView: View, Equatable {
             }
 
             VStack(alignment: isSelf ? .trailing : .leading, spacing: 3) {
-                if showSenderLabel {
-                    HStack(spacing: 4) {
-                        MessageLeadingBadges(isBridged: message.isBridged)
-                        Text(conversationUIModel.formatModernSenderName(message, colorScheme: colorScheme, theme: theme))
-                            .lineLimit(1)
-                    }
-                    .padding(.leading, 4)
+                if metadataVisibility.showsHeader {
+                    MessageSenderHeaderView(message: message)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -175,11 +185,11 @@ struct TextMessageView: View, Equatable {
                 .padding(.horizontal, 13)
                 .padding(.vertical, 9)
                 .background(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    bubbleShape
                         .fill(isSelf ? palette.accent : palette.cardBackground)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    bubbleShape
                         .stroke(isSelf ? Color.clear : palette.cardBorder, lineWidth: 1)
                 )
 
@@ -196,22 +206,13 @@ struct TextMessageView: View, Equatable {
                     .padding(.top, 2)
                 }
 
-                // Compact metadata row (timestamp + delivery status)
-                HStack(spacing: 4) {
-                    if !isSelf && isOneToOneDM && message.isBridged {
-                        MessageLeadingBadges(isBridged: true)
-                    }
-                    Text(verbatim: message.formattedTimestamp)
-                        .bitchatFont(size: 10)
-                        .foregroundColor(palette.secondary.opacity(0.75))
-                    if showsDeliveryStatus {
-                        MessageDeliveryStatusButton(status: deliveryStatus, showDetail: $showDeliveryDetail)
-                    }
-                }
-                .padding(.horizontal, 4)
-
-                if showsDeliveryStatus {
-                    MessageDeliveryDetailCaption(status: deliveryStatus, showDetail: showDeliveryDetail)
+                if metadataVisibility.showsFooterRow {
+                    MessageMetadataFooterView(
+                        message: message,
+                        visibility: metadataVisibility,
+                        deliveryStatus: deliveryStatus,
+                        showDeliveryDetail: $showDeliveryDetail
+                    )
                 }
 
                 if !reactions.isEmpty {
@@ -227,7 +228,6 @@ struct TextMessageView: View, Equatable {
                 Spacer(minLength: 44)
             }
         }
-        .padding(.vertical, 2)
     }
 
     /// Classic Matrix terminal layout preserving inline `<@name> message [HH:mm]`.

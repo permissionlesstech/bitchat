@@ -11,6 +11,7 @@ import SwiftUI
 private struct MessageDisplayItem: Identifiable {
     let id: String
     let message: BitchatMessage
+    let groupPosition: MessageGroupPosition
 }
 
 /// What the list's change detection keys on. The count alone stops moving
@@ -490,12 +491,20 @@ private struct MessageListContentView: View {
             )
         let windowedSlice = messages.suffix(renderedWindowCount)
 
-        let messageItems: [MessageDisplayItem] = windowedSlice.compactMap { message in
-            guard message.content.hasNonWhitespaceContent,
-                  !reactionSummary.consumedControlMessageIDs.contains(message.id) else {
-                return nil
-            }
-            return MessageDisplayItem(id: "\(contextKey)|\(message.id)", message: message)
+        let filteredMessages: [BitchatMessage] = windowedSlice.filter { message in
+            message.content.hasNonWhitespaceContent
+                && !reactionSummary.consumedControlMessageIDs.contains(message.id)
+        }
+        let groupPositions = MessageGroupingPolicy.positions(
+            for: filteredMessages,
+            isSelf: { conversationUIModel.isSentByCurrentUser($0) }
+        )
+        let messageItems: [MessageDisplayItem] = zip(filteredMessages, groupPositions).map { message, groupPosition in
+            MessageDisplayItem(
+                id: "\(contextKey)|\(message.id)",
+                message: message,
+                groupPosition: groupPosition
+            )
         }
         let hasEarlierMessages = messages.count > windowedSlice.count
         // Top edge of the rendered window (whitespace-only messages get no
@@ -521,6 +530,7 @@ private struct MessageListContentView: View {
                                         privatePeer: privatePeer,
                                         reactions: reactionSummary.reactionsByMessageID[message.id] ?? [],
                                         isHighlighted: activeHighlightID == message.id,
+                                        groupPosition: item.groupPosition,
                                         imagePreviewURL: $imagePreviewURL,
                                         showSidebar: $showSidebar,
                                         onInsertMention: insertMention,
