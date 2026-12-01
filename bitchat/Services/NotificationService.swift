@@ -181,6 +181,14 @@ final class NotificationService {
         hidePreviewsProvider()
     }
 
+    /// Whether unsolicited nearby-peer alerts should be suppressed because
+    /// Stealth Mode is active. Injected for test isolation alongside `hidePreviewsProvider`.
+    private let isStealthModeProvider: () -> Bool
+
+    private var isStealthMode: Bool {
+        isStealthModeProvider()
+    }
+
     private let isRunningTestsProvider: () -> Bool
     private let dependencies: Dependencies
     private let postGeneration: NotificationPostGeneration
@@ -198,6 +206,7 @@ final class NotificationService {
         let postGeneration = NotificationPostGeneration()
         self.postGeneration = postGeneration
         self.hidePreviewsProvider = { NotificationPrivacySettings.hideMessagePreviews }
+        self.isStealthModeProvider = { PrivacyModeSettings.currentMode() == .stealth }
         self.isRunningTestsProvider = { TestEnvironment.isRunningTests }
         self.dependencies = TestEnvironment.isRunningTests
             ? .noop
@@ -211,6 +220,7 @@ final class NotificationService {
         dependencies: Dependencies = .noop,
         postGeneration: NotificationPostGeneration = NotificationPostGeneration(),
         hidePreviewsProvider: @escaping () -> Bool = { NotificationPrivacySettings.hideMessagePreviews },
+        isStealthModeProvider: @escaping () -> Bool = { PrivacyModeSettings.currentMode() == .stealth },
         nowProvider: @escaping () -> Date = Date.init,
         soundThrottleSeconds: TimeInterval = NotificationService.defaultSoundThrottleSeconds
     ) {
@@ -218,6 +228,7 @@ final class NotificationService {
         self.dependencies = dependencies
         self.postGeneration = postGeneration
         self.hidePreviewsProvider = hidePreviewsProvider
+        self.isStealthModeProvider = isStealthModeProvider
         self.nowProvider = nowProvider
         self.soundThrottleSeconds = soundThrottleSeconds
     }
@@ -487,6 +498,11 @@ final class NotificationService {
     }
 
     func sendNetworkAvailableNotification(peerCount: Int) {
+        // Suppress unsolicited proximity alerts in Stealth Mode so a nearby BLE
+        // advertiser cannot light up a locked screen with "bitchat" without
+        // sending a message.
+        guard !isStealthMode else { return }
+
         let title = String(localized: "notification.nearby.title", defaultValue: "👥 bitchatters nearby!", comment: "Title of the local notification when mesh peers come into range")
         let body = peerCount == 1
             ? String(localized: "notification.nearby.body_one", defaultValue: "1 person around", comment: "Body of the nearby notification for exactly one peer")

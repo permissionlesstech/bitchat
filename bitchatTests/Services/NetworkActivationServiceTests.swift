@@ -301,6 +301,34 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertFalse(context.service.userTorEnabled)
     }
 
+    func test_applyModeStealth_removesDeliveredNearbyNotifications() {
+        let context = makeService(permission: .authorized, favorites: [], torEnabled: nil)
+        var clearedThreads: [Set<String>] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.removeDeliveredForThreads = { clearedThreads.append($0) }
+        let notifications = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            isStealthModeProvider: { false }
+        )
+
+        PrivacyModeSettings.applyMode(
+            .everyday,
+            in: context.storage,
+            networkActivation: context.service,
+            notificationService: notifications
+        )
+        XCTAssertTrue(clearedThreads.isEmpty)
+
+        PrivacyModeSettings.applyMode(
+            .stealth,
+            in: context.storage,
+            networkActivation: context.service,
+            notificationService: notifications
+        )
+        XCTAssertEqual(clearedThreads, [[NotificationService.nearbyThreadID]])
+    }
+
     private func makeService(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data>,
