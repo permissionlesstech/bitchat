@@ -206,6 +206,41 @@ public enum PeerIDRotation {
         return block
     }
 
+    /// Which mutual favourites get a recognition tag on announce number
+    /// `announceIndex`.
+    ///
+    /// The block has `tagSlots` seats and then random padding, so it never
+    /// reveals how many favourites exist. When there are more favourites than
+    /// seats, successive announces must still reach all of them. This walks
+    /// the caller's stable order in windows of `tagSlots`, starting at
+    /// `(announceIndex * tagSlots) mod count`. The same roster and index
+    /// always select the same peers, and every peer appears at least once in
+    /// every run of `ceil(count / tagSlots)` announces.
+    ///
+    /// The caller owns the order. Sorting or shuffling it here would make two
+    /// devices with the same favourites disagree, and would make a test
+    /// vector unreproducible. Empty ids are dropped. A repeated id keeps its
+    /// first position.
+    public static func peersForAnnounce(peerIDs: [Data], announceIndex: UInt64) -> [Data] {
+        var roster: [Data] = []
+        var seen = Set<Data>()
+        roster.reserveCapacity(peerIDs.count)
+        for peerID in peerIDs where !peerID.isEmpty && seen.insert(peerID).inserted {
+            roster.append(peerID)
+        }
+        if roster.count <= tagSlots {
+            return roster
+        }
+        let count = roster.count
+        let start = Int((announceIndex % UInt64(count)) * UInt64(tagSlots) % UInt64(count))
+        var selected: [Data] = []
+        selected.reserveCapacity(tagSlots)
+        for offset in 0..<tagSlots {
+            selected.append(roster[(start + offset) % count])
+        }
+        return selected
+    }
+
     /// Splits a received block back into candidate tags.
     ///
     /// Returns nil for a block that is not exactly `tagSlots * idLength`, so a
