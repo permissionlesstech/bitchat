@@ -123,7 +123,7 @@ struct TextMessageView: View, Equatable {
 
             VStack(alignment: isSelf ? .trailing : .leading, spacing: 3) {
                 if metadataVisibility.showsHeader {
-                    MessageSenderHeaderView(message: message)
+                    MessageSenderHeaderView(message: message, privatePeer: privatePeer)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -275,7 +275,10 @@ struct TextMessageView: View, Equatable {
             // the first text line rather than hanging below its visual center.
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 let isExpanded = expandedMessageIDs.contains(message.id)
-                MessageLeadingBadges(isBridged: message.isBridged)
+                MessageLeadingBadges(
+                    isBridged: message.isBridged,
+                    showsVerifiedSeal: conversationUIModel.showsVerifiedSeal(for: message, in: privatePeer)
+                )
                 Text(conversationUIModel.formatMessage(message, colorScheme: colorScheme, theme: theme))
                     .fixedSize(horizontal: false, vertical: true)
                     .lineLimit(scan.isLongForDisplay && !isExpanded ? TransportConfig.uiLongMessageLineLimit : nil)

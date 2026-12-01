@@ -109,8 +109,9 @@ final class ChatMessageFormatter {
                 suffixStyle.foregroundColor = baseColor.opacity(0.6)
                 result.append(AttributedString(suffix).mergingAttributes(suffixStyle))
             }
-            // Verification for 1:1 DMs lives in the chat header rather than
-            // repeating a seal on every private message row.
+            // Private rows never get the inline ✓: a 1:1 DM shows verification
+            // in its header, and a group row shows a seal before the name
+            // (`MessageLeadingBadges`).
             if isVerifiedSender, !message.isPrivate {
                 appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
             }

@@ -200,6 +200,20 @@ final class ConversationUIModel {
         return true
     }
 
+    /// Whether a row shows the verified seal before the sender name. Only
+    /// group chats show it: a group holds many senders, so its header cannot
+    /// say who is verified. A 1:1 chat shows verification in its header, and
+    /// a public row gets the formatter's inline ✓.
+    func showsVerifiedSeal(for message: BitchatMessage, in privatePeer: PeerID?) -> Bool {
+        _ = verifiedRenderRevision
+        guard privatePeer?.isGroup == true,
+              message.sender != "system",
+              !isSentByCurrentUser(message),
+              let peerID = message.senderPeerID,
+              let fingerprint = chatViewModel.getFingerprint(for: peerID) else { return false }
+        return chatViewModel.peerIdentityStore.isVerified(fingerprint)
+    }
+
     /// My geochat sender ID in the location channel on screen (nil on #mesh),
     /// memoized in `ownGeoChatSender`.
     private func ownGeoChatPeerID() -> PeerID? {

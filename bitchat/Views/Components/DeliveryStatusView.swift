@@ -141,11 +141,22 @@ struct DeliveryStatusView: View {
     }
 }
 
-/// Leading inline badge for message rows that arrived across a mesh bridge.
+/// Leading inline badges for message rows: the verified seal on a group
+/// member's row, and the glyph for a row that arrived across a mesh bridge.
 struct MessageLeadingBadges: View {
     var isBridged: Bool = false
+    var showsVerifiedSeal: Bool = false
 
     var body: some View {
+        if showsVerifiedSeal {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.bitchatSystem(size: 8))
+                .foregroundColor(Color.green.opacity(0.85))
+                .padding(.trailing, 4)
+                .accessibilityLabel(
+                    String(localized: "content.accessibility.verified_sender", defaultValue: "Verified sender", comment: "Accessibility label for the seal next to a verified member's name in a group chat")
+                )
+        }
         if isBridged {
             Image(systemName: "network")
                 .font(.bitchatSystem(size: 8))
