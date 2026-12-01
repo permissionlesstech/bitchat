@@ -54,7 +54,10 @@ final class SimulatedMesh {
     /// Mid-range of the production relay jitter (10–220 ms by degree).
     private static let relayDelay: TimeInterval = 0.1
     /// Each node's throttle clock: this base plus its scheduler's time.
-    private static let virtualClockBase = Date(timeIntervalSinceReferenceDate: 0)
+    /// Anchored at process start so announce timestamps stay inside the
+    /// ingress freshness window. Reference date 0 is year 2001, and ingress
+    /// still judges freshness against wall time.
+    private static let virtualClockBase = Date()
 
     init(announceAccounting: Bool = false) {
         self.announceAccounting = announceAccounting
