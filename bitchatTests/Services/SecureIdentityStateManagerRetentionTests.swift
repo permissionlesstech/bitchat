@@ -365,6 +365,23 @@ final class SecureIdentityStateManagerRetentionTests: XCTestCase {
         XCTAssertTrue(keptEveryone(SecureIdentityStateManager(fixture.keychain, retentionPolicy: policy)))
     }
 
+    func test_retention_twoMinutesAcrossMidnightDoesNotForgetAForwardClock() throws {
+        // Five strangers seen today. The last pass ran at 23:59 on a clock
+        // already 38 days ahead. Two minutes later is 00:01 UTC, which a
+        // day-bucket interval treats as a full day and then forgets them.
+        let jumped = today.addingTimeInterval(38 * Self.day + 23 * 60 * 60 + 59 * 60)
+        let fixture = try IdentityCacheFixture(count: 5, lastSeen: today) { cache, _ in
+            cache.retentionPassDay = today.addingTimeInterval(38 * Self.day)
+            cache.retentionPassAt = jumped
+        }
+        let strangers = fixture.strangers
+        let manager = SecureIdentityStateManager(fixture.keychain, retentionPolicy: policy)
+        manager.setRetentionProtectedFingerprints([])
+
+        announce(Data(repeating: 0xB0, count: 32), to: manager, at: jumped.addingTimeInterval(2 * 60))
+        XCTAssertTrue(strangers.allSatisfy { knows($0, manager) })
+    }
+
     func test_retention_forgetsAfterAnAbsenceOnePassLater() throws {
         // Strangers last seen 38 days ago; the last pass ran ten days ago.
         // A verified friend announces, which writes nothing of its own.

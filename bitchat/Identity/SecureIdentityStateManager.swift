@@ -798,10 +798,11 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
         // Who is unseen by today's clock, and who by the day this pass may
         // count to (nil: no one).
         let unseenByToday = today.addingTimeInterval(-unseenAge)
-        let agingDay = agingDayLocked(today: today)
+        let agingDay = agingDayLocked(today: today, now: now)
         let unseenSince = agingDay?.addingTimeInterval(-unseenAge)
         let passDayChanged = cache.retentionPassDay != today
         cache.retentionPassDay = today
+        cache.retentionPassAt = now
         var heldBack = 0
 
         let vouchLinked = vouchLinkedFingerprintsLocked()
@@ -890,9 +891,12 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     /// `passInterval` past the previous pass's day, and nothing at all on
     /// that day or before it. Whatever it holds back, the first pass on a
     /// later day forgets, so after a real absence forgetting waits one pass.
-    private func agingDayLocked(today: Date) -> Date? {
+    private func agingDayLocked(today: Date, now: Date) -> Date? {
         guard let previous = cache.retentionPassDay else { return today }
-        guard today.timeIntervalSince(previous) >= retentionPolicy.passInterval else { return nil }
+        // Prefer the stored instant. Falling back to the day bucket keeps
+        // caches written before `retentionPassAt` on the old rule.
+        let previousInstant = cache.retentionPassAt ?? previous
+        guard now.timeIntervalSince(previousInstant) >= retentionPolicy.passInterval else { return nil }
         return min(today, previous.addingTimeInterval(2 * retentionPolicy.passInterval))
     }
 

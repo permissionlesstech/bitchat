@@ -242,6 +242,10 @@ struct IdentityCache: Codable {
     // `SecureIdentityStateManager.agingDayLocked`). Optional: older caches
     // lack it, and older builds ignore it.
     var retentionPassDay: Date? = nil
+    /// Wall time of that pass. Day buckets alone treat 23:59 and 00:01 as a
+    /// full `passInterval` apart, so a clock stepped forward forgets
+    /// strangers two minutes later. Optional: older caches lack it.
+    var retentionPassAt: Date? = nil
 
     // Schema version for future migrations
     var version: Int = 1
@@ -266,6 +270,7 @@ struct IdentityCache: Codable {
         authenticatedSigningKeysByFingerprint = try container.decodeIfPresent([String: Data].self, forKey: .authenticatedSigningKeysByFingerprint)
         cryptographicIdentities = try container.decodeIfPresent([String: CryptographicIdentity].self, forKey: .cryptographicIdentities) ?? [:]
         retentionPassDay = try container.decodeIfPresent(Date.self, forKey: .retentionPassDay)
+        retentionPassAt = try container.decodeIfPresent(Date.self, forKey: .retentionPassAt)
         version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
     }
 }
