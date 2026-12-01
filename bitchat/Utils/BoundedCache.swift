@@ -130,6 +130,15 @@ struct BoundedCache<Key: Hashable, Value> {
         storage.removeValue(forKey: key)?.value
     }
 
+    mutating func mutateAllValues(_ body: (inout Value) -> Void) {
+        for key in storage.keys {
+            if var entry = storage[key] {
+                body(&entry.value)
+                storage[key] = entry
+            }
+        }
+    }
+
     mutating func removeAll(keepingCapacity: Bool = false) {
         storage.removeAll(keepingCapacity: keepingCapacity)
         order.removeAll(keepingCapacity: keepingCapacity)

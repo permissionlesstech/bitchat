@@ -126,7 +126,7 @@ extension NostrRelayManagerDependencies {
                     }
                 }
             },
-            makeSession: { URLSessionAdapter(base: TorURLSession.shared.session) },
+            makeSession: { URLSessionAdapter(base: TorURLSession.shared.session(for: .nostr)) },
             scheduleAfter: { delay, action in
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
             },

@@ -46,7 +46,7 @@ struct BitchatApp: App {
         return defaultsProvider(groupID)
     }
 
-    @StateObject private var runtime: AppRuntime
+    @State private var runtime: AppRuntime
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     #if os(iOS)
     @Environment(\.scenePhase) var scenePhase
@@ -60,7 +60,7 @@ struct BitchatApp: App {
         // first-launch defaults or initialize networking, so 1.x upgrades keep
         // their existing Tor and RAM-only posture until the user chooses a mode.
         PrivacyModeSettings.migrateLegacyInstallIfNeeded()
-        _runtime = StateObject(wrappedValue: AppRuntime())
+        _runtime = State(initialValue: AppRuntime())
         UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
     }
 
@@ -183,9 +183,9 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
 }
 #endif
 
-final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     static let shared = NotificationDelegate()
-    weak var runtime: AppRuntime?
+    @MainActor weak var runtime: AppRuntime?
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
         let identifier = response.notification.request.identifier
@@ -214,7 +214,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
         let identifier = notification.request.identifier
         let userInfo = notification.request.content.userInfo
 
-        Task {
+        Task { @MainActor in
             let options = await self.runtime?.presentationOptions(
                 forNotificationIdentifier: identifier,
                 userInfo: userInfo

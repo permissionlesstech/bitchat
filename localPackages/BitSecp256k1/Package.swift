@@ -4,8 +4,8 @@ import PackageDescription
 let package = Package(
     name: "BitSecp256k1",
     platforms: [
-        .iOS(.v16),
-        .macOS(.v13)
+        .iOS(.v17),
+        .macOS(.v14)
     ],
     products: [
         .library(
@@ -40,6 +40,7 @@ let package = Package(
             name: "BitSecp256k1",
             dependencies: ["CLibSecp256k1"],
             swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency"),
                 .unsafeFlags(["-O"], .when(configuration: .release))
             ]
         ),

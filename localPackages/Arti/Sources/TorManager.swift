@@ -48,7 +48,10 @@ public final class TorManager: ObservableObject {
 
     // State
     @Published private(set) public var isReady: Bool = false
-    private(set) var isStarting: Bool = false
+    public private(set) var isStarting: Bool = false
+    /// True when Tor is currently ready, actively bootstrapping, or queued to start
+    /// immediately after an in-flight shutdown completes.
+    public var isReadyOrStarting: Bool { isReady || isStarting || startPendingAfterShutdown }
     private(set) var bootstrapProgress: Int = 0
     /// True once a bootstrap attempt has spent its whole deadline without
     /// completing.

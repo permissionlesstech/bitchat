@@ -157,7 +157,9 @@ final class DeviceLinkingService: ObservableObject {
         pin rawPin: String
     ) throws -> (payload: IdentityBackupPayload, sourceDevice: LinkedDeviceRecord) {
         let trimmed = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
+        // Reject oversized QR/URI strings before URL or Base64URL allocation.
+        guard trimmed.utf8.count <= 16_384,
+              let url = URL(string: trimmed),
               url.scheme?.lowercased() == Self.linkScheme,
               url.host?.lowercased() == Self.linkHost,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),

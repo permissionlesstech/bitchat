@@ -50,10 +50,16 @@ enum NIP44v2 {
         guard privateKey.count == 32, peerXOnlyPublicKey.count == 32 else {
             throw Error.invalidKeyLength
         }
-        let sharedX = try BitSecp256k1.ecdhXOnly(
+        var sharedX = try BitSecp256k1.ecdhXOnly(
             privateKey: privateKey,
             xonlyPublicKey: peerXOnlyPublicKey
         )
+        defer {
+            let count = sharedX.count
+            sharedX.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress { _ = memset_s(base, count, 0, count) }
+            }
+        }
         let prk = HKDF<SHA256>.extract(
             inputKeyMaterial: SymmetricKey(data: sharedX),
             salt: salt
@@ -70,7 +76,13 @@ enum NIP44v2 {
         guard conversationKey.count == 32 else { throw Error.invalidKeyLength }
         guard nonce.count == 32 else { throw Error.invalidNonceLength }
 
-        let bytes = hkdfExpandSHA256(prk: conversationKey, info: nonce, outputByteCount: 76)
+        var bytes = hkdfExpandSHA256(prk: conversationKey, info: nonce, outputByteCount: 76)
+        defer {
+            let count = bytes.count
+            bytes.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress { _ = memset_s(base, count, 0, count) }
+            }
+        }
         return (
             chachaKey: Data(bytes[0..<32]),
             chachaNonce: Data(bytes[32..<44]),
@@ -86,6 +98,14 @@ enum NIP44v2 {
         precondition(n <= 255)
         var okm = Data(capacity: n * hashLen)
         var previous = Data()
+        defer {
+            let prevCount = previous.count
+            if prevCount > 0 {
+                previous.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress { _ = memset_s(base, prevCount, 0, prevCount) }
+                }
+            }
+        }
         for counter in 1...n {
             var hmac = HMAC<SHA256>(key: key)
             if !previous.isEmpty {
@@ -96,7 +116,12 @@ enum NIP44v2 {
             previous = Data(hmac.finalize())
             okm.append(previous)
         }
-        return Data(okm.prefix(outputByteCount))
+        let result = Data(okm.prefix(outputByteCount))
+        let okmCount = okm.count
+        okm.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress { _ = memset_s(base, okmCount, 0, okmCount) }
+        }
+        return result
     }
 
     // MARK: - Padding (NIP-44 exact formula)

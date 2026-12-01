@@ -2,24 +2,12 @@ import Combine
 import Foundation
 import Observation
 
-/// Non-observing per-window owner for `ComposerDraftModel`.
-///
-/// `ContentView` holds this via `@StateObject` so each macOS `WindowGroup`
-/// window owns its own live draft buffer and panic-preparation registration
-/// ID without subscribing `ContentView` to `ComposerDraftModel.objectWillChange`.
-@MainActor
-final class ComposerDraftHost: ObservableObject {
-    let model = ComposerDraftModel()
-    var id: UUID { model.id }
-}
-
 /// Owns the composer's live text draft and autocomplete debounce task outside
 /// `ContentView`, `MessageListView`, and the people/DM sheet shells.
 ///
-/// Only `ContentComposerView` subscribes to this object via `@ObservedObject`;
-/// parent shells and timelines access it per window through `ComposerDraftHost`
-/// and `@Environment(\.composerDraftModel)` so typing never triggers
-/// full-tree or message-list diffs and macOS windows keep independent drafts.
+/// `ContentView` holds a per-window instance via `@State` and passes it via
+/// `@Environment(\.composerDraftModel)` so typing only invalidates views that
+/// read `messageText` / `replyTarget` and macOS windows keep independent drafts.
 @Observable
 @MainActor
 final class ComposerDraftModel {

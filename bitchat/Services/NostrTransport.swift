@@ -84,17 +84,51 @@ final class NostrTransport: Transport, @unchecked Sendable {
     // When `senderPeerIDProvider` is wired (production bootstrap), this reads
     // the live mesh peer ID at send time so a panic-wipe identity rotation
     // never embeds the pre-wipe peer ID in subsequent Nostr envelopes.
+    private let stateLock = NSLock()
     private var storedSenderPeerID = PeerID(str: "")
     /// Preserves the original kind-14 rumor `created_at` per outgoing NIP-17
     /// `messageID` across retries so recipients deduplicate retries as the same rumor ID.
     private var nip17RumorCreatedAtByKey: [String: Date] = [:]
     private var nip17RumorCacheGeneration: UInt64 = 0
-    var senderPeerIDProvider: (() -> PeerID)?
+    private var _senderPeerIDProvider: (@Sendable () -> PeerID)?
+    var senderPeerIDProvider: (@Sendable () -> PeerID)? {
+        get { stateLock.withLock { _senderPeerIDProvider } }
+        set { stateLock.withLock { _senderPeerIDProvider = newValue } }
+    }
     var senderPeerID: PeerID {
-        get { senderPeerIDProvider?() ?? storedSenderPeerID }
+        get {
+            let (provider, stored) = stateLock.withLock { (_senderPeerIDProvider, storedSenderPeerID) }
+            return provider?() ?? stored
+        }
         set {
-            senderPeerIDProvider = nil
-            storedSenderPeerID = newValue
+            stateLock.withLock {
+                _senderPeerIDProvider = nil
+                storedSenderPeerID = newValue
+            }
+        }
+    }
+
+    private func resolveNIP17RumorCreatedAt(for rumorKey: String, expectedGeneration: UInt64) -> Date {
+        stateLock.withLock {
+            if nip17RumorCacheGeneration != expectedGeneration {
+                nip17RumorCreatedAtByKey.removeAll(keepingCapacity: false)
+                nip17RumorCacheGeneration = expectedGeneration
+            }
+            if let cached = nip17RumorCreatedAtByKey[rumorKey] {
+                return cached
+            }
+            let now = Date()
+            if nip17RumorCreatedAtByKey.count >= 256 {
+                nip17RumorCreatedAtByKey.removeAll(keepingCapacity: true)
+            }
+            nip17RumorCreatedAtByKey[rumorKey] = now
+            return now
+        }
+    }
+
+    private func clearNIP17RumorCreatedAt(for rumorKey: String) {
+        stateLock.withLock {
+            _ = nip17RumorCreatedAtByKey.removeValue(forKey: rumorKey)
         }
     }
 
@@ -557,7 +591,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
     func sendGroupMessageConfirmed(
         _ payload: Data,
         toPubkeyHex recipientHex: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let generation = dependencies.ackPacer.currentGeneration()
         Task { @MainActor [weak self] in
@@ -708,7 +742,7 @@ extension NostrTransport {
         toRecipientHex recipientHex: String,
         from identity: NostrIdentity,
         messageID: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let generation = dependencies.ackPacer.currentGeneration()
         Task { @MainActor [weak self] in
@@ -759,7 +793,7 @@ extension NostrTransport {
         senderIdentity: NostrIdentity,
         registerPending: Bool = false,
         expectedGeneration: UInt64? = nil,
-        confirmedCompletion: (@MainActor (Bool) -> Void)? = nil
+        confirmedCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) {
         let generation = expectedGeneration ?? dependencies.ackPacer.currentGeneration()
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
@@ -804,24 +838,10 @@ extension NostrTransport {
         recipientHex: String,
         senderIdentity: NostrIdentity,
         expectedGeneration: UInt64,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        if nip17RumorCacheGeneration != expectedGeneration {
-            nip17RumorCreatedAtByKey.removeAll(keepingCapacity: false)
-            nip17RumorCacheGeneration = expectedGeneration
-        }
         let rumorKey = "\(senderIdentity.publicKeyHex):\(recipientHex.lowercased()):\(messageID)"
-        let rumorCreatedAt: Date
-        if let cached = nip17RumorCreatedAtByKey[rumorKey] {
-            rumorCreatedAt = cached
-        } else {
-            let now = Date()
-            if nip17RumorCreatedAtByKey.count >= 256 {
-                nip17RumorCreatedAtByKey.removeAll(keepingCapacity: true)
-            }
-            nip17RumorCreatedAtByKey[rumorKey] = now
-            rumorCreatedAt = now
-        }
+        let rumorCreatedAt = resolveNIP17RumorCreatedAt(for: rumorKey, expectedGeneration: expectedGeneration)
 
         let dependencies = self.dependencies
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
@@ -844,7 +864,7 @@ extension NostrTransport {
                 dependencies.registerPendingGiftWrap(event.id)
                 dependencies.sendEventImmediately(event) { [weak self] accepted in
                     if accepted {
-                        self?.nip17RumorCreatedAtByKey.removeValue(forKey: rumorKey)
+                        self?.clearNIP17RumorCreatedAt(for: rumorKey)
                     }
                     completion(accepted)
                     if accepted {
@@ -898,7 +918,7 @@ extension NostrTransport {
         senderIdentity: NostrIdentity,
         registerPending: Bool = false,
         expectedGeneration: UInt64,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         sendWrappedMessage(
             content: content,

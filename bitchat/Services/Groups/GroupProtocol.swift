@@ -67,7 +67,8 @@ struct BitchatGroup: Codable, Equatable {
     /// Fingerprint of the original founder — permanently pinned for group identity.
     let creatorFingerprint: String
     /// Fingerprints authorized to rotate keys, invite/remove members, and manage
-    /// co-admins. Always contains `creatorFingerprint` unless explicitly demoted.
+    /// co-admins. The founder (`creatorFingerprint`) always retains admin authority
+    /// alongside any promoted co-admins listed here.
     var adminFingerprints: [String]
     /// Enables Offline Crew Mode affordances (encrypted location radar & check-ins).
     var crewModeEnabled: Bool
@@ -350,6 +351,7 @@ struct GroupStatePayload: Equatable {
         signerFingerprint != creatorFingerprint
             || adminFingerprints != [creatorFingerprint]
             || crewModeEnabled
+            || members.contains(where: { $0.nostrPubkeyHex != nil })
     }
 
     /// The v1 bytes signed by a creator-only state update (100% wire-compatible with v1 clients).
@@ -363,16 +365,19 @@ struct GroupStatePayload: Equatable {
         return content
     }
 
-    /// The v2 bytes signed by any authorized admin (covers co-admin list, signer, and crew flag).
+    /// The v2 bytes signed by any authorized admin (covers creator, co-admin list,
+    /// signer, crew flag, and canonical Nostr member routing map).
     static func signingContentV2(
         groupID: Data,
         epoch: UInt32,
         key: Data,
         rosterBlob: Data,
         name: String,
+        creatorFingerprint: String,
         adminFingerprints: [String],
         signerFingerprint: String,
-        crewModeEnabled: Bool
+        crewModeEnabled: Bool,
+        memberRoutingBlob: Data?
     ) -> Data {
         var content = signingDomainV2
         content.append(groupID)
@@ -380,16 +385,18 @@ struct GroupStatePayload: Equatable {
         content.append(key.sha256Hash())
         content.append(rosterBlob.sha256Hash())
         content.append(Data(name.utf8).sha256Hash())
+        content.append(Data(creatorFingerprint.utf8).sha256Hash())
         let adminsSorted = adminFingerprints.sorted().joined(separator: ",")
         content.append(Data(adminsSorted.utf8).sha256Hash())
         content.append(Data(signerFingerprint.utf8).sha256Hash())
         content.append(crewModeEnabled ? 0x01 : 0x00)
+        content.append((memberRoutingBlob ?? Data()).sha256Hash())
         return content
     }
 
-    /// Builds a signed state payload. Uses v1 signing when founder-only and Crew Mode is off
-    /// for 100% wire compatibility with deployed clients, and v2 signing when co-admins or
-    /// Crew Mode are active.
+    /// Builds a signed state payload. Uses v1 signing when founder-only, Crew Mode is off,
+    /// and no Nostr member routing is present for wire compatibility with v1 clients; uses
+    /// v2 signing whenever co-admins, Crew Mode, or member routing are present.
     static func makeSigned(
         group: BitchatGroup,
         key: Data,
@@ -398,9 +405,11 @@ struct GroupStatePayload: Equatable {
     ) -> GroupStatePayload? {
         guard let rosterBlob = GroupRosterCoding.encode(group.members) else { return nil }
         let resolvedSigner = signerFingerprint ?? group.creatorFingerprint
+        let routingBlob = encodeMemberRouting(group.members)
         let isV2 = resolvedSigner != group.creatorFingerprint
             || group.adminFingerprints != [group.creatorFingerprint]
             || group.crewModeEnabled
+            || routingBlob != nil
         let content: Data
         if isV2 {
             content = signingContentV2(
@@ -409,9 +418,11 @@ struct GroupStatePayload: Equatable {
                 key: key,
                 rosterBlob: rosterBlob,
                 name: group.name,
+                creatorFingerprint: group.creatorFingerprint,
                 adminFingerprints: group.adminFingerprints,
                 signerFingerprint: resolvedSigner,
-                crewModeEnabled: group.crewModeEnabled
+                crewModeEnabled: group.crewModeEnabled,
+                memberRoutingBlob: routingBlob
             )
         } else {
             content = signingContent(
@@ -607,7 +618,13 @@ struct GroupStatePayload: Equatable {
     /// Verifies the state signature against the signer's key pinned in the roster.
     /// When `authorizedAdmins` is provided (for an existing group), requires
     /// `signerFingerprint` to belong to that authorized admin set.
-    func verifyAuthorizedSignature(authorizedAdmins: Set<String>? = nil) -> Bool {
+    /// When `pinnedSignerSigningKey` is provided (for an existing group), requires
+    /// the signer's Ed25519 key in the incoming roster to match the stored key
+    /// and verifies the signature directly against that pinned key.
+    func verifyAuthorizedSignature(
+        authorizedAdmins: Set<String>? = nil,
+        pinnedSignerSigningKey: Data? = nil
+    ) -> Bool {
         guard members.count <= BitchatGroup.maxMembers,
               let signer = members.first(where: { $0.fingerprint == signerFingerprint }),
               let rosterBlob = GroupRosterCoding.encode(members) else { return false }
@@ -618,6 +635,13 @@ struct GroupStatePayload: Equatable {
                 return false
             }
         }
+        let verificationKey: Data
+        if let pinnedSignerSigningKey {
+            guard signer.signingKey == pinnedSignerSigningKey else { return false }
+            verificationKey = pinnedSignerSigningKey
+        } else {
+            verificationKey = signer.signingKey
+        }
         let content: Data
         if usesV2Signing {
             content = GroupStatePayload.signingContentV2(
@@ -626,9 +650,11 @@ struct GroupStatePayload: Equatable {
                 key: key,
                 rosterBlob: rosterBlob,
                 name: name,
+                creatorFingerprint: creatorFingerprint,
                 adminFingerprints: adminFingerprints,
                 signerFingerprint: signerFingerprint,
-                crewModeEnabled: crewModeEnabled
+                crewModeEnabled: crewModeEnabled,
+                memberRoutingBlob: Self.encodeMemberRouting(members)
             )
         } else {
             content = GroupStatePayload.signingContent(
@@ -639,7 +665,7 @@ struct GroupStatePayload: Equatable {
                 name: name
             )
         }
-        return GroupCrypto.verify(signature: signature, for: content, publicKey: signer.signingKey)
+        return GroupCrypto.verify(signature: signature, for: content, publicKey: verificationKey)
     }
 
     /// Verifies the creator/signer signature (backward-compatible helper).
@@ -1055,10 +1081,7 @@ enum GroupCrypto {
         )
     }
 
-    /// Bytes the sender signs: domain | groupID | epoch | messageID | timestamp | content.
-    /// Covering the epoch stops a current member from re-sealing another
-    /// member's decrypted inner bytes under a later epoch key (the signature
-    /// would no longer verify at the new epoch).
+    /// Legacy v1 message signing bytes (retained for backward-compatible verification).
     static func messageSigningContent(groupID: Data, epoch: UInt32, messageID: String, timestampMs: UInt64, content: String) -> Data {
         var data = messageSigningDomain
         data.append(groupID)
@@ -1066,6 +1089,34 @@ enum GroupCrypto {
         data.append(Data(messageID.utf8))
         data.append(GroupTLV.timestampData(timestampMs))
         data.append(Data(content.utf8))
+        return data
+    }
+
+    private static let messageSigningDomainV2 = Data("bitchat-group-msg-v2".utf8)
+
+    /// Hardened v2 message signing bytes: length-prefixes all variable-length fields
+    /// and binds `senderNickname` so another member with the shared epoch key cannot
+    /// spoof a sender's display name or shift field boundaries.
+    static func messageSigningContentV2(
+        groupID: Data,
+        epoch: UInt32,
+        messageID: String,
+        senderNickname: String,
+        timestampMs: UInt64,
+        content: String
+    ) -> Data {
+        func appendLengthPrefixed(_ bytes: Data, into out: inout Data) {
+            var len = UInt32(bytes.count).bigEndian
+            withUnsafeBytes(of: &len) { out.append(contentsOf: $0) }
+            out.append(bytes)
+        }
+        var data = messageSigningDomainV2
+        data.append(groupID)
+        data.append(GroupTLV.epochData(epoch))
+        appendLengthPrefixed(Data(messageID.utf8), into: &data)
+        appendLengthPrefixed(Data(senderNickname.utf8), into: &data)
+        data.append(GroupTLV.timestampData(timestampMs))
+        appendLengthPrefixed(Data(content.utf8), into: &data)
         return data
     }
 
@@ -1092,10 +1143,11 @@ enum GroupCrypto {
         key: Data,
         sign: (Data) -> Data?
     ) throws -> Data {
-        let signingContent = messageSigningContent(
+        let signingContent = messageSigningContentV2(
             groupID: groupID,
             epoch: epoch,
             messageID: messageID,
+            senderNickname: senderNickname,
             timestampMs: timestampMs,
             content: content
         )
@@ -1233,14 +1285,23 @@ enum GroupCrypto {
               let content,
               let signature else { throw GroupCryptoError.malformedPayload }
 
-        let signingContent = messageSigningContent(
+        let signingContentV2 = messageSigningContentV2(
+            groupID: envelope.groupID,
+            epoch: envelope.epoch,
+            messageID: messageID,
+            senderNickname: senderNickname,
+            timestampMs: timestampMs,
+            content: content
+        )
+        let signingContentV1 = messageSigningContent(
             groupID: envelope.groupID,
             epoch: envelope.epoch,
             messageID: messageID,
             timestampMs: timestampMs,
             content: content
         )
-        guard verify(signature: signature, for: signingContent, publicKey: senderSigningKey) else {
+        guard verify(signature: signature, for: signingContentV2, publicKey: senderSigningKey)
+                || verify(signature: signature, for: signingContentV1, publicKey: senderSigningKey) else {
             throw GroupCryptoError.badSenderSignature
         }
 

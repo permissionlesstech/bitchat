@@ -7,7 +7,7 @@
 //
 
 import Accelerate
-import AVFoundation
+@preconcurrency import AVFoundation
 import BitLogger
 import Foundation
 
@@ -154,7 +154,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
 
         engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
             guard let copied = Self.copyPCMBuffer(buffer) else { return }
-            self?.queue.async { self?.process(copied, generation: generation) }
+            self?.queue.async { [weak self] in self?.process(copied, generation: generation) }
         }
         // Route/category changes reconfigure the engine underneath the tap;
         // stop and finalize cleanly — the .m4a captured so far still sends.

@@ -469,7 +469,12 @@ final class NoiseSymmetricState {
     }
     
     func split(useExtractedNonce: Bool) -> (NoiseCipherState, NoiseCipherState) {
-        let output = hkdf(chainingKey: chainingKey, inputKeyMaterial: Data(), numOutputs: 2)
+        var output = hkdf(chainingKey: chainingKey, inputKeyMaterial: Data(), numOutputs: 2)
+        defer {
+            for i in output.indices {
+                Self.zeroize(&output[i])
+            }
+        }
         let tempKey1 = SymmetricKey(data: output[0])
         let tempKey2 = SymmetricKey(data: output[1])
 
@@ -510,17 +515,24 @@ final class NoiseSymmetricState {
     // HKDF implementation
     private func hkdf(chainingKey: Data, inputKeyMaterial: Data, numOutputs: Int) -> [Data] {
         let tempKey = HMAC<SHA256>.authenticationCode(for: inputKeyMaterial, using: SymmetricKey(data: chainingKey))
-        let tempKeyData = Data(tempKey)
+        var tempKeyData = Data(tempKey)
+        defer { Self.zeroize(&tempKeyData) }
         
         var outputs: [Data] = []
         var currentOutput = Data()
+        defer { Self.zeroize(&currentOutput) }
         
         for i in 1...numOutputs {
-            currentOutput = Data(HMAC<SHA256>.authenticationCode(
-                for: currentOutput + Data([UInt8(i)]),
+            var input = currentOutput
+            input.append(UInt8(i))
+            let next = Data(HMAC<SHA256>.authenticationCode(
+                for: input,
                 using: SymmetricKey(data: tempKeyData)
             ))
-            outputs.append(currentOutput)
+            Self.zeroize(&input)
+            Self.zeroize(&currentOutput)
+            currentOutput = next
+            outputs.append(next)
         }
         
         return outputs
@@ -852,24 +864,42 @@ private func constantTimeIsZero(_ data: Data) -> Bool {
 // MARK: - Key Validation
 
 extension NoiseHandshakeState {
-    /// Known low-order points for Curve25519 that could enable small-subgroup attacks.
+    /// Complete RFC 7748 Curve25519 low-order points (including non-canonical u >= p
+    /// and MSB-set variants) rejected as defense-in-depth alongside CryptoKit's all-zero
+    /// shared-secret check.
     private static let lowOrderPoints: [Data] = [
-        Data(repeating: 0x00, count: 32), // Already checked above
-        Data([0x01] + Data(repeating: 0x00, count: 31)), // Point of order 1
-        Data([0x00] + Data(repeating: 0x00, count: 30) + [0x01]), // Another low-order point
+        // 0 (order 4)
+        Data(repeating: 0x00, count: 32),
+        // 1 (order 1)
+        Data([0x01] + [UInt8](repeating: 0x00, count: 31)),
+        // 325606250916557431795983626356110631294008115727848805560023387167927233504 (order 8)
         Data([0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3,
               0xfa, 0xf1, 0x9f, 0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32,
-              0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00]), // Low order point
+              0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00]),
+        // 39382357235489614581723060781553021112529911719440698176882885853963445705823 (order 8)
         Data([0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1,
               0x55, 0x9c, 0x83, 0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c,
-              0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57]), // Low order point
-        Data(repeating: 0xFF, count: 32), // All ones
-        Data([0xda, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-              0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-              0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]), // Another bad point
-        Data([0xdb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-              0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-              0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])  // Another bad point
+              0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57]),
+        // p - 1 (order 2)
+        Data([0xec] + [UInt8](repeating: 0xff, count: 30) + [0x7f]),
+        // p (order 4)
+        Data([0xed] + [UInt8](repeating: 0xff, count: 30) + [0x7f]),
+        // p + 1 (order 1)
+        Data([0xee] + [UInt8](repeating: 0xff, count: 30) + [0x7f]),
+        // MSB-set equivalents (RFC 7748 clears bit 255 during u-coordinate decoding)
+        Data([0x00] + [UInt8](repeating: 0x00, count: 30) + [0x80]),
+        Data([0x01] + [UInt8](repeating: 0x00, count: 30) + [0x80]),
+        Data([0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3,
+              0xfa, 0xf1, 0x9f, 0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32,
+              0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x80]),
+        Data([0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1,
+              0x55, 0x9c, 0x83, 0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c,
+              0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0xd7]),
+        Data([0xec] + [UInt8](repeating: 0xff, count: 31)),
+        Data([0xed] + [UInt8](repeating: 0xff, count: 31)),
+        Data([0xee] + [UInt8](repeating: 0xff, count: 31)),
+        // Degenerate all-ones sentinel (non-canonical u >= p)
+        Data(repeating: 0xff, count: 32)
     ]
 
     /// Validate a Curve25519 public key

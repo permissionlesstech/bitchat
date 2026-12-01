@@ -112,7 +112,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
         toRecipientHex recipientHex: String,
         from identity: NostrIdentity,
         messageID: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
     func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
@@ -180,7 +180,7 @@ extension ChatPrivateConversationContext {
         toRecipientHex recipientHex: String,
         from identity: NostrIdentity,
         messageID: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         sendGeohashPrivateMessage(content, toRecipientHex: recipientHex, from: identity, messageID: messageID)
         completion(true)
@@ -270,7 +270,7 @@ extension ChatViewModel: ChatPrivateConversationContext {
         toRecipientHex recipientHex: String,
         from identity: NostrIdentity,
         messageID: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         makeGeohashNostrTransport().sendPrivateMessageGeohashConfirmed(
             content: content,

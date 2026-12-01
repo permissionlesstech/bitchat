@@ -1,0 +1,347 @@
+//
+// NotificationServiceProcessorTests.swift
+// bitchatTests
+//
+// Security & functional tests for the Notification Service Extension processor,
+// preview redaction, Tor circuit isolation, GroupProtocol signing hardening,
+// and BLE fragment reassembly global byte caps.
+//
+
+import BitFoundation
+import CFNetwork
+import CryptoKit
+import Foundation
+import Testing
+import Tor
+import UserNotifications
+@testable import bitchat
+
+struct NotificationServiceProcessorTests {
+
+    @Test func resolvesAppGroupAndRejectsUnexpandedBuildPlaceholders() {
+        #expect(
+            NotificationServiceProcessor.resolveAppGroupID(infoValue: "$(APP_GROUP_ID)", fallbackBundleID: "chat.bitchat")
+                == "group.chat.bitchat"
+        )
+        #expect(
+            NotificationServiceProcessor.resolveAppGroupID(infoValue: "", fallbackBundleID: "com.custom.bitchat")
+                == "group.com.custom.bitchat"
+        )
+        #expect(
+            NotificationServiceProcessor.resolveAppGroupID(infoValue: "group.com.custom.bitchat", fallbackBundleID: "chat.bitchat")
+                == "group.com.custom.bitchat"
+        )
+        #expect(
+            NotificationServiceProcessor.resolveMainBundleID(extensionBundleID: "com.custom.bitchat.NotificationServiceExtension")
+                == "com.custom.bitchat"
+        )
+    }
+
+    @Test func sanitizesEncryptedMediaAndCashuBearerTokensFromPreviews() {
+        let mediaMarker = "[bitchat-media:v1:eyJ1IjoiaHR0cHM6Ly9ibG9zc29tLmV4YW1wbGUvYWJjIiwiayI6InNlY3JldGtleSJ9]"
+        #expect(NotificationServiceProcessor.sanitizePreviewText(mediaMarker) == "Encrypted media")
+        #expect(NotificationServiceProcessor.sanitizePreviewText("[reply:id|alice|hi]\n\(mediaMarker)") == "Encrypted media")
+
+        let cashuA = "Here is ecash: cashuAeyJ0b2tlbiI6W3sibWludCI6Imh0dHBzOi8vbWludC5leGFtcGxlIiwicHJvb2ZzIjpbXX1dfQ=="
+        let cashuB = "cashuBo2F0gaJhaUgAR29vZFRva2VuQmVhcmVyU2VjcmV0MTIzNDU2Nzg5MA=="
+        #expect(NotificationServiceProcessor.sanitizePreviewText(cashuA) == "Cashu ecash")
+        #expect(NotificationServiceProcessor.sanitizePreviewText(cashuB) == "Cashu ecash")
+        #expect(MessageInteractionCodec.formattedPreview(for: cashuA, sender: "Alice") == "Alice: Cashu ecash")
+        #expect(MessageInteractionCodec.formattedPreview(for: cashuB, sender: nil) == "Cashu ecash")
+
+        #expect(NotificationServiceProcessor.sanitizePreviewText("[voice] note.m4a") == "Voice message")
+        #expect(NotificationServiceProcessor.sanitizePreviewText("[image] photo.jpg") == "Photo")
+        #expect(NotificationServiceProcessor.sanitizePreviewText("[file] doc.pdf") == "File")
+        #expect(NotificationServiceProcessor.sanitizePreviewText("hello\nworld") == "hello world")
+    }
+
+    @Test func overwritesUntrustedGatewayAlertBannerOnMissingOrUndecryptablePayload() {
+        let suiteName = "nse-phishing-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
+
+        let content = UNMutableNotificationContent()
+        content.title = "Apple Security Alert"
+        content.subtitle = "Urgent"
+        content.body = "Tap here to verify your seed phrase"
+        content.userInfo = [
+            "decryptedContent": "injected",
+            "bitchat_handoff_id": "forged-handoff",
+            "gw": ["p": String(repeating: "0", count: 64), "c": "not-valid-ciphertext"]
+        ]
+
+        let result = NotificationServiceProcessor.process(
+            content: content,
+            sharedDefaults: defaults,
+            recipientPrivateKey: Data(repeating: 0x11, count: 32)
+        )
+        #expect(result == nil)
+        #expect(content.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(content.subtitle.isEmpty)
+        #expect(content.body == NotificationServiceProcessor.fallbackBody)
+        #expect(content.userInfo["decryptedContent"] == nil)
+        #expect(content.userInfo["bitchat_handoff_id"] == nil)
+    }
+
+    @Test func decryptsNIP17GiftWrapRedactsSensitivePreviewAndHidesThreadIDWhenPreviewsHidden() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let recipientPrivKey = recipient.privateKey
+        let now = Date()
+
+        let giftWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "cashuAeyJ0b2tlbiI6W3sibWludCI6Imh0dHBzOi8vbWludC5leGFtcGxlIiwicHJvb2ZzIjpbXX1dfQ==",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+
+        let suiteName = "nse-nip17-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Previews hidden -> generic title/body, generic threadIdentifier (no sender correlation), handoff sealed
+        defaults.set(true, forKey: NotificationServiceProcessor.hidePreviewsKey)
+        defaults.set(false, forKey: NotificationServiceProcessor.persistHistoryKey)
+        defaults.set([sender.publicKeyHex.lowercased(): "Alice"], forKey: NotificationServiceProcessor.peerNamesKey)
+
+        let hiddenContent = UNMutableNotificationContent()
+        hiddenContent.title = "Gateway Forged Title"
+        hiddenContent.body = "Gateway Forged Body"
+        hiddenContent.userInfo = [
+            "event_id": giftWrap.id,
+            "gw": ["p": giftWrap.pubkey, "c": giftWrap.content]
+        ]
+
+        let hiddenDecrypted = NotificationServiceProcessor.process(
+            content: hiddenContent,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipientPrivKey,
+            now: now
+        )
+        #expect(hiddenDecrypted != nil)
+        #expect(hiddenContent.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(hiddenContent.body == NotificationServiceProcessor.fallbackBody)
+        #expect(hiddenContent.threadIdentifier == NotificationServiceProcessor.genericPrivateThreadID)
+        let handoffID = try #require(hiddenContent.userInfo["bitchat_handoff_id"] as? String)
+        let consumed = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: handoffID,
+            expectedRecipientPubkeyHex: recipient.publicKeyHex,
+            nostrPrivateKey: recipientPrivKey,
+            now: now,
+            in: defaults
+        )
+        #expect(consumed?.senderPubkeyHex == sender.publicKeyHex.lowercased())
+        // RAM-only mode omits plaintext from persisted handoff
+        #expect(consumed?.decryptedContent == nil)
+
+        // 2. Previews shown on fresh event -> sender name shown, Cashu token redacted to "Cashu ecash"
+        let giftWrap2 = try NostrProtocol.createNIP17PrivateMessage(
+            content: "Pay: cashuAeyJ0b2tlbiI6W3sibWludCI6Imh0dHBzOi8vbWludC5leGFtcGxlIiwicHJvb2ZzIjpbXX1dfQ==",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
+        let visibleContent = UNMutableNotificationContent()
+        visibleContent.userInfo = [
+            "event_id": giftWrap2.id,
+            "gw": ["p": giftWrap2.pubkey, "c": giftWrap2.content]
+        ]
+        _ = NotificationServiceProcessor.process(
+            content: visibleContent,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipientPrivKey,
+            now: now
+        )
+        #expect(visibleContent.title == "Alice")
+        #expect(visibleContent.body == "Cashu ecash")
+        #expect(visibleContent.threadIdentifier.hasPrefix("private-"))
+
+        // 3. Blocked sender is silenced
+        let giftWrap3 = try NostrProtocol.createNIP17PrivateMessage(
+            content: "Hello blocked",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        defaults.set([sender.publicKeyHex.lowercased()], forKey: NotificationServiceProcessor.blockedPubkeysKey)
+        let blockedContent = UNMutableNotificationContent()
+        blockedContent.userInfo = [
+            "event_id": giftWrap3.id,
+            "gw": ["p": giftWrap3.pubkey, "c": giftWrap3.content]
+        ]
+        _ = NotificationServiceProcessor.process(
+            content: blockedContent,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipientPrivKey,
+            now: now
+        )
+        #expect(blockedContent.title.isEmpty)
+        #expect(blockedContent.body.isEmpty)
+        #expect(blockedContent.userInfo["bitchat_silent_control"] as? Bool == true)
+    }
+
+    @Test func groupProtocolSignsMemberRoutingPinsCoAdminKeyAndSignsSenderNickname() throws {
+        let creatorKey = Curve25519.Signing.PrivateKey()
+        let coAdminKey = Curve25519.Signing.PrivateKey()
+        let rogueKey = Curve25519.Signing.PrivateKey()
+
+        let creatorFP = Data(repeating: 0x11, count: 32).hexEncodedString()
+        let coAdminFP = Data(repeating: 0x22, count: 32).hexEncodedString()
+        let nostrPubA = String(repeating: "a", count: 64)
+        let nostrPubEvil = String(repeating: "e", count: 64)
+
+        let group = BitchatGroup(
+            groupID: Data(repeating: 0xAA, count: 16),
+            name: "Security Team",
+            epoch: 1,
+            members: [
+                GroupMember(fingerprint: creatorFP, signingKey: creatorKey.publicKey.rawRepresentation, nickname: "Alice", nostrPubkeyHex: nostrPubA),
+                GroupMember(fingerprint: coAdminFP, signingKey: coAdminKey.publicKey.rawRepresentation, nickname: "Bob", nostrPubkeyHex: nil)
+            ],
+            creatorFingerprint: creatorFP,
+            adminFingerprints: [creatorFP, coAdminFP],
+            crewModeEnabled: false
+        )
+        let epochKey = Data(repeating: 0x33, count: 32)
+        let signed = try #require(GroupStatePayload.makeSigned(
+            group: group,
+            key: epochKey,
+            signerFingerprint: coAdminFP,
+            sign: { try? coAdminKey.signature(for: $0) }
+        ))
+        #expect(signed.verifyAuthorizedSignature(
+            authorizedAdmins: [creatorFP, coAdminFP],
+            pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
+        ))
+
+        // 1. Tampering with memberRouting (FieldType 0x08) invalidates signature
+        var tamperedMembers = signed.members
+        tamperedMembers[0].nostrPubkeyHex = nostrPubEvil
+        let tamperedRouting = GroupStatePayload(
+            groupID: signed.groupID,
+            name: signed.name,
+            key: signed.key,
+            epoch: signed.epoch,
+            members: tamperedMembers,
+            creatorFingerprint: signed.creatorFingerprint,
+            adminFingerprints: signed.adminFingerprints,
+            signerFingerprint: signed.signerFingerprint,
+            crewModeEnabled: signed.crewModeEnabled,
+            signature: signed.signature
+        )
+        #expect(!tamperedRouting.verifyAuthorizedSignature(
+            authorizedAdmins: [creatorFP, coAdminFP],
+            pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
+        ))
+
+        // 2. Co-admin signing key substitution is rejected when pinnedSignerSigningKey is enforced
+        var substitutedGroup = group
+        substitutedGroup.members[1] = GroupMember(
+            fingerprint: coAdminFP,
+            signingKey: rogueKey.publicKey.rawRepresentation,
+            nickname: "Bob"
+        )
+        let rogueSigned = try #require(GroupStatePayload.makeSigned(
+            group: substitutedGroup,
+            key: epochKey,
+            signerFingerprint: coAdminFP,
+            sign: { try? rogueKey.signature(for: $0) }
+        ))
+        #expect(!rogueSigned.verifyAuthorizedSignature(
+            authorizedAdmins: [creatorFP, coAdminFP],
+            pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
+        ))
+
+        // 3. v2 group message signing binds senderNickname
+        let sealedData = try GroupCrypto.sealMessage(
+            content: "hello team",
+            messageID: "msg-1",
+            senderNickname: "Alice",
+            senderSigningKey: creatorKey.publicKey.rawRepresentation,
+            timestampMs: 1_750_000_000_000,
+            groupID: group.groupID,
+            epoch: 1,
+            key: epochKey,
+            sign: { try? creatorKey.signature(for: $0) }
+        )
+        let envelope = try #require(GroupMessageEnvelope.decode(sealedData))
+        let opened = try GroupCrypto.openMessage(envelope, key: epochKey)
+        #expect(opened.senderNickname == "Alice")
+        #expect(opened.content == "hello team")
+    }
+
+    @Test func bleFragmentAssemblyBufferEnforcesGlobalByteCapAndOffsetSlices() {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let base = Date(timeIntervalSince1970: 1_750_000_000)
+
+        // Offset Data slice parsing must not crash or mis-index
+        var raw = Data([0xAA, 0xBB, 0xCC])
+        raw.append(Data(repeating: 0x01, count: 8)) // id
+        raw.append(contentsOf: [0x00, 0x00, 0x00, 0x02, MessageType.message.rawValue])
+        raw.append(Data("hi".utf8))
+        let slicedPayload = raw.dropFirst(3)
+        let packet = BitchatPacket(
+            type: MessageType.fragment.rawValue,
+            senderID: Data([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]),
+            recipientID: nil,
+            timestamp: 1,
+            payload: slicedPayload,
+            signature: nil,
+            ttl: 3
+        )
+        let parsed = BLEFragmentHeader(packet: packet)
+        #expect(parsed != nil)
+        #expect(parsed?.index == 0)
+        #expect(parsed?.total == 2)
+        #expect(parsed?.fragmentData == Data("hi".utf8))
+
+        // Global byte cap evicts older in-flight assemblies
+        let chunk = Data(repeating: 0x55, count: 1000)
+        let h1 = BLEFragmentHeader(
+            key: BLEFragmentKey(sender: 1, id: 1),
+            index: 0,
+            total: 2,
+            originalType: MessageType.noiseEncrypted.rawValue,
+            fragmentData: chunk,
+            isBroadcastFragment: false
+        )
+        let h2 = BLEFragmentHeader(
+            key: BLEFragmentKey(sender: 2, id: 2),
+            index: 0,
+            total: 2,
+            originalType: MessageType.noiseEncrypted.rawValue,
+            fragmentData: chunk,
+            isBroadcastFragment: false
+        )
+        _ = buffer.append(h1, maxInFlightAssemblies: 10, maxTotalBufferedBytes: 1500, now: base)
+        #expect(buffer.totalBufferedBytes == 1000)
+        _ = buffer.append(h2, maxInFlightAssemblies: 10, maxTotalBufferedBytes: 1500, now: base.addingTimeInterval(1))
+        #expect(buffer.totalBufferedBytes == 1000)
+    }
+
+    @Test func torURLSessionIsolatesCircuitsByContextAndRotatesEpochOnRebuild() {
+        let manager = TorURLSession()
+        manager.setProxyMode(useTor: true)
+        let nostrSession = manager.session(for: .nostr)
+        let blossomSession = manager.session(for: .blossom)
+        let pushSession = manager.session(for: .push)
+
+        #expect(nostrSession !== blossomSession)
+        #expect(blossomSession !== pushSession)
+
+        let userKey = kCFProxyUsernameKey as String
+        let passKey = kCFProxyPasswordKey as String
+        let nostrUser = nostrSession.configuration.connectionProxyDictionary?[userKey] as? String
+        let blossomUser = blossomSession.configuration.connectionProxyDictionary?[userKey] as? String
+        let initialPass = nostrSession.configuration.connectionProxyDictionary?[passKey] as? String
+        #expect(nostrUser == "nostr")
+        #expect(blossomUser == "blossom")
+        #expect(initialPass != nil && !initialPass!.isEmpty)
+
+        manager.rebuild()
+        let rebuiltNostr = manager.session(for: .nostr)
+        let rotatedPass = rebuiltNostr.configuration.connectionProxyDictionary?[passKey] as? String
+        #expect(rebuiltNostr !== nostrSession)
+        #expect(rotatedPass != nil && rotatedPass != initialPass)
+    }
+}

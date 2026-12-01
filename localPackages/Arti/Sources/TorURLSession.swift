@@ -1,29 +1,44 @@
 import Foundation
-#if os(macOS)
 import CFNetwork
-#endif
 
-/// Provides a shared URLSession that routes traffic via Tor's SOCKS5 proxy
-/// when Tor is enforced/ready. Allows swapping between proxied and direct
-/// sessions so UI can toggle Tor usage at runtime.
+/// Provides shared URLSessions that route traffic via Tor's SOCKS5 proxy
+/// when Tor is enforced/ready, with RFC 1929 per-context stream isolation so
+/// Nostr relays, relay directories, Blossom media, Cashu mints, and Push Gateway
+/// requests do not share Tor circuits.
 public final class TorURLSession: @unchecked Sendable {
+    public enum IsolationContext: String, Hashable, Sendable, CaseIterable {
+        case defaultContext = "default"
+        case nostr = "nostr"
+        case directory = "directory"
+        case blossom = "blossom"
+        case cashu = "cashu"
+        case push = "push"
+    }
+
     public static let shared = TorURLSession()
+
+    public init() {}
 
     private let lock = NSLock()
 
     // Lazily instantiated so an unused clearnet (or Tor) session is never
     // allocated until that mode is actually active.
     private var defaultSession: URLSession?
-    private var torSession: URLSession?
+    private var torSessions: [IsolationContext: URLSession] = [:]
+    private var isolationEpochNonce: String = UUID().uuidString
     private var useTorProxy: Bool = true
 
     public var session: URLSession {
+        session(for: .defaultContext)
+    }
+
+    public func session(for context: IsolationContext) -> URLSession {
         lock.lock()
         defer { lock.unlock() }
         if useTorProxy {
-            if let existing = torSession { return existing }
-            let created = Self.makeTorSession()
-            torSession = created
+            if let existing = torSessions[context] { return existing }
+            let created = Self.makeTorSession(context: context, epochNonce: isolationEpochNonce)
+            torSessions[context] = created
             return created
         } else {
             if let existing = defaultSession { return existing }
@@ -33,18 +48,22 @@ public final class TorURLSession: @unchecked Sendable {
         }
     }
 
-    // Invalidate existing sessions so new clients bind cleanly after a Tor restart
-    // or proxy mode transition without eagerly creating unused sessions.
+    // Invalidate existing sessions and rotate the SOCKS5 isolation epoch nonce so
+    // new clients bind cleanly to fresh Tor circuits after a Tor restart, proxy
+    // mode transition, or panic wipe.
     public func rebuild() {
         lock.lock()
         let oldDefault = defaultSession
-        let oldTor = torSession
+        let oldTorSessions = Array(torSessions.values)
         defaultSession = nil
-        torSession = nil
+        torSessions.removeAll()
+        isolationEpochNonce = UUID().uuidString
         lock.unlock()
 
         oldDefault?.finishTasksAndInvalidate()
-        oldTor?.finishTasksAndInvalidate()
+        for oldTor in oldTorSessions {
+            oldTor.finishTasksAndInvalidate()
+        }
     }
 
     public func setProxyMode(useTor: Bool) {
@@ -58,7 +77,7 @@ public final class TorURLSession: @unchecked Sendable {
         rebuild()
     }
 
-    private static func makeTorSession() -> URLSession {
+    private static func makeTorSession(context: IsolationContext, epochNonce: String) -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.waitsForConnectivity = true
         let host = TorProxyDefaults.host
@@ -67,14 +86,18 @@ public final class TorURLSession: @unchecked Sendable {
         cfg.connectionProxyDictionary = [
             kCFNetworkProxiesSOCKSEnable as String: 1,
             kCFNetworkProxiesSOCKSProxy as String: host,
-            kCFNetworkProxiesSOCKSPort as String: port
+            kCFNetworkProxiesSOCKSPort as String: port,
+            kCFProxyUsernameKey as String: context.rawValue,
+            kCFProxyPasswordKey as String: epochNonce
         ]
         #else
         // iOS: CFNetwork SOCKS proxy keys are unavailable at compile time.
         cfg.connectionProxyDictionary = [
             "SOCKSEnable": 1,
             "SOCKSProxy": host,
-            "SOCKSPort": port
+            "SOCKSPort": port,
+            kCFProxyUsernameKey as String: context.rawValue,
+            kCFProxyPasswordKey as String: epochNonce
         ]
         #endif
         return URLSession(configuration: cfg)

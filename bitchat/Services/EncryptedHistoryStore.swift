@@ -85,7 +85,7 @@ enum DisappearingTimer: String, Codable, CaseIterable, Identifiable, Equatable {
 
 @MainActor
 final class EncryptedHistoryStore: ObservableObject {
-    struct Snapshot: Codable, Equatable {
+    struct Snapshot: Codable, Equatable, @unchecked Sendable {
         static let currentVersion = 1
 
         let version: Int
