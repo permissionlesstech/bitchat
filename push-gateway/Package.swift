@@ -43,11 +43,17 @@ let package = Package(
     targets: [
         .target(
             name: "PushGatewayCore",
-            dependencies: coreDependencies
+            dependencies: coreDependencies,
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency")
+            ]
         ),
         .executableTarget(
             name: "bitchat-push-gateway",
-            dependencies: ["PushGatewayCore"]
+            dependencies: ["PushGatewayCore"],
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency")
+            ]
         ),
         .testTarget(
             name: "PushGatewayTests",

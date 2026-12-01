@@ -26,9 +26,13 @@ struct ChatViewModelServiceBundle {
             meshService: meshService,
             identityManager: identityManager
         )
+        struct WeakTransportBox: @unchecked Sendable {
+            weak var value: Transport?
+        }
+        let meshBox = WeakTransportBox(value: meshService)
         let nostrTransport = NostrTransport(keychain: keychain, idBridge: idBridge)
-        nostrTransport.senderPeerIDProvider = { [weak meshService] in
-            meshService?.myPeerID ?? PeerID(str: "")
+        nostrTransport.senderPeerIDProvider = {
+            meshBox.value?.myPeerID ?? PeerID(str: "")
         }
         let messageRouter = MessageRouter(
             transports: [meshService, nostrTransport],
@@ -235,9 +239,12 @@ private extension ChatViewModelBootstrapper {
     func configureTransport() {
         viewModel.meshService.eventDelegate = viewModel
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + TransportConfig.uiStartupInitialDelaySeconds) { [weak viewModel] in
-            guard let viewModel else { return }
-            _ = viewModel.getMyFingerprint()
+        let initialDelay = TransportConfig.uiStartupInitialDelaySeconds
+        Task { @MainActor [weak viewModel] in
+            if initialDelay > 0 {
+                try? await Task.sleep(for: .seconds(initialDelay))
+            }
+            _ = viewModel?.getMyFingerprint()
         }
 
         viewModel.meshService.setNickname(viewModel.nickname)

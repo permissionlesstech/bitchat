@@ -174,7 +174,10 @@ extension ChatViewModel {
         CrewRadarStore.shared.wipe()
         LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
         DeviceLinkingService.shared.resetForPanic()
-        PushWakeupService.shared.resetForPanic(revocation: pushRevocation)
+        // Wipe all local push state & OS APNs registration synchronously now;
+        // the pre-signed revocation request is dispatched after `panicNetworkLifecycle.restart()`
+        // below so a freshly restarted Tor instance can transmit it fail-closed.
+        PushWakeupService.shared.wipeLocalStateForPanic()
         PublicChatModel.clearPersistedLastViewedMeshTimestamp()
         Color.clearPeerColorCache()
 
@@ -304,7 +307,10 @@ extension ChatViewModel {
         // Clear in-memory debug log ring buffer so pre-panic entries do not survive wipe.
         SecureLogger.clearBuffer()
 
-        guard panicCompleted else { return false }
+        guard panicCompleted else {
+            PushWakeupService.shared.dispatchPanicRevocation(pushRevocation)
+            return false
+        }
 
         if let panicTransport = meshService as? PanicResettingTransport {
             // Startup recovery reopens admission but leaves actual service
@@ -328,6 +334,10 @@ extension ChatViewModel {
             }
             panicNetworkLifecycle.restart()
         }
+
+        // Dispatch best-effort pre-signed push gateway revocation now that any
+        // restarted Tor runtime is starting with a wiped state directory.
+        PushWakeupService.shared.dispatchPanicRevocation(pushRevocation)
 
         // In a duress scenario "did it work?" must not be a guess — the
         // natural response to uncertainty is to trigger the wipe again.

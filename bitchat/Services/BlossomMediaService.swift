@@ -73,7 +73,7 @@ struct BlossomMediaDependencies {
             NetworkActivationService.shared.activationAllowed
         },
         performRequest: { request, maxBytes in
-            let session = await MainActor.run { TorURLSession.shared.session }
+            let session = await MainActor.run { TorURLSession.shared.session(for: .blossom) }
             let isUnauthenticatedGet = (request.httpMethod ?? "GET").uppercased() == "GET"
                 && request.value(forHTTPHeaderField: "Authorization") == nil
             do {

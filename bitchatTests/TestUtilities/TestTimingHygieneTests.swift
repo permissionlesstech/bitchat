@@ -118,7 +118,8 @@ struct TestTimingHygieneTests {
             }
             guard !flagged else { continue }
             for name in bannedConstants
-            where line.text.contains("timeout: TestConstants.\(name)") {
+            where line.text.contains("timeout: TestConstants.\(name)")
+                || line.text.contains("= TestConstants.\(name)") {
                 offenders.append("\(line.file):\(line.number) — TestConstants.\(name): \(line.text.trimmingCharacters(in: .whitespaces))")
                 break
             }
@@ -147,7 +148,7 @@ struct TestTimingHygieneTests {
         let lines = try Self.swiftLines()
 
         let elapsedAssertion = try NSRegularExpression(
-            pattern: #"(?:XCTAssertLessThan|XCTAssertLessThanOrEqual)\s*\(\s*(?:Date\(\)\.timeIntervalSince|[A-Za-z_][A-Za-z0-9_]*\.timeIntervalSince|ContinuousClock)"#
+            pattern: #"(?:(?:XCTAssertLessThan|XCTAssertLessThanOrEqual)\s*\(\s*(?:Date\(\)\.timeIntervalSince|[A-Za-z_][A-Za-z0-9_]*\.timeIntervalSince|ContinuousClock)|#expect\s*\(\s*(?:Date\(\)\.timeIntervalSince|[A-Za-z_][A-Za-z0-9_]*\.timeIntervalSince|elapsed)\s*<=?\s*)"#
         )
 
         var offenders: [String] = []

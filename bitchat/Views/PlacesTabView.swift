@@ -43,7 +43,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     @State private var holdsNotesCounter = false
     @State private var holdsLiveRefresh = false
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
-    @ObservedObject private var nearbyNotes = NearbyNotesCounter.shared
+    @Environment(NearbyNotesCounter.self) private var nearbyNotes
     private let profileStore = NostrProfileStore.shared
 
     var body: some View {

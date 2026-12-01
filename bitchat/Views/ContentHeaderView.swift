@@ -34,7 +34,7 @@ struct ContentHeaderView: View {
     var onPeopleTap: (() -> Void)? = nil
 
     @State private var boardPosts: [BoardPostPacket] = []
-    @ObservedObject private var nearbyNotes = NearbyNotesCounter.shared
+    @Environment(NearbyNotesCounter.self) private var nearbyNotes
 
     @State private var pendingShareGeohash: String?
     @State private var showSharePrecisionWarning = false

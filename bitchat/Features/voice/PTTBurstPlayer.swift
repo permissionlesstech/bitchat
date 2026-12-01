@@ -86,7 +86,7 @@ private final class SystemPTTPlaybackEngine: PTTPlaybackEngine {
             // `AVAudioPlayerNode.stop()` holds the engine lock while it waits
             // synchronously for that queue, so `isRunning` here deadlocks a
             // main-thread stop (category-escalation rebuild, teardown).
-            Self.completionClassifier.async {
+            Self.completionClassifier.async { [weak scheduledEngine] in
                 // The API invokes this callback when the player is stopped as
                 // well. A configuration change can stop the engine before its
                 // notification reaches MainActor, so do not misclassify that

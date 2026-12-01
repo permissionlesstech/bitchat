@@ -165,7 +165,7 @@ public final class SecureLogger {
         return formatter
     }()
 
-    private static let exportTimestampFormatter: ISO8601DateFormatter = {
+    nonisolated(unsafe) private static let exportTimestampFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         formatter.timeZone = TimeZone(secondsFromGMT: 0)

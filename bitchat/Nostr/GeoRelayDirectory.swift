@@ -90,7 +90,7 @@ private extension GeoRelayDirectoryDependencies {
                 return await TorManager.shared.awaitReady()
             },
             makeFetchData: {
-                let session = TorURLSession.shared.session
+                let session = TorURLSession.shared.session(for: .directory)
                 let maximumBytes = validationPolicy.maximumBytes
                 return { request in
                     try await BoundedHTTPDataReader.fetch(

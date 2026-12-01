@@ -207,9 +207,19 @@ class BuildIosAndSwiftTestsHardeningTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read", directives)
         self.assertIn("-sdk iphoneos", directives)
         self.assertIn("-onlyUsePackageVersionsFromResolvedFile", directives)
+        self.assertIn("verify-secp256k1-provenance.sh", directives)
+        self.assertIn("swift test --package-path push-gateway", directives)
         for line in directives.splitlines():
             if "uses:" in line:
                 self.assertRegex(line, SHA_PINNED_USES)
+
+    def test_all_workflows_use_consistent_checkout_sha(self) -> None:
+        shas = set()
+        for path in sorted(WORKFLOWS_DIR.glob("*.yml")):
+            directives = strip_comments(path.read_text(encoding="utf-8"))
+            for match in re.finditer(r"uses:\s+actions/checkout@([0-9a-f]{40})", directives):
+                shas.add(match.group(1))
+        self.assertEqual(len(shas), 1, f"Inconsistent actions/checkout SHAs across workflows: {shas}")
 
 
 if __name__ == "__main__":

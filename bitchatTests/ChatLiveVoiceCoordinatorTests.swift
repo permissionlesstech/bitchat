@@ -639,7 +639,9 @@ struct ChatLiveVoiceCoordinatorTests {
         defer { cleanup() }
 
         let context = MockChatLiveVoiceContext()
-        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store)
+        // Use a generous idle timeout so writing the 105 MiB quota-trigger file on loaded
+        // CI runners never fires the default 3s burst idle timeout and promotes `liveURL`.
+        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, idleTimeoutSeconds: 60)
         coordinator.liveVoiceEnabled = { true }
         let burstID = makeBurstID(0x77)
         send(try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)

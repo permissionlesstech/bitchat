@@ -51,6 +51,35 @@ struct PushGatewayTests {
         return "Nostr " + eventData.base64EncodedString()
     }
 
+    private func makeSignedGiftWrapFrame(
+        subID: String,
+        recipientPubkeys: [String],
+        createdAt: Int,
+        content: String = "v2:opaque-ciphertext"
+    ) throws -> (frame: String, eventID: String) {
+        let ephemeral = try BitSecp256k1.SchnorrPrivateKey()
+        let pubkeyHex = ephemeral.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+        let tags: [[String]] = recipientPubkeys.map { ["p", $0] }
+        let serialized: [Any] = [0, pubkeyHex, createdAt, 1059, tags, content]
+        let jsonBytes = try JSONSerialization.data(withJSONObject: serialized, options: [.withoutEscapingSlashes])
+        let digest = Data(SHA256.hash(data: jsonBytes))
+        let id = digest.map { String(format: "%02x", $0) }.joined()
+        let sig = try ephemeral.sign(message: Array(digest), auxiliaryRand: [UInt8](repeating: 9, count: 32))
+        let sigHex = sig.map { String(format: "%02x", $0) }.joined()
+        let event: [String: Any] = [
+            "id": id,
+            "pubkey": pubkeyHex,
+            "created_at": createdAt,
+            "kind": 1059,
+            "tags": tags,
+            "content": content,
+            "sig": sigHex
+        ]
+        let frameData = try JSONSerialization.data(withJSONObject: ["EVENT", subID, event], options: [.withoutEscapingSlashes])
+        let frame = try #require(String(bytes: frameData, encoding: .utf8))
+        return (frame, id)
+    }
+
     @Test func apnsKeyIDInferenceAndES256JWTSigning() throws {
         #expect(APNSConfiguration.inferKeyID(fromPath: "/Users/jack/Downloads/AuthKey_ABC1234567.p8") == "ABC1234567")
         #expect(APNSConfiguration.inferKeyID(fromPath: "/tmp/random.p8") == nil)
@@ -257,7 +286,7 @@ struct PushGatewayTests {
         // Simulated kind-1059 relay arrival triggers APNs wakeup once (deduped across relays)
         let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns)
         let nowEpoch = Int(Date().timeIntervalSince1970)
-        let frame = "[\"EVENT\",\"sub\",{\"id\":\"evt-123\",\"kind\":1059,\"created_at\":\(nowEpoch),\"tags\":[[\"p\",\"\(pubkeyHex)\"]]}]"
+        let (frame, _) = try makeSignedGiftWrapFrame(subID: "sub", recipientPubkeys: [pubkeyHex], createdAt: nowEpoch)
         watcher.handleRelayMessage(frame)
         watcher.handleRelayMessage(frame) // duplicate from 2nd relay
         try await Task.sleep(for: .milliseconds(80))
@@ -462,30 +491,22 @@ struct PushGatewayTests {
         let staleTS = Int(baseDate.timeIntervalSince1970) - (60 * 3600) // 60h ago (> 54h cap)
 
         // 1. Pre-EOSE historical replay must be dropped and must NOT trigger APNs.
-        watcher.handleRelayMessage(
-            #"["EVENT","\#(sub1)",{"id":"old-pre-eose","kind":1059,"created_at":\#(freshTS),"tags":[["p","\#(pubkeyA)"]]}]"#,
-            fromRelay: relayKey
-        )
+        let (preEOSEFrame, _) = try makeSignedGiftWrapFrame(subID: sub1, recipientPubkeys: [pubkeyA], createdAt: freshTS, content: "old-pre-eose")
+        watcher.handleRelayMessage(preEOSEFrame, fromRelay: relayKey)
         try await Task.sleep(for: .milliseconds(60))
         #expect(deliveredEventIDs.snapshot.isEmpty)
 
         // 2. After EOSE, fresh live events (including 47h NIP-59 randomized timestamps) deliver,
         //    while stale (>54h) events are still rejected.
         watcher.handleRelayMessage(#"["EOSE","\#(sub1)"]"#, fromRelay: relayKey)
-        watcher.handleRelayMessage(
-            #"["EVENT","\#(sub1)",{"id":"live-fresh","kind":1059,"created_at":\#(freshTS),"tags":[["p","\#(pubkeyA)"]]}]"#,
-            fromRelay: relayKey
-        )
-        watcher.handleRelayMessage(
-            #"["EVENT","\#(sub1)",{"id":"live-nip59-47h","kind":1059,"created_at":\#(nip59MaxJitterTS),"tags":[["p","\#(pubkeyA)"]]}]"#,
-            fromRelay: relayKey
-        )
-        watcher.handleRelayMessage(
-            #"["EVENT","\#(sub1)",{"id":"post-eose-stale","kind":1059,"created_at":\#(staleTS),"tags":[["p","\#(pubkeyA)"]]}]"#,
-            fromRelay: relayKey
-        )
+        let (liveFreshFrame, liveFreshID) = try makeSignedGiftWrapFrame(subID: sub1, recipientPubkeys: [pubkeyA], createdAt: freshTS, content: "live-fresh")
+        let (live47hFrame, live47hID) = try makeSignedGiftWrapFrame(subID: sub1, recipientPubkeys: [pubkeyA], createdAt: nip59MaxJitterTS, content: "live-nip59-47h")
+        let (staleFrame, _) = try makeSignedGiftWrapFrame(subID: sub1, recipientPubkeys: [pubkeyA], createdAt: staleTS, content: "post-eose-stale")
+        watcher.handleRelayMessage(liveFreshFrame, fromRelay: relayKey)
+        watcher.handleRelayMessage(live47hFrame, fromRelay: relayKey)
+        watcher.handleRelayMessage(staleFrame, fromRelay: relayKey)
         try await Task.sleep(for: .milliseconds(80))
-        #expect(Set(deliveredEventIDs.snapshot) == Set(["live-fresh", "live-nip59-47h"]))
+        #expect(Set(deliveredEventIDs.snapshot) == Set([liveFreshID, live47hID]))
 
         // 3. Make-before-break refresh when a new user registers:
         //    - sub2 opens as pending (its pre-EOSE backlog is dropped),
@@ -507,28 +528,22 @@ struct PushGatewayTests {
         let sub2 = "bitchat-push-1059-2"
         #expect(sentToRelay.snapshot.last?.contains(sub2) == true)
 
-        watcher.handleRelayMessage(
-            #"["EVENT","\#(sub2)",{"id":"sub2-backlog","kind":1059,"created_at":\#(freshTS),"tags":[["p","\#(pubkeyB)"]]}]"#,
-            fromRelay: relayKey
-        )
-        watcher.handleRelayMessage(
-            #"["EVENT","\#(sub1)",{"id":"sub1-still-live","kind":1059,"created_at":\#(freshTS),"tags":[["p","\#(pubkeyA)"]]}]"#,
-            fromRelay: relayKey
-        )
+        let (sub2BacklogFrame, sub2BacklogID) = try makeSignedGiftWrapFrame(subID: sub2, recipientPubkeys: [pubkeyB], createdAt: freshTS, content: "sub2-backlog")
+        let (sub1StillLiveFrame, sub1StillLiveID) = try makeSignedGiftWrapFrame(subID: sub1, recipientPubkeys: [pubkeyA], createdAt: freshTS, content: "sub1-still-live")
+        watcher.handleRelayMessage(sub2BacklogFrame, fromRelay: relayKey)
+        watcher.handleRelayMessage(sub1StillLiveFrame, fromRelay: relayKey)
         try await Task.sleep(for: .milliseconds(60))
-        #expect(deliveredEventIDs.snapshot.contains("sub1-still-live"))
-        #expect(!deliveredEventIDs.snapshot.contains("sub2-backlog"))
+        #expect(deliveredEventIDs.snapshot.contains(sub1StillLiveID))
+        #expect(!deliveredEventIDs.snapshot.contains(sub2BacklogID))
 
         // EOSE on sub2 promotes sub2 and closes sub1.
         watcher.handleRelayMessage(#"["EOSE","\#(sub2)"]"#, fromRelay: relayKey)
         #expect(sentToRelay.snapshot.last == #"["CLOSE","\#(sub1)"]"#)
 
-        watcher.handleRelayMessage(
-            #"["EVENT","\#(sub2)",{"id":"sub2-live","kind":1059,"created_at":\#(freshTS),"tags":[["p","\#(pubkeyB)"]]}]"#,
-            fromRelay: relayKey
-        )
+        let (sub2LiveFrame, sub2LiveID) = try makeSignedGiftWrapFrame(subID: sub2, recipientPubkeys: [pubkeyB], createdAt: freshTS, content: "sub2-live")
+        watcher.handleRelayMessage(sub2LiveFrame, fromRelay: relayKey)
         try await Task.sleep(for: .milliseconds(60))
-        #expect(deliveredEventIDs.snapshot.contains("sub2-live"))
+        #expect(deliveredEventIDs.snapshot.contains(sub2LiveID))
     }
 
     @Test func seenEventIDsPersistAcrossRestartAndReplicateAcrossClusterSnapshots() throws {
@@ -987,10 +1002,9 @@ struct PushGatewayTests {
 
         // Deliver a kind-1059 event to ALL 3 regions simultaneously -> ONLY the Rendezvous owner pushes!
         let beforeCount = deliveredPushes.snapshot.count
-        let event1 = String(repeating: "1", count: 64)
         let nowEpoch = Int(Date().timeIntervalSince1970)
         let targetPubkey = fraOwned.first ?? pubkeys[0]
-        let frame1 = #"["EVENT","sub",{"id":"\#(event1)","kind":1059,"created_at":\#(nowEpoch),"tags":[["p","\#(targetPubkey)"]]}]"#
+        let (frame1, event1) = try makeSignedGiftWrapFrame(subID: "sub", recipientPubkeys: [targetPubkey], createdAt: nowEpoch, content: "event1")
         sjc.watcher.handleRelayMessage(frame1)
         fra.watcher.handleRelayMessage(frame1)
         sin.watcher.handleRelayMessage(frame1)
@@ -1013,8 +1027,7 @@ struct PushGatewayTests {
         await sin.cluster.refreshDiscoveryAndSync(syncAllPeers: false)
 
         let beforeFailover = deliveredPushes.snapshot.count
-        let event2 = String(repeating: "2", count: 64)
-        let frame2 = #"["EVENT","sub",{"id":"\#(event2)","kind":1059,"created_at":\#(nowEpoch),"tags":[["p","\#(targetPubkey)"]]}]"#
+        let (frame2, event2) = try makeSignedGiftWrapFrame(subID: "sub", recipientPubkeys: [targetPubkey], createdAt: nowEpoch, content: "event2")
         sjc.watcher.handleRelayMessage(frame2)
         sin.watcher.handleRelayMessage(frame2)
         try await Task.sleep(for: .milliseconds(80))
@@ -1142,6 +1155,198 @@ struct PushGatewayTests {
         isHealthy.value = true
         await coordinator.refreshDiscoveryAndSync(syncAllPeers: false)
         #expect(coordinator.peerCount == 2)
+    }
+
+    @Test func relayWatcherRejectsForgedUnsignedAndMultiRecipientGiftWraps() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let delivered = LockedList<String>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                delivered.append(req.url?.absoluteString ?? "")
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let store = RegistrationStore()
+        let pubkeyA = String(repeating: "a", count: 64)
+        let pubkeyB = String(repeating: "b", count: 64)
+        store.register(pubkeyHex: pubkeyA, device: DeviceRegistration(token: "deadbeef01020304", platform: "ios", bundleID: "chat.bitchat", sandbox: false, silentOnly: false))
+        store.register(pubkeyHex: pubkeyB, device: DeviceRegistration(token: "deadbeef05060708", platform: "ios", bundleID: "chat.bitchat", sandbox: false, silentOnly: false))
+        let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns)
+        let nowEpoch = Int(Date().timeIntervalSince1970)
+
+        // 1. Forged unsigned event with bogus ID/sig must be rejected and NOT recorded in seenEventIDs
+        let forgedID = String(repeating: "9", count: 64)
+        let forgedFrame = #"["EVENT","sub",{"id":"\#(forgedID)","pubkey":"\#(String(repeating: "1", count: 64))","created_at":\#(nowEpoch),"kind":1059,"tags":[["p","\#(pubkeyA)"]],"content":"forged","sig":"\#(String(repeating: "2", count: 128))"}]"#
+        watcher.handleRelayMessage(forgedFrame)
+        #expect(!store.hasSeenEvent(forgedID))
+
+        // 2. Validly signed multi-recipient (`#p` fan-out) kind-1059 must be rejected
+        let (multiFrame, multiID) = try makeSignedGiftWrapFrame(subID: "sub", recipientPubkeys: [pubkeyA, pubkeyB], createdAt: nowEpoch)
+        watcher.handleRelayMessage(multiFrame)
+        #expect(!store.hasSeenEvent(multiID))
+
+        // 3. Valid single-recipient signed gift wrap delivers cleanly
+        let (validFrame, validID) = try makeSignedGiftWrapFrame(subID: "sub", recipientPubkeys: [pubkeyA], createdAt: nowEpoch)
+        watcher.handleRelayMessage(validFrame)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(store.hasSeenEvent(validID))
+        #expect(delivered.snapshot.count == 1)
+    }
+
+    @Test func routerValidatesTokensBundleIDsCapacityReplayAndRateLimits() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let baseNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let store = RegistrationStore(maxPubkeys: 1, maxTombstones: 2, now: { baseNow })
+        let router = PushGatewayRouter(
+            store: store,
+            apns: apns,
+            allowedOrigins: ["https://push.bitchat.free"],
+            maxRequestsPerMinutePerPubkey: 10,
+            maxTestPushesPerMinutePerPubkey: 1
+        )
+        let user1 = try BitSecp256k1.SchnorrPrivateKey()
+        let pub1 = user1.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+
+        // Invalid non-hex token -> 400
+        let badTokenBody = try JSONSerialization.data(withJSONObject: ["token": "not-hex!", "pubkey": pub1, "bundle_id": "chat.bitchat"])
+        let badTokenAuth = try makeSignedNIP98Header(key: user1, url: "https://push.bitchat.free/v1/register", method: "POST", body: badTokenBody, createdAt: Int(baseNow.timeIntervalSince1970))
+        let badTokenResp = await router.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": badTokenAuth], body: badTokenBody), now: baseNow)
+        #expect(badTokenResp.statusCode == 400)
+
+        // Disallowed bundle_id -> 400
+        let badBundleBody = try JSONSerialization.data(withJSONObject: ["token": "deadbeef01020304", "pubkey": pub1, "bundle_id": "com.attacker.evil\r\nX-Inject: 1"])
+        let badBundleAuth = try makeSignedNIP98Header(key: user1, url: "https://push.bitchat.free/v1/register", method: "POST", body: badBundleBody, createdAt: Int(baseNow.timeIntervalSince1970) + 1)
+        let badBundleResp = await router.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": badBundleAuth], body: badBundleBody), now: baseNow)
+        #expect(badBundleResp.statusCode == 400)
+
+        // Valid registration -> 200
+        let goodBody = try JSONSerialization.data(withJSONObject: ["token": "deadbeef01020304", "pubkey": pub1, "bundle_id": "chat.bitchat"])
+        let goodAuth = try makeSignedNIP98Header(key: user1, url: "https://push.bitchat.free/v1/register", method: "POST", body: goodBody, createdAt: Int(baseNow.timeIntervalSince1970) + 2)
+        let goodResp = await router.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": goodAuth], body: goodBody), now: baseNow)
+        #expect(goodResp.statusCode == 200)
+
+        // Exact NIP-98 replay -> 401
+        let replayResp = await router.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": goodAuth], body: goodBody), now: baseNow)
+        #expect(replayResp.statusCode == 401)
+
+        // Second user exceeds maxPubkeys (1) -> 503 (enforced atomically inside RegistrationStore)
+        let user2 = try BitSecp256k1.SchnorrPrivateKey()
+        let pub2 = user2.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+        let user2Body = try JSONSerialization.data(withJSONObject: ["token": "deadbeef090a0b0c", "pubkey": pub2, "bundle_id": "chat.bitchat"])
+        let user2Auth = try makeSignedNIP98Header(key: user2, url: "https://push.bitchat.free/v1/register", method: "POST", body: user2Body, createdAt: Int(baseNow.timeIntervalSince1970) + 3)
+        let capResp = await router.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": user2Auth], body: user2Body), now: baseNow)
+        #expect(capResp.statusCode == 503)
+        let atomicDirect = store.registerAtomically(
+            pubkeyHex: pub2,
+            device: DeviceRegistration(token: "deadbeef090a0b0c", platform: "ios", bundleID: "chat.bitchat", sandbox: false, silentOnly: false, updatedAt: baseNow),
+            now: baseNow
+        )
+        #expect(atomicDirect == .capacityExceeded)
+        #expect(store.devices(forPubkeyHex: pub2, now: baseNow).isEmpty)
+
+        // /v1/test-push rate limit (1/min) -> first 200, second 429
+        let tp1 = try makeSignedNIP98Header(key: user1, url: "https://push.bitchat.free/v1/test-push", method: "POST", createdAt: Int(baseNow.timeIntervalSince1970) + 4)
+        let tp2 = try makeSignedNIP98Header(key: user1, url: "https://push.bitchat.free/v1/test-push", method: "POST", createdAt: Int(baseNow.timeIntervalSince1970) + 5)
+        #expect((await router.handle(HTTPRequest(method: "POST", path: "/v1/test-push", headers: ["authorization": tp1], body: Data()), now: baseNow)).statusCode == 200)
+        #expect((await router.handle(HTTPRequest(method: "POST", path: "/v1/test-push", headers: ["authorization": tp2], body: Data()), now: baseNow)).statusCode == 429)
+
+        // Tombstone cap trims oldest entries
+        _ = store.unregister(pubkeyHex: pub1, token: "deadbeef01020304", now: baseNow)
+        _ = store.unregister(pubkeyHex: pub1, token: "deadbeef01020305", now: baseNow.addingTimeInterval(1))
+        _ = store.unregister(pubkeyHex: pub1, token: "deadbeef01020306", now: baseNow.addingTimeInterval(2))
+        #expect(store.snapshot(now: baseNow.addingTimeInterval(3)).tombstones.count == 2)
+    }
+
+    @Test func posixServerRestrictsInternalSyncBodyLimitToAuthorized6PNRequests() throws {
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+        let secret = "cluster-secret-xyz"
+        let router = PushGatewayRouter(store: RegistrationStore(), apns: apns, clusterAuthToken: secret)
+
+        // Forged X-Cluster-Auth -> capped at 64 KiB
+        let forged = "POST /internal/sync HTTP/1.1\r\nHost: x\r\n\(ClusterAuth.headerName): wrong"
+        #expect(POSIXHTTPServer.bodyLimit(forHeaderText: forged, router: router) == 64 * 1024)
+
+        // Valid X-Cluster-Auth WITH Fly-Client-IP -> capped at 64 KiB
+        let proxied = "POST /internal/sync HTTP/1.1\r\nHost: x\r\nFly-Client-IP: 1.2.3.4\r\n\(ClusterAuth.headerName): \(secret)"
+        #expect(POSIXHTTPServer.bodyLimit(forHeaderText: proxied, router: router) == 64 * 1024)
+
+        // Valid 6PN X-Cluster-Auth without Fly-Client-IP -> allowed 4 MiB
+        let valid = "POST /internal/sync HTTP/1.1\r\nHost: x\r\n\(ClusterAuth.headerName): \(secret)"
+        #expect(POSIXHTTPServer.bodyLimit(forHeaderText: valid, router: router) == 4 * 1024 * 1024)
+    }
+
+    @Test func relayWatcherRejectsOutOfRangeAndNonIntegerCreatedAtWithoutCrashing() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let delivered = LockedList<String>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                delivered.append(req.url?.absoluteString ?? "")
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let store = RegistrationStore()
+        let recipient = String(repeating: "c", count: 64)
+        store.register(
+            pubkeyHex: recipient,
+            device: DeviceRegistration(token: "deadbeef01020304", platform: "ios", bundleID: "chat.bitchat", sandbox: true, silentOnly: false)
+        )
+        let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns)
+
+        let maliciousCreatedAtLiterals = [
+            "9223372036854775808",   // 2^63 — Double(Int.max) rounds up to this; must never trap
+            "-9223372036854775809",  // below Int.min
+            "1750000000.5",          // non-integer fractional timestamp
+            "true"                   // JSON boolean bridging to NSNumber
+        ]
+        var eventIDs: [String] = []
+        for (idx, literal) in maliciousCreatedAtLiterals.enumerated() {
+            let id = String(repeating: String(format: "%x", idx + 1), count: 64)
+            eventIDs.append(id)
+            let frame = """
+            ["EVENT","sub",{"id":"\(id)","pubkey":"\(String(repeating: "a", count: 64))","created_at":\(literal),"kind":1059,"tags":[["p","\(recipient)"]],"content":"cipher","sig":"\(String(repeating: "b", count: 128))"}]
+            """
+            watcher.handleRelayMessage(frame)
+        }
+
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(delivered.snapshot.isEmpty)
+        for id in eventIDs {
+            #expect(!store.hasSeenEvent(id))
+        }
     }
 }
 

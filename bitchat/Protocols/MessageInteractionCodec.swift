@@ -126,6 +126,8 @@ enum MessageInteractionCodec {
             formattedBody = PreviewStrings.photo
         } else if body.hasPrefix(MimeType.Category.file.messagePrefix) {
             formattedBody = PreviewStrings.file
+        } else if NotificationServiceProcessor.containsCashuBearerToken(body) {
+            formattedBody = "Cashu ecash"
         } else {
             let needsCollapse = body.utf8.contains { $0 == 0x0A || $0 == 0x0D }
             if needsCollapse {
