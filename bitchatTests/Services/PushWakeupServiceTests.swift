@@ -1078,6 +1078,96 @@ struct PushWakeupServiceTests {
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.blockedPubkeysKey) == nil)
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.mutedPubkeysKey) == nil)
     }
+
+    @Test @MainActor func syncExtensionBridgeIfAvailableUsesInjectedFavoritesBlocklistAndMutes() async throws {
+        let localIdentity = try NostrIdentity.generate()
+        let aliceIdentity = try NostrIdentity.generate()
+        let bobIdentity = try NostrIdentity.generate()
+        let charlieIdentity = try NostrIdentity.generate()
+
+        let suiteName = "push-ext-sync-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PushWakeupSettings.setEnabled(true, in: defaults)
+        let aliceNoiseKey = Data(repeating: 0xA1, count: 32)
+        let bobNoiseKey = Data(repeating: 0xB2, count: 32)
+        let alicePeerID = PeerID(hexData: aliceNoiseKey)
+        let bobFingerprint = bobNoiseKey.sha256Fingerprint()
+        let charliePeerID = PeerID(str: "0011223344556677")
+
+        _ = InboxMutedChats.toggle(alicePeerID.id, in: defaults)
+        _ = InboxMutedChats.toggle(charliePeerID.id, in: defaults)
+
+        let favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
+            aliceNoiseKey: .init(
+                peerNoisePublicKey: aliceNoiseKey,
+                peerNostrPublicKey: aliceIdentity.npub,
+                peerNickname: "alice",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: Date(),
+                lastUpdated: Date()
+            ),
+            bobNoiseKey: .init(
+                peerNoisePublicKey: bobNoiseKey,
+                peerNostrPublicKey: bobIdentity.publicKeyHex.uppercased(),
+                peerNickname: "bob",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(),
+                lastUpdated: Date()
+            )
+        ]
+
+        let stealthFlag = MutableFlag(false)
+        let syncedPayloads = MutableBox<[PushWakeupService.ExtensionBridgeSyncPayload]>([])
+        let service = PushWakeupService(
+            keychain: PreviewKeychainManager(),
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { stealthFlag.value },
+                performRequest: { req in
+                    (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                currentNostrIdentity: { localIdentity },
+                requestSystemPushRegistration: {},
+                favorites: { favorites },
+                blockedNostrPubkeys: { [String(repeating: "c", count: 64)] },
+                syncExtensionBridge: { payload in
+                    var current = syncedPayloads.value
+                    current.append(payload)
+                    syncedPayloads.value = current
+                },
+                now: { Date() }
+            )
+        )
+
+        service.configureExtensionSyncProviders(
+            blockedNostrPubkeys: { [String(repeating: "d", count: 64).uppercased()] },
+            isFingerprintBlocked: { $0 == bobFingerprint },
+            nostrKeyMapping: { [charliePeerID: charlieIdentity.publicKeyHex] }
+        )
+
+        let payload = try #require(syncedPayloads.value.last)
+        #expect(payload.nostrPrivateKey == localIdentity.privateKey)
+        #expect(payload.peerNames[aliceIdentity.publicKeyHex.lowercased()] == "alice")
+        #expect(payload.peerNames[bobIdentity.publicKeyHex.lowercased()] == "bob")
+        #expect(payload.peerIDs[aliceIdentity.publicKeyHex.lowercased()] == alicePeerID.id)
+        #expect(Set(payload.blockedPubkeys).contains(bobIdentity.publicKeyHex.lowercased()))
+        #expect(Set(payload.blockedPubkeys).contains(String(repeating: "d", count: 64)))
+        #expect(Set(payload.mutedPubkeys).contains(aliceIdentity.publicKeyHex.lowercased()))
+        #expect(Set(payload.mutedPubkeys).contains(charlieIdentity.publicKeyHex.lowercased()))
+
+        // Stealth mode suppresses extension sync completely.
+        let countBeforeStealth = syncedPayloads.value.count
+        stealthFlag.value = true
+        service.syncExtensionBridgeIfAvailable()
+        #expect(syncedPayloads.value.count == countBeforeStealth)
+    }
 }
 
 private actor AsyncGate {

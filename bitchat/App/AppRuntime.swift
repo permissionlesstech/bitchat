@@ -169,7 +169,9 @@ final class AppRuntime {
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
         idBridge: NostrIdentityBridge = .shared,
         sharedContentStore: SharedContentStore? = nil,
-        dependencies: AppRuntimeDependencies? = nil
+        dependencies: AppRuntimeDependencies? = nil,
+        transport: Transport? = nil,
+        userDefaults: UserDefaults = .standard
     ) {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
@@ -184,15 +186,32 @@ final class AppRuntime {
         let locationManager = dependencies.locationManager()
         let identityManager = SecureIdentityStateManager(keychain)
         self.conversations = conversations
-        self.chatViewModel = ChatViewModel(
-            keychain: keychain,
-            idBridge: idBridge,
-            identityManager: identityManager,
-            conversations: conversations,
-            peerIdentityStore: peerIdentityStore,
-            locationPresenceStore: locationPresenceStore,
-            locationManager: locationManager
-        )
+        if let transport {
+            self.chatViewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                transport: transport,
+                conversations: conversations,
+                peerIdentityStore: peerIdentityStore,
+                locationPresenceStore: locationPresenceStore,
+                locationManager: locationManager,
+                userDefaults: userDefaults,
+                readReceiptsDefaults: userDefaults,
+                panicRecoveryOperations: .ephemeral(),
+                panicNetworkLifecycle: .noop
+            )
+        } else {
+            self.chatViewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                conversations: conversations,
+                peerIdentityStore: peerIdentityStore,
+                locationPresenceStore: locationPresenceStore,
+                locationManager: locationManager
+            )
+        }
         let chatVMForPush = self.chatViewModel
         dependencies.configurePushExtensionSyncProviders(
             { identityManager.getBlockedNostrPubkeys() },
