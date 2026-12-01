@@ -8,7 +8,7 @@ The goal of these changes is to make the request sync functionality "less blind"
 
 The new implementation introduces a **RequestSyncManager** to track outgoing sync requests and attributes incoming responses (RSR - Request-Sync Response) to specific peers. This allows us to:
 1.  **Enforce Timestamp Validation**: Normal packets now require timestamps to be within 2 minutes of the local clock.
-2.  **Exempt Solicited Sync Responses**: Packets marked as RSR are exempt from timestamp validation *only if* they correspond to a valid, pending sync request sent to that specific peer.
+2.  **Exempt Solicited Sync Responses**: Packets marked as RSR are exempt from timestamp validation *only if* they correspond to a valid, pending sync request: one sent to that specific peer, or a broadcast request (see Unicast Sync below).
 3.  **Prevent Unsolicited Sync Floods**: Unsolicited RSR packets are rejected.
 
 ## Protocol Changes
@@ -31,11 +31,11 @@ The `REQUEST_SYNC` packet payload (TLV encoded) has been updated to include:
 ### RequestSyncManager
 A new component (`Sync/RequestSyncManager.swift`) responsible for:
 *   **Tracking**: Stores `peerID -> timestamp` mappings for pending sync requests.
-*   **Validation**: `isValidResponse(from: PeerID, isRSR: Bool)` checks if an incoming RSR packet matches a pending request within the 30-second window.
+*   **Validation**: `isValidResponse(from: PeerID, isRSR: Bool)` checks if an incoming RSR packet matches a pending request to that peer, or a broadcast request, within the 30-second window.
 *   **Cleanup**: Periodically removes expired requests.
 
 ### GossipSyncManager Updates
-*   **Unicast Sync**: Instead of blind broadcasting, the periodic sync task now iterates over connected peers and sends unicast `REQUEST_SYNC` packets (addressing long-form peer IDs with `PeerID.routingData`).
+*   **Unicast Sync**: Instead of blind broadcasting, the periodic sync task now iterates over connected peers and sends unicast `REQUEST_SYNC` packets (addressing long-form peer IDs with `PeerID.routingData`). When links exist but no connected peer is known yet (discovery), the round sends one broadcast `REQUEST_SYNC` instead. `registerBroadcastRequest()` then accepts RSR packets from any peer for 30 seconds, because the responders are not known yet.
 *   **Registration**: Before sending, requests are registered with `RequestSyncManager`.
 *   **Response Marking**: When responding to a `REQUEST_SYNC`, generated packets (Announce/Message) are explicitly marked with `isRSR = true` (and `ttl = 0`).
 *   **Link-Local Ingress & Fragmentation**: Directed `REQUEST_SYNC` packets (and fragments carrying `originalType == requestSync`) addressed to another peer are rejected at ingress before duplicate filtering; broadcast requests remain accepted. Oversized `REQUEST_SYNC` packets (for example, 400-byte GCS filters on smaller-MTU links or targeted `fragmentIdFilter` requests up to 1,019 bytes) may fragment link-locally with `ttl == 0` and direct-link sender binding, and are never relayed or archived in gossip.
