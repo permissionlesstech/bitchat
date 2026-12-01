@@ -11,7 +11,6 @@ import BitFoundation
 struct MediaMessageView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
-    @ThemedPalette private var palette
     @Environment(ConversationUIModel.self) private var conversationUIModel
     let message: BitchatMessage
     let media: BitchatMessage.Media
