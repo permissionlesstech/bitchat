@@ -25,6 +25,8 @@ DIRECTIVE = re.compile(r"^\s*#(if|elseif|else|endif)\b(.*)$")
 TEST_ATTRIBUTE = re.compile(r"^\s*@Test\b")
 FUNCTION = re.compile(r"\bfunc\s+(\w+)\s*\(")
 IOS_ONLY_TERMS = {"os(iOS)", "canImport(UIKit)"}
+# Terms that are false in the SwiftPM job on macOS.
+NOT_MACOS_TERMS = IOS_ONLY_TERMS | {"os(tvOS)", "os(visionOS)", "os(watchOS)"}
 
 
 def listed_suites(workflow: str) -> list[str]:
@@ -35,9 +37,14 @@ def listed_suites(workflow: str) -> list[str]:
 
 
 def is_ios_only(condition: str) -> bool:
-    if "||" in condition:
-        return False
-    return any(term.strip() in IOS_ONLY_TERMS for term in condition.split("&&"))
+    options = [
+        {term.strip() for term in option.split("&&")}
+        for option in condition.split("||")
+    ]
+    # Every `||` option must be false on macOS, and one of them must name iOS.
+    return all(terms & NOT_MACOS_TERMS for terms in options) and any(
+        terms & IOS_ONLY_TERMS for terms in options
+    )
 
 
 def ios_only_tests(source: str) -> list[tuple[int, str, str]]:
@@ -151,6 +158,20 @@ class IosPullRequestSuiteListTests(unittest.TestCase):
             [(11, "MixedTests", "iosOnly"), (29, "UIKitTests", "testUIKit")],
             ios_only_tests(source),
         )
+
+    def test_condition_is_ios_only_unless_macos_can_compile_it(self) -> None:
+        expected = {
+            "os(iOS)": True,
+            "canImport(UIKit)": True,
+            "os(iOS) && DEBUG": True,
+            "os(iOS) || os(tvOS)": True,
+            "canImport(UIKit) && DEBUG || os(visionOS)": True,
+            "os(iOS) || os(macOS)": False,
+            "os(iOS) || DEBUG": False,
+            "os(tvOS) || os(watchOS)": False,
+            "os(macOS)": False,
+        }
+        self.assertEqual(expected, {text: is_ios_only(text) for text in expected})
 
 
 if __name__ == "__main__":
