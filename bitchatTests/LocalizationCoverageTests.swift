@@ -210,7 +210,6 @@ struct LocalizationCoverageTests {
     /// catalog as `.lproj` tables, so bare keys resolve there.
     @Test func noSwiftUILiteralKeysBypassTheCompressedCatalog() throws {
         let offenders = try Self.swiftUILiteralKeyReferences(in: "bitchat")
-            .filter { !Self.swiftUILiteralKeyAllowlist.contains(Self.allowlistEntry(for: $0)) }
             .map { "\($0.location) \"\($0.key)\"" }
 
         #expect(
@@ -224,11 +223,180 @@ struct LocalizationCoverageTests {
         )
     }
 
-    /// Known literal keys exempt from the compressed-catalog check, as `path key`.
-    private static let swiftUILiteralKeyAllowlist: Set<String> = []
+    /// `CompressedLocalizations` shadows only two `StaticString` overloads on
+    /// `String`: `init(localized:comment:)` and `init(localized:defaultValue:comment:)`.
+    /// Any `String(localized:)` call using string interpolation in its key or
+    /// `defaultValue:`, or passing `table:`, `bundle:`, `locale:`, or `options:`,
+    /// silently dispatches to Foundation's overload against `Bundle.main`'s
+    /// removed `.lproj` table and ships untranslated English. `NSLocalizedString`
+    /// and `LocalizedStringResource` bypass `CompressedLocalizations` the same way.
+    @Test func noStringLocalizedCallsBypassTheCompressedCatalog() throws {
+        let rootURL = Self.repoRoot.appendingPathComponent("bitchat")
+        let enumerator = try #require(FileManager.default.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: nil
+        ))
 
-    private static func allowlistEntry(for reference: KeyReference) -> String {
-        "\(reference.location.prefix(while: { $0 != ":" })) \(reference.key)"
+        var offenders: [String] = []
+        for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            let relativePath = fileURL.path.replacingOccurrences(
+                of: Self.repoRoot.path + "/", with: ""
+            )
+            offenders.append(
+                contentsOf: try Self.compressedCatalogStringLocalizedBypasses(
+                    in: source,
+                    relativePath: relativePath
+                )
+            )
+        }
+
+        #expect(
+            offenders.isEmpty,
+            """
+            Localization calls under bitchat/ that bypass CompressedLocalizations' \
+            StaticString overloads and ship untranslated English — use literal \
+            String(localized:defaultValue:comment:) paired with String(format:..., locale: .current, ...):
+            \(offenders.sorted().joined(separator: "\n"))
+            """
+        )
+    }
+
+    @Test func compressedCatalogBypassScannerHandlesEdgeCases() throws {
+        let snippet = """
+        let a = String(localized: "k", defaultValue: "Registered on \\(host)")
+        let b = String(localized: "hello \\(name)")
+        let c = String(localized: "k", table: "Other")
+        let d = String(localized: "k", bundle: .main)
+        let e = String(localized: "k", locale: .current)
+        let f = String(localized: "k", options: .init())
+        let g = NSLocalizedString("k", comment: "")
+        let h = LocalizedStringResource("k")
+        let ok1 = String(localized: "k", defaultValue: "Button (iOS) :)", comment: "mentions table: safely")
+        let ok2 = String(localized: flag ? "a" : "b", comment: "c")
+        // String(localized: "k", defaultValue: "x \\(y)")
+        #Preview {
+            Text(String(localized: "k", defaultValue: "x \\(y)"))
+        }
+        """
+
+        let hits = try Self.compressedCatalogStringLocalizedBypasses(
+            in: snippet,
+            relativePath: "Sample.swift"
+        ).sorted()
+
+        #expect(hits == [
+            "Sample.swift:1 String(localized:) uses string interpolation",
+            "Sample.swift:2 String(localized:) uses string interpolation",
+            "Sample.swift:3 String(localized:) passes table:",
+            "Sample.swift:4 String(localized:) passes bundle:",
+            "Sample.swift:5 String(localized:) passes locale:",
+            "Sample.swift:6 String(localized:) passes options:",
+            "Sample.swift:7 NSLocalizedString",
+            "Sample.swift:8 LocalizedStringResource"
+        ])
+    }
+
+    private static func compressedCatalogStringLocalizedBypasses(
+        in rawSource: String,
+        relativePath: String
+    ) throws -> [String] {
+        enum ScanState: Equatable {
+            case code(Int)
+            case string
+        }
+
+        let source = Self.blankingCommentsAndPreviews(in: rawSource)
+        let fullRange = NSRange(source.startIndex..., in: source)
+        var findings: [String] = []
+
+        let legacyPattern = try NSRegularExpression(
+            pattern: #"\b(NSLocalizedString|LocalizedStringResource)\s*\("#
+        )
+        legacyPattern.enumerateMatches(in: source, range: fullRange) { match, _, _ in
+            guard let match,
+                  let nameRange = Range(match.range(at: 1), in: source),
+                  let matchStart = Range(match.range, in: source)?.lowerBound
+            else { return }
+            let line = source[source.startIndex..<matchStart].count(where: { $0 == "\n" }) + 1
+            findings.append("\(relativePath):\(line) \(source[nameRange])")
+        }
+
+        let localizedPattern = try NSRegularExpression(pattern: #"(?<![\w])String\(\s*localized:"#)
+        let unshadowedLabels = ["table:", "bundle:", "locale:", "options:"]
+        localizedPattern.enumerateMatches(in: source, range: fullRange) { match, _, _ in
+            guard let match,
+                  let matchRange = Range(match.range, in: source),
+                  let openParen = source[matchRange].firstIndex(of: "(")
+            else { return }
+
+            let line = source[source.startIndex..<matchRange.lowerBound].count(where: { $0 == "\n" }) + 1
+            var stack: [ScanState] = [.code(1)]
+            var index = source.index(after: openParen)
+            var hasInterpolation = false
+            var matchedLabels: [String] = []
+
+            while index < source.endIndex, let top = stack.last {
+                let character = source[index]
+                switch top {
+                case .code(let depth):
+                    if character == "\"" {
+                        stack.append(.string)
+                    } else if character == "(" {
+                        stack[stack.count - 1] = .code(depth + 1)
+                    } else if character == ")" {
+                        if depth == 1 {
+                            stack.removeLast()
+                        } else {
+                            stack[stack.count - 1] = .code(depth - 1)
+                        }
+                    } else if stack.count == 1 && depth == 1,
+                              character == "t" || character == "b" || character == "l" || character == "o" {
+                        let isWordBefore: Bool
+                        if index > source.startIndex {
+                            let previous = source[source.index(before: index)]
+                            isWordBefore = previous.isLetter || previous.isNumber || previous == "_"
+                        } else {
+                            isWordBefore = false
+                        }
+                        if !isWordBefore,
+                           let label = unshadowedLabels.first(where: { source[index...].hasPrefix($0) }),
+                           !matchedLabels.contains(label) {
+                            matchedLabels.append(label)
+                        }
+                    }
+                    index = source.index(after: index)
+
+                case .string:
+                    if character == "\\" {
+                        let next = source.index(after: index)
+                        if next < source.endIndex {
+                            if source[next] == "(" {
+                                hasInterpolation = true
+                                stack.append(.code(1))
+                            }
+                            index = source.index(after: next)
+                        } else {
+                            index = next
+                        }
+                    } else {
+                        if character == "\"" {
+                            stack.removeLast()
+                        }
+                        index = source.index(after: index)
+                    }
+                }
+            }
+
+            if hasInterpolation {
+                findings.append("\(relativePath):\(line) String(localized:) uses string interpolation")
+            }
+            for label in matchedLabels {
+                findings.append("\(relativePath):\(line) String(localized:) passes \(label)")
+            }
+        }
+
+        return findings
     }
 
     /// Every non-empty string literal handed to a SwiftUI initializer or

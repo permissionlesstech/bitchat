@@ -1045,7 +1045,15 @@ struct AppInfoView: View {
     private var pushWakeupStatusLabel: some View {
         switch pushWakeupService.state {
         case .registered(let host, _):
-            Text(String(localized: "push.wakeup.status.registered", defaultValue: "Registered on \(host)", comment: "Status shown when background push wake-ups are registered with a gateway"))
+            Text(String(
+                format: String(
+                    localized: "push.wakeup.status.registered",
+                    defaultValue: "Registered on %@",
+                    comment: "Status shown when background push wake-ups are registered with a gateway"
+                ),
+                locale: .current,
+                host
+            ))
                 .bitchatFont(size: 11)
                 .foregroundColor(palette.accent)
         case .registering:
