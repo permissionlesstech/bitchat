@@ -287,11 +287,6 @@ extension ChatViewModel {
     }
 
     @MainActor
-    func processActionMessage(_ message: BitchatMessage) -> BitchatMessage {
-        privateConversationCoordinator.processActionMessage(message)
-    }
-
-    @MainActor
     func migratePrivateChatsIfNeeded(for peerID: PeerID) {
         privateConversationCoordinator.migratePrivateChatsIfNeeded(for: peerID)
     }

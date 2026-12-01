@@ -182,10 +182,6 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
     var enqueuedMessageIDs: [String] { enqueuedMessages.map(\.messageID) }
     var stablePeerIDs: [PeerID: PeerID] = [:]
 
-    func processActionMessage(_ message: BitchatMessage) -> BitchatMessage {
-        message
-    }
-
     func isMessageBlocked(_ message: BitchatMessage) -> Bool {
         blockedMessageIDs.contains(message.id)
     }

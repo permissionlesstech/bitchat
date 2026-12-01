@@ -37,6 +37,37 @@ private final class RosterScanCountingContext: GeohashParticipantContext {
 struct ChatMessageFormatterTests {
     private let geohash = "u4pruyd"
 
+    @Test func publicActionsKeepMeshAttributionAndDestinationWhileViewingGeochat() throws {
+        let viewModel = makeViewModel()
+        viewModel.activeChannel = .location(GeohashChannel(level: .city, geohash: geohash))
+        viewModel.currentGeohash = geohash
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let peerID = PeerID(str: "0123456789abcdef")
+        let actions = [
+            ("* 🫂 bob hugs alice *", "🫂 hugs alice"),
+            ("* bob gives alice a warm hug 🫂 *", "gives alice a warm hug 🫂"),
+            ("* bob slaps alice around a bit with a large trout 🐟 *", "slaps alice around a bit with a large trout 🐟")
+        ]
+
+        for (wireText, actionBody) in actions {
+            let incoming = BitchatMessage(
+                sender: "bob",
+                content: wireText,
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: peerID
+            )
+            #expect(viewModel.handlePublicMessage(incoming))
+            let stored = try #require(viewModel.conversations.conversationsByID[.mesh]?.messages.first { $0.id == incoming.id })
+            #expect(stored == incoming)
+            #expect(viewModel.conversations.conversationsByID[.geohash(geohash)]?.messages.isEmpty ?? true)
+            let body = formatter.formatMessageBody(stored, colorScheme: .dark)
+            #expect(String(body.characters) == actionBody)
+            let text = formatter.formatMessageAsText(stored, colorScheme: .dark)
+            #expect(String(text.characters).hasPrefix("<@bob> \(actionBody)"))
+        }
+    }
+
     /// One people-sheet render asks for a color per row. Each lookup used to
     /// rebuild the palette from a fresh roster scan, making the sheet O(N²):
     /// 60 rows cost 3,600 block checks before a single row was laid out.

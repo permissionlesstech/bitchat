@@ -73,7 +73,6 @@ protocol ChatPublicConversationContext: ChatIdentityContext {
     func sendMeshMessage(_ content: String, mentions: [String], messageID: String, timestamp: Date)
 
     // MARK: Inbound public message processing
-    func processActionMessage(_ message: BitchatMessage) -> BitchatMessage
     func isMessageBlocked(_ message: BitchatMessage) -> Bool
     func allowPublicMessage(senderKey: String, contentKey: String) -> Bool
     /// Hides public spam (floods, repeats, link bursts); see `SpamFilter`.
@@ -479,25 +478,24 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
 
     @discardableResult
     func handlePublicMessage(_ message: BitchatMessage) -> Bool {
-        let finalMessage = context.processActionMessage(message)
-        if context.isMessageBlocked(finalMessage) { return false }
+        if context.isMessageBlocked(message) { return false }
 
-        let isGeo = finalMessage.senderPeerID?.isGeoChat == true
-        let isSystem = finalMessage.sender == "system"
-        let shouldRateLimit = !isSystem || finalMessage.senderPeerID != nil
+        let isGeo = message.senderPeerID?.isGeoChat == true
+        let isSystem = message.sender == "system"
+        let shouldRateLimit = !isSystem || message.senderPeerID != nil
         if shouldRateLimit {
-            let senderKey = normalizedSenderKey(for: finalMessage)
-            let contentKey = context.normalizedContentKey(finalMessage.content)
+            let senderKey = normalizedSenderKey(for: message)
+            let contentKey = context.normalizedContentKey(message.content)
             if !context.allowPublicMessage(senderKey: senderKey, contentKey: contentKey) {
                 return false
             }
         }
 
-        if !isSystem && finalMessage.content.count > 16000 { return false }
+        if !isSystem && message.content.count > 16000 { return false }
         // Empty content never rendered before (the old visible-array enqueue
         // filtered it); with the store as the sole timeline it is dropped
         // outright instead of lingering invisibly in a backing buffer.
-        guard finalMessage.content.hasNonWhitespaceContent else { return false }
+        guard message.content.hasNonWhitespaceContent else { return false }
 
         // Resolve the destination conversation. System messages surface on
         // the active channel (matching their old visible-only routing); geo
@@ -517,9 +515,9 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         // (e.g. re-served by a peer's gossip sync) would duplicate the row.
         if destination == .mesh, !isSystem {
             let key = Self.archivedEchoKey(
-                senderPeerID: finalMessage.senderPeerID,
-                timestamp: finalMessage.timestamp,
-                content: finalMessage.content
+                senderPeerID: message.senderPeerID,
+                timestamp: message.timestamp,
+                content: message.content
             )
             if archivedEchoKeys.contains(key) { return false }
         }
@@ -527,10 +525,10 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         // Local notices carry no sender ID and my own gossip or relay echoes
         // are not spam, so neither is judged. Duplicates of a judged message
         // get its first verdict without being counted again.
-        if shouldRateLimit, !isOwnMessage(finalMessage) {
-            let senderKey = normalizedSenderKey(for: finalMessage)
-            if context.spamFilter.shouldHide(finalMessage, senderKey: senderKey) {
-                SecureLogger.debug("🧹 Hiding public spam \(finalMessage.id.prefix(8))…", category: .session)
+        if shouldRateLimit, !isOwnMessage(message) {
+            let senderKey = normalizedSenderKey(for: message)
+            if context.spamFilter.shouldHide(message, senderKey: senderKey) {
+                SecureLogger.debug("🧹 Hiding public spam \(message.id.prefix(8))…", category: .session)
                 return false
             }
         }
@@ -546,15 +544,15 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             // Visible-channel arrivals are batched: the pipeline's ~80 ms
             // flush commits them to the store (which dedups by ID), keeping
             // the deliberate UI flush cadence.
-            guard !context.publicConversationContainsMessage(withID: finalMessage.id, in: destination) else {
+            guard !context.publicConversationContainsMessage(withID: message.id, in: destination) else {
                 return false
             }
-            context.enqueuePublicMessage(finalMessage, to: destination)
+            context.enqueuePublicMessage(message, to: destination)
             return true
         } else {
             // Background-channel arrivals have no rendering observers to
             // batch for; they land in the store immediately.
-            return context.appendPublicMessage(finalMessage, to: destination)
+            return context.appendPublicMessage(message, to: destination)
         }
     }
 

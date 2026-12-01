@@ -118,7 +118,12 @@ final class ChatMessageFormatter {
 
             let content = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
 
-            if content.isOversizedForRichFormatting() {
+            if let action = message.publicActionBody {
+                var actionStyle = AttributeContainer()
+                actionStyle.foregroundColor = baseColor
+                actionStyle.font = .bitchatSystem(size: 14, design: design).italic()
+                result.append(AttributedString(action).mergingAttributes(actionStyle))
+            } else if content.isOversizedForRichFormatting() {
                 var plainStyle = AttributeContainer()
                 plainStyle.foregroundColor = baseColor
                 plainStyle.font = isSelf
@@ -445,7 +450,12 @@ final class ChatMessageFormatter {
         let content = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
         var result = AttributedString()
 
-        if content.isOversizedForRichFormatting() {
+        if let action = message.publicActionBody {
+            var actionStyle = AttributeContainer()
+            actionStyle.foregroundColor = bodyColor
+            actionStyle.font = .bitchatSystem(size: 15, design: design).italic()
+            result.append(AttributedString(action).mergingAttributes(actionStyle))
+        } else if content.isOversizedForRichFormatting() {
             var plainStyle = AttributeContainer()
             plainStyle.foregroundColor = bodyColor
             plainStyle.font = .bitchatSystem(size: 15, design: design)
