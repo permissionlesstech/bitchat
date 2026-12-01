@@ -97,6 +97,13 @@ enum Geohash {
     /// - Parameter geohash: Base32 geohash string.
     /// - Returns: (latMin, latMax, lonMin, lonMax)
     static func decodeBounds(_ geohash: String) -> (latMin: Double, latMax: Double, lonMin: Double, lonMax: Double) {
+        // An invalid character used to be skipped, so "u4pr u" decoded as the
+        // shorter hash "u4pru". Callers that forgot to validate then treated
+        // a typo as a real cell. An invalid string is the whole world, the
+        // same answer as an empty string.
+        guard isValidGeohash(geohash) else {
+            return (-90.0, 90.0, -180.0, 180.0)
+        }
         var latMin = -90.0
         var latMax = 90.0
         var lonMin = -180.0
@@ -127,9 +134,9 @@ enum Geohash {
     /// - Parameter geohash: Base32 geohash string.
     /// - Returns: Array of 8 neighboring geohashes (N, NE, E, SE, S, SW, W, NW order).
     static func neighbors(of geohash: String) -> [String] {
+        guard isValidGeohash(geohash) else { return [] }
         let utf8 = geohash.utf8
         let precision = utf8.count
-        guard precision > 0 else { return [] }
 
         // Fast integer bit-grid path for standard precisions 1...12 (zero FP math).
         if precision <= 12 {
