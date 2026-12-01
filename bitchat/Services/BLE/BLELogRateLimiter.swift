@@ -17,9 +17,13 @@ final class BLELogRateLimiter {
     ) -> Bool {
         lock.withLock {
             let interval = minimumInterval ?? defaultMinimumInterval
-            if let lastLogTime = lastLogTimeByKey.value(for: key),
-               now.timeIntervalSince(lastLogTime) < interval {
-                return false
+            if let lastLogTime = lastLogTimeByKey.value(for: key) {
+                let elapsed = now.timeIntervalSince(lastLogTime)
+                // A backward clock step is negative. Treating that as "too
+                // soon" would silence the key until wall time catches up.
+                if elapsed >= 0 && elapsed < interval {
+                    return false
+                }
             }
             lastLogTimeByKey.set(key, value: now, refreshOrder: true)
             return true

@@ -11,9 +11,11 @@ struct BLEPeerEventDebouncer {
 
     @discardableResult
     mutating func shouldEmit(peerID: PeerID, now: Date, minimumInterval: TimeInterval) -> Bool {
-        if let lastEmit = lastEmitByPeer.value(for: peerID),
-           now.timeIntervalSince(lastEmit) < minimumInterval {
-            return false
+        if let lastEmit = lastEmitByPeer.value(for: peerID) {
+            let elapsed = now.timeIntervalSince(lastEmit)
+            if elapsed >= 0 && elapsed < minimumInterval {
+                return false
+            }
         }
 
         lastEmitByPeer.set(peerID, value: now, refreshOrder: true)
