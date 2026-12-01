@@ -69,11 +69,13 @@ final class GeohashChatActivityTracker: ObservableObject {
 
         var times = messageTimes[gh] ?? []
         times.append(clamped)
-        times.removeAll { $0 < cutoff }
+        times.removeAll { !Self.inWindow($0, cutoff: cutoff, now: currentNow) }
         messageTimes[gh] = times
 
-        if let existing = lastMessages[gh], existing.timestamp > clamped {
-            // Keep the newer preview.
+        if let existing = lastMessages[gh], existing.timestamp <= currentNow, existing.timestamp > clamped {
+            // Keep the newer preview. A preview ahead of the clock is not
+            // newer: it was stamped before a backward step, and keeping it
+            // makes the channel look active until wall time catches up.
         } else {
             lastMessages[gh] = GeohashChatPreview(senderName: senderName, content: content, timestamp: clamped)
         }
@@ -84,7 +86,7 @@ final class GeohashChatActivityTracker: ObservableObject {
         // one entry per distinct geohash ever observed. Sweep other geohashes
         // here so activity that has fully aged out gets evicted instead of
         // sitting in memory for the rest of the process's lifetime.
-        pruneStaleGeohashes(except: gh, cutoff: cutoff)
+        pruneStaleGeohashes(except: gh, cutoff: cutoff, now: currentNow)
 
         objectWillChange.send()
     }
@@ -93,7 +95,8 @@ final class GeohashChatActivityTracker: ObservableObject {
     func messageCount(for geohash: String) -> Int {
         guard let times = messageTimes[geohash.lowercased()], !times.isEmpty else { return 0 }
         let cutoff = now().addingTimeInterval(-window)
-        return times.reduce(0) { $1 >= cutoff ? $0 + 1 : $0 }
+        let currentNow = now()
+        return times.reduce(0) { Self.inWindow($1, cutoff: cutoff, now: currentNow) ? $0 + 1 : $0 }
     }
 
     func lastMessage(for geohash: String) -> GeohashChatPreview? {
@@ -106,12 +109,13 @@ final class GeohashChatActivityTracker: ObservableObject {
     /// Ties go to the more local (higher-precision) channel, so a lone
     /// message on your block beats a lone message across the region.
     func mostActiveConversation(among channels: [GeohashChannel]) -> NearbyConversation? {
-        let cutoff = now().addingTimeInterval(-window)
+        let currentNow = now()
+        let cutoff = currentNow.addingTimeInterval(-window)
         var best: NearbyConversation?
         for channel in channels {
             let gh = channel.geohash.lowercased()
             guard let times = messageTimes[gh], !times.isEmpty else { continue }
-            let count = times.reduce(0) { $1 >= cutoff ? $0 + 1 : $0 }
+            let count = times.reduce(0) { Self.inWindow($1, cutoff: cutoff, now: currentNow) ? $0 + 1 : $0 }
             guard count > 0, let last = lastMessages[gh] else { continue }
             let candidate = NearbyConversation(channel: channel, messageCount: count, lastMessage: last)
             if let current = best {
@@ -129,10 +133,11 @@ final class GeohashChatActivityTracker: ObservableObject {
     /// Snapshot of currently active geohashes and their recent message counts
     /// within the activity window (used by the 3D globe live activity layer).
     func activeGeohashCounts() -> [String: Int] {
-        let cutoff = now().addingTimeInterval(-window)
+        let currentNow = now()
+        let cutoff = currentNow.addingTimeInterval(-window)
         var counts: [String: Int] = [:]
         for (gh, times) in messageTimes {
-            let activeCount = times.reduce(0) { $1 >= cutoff ? $0 + 1 : $0 }
+            let activeCount = times.reduce(0) { Self.inWindow($1, cutoff: cutoff, now: currentNow) ? $0 + 1 : $0 }
             if activeCount > 0 {
                 counts[gh] = activeCount
             }
@@ -149,16 +154,20 @@ final class GeohashChatActivityTracker: ObservableObject {
     /// Drops any tracked geohash (other than `keep`) whose messages have all
     /// aged out of the window, so the maps stay bounded to recently-active
     /// geohashes instead of growing for the life of the process.
-    private func pruneStaleGeohashes(except keep: String, cutoff: Date) {
+    private static func inWindow(_ time: Date, cutoff: Date, now: Date) -> Bool {
+        time >= cutoff && time <= now
+    }
+
+    private func pruneStaleGeohashes(except keep: String, cutoff: Date, now: Date) {
         var stale: [String] = []
         for (gh, times) in messageTimes where gh != keep {
             // `lastMessages[gh]` tracks the newest timestamp recorded for `gh`,
             // so checking it avoids allocating a filtered `[Date]` per geohash.
             if let newest = lastMessages[gh]?.timestamp {
-                if newest < cutoff {
+                if !Self.inWindow(newest, cutoff: cutoff, now: now) {
                     stale.append(gh)
                 }
-            } else if !times.contains(where: { $0 >= cutoff }) {
+            } else if !times.contains(where: { Self.inWindow($0, cutoff: cutoff, now: now) }) {
                 stale.append(gh)
             }
         }

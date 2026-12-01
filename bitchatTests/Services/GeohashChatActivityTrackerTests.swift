@@ -36,6 +36,20 @@ struct GeohashChatActivityTrackerTests {
     }
 
     @Test
+    func aMessageStampedAheadOfTheClockDoesNotStayActive() {
+        var current = Date(timeIntervalSince1970: 10_000)
+        let tracker = GeohashChatActivityTracker(window: 900, now: { current })
+        tracker.recordChatMessage(geohash: "9q8yy", senderName: "a#1111", content: "future", timestamp: current)
+        current = Date(timeIntervalSince1970: 9_000)
+        tracker.recordChatMessage(geohash: "9q8yy", senderName: "b#2222", content: "now", timestamp: current)
+
+        let count = tracker.messageCount(for: "9q8yy")
+        let preview = tracker.lastMessage(for: "9q8yy")?.content
+        #expect(count == 1)
+        #expect(preview == "now")
+    }
+
+    @Test
     func dropsMessagesOlderThanWindow() {
         let (tracker, advance) = makeTracker(window: 900)
         tracker.recordChatMessage(geohash: "9q8yy", senderName: "alice#ab12", content: "hi", timestamp: baseDate)
