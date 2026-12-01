@@ -104,15 +104,6 @@ final class NostrProcessedEventStore {
         deferredCap = 0
     }
 
-    private static func trim(_ ids: inout [String], known: inout Set<String>, to cap: Int) {
-        guard ids.count > cap else { return }
-        let overflow = ids.count - cap
-        for evicted in ids.prefix(overflow) {
-            known.remove(evicted)
-        }
-        ids.removeFirst(overflow)
-    }
-
     private func loadAndFlushDeferredLocked() -> [String] {
         switch loadBaseLocked() {
         case .loaded(let ids):
@@ -129,26 +120,25 @@ final class NostrProcessedEventStore {
             return
         }
         deferredCap = cap
-        for id in ids where !cachedKnown.contains(id) && deferredKnown.insert(id).inserted {
-            deferredIDs.append(id)
+        var log = ProcessedEventLog(ids: deferredIDs)
+        for id in ids where !cachedKnown.contains(id) {
+            _ = log.append([id], cap: Int.max)
         }
-        Self.trim(&deferredIDs, known: &deferredKnown, to: cap)
+        _ = log.append([], cap: cap)
+        deferredIDs = log.ids
+        deferredKnown = log.known
     }
 
     private func mergeAndSaveLocked(base: [String], additionalIDs: [String], cap: Int) -> [String] {
         guard cap > 0 else { return base }
-        var candidate = base
-        var candidateKnown = cachedKnown
-        var didAdd = false
-        for id in deferredIDs + additionalIDs where candidateKnown.insert(id).inserted {
-            candidate.append(id)
-            didAdd = true
-        }
-        guard didAdd else {
+        var log = ProcessedEventLog(ids: base)
+        let didAdd = log.append(deferredIDs + additionalIDs, cap: cap)
+        guard didAdd || log.ids != base else {
             clearDeferredLocked()
             return base
         }
-        Self.trim(&candidate, known: &candidateKnown, to: cap)
+        let candidate = log.ids
+        let candidateKnown = log.known
         if saveLocked(candidate) {
             cachedIDs = candidate
             cachedKnown = candidateKnown
@@ -191,9 +181,10 @@ final class NostrProcessedEventStore {
             cachedKnown = []
             return .loaded([])
         }
-        cachedIDs = ids
-        cachedKnown = Set(ids)
-        return .loaded(ids)
+        let log = ProcessedEventLog(ids: ids)
+        cachedIDs = log.ids
+        cachedKnown = log.known
+        return .loaded(log.ids)
     }
 
     private func saveLocked(_ eventIDs: [String]) -> Bool {
