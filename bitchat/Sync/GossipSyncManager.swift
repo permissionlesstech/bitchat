@@ -12,101 +12,6 @@ final class GossipSyncManager {
         func hasSyncTargets() -> Bool
     }
 
-    private struct StoredEntry {
-        let packet: BitchatPacket
-        let hash64: UInt64
-    }
-
-    private struct PacketStore {
-        private(set) var packets: [String: StoredEntry] = [:]
-        private var order: [String] = []
-        private var orderHead: Int = 0
-        /// Sum of retained payload sizes, maintained on every insert/remove.
-        private var payloadBytes = 0
-
-        private var activeOrderCount: Int { order.count - orderHead }
-
-        /// Evicts oldest-first until both the count and the byte budget hold.
-        /// The count cap alone let a few max-size packets per slot pin
-        /// hundreds of MB; the budget bounds memory whatever the sizes.
-        mutating func insert(idHex: String, hash64: UInt64, packet: BitchatPacket, capacity: Int, byteBudget: Int) {
-            guard capacity > 0, packet.payload.count <= byteBudget else { return }
-            let entry = StoredEntry(packet: packet, hash64: hash64)
-            if let existing = packets[idHex] {
-                payloadBytes += packet.payload.count - existing.packet.payload.count
-                packets[idHex] = entry
-            } else {
-                packets[idHex] = entry
-                order.append(idHex)
-                payloadBytes += packet.payload.count
-            }
-            while activeOrderCount > capacity || payloadBytes > byteBudget {
-                let victim = order[orderHead]
-                orderHead += 1
-                if let evicted = packets.removeValue(forKey: victim) {
-                    payloadBytes -= evicted.packet.payload.count
-                }
-            }
-            if orderHead == order.count {
-                order.removeAll(keepingCapacity: true)
-                orderHead = 0
-            } else if orderHead >= 64 && orderHead * 2 >= order.count {
-                order.removeFirst(orderHead)
-                orderHead = 0
-            }
-        }
-
-        func freshCount(isFresh: (BitchatPacket) -> Bool) -> Int {
-            var count = 0
-            for key in order[orderHead...] {
-                guard let entry = packets[key], isFresh(entry.packet) else { continue }
-                count &+= 1
-            }
-            return count
-        }
-
-        func forEachFreshEntry(isFresh: (BitchatPacket) -> Bool, _ body: (StoredEntry) -> Void) {
-            for key in order[orderHead...] {
-                guard let entry = packets[key], isFresh(entry.packet) else { continue }
-                body(entry)
-            }
-        }
-
-        func allEntries(isFresh: (BitchatPacket) -> Bool) -> [StoredEntry] {
-            var result: [StoredEntry] = []
-            result.reserveCapacity(activeOrderCount)
-            for key in order[orderHead...] {
-                guard let entry = packets[key], isFresh(entry.packet) else { continue }
-                result.append(entry)
-            }
-            return result
-        }
-
-        func allPackets(isFresh: (BitchatPacket) -> Bool) -> [BitchatPacket] {
-            allEntries(isFresh: isFresh).map(\.packet)
-        }
-
-        mutating func remove(where shouldRemove: (BitchatPacket) -> Bool) {
-            var nextOrder: [String] = []
-            nextOrder.reserveCapacity(activeOrderCount)
-            for key in order[orderHead...] {
-                guard let entry = packets[key] else { continue }
-                if shouldRemove(entry.packet) {
-                    packets.removeValue(forKey: key)
-                    payloadBytes -= entry.packet.payload.count
-                } else {
-                    nextOrder.append(key)
-                }
-            }
-            order = nextOrder
-            orderHead = 0
-        }
-
-        mutating func removeExpired(isFresh: (BitchatPacket) -> Bool) {
-            remove { !isFresh($0) }
-        }
-    }
-
     private struct SyncSchedule {
         let types: SyncTypeFlags
         let interval: TimeInterval
@@ -168,15 +73,15 @@ final class GossipSyncManager {
     var boardPacketsProvider: (() -> [BitchatPacket])?
 
     // Storage: broadcast packets by type, and latest announce per sender
-    private var messages = PacketStore()
-    private var fragments = PacketStore()
-    private var fileTransfers = PacketStore()
-    private var groupMessages = PacketStore()
-    private var latestAnnouncementByPeer: [PeerID: StoredEntry] = [:]
+    private var messages = GossipPacketStore()
+    private var fragments = GossipPacketStore()
+    private var fileTransfers = GossipPacketStore()
+    private var groupMessages = GossipPacketStore()
+    private var latestAnnouncementByPeer: [PeerID: GossipStoredPacket] = [:]
     // Latest verified prekey bundle per owner. Unlike announces, bundles are
     // NOT dropped on leave/stale peer: their whole purpose is reaching a
     // sender while the owner is away.
-    private var latestPrekeyBundleByPeer: [PeerID: StoredEntry] = [:]
+    private var latestPrekeyBundleByPeer: [PeerID: GossipStoredPacket] = [:]
     private var archiveDirty = false
 
     // Timer
@@ -370,10 +275,10 @@ final class GossipSyncManager {
         return packet.timestamp >= cutoffMs
     }
 
-    private static func makeEntry(_ packet: BitchatPacket) -> (idHex: String, entry: StoredEntry) {
+    private static func makeEntry(_ packet: BitchatPacket) -> (idHex: String, entry: GossipStoredPacket) {
         let idBytes = PacketIdUtil.computeId(packet)
         let hash64 = GCSFilter.hash64(idBytes)
-        return (idBytes.hexEncodedString(), StoredEntry(packet: packet, hash64: hash64))
+        return (idBytes.hexEncodedString(), GossipStoredPacket(packet: packet, hash64: hash64))
     }
 
     private func _onPublicPacketSeen(_ packet: BitchatPacket) {
