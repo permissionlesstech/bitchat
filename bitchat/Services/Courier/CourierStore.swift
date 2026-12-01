@@ -10,6 +10,17 @@ import BitFoundation
 import BitLogger
 import Combine
 import Foundation
+
+/// A handover or bridge publish is cooling down only when its last stamp is
+/// still in the past and inside `cooldown`. A stamp ahead of `now` is a
+/// backward clock step; treating the negative elapsed time as "inside the
+/// cooldown" would skip the envelope until wall time caught that stamp.
+enum CourierCooldown {
+    static func isCoolingDown(last: Date?, now: Date, cooldown: TimeInterval) -> Bool {
+        guard let last, last <= now else { return false }
+        return now.timeIntervalSince(last) < cooldown
+    }
+}
 #if os(iOS)
 import UIKit
 #endif
@@ -327,8 +338,11 @@ final class CourierStore {
             pruneExpiredLocked(at: date)
             var matched: [CourierEnvelope] = []
             for index in envelopes.indices where candidates.contains(envelopes[index].recipientTag) {
-                if let last = envelopes[index].lastRemoteHandoverAt,
-                   date.timeIntervalSince(last) < cooldown {
+                if CourierCooldown.isCoolingDown(
+                    last: envelopes[index].lastRemoteHandoverAt,
+                    now: date,
+                    cooldown: cooldown
+                ) {
                     continue
                 }
                 envelopes[index].lastRemoteHandoverAt = date
@@ -348,8 +362,11 @@ final class CourierStore {
         return queue.sync {
             pruneExpiredLocked(at: date)
             return envelopes.compactMap { stored in
-                if let last = stored.lastBridgePublishAt,
-                   date.timeIntervalSince(last) < cooldown {
+                if CourierCooldown.isCoolingDown(
+                    last: stored.lastBridgePublishAt,
+                    now: date,
+                    cooldown: cooldown
+                ) {
                     return nil
                 }
                 // The relay copy carries no spray budget.

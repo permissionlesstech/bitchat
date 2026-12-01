@@ -433,6 +433,19 @@ struct CourierStoreTests {
 
     // MARK: - Remote handover (relayed announces)
 
+    @Test func remoteHandoverCooldownDoesNotStickAcrossABackwardClockStep() {
+        let clock = Clock(Self.baseDate)
+        let store = CourierStore(persistsToDisk: false, now: { clock.now })
+        let recipientKey = Data(repeating: 0xB0, count: 32)
+        let deposited = store.deposit(makeEnvelope(recipientKey: recipientKey), from: depositorA)
+        let first = store.envelopesForRemoteHandover(recipientNoiseKey: recipientKey, cooldown: 600)
+        clock.now = Self.baseDate.addingTimeInterval(-100)
+        let again = store.envelopesForRemoteHandover(recipientNoiseKey: recipientKey, cooldown: 600)
+        #expect(deposited)
+        #expect(first.count == 1)
+        #expect(again.count == 1)
+    }
+
     @Test func remoteHandoverIsNonDestructiveAndCooledDown() {
         let store = makeStore()
         let recipientKey = Data(repeating: 0xB0, count: 32)
