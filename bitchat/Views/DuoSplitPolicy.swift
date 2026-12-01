@@ -43,6 +43,36 @@ enum PeopleSheetPresentationPolicy {
             && !isBluetoothAlertPresented
             && !isVoiceAlertPresented
     }
+
+    /// Clearing the contact-detail target when the people/DM sheet dismisses
+    /// prevents a swipe-down dismissal from falling through to the root sheet
+    /// presentation. Unfolding into split layout keeps the inline DM open.
+    static func shouldClearContactDetailOnPeopleSheetDismiss(
+        scenePhase: ScenePhase,
+        isBluetoothAlertPresented: Bool,
+        isVoiceAlertPresented: Bool,
+        isSplitLayout: Bool,
+        selectedPrivatePeerID: PeerID?
+    ) -> Bool {
+        guard !isSplitLayout else { return false }
+        if shouldEndConversationOnSheetDismiss(
+            scenePhase: scenePhase,
+            isBluetoothAlertPresented: isBluetoothAlertPresented,
+            isVoiceAlertPresented: isVoiceAlertPresented,
+            isSplitLayout: isSplitLayout
+        ) {
+            return true
+        }
+        return selectedPrivatePeerID == nil
+    }
+
+    static func shouldPresentRootContactDetailSheet(
+        showingContactFor: PeerID?,
+        isPeopleSheetPresented: Bool,
+        showWalkieTalkieSheet: Bool
+    ) -> Bool {
+        showingContactFor != nil && !isPeopleSheetPresented && !showWalkieTalkieSheet
+    }
 }
 
 /// Pure transition rules governing fold/unfold, tab switches, and GeoDM scope

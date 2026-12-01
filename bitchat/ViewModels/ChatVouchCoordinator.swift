@@ -95,7 +95,7 @@ extension ChatViewModel: ChatVouchContext {
 
     func notifyPeerTrustChanged() {
         // PeerListModel refreshes on this notification; the view-model change
-        // covers FingerprintView / VerificationModel consumers.
+        // covers ContactDetailSheet / VerificationModel consumers.
         NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
     }
 }

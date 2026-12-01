@@ -71,14 +71,11 @@ struct WaveformView: View {
                 if isInteractive, let onSeek = onSeek {
                     Color.clear
                         .contentShape(Rectangle())
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onEnded { value in
-                                    guard geometry.size.width > 0 else { return }
-                                    let fraction = max(0, min(1, value.location.x / geometry.size.width))
-                                    onSeek(fraction)
-                                }
-                        )
+                        .onTapGesture(coordinateSpace: .local) { location in
+                            guard geometry.size.width > 0 else { return }
+                            let fraction = max(0, min(1, location.x / geometry.size.width))
+                            onSeek(fraction)
+                        }
                 }
             }
         }

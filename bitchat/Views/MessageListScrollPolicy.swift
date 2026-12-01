@@ -123,6 +123,17 @@ enum MessageListScrollPolicy {
         return newestRowID != bottomRowID
     }
 
+    /// The newest message that actually renders a row (excluding whitespace-only
+    /// messages and consumed reaction control messages).
+    static func newestRenderedMessage(
+        in messages: [BitchatMessage],
+        consumedControlMessageIDs: Set<String>
+    ) -> BitchatMessage? {
+        messages.last {
+            $0.content.hasNonWhitespaceContent && !consumedControlMessageIDs.contains($0.id)
+        }
+    }
+
     /// Messages the unseen counters may book as "new": rows that render as
     /// human messages. System lines render as narration and whitespace-only
     /// content never renders at all, so neither belongs in the pill count.
