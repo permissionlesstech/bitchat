@@ -34,6 +34,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
         get { lock.withLock { _simulatedReadErrorKeys } }
         set { lock.withLock { _simulatedReadErrorKeys = newValue } }
     }
+    // periphery:ignore - test double fault-injection API
     var simulatedSaveError: KeychainSaveResult? {
         get { lock.withLock { _simulatedSaveError } }
         set { lock.withLock { _simulatedSaveError = newValue } }
@@ -47,6 +48,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
         set { lock.withLock { _simulatedDeleteAllResult = newValue } }
     }
     var deleteAllCallCount: Int { lock.withLock { _deleteAllCallCount } }
+    // periphery:ignore - test double call-count inspection API
     var saveIdentityKeyCallCount: Int { lock.withLock { _saveIdentityKeyCallCount } }
     var getIdentityKeyCallCount: Int { lock.withLock { _getIdentityKeyCallCount } }
     var loadCallCount: Int { lock.withLock { _loadCallCount } }
@@ -188,10 +190,12 @@ final class TrackingMockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     private var _simulatedReadError: KeychainReadResult?
     private var _simulatedSaveError: KeychainSaveResult?
 
+    // periphery:ignore - test double fault-injection API
     var simulatedReadError: KeychainReadResult? {
         get { lock.withLock { _simulatedReadError } }
         set { lock.withLock { _simulatedReadError = newValue } }
     }
+    // periphery:ignore - test double fault-injection API
     var simulatedSaveError: KeychainSaveResult? {
         get { lock.withLock { _simulatedSaveError } }
         set { lock.withLock { _simulatedSaveError = newValue } }

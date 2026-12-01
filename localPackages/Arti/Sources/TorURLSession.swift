@@ -28,6 +28,7 @@ public final class TorURLSession: @unchecked Sendable {
     private var isolationEpochNonce: String = UUID().uuidString
     private var useTorProxy: Bool = true
 
+    // periphery:ignore - public convenience accessor on Tor package
     public var session: URLSession {
         session(for: .defaultContext)
     }

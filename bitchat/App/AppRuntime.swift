@@ -47,7 +47,9 @@ struct AppRuntimeDependencies {
     var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
     var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
     var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
+    #if os(iOS)
     var connectNostrRelays: () -> Void = { NostrRelayManager.shared.connect() }
+    #endif
     var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
     var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
     var configurePushExtensionSyncProviders: (

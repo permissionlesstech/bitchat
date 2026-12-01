@@ -214,7 +214,16 @@ struct NotificationServiceProcessorTests {
             pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
         ))
 
-        // 1. Tampering with memberRouting (FieldType 0x08) invalidates signature
+        // 1. Tampering with memberRouting (FieldType 0x08) invalidates supplementary v3 signature
+        #expect(signed.signatureV3 != nil)
+        let encoded = try #require(signed.encode())
+        let decoded = try #require(GroupStatePayload.decode(encoded))
+        #expect(decoded.signatureV3 == signed.signatureV3)
+        #expect(decoded.verifyAuthorizedSignature(
+            authorizedAdmins: [creatorFP, coAdminFP],
+            pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
+        ))
+
         var tamperedMembers = signed.members
         tamperedMembers[0].nostrPubkeyHex = nostrPubEvil
         let tamperedRouting = GroupStatePayload(
@@ -227,9 +236,29 @@ struct NotificationServiceProcessorTests {
             adminFingerprints: signed.adminFingerprints,
             signerFingerprint: signed.signerFingerprint,
             crewModeEnabled: signed.crewModeEnabled,
-            signature: signed.signature
+            signature: signed.signature,
+            signatureV3: signed.signatureV3
         )
         #expect(!tamperedRouting.verifyAuthorizedSignature(
+            authorizedAdmins: [creatorFP, coAdminFP],
+            pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
+        ))
+
+        // 1b. Rolling-upgrade compatibility: legacy payload (no signatureV3 TLV) still verifies
+        let legacyState = GroupStatePayload(
+            groupID: signed.groupID,
+            name: signed.name,
+            key: signed.key,
+            epoch: signed.epoch,
+            members: signed.members,
+            creatorFingerprint: signed.creatorFingerprint,
+            adminFingerprints: signed.adminFingerprints,
+            signerFingerprint: signed.signerFingerprint,
+            crewModeEnabled: signed.crewModeEnabled,
+            signature: signed.signature,
+            signatureV3: nil
+        )
+        #expect(legacyState.verifyAuthorizedSignature(
             authorizedAdmins: [creatorFP, coAdminFP],
             pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
         ))
@@ -343,5 +372,51 @@ struct NotificationServiceProcessorTests {
         let rotatedPass = rebuiltNostr.configuration.connectionProxyDictionary?[passKey] as? String
         #expect(rebuiltNostr !== nostrSession)
         #expect(rotatedPass != nil && rotatedPass != initialPass)
+    }
+
+    @Test @MainActor func deviceLinkingServiceSupportsLargeSnapshotsAndEnforcesSharedCeiling() throws {
+        let keychain = MockKeychain()
+        let service = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_750_000_000) })
+
+        let noiseKey = Curve25519.KeyAgreement.PrivateKey().rawRepresentation
+        let ed25519Key = Curve25519.Signing.PrivateKey().rawRepresentation
+        let nostrIdentity = try NostrIdentity.generate()
+
+        // Large established identity with 80 favorites (>16 KiB encoded URL) round-trips cleanly
+        let favorites: [FavoritesPersistenceService.FavoriteRelationship] = (0..<80).map { i in
+            var noisePub = Data(repeating: 0x10, count: 32)
+            noisePub[0] = UInt8(i & 0xFF)
+            noisePub[1] = UInt8((i >> 8) & 0xFF)
+            return FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: noisePub,
+                peerNostrPublicKey: String(format: "%064x", i + 1),
+                peerNickname: "Contact_\(i)_with_a_longer_display_name",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: Date(timeIntervalSince1970: 1_750_000_000),
+                lastUpdated: Date(timeIntervalSince1970: 1_750_000_000)
+            )
+        }
+        let largePayload = IdentityBackupPayload(
+            nickname: "alice",
+            noiseStaticPrivateKey: noiseKey,
+            ed25519SigningPrivateKey: ed25519Key,
+            nostrPrivateKey: nostrIdentity.privateKey,
+            nostrDeviceSeed: nil,
+            favorites: favorites,
+            groups: []
+        )
+        let offer = try service.createLinkOffer(payload: largePayload, sourceDeviceName: "Mac", sourcePlatform: "macOS")
+        #expect(offer.codeURL.absoluteString.utf8.count > 16_384)
+        #expect(offer.codeURL.absoluteString.utf8.count <= DeviceLinkingService.maxLinkCodeUTF8Bytes)
+
+        let opened = try service.openLinkCode(offer.codeURL.absoluteString, pin: offer.pin)
+        #expect(opened.payload.favorites.count == 80)
+
+        // Receiver rejects codes exceeding the shared ceiling before decoding
+        let oversized = "bitchat://link?v=2&e=1750000300&s=aaaa&d=" + String(repeating: "A", count: DeviceLinkingService.maxLinkCodeUTF8Bytes)
+        #expect(throws: DeviceLinkError.invalidCode) {
+            _ = try service.openLinkCode(oversized, pin: offer.pin)
+        }
     }
 }

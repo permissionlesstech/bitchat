@@ -12,7 +12,8 @@ if [ ! -f "$manifest" ]; then
     exit 1
 fi
 
-actual="$(cd "$secp_dir" && LC_ALL=C find . -type f ! -name '.DS_Store' | sed 's|^\./||' | sort | xargs shasum -a 256)"
+export LC_ALL=C
+actual="$(cd "$secp_dir" && find . -type f ! -name '.DS_Store' | sed 's|^\./||' | sort | xargs shasum -a 256)"
 expected="$(cat "$manifest")"
 
 if [ "$actual" != "$expected" ]; then

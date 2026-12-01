@@ -113,7 +113,7 @@ struct PanicNetworkLifecycle {
 /// Acts as the primary coordinator between UI components and backend services,
 /// implementing the BitchatDelegate protocol to handle network events.
 @MainActor
-final class ChatViewModel: ObservableObject, Sendable, SynchronousMessageTransportEventDelegate, CommandContextProvider, GeohashParticipantContext {
+final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDelegate, CommandContextProvider, GeohashParticipantContext {
     // Use MessageFormattingEngine.Patterns for regex matching (shared, precompiled)
     typealias Patterns = MessageFormattingEngine.Patterns
 

@@ -116,6 +116,7 @@ extension BLEService {
         scheduleBluetoothStatusSample(after: 0, context: context)
     }
 
+    // periphery:ignore - invoked from iOS lifecycle and state-restoration paths
     func scheduleBluetoothStatusSample(after delay: TimeInterval, context: String) {
         #if DEBUG
         #if os(iOS)
@@ -147,6 +148,7 @@ extension BLEService {
     #endif
 
     #if DEBUG
+    // periphery:ignore - invoked from scheduleBluetoothStatusSample
     func captureBluetoothStatus(context: String) {
         assert(DispatchQueue.getSpecific(key: bleQueueKey) != nil, "captureBluetoothStatus must run on bleQueue")
 

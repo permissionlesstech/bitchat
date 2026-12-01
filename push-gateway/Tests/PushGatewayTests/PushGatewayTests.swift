@@ -76,7 +76,8 @@ struct PushGatewayTests {
             "sig": sigHex
         ]
         let frameData = try JSONSerialization.data(withJSONObject: ["EVENT", subID, event], options: [.withoutEscapingSlashes])
-        return (String(decoding: frameData, as: UTF8.self), id)
+        let frame = try #require(String(bytes: frameData, encoding: .utf8))
+        return (frame, id)
     }
 
     @Test func apnsKeyIDInferenceAndES256JWTSigning() throws {
@@ -1292,6 +1293,53 @@ struct PushGatewayTests {
         // Valid 6PN X-Cluster-Auth without Fly-Client-IP -> allowed 4 MiB
         let valid = "POST /internal/sync HTTP/1.1\r\nHost: x\r\n\(ClusterAuth.headerName): \(secret)"
         #expect(POSIXHTTPServer.bodyLimit(forHeaderText: valid, router: router) == 4 * 1024 * 1024)
+    }
+
+    @Test func relayWatcherRejectsOutOfRangeAndNonIntegerCreatedAtWithoutCrashing() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let delivered = LockedList<String>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                delivered.append(req.url?.absoluteString ?? "")
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let store = RegistrationStore()
+        let recipient = String(repeating: "c", count: 64)
+        store.register(
+            pubkeyHex: recipient,
+            device: DeviceRegistration(token: "deadbeef01020304", platform: "ios", bundleID: "chat.bitchat", sandbox: true, silentOnly: false)
+        )
+        let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns)
+
+        let maliciousCreatedAtLiterals = [
+            "9223372036854775808",   // 2^63 — Double(Int.max) rounds up to this; must never trap
+            "-9223372036854775809",  // below Int.min
+            "1750000000.5",          // non-integer fractional timestamp
+            "true"                   // JSON boolean bridging to NSNumber
+        ]
+        var eventIDs: [String] = []
+        for (idx, literal) in maliciousCreatedAtLiterals.enumerated() {
+            let id = String(repeating: String(format: "%x", idx + 1), count: 64)
+            eventIDs.append(id)
+            let frame = """
+            ["EVENT","sub",{"id":"\(id)","pubkey":"\(String(repeating: "a", count: 64))","created_at":\(literal),"kind":1059,"tags":[["p","\(recipient)"]],"content":"cipher","sig":"\(String(repeating: "b", count: 128))"}]
+            """
+            watcher.handleRelayMessage(frame)
+        }
+
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(delivered.snapshot.isEmpty)
+        for id in eventIDs {
+            #expect(!store.hasSeenEvent(id))
+        }
     }
 }
 

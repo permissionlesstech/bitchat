@@ -506,15 +506,27 @@ public final class RelayWatcher: @unchecked Sendable {
 
         // Enforce NIP-59 `created_at` freshness: outer timestamps are randomized up to
         // 48h in the past, so anything older than 54h cannot be a newly sent DM.
+        // Reject booleans and out-of-range numeric literals (e.g. 2^63, where
+        // `Double(Int.max)` rounds up to `2^63` and `Int(doubleVal)` would trap).
+        let rawCreatedAt = event["created_at"]
         let createdAtInt: Int
-        if let intVal = event["created_at"] as? Int {
+        if let number = rawCreatedAt as? NSNumber {
+            #if canImport(CoreFoundation)
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return }
+            #else
+            guard !(rawCreatedAt is Bool) else { return }
+            #endif
+            if let exactInt = Int(exactly: number) {
+                createdAtInt = exactInt
+            } else {
+                return
+            }
+        } else if let intVal = rawCreatedAt as? Int {
             createdAtInt = intVal
-        } else if let doubleVal = event["created_at"] as? Double,
+        } else if let doubleVal = rawCreatedAt as? Double,
                   doubleVal.isFinite,
-                  doubleVal.rounded(.towardZero) == doubleVal,
-                  doubleVal >= Double(Int.min),
-                  doubleVal <= Double(Int.max) {
-            createdAtInt = Int(doubleVal)
+                  let exactInt = Int(exactly: doubleVal) {
+            createdAtInt = exactInt
         } else {
             return
         }
