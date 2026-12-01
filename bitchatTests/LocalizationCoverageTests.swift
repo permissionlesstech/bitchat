@@ -272,8 +272,14 @@ struct LocalizationCoverageTests {
         let f = String(localized: "k", options: .init())
         let g = NSLocalizedString("k", comment: "")
         let h = LocalizedStringResource("k")
+        let i = String (localized: "k", bundle: .main)
+        let j = String.init(localized: "k", bundle: .main)
+        let k = String(localized: #"hello \\#(name)"#)
+        let l = String(localized: ##"hello \\##(name)"##)
         let ok1 = String(localized: "k", defaultValue: "Button (iOS) :)", comment: "mentions table: safely")
         let ok2 = String(localized: flag ? "a" : "b", comment: "c")
+        let ok3 = String(localized: "k", defaultValue: #"literal \\(not interp) "quoted" \\#" table: safe"#)
+        let ok4 = String(localized: "k", defaultValue: ##"literal \\#(not interp) "# still inside"##)
         // String(localized: "k", defaultValue: "x \\(y)")
         #Preview {
             Text(String(localized: "k", defaultValue: "x \\(y)"))
@@ -283,9 +289,9 @@ struct LocalizationCoverageTests {
         let hits = try Self.compressedCatalogStringLocalizedBypasses(
             in: snippet,
             relativePath: "Sample.swift"
-        ).sorted()
+        )
 
-        #expect(hits == [
+        let expected = [
             "Sample.swift:1 String(localized:) uses string interpolation",
             "Sample.swift:2 String(localized:) uses string interpolation",
             "Sample.swift:3 String(localized:) passes table:",
@@ -293,8 +299,14 @@ struct LocalizationCoverageTests {
             "Sample.swift:5 String(localized:) passes locale:",
             "Sample.swift:6 String(localized:) passes options:",
             "Sample.swift:7 NSLocalizedString",
-            "Sample.swift:8 LocalizedStringResource"
-        ])
+            "Sample.swift:8 LocalizedStringResource",
+            "Sample.swift:9 String(localized:) passes bundle:",
+            "Sample.swift:10 String(localized:) passes bundle:",
+            "Sample.swift:11 String(localized:) uses string interpolation",
+            "Sample.swift:12 String(localized:) uses string interpolation"
+        ]
+        #expect(hits.count == expected.count)
+        #expect(Set(hits) == Set(expected))
     }
 
     private static func compressedCatalogStringLocalizedBypasses(
@@ -303,12 +315,21 @@ struct LocalizationCoverageTests {
     ) throws -> [String] {
         enum ScanState: Equatable {
             case code(Int)
-            case string
+            case string(rawHashes: Int)
         }
 
         let source = Self.blankingCommentsAndPreviews(in: rawSource)
         let fullRange = NSRange(source.startIndex..., in: source)
         var findings: [String] = []
+
+        func matchHashes(from start: String.Index, count: Int) -> String.Index? {
+            var cursor = start
+            for _ in 0..<count {
+                guard cursor < source.endIndex, source[cursor] == "#" else { return nil }
+                cursor = source.index(after: cursor)
+            }
+            return cursor
+        }
 
         let legacyPattern = try NSRegularExpression(
             pattern: #"\b(NSLocalizedString|LocalizedStringResource)\s*\("#
@@ -322,7 +343,7 @@ struct LocalizationCoverageTests {
             findings.append("\(relativePath):\(line) \(source[nameRange])")
         }
 
-        let localizedPattern = try NSRegularExpression(pattern: #"(?<![\w])String\(\s*localized:"#)
+        let localizedPattern = try NSRegularExpression(pattern: #"(?<![\w])String(?:\.init)?\s*\(\s*localized:"#)
         let unshadowedLabels = ["table:", "bundle:", "locale:", "options:"]
         localizedPattern.enumerateMatches(in: source, range: fullRange) { match, _, _ in
             guard let match,
@@ -341,7 +362,19 @@ struct LocalizationCoverageTests {
                 switch top {
                 case .code(let depth):
                     if character == "\"" {
-                        stack.append(.string)
+                        stack.append(.string(rawHashes: 0))
+                    } else if character == "#" {
+                        var cursor = index
+                        var hashes = 0
+                        while cursor < source.endIndex, source[cursor] == "#" {
+                            hashes += 1
+                            cursor = source.index(after: cursor)
+                        }
+                        if cursor < source.endIndex, source[cursor] == "\"" {
+                            stack.append(.string(rawHashes: hashes))
+                            index = source.index(after: cursor)
+                            continue
+                        }
                     } else if character == "(" {
                         stack[stack.count - 1] = .code(depth + 1)
                     } else if character == ")" {
@@ -367,22 +400,31 @@ struct LocalizationCoverageTests {
                     }
                     index = source.index(after: index)
 
-                case .string:
-                    if character == "\\" {
-                        let next = source.index(after: index)
-                        if next < source.endIndex {
-                            if source[next] == "(" {
-                                hasInterpolation = true
-                                stack.append(.code(1))
-                            }
-                            index = source.index(after: next)
+                case .string(let rawHashes):
+                    if character == "\"" {
+                        let afterQuote = source.index(after: index)
+                        if let afterClose = matchHashes(from: afterQuote, count: rawHashes) {
+                            stack.removeLast()
+                            index = afterClose
                         } else {
-                            index = next
+                            index = afterQuote
+                        }
+                    } else if character == "\\" {
+                        let afterSlash = source.index(after: index)
+                        if let afterHashes = matchHashes(from: afterSlash, count: rawHashes) {
+                            if afterHashes < source.endIndex {
+                                if source[afterHashes] == "(" {
+                                    hasInterpolation = true
+                                    stack.append(.code(1))
+                                }
+                                index = source.index(after: afterHashes)
+                            } else {
+                                index = afterHashes
+                            }
+                        } else {
+                            index = afterSlash
                         }
                     } else {
-                        if character == "\"" {
-                            stack.removeLast()
-                        }
                         index = source.index(after: index)
                     }
                 }
