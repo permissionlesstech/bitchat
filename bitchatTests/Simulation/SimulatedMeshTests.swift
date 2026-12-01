@@ -314,17 +314,20 @@ struct SimulatedMeshTests {
 
         // Positive control — proves the refusal above was the containment
         // rule and not duplicate suppression: once bob holds no live link,
-        // the very same replayed announce on the very same link does take
-        // effect. (Long-standing accepted residual: a stolen link carries
-        // only Noise ciphertext, and the rebind retires the link's proof.)
+        // a replayed announce on the very same link does take effect.
+        // (Long-standing accepted residual: a stolen link carries only
+        // Noise ciphertext, and the rebind retires the link's proof.)
         alice.service.emitLinkEvent(.centralLinkEnded(centralUUID: mesh.linkUUID(from: 1, at: 0)))
         alice.service._test_fenceEngine()
         bob.service._test_resetAnnounceThrottle()
-        mesh.forceAnnounce(from: 1)
+        // Both announces can get the same millisecond timestamp. The new
+        // nickname changes the payload, so ingress sees a new packet.
+        bob.service.setNickname("bobby")
+        mesh.pump()
         let secondReplay = mesh.emittedPackets(from: 1).last {
             $0.type == MessageType.announce.rawValue && $0.ttl == TransportConfig.messageTTLDefault
         }
-        #expect(secondReplay?.timestamp != replay.timestamp)
+        #expect(secondReplay?.payload != replay.payload)
         if let secondReplay {
             alice.service._test_ingestFrame(secondReplay, link: malloryLink)
             mesh.pump()
