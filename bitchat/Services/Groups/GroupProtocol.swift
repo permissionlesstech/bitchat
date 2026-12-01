@@ -1051,6 +1051,10 @@ enum GroupCrypto {
         case crewCheckIn = 0x0B
         /// 64-byte Ed25519 signature by `senderSigningKey` binding `0x0A` / `0x0B` to this message.
         case crewTelemetrySig = 0x0C
+        /// Optional 64-byte Ed25519 signature over `messageSigningContentV2` binding
+        /// `senderNickname` and length-prefixed fields; ignored by legacy clients so
+        /// `0x06` remains wire-compatible during rolling upgrades.
+        case signatureV2 = 0x0D
     }
 
     static func crewTelemetrySigningContent(
@@ -1210,7 +1214,14 @@ enum GroupCrypto {
         key: Data,
         sign: (Data) -> Data?
     ) throws -> Data {
-        let signingContent = messageSigningContentV2(
+        let legacySigningContent = messageSigningContent(
+            groupID: groupID,
+            epoch: epoch,
+            messageID: messageID,
+            timestampMs: timestampMs,
+            content: content
+        )
+        let v2SigningContent = messageSigningContentV2(
             groupID: groupID,
             epoch: epoch,
             messageID: messageID,
@@ -1218,7 +1229,8 @@ enum GroupCrypto {
             timestampMs: timestampMs,
             content: content
         )
-        guard let signature = sign(signingContent), signature.count == 64 else {
+        guard let signature = sign(legacySigningContent), signature.count == 64,
+              let signatureV2 = sign(v2SigningContent), signatureV2.count == 64 else {
             throw GroupCryptoError.signingFailed
         }
 
@@ -1229,6 +1241,7 @@ enum GroupCrypto {
         try GroupTLV.put(InnerField.timestamp.rawValue, GroupTLV.timestampData(timestampMs), into: &inner)
         try GroupTLV.put(InnerField.content.rawValue, Data(content.utf8), into: &inner)
         try GroupTLV.put(InnerField.signature.rawValue, signature, into: &inner)
+        try GroupTLV.put(InnerField.signatureV2.rawValue, signatureV2, into: &inner)
         if let binding = senderNostrBinding,
            binding.nostrPubkey.count == 32,
            binding.ed25519Signature.count == 64,
@@ -1309,6 +1322,7 @@ enum GroupCrypto {
         var timestampMs: UInt64?
         var content: String?
         var signature: Data?
+        var signatureV2: Data?
         var senderNostrPubkeyBytes: Data?
         var senderNostrSigningSig: Data?
         var senderNostrSchnorrSig: Data?
@@ -1329,6 +1343,8 @@ enum GroupCrypto {
                 content = String(data: value, encoding: .utf8)
             case .signature where value.count == 64:
                 signature = value
+            case .signatureV2 where value.count == 64:
+                signatureV2 = value
             case .senderNostrPubkey where value.count == 32:
                 senderNostrPubkeyBytes = value
             case .senderNostrSigningSig where value.count == 64:
@@ -1352,14 +1368,6 @@ enum GroupCrypto {
               let content,
               let signature else { throw GroupCryptoError.malformedPayload }
 
-        let signingContentV2 = messageSigningContentV2(
-            groupID: envelope.groupID,
-            epoch: envelope.epoch,
-            messageID: messageID,
-            senderNickname: senderNickname,
-            timestampMs: timestampMs,
-            content: content
-        )
         let signingContentV1 = messageSigningContent(
             groupID: envelope.groupID,
             epoch: envelope.epoch,
@@ -1367,9 +1375,21 @@ enum GroupCrypto {
             timestampMs: timestampMs,
             content: content
         )
-        guard verify(signature: signature, for: signingContentV2, publicKey: senderSigningKey)
-                || verify(signature: signature, for: signingContentV1, publicKey: senderSigningKey) else {
+        guard verify(signature: signature, for: signingContentV1, publicKey: senderSigningKey) else {
             throw GroupCryptoError.badSenderSignature
+        }
+        if let signatureV2 {
+            let signingContentV2 = messageSigningContentV2(
+                groupID: envelope.groupID,
+                epoch: envelope.epoch,
+                messageID: messageID,
+                senderNickname: senderNickname,
+                timestampMs: timestampMs,
+                content: content
+            )
+            guard verify(signature: signatureV2, for: signingContentV2, publicKey: senderSigningKey) else {
+                throw GroupCryptoError.badSenderSignature
+            }
         }
 
         // Verify sender's Ed25519 telemetry signature before trusting location or check-in pins.

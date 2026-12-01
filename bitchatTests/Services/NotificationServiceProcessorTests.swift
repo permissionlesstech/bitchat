@@ -281,7 +281,7 @@ struct NotificationServiceProcessorTests {
             pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
         ))
 
-        // 3. v2 group message signing binds senderNickname
+        // 3. v2 group message signing emits legacy v1 (0x06) + supplementary v2 (0x0D) signatures
         let sealedData = try GroupCrypto.sealMessage(
             content: "hello team",
             messageID: "msg-1",
@@ -297,6 +297,75 @@ struct NotificationServiceProcessorTests {
         let opened = try GroupCrypto.openMessage(envelope, key: epochKey)
         #expect(opened.senderNickname == "Alice")
         #expect(opened.content == "hello team")
+
+        // Verify legacy v1 (0x06) signature is valid on its own (older clients ignore 0x0D)
+        let symmetricKey = SymmetricKey(data: epochKey)
+        var aad = group.groupID
+        var epochBE = UInt32(1).bigEndian
+        withUnsafeBytes(of: &epochBE) { aad.append(contentsOf: $0) }
+        let sealedBox = try ChaChaPoly.SealedBox(
+            nonce: try ChaChaPoly.Nonce(data: envelope.nonce),
+            ciphertext: envelope.ciphertext.prefix(envelope.ciphertext.count - 16),
+            tag: envelope.ciphertext.suffix(16)
+        )
+        let innerBytes = try ChaChaPoly.open(sealedBox, using: symmetricKey, authenticating: aad)
+        var innerFields: [(UInt8, Data)] = []
+        var cursor = innerBytes.startIndex
+        while cursor < innerBytes.endIndex {
+            let fieldType = innerBytes[cursor]
+            let lenStart = innerBytes.index(after: cursor)
+            let valStart = innerBytes.index(lenStart, offsetBy: 2)
+            let length = (Int(innerBytes[lenStart]) << 8) | Int(innerBytes[innerBytes.index(after: lenStart)])
+            let valEnd = innerBytes.index(valStart, offsetBy: length)
+            innerFields.append((fieldType, Data(innerBytes[valStart..<valEnd])))
+            cursor = valEnd
+        }
+        let sigV1 = try #require(innerFields.first(where: { $0.0 == 0x06 })?.1)
+        let sigV2 = try #require(innerFields.first(where: { $0.0 == 0x0D })?.1)
+        #expect(GroupCrypto.verify(
+            signature: sigV1,
+            for: GroupCrypto.messageSigningContent(
+                groupID: group.groupID,
+                epoch: 1,
+                messageID: "msg-1",
+                timestampMs: 1_750_000_000_000,
+                content: "hello team"
+            ),
+            publicKey: creatorKey.publicKey.rawRepresentation
+        ))
+        #expect(GroupCrypto.verify(
+            signature: sigV2,
+            for: GroupCrypto.messageSigningContentV2(
+                groupID: group.groupID,
+                epoch: 1,
+                messageID: "msg-1",
+                senderNickname: "Alice",
+                timestampMs: 1_750_000_000_000,
+                content: "hello team"
+            ),
+            publicKey: creatorKey.publicKey.rawRepresentation
+        ))
+        // Tampering with senderNickname breaks v2 verification even though v1 didn't sign nickname
+        var tamperedInner = Data()
+        for (fieldType, value) in innerFields {
+            let newVal = fieldType == 0x03 ? Data("Eve".utf8) : value
+            tamperedInner.append(fieldType)
+            var lenBE = UInt16(newVal.count).bigEndian
+            withUnsafeBytes(of: &lenBE) { tamperedInner.append(contentsOf: $0) }
+            tamperedInner.append(newVal)
+        }
+        let reSealed = try ChaChaPoly.seal(tamperedInner, using: symmetricKey, authenticating: aad)
+        var tamperedCiphertext = reSealed.ciphertext
+        tamperedCiphertext.append(reSealed.tag)
+        let tamperedEnvelope = GroupMessageEnvelope(
+            groupID: group.groupID,
+            epoch: 1,
+            nonce: Data(reSealed.nonce),
+            ciphertext: tamperedCiphertext
+        )
+        #expect(throws: GroupCryptoError.badSenderSignature) {
+            _ = try GroupCrypto.openMessage(tamperedEnvelope, key: epochKey)
+        }
     }
 
     @Test func bleFragmentAssemblyBufferEnforcesGlobalByteCapAndOffsetSlices() {

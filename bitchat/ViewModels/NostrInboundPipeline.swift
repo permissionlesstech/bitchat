@@ -185,7 +185,7 @@ extension NostrInboundPipelineContext {
     }
 }
 
-extension ChatViewModel: NostrInboundPipelineContext {
+extension ChatViewModel {
     // `currentGeohash`, the identity/blocking members, key mapping, and the
     // inbound message handlers already have witnesses on `ChatViewModel`.
     // The members below flatten nested service accesses into intent-named calls.
