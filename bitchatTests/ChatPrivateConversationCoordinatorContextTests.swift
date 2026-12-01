@@ -223,8 +223,21 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         meshReadReceipts.append((receipt.originalMessageID, peerID))
     }
 
+    var geoDMConfirmDecision: Bool = true
+
     func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
         geoPrivateMessages.append((content, recipientHex, messageID))
+    }
+
+    func sendGeohashPrivateMessageConfirmed(
+        _ content: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        messageID: String,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        geoPrivateMessages.append((content, recipientHex, messageID))
+        completion(geoDMConfirmDecision)
     }
 
     func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
@@ -2005,5 +2018,78 @@ struct ChatPrivateConversationCoordinatorContextTests {
         context.blockedPeers.insert(PeerID(hexData: peerNoiseKey))
         coordinator.exchangeNostrRouteIfEligible(with: shortPeerID)
         #expect(context.sentNostrRouteExchanges.count == 2)
+    }
+
+    @Test @MainActor
+    func sendGeohashDM_guardsQueueExpiryConfirmationAndMaxRetries() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let recipientIdentity = try NostrIdentity.generate()
+        let recipientHex = recipientIdentity.publicKeyHex
+        let peerID = PeerID(nostr_: recipientHex)
+
+        // 1. Not in a location channel and no mapped geohash -> posts local thread system error.
+        context.activeChannel = .mesh
+        coordinator.sendGeohashDM("orphan msg", to: peerID)
+        #expect(context.privateSystemMessages.last?.peerID == peerID)
+
+        // Enter a location channel.
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+
+        // 2. Unknown recipient (no nostrKeyMapping) -> marks .failed.
+        coordinator.sendGeohashDM("who?", to: peerID)
+        if case .failed = context.privateChats[peerID]?.last?.deliveryStatus {} else {
+            Issue.record("Expected failed status for unknown recipient")
+        }
+
+        // Register mapping, then test blocked recipient -> .failed + blocked notice.
+        context.nostrKeyMapping[peerID] = recipientHex
+        context.blockedNostrPubkeys.insert(recipientHex)
+        coordinator.sendGeohashDM("blocked msg", to: peerID)
+        #expect(context.privateChats[peerID]?.contains(where: {
+            if case .failed = $0.deliveryStatus { return true }
+            return false
+        }) == true)
+        context.blockedNostrPubkeys.remove(recipientHex)
+
+        // 3. Self-DM (recipientHex == own geohash identity) -> .failed.
+        let selfHex = MockChatPrivateConversationContext.dummyIdentity.publicKeyHex
+        let selfPeer = PeerID(nostr_: selfHex)
+        context.nostrKeyMapping[selfPeer] = selfHex
+        coordinator.sendGeohashDM("self msg", to: selfPeer)
+        if case .failed = context.privateChats[selfPeer]?.last?.deliveryStatus {} else {
+            Issue.record("Expected failed status for self-DM")
+        }
+
+        // 4. Offline relay queues pending GeoDM; flushing >24h later expires it to .failed.
+        context.nostrRelayConnected = false
+        coordinator.sendGeohashDM("queued offline", to: peerID)
+        let queuedMsgID = try #require(context.privateChats[peerID]?.last?.id)
+        #expect(context.geoPrivateMessages.isEmpty)
+
+        coordinator.flushPendingGeohashDMs(now: Date().addingTimeInterval(25 * 3600))
+        let expiredStatus = context.privateChats[peerID]?.first(where: { $0.id == queuedMsgID })?.deliveryStatus
+        if case .failed = expiredStatus {} else {
+            Issue.record("Expected expired queued GeoDM to fail after 24h")
+        }
+
+        // 5. Online relay with OK confirmation transitions .sending -> .sent.
+        context.nostrRelayConnected = true
+        context.geoDMConfirmDecision = true
+        coordinator.sendGeohashDM("confirmed online", to: peerID)
+        let confirmedMsgID = try #require(context.privateChats[peerID]?.last?.id)
+        #expect(context.privateChats[peerID]?.first(where: { $0.id == confirmedMsgID })?.deliveryStatus == .sent)
+
+        // 6. Repeated relay rejections (8 attempts) fail terminally.
+        context.geoDMConfirmDecision = false
+        coordinator.sendGeohashDM("flaky relay", to: peerID)
+        let flakyMsgID = try #require(context.privateChats[peerID]?.last?.id)
+        for _ in 0..<7 {
+            coordinator.flushPendingGeohashDMs()
+        }
+        let finalStatus = context.privateChats[peerID]?.first(where: { $0.id == flakyMsgID })?.deliveryStatus
+        if case .failed = finalStatus {} else {
+            Issue.record("Expected terminal failure after 8 rejected GeoDM attempts")
+        }
     }
 }

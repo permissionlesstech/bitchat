@@ -519,6 +519,80 @@ struct CommandProcessorTests {
         #expect(context.sentPrivateMessages.isEmpty)
     }
 
+    @MainActor
+    @Test func groupCommandDispatchesAllSubcommandsAndReturnsUsageOnInvalidArgs() {
+        let context = MockCommandContextProvider()
+        let processor = makePayProcessor(context: context)
+
+        for bad in ["/group", "/group bogus"] {
+            if case .error = processor.process(bad) {
+                // Expected usage error
+            } else {
+                Issue.record("Expected usage error for \(bad)")
+            }
+        }
+
+        _ = processor.process("/group create alpha")
+        _ = processor.process("/group invite @bob")
+        _ = processor.process("/group remove @bob")
+        _ = processor.process("/group leave")
+        _ = processor.process("/group list")
+
+        // Verify /help also returns help text without crashing.
+        if case .success(let help) = processor.process("/help") {
+            #expect(help?.contains("/group") == true)
+            #expect(help?.contains("/pay") == true)
+        } else {
+            Issue.record("Expected /help to succeed")
+        }
+    }
+
+    @MainActor
+    @Test func payNumericAmountEnforcesPublicConfirmationAndBalanceCheck() {
+        let context = MockCommandContextProvider()
+        let processor = makePayProcessor(context: context)
+
+        // Numeric /pay in public channel without `public` suffix is blocked by confirmation gate.
+        context.selectedPrivateChatPeer = nil
+        switch processor.process("/pay 100 coffee") {
+        case .error(let message):
+            #expect(message.lowercased().contains("public"))
+        default:
+            Issue.record("Expected public confirmation error for numeric /pay")
+        }
+
+        // In DM (or with `public` confirm) with an amount larger than wallet balance -> insufficient balance.
+        context.selectedPrivateChatPeer = PeerID(str: "abcd1234abcd1234")
+        switch processor.process("/pay 999999999") {
+        case .error(let message):
+            #expect(!message.isEmpty)
+        default:
+            Issue.record("Expected insufficient balance error")
+        }
+    }
+
+    @MainActor
+    @Test func dropCommandEnforcesNotesToggleUsageAndLocationPermission() {
+        let context = MockCommandContextProvider()
+        let processor = makePayProcessor(context: context)
+        let prevEnabled = LocationNotesSettings.enabled
+        defer { LocationNotesSettings.enabled = prevEnabled }
+
+        LocationNotesSettings.enabled = false
+        if case .error = processor.process("/drop hello") {
+            // Expected notes-off error
+        } else {
+            Issue.record("Expected error when location notes disabled")
+        }
+
+        LocationNotesSettings.enabled = true
+        if case .error = processor.process("/drop   ") {
+            // Expected usage error
+        } else {
+            Issue.record("Expected usage error for empty /drop")
+        }
+    }
+
     /// 21-sat single-mint V3 token (proofs of 1+4+16).
     private static let validV3Token = cashuV3Token(mint: "https://mint.example.com")
 

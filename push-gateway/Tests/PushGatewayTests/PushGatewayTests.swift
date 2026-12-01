@@ -1348,6 +1348,250 @@ struct PushGatewayTests {
             #expect(!store.hasSeenEvent(id))
         }
     }
+
+    @Test func httpParserStatusTextAndRouterErrorPaths() async throws {
+        // 1. parseHTTPRequest handles query strings, case-insensitive headers, bodies, and malformed inputs.
+        #expect(PushGatewayRouter.parseHTTPRequest(Data("GET /health HTTP/1.1".utf8)) == nil)
+        #expect(PushGatewayRouter.parseHTTPRequest(Data("BADLINE\r\n\r\n".utf8)) == nil)
+        let rawPost = Data("POST /v1/register?foo=1 HTTP/1.1\r\nHost: push.example.com\r\nX-Custom:  abc \r\nContent-Type: application/json\r\n\r\n{\"a\":1}".utf8)
+        let parsed = try #require(PushGatewayRouter.parseHTTPRequest(rawPost))
+        #expect(parsed.method == "POST")
+        #expect(parsed.path == "/v1/register")
+        #expect(parsed.header("HOST") == "push.example.com")
+        #expect(parsed.header("x-custom") == "abc")
+        #expect(parsed.body == Data("{\"a\":1}".utf8))
+
+        // 2. HTTPResponse.statusText covers all documented HTTP codes and fallback.
+        for (code, expected) in [
+            (200, "OK"), (400, "Bad Request"), (401, "Unauthorized"), (403, "Forbidden"),
+            (404, "Not Found"), (405, "Method Not Allowed"), (413, "Payload Too Large"),
+            (429, "Too Many Requests"), (502, "Bad Gateway"), (503, "Service Unavailable"),
+            (418, "Error")
+        ] {
+            #expect(HTTPResponse(statusCode: code, body: Data()).statusText == expected)
+        }
+
+        // 3. Router handles /health, 404 unknown route, 405 wrong method, 401 missing auth.
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+        let router = PushGatewayRouter(
+            store: RegistrationStore(),
+            apns: apns,
+            allowedOrigins: ["https://push.example.com"],
+            relayCountProvider: { 3 },
+            region: "sjc"
+        )
+        let health = await router.handle(HTTPRequest(method: "GET", path: "/health", headers: [:], body: Data()))
+        #expect(health.statusCode == 200)
+        let notFound = await router.handle(HTTPRequest(method: "GET", path: "/nonexistent", headers: [:], body: Data()))
+        #expect(notFound.statusCode == 404)
+        let wrongMethod = await router.handle(HTTPRequest(method: "GET", path: "/v1/register", headers: [:], body: Data()))
+        #expect(wrongMethod.statusCode == 404)
+        let unauth = await router.handle(HTTPRequest(method: "POST", path: "/v1/unregister", headers: [:], body: Data()))
+        #expect(unauth.statusCode == 401)
+    }
+
+    @Test func nip98HostHeaderNormalizationAndFailurePaths() throws {
+        let key = try BitSecp256k1.SchnorrPrivateKey()
+        let pubkeyHex = key.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+        let now = Date()
+        let nowSec = Int(now.timeIntervalSince1970)
+        let body = Data("{\"hello\":\"world\"}".utf8)
+
+        // 1. Default port stripping in requestHost (:443 and :80) and custom port matching.
+        let httpsAuth = try makeSignedNIP98Header(
+            key: key,
+            url: "https://push.example.com:443/v1/register",
+            method: "POST",
+            body: body,
+            createdAt: nowSec
+        )
+        let verifiedDefaultPort = try NIP98Verifier.verify(
+            authorizationHeader: httpsAuth,
+            expectedMethod: "POST",
+            expectedPath: "/v1/register",
+            allowedOrigins: [],
+            requestHost: "PUSH.EXAMPLE.COM:443",
+            requestBody: body,
+            requirePayloadHash: true,
+            now: now
+        )
+        #expect(verifiedDefaultPort == pubkeyHex)
+
+        let httpAuth = try makeSignedNIP98Header(
+            key: key,
+            url: "http://push.example.com:80/v1/register",
+            method: "POST",
+            body: body,
+            createdAt: nowSec
+        )
+        let verifiedHTTP = try NIP98Verifier.verify(
+            authorizationHeader: httpAuth,
+            expectedMethod: "POST",
+            expectedPath: "/v1/register",
+            allowedOrigins: [],
+            requestHost: "push.example.com:80",
+            requestBody: body,
+            requirePayloadHash: true,
+            now: now
+        )
+        #expect(verifiedHTTP == pubkeyHex)
+
+        let customPortAuth = try makeSignedNIP98Header(
+            key: key,
+            url: "https://push.example.com:8443/v1/register",
+            method: "POST",
+            body: body,
+            createdAt: nowSec
+        )
+        #expect(throws: NIP98Error.self) {
+            _ = try NIP98Verifier.verify(
+                authorizationHeader: customPortAuth,
+                expectedMethod: "POST",
+                expectedPath: "/v1/register",
+                allowedOrigins: [],
+                requestHost: "other.example.com:8443",
+                requestBody: body,
+                requirePayloadHash: true,
+                now: now
+            )
+        }
+
+        // 2. Explicit failure branches: missing header, bad base64, bad JSON, expired timestamp, method mismatch, bad payload hash.
+        #expect(throws: NIP98Error.missingAuthHeader) {
+            _ = try NIP98Verifier.verify(authorizationHeader: nil, expectedMethod: "POST", expectedPath: "/v1/register")
+        }
+        #expect(throws: NIP98Error.invalidBase64) {
+            _ = try NIP98Verifier.verify(authorizationHeader: "Nostr !!!not-base64!!!", expectedMethod: "POST", expectedPath: "/v1/register")
+        }
+        #expect(throws: NIP98Error.invalidEventJSON) {
+            _ = try NIP98Verifier.verify(
+                authorizationHeader: "Nostr " + Data("{}".utf8).base64EncodedString(),
+                expectedMethod: "POST",
+                expectedPath: "/v1/register"
+            )
+        }
+        #expect(throws: NIP98Error.expiredTimestamp) {
+            _ = try NIP98Verifier.verify(
+                authorizationHeader: httpsAuth,
+                expectedMethod: "POST",
+                expectedPath: "/v1/register",
+                allowedOrigins: ["https://push.example.com"],
+                requestBody: body,
+                requirePayloadHash: true,
+                now: now.addingTimeInterval(3600)
+            )
+        }
+        #expect(throws: NIP98Error.methodMismatch) {
+            _ = try NIP98Verifier.verify(
+                authorizationHeader: httpsAuth,
+                expectedMethod: "DELETE",
+                expectedPath: "/v1/register",
+                allowedOrigins: ["https://push.example.com"],
+                requestBody: body,
+                requirePayloadHash: true,
+                now: now
+            )
+        }
+        #expect(throws: NIP98Error.payloadMismatch) {
+            _ = try NIP98Verifier.verify(
+                authorizationHeader: httpsAuth,
+                expectedMethod: "POST",
+                expectedPath: "/v1/register",
+                allowedOrigins: ["https://push.example.com"],
+                requestBody: Data("tampered".utf8),
+                requirePayloadHash: true,
+                now: now
+            )
+        }
+        for err in [
+            NIP98Error.missingAuthHeader, .invalidBase64, .invalidEventJSON, .wrongKind,
+            .expiredTimestamp, .methodMismatch, .urlMismatch, .payloadMismatch, .invalidSignature
+        ] {
+            #expect(err.errorDescription?.isEmpty == false)
+        }
+    }
+
+    @Test func clusterPeerURLCanonicalizationAndConfigBuilders() throws {
+        // 1. ClusterDNS.canonicalizeIPv6 normalizes bracketed/expanded IPv6 and rejects invalid strings.
+        #expect(ClusterDNS.canonicalizeIPv6("[FDAA:0000:0001::0001]") == "fdaa:0:1::1")
+        #expect(ClusterDNS.canonicalizeIPv6("127.0.0.1") == nil)
+        #expect(ClusterDNS.canonicalizeIPv6("") == nil)
+
+        // 2. ClusterPeer.fromURL handles IPv4, IPv6, default ports, and missing hosts.
+        let v4 = try #require(ClusterPeer.fromURL(URL(string: "http://10.0.0.1:8787")!))
+        #expect(v4.nodeID == "10.0.0.1:8787")
+        let v6 = try #require(ClusterPeer.fromURL(URL(string: "https://[FDAA:0:1::1]")!))
+        #expect(v6.nodeID == "fdaa:0:1::1:443")
+        #expect(ClusterPeer.fromURL(URL(string: "/relative/only")!) == nil)
+
+        // 3. staticPeers includes selfPeer automatically if omitted.
+        let staticCfg = try #require(ClusterConfiguration.staticPeers(
+            selfURL: URL(string: "http://127.0.0.1:8080")!,
+            peerURLs: [URL(string: "http://127.0.0.2:8080")!],
+            authToken: "tok"
+        ))
+        let discoveredStatic = staticCfg.peerDiscovery()
+        #expect(discoveredStatic.count == 2)
+        #expect(discoveredStatic.contains(staticCfg.selfPeer))
+
+        // 4. fly6PN with privateIPOverride builds a valid selfPeer and peerDiscovery closure.
+        let flyCfg = try #require(ClusterConfiguration.fly6PN(
+            appName: "nonexistent-test-app-xyz",
+            port: 8787,
+            authToken: "tok",
+            privateIPOverride: "FDAA:0:1::1"
+        ))
+        #expect(flyCfg.selfPeer.nodeID == "fdaa:0:1::1")
+        let flyPeers = flyCfg.peerDiscovery()
+        #expect(flyPeers.contains(flyCfg.selfPeer))
+
+        // 5. Coordinator start() + stop() lifecycle runs cleanly without leaking timers.
+        let coordinator = ClusterCoordinator(
+            config: staticCfg,
+            store: RegistrationStore(),
+            sendRequest: { _ in (Data(), 200) }
+        )
+        coordinator.start()
+        coordinator.stop()
+    }
+
+    @Test func relayWatcherControlFramesAndLifecycle() throws {
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+        let watcher = RelayWatcher(relayURLs: [], store: RegistrationStore(), apns: apns)
+        watcher.start()
+        defer { watcher.stop() }
+
+        // Control frames and malformed inputs must never crash or corrupt state.
+        watcher.handleRelayMessage("not json at all")
+        watcher.handleRelayMessage("{}")
+        watcher.handleRelayMessage("[]")
+        watcher.handleRelayMessage(#"["NOTICE","rate limited"]"#)
+        watcher.handleRelayMessage(#"["CLOSED","sub-1","auth-required"]"#)
+        watcher.handleRelayMessage(#"["OK","evt-1",true,""]"#)
+        watcher.handleRelayMessage(#"["UNKNOWN","payload"]"#)
+    }
 }
 
 private final class LockedValue<T: Sendable>: @unchecked Sendable {

@@ -374,4 +374,190 @@ struct GroupStoreTests {
         let verified = GroupStore(keychain: keychain, fileURL: fileURL)
         #expect(Set(verified.groups.map(\.groupID)) == Set([existing.groupID, added.groupID]))
     }
+
+    // MARK: - Async Cold Launch Hydration
+
+    @Test func asyncLoadRestoresGroupsAndCachesKeys() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let creator = makeMember(seed: 0x11, nickname: "me")
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL)
+        let saved = try #require(initial.createGroup(named: "async-group", creator: creator))
+        let savedKey = try #require(initial.key(forGroupID: saved.groupID))
+        AppSupportFileStore.drainPendingWrites()
+
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, loadSynchronously: false)
+        #expect(!store.hasCompleteRosterState)
+
+        let settled = await TestHelpers.waitUntil({ store.hasCompleteRosterState }, timeout: TestConstants.longTimeout)
+        #expect(settled)
+        #expect(store.groups == [saved])
+
+        // Keys must already be cached in memory from the off-main preload.
+        let readsBefore = keychain.getIdentityKeyCallCount
+        #expect(store.key(forGroupID: saved.groupID) == savedKey)
+        #expect(keychain.getIdentityKeyCallCount == readsBefore)
+    }
+
+    @Test func asyncLoadMergesConcurrentUpsertAndPersistsAfterSettle() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL)
+        let diskGroup = try #require(initial.createGroup(named: "disk", creator: makeMember(seed: 0x21)))
+        AppSupportFileStore.drainPendingWrites()
+
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, loadSynchronously: false)
+        // Mutate immediately while async load is pending — triggers `needsPersistAfterLoad`.
+        let liveGroup = try #require(store.createGroup(named: "live", creator: makeMember(seed: 0x22)))
+
+        let settled = await TestHelpers.waitUntil(
+            { store.hasCompleteRosterState && store.groups.count == 2 },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(settled)
+        #expect(Set(store.groups.map(\.groupID)) == Set([diskGroup.groupID, liveGroup.groupID]))
+
+        AppSupportFileStore.drainPendingWrites()
+        let reloaded = GroupStore(keychain: keychain, fileURL: fileURL)
+        #expect(Set(reloaded.groups.map(\.groupID)) == Set([diskGroup.groupID, liveGroup.groupID]))
+    }
+
+    @Test func asyncLoadDoesNotResurrectGroupRemovedWhilePending() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL)
+        let doomed = try #require(initial.createGroup(named: "doomed", creator: makeMember(seed: 0x31)))
+        let survivor = try #require(initial.createGroup(named: "survivor", creator: makeMember(seed: 0x32)))
+        AppSupportFileStore.drainPendingWrites()
+
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, loadSynchronously: false)
+        store.removeGroup(withID: doomed.groupID)
+
+        let settled = await TestHelpers.waitUntil({ store.hasCompleteRosterState }, timeout: TestConstants.longTimeout)
+        #expect(settled)
+        #expect(store.groups.map(\.groupID) == [survivor.groupID])
+        #expect(store.key(forGroupID: doomed.groupID) == nil)
+    }
+
+    @Test func asyncLoadIsInvalidatedByPanicWipeBeforeCompletion() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL)
+        _ = try #require(initial.createGroup(named: "pre-wipe", creator: makeMember(seed: 0x41)))
+        AppSupportFileStore.drainPendingWrites()
+
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, loadSynchronously: false)
+        store.wipe()
+
+        // Allow any in-flight async load callback to run; generation mismatch must drop it.
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(store.hasCompleteRosterState)
+        #expect(store.groups.isEmpty)
+    }
+
+    @Test func asyncLoadMarksUnavailableOnLockedKeychainAndPreservesDiskState() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL)
+        let saved = try #require(initial.createGroup(named: "locked", creator: makeMember(seed: 0x51)))
+        AppSupportFileStore.drainPendingWrites()
+
+        keychain.simulatedReadError = .deviceLocked
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, loadSynchronously: false)
+
+        // Wait until async load settles (still unavailable so hasCompleteRosterState stays false).
+        try await Task.sleep(nanoseconds: 80_000_000)
+        #expect(!store.hasCompleteRosterState)
+        #expect(store.groups.isEmpty)
+
+        // Unlock and verify disk data was never clobbered.
+        keychain.simulatedReadError = nil
+        let verified = GroupStore(keychain: keychain, fileURL: fileURL)
+        #expect(verified.groups.map(\.groupID) == [saved.groupID])
+    }
+
+    @Test func asyncLoadHandlesMissingFileAndCorruptJSON() async throws {
+        let keychain = MockKeychain()
+        let missingURL = tempFileURL()
+        let emptyStore = GroupStore(keychain: keychain, fileURL: missingURL, loadSynchronously: false)
+        let emptySettled = await TestHelpers.waitUntil({ emptyStore.hasCompleteRosterState }, timeout: TestConstants.longTimeout)
+        #expect(emptySettled)
+        #expect(emptyStore.groups.isEmpty)
+
+        let corruptURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: corruptURL.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(at: corruptURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("not valid json".utf8).write(to: corruptURL)
+
+        let corruptStore = GroupStore(keychain: keychain, fileURL: corruptURL, loadSynchronously: false)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        #expect(!corruptStore.hasCompleteRosterState)
+        #expect(corruptStore.groups.isEmpty)
+    }
+
+    // MARK: - Nostr Pubkey Updates & Admin/Crew Rotation
+
+    @Test func updateMemberNostrPubkeysNormalizesValidatesAndRespectsOverwriteFlag() throws {
+        let store = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let creator = makeMember(seed: 0x61, nickname: "creator")
+        let peer = makeMember(seed: 0x62, nickname: "peer")
+        let group = try #require(store.createGroup(named: "hybrid", creator: creator))
+        #expect(!store.hasActiveMultiMemberGroup)
+        #expect(store.updateRoster(groupID: group.groupID, members: [creator, peer]) != nil)
+        #expect(store.hasActiveMultiMemberGroup)
+
+        // Malformed hex is ignored.
+        #expect(!store.updateMemberNostrPubkeys(groupID: group.groupID, updates: [peer.fingerprint: "not-hex"]))
+
+        let keyA = String(repeating: "A", count: 64)
+        let keyB = String(repeating: "b", count: 64)
+        #expect(store.updateMemberNostrPubkeys(groupID: group.groupID, updates: [peer.fingerprint: "  \(keyA) \n"]))
+        #expect(store.group(withID: group.groupID)?.members.last?.nostrPubkeyHex == keyA.lowercased())
+
+        // Without overwriteExisting, existing key is preserved.
+        #expect(!store.updateMemberNostrPubkeys(groupID: group.groupID, updates: [peer.fingerprint: keyB], overwriteExisting: false))
+        #expect(store.group(withID: group.groupID)?.members.last?.nostrPubkeyHex == keyA.lowercased())
+
+        // With overwriteExisting, existing key updates.
+        #expect(store.updateMemberNostrPubkeys(groupID: group.groupID, updates: [peer.fingerprint: keyB], overwriteExisting: true))
+        #expect(store.group(withID: group.groupID)?.members.last?.nostrPubkeyHex == keyB)
+    }
+
+    @Test func rotateKeyPrunesRemovedAdminsFallsBackToCreatorAndUpdatesCrewMode() throws {
+        let store = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let creator = makeMember(seed: 0x71, nickname: "creator")
+        let coAdmin = makeMember(seed: 0x72, nickname: "coAdmin")
+        let member = makeMember(seed: 0x73, nickname: "member")
+        let group = try #require(store.createGroup(named: "ops-crew", creator: creator))
+        #expect(store.updateRoster(groupID: group.groupID, members: [creator, coAdmin, member]) != nil)
+
+        // Promote coAdmin and enable crew mode.
+        let r1 = try #require(store.rotateKey(
+            groupID: group.groupID,
+            members: [creator, coAdmin, member],
+            adminFingerprints: [coAdmin.fingerprint],
+            crewModeEnabled: true
+        ))
+        #expect(r1.group.adminFingerprints == [coAdmin.fingerprint])
+        #expect(r1.group.crewModeEnabled)
+
+        // Removing the sole admin falls back to creatorFingerprint.
+        let r2 = try #require(store.rotateKey(
+            groupID: group.groupID,
+            members: [creator, member],
+            crewModeEnabled: false
+        ))
+        #expect(r2.group.adminFingerprints == [creator.fingerprint])
+        #expect(!r2.group.crewModeEnabled)
+    }
 }

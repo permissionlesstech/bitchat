@@ -25,6 +25,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// Paces outbound acks. Defaults to an isolated pacer so tests don't
         /// serialize behind each other; `live` passes the process-wide one.
         let ackPacer: AckPacer
+        let peerInteropStore: NostrPeerInteropStore
 
         init(
             notificationCenter: NotificationCenter,
@@ -37,7 +38,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
             sendEventImmediately: (@MainActor (NostrEvent, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
             scheduleAfter: @escaping @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void,
             relayConnectivity: @escaping @MainActor () -> AnyPublisher<Bool, Never>,
-            ackPacer: AckPacer? = nil
+            ackPacer: AckPacer? = nil,
+            peerInteropStore: NostrPeerInteropStore = .shared
         ) {
             self.notificationCenter = notificationCenter
             self.loadFavorites = loadFavorites
@@ -55,6 +57,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             // scheduler, so tests that step scheduleAfter manually keep
             // control of the ack cadence.
             self.ackPacer = ackPacer ?? AckPacer(scheduleAfter: scheduleAfter)
+            self.peerInteropStore = peerInteropStore
         }
 
         @MainActor
@@ -441,7 +444,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 return
             }
             SecureLogger.debug("NostrTransport: preparing PM to \(recipientNpub.prefix(16))… id=\(messageID.prefix(8))…", category: .nostr)
-            let wireMode = NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)
+            let wireMode = dependencies.peerInteropStore.mode(forPubkeyHex: recipientHex)
             if wireMode == .standardNIP17Plaintext {
                 sendNIP17PlaintextConfirmed(
                     content: content,
@@ -941,7 +944,7 @@ extension NostrTransport {
             case .readDirect(let receipt, let peerID):
                 guard let recipientNpub = resolveRecipientNpub(for: peerID),
                       let recipientHex = npubToHex(recipientNpub),
-                      NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
+                      dependencies.peerInteropStore.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
                       let senderIdentity = try? dependencies.currentIdentity() else { return }
                 SecureLogger.debug("NostrTransport: preparing READ ack id=\(receipt.originalMessageID.prefix(8))…", category: .nostr)
                 guard let ack = NostrEmbeddedBitChat.encodeAckForNostr(type: .readReceipt, messageID: receipt.originalMessageID, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
@@ -953,7 +956,7 @@ extension NostrTransport {
             case .deliveredDirect(let messageID, let peerID):
                 guard let recipientNpub = resolveRecipientNpub(for: peerID),
                       let recipientHex = npubToHex(recipientNpub),
-                      NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
+                      dependencies.peerInteropStore.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
                       let senderIdentity = try? dependencies.currentIdentity() else { return }
                 SecureLogger.debug("NostrTransport: preparing DELIVERED ack id=\(messageID.prefix(8))…", category: .nostr)
                 guard let ack = NostrEmbeddedBitChat.encodeAckForNostr(type: .delivered, messageID: messageID, recipientPeerID: peerID, senderPeerID: senderPeerID) else {

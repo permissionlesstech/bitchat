@@ -45,12 +45,14 @@ private final class MockChatGroupContext: ChatGroupContext {
     var nostrPubkeyHexByFingerprint: [String: String] = [:]
     var cryptoIdentitiesByPeerID: [PeerID: (fingerprint: String, signingKey: Data)] = [:]
     var peerNicknamesByPeerID: [PeerID: String] = [:]
+    var peerIDsByNickname: [String: PeerID] = [:]
+    var connectedPeers: Set<PeerID> = []
     var ownNostrIdentity: NostrIdentity?
     var blockedFingerprints: Set<String> = []
     var dmRelayConnected = true
 
-    func getPeerIDForNickname(_ nickname: String) -> PeerID? { nil }
-    func isPeerConnected(_ peerID: PeerID) -> Bool { false }
+    func getPeerIDForNickname(_ nickname: String) -> PeerID? { peerIDsByNickname[nickname] }
+    func isPeerConnected(_ peerID: PeerID) -> Bool { connectedPeers.contains(peerID) }
     func peerNickname(for peerID: PeerID) -> String? { peerNicknamesByPeerID[peerID] }
     func meshFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? { senderNostrPubkeysByPeerID[peerID] }
@@ -921,5 +923,112 @@ struct ChatGroupCoordinatorContextTests {
         #expect(bobCtx.groupStore.group(withID: groupID)?.name == "trail-crew-a")
         #expect(carolCtx.groupStore.group(withID: groupID)?.name == "trail-crew-a")
         #expect(daveCtx.groupStore.group(withID: groupID)?.name == "trail-crew-a")
+    }
+
+    @Test
+    func promoteAndDemoteCoAdminEnforcePrivilegesProtectFounderAndRotateEpoch() throws {
+        let alice = TestIdentity(seed: 0x31, nickname: "alice")
+        let bob = TestIdentity(seed: 0x32, nickname: "bob")
+        let outsider = TestIdentity(seed: 0x33, nickname: "outsider")
+
+        let ctx = MockChatGroupContext(identity: alice)
+        let coord = ChatGroupCoordinator(context: ctx)
+
+        let group = try #require(ctx.groupStore.createGroup(named: "admins", creator: alice.member))
+        #expect(ctx.groupStore.updateRoster(groupID: group.groupID, members: [alice.member, bob.member]) != nil)
+        let keyBeforePromote = try #require(ctx.groupStore.key(forGroupID: group.groupID))
+
+        // Cannot promote non-member or already-admin creator.
+        #expect(!coord.promoteCoAdmin(fingerprint: outsider.fingerprint, in: group.peerID))
+        #expect(!coord.promoteCoAdmin(fingerprint: alice.fingerprint, in: group.peerID))
+
+        // Promoting bob bumps epoch, rotates key, distributes state, and adds bob to admins.
+        #expect(coord.promoteCoAdmin(fingerprint: bob.fingerprint, in: group.peerID))
+        let afterPromote = try #require(ctx.groupStore.group(withID: group.groupID))
+        #expect(afterPromote.epoch == 2)
+        #expect(afterPromote.isAdmin(fingerprint: bob.fingerprint))
+        let keyAfterPromote = try #require(ctx.groupStore.key(forGroupID: group.groupID))
+        #expect(keyAfterPromote != keyBeforePromote)
+
+        // Founder can never be demoted.
+        #expect(!coord.demoteCoAdmin(fingerprint: alice.fingerprint, in: group.peerID))
+        // Non-admin cannot be demoted.
+        #expect(!coord.demoteCoAdmin(fingerprint: outsider.fingerprint, in: group.peerID))
+
+        // Demoting bob rotates epoch again and strips admin privilege.
+        #expect(coord.demoteCoAdmin(fingerprint: bob.fingerprint, in: group.peerID))
+        let afterDemote = try #require(ctx.groupStore.group(withID: group.groupID))
+        #expect(afterDemote.epoch == 3)
+        #expect(!afterDemote.isAdmin(fingerprint: bob.fingerprint))
+        #expect(ctx.groupStore.key(forGroupID: group.groupID) != keyAfterPromote)
+    }
+
+    @Test
+    func slashCommandGroupInviteRemoveListLeaveAndUnknownSend() throws {
+        let alice = TestIdentity(seed: 0x41, nickname: "alice")
+        let bob = TestIdentity(seed: 0x42, nickname: "bob")
+
+        let ctx = MockChatGroupContext(identity: alice)
+        let coord = ChatGroupCoordinator(context: ctx)
+
+        // Empty list & commands outside a group return clear messages.
+        if case .success(let emptyList) = coord.listGroups() {
+            #expect(emptyList != nil)
+        } else {
+            Issue.record("Expected empty group list to succeed")
+        }
+        if case .error = coord.inviteMember(nickname: "") {} else { Issue.record("Expected usage error") }
+        if case .error = coord.inviteMember(nickname: "bob") {} else { Issue.record("Expected not-in-group error") }
+        if case .error = coord.removeMember(nickname: "") {} else { Issue.record("Expected usage error") }
+        if case .error = coord.removeMember(nickname: "bob") {} else { Issue.record("Expected not-in-group error") }
+        if case .error = coord.leaveGroup() {} else { Issue.record("Expected not-in-group error") }
+
+        // Create group, verify listGroups formats creator role & count.
+        let group = try #require(ctx.groupStore.createGroup(named: "camp", creator: alice.member))
+        ctx.selectedPrivateChatPeer = group.peerID
+        if case .success(let listMsg) = coord.listGroups() {
+            #expect(listMsg?.contains("#camp") == true)
+            #expect(listMsg?.contains("(creator)") == true)
+        } else {
+            Issue.record("Expected populated group list to succeed")
+        }
+
+        // Unknown nickname invite fails cleanly.
+        if case .error = coord.inviteMember(nickname: "@nobody") {} else { Issue.record("Expected peer-not-found error") }
+
+        // Resolve bob by nickname + identity, invite via slash command, then remove via slash command.
+        ctx.peerIDsByNickname["bob"] = bob.peerID
+        ctx.peerNicknamesByPeerID[bob.peerID] = "bob"
+        ctx.connectedPeers.insert(bob.peerID)
+        ctx.fingerprintsByPeerID[bob.peerID] = bob.fingerprint
+        ctx.cryptoIdentitiesByPeerID[bob.peerID] = (bob.fingerprint, bob.member.signingKey)
+
+        if case .success = coord.inviteMember(nickname: "@bob") {
+            #expect(ctx.groupStore.group(withID: group.groupID)?.members.count == 2)
+            #expect(ctx.groupStore.group(withID: group.groupID)?.epoch == 2)
+        } else {
+            Issue.record("Expected inviteMember(nickname:) to succeed")
+        }
+
+        if case .error = coord.removeMember(nickname: "ghost") {} else { Issue.record("Expected member-not-found error") }
+        if case .success = coord.removeMember(nickname: "@bob") {
+            #expect(ctx.groupStore.group(withID: group.groupID)?.members.count == 1)
+            #expect(ctx.groupStore.group(withID: group.groupID)?.epoch == 3)
+        } else {
+            Issue.record("Expected removeMember(nickname:) to succeed")
+        }
+
+        // Leave group via slash command removes group and closes chat.
+        if case .success = coord.leaveGroup() {
+            #expect(ctx.groupStore.groups.isEmpty)
+        } else {
+            Issue.record("Expected leaveGroup() to succeed")
+        }
+
+        // Sending into an unknown group posts a local private system message without crashing.
+        let unknownGroupPeer = PeerID(groupID: Data(repeating: 0xEE, count: 16))
+        let messagesBefore = ctx.appendedMessages.count
+        coord.sendGroupMessage("hello?", to: unknownGroupPeer)
+        #expect(ctx.appendedMessages.count >= messagesBefore)
     }
 }

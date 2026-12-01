@@ -290,6 +290,7 @@ extension ChatViewModel {
 final class NostrInboundPipeline: @unchecked Sendable {
     private weak var context: (any NostrInboundPipelineContext)?
     private let presence: GeoPresenceTracker
+    private let peerInteropStore: NostrPeerInteropStore
     private var geoEventLogCount = 0
 
     /// Monotonic panic-wipe generation for this pipeline. A panic wipe clears
@@ -310,9 +311,14 @@ final class NostrInboundPipeline: @unchecked Sendable {
         inFlightGiftWrapIDs.removeAll()
     }
 
-    init(context: any NostrInboundPipelineContext, presence: GeoPresenceTracker) {
+    init(
+        context: any NostrInboundPipelineContext,
+        presence: GeoPresenceTracker,
+        peerInteropStore: NostrPeerInteropStore = .shared
+    ) {
         self.context = context
         self.presence = presence
+        self.peerInteropStore = peerInteropStore
     }
 
     /// `isHistoryReplay` marks events relays return from storage before EOSE.
@@ -572,12 +578,12 @@ final class NostrInboundPipeline: @unchecked Sendable {
                     }
                     peerPubkey = targetPeer
                     if let hintedMode = decrypted.selfCopyPeerWireMode,
-                       NostrPeerInteropStore.shared.mode(forPubkeyHex: peerPubkey) == nil {
-                        NostrPeerInteropStore.shared.recordMode(hintedMode, forPubkeyHex: peerPubkey)
+                       peerInteropStore.mode(forPubkeyHex: peerPubkey) == nil {
+                        peerInteropStore.recordMode(hintedMode, forPubkeyHex: peerPubkey)
                     }
                 } else {
                     peerPubkey = senderPubkey.lowercased()
-                    NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerPubkey)
+                    peerInteropStore.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerPubkey)
                 }
 
                 let messageID: String
@@ -618,7 +624,7 @@ final class NostrInboundPipeline: @unchecked Sendable {
                 return
             } else {
                 let mode: NostrPeerWireMode = decrypted.format == .nip44v2 ? .bitchatNIP44v2 : .bitchatLegacyV2
-                NostrPeerInteropStore.shared.recordMode(mode, forPubkeyHex: senderPubkey)
+                peerInteropStore.recordMode(mode, forPubkeyHex: senderPubkey)
             }
         }
 

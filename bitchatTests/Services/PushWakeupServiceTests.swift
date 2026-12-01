@@ -898,6 +898,186 @@ struct PushWakeupServiceTests {
         #expect(requestBox.all.count == 2)
         #expect(PushWakeupSettings.lastSyncedAt(in: defaults) == day7)
     }
+
+    @Test("syncRegistrationWithGateway enforces Stealth, token, URL, network, Tor, identity, and HTTP failure states")
+    @MainActor
+    func syncRegistrationWithGatewayGuardsAndUnregister() async throws {
+        let suiteName = "push-sync-guards-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let keychain = MockKeychain()
+        let identity = try NostrIdentity.generate()
+
+        let stealth = MutableFlag(true)
+        let netAllowed = MutableFlag(true)
+        let torEnabled = MutableFlag(true)
+        let torReady = MutableFlag(true)
+        let hasIdentity = MutableFlag(true)
+        let statusCode = MutableBox<Int>(200)
+        let shouldThrow = MutableFlag(false)
+        let requestBox = RequestRecorder()
+        let systemRegCount = MutableBox<Int>(0)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: PushWakeupService.Dependencies(
+                isNetworkActivationAllowed: { netAllowed.value },
+                isTorEnabled: { torEnabled.value },
+                awaitTorReady: { torReady.value },
+                isStealthMode: { stealth.value },
+                performRequest: { req in
+                    requestBox.record(req)
+                    if shouldThrow.value {
+                        throw URLError(.cannotConnectToHost)
+                    }
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: statusCode.value, httpVersion: nil, headerFields: nil)!
+                    return (Data("err".utf8), resp)
+                },
+                currentNostrIdentity: { hasIdentity.value ? identity : nil },
+                requestSystemPushRegistration: { systemRegCount.value += 1 },
+                now: { Date() }
+            )
+        )
+
+        PushWakeupSettings.setEnabled(true, in: defaults)
+        PushWakeupSettings.setGatewayURL("https://push.example.com", in: defaults)
+
+        // 1. Stealth mode -> .disabled
+        await service.syncRegistrationWithGateway()
+        #expect(service.state == .disabled)
+        stealth.value = false
+
+        // 2. Missing APNs device token -> .awaitingToken + requests iOS push registration
+        await service.syncRegistrationWithGateway()
+        #expect(service.state == .awaitingToken)
+        #expect(systemRegCount.value == 1)
+
+        // Seed APNs token with push temporarily disabled so updateDeviceToken doesn't spawn a competing background sync.
+        PushWakeupSettings.setEnabled(false, in: defaults)
+        service.updateDeviceToken(Data(repeating: 0xAB, count: 32))
+        #expect(service.hasDeviceToken == true)
+        PushWakeupSettings.setEnabled(true, in: defaults)
+
+        // 3. Invalid gateway URL -> .failed
+        PushWakeupSettings.setGatewayURL("http://insecure.example.com", in: defaults)
+        await service.syncRegistrationWithGateway()
+        if case .failed = service.state {} else { Issue.record("Expected failed state for insecure URL") }
+        PushWakeupSettings.setGatewayURL("https://push.example.com", in: defaults)
+
+        // 4. Network disabled -> .failed
+        netAllowed.value = false
+        await service.syncRegistrationWithGateway()
+        if case .failed = service.state {} else { Issue.record("Expected failed state when network disabled") }
+        netAllowed.value = true
+
+        // 5. Tor unavailable -> .failed
+        torReady.value = false
+        await service.syncRegistrationWithGateway()
+        if case .failed = service.state {} else { Issue.record("Expected failed state when Tor not ready") }
+        torReady.value = true
+
+        // 6. Missing Nostr identity -> .failed
+        hasIdentity.value = false
+        await service.syncRegistrationWithGateway()
+        if case .failed = service.state {} else { Issue.record("Expected failed state when identity missing") }
+        hasIdentity.value = true
+
+        // 7. Gateway HTTP 500 -> .failed("Gateway returned HTTP 500")
+        statusCode.value = 500
+        await service.syncRegistrationWithGateway()
+        #expect(service.state == .failed("Gateway returned HTTP 500"))
+        #expect(requestBox.all.count == 1)
+
+        // 8. Thrown transport error (Tor disabled so 1 attempt, no sleep) -> .failed
+        torEnabled.value = false
+        shouldThrow.value = true
+        await service.syncRegistrationWithGateway()
+        if case .failed = service.state {} else { Issue.record("Expected failed state on thrown error") }
+        #expect(requestBox.all.count == 2)
+
+        // 9. unregisterFromGateway sends signed NIP-98 POST /v1/unregister when online.
+        shouldThrow.value = false
+        statusCode.value = 200
+        await service.unregisterFromGateway(gatewayURL: "https://push.example.com", identity: identity)
+        #expect(requestBox.last?.url?.path == "/v1/unregister")
+        #expect(requestBox.last?.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Nostr ") == true)
+    }
+
+    @Test("PushNotificationExtensionBridge sync, handoff pruning, and clearAll manage shared defaults cleanly")
+    func extensionBridgeSyncAndClearAll() {
+        let suiteName = "push-bridge-sync-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let privKey = Data(repeating: 0x11, count: 32)
+        let recipientHex = String(repeating: "a", count: 64)
+        let senderHex = String(repeating: "b", count: 64)
+        let nowSec = Int(Date().timeIntervalSince1970)
+
+        let sealed = PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+            [
+                PushAuthenticatedHandoff(
+                    id: "with-content",
+                    recipientPubkeyHex: recipientHex,
+                    senderPubkeyHex: senderHex,
+                    peerID: "peer1",
+                    rumorID: "r1",
+                    rumorTimestamp: nowSec,
+                    decryptedContent: "secret message",
+                    storedAt: nowSec
+                ),
+                PushAuthenticatedHandoff(
+                    id: "metadata-only",
+                    recipientPubkeyHex: recipientHex,
+                    senderPubkeyHex: senderHex,
+                    peerID: "peer1",
+                    rumorID: "r2",
+                    rumorTimestamp: nowSec,
+                    decryptedContent: nil,
+                    storedAt: nowSec
+                )
+            ],
+            nostrPrivateKey: privKey
+        )
+        #expect(sealed != nil)
+        defaults.set(sealed, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: privKey,
+            hideMessagePreviews: true,
+            persistPrivateHistory: false,
+            peerNames: ["aa": "Alice"],
+            peerIDs: ["aa": "0123456789abcdef"],
+            blockedPubkeys: ["bb"],
+            mutedPubkeys: ["cc"],
+            in: defaults
+        )
+        #expect(defaults.bool(forKey: PushNotificationExtensionBridge.hidePreviewsKey) == true)
+        #expect(defaults.bool(forKey: PushNotificationExtensionBridge.persistHistoryKey) == false)
+        #expect(defaults.dictionary(forKey: PushNotificationExtensionBridge.peerNamesKey)?["aa"] as? String == "Alice")
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.mutedPubkeysKey) == ["cc"])
+
+        // Disabling persistPrivateHistory must prune content-bearing handoffs while keeping metadata-only handoffs.
+        let pruned = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "with-content",
+            expectedRecipientPubkeyHex: recipientHex,
+            nostrPrivateKey: privKey,
+            in: defaults
+        )
+        #expect(pruned == nil)
+        let kept = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "metadata-only",
+            expectedRecipientPubkeyHex: recipientHex,
+            nostrPrivateKey: privKey,
+            in: defaults
+        )
+        #expect(kept?.id == "metadata-only")
+
+        PushNotificationExtensionBridge.clearAll(in: defaults)
+        #expect(defaults.dictionary(forKey: PushNotificationExtensionBridge.peerNamesKey) == nil)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.blockedPubkeysKey) == nil)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.mutedPubkeysKey) == nil)
+    }
 }
 
 private actor AsyncGate {
