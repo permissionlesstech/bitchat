@@ -67,6 +67,12 @@ struct BoundedCache<Key: Hashable, Value> {
         value(for: key, nowSeconds: now?.timeIntervalSinceReferenceDate) != nil
     }
 
+    /// Same as `contains(_:now:)` for callers that already hold a
+    /// `CFAbsoluteTime`, which is what `MessageDeduplicator` stores.
+    func contains(_ key: Key, nowSeconds: TimeInterval) -> Bool {
+        value(for: key, nowSeconds: nowSeconds) != nil
+    }
+
     /// Single-lookup fused check-and-insert for FIFO deduplicators (`MessageDeduplicator`).
     /// Returns `true` if `key` was already live in the cache, `false` if freshly inserted.
     mutating func containsOrInsert(_ key: Key, value: Value, nowSeconds: TimeInterval) -> Bool {
