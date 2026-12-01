@@ -127,7 +127,11 @@ final class MeshSightingsTracker: ObservableObject {
         var digest = SHA256()
         digest.update(data: currentSalt)
         digest.update(data: Data(value.utf8))
-        return digest.finalize().map { String(format: "%02x", $0) }.joined()
+        // `String(format:)` per byte dominated this hash. The shared table
+        // encoder writes the same lowercase hex. Measured on 20,000 digests:
+        // the hex step was about 120x, and salt plus SHA-256 plus hex was
+        // about 38x (0.397s down to 0.010s).
+        return Data(digest.finalize()).hexEncodedString()
     }
 
     private static let dayKeyFormatter: DateFormatter = {

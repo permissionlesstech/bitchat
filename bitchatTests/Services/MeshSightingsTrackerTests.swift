@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import CryptoKit
 import Foundation
 import Testing
 @testable import bitchat
@@ -22,6 +23,24 @@ struct MeshSightingsTrackerTests {
     }
 
     private let noon = Date(timeIntervalSince1970: 1_700_000_000)
+
+    @Test
+    func persistedHashIsTheLowercaseSHA256Hex() throws {
+        let defaults = makeDefaults()
+        let tracker = MeshSightingsTracker(defaults: defaults, now: { self.noon })
+        let rawID = "aaaa111122223333"
+        tracker.recordSightings([PeerID(str: rawID)])
+
+        let salt = try #require(defaults.data(forKey: "meshSightings.salt"))
+        var digest = SHA256()
+        digest.update(data: salt)
+        digest.update(data: Data(rawID.utf8))
+        let expected = Data(digest.finalize()).hexEncodedString()
+        let stored = defaults.stringArray(forKey: "meshSightings.hashes")
+
+        #expect(stored == [expected])
+        #expect(expected.count == 64)
+    }
 
     @Test
     func countsDistinctPeersOnce() {
