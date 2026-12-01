@@ -616,7 +616,9 @@ struct ChatLiveVoiceCoordinatorTests {
         try setModificationDate(Date(timeIntervalSinceNow: -60), at: newURL)
 
         let context = MockChatLiveVoiceContext()
-        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store)
+        // Use a generous idle timeout so draining the quota eviction queue under loaded
+        // parallel CI runners never fires the default 3s burst idle timeout and deletes `liveURL`.
+        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, idleTimeoutSeconds: 60)
         coordinator.liveVoiceEnabled = { true }
         let burstID = makeBurstID(0x76)
         send(try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
