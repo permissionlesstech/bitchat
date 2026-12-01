@@ -874,4 +874,3 @@ extension NostrRelayManager {
         )
     }
 }
-
