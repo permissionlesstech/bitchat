@@ -108,13 +108,18 @@ struct BLEIngressLinkRegistry {
         now: Date = Date(),
         lifetime: TimeInterval
     ) -> Bool {
-        if let existing = ingressByMessageID[messageID],
-           now.timeIntervalSince(existing.timestamp) <= lifetime {
-            var additional = additionalByMessageID[messageID] ?? AdditionalIngress()
-            additional.links.insert(link)
-            additional.peerIDs.insert(peerID)
-            additionalByMessageID[messageID] = additional
-            return false
+        if let existing = ingressByMessageID[messageID] {
+            let elapsed = now.timeIntervalSince(existing.timestamp)
+            // A negative elapsed time is a backward clock step: the recorded
+            // arrival is in the future, so `elapsed <= lifetime` would keep
+            // suppressing this message until wall time passed that stamp.
+            if elapsed >= 0 && elapsed <= lifetime {
+                var additional = additionalByMessageID[messageID] ?? AdditionalIngress()
+                additional.links.insert(link)
+                additional.peerIDs.insert(peerID)
+                additionalByMessageID[messageID] = additional
+                return false
+            }
         }
 
         ingressByMessageID[messageID] = BLEIngressLinkRecord(link: link, peerID: peerID, timestamp: now)

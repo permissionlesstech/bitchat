@@ -21,6 +21,24 @@ struct BLEIngressLinkRegistryTests {
     }
 
     @Test
+    func recordIfNewDoesNotSuppressAcrossABackwardClockStep() {
+        var registry = BLEIngressLinkRegistry()
+        let packet = makePacket(sender: PeerID(str: "1122334455667788"), timestamp: 1)
+        let peer = PeerID(str: "1122334455667788")
+        let future = Date(timeIntervalSince1970: 10_000)
+        let stepped = Date(timeIntervalSince1970: 9_000)
+
+        let firstRecord = registry.recordIfNew(packet, link: .central("central-a"), peerID: peer, now: future, lifetime: 3.0)
+        let afterStep = registry.recordIfNew(packet, link: .peripheral("peripheral-b"), peerID: peer, now: stepped, lifetime: 3.0)
+        let stillInsideNewWindow = registry.recordIfNew(packet, link: .central("central-c"), peerID: peer, now: stepped.addingTimeInterval(1), lifetime: 3.0)
+
+        #expect(firstRecord)
+        #expect(afterStep)
+        #expect(!stillInsideNewWindow)
+        #expect(registry.link(for: packet) == .peripheral("peripheral-b"))
+    }
+
+    @Test
     func recordIfNewAllowsExpiredDuplicateAndUpdatesLink() {
         var registry = BLEIngressLinkRegistry()
         let packet = makePacket(sender: PeerID(str: "1122334455667788"), timestamp: 1)
