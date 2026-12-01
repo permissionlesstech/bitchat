@@ -376,6 +376,69 @@ struct BLEConnectionQueueTests {
         #expect(decision == .ignore)
     }
 
+    @Test func aConnectingPeripheralIsCancelledInsteadOfQueued() {
+        let scheduler = BLEConnectionScheduler<String>(dynamicRSSIThreshold: -80)
+        let now = Date(timeIntervalSince1970: 190_000)
+        let decision = scheduler.handleDiscovery(
+            candidate(id: "peer", rssi: -55, at: now),
+            connectedOrConnectingCount: 0,
+            existingState: nil,
+            peripheralState: .connecting,
+            now: now
+        )
+        #expect(decision == .cancelStaleConnection)
+        #expect(scheduler.candidateCount == 0)
+    }
+
+    @Test func isolationRelaxesTheThresholdAndThenAStrongPeerConnects() {
+        let scheduler = BLEConnectionScheduler<String>()
+        let now = Date(timeIntervalSince1970: 200_000)
+        let base = scheduler.updateRSSIThreshold(
+            connectedCount: 0,
+            connectedOrConnectingLinkCount: 0,
+            now: now
+        )
+        let relaxed = scheduler.updateRSSIThreshold(
+            connectedCount: 0,
+            connectedOrConnectingLinkCount: 0,
+            now: now.addingTimeInterval(TransportConfig.bleIsolationRelaxThresholdSeconds + 1)
+        )
+        #expect(base == TransportConfig.bleRSSIIsolatedBase)
+        #expect(relaxed == TransportConfig.bleRSSIIsolatedRelaxed)
+
+        let decision = scheduler.handleDiscovery(
+            candidate(id: "distant", rssi: relaxed + 1, at: now),
+            connectedOrConnectingCount: 0,
+            existingState: nil,
+            peripheralState: .disconnected,
+            now: now.addingTimeInterval(TransportConfig.bleIsolationRelaxThresholdSeconds + 1)
+        )
+        #expect(decision == .connectNow)
+    }
+
+    @Test func theSoonerDelayStillLeavesBothPeersQueued() {
+        let scheduler = BLEConnectionScheduler<String>(
+            weakLinkCooldownSeconds: 30,
+            weakLinkRSSICutoff: -90
+        )
+        let now = Date(timeIntervalSince1970: 210_000)
+        scheduler.recordConnectionTimeout(peripheralID: "weak", at: now)
+        scheduler.recordDisconnectError(peripheralID: "settling", at: now)
+        scheduler.enqueue(candidate(id: "weak", rssi: -95, at: now))
+        scheduler.enqueue(candidate(id: "settling", rssi: -50, at: now))
+
+        let decision = scheduler.nextCandidate(
+            connectedOrConnectingCount: 0,
+            isAlreadyConnectingOrConnected: { _ in false },
+            now: now.addingTimeInterval(1)
+        )
+        guard case .retryAfter = decision else {
+            Issue.record("Expected a delay while both peers are waiting, got \(decision)")
+            return
+        }
+        #expect(scheduler.candidateCount == 2)
+    }
+
     @Test func resetDropsQueuedPeersAndFailureMemory() {
         let scheduler = BLEConnectionScheduler<String>(
             weakLinkCooldownSeconds: 30,
