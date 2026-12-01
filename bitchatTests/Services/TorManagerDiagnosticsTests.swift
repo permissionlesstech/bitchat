@@ -299,4 +299,63 @@ struct TorManagerDiagnosticsTests {
         #expect(!manager.bootstrapDidStall)
         #expect(mock.snapshot().startCalls == 2)
     }
+
+    @Test("Storage-corruption auto-recovery succeeds immediately after foreground restart")
+    @MainActor
+    func corruptStorageExitAfterForegroundRestartRecoversAtomically() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-diag-fg-corrupt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let corruptFile = tempDir.appendingPathComponent("corrupt.sqlite")
+        try Data("garbage".utf8).write(to: corruptFile)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mock = MockArtiRuntimeState()
+        mock.onStart = { attempt, path, state in
+            if attempt == 1 {
+                state.set(
+                    running: false,
+                    progress: 0,
+                    summary: "Error [CacheCorrupted]: corrupt after foreground restart",
+                    socksReachable: false
+                )
+                return 0
+            }
+            let wasWiped = !FileManager.default.fileExists(atPath: URL(fileURLWithPath: path).appendingPathComponent("corrupt.sqlite").path)
+            if wasWiped {
+                state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+            } else {
+                state.set(running: false, progress: 0, summary: "Error [CacheCorrupted]: still present", socksReachable: false)
+            }
+            return 0
+        }
+
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in mock.snapshot().socksReachable },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 10.0,
+            socksProbeTimeout: 10.0,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 10_000_000
+        )
+
+        let manager = TorManager(runtime: runtime)
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.ensureRunningOnForeground(forceRestart: true)
+
+        let recovered = await waitForCondition {
+            manager.isReady
+        }
+
+        #expect(recovered)
+        #expect(!manager.bootstrapDidStall)
+        #expect(mock.snapshot().startCalls == 2)
+        #expect(!FileManager.default.fileExists(atPath: corruptFile.path))
+    }
 }

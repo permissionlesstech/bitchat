@@ -53,7 +53,7 @@ struct ArtiRuntime: Sendable {
             let written = arti_bootstrap_summary(&buf, Int32(buf.count))
             guard written > 0 else { return "" }
             let bytes = buf.prefix(Int(written)).map { UInt8(bitPattern: $0) }
-            return String(decoding: bytes, as: UTF8.self)
+            return String(bytes: bytes, encoding: .utf8) ?? ""
         },
         probeSocks: { port in
             await TorManager.probeSocksOnce(port: port)
@@ -233,22 +233,16 @@ public final class TorManager: ObservableObject {
     public func retryBootstrap(clearState: Bool = false) {
         guard allowAutoStart, isAppForeground else { return }
         let shouldClearState = clearState || Self.isRecoverableStorageError(bootstrapSummary)
+        guard !isStarting, !restarting else { return }
+        guard !isReady || shouldClearState else { return }
+        restarting = true
         SecureLogger.info(
             "TorManager: retryBootstrap(clearState=\(shouldClearState)) requested",
             category: .tor
         )
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
-            let claimed: Bool = await MainActor.run {
-                if self.isStarting || self.restarting { return false }
-                if self.isReady && !shouldClearState { return false }
-                self.restarting = true
-                return true
-            }
-            if !claimed { return }
-
             await self.restartArti(clearState: shouldClearState)
-            await MainActor.run { self.restarting = false }
         }
     }
 
@@ -551,14 +545,17 @@ public final class TorManager: ObservableObject {
 
                 // Auto-recover once when Arti exits with a local storage/cache
                 // corruption error so wedged on-disk state self-heals without
-                // requiring a reinstall.
+                // requiring a reinstall. Claim `restarting` atomically here so
+                // recovery can never be dropped after consuming the allowance.
                 if didExitEarly,
                    !self.didAttemptCorruptStateRecovery,
                    Self.isRecoverableStorageError(diagnosticSummary),
                    self.allowAutoStart,
-                   self.isAppForeground {
+                   self.isAppForeground,
+                   !self.restarting {
                     self.didAttemptCorruptStateRecovery = true
                     self.isStarting = false
+                    self.restarting = true
                     SecureLogger.warning(
                         "TorManager: Arti exited with storage error (\(diagnosticSummary)); wiping Arti state directory and retrying once",
                         category: .tor
@@ -585,9 +582,7 @@ public final class TorManager: ObservableObject {
             }
 
             if shouldAutoRecoverStorage {
-                await MainActor.run {
-                    self.retryBootstrap(clearState: true)
-                }
+                await self.restartArti(clearState: true)
             }
         }
     }
@@ -595,21 +590,15 @@ public final class TorManager: ObservableObject {
     // MARK: - Foreground/Background
 
     public func ensureRunningOnForeground(forceRestart: Bool = false) {
-        if !allowAutoStart { return }
+        guard allowAutoStart else { return }
+        guard !isStarting, !restarting else { return }
+        guard forceRestart || !isReady else { return }
+        restarting = true
         SecureLogger.debug("TorManager: ensureRunningOnForeground(forceRestart=\(forceRestart)) started", category: .tor)
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
-            let claimed: Bool = await MainActor.run {
-                if self.isStarting || self.restarting { return false }
-                if !forceRestart && self.isReady { return false }
-                self.restarting = true
-                return true
-            }
-            if !claimed { return }
-
             // Arti doesn't support dormant/wake (it's a no-op stub), so always do full restart
             await self.restartArti()
-            await MainActor.run { self.restarting = false }
         }
     }
 
@@ -623,6 +612,7 @@ public final class TorManager: ObservableObject {
         isReady = false
         socksReady = false
         isStarting = false
+        restarting = false
     }
 
     public func shutdownCompletely() {
@@ -638,6 +628,7 @@ public final class TorManager: ObservableObject {
         bootstrapSummary = ""
         let wasActive = didStart || isStarting || restarting || bootstrapMonitorStarted || shutdownsInFlight > 0
         isStarting = false
+        restarting = false
         guard wasActive else {
             if wipeDataDirectoryOnShutdown {
                 wipeDataDirectoryOnShutdown = false
@@ -745,18 +736,21 @@ public final class TorManager: ObservableObject {
         }
 
         await MainActor.run {
-            // Fence against shutdown, dormancy, or a newer lifecycle change
-            // arriving while `executor.stop` was awaiting Rust teardown.
+            // Release restart ownership before handing off to `startIfNeeded()`
+            // so an immediate storage-corruption exit on the restarted run can
+            // claim recovery without racing a late `restarting = false`.
             guard generation == self.bootstrapGeneration,
                   self.allowAutoStart,
                   self.isAppForeground else {
                 if generation == self.bootstrapGeneration {
+                    self.restarting = false
                     self.isStarting = false
                     self.bootstrapMonitorStarted = false
                     self.didStart = false
                 }
                 return
             }
+            self.restarting = false
             self.bootstrapMonitorStarted = false
             self.didStart = false
             self.startIfNeeded()
