@@ -240,6 +240,18 @@ enum NIP44v2 {
         conversationKey: Data,
         nonce providedNonce: Data? = nil
     ) throws -> String {
+        // Contiguous UTF-8 encrypts in place. `withUTF8` is mutating and
+        // copies, so it is only the fallback when storage is not contiguous.
+        if let encrypted = try plaintext.utf8.withContiguousStorageIfAvailable({ buffer in
+            try encryptBytes(
+                baseAddress: buffer.baseAddress,
+                count: buffer.count,
+                conversationKey: conversationKey,
+                nonce: providedNonce
+            )
+        }) {
+            return encrypted
+        }
         var copy = plaintext
         return try copy.withUTF8 { utf8 in
             try encryptBytes(

@@ -42,6 +42,19 @@ struct NIP44v2Tests {
         #expect(decrypted == "a")
     }
 
+    @Test func multibytePlaintextRoundTripsThroughContiguousUTF8() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let convKey = try NIP44v2.conversationKey(
+            privateKey: sender.privateKey,
+            peerXOnlyPublicKey: recipient.publicKey
+        )
+        let plaintext = "caf\u{00E9} \u{1F511}"
+        let encrypted = try NIP44v2.encrypt(plaintext: plaintext, conversationKey: convKey)
+        let asData = try NIP44v2.decryptUTF8Data(payload: encrypted, conversationKey: convKey)
+        #expect(String(decoding: asData, as: UTF8.self) == plaintext)
+    }
+
     @Test func paddingLengthScheduleMatchesSpec() throws {
         let cases: [(Int, Int)] = [
             (1, 32), (16, 32), (32, 32),
