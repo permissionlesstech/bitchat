@@ -423,12 +423,15 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
                         nickname: capturedNickname,
                         teleported: capturedTeleported
                     )
-                    let targetRelays = GeoRelayDirectory.shared.closestRelays(toGeohash: channel.geohash, count: 5)
-                    if targetRelays.isEmpty {
-                        NostrRelayManager.shared.sendEvent(event)
-                    } else {
-                        NostrRelayManager.shared.sendEvent(event, to: targetRelays)
+                    let targetRelays = GeoRelayDirectory.shared.closestRelays(
+                        toGeohash: channel.geohash,
+                        count: TransportConfig.nostrGeoRelayCount
+                    )
+                    guard !targetRelays.isEmpty else {
+                        SecureLogger.warning("Geo: no geohash relays available for \(channel.geohash); refusing default-relay fallback", category: .nostr)
+                        return
                     }
+                    NostrRelayManager.shared.sendEvent(event, to: targetRelays)
                 } catch {
                     SecureLogger.error("❌ Failed to send geohash raw message: \(error)", category: .session)
                 }

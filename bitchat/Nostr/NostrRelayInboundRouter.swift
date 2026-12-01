@@ -97,7 +97,7 @@ final class InboundFrameRouter: @unchecked Sendable {
     }
 
     enum PrecheckOutcome {
-        case proceed(subscriptionGeneration: UInt64)
+        case proceed(resetEpoch: UInt64, subscriptionGeneration: UInt64)
         case duplicate(totalDrops: Int, subscriptionDrops: Int)
     }
 
@@ -124,6 +124,11 @@ final class InboundFrameRouter: @unchecked Sendable {
     private var recentInboundEventKeyHead = 0
     private var recentInboundEventKeysBySubscription: [String: Set<InboundEventKey>] = [:]
     private var subscriptionGenerations: [String: UInt64] = [:]
+    /// Monotonic epoch bumped on every full reset (e.g. panic wipe) so
+    /// in-flight verifications for active subscriptions that were never
+    /// unsubscribed (and therefore absent from `subscriptionGenerations`)
+    /// are rejected on commit.
+    private var resetEpoch: UInt64 = 0
     private var duplicateInboundEventDropCount = 0
     private var duplicateInboundEventDropCountBySubscription: [String: Int] = [:]
 
@@ -219,15 +224,21 @@ final class InboundFrameRouter: @unchecked Sendable {
         continuation?.finish()
     }
 
-    func finishAll() {
+    func finishAll(cancelTasks: Bool = false) {
         lock.lock()
         let allContinuations = continuations
+        let allTasks = tasks
         activeConnections.removeAll()
         continuations.removeAll()
         tasks.removeAll()
         lock.unlock()
         for continuation in allContinuations.values {
             continuation.finish()
+        }
+        if cancelTasks {
+            for task in allTasks.values {
+                task.cancel()
+            }
         }
     }
 
@@ -245,16 +256,17 @@ final class InboundFrameRouter: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         messagesReceivedByRelay[relayUrl, default: 0] += 1
+        let epoch = resetEpoch
         let generation = subscriptionGenerations[subscriptionID] ?? 0
         guard !eventID.isEmpty else {
-            return .proceed(subscriptionGeneration: generation)
+            return .proceed(resetEpoch: epoch, subscriptionGeneration: generation)
         }
         let key = InboundEventKey(subscriptionID: subscriptionID, eventID: eventID)
         if recentInboundEventKeys.contains(key) {
             let counts = incrementDuplicateCountsLocked(for: subscriptionID)
             return .duplicate(totalDrops: counts.total, subscriptionDrops: counts.subscription)
         }
-        return .proceed(subscriptionGeneration: generation)
+        return .proceed(resetEpoch: epoch, subscriptionGeneration: generation)
     }
 
     /// Off-main authoritative dedup record immediately after Schnorr
@@ -265,11 +277,13 @@ final class InboundFrameRouter: @unchecked Sendable {
     func recordVerifiedInboundEvent(
         subscriptionID: String,
         eventID: String,
+        expectedResetEpoch: UInt64,
         expectedGeneration: UInt64
     ) -> RecordOutcome {
         lock.lock()
         defer { lock.unlock() }
-        guard (subscriptionGenerations[subscriptionID] ?? 0) == expectedGeneration else {
+        guard resetEpoch == expectedResetEpoch,
+              (subscriptionGenerations[subscriptionID] ?? 0) == expectedGeneration else {
             return .staleSubscription
         }
         guard !eventID.isEmpty else {
@@ -293,6 +307,11 @@ final class InboundFrameRouter: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         subscriptionGenerations[subscriptionID, default: 0] &+= 1
+        // Cap unbounded growth from ephemeral subscription IDs (e.g. profiles-*).
+        if subscriptionGenerations.count > 2048 {
+            resetEpoch &+= 1
+            subscriptionGenerations.removeAll(keepingCapacity: false)
+        }
         duplicateInboundEventDropCountBySubscription.removeValue(forKey: subscriptionID)
         guard let removedKeys = recentInboundEventKeysBySubscription.removeValue(forKey: subscriptionID) else {
             return
@@ -305,13 +324,12 @@ final class InboundFrameRouter: @unchecked Sendable {
     func resetInboundTracking(clearReceivedCounts: Bool) {
         lock.lock()
         defer { lock.unlock() }
+        resetEpoch &+= 1
         recentInboundEventKeys.removeAll()
         recentInboundEventKeyOrder.removeAll()
         recentInboundEventKeyHead = 0
         recentInboundEventKeysBySubscription.removeAll()
-        for key in subscriptionGenerations.keys {
-            subscriptionGenerations[key, default: 0] &+= 1
-        }
+        subscriptionGenerations.removeAll(keepingCapacity: false)
         duplicateInboundEventDropCount = 0
         duplicateInboundEventDropCountBySubscription.removeAll()
         if clearReceivedCounts {

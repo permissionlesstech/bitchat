@@ -252,8 +252,9 @@ struct NostrProtocol {
         var seen = Set<String>()
         var result: [String] = []
         for tag in event.tags where tag.count >= 2 && tag[0] == "relay" {
-            let url = tag[1].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard url.hasPrefix("wss://"), !seen.contains(url) else { continue }
+            guard let url = NostrRelayURL.normalized(tag[1]),
+                  url.hasPrefix("wss://"),
+                  !seen.contains(url) else { continue }
             seen.insert(url)
             result.append(url)
             if result.count >= 8 { break }

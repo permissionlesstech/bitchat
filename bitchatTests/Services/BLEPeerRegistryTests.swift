@@ -218,4 +218,81 @@ struct BLEPeerRegistryTests {
         #expect(registry.info(for: inactiveConnectedPeer)?.isConnected == false)
         #expect(registry.info(for: expiredOfflinePeer) == nil)
     }
+
+    @Test("advertisedBridgeGeohash ignores unreachable peers and prefers the freshest reachable peer")
+    func advertisedBridgeGeohashRequiresReachablePeerAndPrefersFreshest() {
+        let now = Date()
+        let disconnectedPeer = PeerID(str: "1122334455667788")
+        let expiredPeer = PeerID(str: "2233445566778899")
+        let olderReachablePeer = PeerID(str: "3344556677889900")
+        let fresherReachablePeer = PeerID(str: "4455667788990011")
+
+        // Isolated mesh (no connected peer): offline bridge peer is unreachable.
+        var registry = BLEPeerRegistry()
+        registry.upsert(BLEPeerInfo(
+            peerID: disconnectedPeer,
+            nickname: "disconnected",
+            isConnected: false,
+            noisePublicKey: nil,
+            signingPublicKey: nil,
+            isVerifiedNickname: true,
+            lastSeen: now,
+            capabilities: [.bridge],
+            bridgeGeohash: "u4prux"
+        ))
+        #expect(registry.advertisedBridgeGeohash(now: now) == nil)
+
+        // Attach mesh with a non-bridge connected peer: recent verified offline
+        // bridge peer becomes reachable, while an expired one stays ignored.
+        registry.upsert(BLEPeerInfo(
+            peerID: PeerID(str: "9988776655443322"),
+            nickname: "relay",
+            isConnected: true,
+            noisePublicKey: nil,
+            signingPublicKey: nil,
+            isVerifiedNickname: true,
+            lastSeen: now
+        ))
+        registry.upsert(BLEPeerInfo(
+            peerID: expiredPeer,
+            nickname: "expired",
+            isConnected: false,
+            noisePublicKey: nil,
+            signingPublicKey: nil,
+            isVerifiedNickname: true,
+            lastSeen: now.addingTimeInterval(-TransportConfig.bleReachabilityRetentionVerifiedSeconds - 5),
+            capabilities: [.bridge],
+            bridgeGeohash: "9q8yyk"
+        ))
+        #expect(registry.advertisedBridgeGeohash(now: now) == "u4prux")
+
+        // Expire the first peer too -> nothing left reachable with a bridge cell.
+        let later = now.addingTimeInterval(TransportConfig.bleReachabilityRetentionVerifiedSeconds + 10)
+        #expect(registry.advertisedBridgeGeohash(now: later) == nil)
+
+        // Two connected bridge peers: pick the most recently seen cell deterministically.
+        registry.upsert(BLEPeerInfo(
+            peerID: olderReachablePeer,
+            nickname: "older",
+            isConnected: true,
+            noisePublicKey: nil,
+            signingPublicKey: nil,
+            isVerifiedNickname: true,
+            lastSeen: later.addingTimeInterval(-5),
+            capabilities: [.bridge],
+            bridgeGeohash: "u4pruy"
+        ))
+        registry.upsert(BLEPeerInfo(
+            peerID: fresherReachablePeer,
+            nickname: "fresher",
+            isConnected: true,
+            noisePublicKey: nil,
+            signingPublicKey: nil,
+            isVerifiedNickname: true,
+            lastSeen: later,
+            capabilities: [.bridge],
+            bridgeGeohash: "u4pruz"
+        ))
+        #expect(registry.advertisedBridgeGeohash(now: later) == "u4pruz")
+    }
 }

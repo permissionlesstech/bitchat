@@ -106,10 +106,13 @@ final class GeohashChatActivityTracker: ObservableObject {
     /// Ties go to the more local (higher-precision) channel, so a lone
     /// message on your block beats a lone message across the region.
     func mostActiveConversation(among channels: [GeohashChannel]) -> NearbyConversation? {
+        let cutoff = now().addingTimeInterval(-window)
         var best: NearbyConversation?
         for channel in channels {
-            let count = messageCount(for: channel.geohash)
-            guard count > 0, let last = lastMessage(for: channel.geohash) else { continue }
+            let gh = channel.geohash.lowercased()
+            guard let times = messageTimes[gh], !times.isEmpty else { continue }
+            let count = times.reduce(0) { $1 >= cutoff ? $0 + 1 : $0 }
+            guard count > 0, let last = lastMessages[gh] else { continue }
             let candidate = NearbyConversation(channel: channel, messageCount: count, lastMessage: last)
             if let current = best {
                 let better = count > current.messageCount

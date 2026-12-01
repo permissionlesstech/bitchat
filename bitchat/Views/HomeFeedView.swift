@@ -107,11 +107,12 @@ struct HomeFeedView: View {
                 }
             }
             .sheet(item: $selectedThread) { selection in
+                let isLocalPlace = locationChannelsModel.availableChannels.contains { $0.geohash == selection.geohash }
                 PlaceThreadSheet(
                     rootNote: selection.note,
                     geohash: selection.geohash,
                     senderNickname: senderNickname,
-                    isTeleported: false,
+                    isTeleported: !isLocalPlace,
                     manager: selection.manager
                 )
             }
@@ -224,19 +225,20 @@ struct HomeFeedView: View {
                                 followsStore.unfollow(authorHex)
                                 blockedPubkeys.insert(authorHex.lowercased())
                             },
-                            onOpenThread: {
-                                if let gh = item.savedPlaceGeohash,
-                                   let manager = feedManager.manager(forGeohash: gh) {
-                                    selectedThread = ThreadSelection(
-                                        note: item.note,
-                                        geohash: gh,
-                                        manager: manager
-                                    )
+                            onOpenThread: item.savedPlaceGeohash.flatMap { gh in
+                                feedManager.manager(forGeohash: gh).map { manager in
+                                    {
+                                        selectedThread = ThreadSelection(
+                                            note: item.note,
+                                            geohash: gh,
+                                            manager: manager
+                                        )
+                                    }
                                 }
                             },
-                            onToggleReaction: { emoji in
+                            onToggleReaction: item.savedPlaceGeohash != nil ? { emoji in
                                 feedManager.toggleReaction(emoji: emoji, on: item)
-                            },
+                            } : nil,
                             onDelete: {
                                 feedManager.delete(item)
                             }

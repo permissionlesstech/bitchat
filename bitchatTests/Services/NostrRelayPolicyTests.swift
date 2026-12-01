@@ -90,6 +90,18 @@ struct NostrRelayPolicyTests {
         #expect(tracker.isComplete)
     }
 
+    @Test func eoseTrackerIgnoresUnsolicitedEOSEFromUntrackedRelay() {
+        var tracker = NostrRelayEOSETracker(
+            relayURLs: ["wss://a.example"],
+            epoch: 6,
+            callback: {}
+        )
+        tracker.recordEOSE(from: "wss://rogue.example")
+        #expect(!tracker.didSend)
+        #expect(!tracker.receivedEOSE)
+        #expect(!tracker.isComplete)
+    }
+
     // MARK: - NostrRelayBackoffPolicy
 
     @Test func backoffPolicyAppliesExponentialCapAndSymmetricJitter() {

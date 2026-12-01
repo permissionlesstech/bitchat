@@ -1183,15 +1183,14 @@ final class PushWakeupService: ObservableObject {
               await dependencies.isNetworkActivationAllowed() else {
             return .noData
         }
-        if dependencies.isTorEnabled() {
-            let ready = await dependencies.awaitTorReady()
-            guard ready else { return .failed }
-        }
-        guard wipeGeneration == gen else { return .noData }
-
         let receivedCount = await withTaskGroup(of: Int?.self) { group in
             group.addTask { @MainActor in
-                await fetchAction()
+                if self.dependencies.isTorEnabled() {
+                    let ready = await self.dependencies.awaitTorReady()
+                    guard ready, !Task.isCancelled, self.wipeGeneration == gen else { return nil }
+                }
+                guard self.wipeGeneration == gen else { return nil }
+                return await fetchAction()
             }
             group.addTask {
                 try? await Task.sleep(nanoseconds: UInt64(max(1.0, budgetSeconds) * 1_000_000_000))
@@ -1199,9 +1198,10 @@ final class PushWakeupService: ObservableObject {
             }
             let first = await group.next() ?? nil
             group.cancelAll()
-            return first ?? 0
+            return first
         }
 
+        guard let receivedCount else { return .failed }
         guard wipeGeneration == gen else { return .noData }
         lastWakeupAt = dependencies.now()
         return receivedCount > 0 ? .newData : .noData

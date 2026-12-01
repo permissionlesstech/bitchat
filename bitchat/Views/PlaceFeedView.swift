@@ -43,6 +43,7 @@ struct PlaceFeedView: View {
     @State private var pendingAttachments: [NostrProtocol.MediaAttachment] = []
     @State private var isUploadingMedia = false
     @State private var mediaUploadError: String?
+    @State private var mediaUploadTask: Task<Void, Never>?
 
     init(
         channel: GeohashChannel,
@@ -116,14 +117,25 @@ struct PlaceFeedView: View {
             reconcileManager()
         }
         .onChange(of: geohash) { _, newGeohash in
+            resetPendingMediaUploads()
+            selectedThreadRoot = nil
             appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [newGeohash])
             reconcileManager()
+        }
+        .onChange(of: identityMode) { _, _ in
+            // Blossom BUD-02 upload auth binds the uploaded blob's SHA-256 to
+            // the signing identity; discard attachments uploaded under the
+            // previous identity mode so switching personas never links them.
+            resetPendingMediaUploads()
         }
         .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
             locationNotesEnabled = LocationNotesSettings.enabled
             reconcileManager()
         }
         .onDisappear {
+            mediaUploadTask?.cancel()
+            mediaUploadTask = nil
+            isUploadingMedia = false
             releaseLiveManager()
         }
         .sheet(item: $selectedThreadRoot) { rootNote in
@@ -196,11 +208,21 @@ struct PlaceFeedView: View {
     }
     #endif
 
+    private func resetPendingMediaUploads() {
+        mediaUploadTask?.cancel()
+        mediaUploadTask = nil
+        isUploadingMedia = false
+        mediaUploadError = nil
+        pendingAttachments.removeAll()
+    }
+
     private func uploadPreparedImageData(_ rawData: Data) {
-        let usePublicHandle = identityMode == .publicHandle && NostrProfileStore.shared.isPublicHandleEnabled
+        let targetIdentityMode = identityMode
+        let usePublicHandle = targetIdentityMode == .publicHandle && NostrProfileStore.shared.isPublicHandleEnabled
         let targetGeohash = geohash
 
-        Task {
+        mediaUploadTask?.cancel()
+        mediaUploadTask = Task {
             do {
                 let identity: NostrIdentity
                 if usePublicHandle, let persistent = try NostrIdentityBridge.shared.getCurrentNostrIdentity() {
@@ -212,16 +234,35 @@ struct PlaceFeedView: View {
                     rawData: rawData,
                     senderIdentity: identity
                 )
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard self.geohash == targetGeohash,
+                          self.identityMode == targetIdentityMode else {
+                        self.isUploadingMedia = false
+                        self.mediaUploadTask = nil
+                        return
+                    }
                     if pendingAttachments.count < NostrProtocol.maxAttachmentsPerNote {
                         pendingAttachments.append(attachment)
                     }
                     isUploadingMedia = false
+                    mediaUploadTask = nil
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    isUploadingMedia = false
+                    mediaUploadTask = nil
                 }
             } catch {
                 await MainActor.run {
+                    guard self.geohash == targetGeohash else {
+                        isUploadingMedia = false
+                        mediaUploadTask = nil
+                        return
+                    }
                     mediaUploadError = error.localizedDescription
                     isUploadingMedia = false
+                    mediaUploadTask = nil
                 }
             }
         }
@@ -859,14 +900,22 @@ private struct PlaceFeedComposerBar: View {
                     if isUploadingMedia {
                         ProgressView()
                             .scaleEffect(0.75)
-                        Text(String(localized: "place_feed.media.uploading", defaultValue: "Uploading over Tor…", comment: "Status while uploading an EXIF-stripped image to Blossom"))
+                        Text(
+                            NetworkActivationService.persistedTorPreference()
+                                ? String(localized: "place_feed.media.uploading", defaultValue: "Uploading over Tor…", comment: "Status while uploading an EXIF-stripped image to Blossom over Tor")
+                                : String(localized: "media.image.accessibility.sending")
+                        )
                             .bitchatFont(size: 11)
                             .foregroundColor(palette.secondary)
                     } else if !pendingAttachments.isEmpty {
                         Image(systemName: "photo.badge.checkmark")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(palette.locationAccent)
-                        Text(String(localized: "place_feed.media.attached", defaultValue: "1 photo attached", comment: "Indicator that an uploaded Blossom image is attached to the draft"))
+                        Text(
+                            pendingAttachments.count == 1
+                                ? String(localized: "place_feed.media.attached", defaultValue: "1 photo attached", comment: "Indicator that an uploaded Blossom image is attached to the draft")
+                                : "\(pendingAttachments.count) · \(String(localized: "media.image.accessibility.revealed"))"
+                        )
                             .bitchatFont(size: 11, weight: .medium)
                             .foregroundColor(palette.locationAccent)
                         Spacer()

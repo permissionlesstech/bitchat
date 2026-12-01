@@ -1667,6 +1667,54 @@ struct AppArchitectureTests {
         #expect(rebuildCount == 1)
         #expect(resetCount == 1)
     }
+
+    @Test("AppRuntime restores Tor foreground flag on active even when network activation is blocked")
+    @MainActor
+    func appRuntimeRestoresTorForegroundEvenWhenNetworkActivationDisabled() {
+        let locationManager = makeArchitectureLocationManager()
+        var foregroundEvents: [Bool] = []
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(false).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { true },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            activationAllowed: { false },
+            userTorEnabled: { true },
+            disconnectNostrRelays: {},
+            resetAllNostrConnections: {},
+            rebuildTorURLSession: {},
+            torIsReady: { false },
+            setTorAppForeground: { foregroundEvents.append($0) },
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: {},
+            torAwaitReady: { _ in false },
+            endLocationLiveRefresh: {}
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        runtime.chatViewModel.setPanicRecoveryBlocked(true)
+        #expect(!runtime.chatViewModel.networkActivationAllowed)
+
+        runtime.handleScenePhaseChange(.background)
+        runtime.handleScenePhaseChange(.active)
+
+        #expect(foregroundEvents == [false, true])
+    }
     #endif
 
     @Test("AppRuntime routes notification taps, suppresses active foreground views, defers auth during onboarding, and clears threads on read")
