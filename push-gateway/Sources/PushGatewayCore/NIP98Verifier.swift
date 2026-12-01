@@ -176,7 +176,7 @@ public enum NIP98Verifier {
         let payloadTag = tags.first(where: { $0.count >= 2 && $0[0] == "payload" })?[1]
         let body = requestBody ?? Data()
         if let payloadTag {
-            let expectedHash = Data(SHA256.hash(data: body)).map { String(format: "%02x", $0) }.joined()
+            let expectedHash = Hex.encode(Data(SHA256.hash(data: body)))
             guard payloadTag.lowercased() == expectedHash else {
                 throw NIP98Error.payloadMismatch
             }
@@ -190,7 +190,7 @@ public enum NIP98Verifier {
             throw NIP98Error.invalidEventJSON
         }
         let digest = Data(SHA256.hash(data: jsonBytes))
-        let computedID = digest.map { String(format: "%02x", $0) }.joined()
+        let computedID = Hex.encode(digest)
         guard computedID == id.lowercased() else {
             throw NIP98Error.invalidSignature
         }
@@ -212,15 +212,6 @@ public enum NIP98Verifier {
     }
 
     public static func hexData(_ hex: String) -> Data? {
-        let chars = Array(hex)
-        guard chars.count % 2 == 0 else { return nil }
-        var out = Data(capacity: chars.count / 2)
-        var i = 0
-        while i < chars.count {
-            guard let byte = UInt8(String(chars[i...i + 1]), radix: 16) else { return nil }
-            out.append(byte)
-            i += 2
-        }
-        return out
+        Hex.decode(hex)
     }
 }
