@@ -598,11 +598,10 @@ final class BLEService: NSObject {
 
     /// Reopen the radio only after media deletion and recovery-marker commit.
     func completePanicReset(restartServices: Bool) {
-        // The media wipe ran on the recovery operations' own file store; this
-        // service's store still caches pre-panic receipt decisions (and a
-        // callback drained during suspension may have re-read the pre-wipe
-        // ledger). Drop the cache before admission reopens so the next lookup
-        // rebuilds from the wiped directory.
+        // The media wipe ran on this same shared store and reset its receipt
+        // cache, but a callback drained during suspension may have re-read
+        // the pre-wipe ledger. Drop the cache again before admission reopens
+        // so the next lookup rebuilds from the wiped directory.
         incomingFileStore.resetPrivateMediaReceiptsForPanic()
         setPanicSuspended(false)
         guard restartServices else { return }
