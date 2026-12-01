@@ -40,7 +40,7 @@ struct BLEFragmentAssemblyBufferTests {
         }
 
         if case .stored = buffer.append(first, maxInFlightAssemblies: 8) {
-            // Duplicate should replace the same index, not increase completion count.
+            // Duplicate should keep the existing chunk and not increase completion count.
         } else {
             Issue.record("Expected duplicate fragment to remain incomplete")
         }
@@ -173,7 +173,7 @@ struct BLEFragmentAssemblyBufferTests {
     @Test
     func redeliveredIndexNearTheLimitDoesNotEvictTheAssembly() throws {
         // Fragments bypass dedup and sync re-serves held indexes, so a
-        // duplicate must replace its index's bytes, not count them twice.
+        // duplicate must keep its index's first-received bytes, not count them twice.
         var buffer = BLEFragmentAssemblyBuffer()
         let fragmentID = Data(repeating: 0x06, count: 8)
         let limit = PacketPayloadLimits.maxFrameBytes(forType: MessageType.message.rawValue)
@@ -563,6 +563,163 @@ struct BLEFragmentAssemblyBufferTests {
             #expect(BinaryProtocol.decode(reassembled)?.payload == original.payload)
         } else {
             Issue.record("Expected original assembly to survive mismatched fragments and complete")
+        }
+    }
+
+    @Test
+    func headerClearsRSRResponderWhenPacketIsNotRSR() throws {
+        let responder = PeerID(str: "1122334455667788")
+        let packet = makeFragmentPacket(
+            fragmentID: Data(repeating: 0x21, count: 8),
+            index: 0,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0xAA])
+        )
+        let header = try #require(BLEFragmentHeader(packet: packet, rsrResponder: responder))
+        #expect(header.isRSR == false)
+        #expect(header.rsrResponder == nil)
+    }
+
+    @Test
+    func firstWinsChunkStoragePreventsUnboundDuplicateFromOverwritingBoundRSRChunk() throws {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let fragmentID = Data(repeating: 0x22, count: 8)
+        let responder = PeerID(str: "1122334455667788")
+        var boundFirstPacket = makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 0,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x01, 0x02])
+        )
+        boundFirstPacket.isRSR = true
+        let boundFirst = try #require(BLEFragmentHeader(packet: boundFirstPacket, rsrResponder: responder))
+
+        // Attacker on an unbound link sends a conflicting, different-length
+        // index-0 duplicate followed by index-1 to finish the assembly.
+        var forgedFirstPacket = makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 0,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0xFF, 0xEE, 0xDD, 0xCC])
+        )
+        forgedFirstPacket.isRSR = true
+        let forgedFirst = try #require(BLEFragmentHeader(packet: forgedFirstPacket, rsrResponder: nil))
+
+        let secondPacket = makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 1,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x03, 0x04])
+        )
+        let second = try #require(BLEFragmentHeader(packet: secondPacket, rsrResponder: nil))
+
+        _ = buffer.append(boundFirst, maxInFlightAssemblies: 8)
+        #expect(buffer.totalBufferedBytes == 2)
+        _ = buffer.append(forgedFirst, maxInFlightAssemblies: 8)
+        #expect(buffer.totalBufferedBytes == 2)
+        let result = buffer.append(second, maxInFlightAssemblies: 8)
+        #expect(buffer.totalBufferedBytes == 0)
+
+        if case let .complete(header, reassembled, _) = result {
+            #expect(reassembled == Data([0x01, 0x02, 0x03, 0x04]))
+            #expect(header.isRSR == true)
+            #expect(header.rsrResponder == responder)
+        } else {
+            Issue.record("Expected assembly to complete with first-wins bytes intact")
+        }
+    }
+
+    @Test
+    func conflictingBoundRSRDuplicateCannotAttachResponderToForgedChunk() throws {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let fragmentID = Data(repeating: 0x23, count: 8)
+        let responder = PeerID(str: "1122334455667788")
+
+        // Forged non-RSR chunk arrives first for index 0.
+        let forgedFirst = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 0,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0xDE, 0xAD])
+        )))
+        // Bound responder later serves different bytes for index 0 with isRSR = true.
+        var honestFirstPacket = makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 0,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x01, 0x02])
+        )
+        honestFirstPacket.isRSR = true
+        let honestFirst = try #require(BLEFragmentHeader(packet: honestFirstPacket, rsrResponder: responder))
+
+        let second = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 1,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x03, 0x04])
+        )))
+
+        _ = buffer.append(forgedFirst, maxInFlightAssemblies: 8)
+        _ = buffer.append(honestFirst, maxInFlightAssemblies: 8)
+        let result = buffer.append(second, maxInFlightAssemblies: 8)
+
+        if case let .complete(header, reassembled, _) = result {
+            #expect(reassembled == Data([0xDE, 0xAD, 0x03, 0x04]))
+            #expect(header.isRSR == false)
+            #expect(header.rsrResponder == nil)
+        } else {
+            Issue.record("Expected completion without attaching responder to conflicting bytes")
+        }
+    }
+
+    @Test
+    func identicalBoundRSRDuplicateAttachesResponderToExistingChunk() throws {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let fragmentID = Data(repeating: 0x24, count: 8)
+        let responder = PeerID(str: "1122334455667788")
+
+        let liveFirst = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 0,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x01, 0x02])
+        )))
+        var rsrFirstPacket = makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 0,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x01, 0x02])
+        )
+        rsrFirstPacket.isRSR = true
+        let rsrFirst = try #require(BLEFragmentHeader(packet: rsrFirstPacket, rsrResponder: responder))
+
+        let second = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 1,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x03, 0x04])
+        )))
+
+        _ = buffer.append(liveFirst, maxInFlightAssemblies: 8)
+        _ = buffer.append(rsrFirst, maxInFlightAssemblies: 8)
+        let result = buffer.append(second, maxInFlightAssemblies: 8)
+
+        if case let .complete(header, reassembled, _) = result {
+            #expect(reassembled == Data([0x01, 0x02, 0x03, 0x04]))
+            #expect(header.isRSR == true)
+            #expect(header.rsrResponder == responder)
+        } else {
+            Issue.record("Expected identical bound RSR redelivery to attach responder")
         }
     }
 }

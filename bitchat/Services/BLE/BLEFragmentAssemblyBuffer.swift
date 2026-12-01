@@ -204,11 +204,12 @@ struct BLEFragmentAssemblyBuffer {
         }
 
         let limit = min(Self.assemblyLimit(for: assembly.originalType), maxTotalBufferedBytes)
-
         // True first-wins chunk storage: never overwrite an already-received
-        // chunk index, and preserve `existingAssembly` if a duplicate frame
-        // exceeds the type's frame limit.
-        if assembly.chunks[header.index] != nil {
+        // chunk index, preserve `existingAssembly` if a duplicate or
+        // subsequent frame exceeds the type's frame limit, and do not attach a
+        // bound RSR responder to conflicting attacker bytes.
+        let acceptedRSRChunk: Bool
+        if let existingChunk = assembly.chunks[header.index] {
             if header.fragmentData.count > limit {
                 if let existing = existingAssembly {
                     assembliesByKey[header.key] = existing
@@ -221,26 +222,23 @@ struct BLEFragmentAssemblyBuffer {
                     started: false
                 )
             }
-            assembliesByKey[header.key] = assembly
-            totalBufferedBytes += assembly.totalBytes
-            return .stored(header: header, started: false)
-        }
-
-        let projectedSize = assembly.totalBytes + header.fragmentData.count
-
-        guard projectedSize <= limit else {
-            if let existing = existingAssembly {
-                assembliesByKey[header.key] = existing
-                totalBufferedBytes += existing.totalBytes
+            acceptedRSRChunk = existingChunk == header.fragmentData
+        } else {
+            let projectedSize = assembly.totalBytes + header.fragmentData.count
+            guard projectedSize <= limit else {
+                if let existing = existingAssembly {
+                    assembliesByKey[header.key] = existing
+                    totalBufferedBytes += existing.totalBytes
+                }
+                return .oversized(header: header, projectedSize: projectedSize, limit: limit, started: started)
             }
-            return .oversized(header: header, projectedSize: projectedSize, limit: limit, started: started)
+            assembly.receivedCount &+= 1
+            assembly.lastFragmentAt = now
+            assembly.chunks[header.index] = header.fragmentData
+            assembly.totalBytes = projectedSize
+            acceptedRSRChunk = true
         }
-
-        assembly.receivedCount &+= 1
-        assembly.lastFragmentAt = now
-        assembly.chunks[header.index] = header.fragmentData
-        assembly.totalBytes = projectedSize
-        if header.isRSR {
+        if header.isRSR && acceptedRSRChunk {
             assembly.hasRSRFragment = true
             if let responder = header.rsrResponder {
                 assembly.rsrResponder = responder
@@ -260,7 +258,7 @@ struct BLEFragmentAssemblyBuffer {
         }
 
         var reassembled = Data()
-        reassembled.reserveCapacity(projectedSize)
+        reassembled.reserveCapacity(assembly.totalBytes)
         for index in 0..<assembly.total {
             guard let fragment = assembly.chunks[index] else {
                 assembliesByKey[header.key] = assembly
@@ -277,8 +275,8 @@ struct BLEFragmentAssemblyBuffer {
             originalType: header.originalType,
             fragmentData: header.fragmentData,
             isBroadcastFragment: header.isBroadcastFragment,
-            isRSR: assembly.hasRSRFragment || header.isRSR,
-            rsrResponder: header.rsrResponder ?? assembly.rsrResponder
+            isRSR: assembly.hasRSRFragment,
+            rsrResponder: assembly.rsrResponder
         )
 
         return .complete(header: completedHeader, reassembledData: reassembled, started: started)

@@ -16,7 +16,7 @@ struct BLEFragmentHandlerEnvironment {
     /// Appends the fragment to the assembly buffer (collections barrier write).
     let appendFragment: (BLEFragmentHeader) -> BLEFragmentAssemblyBuffer.AppendResult
     /// Ingress acceptance check for the reassembled inner packet.
-    let isAcceptedIngressPayload: (_ packet: BitchatPacket, _ innerSender: PeerID) -> Bool
+    let isAcceptedIngressPayload: (_ packet: BitchatPacket, _ validationPeerID: PeerID) -> Bool
     /// Re-enters the receive pipeline with the reassembled packet (TTL already zeroed).
     let processReassembledPacket: (_ packet: BitchatPacket, _ from: PeerID) -> Void
 }
@@ -32,9 +32,16 @@ final class BLEFragmentHandler {
     }
 
     @discardableResult
-    func handle(_ packet: BitchatPacket, from peerID: PeerID, receivedFrom: PeerID? = nil) -> Bool {
+    func handle(
+        _ packet: BitchatPacket,
+        from peerID: PeerID,
+        boundPeerID: PeerID? = nil
+    ) -> Bool {
         let env = environment
-        let rsrResponder = packet.isRSR ? (receivedFrom ?? peerID) : nil
+        // Only a bound link can establish an RSR responder; on an unbound link
+        // the fragment's claimed senderID must not authorize a third-party
+        // reassembled inner packet.
+        let rsrResponder = packet.isRSR ? boundPeerID : nil
         guard let header = BLEFragmentHeader(packet: packet, rsrResponder: rsrResponder) else { return false }
 
         let isRequestSync = header.originalType == MessageType.requestSync.rawValue
@@ -82,18 +89,23 @@ final class BLEFragmentHandler {
                 // fragment envelopes; propagate that onto the reassembled inner
                 // packet so ingress validation accepts older synced payloads
                 // against the active REQUEST_SYNC responder rather than the
-                // original inner author.
+                // original inner author. Conversely, a non-RSR live fragment
+                // train must not smuggle a packet whose mutable inner `isRSR`
+                // flag was flipped without an outer RSR fragment.
                 if completedHeader.isRSR {
                     originalPacket.isRSR = true
+                } else if originalPacket.isRSR {
+                    SecureLogger.warning(
+                        "🚫 Dropping reassembled inner-RSR packet id=\(completedHeader.idLogString) without an outer RSR fragment",
+                        category: .security
+                    )
+                    return false
                 }
 
                 // Reassembled packet validation. Both platforms' fragmenters copy
                 // the inner type into every fragment, and the assembly was sized
                 // for that claim, so a packet of any other type is forged.
-                let innerSender = PeerID(hexData: originalPacket.senderID)
-                let validationPeer = originalPacket.isRSR
-                    ? (completedHeader.rsrResponder ?? receivedFrom ?? innerSender)
-                    : innerSender
+                let linkPeerID = boundPeerID ?? peerID
                 if originalPacket.type != completedHeader.originalType {
                     SecureLogger.warning(
                         "🚫 Reassembled packet id=\(completedHeader.idLogString) is type \(originalPacket.type), fragments claimed \(completedHeader.originalType)",
@@ -103,17 +115,27 @@ final class BLEFragmentHandler {
                 } else if originalPacket.type == MessageType.requestSync.rawValue,
                           !isAcceptedReassembledRequestSync(
                               originalPacket,
-                              from: receivedFrom ?? peerID,
+                              from: linkPeerID,
                               localPeerID: env.localPeerID()
                           ) {
                     SecureLogger.warning("🚫 Dropping invalid reassembled REQUEST_SYNC from \(peerID.id.prefix(8))…", category: .security)
                     return false
-                } else if !env.isAcceptedIngressPayload(originalPacket, validationPeer) {
-                    return false
                 } else {
+                    // Only a bound link that delivered an outer-RSR fragment
+                    // establishes `completedHeader.rsrResponder`; unbound links
+                    // and non-RSR live relays fall back to `innerSender`,
+                    // matching single-frame ingress and never trusting the
+                    // fragment header's claimed sender.
+                    let innerSender = PeerID(hexData: originalPacket.senderID)
+                    let validationPeer = originalPacket.isRSR
+                        ? (completedHeader.rsrResponder ?? innerSender)
+                        : innerSender
+                    guard env.isAcceptedIngressPayload(originalPacket, validationPeer) else {
+                        return false
+                    }
                     SecureLogger.debug("✅ Reassembled packet id=\(completedHeader.idLogString) type=\(BLEService.packetTypeLabel(originalPacket.type)) bytes=\(reassembled.count)", category: .ble)
                     originalPacket.ttl = 0
-                    env.processReassembledPacket(originalPacket, receivedFrom ?? peerID)
+                    env.processReassembledPacket(originalPacket, linkPeerID)
                     return true
                 }
             } else {
