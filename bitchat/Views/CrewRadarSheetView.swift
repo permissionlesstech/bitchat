@@ -70,17 +70,17 @@ struct CrewRadarSheetView: View {
             radarStore.pruneExpired()
             if !isStealthMode && radarStore.isSharingLocation(for: group.groupID) {
                 locationManager.setCrewCoordinateCaptureEnabled(true)
-                locationManager.beginLiveRefresh()
+                locationManager.beginLiveRefresh(owner: "crewRadar")
             }
         }
         .onDisappear {
             pendingPinBroadcast = false
-            locationManager.endLiveRefresh()
+            locationManager.endLiveRefresh(owner: "crewRadar")
         }
         .onChange(of: locationManager.permissionState) { _, newState in
             if newState == .authorized, !isStealthMode, radarStore.isSharingLocation(for: group.groupID) {
                 locationManager.setCrewCoordinateCaptureEnabled(true)
-                locationManager.beginLiveRefresh()
+                locationManager.beginLiveRefresh(owner: "crewRadar")
             }
         }
         .onChange(of: locationManager.latestCrewFixTimestamp) { _, _ in
@@ -193,11 +193,11 @@ struct CrewRadarSheetView: View {
                         locationManager.setCrewCoordinateCaptureEnabled(enabled)
                         if enabled {
                             locationManager.enableLocationChannels()
-                            locationManager.beginLiveRefresh()
+                            locationManager.beginLiveRefresh(owner: "crewRadar")
                             broadcastCurrentPinIfAvailable()
                         } else {
                             pendingPinBroadcast = false
-                            locationManager.endLiveRefresh()
+                            locationManager.endLiveRefresh(owner: "crewRadar")
                         }
                     }
                 )) {
@@ -402,7 +402,7 @@ struct CrewRadarSheetView: View {
         }
         locationManager.setCrewCoordinateCaptureEnabled(true)
         locationManager.enableLocationChannels()
-        locationManager.beginLiveRefresh()
+        locationManager.beginLiveRefresh(owner: "crewRadar")
         locationManager.refreshChannels()
         // Only broadcast immediately if we already have a fix from the last 10 seconds;
         // otherwise wait for CoreLocation to deliver a fresh fix and auto-send on arrival.

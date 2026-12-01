@@ -43,13 +43,29 @@ struct SectionNavItem<Tab: Hashable>: Identifiable {
     var id: Tab { tab }
 }
 
-/// Top-left section switcher dropdown menu inside `AppTopBar`, maximizing
-/// vertical space with zero bottom chrome.
+private struct UsesWideNavStripEnvironmentKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    /// True on wide book-mode layouts (e.g. iPhone Duo inner display) where
+    /// root tabs switch in one tap via a compact pill instead of a dropdown.
+    var usesWideNavStrip: Bool {
+        get { self[UsesWideNavStripEnvironmentKey.self] }
+        set { self[UsesWideNavStripEnvironmentKey.self] = newValue }
+    }
+}
+
+/// Top-left section switcher inside `AppTopBar`, maximizing vertical space with
+/// zero bottom chrome. Renders a 1-tap 4-icon strip on wide Duo displays and a
+/// compact dropdown elsewhere.
 struct SectionNavMenu<Tab: Hashable>: View {
     let currentTab: Tab
     let items: [SectionNavItem<Tab>]
     let onSelect: (Tab) -> Void
 
+    @Environment(\.usesWideNavStrip) private var usesWideNavStrip
+    @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
     private var currentTitle: String {
@@ -61,6 +77,66 @@ struct SectionNavMenu<Tab: Hashable>: View {
     }
 
     var body: some View {
+        if usesWideNavStrip {
+            wideNavStrip
+        } else {
+            compactDropdown
+        }
+    }
+
+    private var wideNavStrip: some View {
+        HStack(spacing: 4) {
+            ForEach(items) { item in
+                let isSelected = item.tab == currentTab
+                Button {
+                    onSelect(item.tab)
+                } label: {
+                    HStack(spacing: 5) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: item.systemImage)
+                                .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
+                                .foregroundColor(isSelected ? palette.accentForeground : palette.secondary)
+
+                            if item.showsAlertDot && !isSelected {
+                                Circle()
+                                    .fill(palette.alertRed)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 3, y: -2)
+                            }
+                        }
+
+                        if isSelected {
+                            Text(item.title)
+                                .bitchatFont(size: 13, weight: .semibold)
+                                .foregroundColor(palette.accentForeground)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, isSelected ? 10 : 8)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(isSelected ? palette.accent : Color.clear)
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.title)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(
+            Capsule()
+                .fill(palette.cardBackground)
+                .overlay(
+                    Capsule()
+                        .stroke(theme.usesGlassChrome ? palette.cardBorder.opacity(0.6) : palette.cardBorder, lineWidth: 0.75)
+                )
+        )
+    }
+
+    private var compactDropdown: some View {
         Menu {
             ForEach(items) { item in
                 Button {
@@ -148,6 +224,8 @@ enum AppTopBarStyle {
 /// Unified single top navigation bar used across root tabs, active Place rooms,
 /// and DM/group sheets.
 struct AppTopBar<Leading: View, Trailing: View>: View {
+    @Environment(\.topCornerClearance) private var cornerClearance
+    @Environment(\.appTheme) private var theme
     @ScaledMetric(relativeTo: .body) private var barHeight: CGFloat = ChromeMetrics.barHeight
 
     let style: AppTopBarStyle
@@ -177,8 +255,15 @@ struct AppTopBar<Leading: View, Trailing: View>: View {
 
         switch style {
         case .floating:
+            // Floating glass bars sit 10pt inside the screen edge plus 14pt
+            // inner padding (24pt total); Matrix bars sit flush with 14pt inner
+            // padding. Add only the delta needed to clear top display corners.
+            let baseInset: CGFloat = theme.usesGlassChrome ? 24 : 14
+            let extraLeading = TopCornerClearance.padding(forReach: cornerClearance.leading, contentInset: baseInset)
+            let extraTrailing = TopCornerClearance.padding(forReach: cornerClearance.trailing, contentInset: baseInset)
             bar
-                .padding(.horizontal, 14)
+                .padding(.leading, 14 + extraLeading)
+                .padding(.trailing, 14 + extraTrailing)
                 .themedChromePanel(edge: .top)
         case .sheet:
             bar

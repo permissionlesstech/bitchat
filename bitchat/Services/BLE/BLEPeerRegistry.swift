@@ -134,13 +134,24 @@ struct BLEPeerRegistry {
         peers.values.filter { $0.capabilities.contains(capability) }.map(\.peerID)
     }
 
-    /// A rendezvous cell advertised by any bridge-capable peer, if one is
-    /// known — lets location-less devices join the island's rendezvous.
-    func advertisedBridgeGeohash() -> String? {
+    /// A rendezvous cell advertised by a reachable bridge-capable peer, if one
+    /// is known — lets location-less devices join the island's rendezvous.
+    /// Prefers the most recently seen reachable peer (tie-breaking by peer ID)
+    /// so selection is deterministic.
+    func advertisedBridgeGeohash(now: Date) -> String? {
         peers.values
-            .filter { $0.capabilities.contains(.bridge) }
-            .compactMap(\.bridgeGeohash)
-            .first
+            .filter {
+                $0.capabilities.contains(.bridge)
+                    && $0.bridgeGeohash != nil
+                    && isReachable($0.peerID, now: now)
+            }
+            .max { lhs, rhs in
+                if lhs.lastSeen != rhs.lastSeen {
+                    return lhs.lastSeen < rhs.lastSeen
+                }
+                return lhs.peerID.id > rhs.peerID.id
+            }?
+            .bridgeGeohash
     }
 
     func displayNicknames(selfNickname: String) -> [PeerID: String] {
@@ -329,8 +340,8 @@ final class BLEPeerRegistryStore: @unchecked Sendable {
         read { $0.capabilities(for: peerID) }
     }
 
-    func advertisedBridgeGeohash() -> String? {
-        read { $0.advertisedBridgeGeohash() }
+    func advertisedBridgeGeohash(now: Date) -> String? {
+        read { $0.advertisedBridgeGeohash(now: now) }
     }
 
     func displayNicknames(selfNickname: String) -> [PeerID: String] {

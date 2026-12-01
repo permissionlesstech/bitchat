@@ -15,8 +15,8 @@ struct PlaceFeedPostCard: View {
     var onTapPlace: (() -> Void)? = nil
     var onToggleFollow: (() -> Void)? = nil
     var onBlockAuthor: (() -> Void)? = nil
-    let onOpenThread: () -> Void
-    let onToggleReaction: (String) -> Void
+    var onOpenThread: (() -> Void)? = nil
+    var onToggleReaction: ((String) -> Void)? = nil
     let onDelete: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -184,7 +184,7 @@ struct PlaceFeedPostCard: View {
             }
 
             // Action & reaction bar (Nostr posts support NIP-10 replies and NIP-25 reactions)
-            if item.nostrNote != nil {
+            if item.nostrNote != nil, (onOpenThread != nil || onToggleReaction != nil) {
                 actionBar
             }
         }
@@ -198,7 +198,7 @@ struct PlaceFeedPostCard: View {
         .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture {
-            if item.nostrNote != nil {
+            if item.nostrNote != nil, let onOpenThread {
                 onOpenThread()
             }
         }
@@ -318,76 +318,80 @@ struct PlaceFeedPostCard: View {
 
     private var actionBar: some View {
         HStack(spacing: 8) {
-            Button(action: onOpenThread) {
-                HStack(spacing: 4) {
-                    Image(systemName: replyCount > 0 ? "bubble.right.fill" : "bubble.right")
-                        .font(.system(size: 12, weight: .medium))
-                    if replyCount > 0 {
-                        Text(verbatim: "\(replyCount)")
-                            .bitchatFont(size: 12, weight: .semibold)
-                    } else {
-                        Text(String(localized: "place_feed.action.reply", defaultValue: "Reply", comment: "Button to open thread and reply to a post"))
-                            .bitchatFont(size: 12, weight: .medium)
+            if let onOpenThread {
+                Button(action: onOpenThread) {
+                    HStack(spacing: 4) {
+                        Image(systemName: replyCount > 0 ? "bubble.right.fill" : "bubble.right")
+                            .font(.system(size: 12, weight: .medium))
+                        if replyCount > 0 {
+                            Text(verbatim: "\(replyCount)")
+                                .bitchatFont(size: 12, weight: .semibold)
+                        } else {
+                            Text(String(localized: "place_feed.action.reply", defaultValue: "Reply", comment: "Button to open thread and reply to a post"))
+                                .bitchatFont(size: 12, weight: .medium)
+                        }
                     }
-                }
-                .foregroundColor(replyCount > 0 ? palette.accent : palette.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(palette.secondary.opacity(0.08))
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-
-            // Existing NIP-25 reaction chips
-            ForEach(reactions) { reaction in
-                Button {
-                    onToggleReaction(reaction.emoji)
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(verbatim: reaction.emoji)
-                            .font(.system(size: 12))
-                        Text(verbatim: "\(reaction.count)")
-                            .bitchatFont(size: 11, weight: .semibold)
-                    }
-                    .foregroundColor(reaction.includesCurrentUser ? palette.accent : palette.secondary)
+                    .foregroundColor(replyCount > 0 ? palette.accent : palette.secondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(
-                        reaction.includesCurrentUser
-                            ? palette.accent.opacity(0.16)
-                            : palette.secondary.opacity(0.08)
-                    )
-                    .overlay(
-                        Capsule().stroke(
-                            reaction.includesCurrentUser ? palette.accent.opacity(0.4) : Color.clear,
-                            lineWidth: 1
-                        )
-                    )
+                    .background(palette.secondary.opacity(0.08))
                     .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
 
-            // Quick NIP-25 reaction picker menu
-            Menu {
-                ForEach(MessageInteractionCodec.quickReactionPalette, id: \.self) { emoji in
+            if let onToggleReaction {
+                // Existing NIP-25 reaction chips
+                ForEach(reactions) { reaction in
                     Button {
-                        onToggleReaction(emoji)
+                        onToggleReaction(reaction.emoji)
                     } label: {
-                        Text(verbatim: emoji)
+                        HStack(spacing: 3) {
+                            Text(verbatim: reaction.emoji)
+                                .font(.system(size: 12))
+                            Text(verbatim: "\(reaction.count)")
+                                .bitchatFont(size: 11, weight: .semibold)
+                        }
+                        .foregroundColor(reaction.includesCurrentUser ? palette.accent : palette.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            reaction.includesCurrentUser
+                                ? palette.accent.opacity(0.16)
+                                : palette.secondary.opacity(0.08)
+                        )
+                        .overlay(
+                            Capsule().stroke(
+                                reaction.includesCurrentUser ? palette.accent.opacity(0.4) : Color.clear,
+                                lineWidth: 1
+                            )
+                        )
+                        .clipShape(Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
-            } label: {
-                Image(systemName: "face.smiling")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(palette.secondary)
-                    .frame(width: 28, height: 24)
-                    .background(palette.secondary.opacity(0.08))
-                    .clipShape(Capsule())
+
+                // Quick NIP-25 reaction picker menu
+                Menu {
+                    ForEach(MessageInteractionCodec.quickReactionPalette, id: \.self) { emoji in
+                        Button {
+                            onToggleReaction(emoji)
+                        } label: {
+                            Text(verbatim: emoji)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "face.smiling")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(palette.secondary)
+                        .frame(width: 28, height: 24)
+                        .background(palette.secondary.opacity(0.08))
+                        .clipShape(Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .accessibilityLabel(String(localized: "place_feed.action.react", defaultValue: "React", comment: "Accessibility label for adding an emoji reaction to a post"))
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .accessibilityLabel(String(localized: "place_feed.action.react", defaultValue: "React", comment: "Accessibility label for adding an emoji reaction to a post"))
 
             Spacer(minLength: 0)
         }

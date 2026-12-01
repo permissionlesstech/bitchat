@@ -58,7 +58,6 @@ int arti_bootstrap_summary(char *buf, int len);
 
 /**
  * Signal Arti to go dormant (reduce resource usage).
- * This is a hint; Arti may not fully support dormant mode yet.
  *
  * # Returns
  * * 0 on success

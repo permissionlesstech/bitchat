@@ -86,7 +86,7 @@ private final class SystemPTTPlaybackEngine: PTTPlaybackEngine {
             // `AVAudioPlayerNode.stop()` holds the engine lock while it waits
             // synchronously for that queue, so `isRunning` here deadlocks a
             // main-thread stop (category-escalation rebuild, teardown).
-            Self.completionClassifier.async {
+            Self.completionClassifier.async { [weak scheduledEngine] in
                 // The API invokes this callback when the player is stopped as
                 // well. A configuration change can stop the engine before its
                 // notification reaches MainActor, so do not misclassify that
@@ -149,26 +149,62 @@ private final class PTTPlaybackCompletionState: @unchecked Sendable {
 }
 
 /// Confines stateful AAC decoding to a private serial queue off `@MainActor`.
-private final class PTTDecodeWorker: @unchecked Sendable {
+final class PTTDecodeWorker: @unchecked Sendable {
     private let queue = DispatchQueue(label: "chat.bitchat.ptt.decode", qos: .userInitiated)
     private let decoder: PTTFrameDecoder
+    private let lock = NSLock()
+    private var isCancelled = false
+    #if DEBUG
+    private var completedBatches = 0
+    #endif
 
     init(decoder: PTTFrameDecoder) {
         self.decoder = decoder
     }
 
+    func cancel() {
+        lock.withLock { isCancelled = true }
+    }
+
+    private var cancelled: Bool {
+        lock.withLock { isCancelled }
+    }
+
     func decode(_ frames: [Data], completion: @escaping @Sendable ([AVAudioPCMBuffer]) -> Void) {
-        queue.async { [decoder] in
+        queue.async { [weak self] in
+            guard let self, !self.cancelled else { return }
             var decoded: [AVAudioPCMBuffer] = []
             decoded.reserveCapacity(frames.count)
             for frame in frames {
-                if let pcm = decoder.decode(frame) {
+                guard !self.cancelled else { return }
+                if let pcm = self.decoder.decode(frame) {
                     decoded.append(pcm)
                 }
             }
+            guard !self.cancelled else { return }
+            #if DEBUG
+            self.lock.withLock { self.completedBatches += 1 }
+            #endif
             completion(decoded)
         }
     }
+
+    #if DEBUG
+    var _test_completedBatchCount: Int {
+        lock.withLock { completedBatches }
+    }
+
+    func _test_drain() async {
+        let queue = self.queue
+        await withCheckedContinuation { continuation in
+            queue.async {
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+    #endif
 }
 
 /// Plays one inbound live voice burst with a small jitter buffer.
@@ -260,6 +296,7 @@ final class PTTBurstPlayer {
     }
 
     deinit {
+        decodeWorker.cancel()
         if let observer = configChangeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -272,20 +309,23 @@ final class PTTBurstPlayer {
         guard !stopped, !frames.isEmpty else { return }
         pendingDecodeCount += 1
         decodeWorker.decode(frames) { [weak self] decoded in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.pendingDecodeCount = max(0, self.pendingDecodeCount - 1)
-                guard !self.stopped else { return }
-                for pcm in decoded {
-                    if self.engineStarted {
-                        self.schedule(pcm)
-                    } else {
-                        self.queuedBuffers.append(pcm)
-                        self.queuedDuration += Double(pcm.frameLength) / PTTAudioFormat.sampleRate
+            // Serial decodeWorker -> serial DispatchQueue.main preserves strict
+            // FIFO delivery across consecutive batches without Task reordering.
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.stopped else { return }
+                    self.pendingDecodeCount = max(0, self.pendingDecodeCount - 1)
+                    for pcm in decoded {
+                        if self.engineStarted {
+                            self.schedule(pcm)
+                        } else {
+                            self.queuedBuffers.append(pcm)
+                            self.queuedDuration += Double(pcm.frameLength) / PTTAudioFormat.sampleRate
+                        }
                     }
+                    self.startIfReady(force: self.finished)
+                    self.stopIfDrained()
                 }
-                self.startIfReady(force: self.finished)
-                self.stopIfDrained()
             }
         }
     }
@@ -307,6 +347,7 @@ final class PTTBurstPlayer {
         guard !stopped else { return }
         stopped = true
         pendingDecodeCount = 0
+        decodeWorker.cancel()
         deadlineTask?.cancel()
         removeConfigObserver()
         queuedBuffers = []
@@ -533,6 +574,15 @@ final class PTTBurstPlayer {
         sessionToken.map(coordinator.release)
         sessionToken = nil
     }
+
+    #if DEBUG
+    var _test_pendingDecodeCount: Int { pendingDecodeCount }
+    var _test_completedDecodeBatchCount: Int { decodeWorker._test_completedBatchCount }
+
+    func _test_drainDecodeQueue() async {
+        await decodeWorker._test_drain()
+    }
+    #endif
 }
 
 extension PTTBurstPlayer: ExclusivePlayback {

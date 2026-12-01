@@ -107,7 +107,7 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
                 await TorManager.shared.awaitReady()
             },
             performRequest: { request in
-                let session = TorURLSession.shared.session
+                let session = TorURLSession.shared.session(for: .cashu)
                 do {
                     return try await BoundedHTTPDataReader.fetchResponse(
                         request: request,

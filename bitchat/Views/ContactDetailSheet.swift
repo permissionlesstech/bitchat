@@ -2,10 +2,11 @@
 // ContactDetailSheet.swift
 // bitchat
 //
-// Unified contact detail & verification sheet presented from a 1:1 DM header:
-// combines identity/alias, live reachability, mute/favorite/disappearing timer
-// controls, shared media, shared private groups, cryptographic fingerprint
-// verification (with QR verification), and clear/block safety controls.
+// Unified contact profile & verification sheet presented from a 1:1 DM header,
+// the People roster, or by tapping a sender's name in chat: combines
+// identity/alias, live reachability, quick chat actions, mute/disappearing/
+// walkie-talkie controls, shared media, shared private groups, cryptographic
+// fingerprint & QR verification, and clear/block safety controls.
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
@@ -19,6 +20,15 @@ import UIKit
 import AppKit
 #endif
 
+struct ContactDetailActions {
+    var onDirectMessage: (() -> Void)? = nil
+    var onMention: ((String) -> Void)? = nil
+    var onHug: ((String) -> Void)? = nil
+    var onSlap: ((String) -> Void)? = nil
+    var onOpenConversation: ((PeerID) -> Void)? = nil
+    var blockTarget: ConversationTarget? = nil
+}
+
 struct ContactDetailSheet: View {
     @Environment(VerificationModel.self) private var verificationModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel
@@ -30,8 +40,10 @@ struct ContactDetailSheet: View {
     @ThemedPalette private var palette
 
     let peerID: PeerID
-    let conversationPeerID: PeerID
-    @Binding var imagePreviewURL: URL?
+    let conversationPeerID: PeerID?
+    var fallbackDisplayName: String? = nil
+    var isInDirectChat: Bool = false
+    var actions: ContactDetailActions = ContactDetailActions()
 
     @State private var aliasDraft = ""
     @State private var didLoadAlias = false
@@ -39,13 +51,11 @@ struct ContactDetailSheet: View {
     @State private var showQRVerifySheet = false
     @State private var showClearConfirm = false
     @State private var showBlockConfirm = false
+    @State private var copiedNpub = false
 
-    private var headerState: PrivateConversationHeaderState? {
-        privateConversationModel.selectedHeaderState
-    }
-
-    private var sharedImageURLs: [URL] {
-        let messages = privateInboxModel.messages(for: conversationPeerID)
+    private func sharedImageURLs(for convPeerID: PeerID?) -> [URL] {
+        guard let convPeerID else { return [] }
+        let messages = privateInboxModel.messages(for: convPeerID)
         return messages.compactMap { msg in
             guard let media = conversationUIModel.mediaAttachment(for: msg),
                   case .image(let url) = media else {
@@ -56,13 +66,27 @@ struct ContactDetailSheet: View {
     }
 
     var body: some View {
+        let summary = privateConversationModel.contactProfileSummary(
+            for: peerID,
+            conversationPeerID: conversationPeerID,
+            fallbackDisplayName: fallbackDisplayName
+        )
+        let resolvedConvPeerID = summary.conversationPeerID
         let fpState = verificationModel.fingerprintPresentation(for: peerID)
-        let sharedGroups = privateConversationModel.sharedGroups(for: peerID)
-        let isMuted = privateConversationModel.isMuted(for: conversationPeerID)
-        let isBlocked = privateConversationModel.isBlocked(peerID: peerID)
-        let activeTimer = privateConversationModel.disappearingTimer(for: conversationPeerID)
-        let displayName = headerState?.displayName ?? fpState.peerNickname
-        let avatarTint = peerListModel.colorForPeer(id: peerID, isDark: colorScheme == .dark)
+        let sharedGroups = summary.isGeoPeer || summary.isBridgedPeer
+            ? []
+            : privateConversationModel.sharedGroups(for: peerID)
+        let isBlocked = summary.canBlock && privateConversationModel.isBlocked(peerID: peerID)
+        let displayName = summary.displayName
+        let avatarTint = summary.isBridgedPeer
+            ? Color.cyan
+            : peerListModel.colorForPeer(id: peerID, isDark: colorScheme == .dark)
+        let nostrProfile = summary.nostrPubkeyHex.flatMap { NostrProfileStore.shared.profile(for: $0) }
+        let showsQuickActions = hasQuickActions(summary: summary)
+        let showsControlsCard = !summary.isBridgedPeer
+            && resolvedConvPeerID != nil
+            && (isInDirectChat || summary.hasDirectConversation)
+        let showsSafetyCard = summary.hasDirectConversation || summary.canBlock
 
         VStack(spacing: 0) {
             ThemedSheetHeader(
@@ -78,15 +102,24 @@ struct ContactDetailSheet: View {
                     profileCard(
                         displayName: displayName,
                         avatarTint: avatarTint,
-                        fpState: fpState
+                        summary: summary,
+                        fpState: fpState,
+                        nostrProfile: nostrProfile
                     )
 
-                    controlsCard(
-                        isMuted: isMuted,
-                        activeTimer: activeTimer
-                    )
+                    if showsQuickActions {
+                        quickActionsBar(summary: summary)
+                    }
 
-                    let sharedURLs = sharedImageURLs
+                    if showsControlsCard, let convPeerID = resolvedConvPeerID {
+                        controlsCard(
+                            convPeerID: convPeerID,
+                            isMuted: privateConversationModel.isMuted(for: convPeerID),
+                            activeTimer: privateConversationModel.disappearingTimer(for: convPeerID)
+                        )
+                    }
+
+                    let sharedURLs = sharedImageURLs(for: resolvedConvPeerID)
                     if !sharedURLs.isEmpty {
                         sharedMediaCard(urls: sharedURLs)
                     }
@@ -95,12 +128,23 @@ struct ContactDetailSheet: View {
                         sharedGroupsCard(groups: sharedGroups)
                     }
 
-                    securityCard(fpState: fpState)
+                    if summary.isGeoPeer {
+                        if let npub = summary.npub {
+                            nostrIdentityCard(npub: npub)
+                        }
+                    } else if !summary.isBridgedPeer {
+                        securityCard(fpState: fpState)
+                    }
 
-                    safetyCard(
-                        displayName: displayName,
-                        isBlocked: isBlocked
-                    )
+                    if showsSafetyCard {
+                        safetyCard(
+                            convPeerID: resolvedConvPeerID,
+                            displayName: displayName,
+                            hasDirectConversation: summary.hasDirectConversation,
+                            canBlock: summary.canBlock,
+                            isBlocked: isBlocked
+                        )
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
@@ -131,6 +175,7 @@ struct ContactDetailSheet: View {
             VerificationSheetView(isPresented: $showQRVerifySheet)
                 .environment(verificationModel)
         }
+        .imagePreviewHost()
         .confirmationDialog(
             String(localized: "content.clear.confirm_title", defaultValue: "Clear This Chat?", comment: "Confirmation title before clearing DM history"),
             isPresented: $showClearConfirm,
@@ -140,7 +185,9 @@ struct ContactDetailSheet: View {
                 String(localized: "content.clear.confirm_action", defaultValue: "Clear Chat", comment: "Destructive action to clear chat messages"),
                 role: .destructive
             ) {
-                privateConversationModel.clearHistory(for: conversationPeerID)
+                if let convPeerID = resolvedConvPeerID {
+                    privateConversationModel.clearHistory(for: convPeerID)
+                }
             }
             Button(String(localized: "common.cancel"), role: .cancel) {}
         }
@@ -157,7 +204,11 @@ struct ContactDetailSheet: View {
                 String(localized: "content.actions.block", defaultValue: "Block", comment: "Destructive action to block a peer"),
                 role: .destructive
             ) {
-                privateConversationModel.toggleBlock(for: peerID, displayName: displayName)
+                privateConversationModel.toggleBlock(
+                    for: peerID,
+                    displayName: displayName,
+                    target: actions.blockTarget
+                )
                 dismiss()
             }
             Button(String(localized: "common.cancel"), role: .cancel) {}
@@ -169,10 +220,107 @@ struct ContactDetailSheet: View {
 
     // MARK: - Sections
 
+    private func hasQuickActions(summary: ContactProfileSummary) -> Bool {
+        (actions.onDirectMessage != nil && summary.canDirectMessage)
+            || actions.onMention != nil
+            || actions.onHug != nil
+            || actions.onSlap != nil
+    }
+
+    private func quickActionsBar(
+        summary: ContactProfileSummary
+    ) -> some View {
+        let mentionTarget = summary.mentionName
+        return HStack(spacing: 8) {
+            if let onDirectMessage = actions.onDirectMessage, summary.canDirectMessage {
+                quickActionTile(
+                    title: String(localized: "content.actions.direct_message", defaultValue: "Direct Message", comment: "Quick action to open a direct message"),
+                    systemImage: "bubble.left.fill",
+                    tint: palette.accent,
+                    isPrimary: true
+                ) {
+                    commitAlias()
+                    onDirectMessage()
+                    dismiss()
+                }
+            }
+
+            if let onMention = actions.onMention {
+                quickActionTile(
+                    title: String(localized: "content.actions.mention", defaultValue: "Mention", comment: "Quick action to mention a peer"),
+                    systemImage: "at",
+                    tint: palette.primary
+                ) {
+                    commitAlias()
+                    onMention(mentionTarget)
+                    dismiss()
+                }
+            }
+
+            if let onHug = actions.onHug {
+                quickActionTile(
+                    title: String(localized: "content.actions.hug", defaultValue: "Hug", comment: "Quick action to hug a peer"),
+                    systemImage: "heart.fill",
+                    tint: .pink
+                ) {
+                    commitAlias()
+                    onHug(mentionTarget)
+                    dismiss()
+                }
+            }
+
+            if let onSlap = actions.onSlap {
+                quickActionTile(
+                    title: String(localized: "content.actions.slap", defaultValue: "Slap", comment: "Quick action to slap a peer"),
+                    systemImage: "fish.fill",
+                    tint: .orange
+                ) {
+                    commitAlias()
+                    onSlap(mentionTarget)
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    private func quickActionTile(
+        title: String,
+        systemImage: String,
+        tint: Color,
+        isPrimary: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(isPrimary ? palette.accentForeground : tint)
+                Text(verbatim: title)
+                    .bitchatFont(size: 11, weight: .semibold)
+                    .foregroundColor(isPrimary ? palette.accentForeground : palette.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .padding(.horizontal, 6)
+            .background(isPrimary ? palette.accent : palette.cardBackground)
+            .overlay(
+                RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
+                    .stroke(isPrimary ? Color.clear : palette.cardBorder, lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func profileCard(
         displayName: String,
         avatarTint: Color,
-        fpState: FingerprintPresentationState
+        summary: ContactProfileSummary,
+        fpState: FingerprintPresentationState,
+        nostrProfile: NostrProtocol.ProfileMetadata?
     ) -> some View {
         ThemedCard {
             VStack(alignment: .leading, spacing: 14) {
@@ -193,19 +341,28 @@ struct ContactDetailSheet: View {
                                 .foregroundColor(palette.primary)
                                 .lineLimit(1)
 
-                            if fpState.isVerified {
-                                Image(systemName: "checkmark.seal.fill")
-                                    .font(.system(size: 14))
-                                    .foregroundColor(.green)
-                            } else if fpState.isVouched {
-                                Image(systemName: "checkmark.seal")
-                                    .font(.system(size: 14))
-                                    .foregroundColor(.teal)
+                            if !summary.isGeoPeer && !summary.isBridgedPeer {
+                                if fpState.isVerified {
+                                    Image(systemName: "checkmark.seal.fill")
+                                        .font(.system(size: 14))
+                                        .foregroundColor(.green)
+                                } else if fpState.isVouched {
+                                    Image(systemName: "checkmark.seal")
+                                        .font(.system(size: 14))
+                                        .foregroundColor(.teal)
+                                }
                             }
                         }
 
+                        if let nip05 = nostrProfile?.nip05, !nip05.isEmpty {
+                            Text(verbatim: nip05)
+                                .bitchatFont(size: 12, weight: .medium)
+                                .foregroundColor(palette.locationAccent)
+                                .lineLimit(1)
+                        }
+
                         HStack(spacing: 6) {
-                            let status = reachabilityBadge
+                            let status = reachabilityBadge(for: summary.availability)
                             Image(systemName: status.icon)
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(status.color)
@@ -218,7 +375,14 @@ struct ContactDetailSheet: View {
                     Spacer(minLength: 0)
                 }
 
-                if fpState.canEditLocalAlias {
+                if let about = nostrProfile?.about, !about.isEmpty {
+                    Text(verbatim: about)
+                        .bitchatFont(size: 13)
+                        .foregroundColor(palette.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if fpState.canEditLocalAlias && !summary.isGeoPeer && !summary.isBridgedPeer {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(String(localized: "fingerprint.local_alias.label", defaultValue: "Local Alias", comment: "Label for local alias field"))
                             .bitchatFont(size: 11, weight: .semibold)
@@ -251,6 +415,7 @@ struct ContactDetailSheet: View {
     }
 
     private func controlsCard(
+        convPeerID: PeerID,
         isMuted: Bool,
         activeTimer: DisappearingTimer
     ) -> some View {
@@ -270,7 +435,7 @@ struct ContactDetailSheet: View {
 
                     Toggle("", isOn: Binding(
                         get: { isMuted },
-                        set: { _ in privateConversationModel.toggleMute(for: conversationPeerID) }
+                        set: { _ in privateConversationModel.toggleMute(for: convPeerID) }
                     ))
                     .labelsHidden()
                 }
@@ -293,7 +458,7 @@ struct ContactDetailSheet: View {
                     Menu {
                         ForEach(DisappearingTimer.allCases) { option in
                             Button {
-                                privateConversationModel.setDisappearingTimer(option, for: conversationPeerID)
+                                privateConversationModel.setDisappearingTimer(option, for: convPeerID)
                             } label: {
                                 HStack {
                                     Text(option.displayName)
@@ -321,10 +486,10 @@ struct ContactDetailSheet: View {
                 }
                 .padding(.vertical, 4)
 
-                if !conversationPeerID.isGeoDM {
+                if !convPeerID.isGeoDM {
                     Divider().background(palette.divider).padding(.vertical, 8)
 
-                    let autoListen = privateConversationModel.autoListenPolicy(for: conversationPeerID)
+                    let autoListen = privateConversationModel.autoListenPolicy(for: convPeerID)
                     HStack(spacing: 12) {
                         Image(systemName: autoListen == .never ? "speaker.slash.fill" : "radio")
                             .font(.system(size: 15, weight: .medium))
@@ -340,7 +505,7 @@ struct ContactDetailSheet: View {
                         Menu {
                             ForEach(PTTAutoListenPolicy.allCases) { option in
                                 Button {
-                                    privateConversationModel.setAutoListenPolicy(option, for: conversationPeerID)
+                                    privateConversationModel.setAutoListenPolicy(option, for: convPeerID)
                                 } label: {
                                     HStack {
                                         Text(option.displayName)
@@ -388,10 +553,7 @@ struct ContactDetailSheet: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(urls.prefix(12), id: \.self) { url in
-                            ContactMediaThumbnail(url: url) {
-                                imagePreviewURL = url
-                                dismiss()
-                            }
+                            ContactMediaThumbnail(url: url)
                         }
                     }
                 }
@@ -411,8 +573,12 @@ struct ContactDetailSheet: View {
                         Divider().background(palette.divider)
                     }
                     Button {
+                        if let onOpenConversation = actions.onOpenConversation {
+                            onOpenConversation(group.peerID)
+                        } else {
+                            privateConversationModel.openConversation(for: group.peerID)
+                        }
                         dismiss()
-                        privateConversationModel.openConversation(for: group.peerID)
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "person.3.fill")
@@ -451,6 +617,57 @@ struct ContactDetailSheet: View {
         }
     }
 
+    private func nostrIdentityCard(npub: String) -> some View {
+        ThemedCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.purple)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(String(localized: "fingerprint.title", defaultValue: "Security Verification", comment: "Title for security section"))
+                            .bitchatFont(size: 14, weight: .semibold)
+                            .foregroundColor(palette.primary)
+                        Text(String(localized: "content.private.transport.nostr_geo", defaultValue: "Encrypted · Nostr location DM", comment: "Nostr DM encryption summary"))
+                            .bitchatFont(size: 12)
+                            .foregroundColor(palette.secondary)
+                    }
+
+                    Spacer()
+                }
+
+                HStack(spacing: 8) {
+                    Text(verbatim: abbreviatedNpub(npub))
+                        .bitchatFont(size: 12, weight: .medium)
+                        .foregroundColor(palette.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        ClipboardHelper.copy(npub)
+                        copiedNpub = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                            copiedNpub = false
+                        }
+                    } label: {
+                        Label(
+                            copiedNpub
+                                ? String(localized: "public_profile.action.copied", defaultValue: "Copied", comment: "Confirmation after copying npub")
+                                : String(localized: "public_profile.action.copy_npub", defaultValue: "Copy npub", comment: "Button copying npub"),
+                            systemImage: copiedNpub ? "checkmark" : "doc.on.doc"
+                        )
+                        .bitchatFont(size: 12, weight: .semibold)
+                        .foregroundColor(palette.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(10)
+                .background(palette.background)
+                .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
+            }
+        }
+    }
+
     private func securityCard(fpState: FingerprintPresentationState) -> some View {
         ThemedCard {
             VStack(alignment: .leading, spacing: 12) {
@@ -484,19 +701,28 @@ struct ContactDetailSheet: View {
                 }
 
                 if fpState.isVouched && !fpState.isVerified {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.seal")
-                            .font(.system(size: 12))
-                            .foregroundColor(.teal)
-                        Text(
-                            String(
-                                format: String(localized: "fingerprint.message.vouched_by", comment: "Vouched-by count"),
-                                locale: .current,
-                                fpState.voucherCount
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.seal")
+                                .font(.system(size: 12))
+                                .foregroundColor(.teal)
+                            Text(
+                                String(
+                                    format: String(localized: "fingerprint.message.vouched_by", comment: "Vouched-by count"),
+                                    locale: .current,
+                                    fpState.voucherCount
+                                )
                             )
-                        )
-                        .bitchatFont(size: 12)
-                        .foregroundColor(.teal)
+                            .bitchatFont(size: 12)
+                            .foregroundColor(.teal)
+                        }
+
+                        if !fpState.voucherNames.isEmpty {
+                            Text(verbatim: fpState.voucherNames.joined(separator: ", "))
+                                .bitchatFont(size: 11)
+                                .foregroundColor(palette.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
 
@@ -520,6 +746,20 @@ struct ContactDetailSheet: View {
                             .padding(.top, 4)
 
                         fingerprintBlock(fpState.myFingerprint)
+
+                        if fpState.canToggleVerification && !fpState.isVerified {
+                            Text(
+                                String(
+                                    format: String(localized: "fingerprint.message.verify_hint", comment: "Instruction to compare fingerprints with a named peer"),
+                                    locale: .current,
+                                    fpState.peerNickname
+                                )
+                            )
+                            .bitchatFont(size: 11)
+                            .foregroundColor(palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 2)
+                        }
                     }
                 }
 
@@ -591,60 +831,76 @@ struct ContactDetailSheet: View {
         .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
     }
 
-    private func safetyCard(displayName: String, isBlocked: Bool) -> some View {
+    private func safetyCard(
+        convPeerID: PeerID?,
+        displayName: String,
+        hasDirectConversation: Bool,
+        canBlock: Bool,
+        isBlocked: Bool
+    ) -> some View {
         ThemedCard {
             VStack(spacing: 0) {
-                Button(role: .destructive) {
-                    showClearConfirm = true
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "trash")
-                            .font(.system(size: 14, weight: .medium))
-                            .frame(width: 22)
-                        Text(String(localized: "content.clear.confirm_action", defaultValue: "Clear Chat", comment: "Action to clear messages in this conversation"))
+                if hasDirectConversation, convPeerID != nil {
+                    Button(role: .destructive) {
+                        showClearConfirm = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 14, weight: .medium))
+                                .frame(width: 22)
+                            Text(String(localized: "content.clear.confirm_action", defaultValue: "Clear Chat", comment: "Action to clear messages in this conversation"))
+                                .bitchatFont(size: 14, weight: .medium)
+                            Spacer()
+                        }
+                        .foregroundColor(.red)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if canBlock {
+                        Divider().background(palette.divider).padding(.vertical, 6)
+                    }
+                }
+
+                if canBlock {
+                    Button(role: isBlocked ? nil : .destructive) {
+                        if isBlocked {
+                            privateConversationModel.toggleBlock(
+                                for: peerID,
+                                displayName: displayName,
+                                target: actions.blockTarget
+                            )
+                        } else {
+                            showBlockConfirm = true
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: isBlocked ? "hand.raised.slash" : "hand.raised.fill")
+                                .font(.system(size: 14, weight: .medium))
+                                .frame(width: 22)
+                            Text(
+                                isBlocked
+                                    ? String(localized: "contact.detail.unblock", defaultValue: "Unblock Contact", comment: "Action to unblock a blocked contact")
+                                    : String(localized: "contact.detail.block", defaultValue: "Block Contact", comment: "Action to block a contact")
+                            )
                             .bitchatFont(size: 14, weight: .medium)
-                        Spacer()
+                            Spacer()
+                        }
+                        .foregroundColor(isBlocked ? palette.accent : .red)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
                     }
-                    .foregroundColor(.red)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-
-                Divider().background(palette.divider).padding(.vertical, 6)
-
-                Button(role: isBlocked ? nil : .destructive) {
-                    if isBlocked {
-                        privateConversationModel.toggleBlock(for: peerID, displayName: displayName)
-                    } else {
-                        showBlockConfirm = true
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: isBlocked ? "hand.raised.slash" : "hand.raised.fill")
-                            .font(.system(size: 14, weight: .medium))
-                            .frame(width: 22)
-                        Text(
-                            isBlocked
-                                ? String(localized: "contact.detail.unblock", defaultValue: "Unblock Contact", comment: "Action to unblock a blocked contact")
-                                : String(localized: "contact.detail.block", defaultValue: "Block Contact", comment: "Action to block a contact")
-                        )
-                        .bitchatFont(size: 14, weight: .medium)
-                        Spacer()
-                    }
-                    .foregroundColor(isBlocked ? palette.accent : .red)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
             }
         }
     }
 
     // MARK: - Helpers
 
-    private var reachabilityBadge: (icon: String, color: Color, label: String) {
-        switch headerState?.availability {
+    private func reachabilityBadge(for availability: ContactAvailability) -> (icon: String, color: Color, label: String) {
+        switch availability {
         case .bluetoothConnected:
             return ("dot.radiowaves.left.and.right", palette.accentBlue, String(localized: "inbox.status.nearby_ble", defaultValue: "Nearby over Bluetooth", comment: "Reachability status"))
         case .meshReachable:
@@ -652,10 +908,17 @@ struct ContactDetailSheet: View {
         case .nostrAvailable:
             return ("globe", .purple, String(localized: "content.accessibility.available_nostr", defaultValue: "Available via Nostr", comment: "Reachability status"))
         case .nostrQueued:
-            return ("clock.arrow.circlepath", .purple.opacity(0.85), String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects"))
-        case .offline, .none:
+            return ("clock.arrow.circlepath", .purple.opacity(0.85), String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Queued Nostr status"))
+        case .bridged:
+            return ("network", Color.cyan, String(localized: "bridge_people.section_title", defaultValue: "across the bridge", comment: "Reachability status for a bridged peer"))
+        case .offline:
             return ("antenna.radiowaves.left.and.right.slash", palette.secondary, String(localized: "mesh_peers.state.offline", defaultValue: "Offline", comment: "Reachability status"))
         }
+    }
+
+    private func abbreviatedNpub(_ npub: String) -> String {
+        guard npub.count > 20 else { return npub }
+        return "\(npub.prefix(12))…\(npub.suffix(6))"
     }
 
     private func formattedFingerprint(_ fingerprint: String) -> String {
@@ -681,8 +944,8 @@ struct ContactDetailSheet: View {
 }
 
 private struct ContactMediaThumbnail: View {
+    @Environment(\.openImagePreview) private var openImagePreview
     let url: URL
-    let onTap: () -> Void
 
     #if os(iOS)
     @State private var image: UIImage?
@@ -691,7 +954,9 @@ private struct ContactMediaThumbnail: View {
     #endif
 
     var body: some View {
-        Button(action: onTap) {
+        Button {
+            openImagePreview(url)
+        } label: {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color.secondary.opacity(0.15))

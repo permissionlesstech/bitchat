@@ -90,7 +90,7 @@ private extension GeoRelayDirectoryDependencies {
                 return await TorManager.shared.awaitReady()
             },
             makeFetchData: {
-                let session = TorURLSession.shared.session
+                let session = TorURLSession.shared.session(for: .directory)
                 let maximumBytes = validationPolicy.maximumBytes
                 return { request in
                     try await BoundedHTTPDataReader.fetch(
@@ -422,6 +422,9 @@ final class GeoRelayDirectory {
 
     private func fetchRemote() {
         guard !isFetching else { return }
+        if cleanupState.localLoadTask == nil && !didCompleteLocalLoad && entries.isEmpty {
+            startAsyncLocalLoad()
+        }
         isFetching = true
         let generation = panicGeneration
 
@@ -782,10 +785,7 @@ final class GeoRelayDirectory {
         let host = hostPart.lowercased()
         guard !host.isEmpty, host.count <= 253,
               !host.hasSuffix("."),
-              host != "localhost",
-              !host.hasSuffix(".localhost"),
-              !host.hasSuffix(".local"),
-              !host.hasSuffix(".internal") else {
+              !NostrProtocol.isDisallowedRemoteHost(host) else {
             return nil
         }
 
@@ -818,7 +818,10 @@ final class GeoRelayDirectory {
         ) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in
-                self.prefetchIfNeeded(force: true)
+                // Only force-refresh on Tor readiness if an earlier fetch failed
+                // while Tor was down; avoid re-downloading a fresh 24h CSV from
+                // GitHub on every Tor restart.
+                self.prefetchIfNeeded(force: self.retryAttempt > 0)
             }
         }
         cleanupState.observers.append(torReady)

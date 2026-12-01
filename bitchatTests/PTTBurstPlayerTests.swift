@@ -272,8 +272,9 @@ struct PTTBurstPlayerTests {
         #expect(player.isPlaying)
 
         // Frames arriving after the restart keep playing on the new engine.
+        let scheduledBeforeSecondEnqueue = engines()[1].scheduledBuffers.count
         player.enqueue(frames)
-        #expect(!engines()[1].scheduledBuffers.isEmpty)
+        await waitUntil { engines()[1].scheduledBuffers.count > scheduledBeforeSecondEnqueue }
 
         coordinator.release(capture)
         player.stop()
@@ -465,6 +466,133 @@ struct PTTBurstPlayerTests {
         #expect(engines()[0].startCount == 0)
         #expect(engines()[1].startCount == 1)
         #expect(!engines()[1].scheduledBuffers.isEmpty)
+        player.stop()
+    }
+
+    // MARK: - Decode cancellation & FIFO ordering
+
+    @Test func stopCancelsQueuedDecodesAndDropsLateMainDelivery() async throws {
+        let coordinator = AudioSessionCoordinator(session: StubAudioSession())
+        let (player, engines) = try makePlayer(coordinator: coordinator)
+        let frames = try encodeSineFrames(seconds: 1.0)
+
+        player.enqueue(frames)
+        player.enqueue(frames)
+        player.enqueue(frames)
+        player.stop()
+
+        await player._test_drainDecodeQueue()
+
+        #expect(player.stopped)
+        #expect(!player.isPlaying)
+        #expect(player._test_pendingDecodeCount == 0)
+        #expect(engines().count == 1)
+        #expect(engines()[0].startCount == 0)
+        #expect(engines()[0].scheduledBuffers.isEmpty)
+
+        // Post-stop enqueue is also ignored without touching decodeWorker.
+        let completedAfterStop = player._test_completedDecodeBatchCount
+        player.enqueue(frames)
+        await player._test_drainDecodeQueue()
+        #expect(player._test_completedDecodeBatchCount == completedAfterStop)
+        #expect(engines()[0].scheduledBuffers.isEmpty)
+    }
+
+    @Test func decodeWorkerCancelHaltsQueuedBatchDeterministically() async throws {
+        final class WorkerGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private let allowFirstExit = DispatchSemaphore(value: 0)
+            private var _firstStarted = false
+            private var _secondInvoked = false
+
+            var firstStarted: Bool { lock.withLock { _firstStarted } }
+            var secondInvoked: Bool { lock.withLock { _secondInvoked } }
+
+            func enterFirstAndWait() {
+                lock.withLock { _firstStarted = true }
+                _ = allowFirstExit.wait(timeout: .now() + TestConstants.settleTimeout)
+            }
+
+            func markSecondInvoked() {
+                lock.withLock { _secondInvoked = true }
+            }
+
+            func allowFirstToFinish() {
+                allowFirstExit.signal()
+            }
+        }
+
+        let decoder = try #require(PTTFrameDecoder())
+        let worker = PTTDecodeWorker(decoder: decoder)
+        let frames = try encodeSineFrames(seconds: 0.4)
+        let gate = WorkerGate()
+        defer { gate.allowFirstToFinish() }
+
+        worker.decode(frames) { _ in
+            gate.enterFirstAndWait()
+        }
+        await waitUntil { gate.firstStarted }
+
+        // Batch 2 is queued behind batch 1 on the serial worker queue.
+        worker.decode(frames) { _ in
+            gate.markSecondInvoked()
+        }
+        worker.cancel()
+        gate.allowFirstToFinish()
+
+        await worker._test_drain()
+        #expect(!gate.secondInvoked)
+        #expect(worker._test_completedBatchCount == 1)
+    }
+
+    @Test func consecutiveEnqueuesDeliverDecodedBuffersInFIFOOrder() async throws {
+        let coordinator = AudioSessionCoordinator(session: StubAudioSession())
+        let (player, engines) = try makePlayer(coordinator: coordinator)
+
+        // Start playback with an initial batch so subsequent batches schedule
+        // directly onto the running engine.
+        let encoder = try #require(PTTFrameEncoder())
+        let format = try #require(PTTAudioFormat.pcmFormat)
+        func makeBatch(seconds: Double, amplitude: Float) throws -> [Data] {
+            let count = AVAudioFrameCount(seconds * PTTAudioFormat.sampleRate)
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count))
+            buffer.frameLength = count
+            let channel = try #require(buffer.floatChannelData?[0])
+            for i in 0..<Int(count) {
+                channel[i] = sinf(2 * .pi * 440 * Float(i) / Float(PTTAudioFormat.sampleRate)) * amplitude
+            }
+            return encoder.encode(buffer)
+        }
+
+        let warmup = try makeBatch(seconds: 0.6, amplitude: 0.5)
+        player.enqueue(warmup)
+        await waitUntil { player.isPlaying }
+        let baselineCount = engines()[0].scheduledBuffers.count
+
+        // Enqueue a loud batch followed immediately by a quiet batch: FIFO
+        // delivery must schedule all loud buffers before any quiet buffer.
+        let loudFrames = try makeBatch(seconds: 0.4, amplitude: 0.9)
+        let quietFrames = try makeBatch(seconds: 0.4, amplitude: 0.1)
+        player.enqueue(loudFrames)
+        player.enqueue(quietFrames)
+        await player._test_drainDecodeQueue()
+
+        let appended = Array(engines()[0].scheduledBuffers.dropFirst(baselineCount))
+        #expect(appended.count >= 6)
+        func peak(_ buffer: AVAudioPCMBuffer) -> Float {
+            guard let ptr = buffer.floatChannelData?[0] else { return 0 }
+            var best: Float = 0
+            for i in 0..<Int(buffer.frameLength) {
+                best = max(best, abs(ptr[i]))
+            }
+            return best
+        }
+        let peaks = appended.map(peak)
+        let firstQuietIndex = peaks.firstIndex { $0 < 0.3 }
+        let lastLoudIndex = peaks.lastIndex { $0 > 0.5 }
+        let loudIdx = try #require(lastLoudIndex)
+        let quietIdx = try #require(firstQuietIndex)
+        #expect(loudIdx < quietIdx)
         player.stop()
     }
 }

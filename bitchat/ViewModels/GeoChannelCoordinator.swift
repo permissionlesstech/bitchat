@@ -65,7 +65,7 @@ final class GeoChannelCoordinator {
         self.permissionState = resolvedLocationManager.permissionState
         self.locationNotesEnabled = locationNotesEnabled ?? LocationNotesSettings.enabled
         self.notesRevealedPublisher = notesRevealed
-            ?? NearbyNotesCounter.shared.$revealed.eraseToAnyPublisher()
+            ?? NearbyNotesCounter.shared.revealedPublisher
         self.locationNotesSettingsPublisher = locationNotesSettings
             ?? NotificationCenter.default
                 .publisher(for: LocationNotesSettings.didChangeNotification)
@@ -85,7 +85,9 @@ final class GeoChannelCoordinator {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] channel in
                 MainActor.assumeIsolated {
-                    self?.context?.switchLocationChannel(to: channel)
+                    guard let self else { return }
+                    self.context?.switchLocationChannel(to: channel)
+                    self.updateSampling()
                 }
             }
             .store(in: &cancellables)
@@ -156,17 +158,22 @@ final class GeoChannelCoordinator {
         updateSampling()
     }
 
-    /// Regional geohashes eligible for background sampling. The
-    /// building-precision (precision-8) cell identifies a single address, so
-    /// sampling it passively would leak the same location signal the
-    /// nearby-notes tap-to-reveal exists to gate — it joins only after the
-    /// session's explicit notes act. The coarser levels (block and up) keep
-    /// the nearby-conversation hint and channel participant counts working.
-    /// Bookmarks are exempt: bookmarking a geohash is itself explicit.
+    /// Regional geohashes eligible for background sampling.
+    /// Automatic passive disclosure stops at precision ≤ 5 (region/province/city)
+    /// per `docs/GeohashPresenceSpec.md` so neighborhood (6) and block (7, ~153m)
+    /// cells are never subscribed passively while the user stays on Mesh.
+    /// The building-precision cell joins only after the session's explicit notes
+    /// reveal act (and only while Location Notes are enabled). Bookmarks are
+    /// explicit user choices and remain eligible.
     private var sampledRegionalGeohashes: [String] {
         guard permissionState == .authorized else { return [] }
         return regionalChannels
-            .filter { (notesRevealed && locationNotesEnabled) || $0.level != .building }
+            .filter { channel in
+                if channel.level.precision <= GeohashChannelLevel.city.precision {
+                    return true
+                }
+                return notesRevealed && locationNotesEnabled && channel.level == .building
+            }
             .map { $0.geohash }
     }
 

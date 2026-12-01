@@ -75,6 +75,23 @@ struct ChatViewModelBootstrapperTests {
         #expect(!viewModel.teleportedGeo.contains(key))
     }
 
+    @Test func teleportedChannelKeepsSelfTeleportBadgeWhenAvailableChannelsAreEmpty() async throws {
+        let viewModel = makeViewModel()
+        await drainMainQueue()
+
+        let geohash = "u4pru"
+        let channel = GeohashChannel(level: .city, geohash: geohash)
+        let selfKey = try viewModel.idBridge.deriveIdentity(forGeohash: geohash).publicKeyHex.lowercased()
+
+        #expect(viewModel.locationManager.availableChannels.isEmpty)
+        viewModel.locationManager.markTeleported(for: geohash, true)
+        viewModel.locationManager.select(.location(channel))
+        await drainMainQueue()
+
+        #expect(viewModel.locationManager.teleported)
+        #expect(viewModel.teleportedGeo.contains(selfKey))
+    }
+
     /// A private location manager: the shared one is switched by other
     /// suites running in parallel, and a switch clears nicknames and
     /// teleport markers.

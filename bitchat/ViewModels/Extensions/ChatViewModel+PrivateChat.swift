@@ -219,12 +219,12 @@ extension ChatViewModel {
     }
 
     #if os(iOS)
-    func processThenSendImage(_ image: UIImage?) {
-        mediaTransferCoordinator.processThenSendImage(image)
+    func processThenSendImage(_ image: UIImage?, destination: MediaDestination? = nil) {
+        mediaTransferCoordinator.processThenSendImage(image, destination: destination)
     }
     #elseif os(macOS)
-    func processThenSendImage(from url: URL?) {
-        mediaTransferCoordinator.processThenSendImage(from: url)
+    func processThenSendImage(from url: URL?, destination: MediaDestination? = nil) {
+        mediaTransferCoordinator.processThenSendImage(from: url, destination: destination)
     }
     #endif
 
@@ -235,7 +235,14 @@ extension ChatViewModel {
 
     @MainActor
     func enqueueMediaMessage(content: String, targetPeer: PeerID?) -> BitchatMessage {
-        mediaTransferCoordinator.enqueueMediaMessage(content: content, targetPeer: targetPeer)
+        let message = mediaTransferCoordinator.enqueueMediaMessage(content: content, targetPeer: targetPeer)
+        if let targetPeer,
+           !targetPeer.isGroup,
+           !targetPeer.isGeoDM,
+           meshService.isPeerConnected(targetPeer) || meshService.isPeerReachable(targetPeer) {
+            privateConversationCoordinator.exchangeNostrRouteIfEligible(with: targetPeer)
+        }
+        return message
     }
 
     @MainActor

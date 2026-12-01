@@ -97,13 +97,32 @@ struct NostrEvent: Codable, Sendable {
         return signed
     }
 
+    /// Returns true iff every byte is lowercase ASCII hex (`0-9`, `a-f`).
+    /// Enforcing NIP-01 lowercase hex prevents case-variant replay bypasses
+    /// against case-sensitive event-ID deduplication caches.
+    @inline(__always)
+    private static func isLowercaseHex(_ value: String) -> Bool {
+        for byte in value.utf8 {
+            let isDigit = byte >= 0x30 && byte <= 0x39
+            let isLowerAlpha = byte >= 0x61 && byte <= 0x66
+            if !isDigit && !isLowerAlpha {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Validate that the event ID and Schnorr signature match the content and pubkey.
-    /// Returns false when the signature is missing, malformed, or does not verify.
+    /// Returns false when the signature is missing, malformed, non-canonical hex,
+    /// or does not verify.
     func isValidSignature() -> Bool {
         guard let sig = sig,
               sig.utf8.count == 128,
               pubkey.utf8.count == 64,
               id.utf8.count == 64,
+              Self.isLowercaseHex(id),
+              Self.isLowercaseHex(pubkey),
+              Self.isLowercaseHex(sig),
               let sigData = Data(hexString: sig),
               let pubData = Data(hexString: pubkey),
               let claimedIdBytes = Data(hexString: id),
@@ -304,14 +323,10 @@ struct NostrEvent: Codable, Sendable {
         }
     }
 
-    private static let sharedJSONEncoder: JSONEncoder = {
+    func jsonString() throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
-        return encoder
-    }()
-
-    func jsonString() throws -> String {
-        let data = try Self.sharedJSONEncoder.encode(self)
+        let data = try encoder.encode(self)
         return String(data: data, encoding: .utf8) ?? ""
     }
 }

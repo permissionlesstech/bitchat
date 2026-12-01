@@ -141,10 +141,10 @@ struct BLEIngressLinkRegistry {
             return .failure(.selfLoopback(packetType: packet.type))
         }
 
-        // A directed REQUEST_SYNC is link-local to its intended recipient.
-        // Drop requests addressed to another peer at ingress before dedup or
-        // sync processing.
-        if packet.type == MessageType.requestSync.rawValue,
+        // A directed REQUEST_SYNC (or a fragment carrying one) is link-local to
+        // its intended recipient. Drop requests addressed to another peer at
+        // ingress before dedup, fragment assembly, or sync processing.
+        if isRequestSyncEnvelope(packet),
            let recipientID = packet.recipientID,
            !BLEPacketFreshnessPolicy.isBroadcastRecipient(recipientID) {
             let targetPeer = PeerID(hexData: recipientID)
@@ -184,11 +184,19 @@ struct BLEIngressLinkRegistry {
         return "\(senderID)-\(packet.timestamp)-\(packet.type)-\(digestPrefix)"
     }
 
+    private static func isRequestSyncEnvelope(_ packet: BitchatPacket) -> Bool {
+        if packet.type == MessageType.requestSync.rawValue {
+            return true
+        }
+        return packet.type == MessageType.fragment.rawValue
+            && BLEFragmentHeader.originalType(in: packet.payload) == MessageType.requestSync.rawValue
+    }
+
     private static func requiresDirectSenderBinding(_ packet: BitchatPacket) -> Bool {
         // REQUEST_SYNC is never relayed, so on a bound link the claimed sender
         // must be the link peer — it elicits a full store replay, and the
         // response is addressed to whoever the sender claims to be.
-        packet.type == MessageType.requestSync.rawValue
+        isRequestSyncEnvelope(packet)
     }
 
     static func isDirectAnnounce(_ packet: BitchatPacket, directAnnounceTTL: UInt8) -> Bool {

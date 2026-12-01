@@ -958,75 +958,70 @@ struct AppArchitectureTests {
         let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
         let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
 
-        let hostA = ComposerDraftHost()
-        let hostB = ComposerDraftHost()
-        hostA.model.replaceText("window A sensitive draft")
-        hostB.model.replaceText("window B sensitive draft")
+        let draftA = ComposerDraftModel()
+        let draftB = ComposerDraftModel()
+        draftA.replaceText("window A sensitive draft")
+        draftB.replaceText("window B sensitive draft")
 
-        chromeModel.setPanicPreparation({ [weak draft = hostA.model] in
+        chromeModel.setPanicPreparation({ [weak draft = draftA] in
             draft?.resetForPanic()
-        }, id: hostA.id)
-        chromeModel.setPanicPreparation({ [weak draft = hostB.model] in
+        }, id: draftA.id)
+        chromeModel.setPanicPreparation({ [weak draft = draftB] in
             draft?.resetForPanic()
-        }, id: hostB.id)
+        }, id: draftB.id)
 
         // Closing window B clears only window B's hook; window A must still wipe.
-        chromeModel.setPanicPreparation(nil, id: hostB.id)
+        chromeModel.setPanicPreparation(nil, id: draftB.id)
         chromeModel.panicClearAllData()
 
-        #expect(hostA.model.messageText.isEmpty)
-        #expect(hostA.model.activeDraftKey == .mesh)
-        #expect(hostB.model.messageText == "window B sensitive draft")
+        #expect(draftA.messageText.isEmpty)
+        #expect(draftA.activeDraftKey == .mesh)
+        #expect(draftB.messageText == "window B sensitive draft")
 
         // When both windows remain open, one panic wipe clears both drafts.
-        hostA.model.replaceText("draft A2")
-        hostB.model.replaceText("draft B2")
-        chromeModel.setPanicPreparation({ [weak draft = hostB.model] in
+        draftA.replaceText("draft A2")
+        draftB.replaceText("draft B2")
+        chromeModel.setPanicPreparation({ [weak draft = draftB] in
             draft?.resetForPanic()
-        }, id: hostB.id)
+        }, id: draftB.id)
 
         chromeModel.panicClearAllData()
 
-        #expect(hostA.model.messageText.isEmpty)
-        #expect(hostB.model.messageText.isEmpty)
+        #expect(draftA.messageText.isEmpty)
+        #expect(draftB.messageText.isEmpty)
     }
 
-    @Test("ComposerDraftHost isolates live drafts per window without observing keystrokes")
+    @Test("ComposerDraftModel isolates live drafts per window")
     @MainActor
-    func composerDraftHostIsolatesPerWindowDraftsWithoutObservingKeystrokes() {
+    func composerDraftModelIsolatesPerWindowDrafts() {
         ComposerDraftStore.replaceAllForTesting([:])
         defer { ComposerDraftStore.replaceAllForTesting([:]) }
 
-        let hostA = ComposerDraftHost()
-        let hostB = ComposerDraftHost()
+        let draftA = ComposerDraftModel()
+        let draftB = ComposerDraftModel()
 
-        var hostAPublishCount = 0
-        let cancellable = hostA.objectWillChange.sink { hostAPublishCount += 1 }
-        defer { cancellable.cancel() }
+        draftA.messageText = "unsaved in window A"
+        draftB.loadInitialDraft(for: .mesh)
 
-        hostA.model.messageText = "unsaved in window A"
-        hostB.model.loadInitialDraft(for: .mesh)
-
-        #expect(hostA.model.messageText == "unsaved in window A")
-        #expect(hostB.model.messageText.isEmpty)
-        #expect(hostAPublishCount == 0)
+        #expect(draftA.messageText == "unsaved in window A")
+        #expect(draftB.messageText.isEmpty)
 
         // Switching channels in both windows saves each window's draft under its
         // own scope instead of overwriting the shared `.mesh` key.
-        hostB.model.messageText = "unsaved in window B"
-        hostA.model.switchDraft(to: .location(geohash: "9q8yy"))
-        hostB.model.switchDraft(to: .location(geohash: "9q8yy"))
+        draftB.messageText = "unsaved in window B"
+        draftA.switchDraft(to: .location(geohash: "9q8yy"))
+        draftB.switchDraft(to: .location(geohash: "9q8yy"))
 
-        hostA.model.replaceText("window A geo")
-        hostA.model.switchDraft(to: .mesh)
-        hostB.model.switchDraft(to: .mesh)
+        draftA.replaceText("window A geo")
+        draftA.switchDraft(to: .mesh)
+        draftB.switchDraft(to: .mesh)
 
-        #expect(hostA.model.messageText == "unsaved in window A")
-        #expect(hostB.model.messageText == "unsaved in window B")
+        #expect(draftA.messageText == "unsaved in window A")
+        #expect(draftB.messageText == "unsaved in window B")
 
         ComposerDraftStore.reset()
-        hostA.model.loadInitialDraft(for: .mesh)
-        #expect(hostA.model.messageText.isEmpty)
+        draftA.loadInitialDraft(for: .mesh)
+        #expect(draftA.messageText.isEmpty)
 
         // Deallocating a scoped draft model purges its window-scoped entries.
         let orphanedKey = ComposerDraftStore.Key.location(geohash: "u4pruy")
@@ -1059,32 +1054,32 @@ struct AppArchitectureTests {
         ])
 
         let autocompleteModel = ComposerAutocompleteModel(chatViewModel: viewModel)
-        let hostA = ComposerDraftHost()
-        let hostB = ComposerDraftHost()
+        let draftA = ComposerDraftModel()
+        let draftB = ComposerDraftModel()
 
-        hostA.model.replaceText("hi @a")
-        hostB.model.replaceText("unrelated message")
+        draftA.replaceText("hi @a")
+        draftB.replaceText("unrelated message")
 
-        autocompleteModel.updateAutocomplete(for: hostA.model.messageText, cursorPosition: hostA.model.messageText.count, ownerID: hostA.id)
-        await waitUntil { autocompleteModel.isShowingAutocomplete(for: hostA.id) }
+        autocompleteModel.updateAutocomplete(for: draftA.messageText, cursorPosition: draftA.messageText.count, ownerID: draftA.id)
+        await waitUntil { autocompleteModel.isShowingAutocomplete(for: draftA.id) }
 
-        #expect(autocompleteModel.isShowingAutocomplete(for: hostA.id))
-        #expect(!autocompleteModel.isShowingAutocomplete(for: hostB.id))
+        #expect(autocompleteModel.isShowingAutocomplete(for: draftA.id))
+        #expect(!autocompleteModel.isShowingAutocomplete(for: draftB.id))
 
         // Unrelated typing or dismissal from window B must not clobber window A.
-        autocompleteModel.updateAutocomplete(for: hostB.model.messageText, cursorPosition: hostB.model.messageText.count, ownerID: hostB.id)
-        autocompleteModel.dismissAutocomplete(ownerID: hostB.id)
-        #expect(autocompleteModel.isShowingAutocomplete(for: hostA.id))
+        autocompleteModel.updateAutocomplete(for: draftB.messageText, cursorPosition: draftB.messageText.count, ownerID: draftB.id)
+        autocompleteModel.dismissAutocomplete(ownerID: draftB.id)
+        #expect(autocompleteModel.isShowingAutocomplete(for: draftA.id))
 
         // Return in window B must not complete window A's range into window B's draft.
-        let completedInB = autocompleteModel.completeSelectedSuggestion(in: &hostB.model.messageText, ownerID: hostB.id)
+        let completedInB = autocompleteModel.completeSelectedSuggestion(in: &draftB.messageText, ownerID: draftB.id)
         #expect(!completedInB)
-        #expect(hostB.model.messageText == "unrelated message")
+        #expect(draftB.messageText == "unrelated message")
 
         // Accepting in the owning window completes into A and clears ownership.
-        let completedInA = autocompleteModel.completeSelectedSuggestion(in: &hostA.model.messageText, ownerID: hostA.id)
+        let completedInA = autocompleteModel.completeSelectedSuggestion(in: &draftA.messageText, ownerID: draftA.id)
         #expect(completedInA)
-        #expect(hostA.model.messageText == "hi @alice")
+        #expect(draftA.messageText == "hi @alice")
         #expect(autocompleteModel.activeOwnerID == nil)
     }
 
@@ -1666,6 +1661,54 @@ struct AppArchitectureTests {
 
         #expect(rebuildCount == 1)
         #expect(resetCount == 1)
+    }
+
+    @Test("AppRuntime restores Tor foreground flag on active even when network activation is blocked")
+    @MainActor
+    func appRuntimeRestoresTorForegroundEvenWhenNetworkActivationDisabled() {
+        let locationManager = makeArchitectureLocationManager()
+        var foregroundEvents: [Bool] = []
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(false).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { true },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            activationAllowed: { false },
+            userTorEnabled: { true },
+            disconnectNostrRelays: {},
+            resetAllNostrConnections: {},
+            rebuildTorURLSession: {},
+            torIsReady: { false },
+            setTorAppForeground: { foregroundEvents.append($0) },
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: {},
+            torAwaitReady: { _ in false },
+            endLocationLiveRefresh: {}
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        runtime.chatViewModel.setPanicRecoveryBlocked(true)
+        #expect(!runtime.chatViewModel.networkActivationAllowed)
+
+        runtime.handleScenePhaseChange(.background)
+        runtime.handleScenePhaseChange(.active)
+
+        #expect(foregroundEvents == [false, true])
     }
     #endif
 

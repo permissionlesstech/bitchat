@@ -236,7 +236,8 @@ final class ChatLiveVoiceCoordinator {
         /// `ChatLiveVoiceCoordinator.gapSkipSeconds` the gap is skipped.
         var gapSince: Date?
         var player: PTTBurstPlayer?
-        var idleTimer: DispatchSourceTimer?
+        var idleDeadline: ContinuousClock.Instant = .now
+        var idleTask: Task<Void, Never>?
         var gapRedrain: Task<Void, Never>?
 
         var key: AssemblyKey { AssemblyKey(peerID: peerID, scope: scope, burstID: burstID) }
@@ -261,7 +262,7 @@ final class ChatLiveVoiceCoordinator {
         }
 
         deinit {
-            idleTimer?.cancel()
+            idleTask?.cancel()
             gapRedrain?.cancel()
         }
     }
@@ -275,15 +276,33 @@ final class ChatLiveVoiceCoordinator {
         let expiresAt: Date
     }
 
+    private final class QuotaFence: @unchecked Sendable {
+        private let lock = NSLock()
+        private var generation: UInt64 = 0
+
+        func currentGeneration() -> UInt64 {
+            lock.withLock { generation }
+        }
+
+        func invalidate() {
+            lock.withLock { generation &+= 1 }
+        }
+
+        func isCurrent(_ expected: UInt64) -> Bool {
+            lock.withLock { generation == expected }
+        }
+    }
+
     /// How long a missing packet stalls delivery before being skipped.
     private static let gapSkipSeconds: TimeInterval = 0.5
     private static let finishedBurstsCap = 32
 
     private unowned let context: any ChatLiveVoiceContext
     private let fileStore: BLEIncomingFileStore
-    private let asyncQuotaEnforcement: Bool
+    private let idleTimeoutSeconds: TimeInterval
     private let ioQueue = DispatchQueue(label: "chat.bitchat.ptt.live-io", qos: .utility)
     private let quotaQueue = DispatchQueue(label: "chat.bitchat.ptt.quota", qos: .utility)
+    private let quotaFence = QuotaFence()
     /// Captures live in the store's directories, so file operations go
     /// through the store's (injectable) file manager.
     private var fileManager: FileManager { fileStore.fileManager }
@@ -307,18 +326,17 @@ final class ChatLiveVoiceCoordinator {
     /// application-support directory: they pass `false` so parallel test
     /// runs never sweep each other's in-flight capture files.
     /// `asyncStartupSweep` moves the disk sweep off the main actor for cold launch.
-    /// `asyncQuotaEnforcement` offloads the incoming-media directory scan onto
-    /// `ioQueue` in production while keeping synchronous unit tests deterministic.
+    /// Incoming-media quota enforcement runs asynchronously on `quotaQueue`.
     init(
         context: any ChatLiveVoiceContext,
         fileStore: BLEIncomingFileStore = .shared,
         sweepsOnInit: Bool = true,
         asyncStartupSweep: Bool = false,
-        asyncQuotaEnforcement: Bool = false
+        idleTimeoutSeconds: TimeInterval = TransportConfig.pttBurstEndTimeoutSeconds
     ) {
         self.context = context
         self.fileStore = fileStore
-        self.asyncQuotaEnforcement = asyncQuotaEnforcement
+        self.idleTimeoutSeconds = idleTimeoutSeconds
         // Orphaned partial captures from a previous session (live-only bursts
         // whose finalized note never arrived) are dead weight the quota can
         // never reclaim (eviction skips voice_live_* by design) — sweep them
@@ -441,6 +459,7 @@ final class ChatLiveVoiceCoordinator {
             task.cancel()
         }
         pendingRemoteUpgradeTasks.removeAll(keepingCapacity: false)
+        quotaFence.invalidate()
         for assembly in Array(assemblies.values) {
             cancelAssembly(assembly)
         }
@@ -452,6 +471,8 @@ final class ChatLiveVoiceCoordinator {
         createdCaptureFileNames.removeAll(keepingCapacity: false)
         startupSweepTask?.cancel()
         startupSweepTask = nil
+        quotaQueue.sync {}
+        ioQueue.sync {}
         SystemPTTChannelManager.shared.leaveCurrentChannel()
         updatePublicTalkerIndicator()
     }
@@ -672,13 +693,12 @@ final class ChatLiveVoiceCoordinator {
         // finalized transfers; reserve the burst's worst case up front.
         // Eviction skips voice_live_* names, so partials still streaming in
         // are safe no matter which caller triggers enforcement.
-        if asyncQuotaEnforcement {
-            let store = fileStore
-            quotaQueue.async {
-                store.enforceQuota(reservingBytes: TransportConfig.pttMaxBurstBytes)
-            }
-        } else {
-            fileStore.enforceQuota(reservingBytes: TransportConfig.pttMaxBurstBytes)
+        let store = fileStore
+        let fence = quotaFence
+        let expectedGeneration = fence.currentGeneration()
+        quotaQueue.async {
+            guard fence.isCurrent(expectedGeneration) else { return }
+            store.enforceQuota(reservingBytes: TransportConfig.pttMaxBurstBytes)
         }
         createdCaptureFileNames.insert(fileURL.lastPathComponent)
         fileManager.createFile(
@@ -899,8 +919,8 @@ final class ChatLiveVoiceCoordinator {
     }
 
     private func finalize(_ assembly: Assembly) {
-        assembly.idleTimer?.cancel()
-        assembly.idleTimer = nil
+        assembly.idleTask?.cancel()
+        assembly.idleTask = nil
         assembly.gapRedrain?.cancel()
         // Deliver whatever is decodable past any remaining holes.
         while !assembly.buffered.isEmpty, let smallest = assembly.buffered.keys.min() {
@@ -1019,8 +1039,8 @@ final class ChatLiveVoiceCoordinator {
     }
 
     private func cancelAssembly(_ assembly: Assembly) {
-        assembly.idleTimer?.cancel()
-        assembly.idleTimer = nil
+        assembly.idleTask?.cancel()
+        assembly.idleTask = nil
         assembly.gapRedrain?.cancel()
         assembly.player?.stop()
         assembly.fileWriter?.closeSynchronously()
@@ -1035,23 +1055,29 @@ final class ChatLiveVoiceCoordinator {
     // MARK: - Timers
 
     private func rescheduleIdleTimeout(for assembly: Assembly) {
-        let deadline = DispatchTime.now() + TransportConfig.pttBurstEndTimeoutSeconds
-        if let timer = assembly.idleTimer {
-            timer.schedule(deadline: deadline)
-            return
-        }
+        assembly.idleDeadline = ContinuousClock.now.advanced(by: .seconds(idleTimeoutSeconds))
+        guard assembly.idleTask == nil else { return }
         let key = assembly.key
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: deadline)
-        timer.setEventHandler { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, let assembly = self.assemblies[key] else { return }
-                // Talker went silent/out of range without an END.
-                self.finalize(assembly)
+        assembly.idleTask = Task { @MainActor [weak self, weak assembly] in
+            while !Task.isCancelled {
+                // Compute the next deadline or finalize synchronously so strong
+                // references to `self` and `assembly` are never held across
+                // `Task.sleep` (which would outlive the `unowned` context).
+                let nextDeadline: ContinuousClock.Instant? = {
+                    guard let self,
+                          let assembly,
+                          self.assemblies[key] === assembly else { return nil }
+                    if ContinuousClock.now >= assembly.idleDeadline {
+                        // Talker went silent/out of range without an END.
+                        self.finalize(assembly)
+                        return nil
+                    }
+                    return assembly.idleDeadline
+                }()
+                guard let nextDeadline else { return }
+                try? await Task.sleep(until: nextDeadline, clock: .continuous)
             }
         }
-        assembly.idleTimer = timer
-        timer.resume()
     }
 
     private func scheduleGapRedrain(for assembly: Assembly) {
@@ -1140,4 +1166,19 @@ final class ChatLiveVoiceCoordinator {
         let candidates = discoverStaleLiveCaptures(in: fileStore)
         removeLiveCaptures(candidates, excludingFileNames: [], in: fileStore)
     }
+
+    #if DEBUG
+    func _test_drainQuotaQueue() async {
+        let queue = quotaQueue
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume()
+            }
+        }
+    }
+
+    func _test_idleDeadline(forBurstID burstID: Data, peerID: PeerID) -> ContinuousClock.Instant? {
+        assemblies[AssemblyKey(peerID: peerID, scope: .directMessage, burstID: burstID)]?.idleDeadline
+    }
+    #endif
 }

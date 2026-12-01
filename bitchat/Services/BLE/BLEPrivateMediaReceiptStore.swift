@@ -20,6 +20,11 @@ enum BLEPrivateMediaReceiptState: Equatable {
 /// write without per-ID files or a separate deletion journal. On first load,
 /// any legacy `files/.private-media-receipts/` directory is migrated once into
 /// the snapshot and removed.
+///
+/// A record that fails validation is quarantined on load: its ID moves to
+/// `quarantined` and only that ID stays fail-closed, so one damaged record can
+/// never block every inbound private media payload. A ledger that does not
+/// decode, or has an unknown version, stays fail-closed as a whole.
 final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     typealias DataReader = (_ url: URL) throws -> Data
     typealias DataWriter = (
@@ -299,6 +304,8 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
                 pendingUnlinkPaths: relativePaths,
                 recordedAt: date
             )
+            // A committed explicit deletion outranks quarantine.
+            updated.quarantined.remove(messageID)
         }
 
         // Enforce tombstone capacity by evicting oldest tombstones outside this batch.
@@ -382,11 +389,17 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
             do {
                 let data = try dataReader?(ledgerURL) ?? Data(contentsOf: ledgerURL)
                 let decoded = try JSONDecoder().decode(LedgerSnapshot.self, from: data)
-                guard isStructurallyValid(decoded) else {
-                    SecureLogger.error("❌ Invalid private-media receipt ledger", category: .media)
+                guard decoded.version == Self.currentVersion else {
+                    SecureLogger.error(
+                        "❌ Unsupported private-media receipt ledger version \(decoded.version)",
+                        category: .media
+                    )
                     return false
                 }
                 snapshot = decoded
+                if quarantineInvalidRecords(in: &snapshot) {
+                    needsPersist = true
+                }
             } catch {
                 SecureLogger.error("❌ Failed to read private-media receipt ledger: \(error)", category: .media)
                 return false
@@ -615,31 +628,41 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         }
     }
 
-    private func isStructurallyValid(_ snapshot: LedgerSnapshot) -> Bool {
-        guard snapshot.version == Self.currentVersion else { return false }
-        for id in snapshot.quarantined where !PrivateMediaMessageIdentity.isStableID(id) {
-            return false
-        }
-        for (id, record) in snapshot.records {
-            guard PrivateMediaMessageIdentity.isStableID(id) else { return false }
-            switch record.kind {
-            case .accepted:
-                guard let path = record.relativePath,
-                      candidatePayload(relativePath: path) != nil,
-                      record.pendingUnlinkPaths == nil else {
-                    return false
-                }
-            case .tombstone:
-                guard record.relativePath == nil else { return false }
-                if let pending = record.pendingUnlinkPaths {
-                    guard pending.count <= Self.maximumDeletionPathsPerMessage,
-                          pending.allSatisfy({ candidatePayload(relativePath: $0) != nil }) else {
-                        return false
-                    }
-                }
+    /// Moves every record that fails validation into `quarantined`, so only
+    /// its ID stays fail-closed. Entries whose key is not a stable ID are
+    /// dropped, because no lookup can reach them. Returns whether the
+    /// snapshot changed.
+    private func quarantineInvalidRecords(in snapshot: inout LedgerSnapshot) -> Bool {
+        let original = snapshot
+        snapshot.quarantined = snapshot.quarantined.filter(PrivateMediaMessageIdentity.isStableID)
+        for (id, record) in original.records {
+            let isStable = PrivateMediaMessageIdentity.isStableID(id)
+            if isStable, isValid(record) { continue }
+            snapshot.records.removeValue(forKey: id)
+            if isStable {
+                snapshot.quarantined.insert(id)
             }
         }
+        guard snapshot != original else { return false }
+        SecureLogger.warning(
+            "⚠️ Quarantined \(original.records.count - snapshot.records.count) invalid private-media receipt record(s)",
+            category: .media
+        )
         return true
+    }
+
+    private func isValid(_ record: ReceiptRecord) -> Bool {
+        switch record.kind {
+        case .accepted:
+            guard let path = record.relativePath else { return false }
+            return candidatePayload(relativePath: path) != nil
+                && record.pendingUnlinkPaths == nil
+        case .tombstone:
+            guard record.relativePath == nil else { return false }
+            guard let pending = record.pendingUnlinkPaths else { return true }
+            return pending.count <= Self.maximumDeletionPathsPerMessage
+                && pending.allSatisfy { candidatePayload(relativePath: $0) != nil }
+        }
     }
 
     private func isExpired(_ recordedAt: Date, at date: Date) -> Bool {

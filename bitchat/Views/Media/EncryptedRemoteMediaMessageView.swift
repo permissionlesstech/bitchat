@@ -16,13 +16,14 @@ import SwiftUI
 struct EncryptedRemoteMediaMessageView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
+    @Environment(\.openImagePreview) private var openImagePreview
     @ThemedPalette private var palette
     @Environment(ConversationUIModel.self) private var conversationUIModel
 
     let message: BitchatMessage
     let descriptor: EncryptedRemoteMediaDescriptor
     let privatePeer: PeerID?
-    @Binding var imagePreviewURL: URL?
+    let groupPosition: MessageGroupPosition
 
     private let deliveryStatus: DeliveryStatus
     @State private var localURL: URL?
@@ -34,13 +35,13 @@ struct EncryptedRemoteMediaMessageView: View {
         message: BitchatMessage,
         descriptor: EncryptedRemoteMediaDescriptor,
         privatePeer: PeerID?,
-        imagePreviewURL: Binding<URL?>
+        groupPosition: MessageGroupPosition = .standalone
     ) {
         self.message = message
         self.descriptor = descriptor
         self.privatePeer = privatePeer
+        self.groupPosition = groupPosition
         self.deliveryStatus = message.deliveryStatus
-        self._imagePreviewURL = imagePreviewURL
         self._localURL = State(initialValue: BlossomMediaService.cachedDecryptedFileURL(for: descriptor))
     }
 
@@ -48,6 +49,14 @@ struct EncryptedRemoteMediaMessageView: View {
         let isFromMe = conversationUIModel.isSentByCurrentUser(message)
         let showsDeliveryStatus = conversationUIModel.showsDeliveryStatus(for: message, status: deliveryStatus)
         let isOneToOneDM = (privatePeer != nil) && (privatePeer?.isGroup == false)
+        let metadataVisibility = MessageGroupingPolicy.metadataVisibility(
+            isSelf: isFromMe,
+            isOneToOneDM: isOneToOneDM,
+            isBridged: message.isBridged,
+            groupPosition: groupPosition,
+            deliveryStatus: deliveryStatus,
+            showsDeliveryStatus: showsDeliveryStatus
+        )
 
         Group {
             if theme.usesGlassChrome {
@@ -57,26 +66,19 @@ struct EncryptedRemoteMediaMessageView: View {
                     }
 
                     VStack(alignment: isFromMe ? .trailing : .leading, spacing: 4) {
-                        if !isFromMe && !isOneToOneDM {
-                            Text(conversationUIModel.formatModernSenderName(message, colorScheme: colorScheme, theme: theme))
-                                .lineLimit(1)
-                                .padding(.leading, 4)
+                        if metadataVisibility.showsHeader {
+                            MessageSenderHeaderView(message: message)
                         }
 
                         attachmentBody(isFromMe: isFromMe)
 
-                        HStack(spacing: 4) {
-                            Text(verbatim: message.formattedTimestamp)
-                                .bitchatFont(size: 10)
-                                .foregroundColor(palette.secondary.opacity(0.75))
-                            if showsDeliveryStatus {
-                                MessageDeliveryStatusButton(status: deliveryStatus, showDetail: $showDeliveryDetail)
-                            }
-                        }
-                        .padding(.horizontal, 4)
-
-                        if showsDeliveryStatus {
-                            MessageDeliveryDetailCaption(status: deliveryStatus, showDetail: showDeliveryDetail)
+                        if metadataVisibility.showsFooterRow {
+                            MessageMetadataFooterView(
+                                message: message,
+                                visibility: metadataVisibility,
+                                deliveryStatus: deliveryStatus,
+                                showDeliveryDetail: $showDeliveryDetail
+                            )
                         }
                     }
 
@@ -101,7 +103,7 @@ struct EncryptedRemoteMediaMessageView: View {
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, theme.usesGlassChrome ? 0 : 4)
         .task(id: descriptor.h) {
             guard EncryptedRemoteMedia.allowsAutomaticFetch(message: message, privatePeer: privatePeer) else {
                 return
@@ -133,7 +135,7 @@ struct EncryptedRemoteMediaMessageView: View {
                     isSending: false,
                     onCancel: nil,
                     initiallyBlurred: !isFromMe,
-                    onOpen: { imagePreviewURL = localURL },
+                    onOpen: { openImagePreview(localURL) },
                     onDelete: nil
                 )
                 .frame(maxWidth: 280)

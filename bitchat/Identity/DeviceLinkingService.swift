@@ -35,6 +35,7 @@ struct DeviceLinkOffer: Equatable, Sendable {
 
 enum DeviceLinkError: Error, Equatable, LocalizedError {
     case invalidCode
+    case payloadTooLarge
     case expired
     case wrongPin
     case identityUnavailable
@@ -43,6 +44,8 @@ enum DeviceLinkError: Error, Equatable, LocalizedError {
         switch self {
         case .invalidCode:
             return "That doesn't look like a valid bitchat device link code."
+        case .payloadTooLarge:
+            return "This identity backup exceeds the maximum size supported by device link codes."
         case .expired:
             return "This link code has expired. Generate a fresh code on your other device."
         case .wrongPin:
@@ -60,6 +63,10 @@ final class DeviceLinkingService: ObservableObject {
     static let linkScheme = "bitchat"
     static let linkHost = "link"
     static let offerLifetimeSeconds: TimeInterval = 5 * 60
+    /// Shared upper bound enforced on both offer generation and link decoding so
+    /// established identities with many contacts/groups round-trip reliably while
+    /// untrusted paste/QR inputs remain bounded before URL/Base64URL decoding.
+    static let maxLinkCodeUTF8Bytes = 512 * 1024
     private static let linkedDevicesKey = "linkedDevicesV1"
 
     @Published private(set) var linkedDevices: [LinkedDeviceRecord] = []
@@ -135,6 +142,9 @@ final class DeviceLinkingService: ObservableObject {
         guard let url = components.url else {
             throw DeviceLinkError.identityUnavailable
         }
+        guard url.absoluteString.utf8.count <= Self.maxLinkCodeUTF8Bytes else {
+            throw DeviceLinkError.payloadTooLarge
+        }
 
         // Record that this primary device has linked another device (so NIP-17 self-copies activate).
         addLinkedDevice(LinkedDeviceRecord(
@@ -157,7 +167,9 @@ final class DeviceLinkingService: ObservableObject {
         pin rawPin: String
     ) throws -> (payload: IdentityBackupPayload, sourceDevice: LinkedDeviceRecord) {
         let trimmed = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
+        // Reject oversized QR/URI strings before URL or Base64URL allocation.
+        guard trimmed.utf8.count <= Self.maxLinkCodeUTF8Bytes,
+              let url = URL(string: trimmed),
               url.scheme?.lowercased() == Self.linkScheme,
               url.host?.lowercased() == Self.linkHost,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),

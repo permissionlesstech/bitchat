@@ -247,7 +247,7 @@ struct GlobeStateTests {
         state.setViewport(baseRadius: 170, screenMin: 390, animateIntro: false)
         #expect(state.precision == 5)
         #expect(state.selectedGeohash == Geohash.encode(latitude: 37.77, longitude: -122.42, precision: 5))
-        #expect(!state.isAnimating)
+        #expect(!state.camera.isAnimating)
     }
 
     @Test func pinchingInRaisesPrecisionAndRotationClampsNearThePoles() {
@@ -257,7 +257,7 @@ struct GlobeStateTests {
         state.zoomBy(64)
         #expect(state.precision > before)
         state.rotateBy(dx: 0, dy: 1_000_000)
-        #expect(state.centerLat <= 89)
+        #expect(state.camera.centerLat <= 89)
         #expect(state.selectedGeohash.count == state.precision)
     }
 
@@ -265,9 +265,9 @@ struct GlobeStateTests {
         let state = GlobeState(targetLat: 0, targetLon: 0, initialPrecision: 2, startZoomedOut: false)
         state.setViewport(baseRadius: 170, screenMin: 390)
         state.zoomBy(0.0001)
-        #expect(state.zoom == GlobeMath.minZoom)
+        #expect(state.camera.zoom == GlobeMath.minZoom)
         state.zoomBy(1e12)
-        #expect(state.zoom == GlobeMath.maxZoom)
+        #expect(state.camera.zoom == GlobeMath.maxZoom)
         // Pinching tops out around block-sized cells; finer precision is button-only.
         #expect(state.precision == GlobeMath.autoPrecision(globeRadius: state.globeRadius, screenMin: 390))
         #expect(state.precision >= 7)
@@ -277,31 +277,31 @@ struct GlobeStateTests {
         let state = GlobeState(targetLat: 0, targetLon: 0, initialPrecision: 2, startZoomedOut: false)
         state.setViewport(baseRadius: 170, screenMin: 390)
         state.animatePrecision(4)
-        #expect(state.isAnimating)
-        #expect(state.motionDetail == .balanced)
+        #expect(state.camera.isAnimating)
+        #expect(state.camera.motionDetail == .balanced)
         state.beginInteraction()
-        #expect(!state.isAnimating)
-        #expect(state.isInteracting)
+        #expect(!state.camera.isAnimating)
+        #expect(state.camera.isInteracting)
         state.endInteraction()
-        #expect(!state.isInMotion)
-        #expect(state.motionDetail == .full)
-        #expect(state.frameDetail == GlobeMotionDetail.full.frame)
+        #expect(!state.camera.isInMotion)
+        #expect(state.camera.motionDetail == .full)
+        #expect(state.camera.frameDetail == GlobeMotionDetail.full.frame)
     }
 
     @Test func releasingIntoAFlingKeepsTheSameMotionSession() {
         let state = GlobeState(targetLat: 0, targetLon: 0, initialPrecision: 2, startZoomedOut: false)
         state.setViewport(baseRadius: 170, screenMin: 390)
         state.beginInteraction()
-        #expect(state.motionDetail == .balanced)
+        #expect(state.camera.motionDetail == .balanced)
         state.endInteraction(flingVelocityX: 800, flingVelocityY: 0)
-        #expect(!state.isInteracting)
-        #expect(state.isAnimating)
-        #expect(state.motionDetail == .balanced)
+        #expect(!state.camera.isInteracting)
+        #expect(state.camera.isAnimating)
+        #expect(state.camera.motionDetail == .balanced)
         state.beginInteraction()
-        #expect(!state.isAnimating)
-        #expect(state.motionDetail == .balanced)
+        #expect(!state.camera.isAnimating)
+        #expect(state.camera.motionDetail == .balanced)
         state.endInteraction()
-        #expect(state.motionDetail == .full)
+        #expect(state.camera.motionDetail == .full)
     }
 
     /// Review regression (PR #1807): `zzzz`'s center is 89.91°, past the ±89° drag
@@ -313,39 +313,39 @@ struct GlobeStateTests {
 
         let animated = GlobeState(targetLat: target.lat, targetLon: target.lon, initialPrecision: target.precision, startZoomedOut: true)
         animated.setViewport(baseRadius: 170, screenMin: 390, animateIntro: true)
-        #expect(animated.isAnimating)
+        #expect(animated.camera.isAnimating)
         animated.tick(100)
         animated.tick(110)
-        #expect(!animated.isAnimating)
+        #expect(!animated.camera.isAnimating)
         #expect(animated.selectedGeohash == "zzzz")
 
         let still = GlobeState(targetLat: target.lat, targetLon: target.lon, initialPrecision: target.precision, startZoomedOut: true)
         still.setViewport(baseRadius: 170, screenMin: 390, animateIntro: false)
         #expect(still.selectedGeohash == "zzzz")
-        #expect(still.centerLat == animated.centerLat)
+        #expect(still.camera.centerLat == animated.camera.centerLat)
     }
 
     @Test func draggingFromAPolarTargetNeverSnapsBackToTheDragLimit() {
         let center = Geohash.decodeCenter("zzzz")
         let state = GlobeState(targetLat: center.lat, targetLon: center.lon, initialPrecision: 4, startZoomedOut: false)
         state.setViewport(baseRadius: 170, screenMin: 390)
-        let start = state.centerLat
+        let start = state.camera.centerLat
         state.rotateBy(dx: 0, dy: 50)
-        #expect(state.centerLat == start)
+        #expect(state.camera.centerLat == start)
         state.rotateBy(dx: 0, dy: -0.01)
-        #expect(state.centerLat < start)
-        #expect(state.centerLat > 89)
+        #expect(state.camera.centerLat < start)
+        #expect(state.camera.centerLat > 89)
         state.rotateBy(dx: 0, dy: -1_000_000)
-        #expect(state.centerLat == -89)
+        #expect(state.camera.centerLat == -89)
     }
 
     @Test func slowFlingsAreIgnored() {
         let state = GlobeState(targetLat: 0, targetLon: 0, initialPrecision: 2, startZoomedOut: false)
         state.setViewport(baseRadius: 170, screenMin: 390)
         state.fling(vx: 10, vy: -10)
-        #expect(!state.isAnimating)
+        #expect(!state.camera.isAnimating)
         state.fling(vx: 800, vy: 0)
-        #expect(state.isAnimating)
+        #expect(state.camera.isAnimating)
         state.cancelAnimations()
     }
 }
@@ -524,6 +524,51 @@ struct GeohashPickerTargetTests {
         // Tiny rotation stays within the same precision-2 geohash cell.
         state.rotateBy(dx: 0.5, dy: 0.5)
         #expect(cameraInvalidations == 1)
+        #expect(chromeInvalidations == 0)
+    }
+
+    @Test func cameraMotionAndFrameDetailTransitionWithoutInvalidatingChromeObservable() {
+        // Precision 1 matches autoPrecision at zoom 1.0 (baseRadius 200, screenMin 400),
+        // so moving slightly within cell "u" keeps both precision and selectedGeohash stable.
+        let state = GlobeState(targetLat: 65.0, targetLon: 20.0, initialPrecision: 1, startZoomedOut: false)
+        state.setViewport(baseRadius: 200, screenMin: 400, animateIntro: false)
+        var chromeInvalidations = 0
+        var cameraInvalidations = 0
+        let chromeSub = state.objectWillChange.sink { chromeInvalidations += 1 }
+        let cameraSub = state.camera.objectWillChange.sink { cameraInvalidations += 1 }
+        defer {
+            chromeSub.cancel()
+            cameraSub.cancel()
+        }
+
+        #expect(!state.camera.isInMotion)
+        #expect(state.camera.frameDetail == GlobeMotionDetail.full.frame)
+
+        // Tween staying inside cell "u" toggles motion and detail without invalidating chrome.
+        state.animateTo(lat: 65.01, lon: 20.01, duration: 0.2)
+        #expect(state.camera.isInMotion)
+        #expect(state.camera.frameDetail == GlobeMotionDetail.balanced.frame)
+        state.tick(1.0)
+        state.tick(1.25)
+        #expect(!state.camera.isInMotion)
+        #expect(state.camera.frameDetail == GlobeMotionDetail.full.frame)
+
+        // Interaction and slow-frame degradation update camera.isInMotion and camera.frameDetail only.
+        state.beginInteraction()
+        #expect(state.camera.isInMotion)
+        #expect(state.camera.frameDetail == GlobeMotionDetail.balanced.frame)
+
+        for frame in 0...GlobeMotionGovernor.frameSampleCount {
+            state.tick(2.0 + Double(frame) * 0.04)
+        }
+        #expect(state.camera.isInMotion)
+        #expect(state.camera.frameDetail == GlobeMotionDetail.fast.frame)
+
+        state.endInteraction()
+        #expect(!state.camera.isInMotion)
+        #expect(state.camera.frameDetail == GlobeMotionDetail.full.frame)
+
+        #expect(cameraInvalidations > 0)
         #expect(chromeInvalidations == 0)
     }
 }

@@ -93,9 +93,8 @@ struct NostrProtocol {
 
     /// Bound work before Base64-decoding either encrypted layer of an inbound
     /// private envelope, and before parsing each decrypted nested JSON layer.
-    /// Real envelopes are normally a few KiB; 64 KiB leaves ample headroom
-    /// without letting an addressed relay event drive unbounded allocation.
-    static let maximumPrivateEnvelopeCiphertextBytes = 64 * 1024
+    /// NIP-44 v2 maximum valid base64 ciphertext length is 87,472 bytes (65,535B plaintext).
+    static let maximumPrivateEnvelopeCiphertextBytes = 87_472
 
     /// Create a BitChat private envelope for relay transport (outer kind 1059).
     static func createPrivateMessage(
@@ -252,8 +251,9 @@ struct NostrProtocol {
         var seen = Set<String>()
         var result: [String] = []
         for tag in event.tags where tag.count >= 2 && tag[0] == "relay" {
-            let url = tag[1].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard url.hasPrefix("wss://"), !seen.contains(url) else { continue }
+            guard let url = NostrRelayURL.normalized(tag[1]),
+                  url.hasPrefix("wss://"),
+                  !seen.contains(url) else { continue }
             seen.insert(url)
             result.append(url)
             if result.count >= 8 { break }
@@ -889,8 +889,24 @@ struct NostrProtocol {
         func clear() {
             lock.withLock {
                 generation &+= 1
+                cache.mutateAllValues { entry in
+                    Self.zeroize(&entry.evenKey)
+                    Self.zeroize(&entry.oddKey)
+                    Self.zeroize(&entry.nip44ConversationKey)
+                }
                 cache.removeAll(keepingCapacity: false)
             }
+        }
+
+        private static func zeroize(_ data: inout Data?) {
+            guard var buf = data else { return }
+            let count = buf.count
+            if count > 0 {
+                buf.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress { _ = memset_s(base, count, 0, count) }
+                }
+            }
+            data = nil
         }
     }
 

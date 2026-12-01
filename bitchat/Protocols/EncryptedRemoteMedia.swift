@@ -102,6 +102,11 @@ enum EncryptedRemoteMedia {
             throw EncryptedRemoteMediaError.emptyPayload
         }
         var keyBytes = [UInt8](repeating: 0, count: 32)
+        defer {
+            keyBytes.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress { _ = memset_s(base, raw.count, 0, raw.count) }
+            }
+        }
         guard SecRandomCopyBytes(kSecRandomDefault, keyBytes.count, &keyBytes) == errSecSuccess else {
             throw EncryptedRemoteMediaError.invalidKey
         }

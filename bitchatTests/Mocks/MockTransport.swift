@@ -259,7 +259,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     func persistDeletedPrivateMedia(
         messageIDs: [String],
         payloadRelativePaths: [String: String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         deletedPrivateMediaMessageIDBatches.append(messageIDs)
         deletedPrivateMediaRelativePaths.append(payloadRelativePaths)

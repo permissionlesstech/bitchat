@@ -13,7 +13,7 @@ import Foundation
 /// (keyed by its UUID).
 enum BLELinkEvent {
     /// A decoded frame arrived on a link. Attribution — binding lookup,
-    /// spoof rejection, raw-announce binding, ingress recording — is
+    /// spoof rejection, verified-announce binding, ingress recording — is
     /// engine work. Emission captures the panic lifecycle at the handoff.
     case frameDecoded(BitchatPacket, link: BLEIngressLinkID, linkDescription: String)
 

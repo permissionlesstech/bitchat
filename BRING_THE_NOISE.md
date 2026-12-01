@@ -133,7 +133,7 @@ let decrypted = try noiseService.decrypt(encryptedData, from: peerID)
 ### Forward Secrecy
 - Ephemeral keys are generated for each handshake
 - Past sessions cannot be decrypted with current keys
-- Automatic rekey after 1 hour or 10,000 messages
+- Automatic rekey after 24 hours or 1,000,000,000 messages (`NoiseSecurityConstants`)
 
 ### Authentication
 - Static keys provide long-term identity
@@ -180,25 +180,9 @@ enum NoiseError: Error {
 - Automatic cleanup of stale sessions
 - Efficient key rotation
 
-## Protocol Version Negotiation
+## Protocol Versioning & Capability Negotiation
 
-BitChat implements protocol version negotiation to ensure compatibility between different client versions:
-
-### Version Negotiation Flow
-1. **Version Hello**: Upon connection, peers exchange supported protocol versions
-2. **Version Agreement**: Peers agree on the highest common version
-3. **Graceful Fallback**: Legacy peers without version negotiation assume protocol v1
-
-### Message Types
-```swift
-case versionHello = 0x20    // Announce supported versions
-case versionAck = 0x21      // Acknowledge and agree on version
-```
-
-### Backward Compatibility
-- Peers that don't send version negotiation messages are assumed to support v1
-- Future protocol versions can be added to `ProtocolVersion.supportedVersions`
-- Incompatible peers receive a rejection message and disconnect gracefully
+Binary wire packets carry an explicit 1-byte version header (`v1` / `v2` in `BinaryProtocol`), and authenticated capability flags (such as encrypted private media support) are exchanged inside established Noise sessions via `NoisePayloadType.authenticatedPeerState` (`0x21`) rather than unauthenticated plaintext handshakes. *(An earlier draft proposed separate `versionHello` / `versionAck` control packets; those were superseded by the versioned binary header and Noise-authenticated peer state.)*
 
 ## Future Enhancements
 

@@ -9,18 +9,19 @@ on:
       - "docs/**"
       - "plans/**"
       - "LICENSE"
+  # Required checks must report for documentation-only pull requests too.
   pull_request:
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "plans/**"
-      - "LICENSE"
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run. Every other run gets
+# its own group (run_id): in one shared main group, GitHub cancels each
+# pending run, and that commit gets no result.
 concurrency:
-  group: swift-tests-${{ github.event.pull_request.number || github.ref }}
+  group: swift-tests-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -93,11 +94,12 @@ jobs:
             ${{ runner.os }}-${{ steps.swift-version.outputs.version }}-app-perf-${{ hashFiles('Package.resolved', 'Package.swift') }}-
             ${{ runner.os }}-${{ steps.swift-version.outputs.version }}-app-perf-
 
-      - name: Run local package tests (BitLogger & BitFoundation)
+      - name: Run local package tests (BitLogger, BitFoundation & BitSecp256k1)
         run: |
           set -euo pipefail
           swift test --parallel --quiet --package-path localPackages/BitLogger
           swift test --parallel --quiet --package-path localPackages/BitFoundation
+          swift test --parallel --quiet --package-path localPackages/BitSecp256k1
 
       - name: Build app tests
         # Built separately so the hang watchdog below times only test
@@ -212,9 +214,17 @@ jobs:
         if: matrix.target == 'ios-device'
         run: bash scripts/check-just-clean-safety.sh
 
+      - name: Verify vendored libsecp256k1 provenance
+        if: matrix.target == 'ios-device'
+        run: bash scripts/verify-secp256k1-provenance.sh
+
       - name: Run workflow and script unit tests
         if: matrix.target == 'ios-device'
         run: python3 -m unittest discover -s scripts/tests -v
+
+      - name: Run Push Gateway test suite
+        if: matrix.target == 'macos'
+        run: swift test --package-path push-gateway
 
       - name: Build iOS (device, no signing)
         if: matrix.target == 'ios-device'
@@ -359,6 +369,8 @@ jobs:
             # Share Extension) suites. Cross-platform tests already ran in
             # parallel in Run Swift Tests; pushes to main run the full suite.
             for suite in \
+              AppArchitectureTests \
+              ChatViewModelExtensionsTests \
               ComposerActionFrameTests \
               ViewSmokeTests \
               ImageUtilsTests \
@@ -370,13 +382,15 @@ jobs:
               VoiceRecorderTests \
               VoiceCaptureSessionTests \
               VoiceNotePlaybackControllerTests \
+              WalkieTalkieTests \
               PTTAudioTests \
               PTTBurstPlayerTests \
               LocationStateManagerTests \
               NotificationServiceTests \
+              NotificationServiceProcessorTests \
+              Phase1FeaturesTests \
               SharedContentHandoffTests \
-              BLEServiceCoreTests \
-              BLEServiceTests; do
+              BLEServiceCoreTests; do
               test_filters+=("-only-testing:bitchatTests_iOS/$suite")
             done
           fi

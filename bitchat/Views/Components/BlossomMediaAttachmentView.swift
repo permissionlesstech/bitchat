@@ -14,17 +14,21 @@ import SwiftUI
 
 struct BlossomMediaAttachmentView: View {
     let attachment: NostrProtocol.MediaAttachment
+    /// Always tap-to-load by default so untrusted remote `imeta` URLs in public
+    /// feeds can never harvest viewer IPs or read timestamps passively while
+    /// scrolling (whether Tor is on or opted out in Everyday Mode).
     let requiresTapToLoad: Bool
 
     @ThemedPalette private var palette
     @State private var loadedImage: ImageDownsampler.PlatformImage?
     @State private var isLoading = false
     @State private var loadError: String?
+    @State private var loadTask: Task<Void, Never>?
+    @State private var isTorEnabled = NetworkActivationService.persistedTorPreference()
 
     init(
         attachment: NostrProtocol.MediaAttachment,
-        requiresTapToLoad: Bool = PrivacyModeSettings.currentMode() == .stealth
-            || NetworkActivationService.persistedTorPreference()
+        requiresTapToLoad: Bool = true
     ) {
         self.attachment = attachment
         self.requiresTapToLoad = requiresTapToLoad
@@ -57,16 +61,10 @@ struct BlossomMediaAttachmentView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(
-                                loadError ?? (
-                                    requiresTapToLoad
-                                        ? String(localized: "place_feed.media.tap_to_load_tor", defaultValue: "Tap to load image over Tor", comment: "Button prompting user to explicitly load a remote Blossom image in Stealth/Tor mode")
-                                        : String(localized: "place_feed.media.loading", defaultValue: "Loading verified image…", comment: "Status while downloading and SHA-256 verifying a remote Blossom image")
-                                )
-                            )
-                            .bitchatFont(size: 12, weight: .semibold)
-                            .foregroundColor(palette.primary)
-                            .lineLimit(1)
+                            Text(statusTitle)
+                                .bitchatFont(size: 12, weight: .semibold)
+                                .foregroundColor(palette.primary)
+                                .lineLimit(2)
 
                             Text(verbatim: "\(attachment.url.host ?? "blossom") · sha256:\(attachment.sha256Hex.prefix(8))…")
                                 .bitchatFont(size: 10)
@@ -90,29 +88,71 @@ struct BlossomMediaAttachmentView: View {
             }
         }
         .onAppear {
+            isTorEnabled = NetworkActivationService.persistedTorPreference()
             if let cached = BlossomMediaService.shared.cachedImage(for: attachment.sha256Hex) {
                 loadedImage = cached
             } else if !requiresTapToLoad {
                 startLoad()
             }
         }
+        .onChange(of: attachment.id) { _, _ in
+            loadTask?.cancel()
+            loadTask = nil
+            isLoading = false
+            loadError = nil
+            loadedImage = BlossomMediaService.shared.cachedImage(for: attachment.sha256Hex)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .TorUserPreferenceChanged)) { _ in
+            isTorEnabled = NetworkActivationService.persistedTorPreference()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)) { _ in
+            isTorEnabled = NetworkActivationService.persistedTorPreference()
+        }
+        .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
+            isLoading = false
+        }
+    }
+
+    private var statusTitle: String {
+        if let loadError { return loadError }
+        if isLoading {
+            return String(localized: "place_feed.media.loading", defaultValue: "Loading verified image…", comment: "Status while downloading and SHA-256 verifying a remote Blossom image")
+        }
+        if isTorEnabled {
+            return String(localized: "place_feed.media.tap_to_load_tor", defaultValue: "Tap to load image over Tor", comment: "Button prompting user to explicitly load a remote Blossom image over Tor")
+        }
+        return String(localized: "media.image.tap_to_reveal")
     }
 
     private func startLoad() {
         guard !isLoading, loadedImage == nil else { return }
+        let targetID = attachment.id
         isLoading = true
         loadError = nil
-        Task {
+        loadTask?.cancel()
+        loadTask = Task {
             do {
                 let image = try await BlossomMediaService.shared.fetchVerifiedImage(for: attachment)
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard self.attachment.id == targetID else { return }
                     self.loadedImage = image
                     self.isLoading = false
+                    self.loadTask = nil
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    self.isLoading = false
+                    self.loadTask = nil
                 }
             } catch {
                 await MainActor.run {
+                    guard self.attachment.id == targetID else { return }
                     self.loadError = error.localizedDescription
                     self.isLoading = false
+                    self.loadTask = nil
                 }
             }
         }

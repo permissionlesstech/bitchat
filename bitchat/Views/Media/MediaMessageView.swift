@@ -11,11 +11,12 @@ import BitFoundation
 struct MediaMessageView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
-    @ThemedPalette private var palette
+    @Environment(\.openImagePreview) private var openImagePreview
     @Environment(ConversationUIModel.self) private var conversationUIModel
     let message: BitchatMessage
     let media: BitchatMessage.Media
     let privatePeer: PeerID?
+    let groupPosition: MessageGroupPosition
     /// Value snapshot of the message's mutable delivery status, captured at
     /// construction (see `TextMessageView.deliveryStatus`): `BitchatMessage`
     /// is a reference type mutated in place, and SwiftUI compares reference
@@ -24,19 +25,17 @@ struct MediaMessageView: View {
     private let deliveryStatus: DeliveryStatus
     @State private var showDeliveryDetail = false
 
-    @Binding var imagePreviewURL: URL?
-
     init(
         message: BitchatMessage,
         media: BitchatMessage.Media,
         privatePeer: PeerID? = nil,
-        imagePreviewURL: Binding<URL?>
+        groupPosition: MessageGroupPosition = .standalone
     ) {
         self.message = message
         self.media = media
         self.privatePeer = privatePeer
+        self.groupPosition = groupPosition
         self.deliveryStatus = message.deliveryStatus
-        self._imagePreviewURL = imagePreviewURL
     }
 
     var body: some View {
@@ -45,6 +44,14 @@ struct MediaMessageView: View {
         let cancelAction: (() -> Void)? = state.canCancel ? { conversationUIModel.cancelMediaSend(messageID: message.id) } : nil
         let showsDeliveryStatus = conversationUIModel.showsDeliveryStatus(for: message, status: deliveryStatus)
         let isOneToOneDM = (privatePeer != nil) && (privatePeer?.isGroup == false)
+        let metadataVisibility = MessageGroupingPolicy.metadataVisibility(
+            isSelf: isFromMe,
+            isOneToOneDM: isOneToOneDM,
+            isBridged: message.isBridged,
+            groupPosition: groupPosition,
+            deliveryStatus: deliveryStatus,
+            showsDeliveryStatus: showsDeliveryStatus
+        )
 
         Group {
             if theme.usesGlassChrome {
@@ -54,26 +61,19 @@ struct MediaMessageView: View {
                     }
 
                     VStack(alignment: isFromMe ? .trailing : .leading, spacing: 4) {
-                        if !isFromMe && !isOneToOneDM {
-                            Text(conversationUIModel.formatModernSenderName(message, colorScheme: colorScheme, theme: theme))
-                                .lineLimit(1)
-                                .padding(.leading, 4)
+                        if metadataVisibility.showsHeader {
+                            MessageSenderHeaderView(message: message)
                         }
 
                         mediaContent(isFromMe: isFromMe, state: state, cancelAction: cancelAction)
 
-                        HStack(spacing: 4) {
-                            Text(verbatim: message.formattedTimestamp)
-                                .bitchatFont(size: 10)
-                                .foregroundColor(palette.secondary.opacity(0.75))
-                            if showsDeliveryStatus {
-                                MessageDeliveryStatusButton(status: deliveryStatus, showDetail: $showDeliveryDetail)
-                            }
-                        }
-                        .padding(.horizontal, 4)
-
-                        if showsDeliveryStatus {
-                            MessageDeliveryDetailCaption(status: deliveryStatus, showDetail: showDeliveryDetail)
+                        if metadataVisibility.showsFooterRow {
+                            MessageMetadataFooterView(
+                                message: message,
+                                visibility: metadataVisibility,
+                                deliveryStatus: deliveryStatus,
+                                showDeliveryDetail: $showDeliveryDetail
+                            )
                         }
                     }
 
@@ -100,7 +100,7 @@ struct MediaMessageView: View {
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, theme.usesGlassChrome ? 0 : 4)
         // Collapse the revealed caption when the status advances (e.g.
         // sending → sent → delivered) so a detail opened for one state
         // doesn't linger and silently morph into another. Guarded write:
@@ -138,7 +138,7 @@ struct MediaMessageView: View {
                 initiallyBlurred: !isFromMe,
                 onOpen: {
                     if !state.isSending {
-                        imagePreviewURL = url
+                        openImagePreview(url)
                     }
                 },
                 onDelete: !isFromMe ? { conversationUIModel.deleteMediaMessage(messageID: message.id) } : nil

@@ -805,7 +805,8 @@ struct PushWakeupServiceTests {
 
         let expectedPeerID = PeerID(nostr_: sender.publicKeyHex)
         #expect(runtime.conversations.selectedPrivatePeerID == nil)
-        #expect((runtime.conversations.conversationsByID[.directPeer(expectedPeerID)]?.messages ?? []).isEmpty)
+        let forgedMessages = runtime.conversations.conversationsByID[.directPeer(expectedPeerID)]?.messages ?? []
+        #expect(forgedMessages.isEmpty)
 
         // Extension-authenticated handoff in App Group storage IS accepted and opened.
         let nowSec = Int(Date().timeIntervalSince1970)

@@ -31,15 +31,12 @@ struct NoticesView: View {
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @State private var tab: Tab
     @State private var urgent = false
-    /// Days until the notice fades; `permanentExpiry` (geo default) means no
-    /// NIP-40 tag — the note stays until its relay drops it.
-    @State private var expiryDays: Int
+    /// Lifetime until the notice fades; defaults to the user's last choice
+    /// (`.permanent` on geo, `.days7` on mesh).
+    @State private var expiry: PostExpiry
     /// Mirrors the app-info kill switch so its notification produces an
     /// immediate presentation update as well as tearing down subscriptions.
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
-
-    /// Sentinel picker tag for the ∞ option (geo tab only).
-    private static let permanentExpiry = 0
 
     /// Injected notes manager for tests; live use derives one per geohash.
     private let notesManager: LocationNotesManager?
@@ -74,7 +71,7 @@ struct NoticesView: View {
         self.prefersDeviceLocation = prefersDeviceLocation
         let resolvedTab = lockedScope ?? initialTab
         _tab = State(initialValue: resolvedTab)
-        _expiryDays = State(initialValue: resolvedTab == .geo ? Self.permanentExpiry : 7)
+        _expiry = State(initialValue: PostExpiry.lastUsed(allowsPermanent: resolvedTab == .geo))
     }
 
     private var activeNotesManager: LocationNotesManager? {
@@ -199,9 +196,9 @@ struct NoticesView: View {
             isAppActive: scenePhase == .active,
             beginLiveRefresh: {
                 locationChannelsModel.enableLocationChannels()
-                locationChannelsModel.beginLiveRefresh()
+                locationChannelsModel.beginLiveRefresh(owner: "notices")
             },
-            endLiveRefresh: { locationChannelsModel.endLiveRefresh() },
+            endLiveRefresh: { locationChannelsModel.endLiveRefresh(owner: "notices") },
             acquire: { geohash in
                 notesManager ?? LocationNotesPool.shared.acquire(geohash)
             },
@@ -262,8 +259,6 @@ struct NoticesView: View {
         static let placeholder = String(localized: "board.compose.placeholder", defaultValue: "post a notice…", comment: "Placeholder for the board composer text field")
         static let send = String(localized: "board.accessibility.post", defaultValue: "Post notice", comment: "Accessibility label for the board post button")
         static let deleteAction = String(localized: "board.action.delete", defaultValue: "delete", comment: "Delete action for own board posts")
-        static let expiryLabel = String(localized: "board.compose.expiry", defaultValue: "expires in", comment: "Label for the board post expiry picker")
-        static let permanentOption = String(localized: "notices.expiry.permanent", defaultValue: "permanent", comment: "Accessibility label for the ∞ (never expires) option in the geo notes expiry picker")
         static let meshSource = String(localized: "notices.source.mesh", defaultValue: "mesh", comment: "Source badge for notices carried by the mesh")
         static let nostrSource = String(localized: "notices.source.nostr", defaultValue: "net", comment: "Source badge for notices seen on internet relays")
         static let locationUnavailable = String(localized: "content.notes.location_unavailable", comment: "Shown when the device location is unavailable for geo notices")
@@ -276,14 +271,6 @@ struct NoticesView: View {
         static let relaysRetryHint = String(localized: "location_notes.relays_retry_hint")
         static let retry = String(localized: "location_notes.action.retry")
         static let dismissError = String(localized: "location_notes.action.dismiss")
-
-        static func expiryDaysOption(_ days: Int) -> String {
-            String(
-                format: String(localized: "board.compose.expiry_days", defaultValue: "%lldd", comment: "Expiry picker option, number of days abbreviated"),
-                locale: .current,
-                days
-            )
-        }
 
         static func fades(_ expiresAt: Date) -> String {
             String(
@@ -331,9 +318,9 @@ struct NoticesView: View {
                 }
             }
             reconcileGeoSession()
-            // Each tab keeps its natural default: geo notes stay until
-            // deleted (∞), mesh board posts fade within a week.
-            expiryDays = newTab == .geo ? Self.permanentExpiry : 7
+            // Each tab restores its own last-used expiry (defaulting to ∞ on
+            // geo and 7d on mesh).
+            expiry = PostExpiry.lastUsed(allowsPermanent: newTab == .geo)
             urgent = false
         }
         // Catches both grant and revocation. Revocation must balance the live
@@ -357,7 +344,7 @@ struct NoticesView: View {
         }
         .onDisappear {
             if ownsLiveGeoRefresh {
-                locationChannelsModel.endLiveRefresh()
+                locationChannelsModel.endLiveRefresh(owner: "notices")
                 ownsLiveGeoRefresh = false
             }
             if notesManager == nil {
@@ -502,10 +489,9 @@ struct NoticesView: View {
     private var composer: some View {
         NoticesComposerBar(
             tab: tab,
-            permanentExpiry: Self.permanentExpiry,
             maxDraftLines: maxDraftLines,
             urgent: $urgent,
-            expiryDays: $expiryDays,
+            expiry: $expiry,
             onSubmit: { content in send(content) }
         )
     }
@@ -516,7 +502,7 @@ struct NoticesView: View {
         // ∞ (geo default): a pure relay note with no NIP-40 tag. It skips
         // the mesh board deliberately — a board copy must fade within days,
         // which would contradict the permanence the user just picked.
-        if tab == .geo, expiryDays == Self.permanentExpiry {
+        if tab == .geo, expiry.isPermanent {
             guard let manager = activeNotesManager else { return false }
             manager.send(content: content, nickname: senderNickname, expiresAt: nil)
             urgent = false
@@ -527,11 +513,12 @@ struct NoticesView: View {
         // BoardManager, so mesh and internet see the same notice with the
         // chosen expiry (expiresAt on mesh, NIP-40 on the bridged note).
         // Urgency is mesh-only.
+        let lifetime = expiry.duration ?? PostExpiry.defaultMesh.duration!
         let sent = board.createPost(
             content: content,
             geohash: geohash,
             urgent: tab == .mesh && urgent,
-            expiryDays: expiryDays,
+            lifetime: lifetime,
             nickname: senderNickname
         )
         if sent {
@@ -545,10 +532,9 @@ struct NoticesView: View {
 /// invalidates `NoticesView.body` or re-merges `NoticesList`.
 private struct NoticesComposerBar: View {
     let tab: NoticesView.Tab
-    let permanentExpiry: Int
     let maxDraftLines: Int
     @Binding var urgent: Bool
-    @Binding var expiryDays: Int
+    @Binding var expiry: PostExpiry
     let onSubmit: (String) -> Bool
 
     @ThemedPalette private var palette
@@ -588,41 +574,7 @@ private struct NoticesComposerBar: View {
 
                 Spacer()
 
-                HStack(spacing: 4) {
-                    Text(NoticesView.Strings.expiryLabel)
-                        .bitchatFont(size: 11)
-                        .foregroundColor(palette.secondary)
-                        .padding(.trailing, 2)
-
-                    let expiryOptions: [(tag: Int, label: String, a11y: String)] = {
-                        var options: [(Int, String, String)] = []
-                        if tab == .geo {
-                            options.append((permanentExpiry, "∞", NoticesView.Strings.permanentOption))
-                        }
-                        for days in [1, 3, 7] {
-                            let label = NoticesView.Strings.expiryDaysOption(days)
-                            options.append((days, label, label))
-                        }
-                        return options
-                    }()
-
-                    ForEach(expiryOptions, id: \.tag) { option in
-                        let isSelected = expiryDays == option.tag
-                        Button {
-                            expiryDays = option.tag
-                        } label: {
-                            Text(verbatim: option.label)
-                                .bitchatFont(size: 11, weight: isSelected ? .semibold : .medium)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(isSelected ? palette.accent : palette.cardBackground)
-                                .foregroundColor(isSelected ? palette.accentForeground : palette.secondary)
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(option.a11y)
-                    }
-                }
+                PostExpiryMenu(selection: $expiry, allowsPermanent: tab == .geo)
             }
             .padding(.horizontal, 14)
 

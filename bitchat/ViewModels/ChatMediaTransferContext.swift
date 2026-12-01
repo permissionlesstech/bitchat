@@ -40,7 +40,6 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
     var canSendMediaInCurrentContext: Bool { get }
     var selectedPrivateChatPeer: PeerID? { get }
     func nicknameForPeer(_ peerID: PeerID) -> String
-    func currentPublicSender() -> (name: String, peerID: PeerID)
 
     // MARK: Message state
     /// Appends a private message via the single-writer store intent.
@@ -76,7 +75,7 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
         for peerID: PeerID,
         transferId: String,
         messageID: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
     func cancelLegacyPrivateMediaConsent(transferId: String, messageID: String)
     func sendFilePrivate(
@@ -96,7 +95,7 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
     /// completion only after the entire batch is durably tombstoned.
     func persistDeletedPrivateMedia(
         messageIDs: [String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
     /// Whether any current private-chat copy of this stable ID came from a
     /// remote peer and therefore requires a receiver tombstone.
@@ -157,7 +156,7 @@ extension ChatViewModel: ChatMediaTransferContext {
         for peerID: PeerID,
         transferId: String,
         messageID: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         enqueueLegacyPrivateMediaConsent(
             for: peerID,
@@ -297,7 +296,7 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     func persistDeletedPrivateMedia(
         messageIDs: [String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         guard !messageIDs.isEmpty else {
             completion(true)

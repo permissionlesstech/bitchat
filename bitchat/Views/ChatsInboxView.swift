@@ -20,6 +20,7 @@ struct ChatsInboxView: View {
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
+    @Environment(\.isSplitLayout) private var isSplitLayout
     @ThemedPalette private var palette
 
     let navItems: [SectionNavItem<AppRootTab>]
@@ -288,11 +289,17 @@ struct ChatsInboxView: View {
             }
 
             ForEach(displayedRows) { row in
+                let isSelected = isSplitLayout && privateConversationModel.selectedPeerID == row.peerID
                 VStack(spacing: 0) {
                     Button {
                         privateConversationModel.openConversation(for: row.peerID)
                     } label: {
                         inboxRowView(row)
+                            .background(
+                                isSelected
+                                    ? palette.accent.opacity(0.14)
+                                    : Color.clear
+                            )
                     }
                     .buttonStyle(.plain)
 
