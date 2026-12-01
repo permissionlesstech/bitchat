@@ -22,7 +22,7 @@ struct ExpiringIDSet {
         var cache = BoundedCache<String, Date>(capacity: capacity, ttl: lifetime)
         // Insert persisted entries in chronological order so oldest age out first.
         for (id, recorded) in entries.sorted(by: { $0.value < $1.value })
-        where now.timeIntervalSince(recorded) <= lifetime {
+        where now.timeIntervalSince(recorded) >= 0 && now.timeIntervalSince(recorded) <= lifetime {
             cache.set(id, value: recorded, now: recorded, refreshOrder: true)
         }
         cache.pruneExpired(now: now)
@@ -30,7 +30,12 @@ struct ExpiringIDSet {
     }
 
     func contains(_ id: String, now: Date) -> Bool {
-        cache.contains(id, now: now)
+        // `BoundedCache` only expires a stamp that is older than the TTL.
+        // A stamp ahead of `now` (the clock stepped backward) still looks
+        // live, so a drop that was recorded on the old clock would be
+        // treated as already published until wall time caught up.
+        guard let recorded = cache.value(for: id, now: now) else { return false }
+        return now >= recorded
     }
 
     /// Returns false when the ID was already present (and unexpired).

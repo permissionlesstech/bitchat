@@ -15,6 +15,20 @@ struct BridgeDropDedupStoreTests {
 
     // MARK: - ExpiringIDSet
 
+    @Test func aStampAheadOfTheClockIsNotAlreadyPublished() {
+        let future = Date(timeIntervalSince1970: 10_000)
+        let stepped = Date(timeIntervalSince1970: 9_000)
+        var set = ExpiringIDSet(capacity: 8, lifetime: 60, entries: ["kept": future], now: stepped)
+        let loaded = set.contains("kept", now: stepped)
+        let inserted = set.insert("drop", now: future)
+        let seenAfterStep = set.contains("drop", now: stepped)
+        let insertedAgain = set.insert("drop", now: stepped)
+        #expect(!loaded)
+        #expect(inserted)
+        #expect(!seenAfterStep)
+        #expect(insertedAgain)
+    }
+
     @Test func entriesExpireAfterLifetime() {
         let start = Date(timeIntervalSince1970: 1_700_000_000)
         var set = ExpiringIDSet(capacity: 8, lifetime: 60)
