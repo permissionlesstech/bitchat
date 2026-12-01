@@ -681,7 +681,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
         )
         #expect(isRead(context.privateChats[convKey]?.last?.deliveryStatus, by: "alice#1234"))
 
-        // Unknown message id: no state change, no UI notification.
+        // Unknown message id: no state change.
         coordinator.handleDelivered(
             NoisePayload(type: .delivered, data: Data("missing".utf8)),
             senderPubkey: senderPubkey,

@@ -118,7 +118,7 @@ extension ChatViewModel: ChatMediaTransferContext {
     // `myPeerID`, `activeChannel`, `nicknameForPeer(_:)`,
     // `currentPublicSender()`,
     // `appendPublicMessage(_:to:)`, `removeMessage(withID:cleanupFile:)`,
-    // `addSystemMessage(_:)`, `notifyUIChanged()`,
+    // `addSystemMessage(_:)`,
     // `updateMessageDeliveryStatus(_:status:)`, `normalizedContentKey(_:)`,
     // and `recordContentKey(_:timestamp:)` are shared requirements with the
     // other contexts or satisfied by existing `ChatViewModel` members. The
