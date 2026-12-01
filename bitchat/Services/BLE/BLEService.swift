@@ -2838,7 +2838,9 @@ final class BLEService: NSObject {
             type: MessageType.announce.rawValue,
             senderID: localIdentity.peerIDData,
             recipientID: nil,
-            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            // Same clock as the throttle, so a test clock (and a stepped
+            // device clock) cannot admit an announce whose timestamp is wall time.
+            timestamp: UInt64(announceClockNow().timeIntervalSince1970 * 1000),
             payload: payload,
             signature: nil, // Will be set by signPacket below
             ttl: messageTTL
