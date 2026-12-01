@@ -207,8 +207,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     lazy var liveVoiceCoordinator = ChatLiveVoiceCoordinator(
         context: self,
         sweepsOnInit: !TestEnvironment.isRunningTests,
-        asyncStartupSweep: true,
-        asyncQuotaEnforcement: !TestEnvironment.isRunningTests
+        asyncStartupSweep: true
     )
     lazy var verificationCoordinator = ChatVerificationCoordinator(context: self)
     lazy var groupCoordinator = ChatGroupCoordinator(context: self)
