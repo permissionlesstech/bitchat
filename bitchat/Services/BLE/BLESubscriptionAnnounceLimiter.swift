@@ -75,7 +75,11 @@ struct BLESubscriptionAnnounceLimiter {
     private mutating func pruneStaleEntries(now: Date) {
         let windowSeconds = TransportConfig.bleSubscriptionRateLimitWindowSeconds
         states = states.filter { _, state in
-            now.timeIntervalSince(state.lastAnnounceTime) < windowSeconds
+            let elapsed = now.timeIntervalSince(state.lastAnnounceTime)
+            // A backward wall-clock step makes `elapsed` negative; since rejected
+            // attempts keep `lastAnnounceTime` pinned, a future stamp would stay
+            // unpruned and block every retry until wall time caught up.
+            return elapsed >= 0 && elapsed < windowSeconds
         }
     }
 }
