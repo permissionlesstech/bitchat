@@ -27,6 +27,17 @@ final class MessageGroupingPolicyTests: XCTestCase {
         )
     }
 
+    func test_equivalentUnicodeNicknamesStayInOneBurst() {
+        let aliceID = PeerID(str: "1111111111111111")
+        let messages = [
+            makeMessage(id: "1", sender: "caf\u{00E9}", senderPeerID: aliceID, seconds: 100),
+            makeMessage(id: "2", sender: "cafe\u{0301}", senderPeerID: aliceID, seconds: 110)
+        ]
+        let positions = MessageGroupingPolicy.positions(for: messages, isSelf: { _ in false })
+        XCTAssertFalse(positions[1].isFirstInGroup)
+        XCTAssertTrue(positions[0].isLastInGroup == false)
+    }
+
     func test_consecutiveSameSenderWithinIntervalGroupsBurst() {
         let aliceID = PeerID(str: "1111111111111111")
         let messages = [

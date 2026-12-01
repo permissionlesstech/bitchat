@@ -60,7 +60,7 @@ enum MessageGroupingPolicy {
             return previousIsSelf && currentIsSelf
         }
         return previous.senderPeerID == current.senderPeerID
-            && previous.sender == current.sender
+            && previous.sender.normalizedNickname == current.sender.normalizedNickname
     }
 
     /// Computes group positions for a visible, ordered slice of messages.
