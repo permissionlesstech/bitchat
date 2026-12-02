@@ -27,6 +27,7 @@ jobs:
   verify-hashes:
     name: Verify xcframework hashes against provenance doc
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout code
@@ -77,7 +78,6 @@ jobs:
         run: |
           set -euo pipefail
           base="origin/$BASE_REF"
-          git fetch --no-tags --depth=1 origin "$BASE_REF"
           changed=$(git diff --name-only "$base"...HEAD)
           echo "Changed files:"
           echo "$changed"

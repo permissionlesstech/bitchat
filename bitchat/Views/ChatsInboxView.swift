@@ -14,12 +14,13 @@ import BitFoundation
 import SwiftUI
 
 struct ChatsInboxView: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var publicChatModel: PublicChatModel
-    @EnvironmentObject private var peerListModel: PeerListModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(PublicChatModel.self) private var publicChatModel
+    @Environment(PeerListModel.self) private var peerListModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
+    @Environment(\.isSplitLayout) private var isSplitLayout
     @ThemedPalette private var palette
 
     let navItems: [SectionNavItem<AppRootTab>]
@@ -30,6 +31,8 @@ struct ChatsInboxView: View {
     let onSwitchToPlaces: () -> Void
 
     @State private var searchQuery = ""
+    @State private var debouncedSearchQuery = ""
+    @State private var searchDebounceTask: Task<Void, Never>?
 
     private static let relativeFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
@@ -55,15 +58,8 @@ struct ChatsInboxView: View {
 
         Group {
             if theme.usesGlassChrome {
-                if #available(iOS 17.0, macOS 14.0, *) {
-                    content
-                        .overlay(alignment: .top) { topBar }
-                } else {
-                    VStack(spacing: 0) {
-                        topBar
-                        content
-                    }
-                }
+                content
+                    .overlay(alignment: .top) { topBar }
             } else {
                 VStack(spacing: 0) {
                     topBar
@@ -90,28 +86,11 @@ struct ChatsInboxView: View {
 
     private var topBar: some View {
         AppTopBar {
-            HStack(spacing: 8) {
-                SectionNavMenu(
-                    currentTab: .chats,
-                    items: navItems,
-                    onSelect: onSelectTab
-                )
-
-                Button {
-                    appChromeModel.presentAppInfo(pane: .settings)
-                } label: {
-                    Text(verbatim: "@\(appChromeModel.nickname)")
-                        .bitchatFont(size: 12, weight: .medium)
-                        .foregroundColor(palette.secondary)
-                        .lineLimit(1)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(palette.cardBackground)
-                        .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Accessibility label for profile and settings"))
-            }
+            SectionNavMenu(
+                currentTab: .chats,
+                items: navItems,
+                onSelect: onSelectTab
+            )
         } trailing: {
             TopBarIconButton(
                 systemImage: "person.badge.plus",
@@ -230,7 +209,9 @@ struct ChatsInboxView: View {
 
             if !searchQuery.isEmpty {
                 Button {
+                    searchDebounceTask?.cancel()
                     searchQuery = ""
+                    debouncedSearchQuery = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 14))
@@ -255,7 +236,7 @@ struct ChatsInboxView: View {
 
     @ViewBuilder
     private var inboxList: some View {
-        let displayedRows = peerListModel.filteredInboxRows(matching: searchQuery)
+        let displayedRows = peerListModel.filteredInboxRows(matching: debouncedSearchQuery)
         let list = List {
             if appChromeModel.panicWipeBlocked || ConnectivityIssue.resolve(
                 bluetoothState: appChromeModel.bluetoothState,
@@ -275,11 +256,23 @@ struct ChatsInboxView: View {
             }
 
             searchBar
+                .onChange(of: searchQuery) { _, newValue in
+                    searchDebounceTask?.cancel()
+                    if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        debouncedSearchQuery = ""
+                        return
+                    }
+                    searchDebounceTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 80_000_000)
+                        guard !Task.isCancelled else { return }
+                        debouncedSearchQuery = newValue
+                    }
+                }
                 .listRowInsets(EdgeInsets())
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
 
-            if displayedRows.isEmpty && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if displayedRows.isEmpty && !debouncedSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 24))
@@ -296,11 +289,17 @@ struct ChatsInboxView: View {
             }
 
             ForEach(displayedRows) { row in
+                let isSelected = isSplitLayout && privateConversationModel.selectedPeerID == row.peerID
                 VStack(spacing: 0) {
                     Button {
                         privateConversationModel.openConversation(for: row.peerID)
                     } label: {
                         inboxRowView(row)
+                            .background(
+                                isSelected
+                                    ? palette.accent.opacity(0.14)
+                                    : Color.clear
+                            )
                     }
                     .buttonStyle(.plain)
 
@@ -421,13 +420,9 @@ struct ChatsInboxView: View {
         #endif
 
         if theme.usesGlassChrome {
-            if #available(iOS 17.0, macOS 14.0, *) {
-                list
-                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
-            } else {
-                list
-            }
+            list
+                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
+                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
         } else {
             list
         }

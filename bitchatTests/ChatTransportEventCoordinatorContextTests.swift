@@ -79,8 +79,12 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
         handledPrivateMessages.append(message)
     }
 
-    func handlePublicMessage(_ message: BitchatMessage) {
+    var rejectPublicMessages = false
+
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool {
         handledPublicMessages.append(message)
+        return !rejectPublicMessages
     }
 
     func checkForMentions(_ message: BitchatMessage) {
@@ -186,6 +190,13 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
     func handleVoiceFramePayload(from peerID: PeerID, payload: Data, timestamp: Date) {
         voiceFramePayloads.append((peerID, payload, timestamp))
     }
+
+    // Nostr route exchange payloads
+    private(set) var nostrRouteExchangePayloads: [(peerID: PeerID, payload: Data)] = []
+
+    func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data) {
+        nostrRouteExchangePayloads.append((peerID, payload))
+    }
 }
 
 // MARK: - Helpers
@@ -260,12 +271,7 @@ struct ChatTransportEventCoordinatorContextTests {
             "pm-missing-sender"
         ])
         #expect(context.handledPublicMessages.map(\.id) == ["pub"])
-        #expect(context.mentionCheckedMessageIDs == [
-            stableMediaID,
-            "legacy-media",
-            "pm-missing-sender",
-            "pub"
-        ])
+        #expect(context.mentionCheckedMessageIDs == ["pub"])
         #expect(context.hapticMessageIDs == [
             stableMediaID,
             "legacy-media",
@@ -318,6 +324,19 @@ struct ChatTransportEventCoordinatorContextTests {
         #expect(message.content == "hi @me")
         #expect(message.mentions == ["me"])
         #expect(message.senderPeerID == peerID)
+        #expect(context.hapticMessageIDs == ["m1"])
+
+        // Rejected public messages (blocked/duplicate/rate-limited) must not
+        // trigger mention notifications or haptics.
+        context.rejectPublicMessages = true
+        coordinator.didReceivePublicMessageSynchronously(
+            from: peerID,
+            nickname: "alice",
+            content: "spam @me",
+            timestamp: Date(),
+            messageID: "m2"
+        )
+        #expect(context.mentionCheckedMessageIDs == ["m1"])
         #expect(context.hapticMessageIDs == ["m1"])
     }
 
@@ -464,11 +483,15 @@ struct ChatTransportEventCoordinatorContextTests {
             Issue.record("expected .read status")
         }
 
-        // Verification payloads are forwarded untouched.
+        // Verification and Nostr route exchange payloads are forwarded untouched.
         coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .verifyChallenge, payload: Data([0x01]), timestamp: Date())
         coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .verifyResponse, payload: Data([0x02]), timestamp: Date())
+        coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .nostrRouteExchange, payload: Data([0x03]), timestamp: Date())
         #expect(context.verifyChallengePayloads.count == 1)
         #expect(context.verifyResponsePayloads.count == 1)
+        #expect(context.nostrRouteExchangePayloads.count == 1)
+        #expect(context.nostrRouteExchangePayloads.first?.peerID == peerID)
+        #expect(context.nostrRouteExchangePayloads.first?.payload == Data([0x03]))
 
         // Blocked peers' private messages are dropped (no handling, no ack).
         context.blockedPeers = [peerID]
@@ -480,5 +503,46 @@ struct ChatTransportEventCoordinatorContextTests {
         )
         #expect(context.handledPrivateMessages.count == 1)
         #expect(context.meshDeliveryAcks.count == 1)
+    }
+
+    @Test @MainActor
+    func didConnectAndDisconnect_ignoresEmptyNoiseKeyAndFallsBackToUnifiedPeerKey() {
+        let context = MockChatTransportEventContext()
+        let coordinator = ChatTransportEventCoordinator(context: context)
+        let peerID = PeerID(str: "1122334455667788")
+        let validNoiseKey = Data(repeating: 0xEF, count: 32)
+        let stablePeerID = PeerID(hexData: validNoiseKey)
+
+        // Connect before the peer's Noise key is known (empty Data): must not
+        // poison the stable-ID cache with an empty PeerID.
+        context.peersByID[peerID] = BitchatPeer(peerID: peerID, noisePublicKey: Data(), nickname: "lulu")
+        coordinator.didConnectToPeerSynchronously(peerID)
+        #expect(context.stablePeerIDCache[peerID] == nil)
+
+        // Later the unified peer learns the valid 32-byte Noise key, and then
+        // BLE disconnects after the Noise session was already cleared.
+        context.peersByID[peerID] = BitchatPeer(peerID: peerID, noisePublicKey: validNoiseKey, nickname: "lulu")
+        context.selectedPrivateChatPeer = peerID
+        context.privateChats[peerID] = [
+            BitchatMessage(
+                id: "bridged-1",
+                sender: "lulu",
+                content: "still here",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "me",
+                senderPeerID: peerID,
+                isBridged: true
+            )
+        ]
+
+        coordinator.didDisconnectFromPeerSynchronously(peerID)
+
+        #expect(context.selectedPrivateChatPeer == stablePeerID)
+        #expect(context.privateChats[peerID] == nil)
+        #expect(context.privateChats[stablePeerID]?.map(\.id) == ["bridged-1"])
+        #expect(context.privateChats[stablePeerID]?.first?.isBridged == true)
+        #expect(context.failedOverOutboxAliases == [[peerID, stablePeerID]])
     }
 }

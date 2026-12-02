@@ -20,6 +20,11 @@ enum BLEPrivateMediaReceiptState: Equatable {
 /// write without per-ID files or a separate deletion journal. On first load,
 /// any legacy `files/.private-media-receipts/` directory is migrated once into
 /// the snapshot and removed.
+///
+/// A record that fails validation is quarantined on load: its ID moves to
+/// `quarantined` and only that ID stays fail-closed, so one damaged record can
+/// never block every inbound private media payload. A ledger that does not
+/// decode, or has an unknown version, stays fail-closed as a whole.
 final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     typealias DataReader = (_ url: URL) throws -> Data
     typealias DataWriter = (
@@ -299,6 +304,8 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
                 pendingUnlinkPaths: relativePaths,
                 recordedAt: date
             )
+            // A committed explicit deletion outranks quarantine.
+            updated.quarantined.remove(messageID)
         }
 
         // Enforce tombstone capacity by evicting oldest tombstones outside this batch.
@@ -340,6 +347,36 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         }
     }
 
+    /// Returns the full set of relative paths currently owned by accepted
+    /// receipts or pending tombstone unlinks in a single O(R) locked pass, or
+    /// `nil` when the ledger cannot be read (so callers fail closed).
+    func ownedPayloadRelativePaths() -> Set<String>? {
+        runtime.lock.lock()
+        defer { runtime.lock.unlock() }
+
+        let date = now()
+        guard let ledgerURL = resolvedLedgerURL(),
+              loadSnapshotIfNeeded(ledgerURL: ledgerURL, at: date),
+              var snapshot = runtime.snapshot else {
+            return nil
+        }
+
+        retryPendingUnlinks(in: &snapshot, ledgerURL: ledgerURL)
+        var owned = Set<String>()
+        owned.reserveCapacity(snapshot.records.count)
+        for record in snapshot.records.values {
+            if let path = record.relativePath {
+                owned.insert(path)
+            }
+            if let pending = record.pendingUnlinkPaths {
+                for path in pending {
+                    owned.insert(path)
+                }
+            }
+        }
+        return owned
+    }
+
     // MARK: - Loading & Legacy Migration
 
     private func loadSnapshotIfNeeded(ledgerURL: URL, at date: Date) -> Bool {
@@ -352,13 +389,19 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
             do {
                 let data = try dataReader?(ledgerURL) ?? Data(contentsOf: ledgerURL)
                 let decoded = try JSONDecoder().decode(LedgerSnapshot.self, from: data)
-                guard isStructurallyValid(decoded) else {
-                    SecureLogger.error("❌ Invalid private-media receipt ledger", category: .session)
+                guard decoded.version == Self.currentVersion else {
+                    SecureLogger.error(
+                        "❌ Unsupported private-media receipt ledger version \(decoded.version)",
+                        category: .media
+                    )
                     return false
                 }
                 snapshot = decoded
+                if quarantineInvalidRecords(in: &snapshot) {
+                    needsPersist = true
+                }
             } catch {
-                SecureLogger.error("❌ Failed to read private-media receipt ledger: \(error)", category: .session)
+                SecureLogger.error("❌ Failed to read private-media receipt ledger: \(error)", category: .media)
                 return false
             }
         } else if let legacyDirectory = resolvedLegacyReceiptDirectory(),
@@ -402,7 +445,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
                 options: []
             )
         } catch {
-            SecureLogger.error("❌ Failed to enumerate legacy private-media receipts: \(error)", category: .session)
+            SecureLogger.error("❌ Failed to enumerate legacy private-media receipts: \(error)", category: .media)
             return nil
         }
 
@@ -482,7 +525,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
                               && Set(entry.relativePaths).count == entry.relativePaths.count
                               && entry.relativePaths.allSatisfy { candidatePayload(relativePath: $0) != nil }
                       }) else {
-                    SecureLogger.error("❌ Invalid legacy private-media deletion journal", category: .session)
+                    SecureLogger.error("❌ Invalid legacy private-media deletion journal", category: .media)
                     return nil
                 }
                 for (messageID, entry) in journal.entries {
@@ -496,7 +539,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
                     )
                 }
             } catch {
-                SecureLogger.error("❌ Failed to read legacy private-media deletion journal: \(error)", category: .session)
+                SecureLogger.error("❌ Failed to read legacy private-media deletion journal: \(error)", category: .media)
                 return nil
             }
         }
@@ -585,31 +628,41 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         }
     }
 
-    private func isStructurallyValid(_ snapshot: LedgerSnapshot) -> Bool {
-        guard snapshot.version == Self.currentVersion else { return false }
-        for id in snapshot.quarantined where !PrivateMediaMessageIdentity.isStableID(id) {
-            return false
-        }
-        for (id, record) in snapshot.records {
-            guard PrivateMediaMessageIdentity.isStableID(id) else { return false }
-            switch record.kind {
-            case .accepted:
-                guard let path = record.relativePath,
-                      candidatePayload(relativePath: path) != nil,
-                      record.pendingUnlinkPaths == nil else {
-                    return false
-                }
-            case .tombstone:
-                guard record.relativePath == nil else { return false }
-                if let pending = record.pendingUnlinkPaths {
-                    guard pending.count <= Self.maximumDeletionPathsPerMessage,
-                          pending.allSatisfy({ candidatePayload(relativePath: $0) != nil }) else {
-                        return false
-                    }
-                }
+    /// Moves every record that fails validation into `quarantined`, so only
+    /// its ID stays fail-closed. Entries whose key is not a stable ID are
+    /// dropped, because no lookup can reach them. Returns whether the
+    /// snapshot changed.
+    private func quarantineInvalidRecords(in snapshot: inout LedgerSnapshot) -> Bool {
+        let original = snapshot
+        snapshot.quarantined = snapshot.quarantined.filter(PrivateMediaMessageIdentity.isStableID)
+        for (id, record) in original.records {
+            let isStable = PrivateMediaMessageIdentity.isStableID(id)
+            if isStable, isValid(record) { continue }
+            snapshot.records.removeValue(forKey: id)
+            if isStable {
+                snapshot.quarantined.insert(id)
             }
         }
+        guard snapshot != original else { return false }
+        SecureLogger.warning(
+            "⚠️ Quarantined \(original.records.count - snapshot.records.count) invalid private-media receipt record(s)",
+            category: .media
+        )
         return true
+    }
+
+    private func isValid(_ record: ReceiptRecord) -> Bool {
+        switch record.kind {
+        case .accepted:
+            guard let path = record.relativePath else { return false }
+            return candidatePayload(relativePath: path) != nil
+                && record.pendingUnlinkPaths == nil
+        case .tombstone:
+            guard record.relativePath == nil else { return false }
+            guard let pending = record.pendingUnlinkPaths else { return true }
+            return pending.count <= Self.maximumDeletionPathsPerMessage
+                && pending.allSatisfy { candidatePayload(relativePath: $0) != nil }
+        }
     }
 
     private func isExpired(_ recordedAt: Date, at date: Date) -> Bool {
@@ -618,20 +671,23 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
 
     private func persist(_ snapshot: LedgerSnapshot, to ledgerURL: URL) -> Bool {
         do {
+            let parentDir = ledgerURL.deletingLastPathComponent()
             try fileManager.createDirectory(
-                at: ledgerURL.deletingLastPathComponent(),
+                at: parentDir,
                 withIntermediateDirectories: true,
                 attributes: nil
             )
+            AppSupportFileStore.excludeFromBackup(parentDir)
             let data = try JSONEncoder().encode(snapshot)
             var options: Data.WritingOptions = [.atomic]
             #if os(iOS)
             options.insert(.completeFileProtectionUntilFirstUserAuthentication)
             #endif
             try dataWriter(data, ledgerURL, options)
+            AppSupportFileStore.excludeFromBackup(ledgerURL)
             return true
         } catch {
-            SecureLogger.error("❌ Failed to persist private-media receipt ledger: \(error)", category: .session)
+            SecureLogger.error("❌ Failed to persist private-media receipt ledger: \(error)", category: .media)
             return false
         }
     }
@@ -645,14 +701,14 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
             return true
         }
         guard (try? payload.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
-            SecureLogger.warning("⚠️ Refusing to remove non-file private-media payload", category: .session)
+            SecureLogger.warning("⚠️ Refusing to remove non-file private-media payload", category: .media)
             return false
         }
         do {
             try payloadRemover(payload)
             return !fileManager.fileExists(atPath: payload.path)
         } catch {
-            SecureLogger.warning("⚠️ Failed to remove explicitly deleted private media: \(error)", category: .session)
+            SecureLogger.warning("⚠️ Failed to remove explicitly deleted private media: \(error)", category: .media)
             return false
         }
     }

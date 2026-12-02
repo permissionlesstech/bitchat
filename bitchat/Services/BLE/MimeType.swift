@@ -99,7 +99,7 @@ enum MimeType: CaseIterable, Hashable {
         }
     }
 
-    static var allowed: Set<MimeType> = [
+    static let allowed: Set<MimeType> = [
         .jpeg, .jpg, .png, .gif, .webp,
         .mp4Audio, .m4a, .aac, .mpeg, .mp3,
         .wav, .xWav, .ogg,

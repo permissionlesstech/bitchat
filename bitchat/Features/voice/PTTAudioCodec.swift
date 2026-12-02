@@ -61,7 +61,7 @@ final class PTTFrameEncoder {
                 return next
             }
             if status == .error {
-                SecureLogger.error("PTT encode failed: \(error?.localizedDescription ?? "unknown")", category: .session)
+                SecureLogger.error("PTT encode failed: \(error?.localizedDescription ?? "unknown")", category: .voice)
                 return frames
             }
             Self.appendPackets(from: outputBuffer, to: &frames)
@@ -140,7 +140,7 @@ final class PTTFrameDecoder {
             return self.inputBuffer
         }
         guard status != .error else {
-            SecureLogger.debug("PTT decode failed: \(error?.localizedDescription ?? "unknown")", category: .session)
+            SecureLogger.debug("PTT decode failed: \(error?.localizedDescription ?? "unknown")", category: .voice)
             return nil
         }
         return output.frameLength > 0 ? output : nil
@@ -179,7 +179,7 @@ final class PTTInputResampler {
             return buffer
         }
         guard status != .error else {
-            SecureLogger.debug("PTT resample failed: \(error?.localizedDescription ?? "unknown")", category: .session)
+            SecureLogger.debug("PTT resample failed: \(error?.localizedDescription ?? "unknown")", category: .voice)
             return nil
         }
         return output.frameLength > 0 ? output : nil

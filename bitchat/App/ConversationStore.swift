@@ -93,7 +93,9 @@ final class Conversation: ObservableObject, Identifiable {
         let inserted: [BitchatMessage]
         let trimmedMessageIDs: [String]
 
-        static let empty = BatchInsertResult(inserted: [], trimmedMessageIDs: [])
+        static var empty: BatchInsertResult {
+            BatchInsertResult(inserted: [], trimmedMessageIDs: [])
+        }
     }
 
     /// Inserts a batch of messages in timestamp order with a single `@Published`
@@ -101,27 +103,78 @@ final class Conversation: ObservableObject, Identifiable {
     /// pipeline flush emits one SwiftUI update instead of N.
     fileprivate func insertBatch(_ batch: [BitchatMessage]) -> BatchInsertResult {
         guard !batch.isEmpty else { return .empty }
-        var updated = messages
+
+        // Deduplicate against existing store and within the batch itself.
         var inserted: [BitchatMessage] = []
         inserted.reserveCapacity(batch.count)
-        var lowestInsertedIndex: Int?
+        var seenInBatch: Set<String> = []
+        if batch.count > 1 {
+            seenInBatch.reserveCapacity(batch.count)
+        }
+        var allInOrderAfterTail = true
+        var lastTimestamp = messages.last?.timestamp
 
         for message in batch {
             guard indexByMessageID[message.id] == nil else { continue }
-            if let last = updated.last, message.timestamp < last.timestamp {
-                let index = Self.insertionIndex(for: message.timestamp, in: updated)
-                updated.insert(message, at: index)
-                lowestInsertedIndex = min(lowestInsertedIndex ?? index, index)
-                // Tentatively register so a later duplicate in the same batch is skipped.
-                indexByMessageID[message.id] = indexOffset + index
-            } else {
-                updated.append(message)
-                indexByMessageID[message.id] = indexOffset + updated.count - 1
+            if batch.count > 1, !seenInBatch.insert(message.id).inserted { continue }
+            if let prev = lastTimestamp, message.timestamp < prev {
+                allInOrderAfterTail = false
             }
+            lastTimestamp = message.timestamp
             inserted.append(message)
         }
 
         guard !inserted.isEmpty else { return .empty }
+
+        var updated: [BitchatMessage]
+        var lowestInsertedIndex: Int?
+
+        if allInOrderAfterTail {
+            // Fast path: pure append in O(B) with no shifting or sorting.
+            updated = messages
+            updated.reserveCapacity(updated.count + inserted.count)
+            for message in inserted {
+                updated.append(message)
+                indexByMessageID[message.id] = indexOffset + updated.count - 1
+            }
+        } else {
+            // Out-of-order batch (e.g. descending Nostr backfill): stably sort
+            // only the incoming batch and merge once in O(N + B log B) instead
+            // of O(B * N) repeated mid-array `insert(at:)` shifts.
+            let sortedBatch = inserted.enumerated().sorted { lhs, rhs in
+                if lhs.element.timestamp != rhs.element.timestamp {
+                    return lhs.element.timestamp < rhs.element.timestamp
+                }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+
+            let existing = messages
+            updated = []
+            updated.reserveCapacity(existing.count + sortedBatch.count)
+            var i = 0
+            var j = 0
+            while i < existing.count && j < sortedBatch.count {
+                if existing[i].timestamp <= sortedBatch[j].timestamp {
+                    updated.append(existing[i])
+                    i += 1
+                } else {
+                    if lowestInsertedIndex == nil {
+                        lowestInsertedIndex = updated.count
+                    }
+                    updated.append(sortedBatch[j])
+                    j += 1
+                }
+            }
+            if i < existing.count {
+                updated.append(contentsOf: existing[i...])
+            }
+            if j < sortedBatch.count {
+                if lowestInsertedIndex == nil {
+                    lowestInsertedIndex = updated.count
+                }
+                updated.append(contentsOf: sortedBatch[j...])
+            }
+        }
 
         var trimmedIDs: [String] = []
         if updated.count > cap {
@@ -155,6 +208,38 @@ final class Conversation: ObservableObject, Identifiable {
     fileprivate func insert(_ message: BitchatMessage) -> InsertResult {
         guard indexByMessageID[message.id] == nil else { return .duplicate }
 
+        // When at or over cap, stage the append/insert + trim in a local copy
+        // so steady-state inserts emit a single `@Published` write instead of two.
+        if messages.count >= cap {
+            var updated = messages
+            let insertedIndex: Int?
+            if let last = updated.last, message.timestamp < last.timestamp {
+                let index = Self.insertionIndex(for: message.timestamp, in: updated)
+                updated.insert(message, at: index)
+                insertedIndex = index
+            } else {
+                updated.append(message)
+                indexByMessageID[message.id] = indexOffset + updated.count - 1
+                insertedIndex = nil
+            }
+
+            let overflow = updated.count - cap
+            let trimmedIDs = updated.prefix(overflow).map(\.id)
+            for id in trimmedIDs {
+                indexByMessageID.removeValue(forKey: id)
+            }
+            updated.removeFirst(overflow)
+            indexOffset += overflow
+            if let insertedIndex {
+                let reindexStart = max(0, insertedIndex - overflow)
+                for index in reindexStart..<updated.count {
+                    indexByMessageID[updated[index].id] = indexOffset + index
+                }
+            }
+            messages = updated
+            return InsertResult(inserted: true, trimmedMessageIDs: trimmedIDs)
+        }
+
         if let last = messages.last, message.timestamp < last.timestamp {
             let index = Self.insertionIndex(for: message.timestamp, in: messages)
             messages.insert(message, at: index)
@@ -164,7 +249,7 @@ final class Conversation: ObservableObject, Identifiable {
             indexByMessageID[message.id] = indexOffset + messages.count - 1
         }
 
-        return InsertResult(inserted: true, trimmedMessageIDs: trimIfNeeded())
+        return InsertResult(inserted: true, trimmedMessageIDs: [])
     }
 
     /// Replace-or-append by message ID. An existing message keeps its
@@ -232,12 +317,17 @@ final class Conversation: ObservableObject, Identifiable {
     /// message IDs (empty when nothing matched).
     fileprivate func removeAll(where predicate: (BitchatMessage) -> Bool) -> [String] {
         var removedIDs: [String] = []
-        messages.removeAll { message in
-            guard predicate(message) else { return false }
-            removedIDs.append(message.id)
-            return true
+        var kept: [BitchatMessage] = []
+        kept.reserveCapacity(messages.count)
+        for message in messages {
+            if predicate(message) {
+                removedIDs.append(message.id)
+            } else {
+                kept.append(message)
+            }
         }
         guard !removedIDs.isEmpty else { return [] }
+        messages = kept
         for id in removedIDs {
             indexByMessageID.removeValue(forKey: id)
         }
@@ -348,19 +438,6 @@ final class Conversation: ObservableObject, Identifiable {
         let index = logicalIndex - indexOffset
         guard messages.indices.contains(index) else { return nil }
         return index
-    }
-
-    /// Trims oldest messages over the cap; returns the trimmed message IDs.
-    private func trimIfNeeded() -> [String] {
-        guard messages.count > cap else { return [] }
-        let overflow = messages.count - cap
-        let trimmedIDs = messages.prefix(overflow).map(\.id)
-        for id in trimmedIDs {
-            indexByMessageID.removeValue(forKey: id)
-        }
-        messages.removeFirst(overflow)
-        indexOffset += overflow
-        return trimmedIDs
     }
 }
 
@@ -667,12 +744,11 @@ final class ConversationStore: ObservableObject {
         guard source != destination, let sourceConversation = conversationsByID[source] else { return }
 
         let destinationConversation = conversation(for: destination)
-        for message in sourceConversation.messages {
-            let result = destinationConversation.insert(message)
-            guard result.inserted else { continue }
+        let batchResult = destinationConversation.insertBatch(sourceConversation.messages)
+        for message in batchResult.inserted {
             registerMessageID(message.id, in: destination)
-            unregisterMessageIDs(result.trimmedMessageIDs, from: destination)
         }
+        unregisterMessageIDs(batchResult.trimmedMessageIDs, from: destination)
         for messageID in sourceConversation.messageIDs {
             unregisterMessageID(messageID, from: source)
         }
@@ -756,7 +832,7 @@ final class ConversationStore: ObservableObject {
 
     func clearAll() {
         let removedIDs = conversationIDs
-        guard !removedIDs.isEmpty || selectedConversationID != nil else { return }
+        guard !removedIDs.isEmpty || selectedConversationID != nil || selectedPrivatePeerID != nil else { return }
 
         conversationsByID.removeAll()
         conversationIDs.removeAll()
@@ -765,10 +841,36 @@ final class ConversationStore: ObservableObject {
         if selectedConversationID != nil {
             selectedConversationID = nil
         }
+        if selectedPrivatePeerID != nil {
+            selectedPrivatePeerID = nil
+        }
 
         for id in removedIDs {
             changes.send(.removed(id))
         }
+    }
+
+    /// O(1) lookup of a message by ID across all conversations using the
+    /// store-level message-ID index.
+    func message(withID messageID: String) -> BitchatMessage? {
+        guard let ids = conversationIDsByMessageID[messageID] else { return nil }
+        for convID in ids {
+            if let message = conversationsByID[convID]?.message(withID: messageID) {
+                return message
+            }
+        }
+        return nil
+    }
+
+    /// O(1) lookup of the first direct routing `PeerID` holding `messageID`.
+    func directPeerID(forMessageID messageID: String) -> PeerID? {
+        guard let ids = conversationIDsByMessageID[messageID] else { return nil }
+        for convID in ids {
+            if case .direct(let handle) = convID {
+                return handle.routingPeerID
+            }
+        }
+        return nil
     }
 
     // MARK: Diagnostics

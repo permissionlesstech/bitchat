@@ -32,8 +32,145 @@ struct MessageRateLimiter {
         }
     }
 
-    private var senderBuckets: [String: TokenBucket] = [:]
-    private var contentBuckets: [String: TokenBucket] = [:]
+    /// Array-backed O(1) intrusive LRU map for token buckets so steady-state
+    /// eviction at `maxBuckets` never scans or copies the entire dictionary.
+    private struct BucketLRU {
+        private struct Node {
+            var key: String
+            var bucket: TokenBucket
+            var prev: Int
+            var next: Int
+        }
+
+        private var nodes: [Node] = []
+        private var indexByKey: [String: Int] = [:]
+        private var freeIndices: [Int] = []
+        private var head: Int = -1 // oldest (LRU)
+        private var tail: Int = -1 // newest (MRU)
+
+        var count: Int { indexByKey.count }
+
+        mutating func removeAll() {
+            nodes.removeAll()
+            indexByKey.removeAll()
+            freeIndices.removeAll()
+            head = -1
+            tail = -1
+        }
+
+        mutating func allow(
+            key: String,
+            capacity: Double,
+            refillPerSec: Double,
+            maxBuckets: Int,
+            idleTTL: TimeInterval,
+            now: Date
+        ) -> Bool {
+            if let idx = indexByKey[key] {
+                let advanced = now.timeIntervalSince(nodes[idx].bucket.lastRefill) > 0
+                let allowed = nodes[idx].bucket.allow(now: now)
+                if advanced {
+                    moveToTail(idx)
+                }
+                return allowed
+            }
+
+            evictIfNeeded(maxBuckets: maxBuckets, idleTTL: idleTTL, now: now)
+
+            var bucket = TokenBucket(
+                capacity: capacity,
+                tokens: capacity,
+                refillPerSec: refillPerSec,
+                lastRefill: now
+            )
+            let allowed = bucket.allow(now: now)
+            insertAtTail(key: key, bucket: bucket)
+            return allowed
+        }
+
+        private mutating func evictIfNeeded(maxBuckets: Int, idleTTL: TimeInterval, now: Date) {
+            guard indexByKey.count >= maxBuckets else { return }
+
+            // Evict any expired idle buckets from the LRU head first (O(evicted)).
+            while head != -1 && nodes[head].bucket.isIdle(since: now, idleTTL: idleTTL) {
+                removeNode(at: head)
+            }
+
+            // Still at cap: evict the single least-recently-used entry in O(1).
+            while indexByKey.count >= maxBuckets, head != -1 {
+                removeNode(at: head)
+            }
+        }
+
+        private mutating func insertAtTail(key: String, bucket: TokenBucket) {
+            let idx: Int
+            if let reused = freeIndices.popLast() {
+                nodes[reused] = Node(key: key, bucket: bucket, prev: tail, next: -1)
+                idx = reused
+            } else {
+                idx = nodes.count
+                nodes.append(Node(key: key, bucket: bucket, prev: tail, next: -1))
+            }
+
+            if tail != -1 {
+                nodes[tail].next = idx
+            } else {
+                head = idx
+            }
+            tail = idx
+            indexByKey[key] = idx
+        }
+
+        private mutating func moveToTail(_ idx: Int) {
+            guard idx != tail else { return }
+            let prev = nodes[idx].prev
+            let next = nodes[idx].next
+
+            if prev != -1 {
+                nodes[prev].next = next
+            } else {
+                head = next
+            }
+            if next != -1 {
+                nodes[next].prev = prev
+            }
+
+            nodes[idx].prev = tail
+            nodes[idx].next = -1
+            if tail != -1 {
+                nodes[tail].next = idx
+            } else {
+                head = idx
+            }
+            tail = idx
+        }
+
+        private mutating func removeNode(at idx: Int) {
+            let key = nodes[idx].key
+            let prev = nodes[idx].prev
+            let next = nodes[idx].next
+
+            if prev != -1 {
+                nodes[prev].next = next
+            } else {
+                head = next
+            }
+            if next != -1 {
+                nodes[next].prev = prev
+            } else {
+                tail = prev
+            }
+
+            nodes[idx].key = ""
+            nodes[idx].prev = -1
+            nodes[idx].next = -1
+            indexByKey.removeValue(forKey: key)
+            freeIndices.append(idx)
+        }
+    }
+
+    private var senderBuckets = BucketLRU()
+    private var contentBuckets = BucketLRU()
 
     private let senderCapacity: Double
     private let senderRefill: Double
@@ -62,34 +199,26 @@ struct MessageRateLimiter {
     }
 
     mutating func allow(senderKey: String, contentKey: String, now: Date = Date()) -> Bool {
-        var senderBucket = Self.bucket(
-            for: senderKey,
-            in: &senderBuckets,
+        let senderAllowed = senderBuckets.allow(
+            key: senderKey,
             capacity: senderCapacity,
             refillPerSec: senderRefill,
             maxBuckets: maxSenderBuckets,
             idleTTL: bucketIdleTTL,
             now: now
         )
-        let senderAllowed = senderBucket.allow(now: now)
-        senderBuckets[senderKey] = senderBucket
 
         // Rejected senders must not mint attacker-keyed content entries.
         guard senderAllowed else { return false }
 
-        var contentBucket = Self.bucket(
-            for: contentKey,
-            in: &contentBuckets,
+        return contentBuckets.allow(
+            key: contentKey,
             capacity: contentCapacity,
             refillPerSec: contentRefill,
             maxBuckets: maxContentBuckets,
             idleTTL: bucketIdleTTL,
             now: now
         )
-        let contentAllowed = contentBucket.allow(now: now)
-        contentBuckets[contentKey] = contentBucket
-
-        return contentAllowed
     }
 
     mutating func reset() {
@@ -99,45 +228,5 @@ struct MessageRateLimiter {
 
     var bucketCountsForTesting: (sender: Int, content: Int) {
         (senderBuckets.count, contentBuckets.count)
-    }
-
-    // Static so we can take `inout` on a stored dictionary without overlapping
-    // exclusive access through a mutating method on `self`.
-    private static func bucket(
-        for key: String,
-        in buckets: inout [String: TokenBucket],
-        capacity: Double,
-        refillPerSec: Double,
-        maxBuckets: Int,
-        idleTTL: TimeInterval,
-        now: Date
-    ) -> TokenBucket {
-        if let existing = buckets[key] {
-            return existing
-        }
-
-        evictIfNeeded(from: &buckets, maxBuckets: maxBuckets, idleTTL: idleTTL, now: now)
-        return TokenBucket(
-            capacity: capacity,
-            tokens: capacity,
-            refillPerSec: refillPerSec,
-            lastRefill: now
-        )
-    }
-
-    private static func evictIfNeeded(
-        from buckets: inout [String: TokenBucket],
-        maxBuckets: Int,
-        idleTTL: TimeInterval,
-        now: Date
-    ) {
-        guard buckets.count >= maxBuckets else { return }
-
-        buckets = buckets.filter { !$0.value.isIdle(since: now, idleTTL: idleTTL) }
-        guard buckets.count >= maxBuckets else { return }
-
-        if let oldestKey = buckets.min(by: { $0.value.lastRefill < $1.value.lastRefill })?.key {
-            buckets.removeValue(forKey: oldestKey)
-        }
     }
 }

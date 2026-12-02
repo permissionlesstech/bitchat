@@ -19,7 +19,7 @@ struct AddFriendSheet: View {
     }
 
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var appChromeModel: AppChromeModel
+    @Environment(AppChromeModel.self) private var appChromeModel
     @ThemedPalette private var palette
 
     @State private var selectedTab: Tab
@@ -87,7 +87,7 @@ struct AddFriendSheet: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if let invite, let urlString = invite.deepLinkURL?.absoluteString ?? invite.universalURL?.absoluteString {
+            if let invite, let urlString = invite.universalURL?.absoluteString ?? invite.deepLinkURL?.absoluteString {
                 ThemedCard(padding: 16, spacing: 12) {
                     VStack(spacing: 12) {
                         QRCodeImage(data: urlString, size: 220)

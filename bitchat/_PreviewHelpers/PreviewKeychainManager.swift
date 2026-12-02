@@ -9,19 +9,19 @@
 import BitFoundation
 import Foundation
 
-final class PreviewKeychainManager: KeychainManagerProtocol {
+final class PreviewKeychainManager: KeychainManagerProtocol, @unchecked Sendable {
     // Locked: KeychainManager.makeDefault() hands one shared instance to
     // every default-constructed component under test, which access it from
     // arbitrary threads.
     private let lock = NSLock()
     private let installAccessGate: KeychainInstallAccessGate
-    private let reconcileInstallAccess: () -> Bool
+    private let reconcileInstallAccess: @Sendable () -> Bool
     private var storage: [String: Data] = [:]
     private var serviceStorage: [String: [String: Data]] = [:]
 
     init(
         installAccessGate: KeychainInstallAccessGate = KeychainInstallAccessGate(),
-        reconcileInstallAccess: @escaping () -> Bool = { true }
+        reconcileInstallAccess: @escaping @Sendable () -> Bool = { true }
     ) {
         self.installAccessGate = installAccessGate
         self.reconcileInstallAccess = reconcileInstallAccess

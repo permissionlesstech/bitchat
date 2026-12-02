@@ -137,9 +137,42 @@ enum UnifiedNotices {
             liveNotes = notes
         }
         var items = livePosts.map(NoticeItem.init(post:))
-        for note in liveNotes {
-            if !livePosts.contains(where: { isBridgedCopy(post: $0, note: note) }) {
+        items.reserveCapacity(livePosts.count + liveNotes.count)
+
+        if livePosts.isEmpty {
+            for note in liveNotes {
                 items.append(NoticeItem(note: note))
+            }
+        } else {
+            struct BridgeKey: Hashable {
+                let geohash: String
+                let content: String
+                let nickname: String
+            }
+            var postTimestampsByKey: [BridgeKey: [TimeInterval]] = [:]
+            postTimestampsByKey.reserveCapacity(livePosts.count)
+            for post in livePosts {
+                let key = BridgeKey(
+                    geohash: post.geohash,
+                    content: post.content,
+                    nickname: post.authorNickname.trimmedOrNilIfEmpty ?? "anon"
+                )
+                postTimestampsByKey[key, default: []].append(TimeInterval(post.createdAt) / 1000)
+            }
+
+            for note in liveNotes {
+                let key = BridgeKey(
+                    geohash: note.geohash,
+                    content: note.content,
+                    nickname: note.nickname?.trimmedOrNilIfEmpty ?? "anon"
+                )
+                let noteTimestamp = note.createdAt.timeIntervalSince1970
+                let isBridged = postTimestampsByKey[key]?.contains {
+                    abs($0 - noteTimestamp) <= bridgeDedupeWindow
+                } ?? false
+                if !isBridged {
+                    items.append(NoticeItem(note: note))
+                }
             }
         }
         return items.sorted {

@@ -355,5 +355,29 @@ struct WalkieTalkieTests {
         #expect(!manager.isActive)
         #expect(manager.activeChannel == nil)
     }
+
+    @Test("SystemPTTChannelManager degrades cleanly when PushToTalk runtime is unavailable")
+    func test_systemPTTDegradesCleanlyWhenRuntimeUnavailable() {
+        let info = SystemPTTChannelInfo(channelKey: "mesh.public", displayName: "Nearby (#mesh)", target: .publicMesh)
+        let manager = SystemPTTChannelManager(isRuntimeAvailable: { false })
+
+        manager.warmUpIfNeeded()
+        #expect(manager.status == .idle)
+        #expect(manager.activeChannel == nil)
+
+        manager.joinChannel(info)
+        #expect(!manager.isActive)
+        #expect(manager.activeChannel == nil)
+        if case .unavailable(let reason) = manager.status {
+            #expect(!reason.isEmpty)
+        } else {
+            Issue.record("Expected unavailable status when PushToTalk runtime is absent, got \(manager.status)")
+        }
+
+        manager.reportRemoteSpeaker("alice")
+        manager.leaveCurrentChannel()
+        #expect(manager.status == .idle)
+        #expect(manager.activeChannel == nil)
+    }
     #endif
 }

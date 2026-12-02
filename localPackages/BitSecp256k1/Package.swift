@@ -4,8 +4,8 @@ import PackageDescription
 let package = Package(
     name: "BitSecp256k1",
     platforms: [
-        .iOS(.v16),
-        .macOS(.v13)
+        .iOS(.v17),
+        .macOS(.v14)
     ],
     products: [
         .library(
@@ -14,6 +14,7 @@ let package = Package(
         )
     ],
     targets: [
+        // Vendored bitcoin-core/secp256k1 v0.7.1. See docs/SECP256K1-PROVENANCE.md.
         .target(
             name: "CLibSecp256k1",
             exclude: [
@@ -32,14 +33,15 @@ let package = Package(
                 .define("ENABLE_MODULE_EXTRAKEYS"),
                 .define("ENABLE_MODULE_SCHNORRSIG"),
                 .define("ENABLE_MODULE_ECDH"),
-                .unsafeFlags(["-Oz"], .when(configuration: .release))
+                .unsafeFlags(["-O3"], .when(configuration: .release))
             ]
         ),
         .target(
             name: "BitSecp256k1",
             dependencies: ["CLibSecp256k1"],
             swiftSettings: [
-                .unsafeFlags(["-Osize"], .when(configuration: .release))
+                .enableExperimentalFeature("StrictConcurrency"),
+                .unsafeFlags(["-O"], .when(configuration: .release))
             ]
         ),
         .testTarget(

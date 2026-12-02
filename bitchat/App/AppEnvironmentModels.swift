@@ -7,6 +7,7 @@ import SwiftUI
 /// or invoke methods inside action closures read `@Environment(\.appEnvironmentModels)`
 /// instead of declaring unused `@EnvironmentObject` subscriptions that would
 /// invalidate their `body` on unrelated model publishes.
+@MainActor
 struct AppEnvironmentModels: Equatable {
     let publicChatModel: PublicChatModel
     let privateInboxModel: PrivateInboxModel
@@ -19,8 +20,9 @@ struct AppEnvironmentModels: Equatable {
     let appChromeModel: AppChromeModel
     let boardAlertsModel: BoardAlertsModel
     let sharedContentImportModel: SharedContentImportModel
+    var nearbyNotesCounter: NearbyNotesCounter = .shared
 
-    static func == (lhs: AppEnvironmentModels, rhs: AppEnvironmentModels) -> Bool {
+    nonisolated static func == (lhs: AppEnvironmentModels, rhs: AppEnvironmentModels) -> Bool {
         lhs.publicChatModel === rhs.publicChatModel
             && lhs.privateInboxModel === rhs.privateInboxModel
             && lhs.privateConversationModel === rhs.privateConversationModel
@@ -32,6 +34,7 @@ struct AppEnvironmentModels: Equatable {
             && lhs.appChromeModel === rhs.appChromeModel
             && lhs.boardAlertsModel === rhs.boardAlertsModel
             && lhs.sharedContentImportModel === rhs.sharedContentImportModel
+            && lhs.nearbyNotesCounter === rhs.nearbyNotesCounter
     }
 }
 
@@ -83,16 +86,17 @@ extension View {
     func installAppEnvironment(_ models: AppEnvironmentModels) -> some View {
         self
             .environment(\.appEnvironmentModels, models)
-            .environmentObject(models.publicChatModel)
-            .environmentObject(models.privateInboxModel)
-            .environmentObject(models.privateConversationModel)
-            .environmentObject(models.verificationModel)
-            .environmentObject(models.conversationUIModel)
-            .environmentObject(models.composerAutocompleteModel)
-            .environmentObject(models.locationChannelsModel)
-            .environmentObject(models.peerListModel)
-            .environmentObject(models.appChromeModel)
-            .environmentObject(models.boardAlertsModel)
-            .environmentObject(models.sharedContentImportModel)
+            .environment(models.publicChatModel)
+            .environment(models.privateInboxModel)
+            .environment(models.privateConversationModel)
+            .environment(models.verificationModel)
+            .environment(models.conversationUIModel)
+            .environment(models.composerAutocompleteModel)
+            .environment(models.locationChannelsModel)
+            .environment(models.peerListModel)
+            .environment(models.appChromeModel)
+            .environment(models.boardAlertsModel)
+            .environment(models.sharedContentImportModel)
+            .environment(models.nearbyNotesCounter)
     }
 }

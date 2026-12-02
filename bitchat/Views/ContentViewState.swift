@@ -1,0 +1,190 @@
+//
+// ContentViewState.swift
+// bitchat
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import SwiftUI
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
+import BitFoundation
+
+
+struct ContentRootModalPresentationState {
+    var isPeopleSheetPresented = false
+    var isAppInfoPresented = false
+    var isFingerprintPresented = false
+    var isNoticesSheetPresented = false
+    var isImagePreviewPresented = false
+    var isVoiceAlertPresented = false
+    var isScreenshotPrivacyAlertPresented = false
+    var isMediaPickerPresented = false
+    var isOnboardingPresented = false
+    var isWalkieTalkiePresented = false
+    var isLegacyConsentPresented = false
+
+    var hasPresentation: Bool {
+        isPeopleSheetPresented
+            || isAppInfoPresented
+            || isFingerprintPresented
+            || isNoticesSheetPresented
+            || isImagePreviewPresented
+            || isVoiceAlertPresented
+            || isScreenshotPrivacyAlertPresented
+            || isMediaPickerPresented
+            || isOnboardingPresented
+            || isWalkieTalkiePresented
+            || isLegacyConsentPresented
+    }
+}
+
+extension ContentRootModalPresentationState {
+    @MainActor
+    init(
+        appChromeModel: AppChromeModel,
+        isPeopleSheetPresented: Bool = false,
+        isImagePreviewPresented: Bool = false,
+        isVoiceAlertPresented: Bool = false,
+        isMediaPickerPresented: Bool = false,
+        isOnboardingPresented: Bool = false,
+        isWalkieTalkiePresented: Bool = false,
+        isLegacyConsentPresented: Bool = false
+    ) {
+        self.init(
+            isPeopleSheetPresented: isPeopleSheetPresented,
+            isAppInfoPresented: appChromeModel.isAppInfoPresented,
+            isFingerprintPresented:
+                appChromeModel.showingFingerprintFor != nil,
+            isNoticesSheetPresented:
+                appChromeModel.isNoticesSheetPresented,
+            isImagePreviewPresented: isImagePreviewPresented,
+            isVoiceAlertPresented: isVoiceAlertPresented,
+            isScreenshotPrivacyAlertPresented:
+                appChromeModel.showScreenshotPrivacyWarning,
+            isMediaPickerPresented: isMediaPickerPresented,
+            isOnboardingPresented: isOnboardingPresented,
+            isWalkieTalkiePresented: isWalkieTalkiePresented,
+            isLegacyConsentPresented: isLegacyConsentPresented
+        )
+    }
+}
+
+enum MediaPickerMode: Equatable {
+    case photoLibrary
+    #if os(iOS)
+    case camera
+    #endif
+}
+
+extension View {
+    func mediaPickerPresentation(
+        mode: Binding<MediaPickerMode?>,
+        isActive: Bool,
+        conversationUIModel: ConversationUIModel?,
+        destination: MediaDestination? = nil
+    ) -> some View {
+        let isPresented = Binding<Bool>(
+            get: { mode.wrappedValue != nil && isActive },
+            set: { newValue in
+                if !newValue {
+                    mode.wrappedValue = nil
+                }
+            }
+        )
+        #if os(iOS)
+        let requestedSourceType: UIImagePickerController.SourceType =
+            mode.wrappedValue == .camera ? .camera : .photoLibrary
+        let sourceType = ImagePickerView.resolvedSourceType(for: requestedSourceType)
+        return fullScreenCover(isPresented: isPresented) {
+            let boundDestination = destination
+            ImagePickerView(sourceType: sourceType) { image in
+                mode.wrappedValue = nil
+                conversationUIModel?.processSelectedImage(image, destination: boundDestination)
+            }
+            .ignoresSafeArea()
+        }
+        #else
+        return sheet(isPresented: isPresented) {
+            let boundDestination = destination
+            MacImagePickerView { url in
+                mode.wrappedValue = nil
+                conversationUIModel?.processSelectedImage(from: url, destination: boundDestination)
+            }
+        }
+        #endif
+    }
+
+    func voiceAndBluetoothAlerts(
+        voiceRecordingVM: VoiceRecordingViewModel,
+        appChromeModel: AppChromeModel,
+        isVoiceAlertPresented: Binding<Bool>,
+        isBluetoothAlertPresented: Binding<Bool>
+    ) -> some View {
+        self
+            .alert(
+                Text(String(localized: "voice.error.title", defaultValue: "recording error", comment: "Title of the voice recording error alert")),
+                isPresented: isVoiceAlertPresented,
+                actions: {
+                    Button(String(localized: "common.ok"), role: .cancel) {}
+                    if voiceRecordingVM.state == .permissionDenied {
+                        Button(String(localized: "location_channels.action.open_settings")) {
+                            SystemSettings.microphone.open()
+                        }
+                    }
+                },
+                message: {
+                    Text(voiceRecordingVM.state.alertMessage)
+                }
+            )
+            .alert(String(localized: "content.alert.bluetooth_required.title"), isPresented: isBluetoothAlertPresented) {
+                Button(String(localized: "content.alert.bluetooth_required.settings")) {
+                    // Powered-off needs the radio controls, not the privacy pane.
+                    (appChromeModel.bluetoothState == .poweredOff
+                        ? SystemSettings.bluetoothPower
+                        : SystemSettings.bluetooth).open()
+                }
+                Button(String(localized: "common.ok"), role: .cancel) {}
+            } message: {
+                Text(appChromeModel.bluetoothAlertMessage)
+            }
+    }
+}
+
+/// On macOS, disables the default system focus ring on TextFields.
+/// On iOS this is a no-op.
+struct FocusEffectDisabledModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        content.focusEffectDisabled()
+        #else
+        content
+        #endif
+    }
+}
+
+
+enum AppRootTab: String, Hashable {
+    case chats
+    case nearby
+    case places
+    case settings
+
+    static let storageKey = "app.lastSelectedTab"
+
+    static func persisted(in defaults: UserDefaults = .standard) -> AppRootTab {
+        guard let raw = defaults.string(forKey: storageKey),
+              let tab = AppRootTab(rawValue: raw) else {
+            return .chats
+        }
+        return tab
+    }
+
+    static func persist(_ tab: AppRootTab, in defaults: UserDefaults = .standard) {
+        defaults.set(tab.rawValue, forKey: storageKey)
+    }
+}

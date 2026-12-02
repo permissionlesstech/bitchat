@@ -509,12 +509,15 @@ struct ChatViewModelNostrExtensionTests {
         let (viewModel, _) = makeTestableViewModel()
         let geohash = "u4pruydq"
 
-        viewModel.deduplicationService.recordNostrEvent("evt-cache")
-        #expect(viewModel.deduplicationService.hasProcessedNostrEvent("evt-cache"))
+        viewModel.deduplicationService.recordNostrEvent("evt-ephemeral-geo", persist: false)
+        viewModel.deduplicationService.recordNostrEvent("evt-private-dm", persist: true)
+        #expect(viewModel.deduplicationService.hasProcessedNostrEvent("evt-ephemeral-geo"))
+        #expect(viewModel.deduplicationService.hasProcessedNostrEvent("evt-private-dm"))
 
         viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: geohash)))
 
-        #expect(!viewModel.deduplicationService.hasProcessedNostrEvent("evt-cache"))
+        #expect(!viewModel.deduplicationService.hasProcessedNostrEvent("evt-ephemeral-geo"))
+        #expect(viewModel.deduplicationService.hasProcessedNostrEvent("evt-private-dm"))
     }
 
     @Test @MainActor

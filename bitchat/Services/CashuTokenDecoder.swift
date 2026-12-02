@@ -14,6 +14,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import CoreFoundation
 import Foundation
 
 enum CashuTokenDecoder {
@@ -66,18 +67,6 @@ enum CashuTokenDecoder {
         return token
     }
 
-    /// Decodes a token (raw or `cashu:` URI form) into a display summary.
-    ///
-    /// In the default (permissive) mode this is for *rendering*: V3 tokens
-    /// must parse as JSON, but a V4 token whose CBOR we cannot walk still
-    /// returns a generic `TokenInfo` (version "B", no amount) because the
-    /// payload may use encodings this minimal reader doesn't support — an
-    /// unknown chip is fine for display.
-    ///
-    /// In `strict` mode (used by the `/pay` SEND path) there is no permissive
-    /// fallback: the token must cleanly decode to a known version *and* carry
-    /// a positive amount, otherwise this returns nil. This stops base64 junk
-    /// and truncated V4 tokens from being relayed as if they were valid money.
     private final class DecodeCacheEntry: NSObject {
         let info: TokenInfo?
         init(_ info: TokenInfo?) { self.info = info }
@@ -128,6 +117,10 @@ enum CashuTokenDecoder {
     }
     #endif
 
+    /// Returns a best-effort display summary for a raw token or Cashu URI.
+    /// A V4 payload the reader cannot parse can still produce a generic chip.
+    /// Strict mode is for pasted-token `/pay`. It requires a positive total and
+    /// a valid amount in every proof of every group, without a generic fallback.
     static func decode(_ raw: String, strict: Bool = false) -> TokenInfo? {
         guard !strict, raw.utf8.count <= maxTokenLength else {
             return decodeUncached(raw, strict: strict)
@@ -150,9 +143,9 @@ enum CashuTokenDecoder {
         let info: TokenInfo?
         switch version {
         case "A":
-            info = decodeV3(payload)
+            info = decodeV3(payload, strict: strict)
         case "B":
-            if let walked = decodeV4(payload) {
+            if let walked = decodeV4(payload, strict: strict) {
                 info = walked
             } else if strict {
                 // Couldn't cleanly walk the CBOR — refuse to send it.
@@ -187,7 +180,7 @@ enum CashuTokenDecoder {
 
     // MARK: - V3 (JSON)
 
-    private static func decodeV3(_ payload: Data) -> TokenInfo? {
+    private static func decodeV3(_ payload: Data, strict: Bool) -> TokenInfo? {
         guard let obj = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
               let entries = obj["token"] as? [[String: Any]],
               !entries.isEmpty else {
@@ -200,10 +193,26 @@ enum CashuTokenDecoder {
             if mintHost == nil, let mint = entry["mint"] as? String {
                 mintHost = sanitizedHost(from: mint)
             }
-            for proof in (entry["proofs"] as? [[String: Any]]) ?? [] {
-                guard let number = proof["amount"] as? NSNumber else { continue }
+            guard let proofs = entry["proofs"] as? [[String: Any]], !proofs.isEmpty else {
+                if strict { return nil }
+                continue
+            }
+            for proof in proofs {
+                guard let number = proof["amount"] as? NSNumber,
+                      CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      !CFNumberIsFloatType(number) else {
+                    if strict { return nil }
+                    continue
+                }
+                // Require integer-typed JSON amounts, even for integral float spellings:
+                // floating-point values may already have rounded before reaching NSNumber.
+                // The comparison below also guards int64Value overflow.
                 let value = number.int64Value
-                guard value > 0, value <= maxAmount else { continue }
+                guard value > 0, value <= maxAmount,
+                      number.compare(NSNumber(value: value)) == .orderedSame else {
+                    if strict { return nil }
+                    continue
+                }
                 total += value
                 guard total <= maxAmount else { return nil }
                 sawAmount = true
@@ -222,34 +231,40 @@ enum CashuTokenDecoder {
 
     /// Minimal walk of the NUT-00 TokenV4 CBOR map:
     /// { "m": mint, "u": unit, "d": memo, "t": [ { "i": bytes, "p": [ { "a": amount, … } ] } ] }
-    private static func decodeV4(_ payload: Data) -> TokenInfo? {
-        var reader = CBORReader(data: payload)
-        guard case .map(let pairs)? = reader.parseValue(depth: 0) else { return nil }
+    private static func decodeV4(_ payload: Data, strict: Bool) -> TokenInfo? {
+        var reader = CashuCBORReader(data: payload, mode: .chat)
+        guard case .map(let pairs)? = reader.readCompleteValue() else { return nil }
         var mintHost: String?
         var unit: String?
         var memo: String?
         var total: Int64 = 0
         var sawAmount = false
         for (key, value) in pairs {
-            guard case .text(let name) = key else { continue }
+            guard case .text(let name, _) = key else { continue }
             switch (name, value) {
-            case ("m", .text(let mint)):
+            case ("m", .text(let mint, _)):
                 mintHost = sanitizedHost(from: mint)
-            case ("u", .text(let u)):
+            case ("u", .text(let u, _)):
                 unit = sanitizedUnit(u)
-            case ("d", .text(let d)):
+            case ("d", .text(let d, _)):
                 memo = sanitizedMemo(d)
             case ("t", .array(let groups)):
-                for case .map(let group) in groups {
-                    for case (.text("p"), .array(let proofs)) in group {
-                        for case .map(let proof) in proofs {
-                            for case (.text("a"), .unsigned(let amount)) in proof {
-                                guard amount > 0, amount <= UInt64(maxAmount) else { continue }
-                                total += Int64(amount)
-                                guard total <= maxAmount else { return nil }
-                                sawAmount = true
-                            }
+                for value in groups {
+                    guard case .map(let group) = value,
+                          case .array(let proofs)? = cborValue("p", in: group), !proofs.isEmpty else {
+                        if strict { return nil }
+                        continue
+                    }
+                    for value in proofs {
+                        guard case .map(let proof) = value,
+                              case .uint(let amount)? = cborValue("a", in: proof),
+                              amount > 0, amount <= UInt64(maxAmount) else {
+                            if strict { return nil }
+                            continue
                         }
+                        total += Int64(amount)
+                        guard total <= maxAmount else { return nil }
+                        sawAmount = true
                     }
                 }
             default:
@@ -263,6 +278,13 @@ enum CashuTokenDecoder {
             mintHost: mintHost,
             memo: memo
         )
+    }
+
+    private static func cborValue(_ name: String, in pairs: [(CashuCBORReader.Value, CashuCBORReader.Value)]) -> CashuCBORReader.Value? {
+        pairs.first { key, _ in
+            if case .text(let candidate, _) = key { return candidate == name }
+            return false
+        }?.1
     }
 
     // MARK: - Display Sanitization (values are attacker-controlled)
@@ -288,115 +310,5 @@ enum CashuTokenDecoder {
         cleaned = cleaned.trimmingCharacters(in: .whitespaces)
         guard !cleaned.isEmpty else { return nil }
         return String(cleaned.prefix(80))
-    }
-}
-
-// MARK: - Minimal CBOR Reader
-
-/// Just enough definite-length CBOR to traverse a TokenV4 map. Bounded in
-/// depth, item count, and byte length; indefinite-length items and anything
-/// else exotic make the parse fail (the caller degrades to a generic chip).
-private struct CBORReader {
-    indirect enum Value {
-        case unsigned(UInt64)
-        case text(String)
-        case array([Value])
-        case map([(Value, Value)])
-        /// Parsed-and-skipped content we don't need (byte strings, negatives, floats…)
-        case opaque
-    }
-
-    private let bytes: [UInt8]
-    private var index = 0
-    /// Total item budget so hostile nesting can't run away.
-    private var itemBudget = 50_000
-    private static let maxDepth = 16
-    private static let maxContainerCount: UInt64 = 10_000
-
-    init(data: Data) {
-        bytes = [UInt8](data)
-    }
-
-    mutating func parseValue(depth: Int) -> Value? {
-        guard depth < Self.maxDepth, itemBudget > 0 else { return nil }
-        itemBudget -= 1
-        guard let (major, argument) = readHead() else { return nil }
-        switch major {
-        case 0: // unsigned int
-            return .unsigned(argument)
-        case 1: // negative int (argument already consumed)
-            return .opaque
-        case 2: // byte string
-            return readBytes(count: argument) != nil ? .opaque : nil
-        case 3: // text string
-            guard let raw = readBytes(count: argument) else { return nil }
-            return String(bytes: raw, encoding: .utf8).map(Value.text) ?? .opaque
-        case 4: // array
-            guard argument <= Self.maxContainerCount else { return nil }
-            var items: [Value] = []
-            items.reserveCapacity(Int(min(argument, 64)))
-            for _ in 0..<argument {
-                guard let item = parseValue(depth: depth + 1) else { return nil }
-                items.append(item)
-            }
-            return .array(items)
-        case 5: // map
-            guard argument <= Self.maxContainerCount else { return nil }
-            var pairs: [(Value, Value)] = []
-            pairs.reserveCapacity(Int(min(argument, 64)))
-            for _ in 0..<argument {
-                guard let key = parseValue(depth: depth + 1),
-                      let value = parseValue(depth: depth + 1) else { return nil }
-                pairs.append((key, value))
-            }
-            return .map(pairs)
-        case 6: // tag: skip the tag number, parse the tagged value
-            return parseValue(depth: depth + 1)
-        case 7: // simple values / floats (payload consumed by readHead)
-            return .opaque
-        default:
-            return nil
-        }
-    }
-
-    /// Reads a CBOR head byte plus its argument. Rejects indefinite lengths.
-    private mutating func readHead() -> (major: UInt8, argument: UInt64)? {
-        guard index < bytes.count else { return nil }
-        let head = bytes[index]
-        index += 1
-        let major = head >> 5
-        let info = head & 0x1F
-        switch info {
-        case 0...23:
-            return (major, UInt64(info))
-        case 24:
-            return readUInt(width: 1).map { (major, $0) }
-        case 25:
-            return readUInt(width: 2).map { (major, $0) }
-        case 26:
-            return readUInt(width: 4).map { (major, $0) }
-        case 27:
-            return readUInt(width: 8).map { (major, $0) }
-        default: // 28-30 reserved, 31 indefinite
-            return nil
-        }
-    }
-
-    private mutating func readUInt(width: Int) -> UInt64? {
-        guard bytes.count - index >= width else { return nil }
-        var value: UInt64 = 0
-        for _ in 0..<width {
-            value = (value << 8) | UInt64(bytes[index])
-            index += 1
-        }
-        return value
-    }
-
-    private mutating func readBytes(count: UInt64) -> [UInt8]? {
-        guard count <= UInt64(bytes.count - index) else { return nil }
-        let length = Int(count)
-        let slice = Array(bytes[index..<(index + length)])
-        index += length
-        return slice
     }
 }

@@ -50,6 +50,13 @@ struct NostrRelaySettingsTests {
         #expect(NostrRelaySettings.add("   ", builtIn: builtIn, in: defaults) == .failure(.malformed))
         // A scheme the relay layer cannot dial must not be stored.
         #expect(NostrRelaySettings.add("ftp://relay.example.com", builtIn: builtIn, in: defaults) == .failure(.malformed))
+        // Cleartext clearnet WebSockets and local/private SSRF targets must be rejected.
+        #expect(NostrRelaySettings.add("ws://relay.example.com", builtIn: builtIn, in: defaults) == .failure(.malformed))
+        #expect(NostrRelaySettings.add("wss://localhost", builtIn: builtIn, in: defaults) == .failure(.malformed))
+        #expect(NostrRelaySettings.add("wss://localhost.", builtIn: builtIn, in: defaults) == .failure(.malformed))
+        #expect(NostrRelaySettings.add("wss://127.0.0.1", builtIn: builtIn, in: defaults) == .failure(.malformed))
+        #expect(NostrRelaySettings.add("wss://0x7f000001", builtIn: builtIn, in: defaults) == .failure(.malformed))
+        #expect(NostrRelaySettings.add("wss://user:pass@relay.example.com", builtIn: builtIn, in: defaults) == .failure(.malformed))
         #expect(NostrRelaySettings.customRelays(in: defaults).isEmpty)
     }
 
@@ -126,5 +133,37 @@ struct NostrRelaySettingsTests {
         for url in builtIn {
             #expect(NostrRelayURL.normalized(url) == url)
         }
+    }
+
+    @Test func nostrEventRejectsUppercaseHexSignatureCaseFlip() throws {
+        let identity = try NostrIdentity.generate()
+        let signed = try NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            kind: .textNote,
+            tags: [],
+            content: "canonical hex check"
+        ).sign(with: identity.schnorrSigningKey())
+
+        #expect(signed.isValidSignature())
+
+        var uppercasedID = signed
+        uppercasedID.id = signed.id.uppercased()
+        #expect(!uppercasedID.isValidSignature())
+
+        var uppercasedSig = signed
+        uppercasedSig.sig = signed.sig?.uppercased()
+        #expect(!uppercasedSig.isValidSignature())
+
+        let uppercasedPubkey = try NostrEvent(from: [
+            "id": signed.id,
+            "pubkey": signed.pubkey.uppercased(),
+            "created_at": signed.created_at,
+            "kind": signed.kind,
+            "tags": signed.tags,
+            "content": signed.content,
+            "sig": signed.sig ?? ""
+        ])
+        #expect(!uppercasedPubkey.isValidSignature())
     }
 }

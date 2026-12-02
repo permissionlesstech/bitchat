@@ -54,7 +54,7 @@ enum BLEFanoutSelector {
         }
 
         // Direct announces are the packet that binds a link to its peer
-        // (BLEService's raw bind and verified rebind). Collapsing them per
+        // (BLEService's verified bind and rebind). Collapsing them per
         // peer starves duplicate same-peer links of the announce they need to
         // become bound — the duplicates then look "pre-announce" forever and
         // every broadcast sprays down all of them. Announces are small and

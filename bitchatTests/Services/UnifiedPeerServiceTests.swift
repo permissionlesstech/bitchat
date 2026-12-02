@@ -207,6 +207,59 @@ struct UnifiedPeerServiceTests {
     }
 
     @Test @MainActor
+    func contactsUnification_learnedNostrRoutePowersOfflinePeerFollowsAndWoTWithoutFavorite() async throws {
+        let transport = MockTransport()
+        let identity = TestIdentityManager()
+        let service = UnifiedPeerService(meshService: transport, identityManager: identity)
+        let routeStore = NostrPeerRouteStore(keychain: MockKeychain(), persistsToDisk: false)
+        service.configureNostrPeerRouteStore(routeStore)
+
+        let noiseKey = Data(repeating: 0x5A, count: 32)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let nostrID = try NostrIdentity.generate()
+        let nostrHex = nostrID.publicKeyHex.lowercased()
+
+        // Learn route via mutual DM without any favorite relationship.
+        #expect(routeStore.upsert(noisePublicKey: noiseKey, nostrPubkey: nostrID.npub, nickname: "erin"))
+        transport.updatePeerSnapshots([])
+        service.didUpdatePeerSnapshots([])
+
+        let offlineRows = service.peers.filter { $0.noisePublicKey == noiseKey }
+        #expect(offlineRows.count == 1)
+        #expect(offlineRows.first?.peerID == PeerID(hexData: noiseKey))
+        #expect(offlineRows.first?.connectionState == .nostrAvailable)
+        #expect(offlineRows.first?.isFavorite == false)
+
+        // When Erin returns on BLE mesh, the offline contact collapses into one live mesh row.
+        let meshID = PeerID(publicKey: noiseKey)
+        let snapshots = [TransportPeerSnapshot(
+            peerID: meshID,
+            nickname: "erin",
+            isConnected: true,
+            noisePublicKey: noiseKey,
+            lastSeen: Date()
+        )]
+        transport.updatePeerSnapshots(snapshots)
+        service.didUpdatePeerSnapshots(snapshots)
+        let liveRows = service.peers.filter { $0.noisePublicKey == noiseKey }
+        #expect(liveRows.count == 1)
+        #expect(liveRows.first?.peerID == meshID)
+        #expect(liveRows.first?.connectionState == .bluetoothConnected)
+        #expect(liveRows.first?.hasDirectNostrRoute == true)
+
+        // Feed follows automatically include learned contact routes without a favorite.
+        let followsStore = NostrFollowsStore(keychain: MockKeychain(), favoritesProvider: { [] })
+        followsStore.configureContactRoutesStore(routeStore)
+        #expect(followsStore.isFollowing(nostrHex))
+        #expect(followsStore.localAlias(for: nostrHex) == "erin")
+
+        // Local Web of Trust resolves verified status via learned contact routes without a favorite.
+        identity.setVerified(fingerprint: fingerprint, verified: true)
+        let wot = LocalWebOfTrustService(identityManager: identity, nostrPeerRouteStore: routeStore)
+        #expect(wot.trust(forNostrPubkey: nostrHex) == .verified)
+    }
+
+    @Test @MainActor
     func setBlocked_unknownIdentityReturnsNil() async {
         let transport = MockTransport()
         let identity = TestIdentityManager()

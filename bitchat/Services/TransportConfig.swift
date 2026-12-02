@@ -216,9 +216,13 @@ enum TransportConfig {
     // Live (channel sheet open) distance threshold for meaningful updates
     static let locationDistanceFilterLiveMeters: Double = 10.0
 
-    // Notifications (geohash)
+    // Notifications
     static let uiGeoNotifyCooldownSeconds: TimeInterval = 60.0
     static let uiGeoNotifySnippetMaxLen: Int = 80
+    /// Inbound DM/group messages older than this threshold (e.g. Nostr reconnect
+    /// replay or store-and-forward courier arrivals) coalesce into one updatable
+    /// notification per conversation instead of stacking separate alerts.
+    static let notificationCatchUpThresholdSeconds: TimeInterval = 30.0
 
     // Nostr geohash
     static let nostrGeohashInitialLookbackSeconds: TimeInterval = 3600
@@ -227,6 +231,11 @@ enum TransportConfig {
     static let nostrGeohashSampleLookbackSeconds: TimeInterval = 300
     static let nostrGeohashSampleLimit: Int = 100
     static let nostrDMSubscribeLookbackSeconds: TimeInterval = 86400
+    // NIP-59 gift-wrap outer timestamps are randomized up to 48 hours in the past
+    // by standard NIP-17 clients (Damus, Amethyst, Primal); widen the relay-side
+    // `since` filter so standard envelopes are never dropped while keeping the
+    // inner rumor timestamp check tight.
+    static let nostrNIP59SubscribeLookbackSeconds: TimeInterval = 48 * 60 * 60 + 900
     // Tolerated clock skew for the client-side rumor-timestamp window on
     // inbound Nostr DMs (senders stamp the inner rumor with real time; only
     // the outer gift wrap is randomized per NIP-17).
@@ -277,6 +286,9 @@ enum TransportConfig {
     // Fallback deadline for treating a subscription's initial fetch as complete
     // when a relay never sends EOSE (generous to cover Tor circuit setup).
     static let nostrSubscriptionEOSEFallbackSeconds: TimeInterval = 10.0
+    // Grace window after at least one relay delivers EOSE so a single slow or
+    // silent straggler relay does not pin the loading indicator for the full 10s.
+    static let nostrSubscriptionEOSEGraceSeconds: TimeInterval = 2.0
     // A bridge drop is durable only after NIP-01 `OK`. Relays that omit OK must
     // not pin the router's in-flight state indefinitely.
     static let nostrConfirmedSendAckTimeoutSeconds: TimeInterval = 10.0
@@ -363,6 +375,9 @@ enum TransportConfig {
     // usually returns, so only pause long enough for CoreBluetooth to settle.
     static let bleTimeoutDiscoveryIgnoreSeconds: TimeInterval = 15.0
     static let bleDisconnectDiscoveryIgnoreSeconds: TimeInterval = 3.0
+    // Suppress rediscovery of a peripheral UUID we just retired as a redundant
+    // link to an already-connected peer, preventing immediate scan→reconnect thrash.
+    static let bleRedundantLinkCooldownSeconds: TimeInterval = 30.0
 
     // Content hashing / formatting
     static let contentKeyPrefixLength: Int = 256
