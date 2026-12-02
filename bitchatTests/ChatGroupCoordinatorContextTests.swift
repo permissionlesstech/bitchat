@@ -802,7 +802,7 @@ struct ChatGroupCoordinatorContextTests {
             Case(name: "a member on mesh, no Nostr key", others: [creator, member], withNostrKey: false, onMesh: [member.fingerprint], hasOutbox: true, expected: .sent),
             Case(name: "a member on mesh, Nostr keys", others: [creator, member], withNostrKey: true, onMesh: [member.fingerprint], hasOutbox: true, expected: .sent),
             Case(name: "nobody else in the group", others: [], withNostrKey: false, onMesh: [], hasOutbox: true, expected: .sent),
-            Case(name: "no outbox store", others: [creator, member], withNostrKey: true, onMesh: [], hasOutbox: false, expected: .sent),
+            Case(name: "no outbox store", others: [creator, member], withNostrKey: true, onMesh: [], hasOutbox: false, expected: .sent)
         ]
         for testCase in cases {
             let context = MockChatGroupContext(identity: me)
