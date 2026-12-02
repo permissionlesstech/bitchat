@@ -2049,7 +2049,7 @@ struct ChatMediaTransferCoordinatorContextTests {
             },
             timeout: TestConstants.longTimeout
         ))
-        #expect(uploadCount.get() == 2)
+        #expect(uploadCount.get() == 1 + BlossomMediaService.defaultEncryptedBlobServerURLStrings.count)
     }
 }
 

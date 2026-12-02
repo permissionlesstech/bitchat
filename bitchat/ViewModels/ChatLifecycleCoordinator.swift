@@ -127,10 +127,17 @@ extension ChatViewModel: ChatLifecycleContext {
 
 @MainActor
 final class ChatLifecycleCoordinator {
+    static let screenshotDebounceSeconds: TimeInterval = 1.5
     private unowned let context: any ChatLifecycleContext
+    private let now: () -> Date
+    private var lastScreenshotNotificationAtByPeer: [PeerID: Date] = [:]
 
-    init(context: any ChatLifecycleContext) {
+    init(
+        context: any ChatLifecycleContext,
+        now: @escaping () -> Date = Date.init
+    ) {
         self.context = context
+        self.now = now
     }
 
     func handleDidBecomeActive() {
@@ -161,11 +168,21 @@ final class ChatLifecycleCoordinator {
         // notices remain a DM-only courtesy between the two people involved.
         guard let peerID = context.selectedPrivateChatPeer else { return }
 
+        let currentTime = now()
+        if let lastSent = lastScreenshotNotificationAtByPeer[peerID],
+           currentTime.timeIntervalSince(lastSent) < Self.screenshotDebounceSeconds {
+            return
+        }
+
         let screenshotMessage = "* \(context.nickname) took a screenshot *"
         // Only echo "you took a screenshot" when the peer was actually
         // notified — the unconditional echo used to imply a notice that
         // frequently was never sent (no established session).
         if sendPrivateScreenshotNotificationIfPossible(screenshotMessage, to: peerID) {
+            lastScreenshotNotificationAtByPeer = lastScreenshotNotificationAtByPeer.filter {
+                currentTime.timeIntervalSince($0.value) < Self.screenshotDebounceSeconds
+            }
+            lastScreenshotNotificationAtByPeer[peerID] = currentTime
             appendPrivateScreenshotNotice(for: peerID)
         }
     }
