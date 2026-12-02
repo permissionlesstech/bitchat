@@ -16,12 +16,13 @@ import SwiftUI
 struct IdentitySyncSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
-    @ObservedObject private var linkingService = DeviceLinkingService.shared
+    @ObservedObject private var linkingService: DeviceLinkingService
 
     let currentNickname: String
     let groupStore: GroupStore
     let onNicknameRestored: (String) -> Void
     let onIdentityReloaded: (NostrIdentity?) -> Void
+    let onLinkedDevicesChanged: (() -> Void)?
 
     @State private var backupPassphrase = ""
     @State private var generatedBackup: String?
@@ -35,6 +36,43 @@ struct IdentitySyncSheetView: View {
     @State private var isWorking = false
     @State private var cryptoTask: Task<Void, Never>?
     @State private var pendingConfirmation: PendingDestructiveAction?
+
+    init(
+        currentNickname: String,
+        groupStore: GroupStore,
+        linkingService: DeviceLinkingService = .shared,
+        onNicknameRestored: @escaping (String) -> Void,
+        onIdentityReloaded: @escaping (NostrIdentity?) -> Void,
+        onLinkedDevicesChanged: (() -> Void)? = nil
+    ) {
+        self.currentNickname = currentNickname
+        self.groupStore = groupStore
+        self._linkingService = ObservedObject(wrappedValue: linkingService)
+        self.onNicknameRestored = onNicknameRestored
+        self.onIdentityReloaded = onIdentityReloaded
+        self.onLinkedDevicesChanged = onLinkedDevicesChanged
+    }
+
+    @MainActor
+    @discardableResult
+    static func confirmPendingOffer(
+        id offerID: String?,
+        linkingService: DeviceLinkingService = .shared,
+        conversationModel: PrivateConversationModel? = nil,
+        onLinkedDevicesChanged: (() -> Void)? = nil
+    ) -> Bool {
+        let confirmed: Bool
+        if let offerID {
+            confirmed = linkingService.confirmLinkOffer(id: offerID)
+        } else {
+            confirmed = linkingService.confirmOldestPendingOffer()
+        }
+        if confirmed {
+            _ = conversationModel?.refreshMultiDeviceSelfCopySync()
+            onLinkedDevicesChanged?()
+        }
+        return confirmed
+    }
 
     private enum PendingDestructiveAction: Equatable {
         case adoptLinkedIdentity
@@ -98,6 +136,7 @@ struct IdentitySyncSheetView: View {
                     restoreEncryptedBackup()
                 case .unlinkDevice(let device):
                     linkingService.removeLinkedDevice(id: device.id)
+                    onLinkedDevicesChanged?()
                 }
             } label: {
                 confirmationActionLabel(for: action)
@@ -172,25 +211,45 @@ struct IdentitySyncSheetView: View {
                 .buttonStyle(.plain)
                 .disabled(isWorking)
 
-                if let offer = activeOffer {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(verbatim: offer.pin)
-                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                            .foregroundColor(palette.accent)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
+                if activeOffer != nil || linkingService.hasPendingLinkOffer {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let offer = activeOffer {
+                            Text(verbatim: offer.pin)
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundColor(palette.accent)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button {
+                                ClipboardHelper.copy(offer.codeURL.absoluteString)
+                                statusBanner = String(localized: "identity.link.copied", defaultValue: "Link code copied — expires in 5 minutes", comment: "Confirmation after copying a device link code")
+                            } label: {
+                                Label(
+                                    String(localized: "identity.link.copy_code", defaultValue: "Copy Link Code", comment: "Button to copy the generated device link code"),
+                                    systemImage: "doc.on.doc"
+                                )
+                                .bitchatFont(size: 12, weight: .semibold)
+                                .foregroundColor(palette.accentBlue)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Text(verbatim: "After the other device finishes linking, confirm below to turn on multi-device message sync immediately.")
+                            .bitchatFont(size: 11)
+                            .foregroundColor(palette.secondary)
+
                         Button {
-                            ClipboardHelper.copy(offer.codeURL.absoluteString)
-                            statusBanner = String(localized: "identity.link.copied", defaultValue: "Link code copied — expires in 5 minutes", comment: "Confirmation after copying a device link code")
+                            confirmActiveLinkOffer()
                         } label: {
-                            Label(
-                                String(localized: "identity.link.copy_code", defaultValue: "Copy Link Code", comment: "Button to copy the generated device link code"),
-                                systemImage: "doc.on.doc"
-                            )
-                            .bitchatFont(size: 12, weight: .semibold)
-                            .foregroundColor(palette.accentBlue)
+                            Text(verbatim: "Confirm Linked Device")
+                                .bitchatFont(size: 12, weight: .semibold)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(palette.accent)
+                                .foregroundColor(palette.accentForeground)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
                         }
                         .buttonStyle(.plain)
+                        .disabled(isWorking)
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -205,12 +264,20 @@ struct IdentitySyncSheetView: View {
                     text: $incomingLinkCode
                 )
                 .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled(true)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
 
                 TextField(
                     String(localized: "identity.link.pin_placeholder", defaultValue: "Pairing code from primary device", comment: "Placeholder for entering the device linking pairing code"),
                     text: $incomingLinkPin
                 )
                 .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled(true)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
 
                 Button {
                     pendingConfirmation = .adoptLinkedIdentity
@@ -219,8 +286,8 @@ struct IdentitySyncSheetView: View {
                         .bitchatFont(size: 12, weight: .semibold)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .background(palette.accentBlue)
-                        .foregroundColor(.white)
+                        .background(palette.accent)
+                        .foregroundColor(palette.accentForeground)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
@@ -277,6 +344,10 @@ struct IdentitySyncSheetView: View {
                     text: $backupPassphrase
                 )
                 .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled(true)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
 
                 Button {
                     exportEncryptedBackup()
@@ -319,12 +390,20 @@ struct IdentitySyncSheetView: View {
                     text: $restoreBackupInput
                 )
                 .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled(true)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
 
                 SecureField(
                     String(localized: "identity.backup.passphrase_placeholder", defaultValue: "Passphrase (8+ characters)", comment: "Placeholder for backup encryption passphrase"),
                     text: $restorePassphrase
                 )
                 .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled(true)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
 
                 Button {
                     pendingConfirmation = .restoreBackup
@@ -333,15 +412,15 @@ struct IdentitySyncSheetView: View {
                         if isWorking {
                             ProgressView()
                                 .controlSize(.small)
-                                .tint(.white)
+                                .tint(palette.accentForeground)
                         }
                         Text(String(localized: "identity.backup.restore_button", defaultValue: "Restore Identity", comment: "Button to decrypt and restore an identity backup"))
                             .bitchatFont(size: 12, weight: .semibold)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
-                    .background(palette.accentBlue)
-                    .foregroundColor(.white)
+                    .background(palette.accent)
+                    .foregroundColor(palette.accentForeground)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
@@ -377,6 +456,22 @@ struct IdentitySyncSheetView: View {
             statusBanner = String(localized: "identity.link.copied", defaultValue: "Link code copied — expires in 5 minutes", comment: "Confirmation after copying a device link code")
         } catch {
             errorBanner = error.localizedDescription
+        }
+    }
+
+    private func confirmActiveLinkOffer() {
+        errorBanner = nil
+        statusBanner = nil
+        let confirmed = Self.confirmPendingOffer(
+            id: activeOffer?.id,
+            linkingService: linkingService,
+            onLinkedDevicesChanged: onLinkedDevicesChanged
+        )
+        activeOffer = nil
+        if confirmed {
+            statusBanner = "Linked device confirmed — multi-device message sync enabled."
+        } else {
+            errorBanner = DeviceLinkError.expired.localizedDescription
         }
     }
 

@@ -37,8 +37,15 @@ struct PendingLinkOffer: Equatable, Identifiable, Sendable {
 }
 
 struct DeviceLinkOffer: Equatable, Sendable {
+    let id: String
     let pin: String
     let codeURL: URL
+
+    init(id: String = UUID().uuidString, pin: String, codeURL: URL) {
+        self.id = id
+        self.pin = pin
+        self.codeURL = codeURL
+    }
 }
 
 enum DeviceLinkError: Error, Equatable, LocalizedError {
@@ -67,6 +74,7 @@ enum DeviceLinkError: Error, Equatable, LocalizedError {
 @MainActor
 final class DeviceLinkingService: ObservableObject {
     static let shared = DeviceLinkingService()
+    nonisolated static let didChangeNotification = Notification.Name("bitchat.deviceLinkingDidChange")
 
     static let linkScheme = "bitchat"
     static let linkHost = "link"
@@ -93,13 +101,16 @@ final class DeviceLinkingService: ObservableObject {
 
     private let keychain: KeychainManagerProtocol
     private let now: () -> Date
+    private let notificationCenter: NotificationCenter
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        notificationCenter: NotificationCenter = .default
     ) {
         self.keychain = keychain
         self.now = now
+        self.notificationCenter = notificationCenter
         loadLinkedDevices()
     }
 
@@ -196,6 +207,7 @@ final class DeviceLinkingService: ObservableObject {
         ))
 
         return DeviceLinkOffer(
+            id: sessionID,
             pin: pin,
             codeURL: url
         )
@@ -296,6 +308,7 @@ final class DeviceLinkingService: ObservableObject {
         if !linkedDevices.contains(where: { $0.id == record.id }) {
             linkedDevices.append(record)
             persistLinkedDevices()
+            notificationCenter.post(name: Self.didChangeNotification, object: self)
         }
     }
 
@@ -331,16 +344,62 @@ final class DeviceLinkingService: ObservableObject {
         return true
     }
 
+    /// Promotes the oldest unexpired pending link offer to a confirmed record.
+    @discardableResult
+    func confirmOldestPendingOffer() -> Bool {
+        let currentDate = now()
+        pruneExpiredPendingOffers(at: currentDate)
+        guard let oldest = pendingOffers.min(by: { $0.createdAt < $1.createdAt }) else {
+            return false
+        }
+        return confirmLinkOffer(id: oldest.id)
+    }
+
+    /// Automatically confirms the oldest pending link offer (if unexpired) or
+    /// records an implicit linked sibling when a cryptographically verified
+    /// NIP-17 self-copy arrives from another device holding our identity key.
+    @discardableResult
+    func recordImplicitLinkedDeviceIfNeeded() -> Bool {
+        let currentDate = now()
+        pruneExpiredPendingOffers(at: currentDate)
+        if let oldest = pendingOffers.min(by: { $0.createdAt < $1.createdAt }) {
+            return confirmLinkOffer(id: oldest.id)
+        }
+        guard linkedDevices.isEmpty else {
+            return false
+        }
+        let siblingPlatform = Self.currentPlatformName == "macOS" ? "iOS" : "macOS"
+        let siblingName = siblingPlatform == "macOS" ? "Linked Mac / Device" : "Linked iPhone / Device"
+        addLinkedDevice(LinkedDeviceRecord(
+            id: "implicit-sibling-v1",
+            name: siblingName,
+            platform: siblingPlatform,
+            linkedAt: currentDate
+        ))
+        return true
+    }
+
     func removeLinkedDevice(id: String) {
+        let hadPending = pendingOffers.contains { $0.id == id }
+        let hadLinked = linkedDevices.contains { $0.id == id }
         pendingOffers.removeAll { $0.id == id }
         linkedDevices.removeAll { $0.id == id }
-        persistLinkedDevices()
+        if hadLinked {
+            persistLinkedDevices()
+        }
+        if hadLinked || hadPending {
+            notificationCenter.post(name: Self.didChangeNotification, object: self)
+        }
     }
 
     func resetForPanic() {
+        let hadState = !pendingOffers.isEmpty || !linkedDevices.isEmpty
         pendingOffers.removeAll(keepingCapacity: false)
         linkedDevices.removeAll(keepingCapacity: false)
         _ = keychain.deleteIdentityKey(forKey: Self.linkedDevicesKey)
+        if hadState {
+            notificationCenter.post(name: Self.didChangeNotification, object: self)
+        }
     }
 
     private func pruneExpiredPendingOffers(at currentDate: Date) {

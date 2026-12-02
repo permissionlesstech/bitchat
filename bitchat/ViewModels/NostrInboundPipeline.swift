@@ -98,9 +98,11 @@ protocol NostrInboundPipelineContext: AnyObject, Sendable {
         isSelfCopy: Bool,
         giftWrapID: String?
     )
+    func noteAuthenticatedSiblingSelfCopyReceived()
 }
 
 extension NostrInboundPipelineContext {
+    func noteAuthenticatedSiblingSelfCopyReceived() {}
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) {}
     func handlePrivateMessage(
         _ payload: NoisePayload,
@@ -283,6 +285,13 @@ extension ChatViewModel {
             giftWrapID: giftWrapID
         )
     }
+
+    func noteAuthenticatedSiblingSelfCopyReceived() {
+        _ = DeviceLinkingService.shared.recordImplicitLinkedDeviceIfNeeded()
+        messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
+            DeviceLinkingService.shared.hasLinkedDevices
+        }
+    }
 }
 
 /// The inbound Nostr hot path: verified relay events in, chat messages /
@@ -300,6 +309,7 @@ final class NostrInboundPipeline: @unchecked Sendable {
     private weak var context: (any NostrInboundPipelineContext)?
     private let presence: GeoPresenceTracker
     private let peerInteropStore: NostrPeerInteropStore
+    private let linkingService: DeviceLinkingService?
     private var geoEventLogCount = 0
 
     /// Monotonic panic-wipe generation for this pipeline. A panic wipe clears
@@ -323,11 +333,13 @@ final class NostrInboundPipeline: @unchecked Sendable {
     init(
         context: any NostrInboundPipelineContext,
         presence: GeoPresenceTracker,
-        peerInteropStore: NostrPeerInteropStore = .shared
+        peerInteropStore: NostrPeerInteropStore = .shared,
+        linkingService: DeviceLinkingService? = nil
     ) {
         self.context = context
         self.presence = presence
         self.peerInteropStore = peerInteropStore
+        self.linkingService = linkingService
     }
 
     /// `isHistoryReplay` marks events relays return from storage before EOSE.
@@ -592,7 +604,9 @@ final class NostrInboundPipeline: @unchecked Sendable {
                 _ = await finishRecordingIfValid()
                 return
             }
-            if !content.hasPrefix("bitchat1:") {
+            let isSelfCopyCandidate = senderPubkey.lowercased() == recipientIdentity.publicKeyHex.lowercased()
+                && decrypted.firstPeerRecipientPubkey(excluding: recipientIdentity.publicKeyHex) != nil
+            if !content.hasPrefix("bitchat1:") || isSelfCopyCandidate {
                 // Standard NIP-17 / NIP-44 v2 plaintext DM (from Damus, Amethyst, Primal,
                 // or a linked device's NIP-17 self-copy).
                 let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -641,6 +655,10 @@ final class NostrInboundPipeline: @unchecked Sendable {
                     guard self.wipeGeneration == wipeGeneration,
                           !context.hasProcessedNostrEvent(giftWrap.id) else { return }
                     context.recordProcessedNostrEvent(giftWrap.id)
+                    if isSelfCopy {
+                        _ = self.linkingService?.recordImplicitLinkedDeviceIfNeeded()
+                        context.noteAuthenticatedSiblingSelfCopyReceived()
+                    }
                     let convKey: PeerID
                     if let actualNoiseKey = self.findNoiseKey(for: peerPubkey) {
                         convKey = PeerID(hexData: actualNoiseKey)

@@ -9,6 +9,7 @@
 import BitFoundation
 import CryptoKit
 import Foundation
+import os
 import Testing
 @testable import bitchat
 
@@ -285,15 +286,27 @@ struct IdentityRecoveryAndLinkingTests {
 
 private final class SelectiveFailingKeychain: KeychainManagerProtocol {
     let wrapped: KeychainManagerProtocol
-    var failNextSaveKey: String?
+    private let failNextSaveKeyLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+    var failNextSaveKey: String? {
+        get { failNextSaveKeyLock.withLock { $0 } }
+        set { failNextSaveKeyLock.withLock { $0 = newValue } }
+    }
 
     init(wrapped: KeychainManagerProtocol) {
         self.wrapped = wrapped
     }
 
+    private func consumeFailMatch(forKey key: String) -> Bool {
+        failNextSaveKeyLock.withLock { current in
+            guard current == key else { return false }
+            current = nil
+            return true
+        }
+    }
+
     func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool {
-        if failNextSaveKey == key {
-            failNextSaveKey = nil
+        if consumeFailMatch(forKey: key) {
             return false
         }
         return wrapped.saveIdentityKey(keyData, forKey: key)
@@ -302,8 +315,7 @@ private final class SelectiveFailingKeychain: KeychainManagerProtocol {
     func getIdentityKey(forKey key: String) -> Data? { wrapped.getIdentityKey(forKey: key) }
     func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult { wrapped.getIdentityKeyWithResult(forKey: key) }
     func saveIdentityKeyWithResult(_ keyData: Data, forKey key: String) -> KeychainSaveResult {
-        if failNextSaveKey == key {
-            failNextSaveKey = nil
+        if consumeFailMatch(forKey: key) {
             return .accessDenied
         }
         return wrapped.saveIdentityKeyWithResult(keyData, forKey: key)

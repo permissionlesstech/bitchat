@@ -734,3 +734,155 @@ struct GroupMessageEnvelope: Equatable {
         )
     }
 }
+
+// MARK: - Authenticated key-sync request (carried over Noise / Nostr groupKeyUpdate)
+
+/// Member-signed request asking a reachable group admin to replay the latest
+/// `GroupStatePayload` after observing an undecryptable or newer-epoch message.
+/// Prefixed with a magic header so `GroupStatePayload.decode` rejects it cleanly
+/// on older clients without ambiguity.
+struct GroupKeySyncRequestPayload: Equatable, Sendable {
+    static let magic = Data("BCKS1\0".utf8)
+    static let signingDomain = Data("bitchat-group-keysync-v1".utf8)
+
+    let groupID: Data
+    let currentEpoch: UInt32
+    let observedEpoch: UInt32
+    let requesterFingerprint: String
+    let timestampMs: UInt64
+    let signature: Data
+
+    private enum FieldType: UInt8 {
+        case groupID = 0x01
+        case currentEpoch = 0x02
+        case observedEpoch = 0x03
+        case requesterFingerprint = 0x04
+        case timestampMs = 0x05
+        case signature = 0x06
+    }
+
+    static func signingContent(
+        groupID: Data,
+        currentEpoch: UInt32,
+        observedEpoch: UInt32,
+        requesterFingerprintData: Data,
+        timestampMs: UInt64
+    ) -> Data {
+        var out = signingDomain
+        out.append(groupID)
+        out.append(GroupTLV.epochData(currentEpoch))
+        out.append(GroupTLV.epochData(observedEpoch))
+        out.append(requesterFingerprintData)
+        out.append(GroupTLV.timestampData(timestampMs))
+        return out
+    }
+
+    static func makeSigned(
+        groupID: Data,
+        currentEpoch: UInt32,
+        observedEpoch: UInt32,
+        requesterFingerprint: String,
+        timestampMs: UInt64,
+        sign: (Data) -> Data?
+    ) -> GroupKeySyncRequestPayload? {
+        guard groupID.count == BitchatGroup.groupIDLength,
+              let fpData = Data(hexString: requesterFingerprint),
+              fpData.count == 32 else {
+            return nil
+        }
+        let content = signingContent(
+            groupID: groupID,
+            currentEpoch: currentEpoch,
+            observedEpoch: observedEpoch,
+            requesterFingerprintData: fpData,
+            timestampMs: timestampMs
+        )
+        guard let sig = sign(content), sig.count == 64 else { return nil }
+        return GroupKeySyncRequestPayload(
+            groupID: groupID,
+            currentEpoch: currentEpoch,
+            observedEpoch: observedEpoch,
+            requesterFingerprint: requesterFingerprint.lowercased(),
+            timestampMs: timestampMs,
+            signature: sig
+        )
+    }
+
+    func encode() -> Data? {
+        guard groupID.count == BitchatGroup.groupIDLength,
+              let fpData = Data(hexString: requesterFingerprint),
+              fpData.count == 32,
+              signature.count == 64 else {
+            return nil
+        }
+        var out = Self.magic
+        do {
+            try GroupTLV.put(FieldType.groupID.rawValue, groupID, into: &out)
+            try GroupTLV.put(FieldType.currentEpoch.rawValue, GroupTLV.epochData(currentEpoch), into: &out)
+            try GroupTLV.put(FieldType.observedEpoch.rawValue, GroupTLV.epochData(observedEpoch), into: &out)
+            try GroupTLV.put(FieldType.requesterFingerprint.rawValue, fpData, into: &out)
+            try GroupTLV.put(FieldType.timestampMs.rawValue, GroupTLV.timestampData(timestampMs), into: &out)
+            try GroupTLV.put(FieldType.signature.rawValue, signature, into: &out)
+        } catch {
+            return nil
+        }
+        return out
+    }
+
+    static func decode(_ data: Data) -> GroupKeySyncRequestPayload? {
+        guard data.starts(with: magic) else { return nil }
+        let body = Data(data.dropFirst(magic.count))
+        guard let fields = GroupTLV.parse(body) else { return nil }
+        var groupID: Data?
+        var currentEpoch: UInt32?
+        var observedEpoch: UInt32?
+        var requesterFingerprint: String?
+        var timestampMs: UInt64?
+        var signature: Data?
+        for (type, value) in fields {
+            switch FieldType(rawValue: type) {
+            case .groupID where value.count == BitchatGroup.groupIDLength:
+                groupID = value
+            case .currentEpoch:
+                currentEpoch = GroupTLV.epoch(from: value)
+            case .observedEpoch:
+                observedEpoch = GroupTLV.epoch(from: value)
+            case .requesterFingerprint where value.count == 32:
+                requesterFingerprint = value.hexEncodedString().lowercased()
+            case .timestampMs:
+                timestampMs = GroupTLV.timestamp(from: value)
+            case .signature where value.count == 64:
+                signature = value
+            default:
+                break
+            }
+        }
+        guard let groupID, let currentEpoch, let observedEpoch,
+              let requesterFingerprint, let timestampMs, let signature else {
+            return nil
+        }
+        return GroupKeySyncRequestPayload(
+            groupID: groupID,
+            currentEpoch: currentEpoch,
+            observedEpoch: observedEpoch,
+            requesterFingerprint: requesterFingerprint,
+            timestampMs: timestampMs,
+            signature: signature
+        )
+    }
+
+    func verifySignature(publicKey: Data) -> Bool {
+        guard let fpData = Data(hexString: requesterFingerprint),
+              fpData.count == 32 else {
+            return false
+        }
+        let content = Self.signingContent(
+            groupID: groupID,
+            currentEpoch: currentEpoch,
+            observedEpoch: observedEpoch,
+            requesterFingerprintData: fpData,
+            timestampMs: timestampMs
+        )
+        return GroupCrypto.verify(signature: signature, for: content, publicKey: publicKey)
+    }
+}

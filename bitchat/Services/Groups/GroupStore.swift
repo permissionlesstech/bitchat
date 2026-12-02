@@ -25,6 +25,16 @@ final class GroupStore: ObservableObject {
         let nostrPubkeyHex: String
     }
 
+    struct PendingKeyDelivery: Codable, Equatable, Sendable {
+        enum Kind: String, Codable, Equatable, Sendable {
+            case invite
+            case keyUpdate
+        }
+
+        let kind: Kind
+        let epoch: UInt32
+    }
+
     private struct PersistedEnvelope: Codable, Sendable {
         static let currentVersion = 1
 
@@ -32,6 +42,47 @@ final class GroupStore: ObservableObject {
         let groups: [BitchatGroup]
         let verifiedMemberBindingsByGroupHex: [String: [String: VerifiedMemberNostrBinding]]
         let locallyParticipatedGroupHexes: [String]
+        let pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]]
+
+        private enum CodingKeys: String, CodingKey {
+            case version
+            case groups
+            case verifiedMemberBindingsByGroupHex
+            case locallyParticipatedGroupHexes
+            case pendingKeyDeliveriesByGroupHex
+        }
+
+        init(
+            version: Int,
+            groups: [BitchatGroup],
+            verifiedMemberBindingsByGroupHex: [String: [String: VerifiedMemberNostrBinding]],
+            locallyParticipatedGroupHexes: [String],
+            pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]] = [:]
+        ) {
+            self.version = version
+            self.groups = groups
+            self.verifiedMemberBindingsByGroupHex = verifiedMemberBindingsByGroupHex
+            self.locallyParticipatedGroupHexes = locallyParticipatedGroupHexes
+            self.pendingKeyDeliveriesByGroupHex = pendingKeyDeliveriesByGroupHex
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.version = try container.decode(Int.self, forKey: .version)
+            self.groups = try container.decode([BitchatGroup].self, forKey: .groups)
+            self.verifiedMemberBindingsByGroupHex = try container.decodeIfPresent(
+                [String: [String: VerifiedMemberNostrBinding]].self,
+                forKey: .verifiedMemberBindingsByGroupHex
+            ) ?? [:]
+            self.locallyParticipatedGroupHexes = try container.decodeIfPresent(
+                [String].self,
+                forKey: .locallyParticipatedGroupHexes
+            ) ?? []
+            self.pendingKeyDeliveriesByGroupHex = try container.decodeIfPresent(
+                [String: [String: PendingKeyDelivery]].self,
+                forKey: .pendingKeyDeliveriesByGroupHex
+            ) ?? [:]
+        }
     }
 
     private nonisolated static let sealedMagic = Data("BCGS1\0".utf8)
@@ -50,6 +101,7 @@ final class GroupStore: ObservableObject {
     private var keyCache: [Data: Data] = [:]
     private var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:]
     private var locallyParticipatedGroupIDs: Set<Data> = []
+    private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
     private var lifecycleGeneration: UInt64 = 0
     /// True when initial disk or keychain load failed with a transient error
     /// (such as locked background boot). Prevents `persist()` from overwriting
@@ -178,6 +230,87 @@ final class GroupStore: ObservableObject {
         persist()
     }
 
+    // MARK: - Durable Pending Key Deliveries
+
+    func pendingKeyDeliveries(forGroupID groupID: Data) -> [String: PendingKeyDelivery] {
+        pendingKeyDeliveriesByGroupID[groupID] ?? [:]
+    }
+
+    func pendingKeyDelivery(groupID: Data, memberFingerprint: String) -> PendingKeyDelivery? {
+        pendingKeyDeliveriesByGroupID[groupID]?[memberFingerprint]
+    }
+
+    func pendingKeyDeliveries(forMemberFingerprint fingerprint: String) -> [(groupID: Data, delivery: PendingKeyDelivery)] {
+        guard !fingerprint.isEmpty else { return [] }
+        var matches: [(groupID: Data, delivery: PendingKeyDelivery)] = []
+        for group in groups {
+            if let delivery = pendingKeyDeliveriesByGroupID[group.groupID]?[fingerprint] {
+                matches.append((group.groupID, delivery))
+            }
+        }
+        return matches
+    }
+
+    func hasPendingKeyDeliveries(forMemberFingerprint fingerprint: String) -> Bool {
+        guard !fingerprint.isEmpty else { return false }
+        return pendingKeyDeliveriesByGroupID.values.contains { $0[fingerprint] != nil }
+    }
+
+    /// Returns any member fingerprints with pending key deliveries whose 16-hex
+    /// BLE short peer ID matches `peerID`. Used on BLE connect before lazy Noise
+    /// authentication completes so the sender can trigger a handshake immediately.
+    func pendingKeyDeliveryFingerprints(matchingShortPeerID peerID: PeerID) -> [String] {
+        let prefix = peerID.bare.lowercased()
+        guard prefix.count == 16 else { return [] }
+        var seen = Set<String>()
+        var result: [String] = []
+        for map in pendingKeyDeliveriesByGroupID.values {
+            for fp in map.keys where fp.lowercased().hasPrefix(prefix) && seen.insert(fp).inserted {
+                result.append(fp)
+            }
+        }
+        return result
+    }
+
+    func recordPendingKeyDelivery(
+        groupID: Data,
+        memberFingerprint: String,
+        kind: PendingKeyDelivery.Kind,
+        epoch: UInt32
+    ) {
+        guard let group = group(withID: groupID),
+              group.isMember(fingerprint: memberFingerprint) else {
+            return
+        }
+        let existing = pendingKeyDeliveriesByGroupID[groupID]?[memberFingerprint]
+        // Keep `.invite` sticky if the member never received their initial invite
+        // before a subsequent rotation bumped the epoch.
+        let effectiveKind: PendingKeyDelivery.Kind = (existing?.kind == .invite) ? .invite : kind
+        let effectiveEpoch = max(existing?.epoch ?? 0, epoch)
+        let next = PendingKeyDelivery(kind: effectiveKind, epoch: effectiveEpoch)
+        guard existing != next else { return }
+        pendingKeyDeliveriesByGroupID[groupID, default: [:]][memberFingerprint] = next
+        persist()
+    }
+
+    func clearPendingKeyDelivery(groupID: Data, memberFingerprint: String) {
+        guard var groupPending = pendingKeyDeliveriesByGroupID[groupID],
+              groupPending.removeValue(forKey: memberFingerprint) != nil else {
+            return
+        }
+        if groupPending.isEmpty {
+            pendingKeyDeliveriesByGroupID.removeValue(forKey: groupID)
+        } else {
+            pendingKeyDeliveriesByGroupID[groupID] = groupPending
+        }
+        persist()
+    }
+
+    func clearAllPendingKeyDeliveries(forGroupID groupID: Data) {
+        guard pendingKeyDeliveriesByGroupID.removeValue(forKey: groupID) != nil else { return }
+        persist()
+    }
+
     // MARK: - Mutations
 
     /// Creates a new group with a random 16-byte ID and 32-byte key at
@@ -240,6 +373,7 @@ final class GroupStore: ObservableObject {
         keyCache[group.groupID] = key
         var sanitized = group
         reconcileVerifiedBindings(for: &sanitized)
+        reconcilePendingKeyDeliveries(for: sanitized)
         if let existingIndex {
             groups[existingIndex] = sanitized
         } else {
@@ -259,6 +393,7 @@ final class GroupStore: ObservableObject {
         updated.members = members
         guard Self.isWellFormed(updated), groups[index].hasSameCreator(as: updated) else { return nil }
         reconcileVerifiedBindings(for: &updated)
+        reconcilePendingKeyDeliveries(for: updated)
         groups[index] = updated
         persist()
         return updated
@@ -397,6 +532,7 @@ final class GroupStore: ObservableObject {
         keyCache.removeValue(forKey: groupID)
         verifiedMemberBindingsByGroupID.removeValue(forKey: groupID)
         locallyParticipatedGroupIDs.remove(groupID)
+        pendingKeyDeliveriesByGroupID.removeValue(forKey: groupID)
         _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: groupID))
         persist()
     }
@@ -419,6 +555,7 @@ final class GroupStore: ObservableObject {
         keyCache.removeAll()
         verifiedMemberBindingsByGroupID.removeAll()
         locallyParticipatedGroupIDs.removeAll()
+        pendingKeyDeliveriesByGroupID.removeAll()
         AppSupportFileStore.drainPendingWrites()
         if let fileURL = fileStore.fileURL {
             Self.secureDeleteFile(at: fileURL)
@@ -572,6 +709,17 @@ final class GroupStore: ObservableObject {
         }
     }
 
+    private func reconcilePendingKeyDeliveries(for group: BitchatGroup) {
+        guard let pending = pendingKeyDeliveriesByGroupID[group.groupID] else { return }
+        let memberFPs = Set(group.members.map(\.fingerprint))
+        let kept = pending.filter { memberFPs.contains($0.key) }
+        if kept.isEmpty {
+            pendingKeyDeliveriesByGroupID.removeValue(forKey: group.groupID)
+        } else {
+            pendingKeyDeliveriesByGroupID[group.groupID] = kept
+        }
+    }
+
     private func makePersistedEnvelope() -> PersistedEnvelope {
         let validGroupIDs = Set(groups.map(\.groupID))
         var encodedBindings: [String: [String: VerifiedMemberNostrBinding]] = [:]
@@ -582,11 +730,16 @@ final class GroupStore: ObservableObject {
             .filter { validGroupIDs.contains($0) }
             .map { $0.hexEncodedString() }
             .sorted()
+        var encodedPendingDeliveries: [String: [String: PendingKeyDelivery]] = [:]
+        for (groupID, map) in pendingKeyDeliveriesByGroupID where validGroupIDs.contains(groupID) && !map.isEmpty {
+            encodedPendingDeliveries[groupID.hexEncodedString()] = map
+        }
         return PersistedEnvelope(
             version: PersistedEnvelope.currentVersion,
             groups: groups,
             verifiedMemberBindingsByGroupHex: encodedBindings,
-            locallyParticipatedGroupHexes: participatedHexes
+            locallyParticipatedGroupHexes: participatedHexes,
+            pendingKeyDeliveriesByGroupHex: encodedPendingDeliveries
         )
     }
 
@@ -726,6 +879,7 @@ final class GroupStore: ObservableObject {
                     pairs: [(BitchatGroup, Data)],
                     verifiedBindings: [Data: [String: VerifiedMemberNostrBinding]],
                     participatedIDs: Set<Data>,
+                    pendingDeliveries: [Data: [String: PendingKeyDelivery]],
                     encryptionKey: SymmetricKey?,
                     migratedFromPlaintext: Bool
                 )
@@ -802,10 +956,17 @@ final class GroupStore: ObservableObject {
                             decodedParticipated.insert(gid)
                         }
                     }
+                    var decodedPending: [Data: [String: PendingKeyDelivery]] = [:]
+                    for (groupHex, map) in envelope.pendingKeyDeliveriesByGroupHex {
+                        if let gid = Data(hexString: groupHex), gid.count == BitchatGroup.groupIDLength {
+                            decodedPending[gid] = map
+                        }
+                    }
                     return .loaded(
                         pairs: pairs,
                         verifiedBindings: decodedBindings,
                         participatedIDs: decodedParticipated,
+                        pendingDeliveries: decodedPending,
                         encryptionKey: loadedSymKey,
                         migratedFromPlaintext: migrated
                     )
@@ -820,7 +981,7 @@ final class GroupStore: ObservableObject {
                 var shouldFlush = self.needsPersistAfterLoad
                 self.needsPersistAfterLoad = false
                 switch preloaded {
-                case .loaded(let pairs, let bindings, let participatedIDs, let encryptionKey, let migratedFromPlaintext):
+                case .loaded(let pairs, let bindings, let participatedIDs, let pendingDeliveries, let encryptionKey, let migratedFromPlaintext):
                     if let encryptionKey {
                         self.cachedEncryptionKey = encryptionKey
                     }
@@ -835,6 +996,10 @@ final class GroupStore: ObservableObject {
                         }
                         if participatedIDs.contains(group.groupID) {
                             self.locallyParticipatedGroupIDs.insert(group.groupID)
+                        }
+                        if let groupPending = pendingDeliveries[group.groupID] {
+                            self.pendingKeyDeliveriesByGroupID[group.groupID] = groupPending
+                            self.reconcilePendingKeyDeliveries(for: group)
                         }
                         self.keyCache[group.groupID] = keyData
                         loaded.append(group)
@@ -893,6 +1058,12 @@ final class GroupStore: ObservableObject {
                 decodedParticipated.insert(gid)
             }
         }
+        var decodedPending: [Data: [String: PendingKeyDelivery]] = [:]
+        for (groupHex, map) in envelope.pendingKeyDeliveriesByGroupHex {
+            if let gid = Data(hexString: groupHex), gid.count == BitchatGroup.groupIDLength {
+                decodedPending[gid] = map
+            }
+        }
 
         var seenGroupIDs = Set(groups.map(\.groupID))
         var loaded: [BitchatGroup] = []
@@ -908,6 +1079,10 @@ final class GroupStore: ObservableObject {
                 }
                 if decodedParticipated.contains(group.groupID) {
                     locallyParticipatedGroupIDs.insert(group.groupID)
+                }
+                if let groupPending = decodedPending[group.groupID] {
+                    pendingKeyDeliveriesByGroupID[group.groupID] = groupPending
+                    reconcilePendingKeyDeliveries(for: group)
                 }
                 keyCache[group.groupID] = keyData
                 loaded.append(group)
