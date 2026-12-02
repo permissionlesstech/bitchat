@@ -28,6 +28,7 @@ final class ComposerDraftModel {
     }
 
     deinit {
+        autocompleteDebounceTask?.cancel()
         ComposerDraftStore.clear(scope: id)
     }
 

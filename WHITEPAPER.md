@@ -1,8 +1,8 @@
 # bitchat Protocol Whitepaper
 
-**Version 2.0**
+**Version 2.1.1**
 
-**Date: July 6, 2026**
+**Date: December 2026**
 
 ---
 
@@ -25,7 +25,7 @@ bitchat is a decentralized, peer-to-peer messaging application for secure, priva
 Two transports implement a common `Transport` interface and are coordinated by a `MessageRouter`:
 
 * **BLE mesh** — every device is simultaneously a GATT central and peripheral, relaying packets in a controlled flood. No infrastructure, pairing, or accounts.
-* **Nostr** — private messages to mutual favorites travel in BitChat's app-specific encrypted envelopes over public relays (over Tor where enabled), bridging separate meshes through the internet.
+* **Nostr** — private messages to mutual favorites travel in standard **NIP-17 / NIP-44 v2 / NIP-59** gift-wrapped encrypted envelopes alongside BitChat's legacy `v2:` format for backward compatibility (§5.3), over Tor by default where enabled, bridging separate meshes through the internet.
 
 The router prefers a live mesh link, falls back to Nostr, and engages the courier system when neither can deliver promptly.
 
@@ -121,6 +121,8 @@ BitChat private envelopes rest on Nostr relays; clients re-subscribe with a 24-h
 * **Favorites** — the mutual-trust relationship that unlocks Nostr delivery and the larger courier quota.
 * **Media** — files and images fragment over the mesh (1 MiB cap, automatic validation before anything touches disk); couriers carry text only.
 * **Panic wipe** — clears identity keys, favorites, carried courier mail, the sealed outbox, and archived public history.
+
+> **2.1 Application Features:** Beyond the core mesh/Nostr transport protocol above, BitChat 2.1 ships encrypted Private Groups (`GroupProtocol`), opt-in Offline Crew Mode (RAM-only encrypted GPS pins and check-ins), Blossom end-to-end encrypted remote media (per-file AES-256-GCM), Push-to-Talk audio, an optional Cashu ecash wallet over Tor, passphrase-encrypted identity backups (`IdentityRecoveryKit`, 600,000 PBKDF2-HMAC-SHA256 iterations) and local QR device linking (`DeviceLinkingService`), and opt-in zero-knowledge Background Notifications (Everyday Mode only). For full operational details, retention bounds, and privacy boundaries of these 2.1 features, see [PRIVACY_POLICY.md](PRIVACY_POLICY.md) and [docs/privacy-assessment.md](docs/privacy-assessment.md).
 
 ## 8. Security Considerations
 

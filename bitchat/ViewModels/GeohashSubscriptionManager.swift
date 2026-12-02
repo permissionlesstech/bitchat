@@ -114,13 +114,13 @@ extension ChatViewModel: GeohashSubscriptionContext {
     }
 }
 
-struct GeohashSubscriptionDependencies {
-    var defaultRelayManager: @MainActor () -> NostrRelayManager
-    var closestRelays: @MainActor (String, Int) -> [String]
-    var isTorReady: @MainActor () -> Bool
-    var isForeground: @MainActor () -> Bool
-    var rebroadcastRelayEvent: @MainActor (NostrEvent, String, Bool) -> Void
-    var uplinkViaMesh: @MainActor (NostrEvent, String) -> Bool
+struct GeohashSubscriptionDependencies: Sendable {
+    var defaultRelayManager: @MainActor @Sendable () -> NostrRelayManager
+    var closestRelays: @MainActor @Sendable (String, Int) -> [String]
+    var isTorReady: @MainActor @Sendable () -> Bool
+    var isForeground: @MainActor @Sendable () -> Bool
+    var rebroadcastRelayEvent: @MainActor @Sendable (NostrEvent, String, Bool) -> Void
+    var uplinkViaMesh: @MainActor @Sendable (NostrEvent, String) -> Bool
 
     static let live = GeohashSubscriptionDependencies(
         defaultRelayManager: { NostrRelayManager.shared },

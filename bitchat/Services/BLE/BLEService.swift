@@ -1,7 +1,7 @@
 import BitLogger
 import BitFoundation
 import Foundation
-import CoreBluetooth
+@preconcurrency import CoreBluetooth
 import Combine
 #if os(iOS)
 import UIKit
@@ -10,7 +10,7 @@ import UIKit
 /// BLEService — Bluetooth Mesh Transport
 /// - Emits events exclusively via `BitchatDelegate` for UI.
 /// - ChatViewModel must consume delegate callbacks (`didReceivePublicMessage`, `didReceiveNoisePayload`).
-final class BLEService: NSObject {
+final class BLEService: NSObject, @unchecked Sendable {
     
     // MARK: - Constants
     
@@ -91,7 +91,7 @@ final class BLEService: NSObject {
     var courierStore: CourierStore = .shared
     // Bulletin-board posts this device carries; injectable for tests.
     var boardStore: BoardStore = .shared
-    var courierDepositPolicy: @MainActor (Data, Bool) -> CourierDepositTier? = { depositorNoiseKey, isVerifiedPeer in
+    var courierDepositPolicy: @MainActor @Sendable (Data, Bool) -> CourierDepositTier? = { depositorNoiseKey, isVerifiedPeer in
         if FavoritesPersistenceService.shared.isMutualFavorite(depositorNoiseKey) { return .favorite }
         return isVerifiedPeer ? .verified : nil
     }
@@ -405,20 +405,24 @@ final class BLEService: NSObject {
         // sentinel would log a meaningless bgRemaining=∞ for exactly the
         // wake window that matters.
         if Thread.isMainThread {
-            isAppActive = UIApplication.shared.applicationState == .active
-            #if DEBUG
-            refreshCachedBackgroundTimeRemaining()
-            #endif
+            MainActor.assumeIsolated {
+                isAppActive = UIApplication.shared.applicationState == .active
+                #if DEBUG
+                refreshCachedBackgroundTimeRemaining()
+                #endif
+            }
         } else {
             // queue-contract-ok: init-time only — no engine or bleQueue work
             // exists yet that main could be sync-waiting on, so this cannot
             // pair into a cycle. Everything after init caches main-actor
             // state instead (see scheduleBluetoothStatusSample).
             DispatchQueue.main.sync {
-                isAppActive = UIApplication.shared.applicationState == .active
-                #if DEBUG
-                refreshCachedBackgroundTimeRemaining()
-                #endif
+                MainActor.assumeIsolated {
+                    isAppActive = UIApplication.shared.applicationState == .active
+                    #if DEBUG
+                    refreshCachedBackgroundTimeRemaining()
+                    #endif
+                }
             }
         }
         
@@ -569,9 +573,7 @@ final class BLEService: NSObject {
         radio.stopDutyCycle()
         centralManager?.stopScan()
         peripheralManager?.stopAdvertising()
-        #if os(iOS)
         NotificationCenter.default.removeObserver(self)
-        #endif
     }
 
     /// Close radio admission before application state starts disappearing.

@@ -33,7 +33,7 @@ struct GeoRelayDirectoryDependencies {
     var activeNotificationName: Notification.Name?
     var autoStart: Bool
     var validationPolicy: GeoRelayDirectoryValidationPolicy
-    var isNetworkActivationAllowed: @MainActor () -> Bool = { true }
+    var isNetworkActivationAllowed: @MainActor @Sendable () -> Bool = { true }
 }
 
 struct GeoRelayDirectoryValidationPolicy: Sendable {
@@ -492,7 +492,7 @@ final class GeoRelayDirectory {
     nonisolated private static func fetchRemoteOutcome(
         request: URLRequest,
         awaitTorReady: @escaping @Sendable () async -> Bool,
-        isNetworkActivationAllowed: @escaping @MainActor () -> Bool,
+        isNetworkActivationAllowed: @escaping @MainActor @Sendable () -> Bool,
         makeFetchData: @escaping @MainActor @Sendable () -> (@Sendable (URLRequest) async throws -> Data),
         validationPolicy: GeoRelayDirectoryValidationPolicy,
         baselineEntries: Set<Entry>

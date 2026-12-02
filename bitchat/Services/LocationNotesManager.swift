@@ -129,8 +129,8 @@ final class LocationNotesManager: ObservableObject {
 
     private var directoryUpdateCancellable: AnyCancellable?
     private var networkAvailableCancellable: AnyCancellable?
-    private var expiryPruneTimer: Timer?
-    private var connectivityRetryTimer: Timer?
+    nonisolated(unsafe) private var expiryPruneTimer: Timer?
+    nonisolated(unsafe) private var connectivityRetryTimer: Timer?
 
     let dependencies: LocationNotesDependencies
     /// Center geohash + 8 immediate neighbors precomputed once at init.

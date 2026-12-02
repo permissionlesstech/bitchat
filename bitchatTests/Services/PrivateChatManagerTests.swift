@@ -102,7 +102,10 @@ struct PrivateChatManagerTests {
                 lastSeen: Date()
             )
         ])
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        let snapshotIngested = await TestHelpers.waitUntil({
+            unifiedPeerService.peers.contains(where: { $0.peerID == peerID })
+        }, timeout: TestConstants.settleTimeout)
+        #expect(snapshotIngested)
 
         store.append(
             BitchatMessage(

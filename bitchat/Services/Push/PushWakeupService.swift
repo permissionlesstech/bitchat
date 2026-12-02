@@ -24,7 +24,7 @@ import BitFoundation
 import BitLogger
 import Combine
 import CryptoKit
-import Foundation
+@preconcurrency import Foundation
 import Security
 import Tor
 #if os(iOS)
@@ -200,8 +200,8 @@ final class PushWakeupService: ObservableObject {
     private let defaults: UserDefaults
     private let dependencies: Dependencies
     private var wipeGeneration: UInt64 = 0
-    private var blockedUsersObserver: NSObjectProtocol?
-    private var mutedChatsObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var blockedUsersObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var mutedChatsObserver: NSObjectProtocol?
     private var blockedNostrPubkeysProvider: (() -> Set<String>)?
     private var isFingerprintBlockedProvider: ((String) -> Bool)?
     private var nostrKeyMappingProvider: (@MainActor () -> [PeerID: String])?
@@ -807,7 +807,7 @@ final class PushWakeupService: ObservableObject {
     /// and post local notifications, flushes history, and disconnects cleanly.
     func performBackgroundWakeFetch(
         budgetSeconds: TimeInterval = 18.0,
-        fetchAction: @escaping @MainActor () async -> Int
+        fetchAction: @escaping @MainActor @Sendable () async -> Int
     ) async -> PushWakeupFetchOutcome {
         let gen = wipeGeneration
         guard !dependencies.isStealthMode(),
@@ -815,13 +815,16 @@ final class PushWakeupService: ObservableObject {
               await dependencies.isNetworkActivationAllowed() else {
             return .noData
         }
+        let isTorEnabled = dependencies.isTorEnabled
+        let awaitTorReady = dependencies.awaitTorReady
         let receivedCount = await withTaskGroup(of: Int?.self) { group in
-            group.addTask { @MainActor in
-                if self.dependencies.isTorEnabled() {
-                    let ready = await self.dependencies.awaitTorReady()
-                    guard ready, !Task.isCancelled, self.wipeGeneration == gen else { return nil }
+            group.addTask {
+                if isTorEnabled() {
+                    let ready = await awaitTorReady()
+                    guard ready, !Task.isCancelled else { return nil }
                 }
-                guard self.wipeGeneration == gen else { return nil }
+                let stillValid = await MainActor.run { self.wipeGeneration == gen }
+                guard stillValid, !Task.isCancelled else { return nil }
                 return await fetchAction()
             }
             group.addTask {

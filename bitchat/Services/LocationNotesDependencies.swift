@@ -3,7 +3,7 @@ import Combine
 import Foundation
 
 /// Dependencies for location notes, allowing tests to stub relay/identity behavior.
-struct LocationNotesDependencies {
+struct LocationNotesDependencies: @unchecked Sendable {
     typealias RelayLookup = @MainActor (_ geohash: String, _ count: Int) -> [String]
     typealias Subscribe = @MainActor (_ filter: NostrFilter, _ id: String, _ relays: [String], _ handler: @escaping (NostrEvent) -> Void, _ onEOSE: (() -> Void)?) -> Void
     typealias Unsubscribe = @MainActor (_ id: String) -> Void

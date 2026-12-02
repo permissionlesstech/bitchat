@@ -265,14 +265,14 @@ final class GroupStore: ObservableObject {
 
     // MARK: - Internals
 
-    private static func keychainKey(for groupID: Data) -> String {
+    private nonisolated static func keychainKey(for groupID: Data) -> String {
         "groupKey-\(groupID.hexEncodedString())"
     }
 
     /// Structural invariants every stored group satisfies: a well-sized ID,
     /// a non-empty bounded name, a non-empty roster within the cap, and the
     /// creator in that roster.
-    private static func isWellFormed(_ group: BitchatGroup) -> Bool {
+    private nonisolated static func isWellFormed(_ group: BitchatGroup) -> Bool {
         let trimmedName = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
         return group.groupID.count == BitchatGroup.groupIDLength
             && !trimmedName.isEmpty

@@ -247,6 +247,7 @@ struct PlaceFeedTrailingPane: View {
                     query: $searchQuery,
                     matchCount: 0,
                     activeMatchIndex: nil,
+                    showNavigationControls: false,
                     onPrevious: {},
                     onNext: {},
                     onClose: {

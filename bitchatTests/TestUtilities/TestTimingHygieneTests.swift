@@ -91,9 +91,18 @@ struct TestTimingHygieneTests {
         // Noise tests. A floor is the wrong rule for those; rule 3 covers them.
         let patterns = [
             #"(?:timeout|deadline)\s*:\s*TimeInterval\s*=\s*([0-9]+(?:\.[0-9]+)?)"#,
-            #"(?:wait|waitUntil|waitFor|fulfillment)\s*\([^)]*\btimeout:\s*([0-9]+(?:\.[0-9]+)?)"#
+            #"(?:wait|waitUntil|waitFor|fulfillment)\s*\(.*?\btimeout:\s*([0-9]+(?:\.[0-9]+)?)"#
         ].map { try? NSRegularExpression(pattern: $0) }.compactMap { $0 }
         #expect(patterns.count == 2, "hygiene regexes failed to compile")
+
+        // Also catch multi-line wait calls where `timeout: <literal>` sits up to
+        // 4 lines after `wait|waitUntil|waitFor|fulfillment(`.
+        let waitStartRegex = try #require(
+            try? NSRegularExpression(pattern: #"\b(?:wait|waitUntil|waitFor|fulfillment)\s*\("#)
+        )
+        let bareTimeoutLiteralRegex = try #require(
+            try? NSRegularExpression(pattern: #"\btimeout:\s*([0-9]+(?:\.[0-9]+)?)\b"#)
+        )
 
         // Named constants hide the same mistake behind a symbol, and did: the
         // fifth flake of the session was `timeout: TestConstants.shortTimeout`
@@ -104,7 +113,7 @@ struct TestTimingHygieneTests {
         let bannedConstants = ["shortTimeout", "defaultTimeout"]
 
         var offenders: [String] = []
-        for line in lines where !Self.isWaived(line) {
+        for (idx, line) in lines.enumerated() where !Self.isWaived(line) {
             let range = NSRange(line.text.startIndex..., in: line.text)
             var flagged = false
             for pattern in patterns {
@@ -115,6 +124,23 @@ struct TestTimingHygieneTests {
                 offenders.append("\(line.file):\(line.number) — \(value)s: \(line.text.trimmingCharacters(in: .whitespaces))")
                 flagged = true
                 break
+            }
+            if !flagged,
+               let match = bareTimeoutLiteralRegex.firstMatch(in: line.text, range: range),
+               let valueRange = Range(match.range(at: 1), in: line.text),
+               let value = TimeInterval(line.text[valueRange]),
+               value < TestConstants.minimumSettleTimeout {
+                let lookbackStart = max(0, idx - 4)
+                let precededByWait = (lookbackStart..<idx).contains { prevIdx in
+                    let prev = lines[prevIdx]
+                    guard prev.file == line.file else { return false }
+                    let prevRange = NSRange(prev.text.startIndex..., in: prev.text)
+                    return waitStartRegex.firstMatch(in: prev.text, range: prevRange) != nil
+                }
+                if precededByWait {
+                    offenders.append("\(line.file):\(line.number) — \(value)s: \(line.text.trimmingCharacters(in: .whitespaces))")
+                    flagged = true
+                }
             }
             guard !flagged else { continue }
             for name in bannedConstants
