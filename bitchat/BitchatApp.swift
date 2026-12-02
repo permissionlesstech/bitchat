@@ -11,13 +11,13 @@ import UserNotifications
 
 @main
 struct BitchatApp: App {
-    static let bundleID = Bundle.main.bundleIdentifier ?? "chat.bitchat"
-    static let groupID = resolvedGroupID(
+    nonisolated static let bundleID = Bundle.main.bundleIdentifier ?? "chat.bitchat"
+    nonisolated static let groupID = resolvedGroupID(
         infoDictionary: Bundle.main.infoDictionary,
         bundleIdentifier: Bundle.main.bundleIdentifier
     )
 
-    static func resolvedGroupID(
+    nonisolated static func resolvedGroupID(
         infoDictionary: [String: Any]?,
         bundleIdentifier: String?
     ) -> String {
@@ -35,7 +35,7 @@ struct BitchatApp: App {
     /// running binary is entitled to that container. Calling
     /// `UserDefaults(suiteName:)` for an unprovisioned App Group detaches from
     /// `cfprefsd` and logs `Container: (null)` on every launch.
-    static func sharedUserDefaults(
+    nonisolated static func sharedUserDefaults(
         groupID: String = BitchatApp.groupID,
         containerURLProvider: (String) -> URL? = {
             FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
@@ -60,7 +60,11 @@ struct BitchatApp: App {
         // first-launch defaults or initialize networking, so 1.x upgrades keep
         // their existing Tor and RAM-only posture until the user chooses a mode.
         PrivacyModeSettings.migrateLegacyInstallIfNeeded()
-        _runtime = State(initialValue: AppRuntime())
+        let initialRuntime = AppRuntime()
+        #if os(iOS)
+        AppDelegate.registeredRuntime = initialRuntime
+        #endif
+        _runtime = State(initialValue: initialRuntime)
         UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
     }
 
@@ -96,7 +100,37 @@ struct BitchatApp: App {
         }
         #if os(macOS)
         .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
+        .defaultSize(width: 960, height: 680)
+        .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings…", comment: "macOS Settings menu command")) {
+                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.settings.rawValue)
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandMenu(String(localized: "commands.menu.navigate", defaultValue: "Navigate", comment: "macOS Navigate menu title")) {
+                Button(String(localized: "tabs.chats", defaultValue: "Chats", comment: "macOS Navigate menu item for Chats tab")) {
+                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.chats.rawValue)
+                }
+                .keyboardShortcut("1", modifiers: .command)
+
+                Button(String(localized: "tabs.nearby", defaultValue: "Nearby", comment: "macOS Navigate menu item for Nearby tab")) {
+                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.nearby.rawValue)
+                }
+                .keyboardShortcut("2", modifiers: .command)
+
+                Button(String(localized: "tabs.places", defaultValue: "Places", comment: "macOS Navigate menu item for Places tab")) {
+                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.places.rawValue)
+                }
+                .keyboardShortcut("3", modifiers: .command)
+
+                Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "macOS Navigate menu item for Settings tab")) {
+                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.settings.rawValue)
+                }
+                .keyboardShortcut("4", modifiers: .command)
+            }
+        }
         #endif
     }
 }
@@ -106,7 +140,16 @@ import BackgroundTasks
 import UIKit
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    /// Fallback reference populated in `BitchatApp.init()` so cold background
+    /// launches (`BGAppRefreshTask`, silent push) reach `AppRuntime` even before
+    /// SwiftUI fires `ContentView.onAppear`.
+    @MainActor static weak var registeredRuntime: AppRuntime?
     weak var runtime: AppRuntime?
+
+    @MainActor
+    private var resolvedRuntime: AppRuntime? {
+        runtime ?? Self.registeredRuntime
+    }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         // Installed before the first background transition so the app-switcher
@@ -121,7 +164,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 return
             }
             Task { @MainActor [weak self] in
-                await self?.runtime?.handleBackgroundRefreshTask(refreshTask)
+                guard let runtime = self?.resolvedRuntime else {
+                    refreshTask.setTaskCompleted(success: false)
+                    return
+                }
+                await runtime.handleBackgroundRefreshTask(refreshTask)
             }
         }
         Task { @MainActor in
@@ -148,7 +195,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
         Task { @MainActor [weak self] in
-            guard let runtime = self?.runtime else {
+            guard let runtime = self?.resolvedRuntime else {
                 completionHandler(.noData)
                 return
             }
@@ -162,7 +209,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 
     func applicationWillTerminate(_ application: UIApplication) {
-        runtime?.applicationWillTerminate()
+        resolvedRuntime?.applicationWillTerminate()
     }
 }
 #endif
@@ -187,39 +234,42 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
     static let shared = NotificationDelegate()
     @MainActor weak var runtime: AppRuntime?
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let identifier = response.notification.request.identifier
         let actionIdentifier = response.actionIdentifier
-        let userInfo = response.notification.request.content.userInfo
+        nonisolated(unsafe) let userInfo = response.notification.request.content.userInfo
 
         // Complete only after the response is handled: for a background
         // action (👋 wave) the system may suspend the app the moment the
         // completion handler runs, which would drop the queued BLE send.
-        Task { @MainActor in
+        await MainActor.run {
             self.runtime?.handleNotificationResponse(
                 identifier: identifier,
                 actionIdentifier: actionIdentifier,
                 userInfo: userInfo
             )
-            if actionIdentifier == NotificationService.waveActionID {
-                // Give CoreBluetooth a brief window to flush the queued GATT
-                // write before returning control to the system.
-                try? await Task.sleep(for: .milliseconds(350))
-            }
-            completionHandler()
+        }
+        if actionIdentifier == NotificationService.waveActionID {
+            // Give CoreBluetooth a brief window to flush the queued GATT
+            // write before returning control to the system.
+            try? await Task.sleep(for: .milliseconds(350))
         }
     }
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         let identifier = notification.request.identifier
-        let userInfo = notification.request.content.userInfo
+        nonisolated(unsafe) let userInfo = notification.request.content.userInfo
+        return await resolvePresentationOptions(identifier: identifier, userInfo: userInfo)
+    }
 
-        Task { @MainActor in
-            let options = await self.runtime?.presentationOptions(
-                forNotificationIdentifier: identifier,
-                userInfo: userInfo
-            ) ?? [.banner, .sound]
-            completionHandler(options)
-        }
+    @MainActor
+    private func resolvePresentationOptions(
+        identifier: String,
+        userInfo: [AnyHashable: Any]
+    ) async -> UNNotificationPresentationOptions {
+        await self.runtime?.presentationOptions(
+            forNotificationIdentifier: identifier,
+            userInfo: userInfo
+        ) ?? [.banner, .sound]
     }
 }

@@ -1,6 +1,6 @@
 import BitFoundation
 import BitLogger
-import CoreBluetooth
+@preconcurrency import CoreBluetooth
 import Foundation
 #if os(iOS)
 import UIKit
@@ -21,7 +21,7 @@ enum TransportEventDeliveryOutcome: Equatable {
 extension BLEService {
     
     /// Notify UI on the MainActor to satisfy Swift concurrency isolation
-    func notifyUI(_ block: @escaping @MainActor () -> Void) {
+    func notifyUI(_ block: @escaping @MainActor @Sendable () -> Void) {
         // Capture the panic lifecycle before queueing the MainActor hop. A
         // receive callback can enqueue UI delivery immediately before panic
         // clears application state; rechecking here prevents that stale work
@@ -40,9 +40,9 @@ extension BLEService {
 
     func emitTransportEvent(
         _ event: TransportEvent,
-        shouldDeliver: (() -> Bool)? = nil,
-        completion: (() -> Void)? = nil,
-        finalization: ((TransportEventDeliveryOutcome) -> Void)? = nil
+        shouldDeliver: (@Sendable () -> Bool)? = nil,
+        completion: (@Sendable () -> Void)? = nil,
+        finalization: (@Sendable (TransportEventDeliveryOutcome) -> Void)? = nil
     ) {
         guard let generation = capturePanicLifecycleGeneration() else {
             Task { @MainActor in
@@ -124,9 +124,11 @@ extension BLEService {
         // sync wait), then log from bleQueue off the cache — bleQueue must
         // never block on main (see captureBluetoothStatus).
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            self.refreshCachedBackgroundTimeRemaining()
-            self.bleQueue.async { self.captureBluetoothStatus(context: context) }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshCachedBackgroundTimeRemaining()
+                self.bleQueue.async { self.captureBluetoothStatus(context: context) }
+            }
         }
         #else
         bleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -140,7 +142,9 @@ extension BLEService {
     /// Main thread only (reads main-actor UIApplication state).
     func refreshCachedBackgroundTimeRemaining() {
         dispatchPrecondition(condition: .onQueue(.main))
-        let seconds = UIApplication.shared.backgroundTimeRemaining
+        let seconds = MainActor.assumeIsolated {
+            UIApplication.shared.backgroundTimeRemaining
+        }
         backgroundTimeLock.lock()
         _cachedBackgroundTimeRemaining = seconds
         backgroundTimeLock.unlock()
@@ -498,6 +502,9 @@ extension BLEService {
             }
             return
         }
+        // Panic suspension blocks all outbound Noise encryption, handshake initiation,
+        // and session queueing while the panic wipe transaction is in progress.
+        guard !isPanicSuspended else { return }
         // Sessions and wire recipient IDs are keyed by the short 16-hex form;
         // callers may pass the full 64-hex noise key (mirrors sendFilePrivate).
         let recipientID = recipientID.toShort()
@@ -666,11 +673,12 @@ extension BLEService {
 
         // Re-queue any failed messages for retry on next handshake
         if !failedMessages.isEmpty {
+            let toRequeue = failedMessages
             messageQueue.async { [weak self] in
                 guard let self = self else { return }
                 // Prepend failed messages to maintain order
-                self.pendingNoiseSessionQueues.prependPrivateMessages(failedMessages, for: peerID)
-                SecureLogger.warning("⚠️ Re-queued \(failedMessages.count) failed messages for \(peerID.id.prefix(8))…", category: .ble)
+                self.pendingNoiseSessionQueues.prependPrivateMessages(toRequeue, for: peerID)
+                SecureLogger.warning("⚠️ Re-queued \(toRequeue.count) failed messages for \(peerID.id.prefix(8))…", category: .ble)
             }
         }
     }
@@ -774,10 +782,24 @@ extension BLEService {
         }
         retireLinks()
         let peerIDs = clearBindings()
+        var disconnectedPeers: [PeerID] = []
         for peerID in peerIDs {
-            notifyUI { [weak self] in
-                self?.notifyPeerDisconnectedDebounced(peerID)
+            guard linkBindings.links(to: peerID).isEmpty else { continue }
+            peerRegistry.mutate { $0.markDisconnected(peerID) }
+            disconnectedPeers.append(peerID)
+        }
+        if !disconnectedPeers.isEmpty {
+            refreshLocalTopology()
+        }
+        let peersToNotify = disconnectedPeers
+        notifyUI { [weak self] in
+            guard let self else { return }
+            let currentPeerIDs = self.peerRegistry.peerIDs
+            for peerID in peersToNotify {
+                self.notifyPeerDisconnectedDebounced(peerID)
             }
+            self.requestPeerDataPublish()
+            self.deliverTransportEvent(.peerListUpdated(currentPeerIDs))
         }
     }
 

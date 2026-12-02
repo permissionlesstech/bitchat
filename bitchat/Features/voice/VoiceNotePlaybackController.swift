@@ -25,8 +25,8 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
         return min(roundedDuration, Int(ceil(min(remaining, Double(Int.max / 2)))))
     }
 
-    private var player: AVAudioPlayer?
-    private var timer: Timer?
+    private nonisolated(unsafe) var player: AVAudioPlayer?
+    private nonisolated(unsafe) var timer: Timer?
     private var url: URL
     /// Test seam; `AudioSessionCoordinator.shared` when nil.
     private let sessionCoordinatorOverride: AudioSessionCoordinator?
@@ -148,8 +148,8 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         // Delegate callback may be on background thread - ensure main thread for UI updates
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+        DispatchQueue.main.async { [weak self, weak player] in
+            guard let self, let player, self.player === player else { return }
             self.stopTimer()
             self.updateProgress()
             self.isPlaying = false
@@ -262,7 +262,9 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
     private func startTimer() {
         if timer != nil { return }
         let newTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.updateProgress()
+            MainActor.assumeIsolated {
+                self?.updateProgress()
+            }
         }
         newTimer.tolerance = 0.015
         timer = newTimer
@@ -298,6 +300,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
 
 /// Something that can hold the app's single audio-playback slot and yield it
 /// when another playback starts (voice notes pause; live bursts stop).
+@MainActor
 protocol ExclusivePlayback: AnyObject {
     func pauseForExclusivity()
 }
@@ -309,6 +312,7 @@ extension VoiceNotePlaybackController: ExclusivePlayback {
 }
 
 /// Ensures only one voice playback (note or live burst) runs at a time.
+@MainActor
 final class VoiceNotePlaybackCoordinator {
     static let shared = VoiceNotePlaybackCoordinator()
 
