@@ -485,6 +485,10 @@ struct NotificationServiceProcessorTests {
 
         #expect(nostrSession !== blossomSession)
         #expect(blossomSession !== pushSession)
+        // Tor sessions talk only to local loopback SOCKS5 and must fail fast
+        // rather than parking tasks indefinitely after SOCKS5 status-5 errors.
+        #expect(nostrSession.configuration.waitsForConnectivity == false)
+        #expect(blossomSession.configuration.waitsForConnectivity == false)
 
         func probe(_ session: URLSession, expectedCount: Int) async throws {
             var req = URLRequest(url: try #require(URL(string: "https://example.invalid/")))

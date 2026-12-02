@@ -262,11 +262,50 @@ extension NostrRelayManager {
         // Start receiving messages (re-arms directly off-main via InboundFrameRouter)
         receiveMessage(from: task, relayUrl: urlString, connectionID: connectionID)
         
-        // Send initial ping to verify connection
+        // Send initial ping to verify connection, bounded by a one-shot timeout
+        // so wedged SOCKS5 / TLS / WebSocket handshakes cannot leave
+        // `connections[urlString]` stuck forever without backoff/retry.
         let connectGeneration = connectionGeneration
+        let handled = OSAllocatedUnfairLock(initialState: false)
+        cancelConnectTimeoutTask(for: urlString)
+        let timeoutSeconds = connectPingTimeoutSeconds
+        if timeoutSeconds > 0 {
+            let timeoutNs = UInt64(timeoutSeconds * 1_000_000_000)
+            connectTimeoutTasks[urlString] = Task { @MainActor [weak self, weak task] in
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                guard !Task.isCancelled else { return }
+                let shouldHandle = handled.withLock { alreadyHandled -> Bool in
+                    if alreadyHandled { return false }
+                    alreadyHandled = true
+                    return true
+                }
+                guard shouldHandle,
+                      let self,
+                      let task,
+                      self.connectionGeneration == connectGeneration,
+                      self.connections[urlString] === task else { return }
+                self.connectTimeoutTasks.removeValue(forKey: urlString)
+                SecureLogger.warning("⏱️ Timed out connecting to Nostr relay \(urlString)", category: .nostr)
+                task.cancel(with: .goingAway, reason: nil)
+                let timeoutError = URLError(.timedOut)
+                self.updateRelayStatus(urlString, isConnected: false, error: timeoutError)
+                self.handleDisconnection(
+                    relayUrl: urlString,
+                    error: timeoutError,
+                    connection: task
+                )
+            }
+        }
         task.sendPing { [weak self] error in
+            let shouldHandle = handled.withLock { alreadyHandled -> Bool in
+                if alreadyHandled { return false }
+                alreadyHandled = true
+                return true
+            }
+            guard shouldHandle else { return }
             DispatchQueue.main.async {
                 guard let self, self.connections[urlString] === task else { return }
+                self.cancelConnectTimeoutTask(for: urlString)
                 if error == nil {
                     SecureLogger.debug("✅ Connected to Nostr relay: \(urlString)", category: .nostr)
                     self.updateRelayStatus(urlString, isConnected: true)
@@ -287,7 +326,19 @@ extension NostrRelayManager {
         }
     }
 
+    nonisolated static let defaultConnectPingTimeoutSeconds: TimeInterval = 20.0
     nonisolated static let keepalivePingIntervalSeconds: TimeInterval = 45.0
+
+    func cancelConnectTimeoutTask(for relayUrl: String) {
+        connectTimeoutTasks.removeValue(forKey: relayUrl)?.cancel()
+    }
+
+    func cancelAllConnectTimeoutTasks() {
+        for task in connectTimeoutTasks.values {
+            task.cancel()
+        }
+        connectTimeoutTasks.removeAll(keepingCapacity: false)
+    }
 
     func cancelKeepaliveTask(for relayUrl: String) {
         keepaliveTokens.removeValue(forKey: relayUrl)
@@ -667,6 +718,7 @@ extension NostrRelayManager {
         if let connection, connections[relayUrl] !== connection { return }
         connections.removeValue(forKey: relayUrl)
         idleTeardownTokens.removeValue(forKey: relayUrl)
+        cancelConnectTimeoutTask(for: relayUrl)
         cancelKeepaliveTask(for: relayUrl)
         teardownRelayInboundPipeline(for: relayUrl)
         subscriptions.removeValue(forKey: relayUrl)
@@ -758,6 +810,7 @@ extension NostrRelayManager {
         relayStates[index].lastError = nil
         subscriptions.removeValue(forKey: normalizedRelayUrl)
         idleTeardownTokens.removeValue(forKey: normalizedRelayUrl)
+        cancelConnectTimeoutTask(for: normalizedRelayUrl)
         cancelKeepaliveTask(for: normalizedRelayUrl)
         let awaitingConfirmation = confirmedSends.compactMap { eventID, state in
             state.awaitingRelays.contains(normalizedRelayUrl) ? eventID : nil

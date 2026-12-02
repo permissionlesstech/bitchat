@@ -1688,6 +1688,67 @@ struct MessageRouterTests {
         pendingCompletions.removeFirst()(true)
         #expect(sentMessageIDs == ["nostr-in-flight-1"])
     }
+
+    @Test @MainActor
+    func sendPrivate_silentConnectedBLEAutomaticallyFailsOverUnackedMessageToLiveNostr() async {
+        let noiseKey = Data(repeating: 0xF7, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = PeerID(publicKey: noiseKey)
+        let ble = MockTransport()
+        ble.connectedPeers.insert(shortID)
+        ble.securePeers = [shortID]
+        let nostr = MockTransport()
+        nostr.reachablePeers.formUnion([shortID, stableID])
+        nostr.promptDelivery = true
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0.05
+        )
+        var sentNotifications: [String] = []
+        router.onMessageSent = { id, _ in sentNotifications.append(id) }
+
+        // Sent while BLE still reports connected (e.g. macOS↔iOS ACL kept alive
+        // after iOS Control Center Bluetooth toggle) -> initially BLE only.
+        router.sendPrivate("Are you there?", to: shortID, recipientNickname: "Alice", messageID: "silent-ble-1")
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["silent-ble-1"])
+        #expect(nostr.sentPrivateMessages.isEmpty)
+
+        // BLE stays silently connected and never delivers an ACK -> router
+        // automatically fails the same messageID over to live Nostr.
+        let failedOver = await TestHelpers.waitUntil(
+            { nostr.sentPrivateMessages.map(\.messageID) == ["silent-ble-1"] },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(failedOver)
+        #expect(ble.sentPrivateMessages.count == 1)
+        #expect(sentNotifications == ["silent-ble-1"])
+    }
+
+    @Test @MainActor
+    func sendPrivate_ackedBLEMessageDoesNotFailOverToNostr() async throws {
+        let noiseKey = Data(repeating: 0xF8, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = PeerID(publicKey: noiseKey)
+        let ble = MockTransport()
+        ble.connectedPeers.insert(shortID)
+        ble.securePeers = [shortID]
+        let nostr = MockTransport()
+        nostr.reachablePeers.formUnion([shortID, stableID])
+        nostr.promptDelivery = true
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0.05
+        )
+
+        router.sendPrivate("Quick ack", to: shortID, recipientNickname: "Alice", messageID: "acked-ble-1")
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["acked-ble-1"])
+        router.markDelivered("acked-ble-1", from: [shortID])
+
+        try await Task.sleep(nanoseconds: 120_000_000)
+        #expect(nostr.sentPrivateMessages.isEmpty)
+    }
 }
 
 /// Mutable wall clock injected into `MessageRouter` so TTL expiry is testable
