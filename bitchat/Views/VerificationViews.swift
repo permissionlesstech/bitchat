@@ -58,6 +58,15 @@ enum QRCodeImageCache {
     private struct CacheKey: Hashable, Sendable {
         let data: String
         let scale: Int
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.data == rhs.data && lhs.scale == rhs.scale
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(data)
+            hasher.combine(scale)
+        }
     }
 
     private struct CachedEntry: @unchecked Sendable {

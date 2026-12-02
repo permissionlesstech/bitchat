@@ -1035,13 +1035,15 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         private let lock = NSLock()
         private let queue: DispatchQueue
         let maxConcurrency: Int
+        let readDeadlineSeconds: TimeInterval
         private var activeWorkers = 0
         private var pending: [QueuedReadConnection] = []
         private var isDrainingForStop = false
 
-        init(queue: DispatchQueue, maxConcurrency: Int) {
+        init(queue: DispatchQueue, maxConcurrency: Int, readDeadlineSeconds: TimeInterval) {
             self.queue = queue
             self.maxConcurrency = max(1, maxConcurrency)
+            self.readDeadlineSeconds = max(0.05, readDeadlineSeconds)
         }
 
         func resetForStart() {
@@ -1119,12 +1121,11 @@ public final class POSIXHTTPServer: @unchecked Sendable {
                     }
                     guard let nextConn else { return }
                     let elapsed = Date().timeIntervalSince(nextConn.acceptedAt)
-                    let remaining = POSIXHTTPServer.totalReadDeadlineSeconds - elapsed
-                    if remaining <= 0 {
-                        close(nextConn.fd)
-                        limiter.release(ip: nextConn.alreadyBoundIP ? nextConn.peerIP : nil)
-                        continue
-                    }
+                    // Always grant at least a short non-blocking drain window so clients
+                    // whose full HTTP request already arrived in the kernel buffer while
+                    // `ioQueue` was momentarily queued behind a CPU burst are served cleanly,
+                    // while idle Slowloris sockets still time out promptly.
+                    let remaining = max(0.25, self.readDeadlineSeconds - elapsed)
                     POSIXHTTPServer.processConnectionOnIOQueue(
                         fd: nextConn.fd,
                         peerIP: nextConn.peerIP,
@@ -1169,7 +1170,8 @@ public final class POSIXHTTPServer: @unchecked Sendable {
     /// `poll()` reads can never starve `writeQueue` or Swift Concurrency tasks.
     public static let defaultMaxConcurrentReads = 32
     public static let defaultMaxConcurrentWrites = 16
-    private static let totalReadDeadlineSeconds: TimeInterval = 5.0
+    public static let defaultReadDeadlineSeconds: TimeInterval = 5.0
+    private static let totalReadDeadlineSeconds: TimeInterval = defaultReadDeadlineSeconds
     private static let totalWriteDeadlineSeconds: TimeInterval = 5.0
 
     public init(
@@ -1179,7 +1181,8 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         maxConcurrentConnections: Int = POSIXHTTPServer.defaultMaxConcurrentConnections,
         maxConnectionsPerIP: Int = POSIXHTTPServer.defaultMaxConnectionsPerIP,
         maxConcurrentReads: Int = POSIXHTTPServer.defaultMaxConcurrentReads,
-        maxConcurrentWrites: Int = POSIXHTTPServer.defaultMaxConcurrentWrites
+        maxConcurrentWrites: Int = POSIXHTTPServer.defaultMaxConcurrentWrites,
+        readDeadlineSeconds: TimeInterval = POSIXHTTPServer.defaultReadDeadlineSeconds
     ) {
         self.port = port
         self.bindHost = bindHost?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -1192,7 +1195,8 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         )
         self.readPool = BoundedSocketReadPool(
             queue: ioQueue,
-            maxConcurrency: min(max(1, maxConcurrentReads), 48)
+            maxConcurrency: min(max(1, maxConcurrentReads), 48),
+            readDeadlineSeconds: readDeadlineSeconds
         )
         self.writeDispatcher = BoundedWorkDispatcher(
             queue: writeQueue,
@@ -1283,6 +1287,7 @@ public final class POSIXHTTPServer: @unchecked Sendable {
                 alreadyBoundIP = true
             }
 
+            Self.configureNoSigPipe(fd: clientFD)
             let flags = fcntl(clientFD, F_GETFL, 0)
             if flags >= 0 {
                 _ = fcntl(clientFD, F_SETFL, flags | O_NONBLOCK)
@@ -1495,6 +1500,15 @@ public final class POSIXHTTPServer: @unchecked Sendable {
     /// cooperative thread pool), enforces a total wall-clock read deadline against Slowloris
     /// trickling, and dispatches response writes onto a dedicated `writeQueue` so slow
     /// readers cannot starve response completion.
+    private static func configureNoSigPipe(fd: Int32) {
+        #if canImport(Darwin)
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        #else
+        _ = fd
+        #endif
+    }
+
     internal static func processConnectionOnIOQueue(
         fd: Int32,
         peerIP: String,
@@ -1507,6 +1521,7 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         readDeadlineSeconds: TimeInterval = POSIXHTTPServer.totalReadDeadlineSeconds
     ) {
         _ = ioQueue
+        Self.configureNoSigPipe(fd: fd)
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0, (flags & O_NONBLOCK) == 0 {
             _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)

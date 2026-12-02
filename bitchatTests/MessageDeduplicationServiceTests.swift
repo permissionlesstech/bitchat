@@ -788,7 +788,7 @@ struct MessageDeduplicationServiceTests {
 // MARK: - LRU Cache Thread Safety Tests
 
 @MainActor
-private final class DedupMainActorBox<Value>: Sendable {
+private final class DedupMainActorBox<Value> {
     let value: Value
     init(_ value: Value) { self.value = value }
 }

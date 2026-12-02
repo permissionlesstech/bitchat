@@ -984,7 +984,7 @@ extension ChatViewModel {
             recordCandidate(peerID: peerID, fingerprint: fp, rawNickname: senderNick)
         }
 
-        let lookupRows: [(id: String, nickname: String, displayName: String)] = candidatesByFingerprint.map { fp, entry in
+        let lookupRows: [(id: String, nickname: String, displayName: String)] = candidatesByFingerprint.map { _, entry in
             (id: entry.peerID.id, nickname: entry.nickname, displayName: entry.displayName)
         }
         guard let matchedID = NicknameLookup.uniquePeerIDString(for: nickname, peers: lookupRows),

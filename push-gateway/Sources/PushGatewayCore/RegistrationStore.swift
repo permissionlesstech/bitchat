@@ -869,6 +869,20 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
+    /// Returns `true` if `(eventID, deviceToken)` currently has an unexpired in-flight APNs attempt.
+    public func isDeliveryInFlight(eventID: String, deviceToken: String, now: Date? = nil) -> Bool {
+        let cleanEvent = eventID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEvent.isEmpty, !cleanToken.isEmpty else { return false }
+        let current = now ?? clock()
+        let pairKey = Self.deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
+        return lock.withLock {
+            pruneInFlightLocked(at: current)
+            guard let startedAt = inFlightDeliveries[pairKey] else { return false }
+            return !isInFlightExpired(startedAt, at: current)
+        }
+    }
+
     /// Returns `true` the first time `eventID` is seen within `seenEventTTL`,
     /// persisting it so restarts and failovers never re-push already seen events.
     public func markEventSeenIfNew(_ eventID: String, now: Date? = nil) -> Bool {

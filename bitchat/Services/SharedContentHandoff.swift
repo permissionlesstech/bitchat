@@ -231,6 +231,7 @@ enum SharedContentShareExtractor {
         return candidate
     }
 
+#if os(iOS)
     nonisolated static func extractPlainText(fromLoadedItem item: (any NSSecureCoding)?) -> String? {
         if let string = item as? String {
             return string
@@ -243,6 +244,7 @@ enum SharedContentShareExtractor {
         }
         return nil
     }
+#endif
 
     /// Iterates sequentially across all matching URL attachments so an unshareable `file://`
     /// attachment never causes early `nil` return when a valid `https://` attachment follows.
@@ -274,6 +276,7 @@ enum SharedContentShareExtractor {
         return nil
     }
 
+#if os(iOS)
     @MainActor
     static func loadFirstPlainText(from providers: [NSItemProvider]) async -> String? {
         let identifier = UTType.plainText.identifier
@@ -289,6 +292,7 @@ enum SharedContentShareExtractor {
         }
         return nil
     }
+#endif
 }
 
 enum SharedContentHandoffError: Error, Equatable {

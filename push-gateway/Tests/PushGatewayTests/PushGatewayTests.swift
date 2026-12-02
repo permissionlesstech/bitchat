@@ -1547,7 +1547,7 @@ struct PushGatewayTests {
         let ioQueue = DispatchQueue(label: "chat.bitchat.push-gateway.test-io", attributes: .concurrent)
         let connLimiter = POSIXHTTPServer.ConnectionLimiter(maxTotal: 16, maxPerIP: 4)
 
-        func sendRawOverSocketPair(_ raw: String) throws -> String {
+        func sendRawOverSocketPair(_ raw: String) async throws -> String {
             #if os(Linux)
             let streamType = Int32(SOCK_STREAM.rawValue)
             #else
@@ -1559,7 +1559,6 @@ struct PushGatewayTests {
             }
             let clientFD = fds[0]
             let serverFD = fds[1]
-            defer { close(clientFD) }
 
             #expect(connLimiter.tryAcquire(ip: "127.0.0.1"))
             ioQueue.async {
@@ -1572,30 +1571,50 @@ struct PushGatewayTests {
                 )
             }
 
-            let payload = Data(raw.utf8)
-            _ = payload.withUnsafeBytes { ptr in
-                send(clientFD, ptr.baseAddress, payload.count, 0)
+            let payload = Array(raw.utf8)
+            var sent = 0
+            while sent < payload.count {
+                let n = payload.withUnsafeBytes { ptr -> Int in
+                    guard let base = ptr.baseAddress else { return 0 }
+                    return send(clientFD, base.advanced(by: sent), payload.count - sent, 0)
+                }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
+                sent += n
             }
-            var responseData = Data()
-            var buf = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let n = recv(clientFD, &buf, buf.count, 0)
-                if n <= 0 { break }
-                responseData.append(contentsOf: buf[0..<n])
+
+            return await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { close(clientFD) }
+                    var responseData = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let n = recv(clientFD, &buf, buf.count, 0)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            break
+                        }
+                        if n == 0 { break }
+                        responseData.append(contentsOf: buf[0..<n])
+                    }
+                    continuation.resume(returning: String(data: responseData, encoding: .utf8) ?? "")
+                }
             }
-            return String(bytes: responseData, encoding: .utf8) ?? ""
         }
 
-        let healthReply = try sendRawOverSocketPair("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        let healthReply = try await sendRawOverSocketPair("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         #expect(healthReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
 
-        let teReply = try sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        let teReply = try await sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
         #expect(teReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
 
-        let dupHostReply = try sendRawOverSocketPair("GET /health HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+        let dupHostReply = try await sendRawOverSocketPair("GET /health HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
         #expect(dupHostReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
 
-        let dupAuthReply = try sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Nostr a\r\nAuthorization: Nostr b\r\n\r\n")
+        let dupAuthReply = try await sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Nostr a\r\nAuthorization: Nostr b\r\n\r\n")
         #expect(dupAuthReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
 
         try await waitUntil { connLimiter.activeTotalCount == 0 }
@@ -2188,7 +2207,8 @@ struct PushGatewayTests {
             router: flyRouter,
             bindHost: "127.0.0.1",
             maxConcurrentConnections: 24,
-            maxConnectionsPerIP: 2
+            maxConnectionsPerIP: 2,
+            readDeadlineSeconds: 30.0
         )
         try server.startInBackground()
         defer { server.stop() }
@@ -2203,6 +2223,10 @@ struct PushGatewayTests {
             #endif
             let fd = socket(AF_INET, streamType, 0)
             guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            #if canImport(Darwin)
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            #endif
             var addr = sockaddr_in()
             #if !os(Linux)
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -2210,29 +2234,59 @@ struct PushGatewayTests {
             addr.sin_family = sa_family_t(AF_INET)
             addr.sin_port = port.bigEndian
             _ = inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
-            let rc = withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            while true {
+                let rc = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
                 }
-            }
-            guard rc == 0 else {
+                if rc == 0 {
+                    return fd
+                }
+                if errno == EINTR {
+                    continue
+                }
                 let err = errno
                 close(fd)
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
             }
-            return fd
         }
 
-        func readAllAndClose(_ fd: Int32) -> String {
-            defer { close(fd) }
-            var data = Data()
-            var buf = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let n = recv(fd, &buf, buf.count, 0)
-                if n <= 0 { break }
-                data.append(contentsOf: buf[0..<n])
+        func sendAllLoopback(_ fd: Int32, _ text: String) {
+            let bytes = Array(text.utf8)
+            var sent = 0
+            while sent < bytes.count {
+                let n = bytes.withUnsafeBytes { ptr -> Int in
+                    guard let base = ptr.baseAddress else { return 0 }
+                    return send(fd, base.advanced(by: sent), bytes.count - sent, 0)
+                }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
+                sent += n
             }
-            return String(bytes: data, encoding: .utf8) ?? ""
+        }
+
+        func readAllAndClose(_ fd: Int32) async -> String {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { close(fd) }
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let n = recv(fd, &buf, buf.count, 0)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            break
+                        }
+                        if n == 0 { break }
+                        data.append(contentsOf: buf[0..<n])
+                    }
+                    continuation.resume(returning: String(data: data, encoding: .utf8) ?? "")
+                }
+            }
         }
 
         // Hold 6 sockets open simultaneously from `127.0.0.1` (> maxConnectionsPerIP = 2),
@@ -2243,11 +2297,10 @@ struct PushGatewayTests {
         }
         for (idx, fd) in distinctFDs.enumerated() {
             let req = "GET /health HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 203.0.113.\(idx + 10)\r\n\r\n"
-            let bytes = Array(req.utf8)
-            _ = send(fd, bytes, bytes.count, 0)
+            sendAllLoopback(fd, req)
         }
         for fd in distinctFDs {
-            let reply = readAllAndClose(fd)
+            let reply = await readAllAndClose(fd)
             #expect(reply.hasPrefix("HTTP/1.1 200 OK\r\n"))
         }
 
@@ -2260,24 +2313,21 @@ struct PushGatewayTests {
             close(hold2)
         }
         let partialReq = "POST /v1/register HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 198.51.100.99\r\nContent-Length: 32\r\n\r\n"
-        let partialBytes = Array(partialReq.utf8)
-        _ = send(hold1, partialBytes, partialBytes.count, 0)
-        _ = send(hold2, partialBytes, partialBytes.count, 0)
+        sendAllLoopback(hold1, partialReq)
+        sendAllLoopback(hold2, partialReq)
         try await Task.sleep(for: .milliseconds(50))
 
         let thirdSameIP = try connectLoopback()
         let thirdReq = "GET /health HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 198.51.100.99\r\n\r\n"
-        let thirdBytes = Array(thirdReq.utf8)
-        _ = send(thirdSameIP, thirdBytes, thirdBytes.count, 0)
-        let thirdReply = readAllAndClose(thirdSameIP)
+        sendAllLoopback(thirdSameIP, thirdReq)
+        let thirdReply = await readAllAndClose(thirdSameIP)
         #expect(thirdReply.hasPrefix("HTTP/1.1 429 Too Many Requests\r\n"))
 
         // Meanwhile a different `Fly-Client-IP` (`198.51.100.100`) STILL succeeds!
         let otherIPFD = try connectLoopback()
         let otherReq = "GET /health HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 198.51.100.100\r\n\r\n"
-        let otherBytes = Array(otherReq.utf8)
-        _ = send(otherIPFD, otherBytes, otherBytes.count, 0)
-        let otherReply = readAllAndClose(otherIPFD)
+        sendAllLoopback(otherIPFD, otherReq)
+        let otherReply = await readAllAndClose(otherIPFD)
         #expect(otherReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
     }
 
@@ -2438,9 +2488,12 @@ struct PushGatewayTests {
 
         // Repeated sync rounds MUST converge 100% of pubkeys, tombstones, and seen events
         // across multiple <1.5 MiB pages with ZERO peer eviction!
+        await Task.yield()
         for _ in 0..<3 {
             await coordB.refreshDiscoveryAndSync(syncAllPeers: true)
+            await Task.yield()
             await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
+            await Task.yield()
         }
 
         #expect(coordA.peerCount == 2)
@@ -2713,16 +2766,19 @@ struct PushGatewayTests {
                 } else {
                     eventID = "unknown"
                 }
-                attemptsByToken.withLock { map in
-                    map[pathToken, default: []].append(eventID)
-                }
-
-                if pathToken == tokenB && deviceBFailing.value {
+                let shouldFailB = (pathToken == tokenB && deviceBFailing.value)
+                if shouldFailB {
                     let errBody = Data(#"{"reason":"ServiceUnavailable"}"#.utf8)
                     let resp = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/2", headerFields: nil)!
+                    attemptsByToken.withLock { map in
+                        map[pathToken, default: []].append(eventID)
+                    }
                     return (errBody, resp)
                 }
 
+                attemptsByToken.withLock { map in
+                    map[pathToken, default: []].append(eventID)
+                }
                 deliveredByToken.withLock { map in
                     map[pathToken, default: []].append(eventID)
                 }
@@ -2787,9 +2843,9 @@ struct PushGatewayTests {
         try await waitUntil {
             store.hasDelivered(eventID: eventID1, deviceToken: tokenA, now: baseNow)
                 && (attemptsByToken.value[tokenB]?.count ?? 0) == 3
+                && !store.isDeliveryInFlight(eventID: eventID1, deviceToken: tokenB, now: baseNow)
         }
-        // Give final attempt's defer/clearInFlight a turn to settle.
-        await Task.yield()
+        watcher.stop()
 
         #expect(deliveredByToken.value[tokenA] == [eventID1])
         #expect(attemptsByToken.value[tokenA] == [eventID1])

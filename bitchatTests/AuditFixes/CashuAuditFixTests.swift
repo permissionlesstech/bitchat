@@ -80,12 +80,6 @@ private final class AuditTestMint: CashuMintClientProtocol, @unchecked Sendable 
         }
     }
 
-    func clearPending(secret: String) {
-        lock.withLock {
-            _ = pendingSecrets.remove(secret)
-        }
-    }
-
     func keysetPublicKeys() -> [Int: String] {
         lock.withLock { pubKeysByAmount }
     }

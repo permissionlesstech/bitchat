@@ -492,7 +492,7 @@ final class ChatMediaTransferCoordinator {
                 // Only cache the decrypted plaintext once transfer ownership is
                 // still live and the marker is about to enter the timeline, so
                 // canceled uploads or `/clear` never leave orphaned files.
-                _ = BlossomMediaService.precacheDecryptedFile(
+                _ = self.blossomMediaService.precacheDecryptedFile(
                     plaintext: plaintext,
                     descriptor: descriptor
                 )

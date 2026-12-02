@@ -9,7 +9,6 @@ struct ContentPrivateChatSheetView: View {
     @Environment(PrivateInboxModel.self) private var privateInboxModel
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
-    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.contentFlexLayout) private var flexLayout
     private let pttPreferences = PTTPreferences.shared
 

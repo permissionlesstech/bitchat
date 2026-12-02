@@ -414,10 +414,9 @@ struct GroupNoiseBlossomFixTests {
 
         let rawOnDisk = try Data(contentsOf: everydayURL)
         #expect(rawOnDisk.starts(with: Data("BCGS1\0".utf8)))
-        let rawString = String(decoding: rawOnDisk, as: UTF8.self)
-        #expect(!rawString.contains("TopSecretCell"))
-        #expect(!rawString.contains("SecretFounder"))
-        #expect(!rawString.contains(String(repeating: "c3", count: 32)))
+        #expect(rawOnDisk.range(of: Data("TopSecretCell".utf8)) == nil)
+        #expect(rawOnDisk.range(of: Data("SecretFounder".utf8)) == nil)
+        #expect(rawOnDisk.range(of: Data(String(repeating: "c3", count: 32).utf8)) == nil)
 
         let reloaded = GroupStore(
             keychain: keychain,
@@ -443,7 +442,8 @@ struct GroupNoiseBlossomFixTests {
             forKey: "groupKey-\(legacyGroup.groupID.hexEncodedString())"
         ))
         try JSONEncoder().encode([legacyGroup]).write(to: legacyURL)
-        #expect(String(decoding: try Data(contentsOf: legacyURL), as: UTF8.self).contains("LegacyPlainGroup"))
+        let legacyPlainText = try #require(String(data: Data(contentsOf: legacyURL), encoding: .utf8))
+        #expect(legacyPlainText.contains("LegacyPlainGroup"))
 
         let migratedStore = GroupStore(
             keychain: legacyKeychain,
@@ -455,7 +455,7 @@ struct GroupNoiseBlossomFixTests {
         #expect(migratedStore.groups == [legacyGroup])
         let postMigrationBytes = try Data(contentsOf: legacyURL)
         #expect(postMigrationBytes.starts(with: Data("BCGS1\0".utf8)))
-        #expect(!String(decoding: postMigrationBytes, as: UTF8.self).contains("LegacyPlainGroup"))
+        #expect(postMigrationBytes.range(of: Data("LegacyPlainGroup".utf8)) == nil)
 
         // 3. Stealth Mode: groups stay strictly RAM-only without writing to disk or Keychain,
         //    and switching Everyday -> Stealth scrubs existing on-disk files.
@@ -601,7 +601,9 @@ struct GroupNoiseBlossomFixTests {
             "tags": tags,
             "content": content
         ]
-        let forgedJSON = String(decoding: try JSONSerialization.data(withJSONObject: forgedRumorDict), as: UTF8.self)
+        let forgedJSON = try #require(
+            String(data: JSONSerialization.data(withJSONObject: forgedRumorDict), encoding: .utf8)
+        )
         let forgedWrap = try wrapCustomNIP17RumorJSON(
             forgedJSON,
             senderIdentity: sender,
@@ -624,7 +626,9 @@ struct GroupNoiseBlossomFixTests {
             "tags": tags,
             "content": content
         ]
-        let omittedJSON = String(decoding: try JSONSerialization.data(withJSONObject: omittedIDDict), as: UTF8.self)
+        let omittedJSON = try #require(
+            String(data: JSONSerialization.data(withJSONObject: omittedIDDict), encoding: .utf8)
+        )
         let wrapA = try wrapCustomNIP17RumorJSON(
             omittedJSON,
             senderIdentity: sender,

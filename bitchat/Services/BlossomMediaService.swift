@@ -593,6 +593,20 @@ final class BlossomMediaService {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    @discardableResult
+    func precacheDecryptedFile(
+        plaintext: Data,
+        descriptor: EncryptedRemoteMediaDescriptor,
+        allowDiskCache: Bool = true
+    ) -> URL? {
+        Self.precacheDecryptedFile(
+            plaintext: plaintext,
+            descriptor: descriptor,
+            defaults: defaults,
+            allowDiskCache: allowDiskCache
+        )
+    }
+
     nonisolated static func precacheDecryptedFile(
         plaintext: Data,
         descriptor: EncryptedRemoteMediaDescriptor,

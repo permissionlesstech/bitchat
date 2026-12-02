@@ -729,9 +729,9 @@ struct ChatViewModelNostrExtensionTests {
 
     @Test @MainActor
     func findNoiseKey_matchesFavoriteStoredAsNpub() async throws {
-        await SharedStateTestGate.shared.withSharedAccess {
+        try await SharedStateTestGate.shared.withSharedAccess {
             let (viewModel, _) = makeTestableViewModel()
-            let identity = try! NostrIdentity.generate()
+            let identity = try NostrIdentity.generate()
             let noiseKey = TestHelpers.generateRandomData(length: 32)
 
             FavoritesPersistenceService.shared.addFavorite(

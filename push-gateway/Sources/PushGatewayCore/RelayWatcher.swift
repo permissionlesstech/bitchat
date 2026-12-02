@@ -82,6 +82,7 @@ public final class RelayWatcher: @unchecked Sendable {
     private var logicalActiveSubIDs: [String] = []
     private var subStateByRelay: [String: RelaySubscriptionState] = [:]
     private var simulatedSendersByRelay: [String: @Sendable (String) -> Void] = [:]
+    private var deliveryTasks: [UUID: Task<Void, Never>] = [:]
     private static let expirySweepIntervalSeconds: TimeInterval = 3600
 
     #if os(Linux)
@@ -136,7 +137,7 @@ public final class RelayWatcher: @unchecked Sendable {
 
     public func stop() {
         #if os(Linux)
-        let (sockets, timer): ([WebSocket], DispatchSourceTimer?) = lock.withLock {
+        let (sockets, timer, tasksToCancel): ([WebSocket], DispatchSourceTimer?, [Task<Void, Never>]) = lock.withLock {
             isRunning = false
             isStopped = true
             let t = sweepTimer
@@ -144,14 +145,19 @@ public final class RelayWatcher: @unchecked Sendable {
             let all = Array(socketsByURL.values)
             socketsByURL.removeAll()
             subStateByRelay.removeAll()
-            return (all, t)
+            let pendingTasks = Array(deliveryTasks.values)
+            deliveryTasks.removeAll()
+            return (all, t, pendingTasks)
         }
         timer?.cancel()
+        for deliveryTask in tasksToCancel {
+            deliveryTask.cancel()
+        }
         for ws in sockets {
             _ = ws.close(code: .goingAway)
         }
         #else
-        let (tasks, timer): ([URLSessionWebSocketTask], DispatchSourceTimer?) = lock.withLock {
+        let (tasks, timer, tasksToCancel): ([URLSessionWebSocketTask], DispatchSourceTimer?, [Task<Void, Never>]) = lock.withLock {
             isRunning = false
             isStopped = true
             let t = sweepTimer
@@ -159,9 +165,14 @@ public final class RelayWatcher: @unchecked Sendable {
             let all = Array(tasksByURL.values)
             tasksByURL.removeAll()
             subStateByRelay.removeAll()
-            return (all, t)
+            let pendingTasks = Array(deliveryTasks.values)
+            deliveryTasks.removeAll()
+            return (all, t, pendingTasks)
         }
         timer?.cancel()
+        for deliveryTask in tasksToCancel {
+            deliveryTask.cancel()
+        }
         for task in tasks {
             task.cancel(with: .goingAway, reason: nil)
         }
@@ -671,11 +682,16 @@ public final class RelayWatcher: @unchecked Sendable {
         let storeRef = self.store
         for (pubkey, devices) in deliveries {
             for device in devices {
+                guard !lock.withLock({ isStopped }) else { return }
                 guard storeRef.tryBeginDelivery(eventID: eventID, deviceToken: device.token, now: currentNow) else {
                     continue
                 }
                 let initialToken = device.token
-                Task { [weak self] in
+                let taskID = UUID()
+                let deliveryTask = Task { [weak self] in
+                    defer {
+                        self?.removeDeliveryTask(id: taskID)
+                    }
                     guard let self else {
                         storeRef.clearInFlight(eventID: eventID, deviceToken: initialToken)
                         return
@@ -688,7 +704,23 @@ public final class RelayWatcher: @unchecked Sendable {
                         ciphertext: ciphertext
                     )
                 }
+                let shouldCancelImmediately = lock.withLock { () -> Bool in
+                    if isStopped {
+                        return true
+                    }
+                    deliveryTasks[taskID] = deliveryTask
+                    return false
+                }
+                if shouldCancelImmediately {
+                    deliveryTask.cancel()
+                }
             }
+        }
+    }
+
+    private func removeDeliveryTask(id: UUID) {
+        _ = lock.withLock {
+            deliveryTasks.removeValue(forKey: id)
         }
     }
 
@@ -703,6 +735,10 @@ public final class RelayWatcher: @unchecked Sendable {
         for attempt in 0..<totalAttempts {
             let activeDevice: DeviceRegistration
             if attempt == 0 {
+                guard !Task.isCancelled, !lock.withLock({ isStopped }) else {
+                    store.clearInFlight(eventID: eventID, deviceToken: initialDevice.token)
+                    return
+                }
                 activeDevice = initialDevice
             } else {
                 guard !Task.isCancelled, !lock.withLock({ isStopped }) else { return }

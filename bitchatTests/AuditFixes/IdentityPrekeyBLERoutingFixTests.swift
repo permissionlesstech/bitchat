@@ -51,10 +51,6 @@ struct IdentityPrekeyBLERoutingFixTests {
         func first(ofType type: MessageType) -> BitchatPacket? {
             lock.withLock { packets.first { $0.type == type.rawValue } }
         }
-
-        func all(ofType type: MessageType) -> [BitchatPacket] {
-            lock.withLock { packets.filter { $0.type == type.rawValue } }
-        }
     }
 
     private func makeBLEService(

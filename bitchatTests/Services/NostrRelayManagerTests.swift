@@ -2990,14 +2990,8 @@ private final class MockRelaySessionFactory: NostrRelaySessionProtocol, @uncheck
 private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private let pingError: Error?
-    private var _sendError: Error?
-    var sendError: Error? {
-        get { lock.withLock { _sendError } }
-        set { lock.withLock { _sendError = newValue } }
-    }
+    private let sendError: Error?
     private var receiveHandler: (@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)?
-    private var _resumeCallCount = 0
-    var resumeCallCount: Int { lock.withLock { _resumeCallCount } }
     private var _cancelCallCount = 0
     var cancelCallCount: Int { lock.withLock { _cancelCallCount } }
     private var _sentMessages: [URLSessionWebSocketTask.Message] = []
@@ -3015,12 +3009,10 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecke
 
     init(url _: String, pingError: Error? = nil, sendError: Error? = nil) {
         self.pingError = pingError
-        self._sendError = sendError
+        self.sendError = sendError
     }
 
-    func resume() {
-        lock.withLock { _resumeCallCount += 1 }
-    }
+    func resume() {}
 
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         lock.withLock { _cancelCallCount += 1 }
@@ -3040,7 +3032,7 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecke
                 deferredSendCompletions.append(completionHandler)
                 return (false, nil)
             }
-            return (true, _sendError)
+            return (true, sendError)
         }
         if immediateError.shouldCall {
             completionHandler(immediateError.error)
@@ -3051,7 +3043,7 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecke
         let (pending, error): ([@Sendable (Error?) -> Void], Error?) = lock.withLock {
             let copy = deferredSendCompletions
             deferredSendCompletions = []
-            return (copy, _sendError)
+            return (copy, sendError)
         }
         pending.forEach { $0(error) }
     }
