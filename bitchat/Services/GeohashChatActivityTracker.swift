@@ -163,11 +163,8 @@ final class GeohashChatActivityTracker: ObservableObject {
         for (gh, times) in messageTimes where gh != keep {
             // `lastMessages[gh]` tracks the newest timestamp recorded for `gh`,
             // so checking it avoids allocating a filtered `[Date]` per geohash.
-            if let newest = lastMessages[gh]?.timestamp {
-                if !Self.inWindow(newest, cutoff: cutoff, now: now) {
-                    stale.append(gh)
-                }
-            } else if !times.contains(where: { Self.inWindow($0, cutoff: cutoff, now: now) }) {
+            let newestIsCurrent = lastMessages[gh].map { Self.inWindow($0.timestamp, cutoff: cutoff, now: now) } ?? false
+            if !newestIsCurrent && !times.contains(where: { Self.inWindow($0, cutoff: cutoff, now: now) }) {
                 stale.append(gh)
             }
         }
