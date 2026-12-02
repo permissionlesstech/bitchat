@@ -204,6 +204,7 @@ final class ChatGroupCoordinator {
             mentions: nil,
             deliveryStatus: initialStatus
         )
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
         context.appendPrivateMessage(message, to: groupPeerID)
         context.broadcastGroupMessagePayload(payload)
 
@@ -399,9 +400,10 @@ final class ChatGroupCoordinator {
         }
         var admins = group.adminFingerprints
         admins.append(fingerprint)
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
         guard let (rotated, newKey) = context.groupStore.rotateKey(
             groupID: group.groupID,
-            members: enrichedRoutingMembers(group.members, preserving: group.members),
+            members: enrichedRoutingMembers(group.members, preserving: group.members, forGroupID: group.groupID),
             adminFingerprints: admins
         ), let payload = signedStatePayload(for: rotated, key: newKey) else {
             return false
@@ -419,9 +421,10 @@ final class ChatGroupCoordinator {
             return false
         }
         let admins = group.adminFingerprints.filter { $0 != fingerprint }
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
         guard let (rotated, newKey) = context.groupStore.rotateKey(
             groupID: group.groupID,
-            members: enrichedRoutingMembers(group.members, preserving: group.members),
+            members: enrichedRoutingMembers(group.members, preserving: group.members, forGroupID: group.groupID),
             adminFingerprints: admins
         ), let payload = signedStatePayload(for: rotated, key: newKey) else {
             return false
@@ -463,6 +466,7 @@ final class ChatGroupCoordinator {
 
         let myFingerprint = context.myNoiseFingerprint()
 
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
         CrewRadarStore.shared.recordTelemetry(
             groupID: group.groupID,
             memberFingerprint: myFingerprint,
@@ -559,6 +563,7 @@ final class ChatGroupCoordinator {
             senderPeerID: context.myPeerID,
             deliveryStatus: initialStatus
         )
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
         _ = context.appendPrivateMessage(localMessage, to: groupPeerID)
         context.broadcastGroupMessagePayload(sealed)
         if safeLocation != nil {
@@ -713,7 +718,12 @@ final class ChatGroupCoordinator {
         // A monotonically increasing epoch per roster gives the receiver a
         // strict ordering: two out-of-order invite states can no longer share
         // an epoch and last-writer-wins a just-added member back out.
-        let members = enrichedRoutingMembers(group.members + [newMember])
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
+        let members = enrichedRoutingMembers(
+            group.members + [newMember],
+            preserving: group.members,
+            forGroupID: group.groupID
+        )
         guard let (updated, key) = context.groupStore.rotateKey(groupID: group.groupID, members: members),
               let payload = signedStatePayload(for: updated, key: key) else {
             return .error(message: String(localized: "system.group.invite_failed", comment: "Error when building or signing a group invite fails"))
@@ -740,7 +750,12 @@ final class ChatGroupCoordinator {
         guard member.fingerprint != group.creatorFingerprint else {
             return .error(message: String(localized: "system.group.cannot_remove_creator", comment: "Error when the creator tries to remove themselves"))
         }
-        let remaining = enrichedRoutingMembers(group.members.filter { $0.fingerprint != member.fingerprint })
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
+        let remaining = enrichedRoutingMembers(
+            group.members.filter { $0.fingerprint != member.fingerprint },
+            preserving: group.members,
+            forGroupID: group.groupID
+        )
         guard let (rotated, newKey) = context.groupStore.rotateKey(groupID: group.groupID, members: remaining),
               let payload = signedStatePayload(for: rotated, key: newKey) else {
             return .error(message: String(localized: "system.group.rotate_failed", comment: "Error when rotating the group key fails"))
@@ -809,19 +824,20 @@ final class ChatGroupCoordinator {
         }
 
         // Learn the sender's cryptographically bound Nostr pubkey from inside
-        // the encrypted group envelope so BLE-formed groups seamlessly gain
-        // Nostr delivery without allowing another group member to substitute
-        // or hijack routes.
+        // the encrypted group envelope (`SignedNostrBinding`) so BLE-formed
+        // groups seamlessly gain Nostr delivery and verified member provenance
+        // without allowing another member or admin `TLV 0x08` assertion to hijack routes.
         if let learnedNostrHex = plaintext.senderNostrPubkeyHex {
-            let claimedByAnotherMember = group.members.contains {
-                $0.fingerprint != member.fingerprint
-                    && FavoritesPersistenceService.nostrPubkeyHex(from: $0.nostrPubkeyHex) == learnedNostrHex
+            let claimedByAnotherKnownContact = group.members.contains { other in
+                guard other.fingerprint != member.fingerprint else { return false }
+                return context.nostrPubkeyHex(forFingerprint: other.fingerprint) == learnedNostrHex
             }
-            if !claimedByAnotherMember,
-               context.groupStore.updateMemberNostrPubkeys(
+            if !claimedByAnotherKnownContact,
+               context.groupStore.recordVerifiedMemberNostrPubkey(
                    groupID: group.groupID,
-                   updates: [member.fingerprint: learnedNostrHex],
-                   overwriteExisting: false
+                   memberFingerprint: member.fingerprint,
+                   signingKey: member.signingKey,
+                   nostrPubkeyHex: learnedNostrHex
                ) {
                 flushPendingNostrDeliveries()
             }
@@ -960,7 +976,11 @@ private extension ChatGroupCoordinator {
         )
     }
 
-    func enrichedRoutingMembers(_ members: [GroupMember], preserving existing: [GroupMember] = []) -> [GroupMember] {
+    func enrichedRoutingMembers(
+        _ members: [GroupMember],
+        preserving existing: [GroupMember] = [],
+        forGroupID groupID: Data? = nil
+    ) -> [GroupMember] {
         let myFingerprint = context.myNoiseFingerprint()
         let existingPubkeys = Dictionary(
             existing.compactMap { member -> (String, String)? in
@@ -975,6 +995,9 @@ private extension ChatGroupCoordinator {
                 copy.nostrPubkeyHex = context.myNostrPubkeyHex() ?? copy.nostrPubkeyHex ?? existingPubkeys[member.fingerprint]
             } else if let known = context.nostrPubkeyHex(forFingerprint: member.fingerprint) {
                 copy.nostrPubkeyHex = known
+            } else if let groupID,
+                      let verified = context.groupStore.verifiedMemberNostrPubkeyHex(inGroup: groupID, member: copy) {
+                copy.nostrPubkeyHex = verified
             } else if copy.nostrPubkeyHex == nil, let preserved = existingPubkeys[member.fingerprint] {
                 copy.nostrPubkeyHex = preserved
             }
@@ -1172,7 +1195,8 @@ private extension ChatGroupCoordinator {
         sanitizedGroup.name = trimmedName
         sanitizedGroup.members = enrichedRoutingMembers(
             sanitizedGroup.members,
-            preserving: existing?.members ?? []
+            preserving: existing?.members ?? [],
+            forGroupID: state.groupID
         )
         guard context.groupStore.upsert(sanitizedGroup, key: state.key) else {
             SecureLogger.error("Failed to store group state for \(trimmedName)", category: .session)

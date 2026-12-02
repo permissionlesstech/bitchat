@@ -217,18 +217,16 @@ extension ChatViewModel {
         if let noiseKey = nostrPeerRouteStore.noisePublicKey(forNostrPubkey: normalized) {
             return PeerID(hexData: noiseKey)
         }
-        let myFP = myNoiseFingerprint()
+        // Only attribute inbound 1:1 DMs to a group member when the member's own
+        // Ed25519 + BIP-340 Schnorr `SignedNostrBinding` proved ownership of
+        // `normalized` AND matches our authenticated `identityManager` signing key
+        // for that member — never trust third-party `GroupStatePayload.memberRouting`.
         for group in groupStore.groups {
-            if let member = group.members.first(where: {
-                $0.fingerprint != myFP
-                    && FavoritesPersistenceService.nostrPubkeyHex(from: $0.nostrPubkeyHex) == normalized
-            }) {
-                let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
-                if let identity = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
-                    .first(where: { $0.fingerprint == member.fingerprint }) {
-                    return PeerID(hexData: identity.publicKey)
+            for member in group.members {
+                if let verified = verifiedGroupMemberDirectNostrRoute(for: member, in: group),
+                   verified.pubkeyHex == normalized {
+                    return PeerID(hexData: verified.noisePublicKey)
                 }
-                return shortID
             }
         }
         return nil
@@ -625,8 +623,17 @@ final class NostrInboundPipeline: @unchecked Sendable {
                 } else if decrypted.rumorID.count == 64 {
                     messageID = decrypted.rumorID
                 } else {
-                    let seed = "nip17:\(giftWrap.id):\(senderPubkey):\(rumorTimestamp)"
-                    messageID = Data(seed.utf8).sha256Fingerprint()
+                    let canonical = try? NostrEvent(
+                        from: [
+                            "pubkey": senderPubkey,
+                            "created_at": rumorTimestamp,
+                            "kind": NostrProtocol.EventKind.dm.rawValue,
+                            "tags": decrypted.rumorTags,
+                            "content": content
+                        ]
+                    ).withComputedEventId()
+                    messageID = canonical?.id
+                        ?? Data("nip17:\(senderPubkey):\(rumorTimestamp):\(content)".utf8).sha256Fingerprint()
                 }
 
                 await MainActor.run {

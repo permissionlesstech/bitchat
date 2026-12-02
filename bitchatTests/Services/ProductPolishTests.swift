@@ -159,13 +159,25 @@ struct ProductPolishTests {
         let dmPeer = PeerID(str: "0102030405060708")
         let groupPeer = PeerID(str: "group_0102030405060708")
         let geoChatPeer = PeerID(str: "nostr:9q8yy")
+        let geoDMPeer = PeerID(nostr_: String(repeating: "a", count: 64))
 
-        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: publicMsg, privatePeer: nil))
-        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: publicMsg, privatePeer: dmPeer))
-        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: nil))
-        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: geoChatPeer))
-        #expect(EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: dmPeer))
-        #expect(EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: groupPeer))
+        #expect(!EncryptedRemoteMedia.allowsRendering(message: publicMsg, privatePeer: nil))
+        #expect(!EncryptedRemoteMedia.allowsRendering(message: publicMsg, privatePeer: dmPeer))
+        #expect(!EncryptedRemoteMedia.allowsRendering(message: privateMsg, privatePeer: nil))
+        #expect(!EncryptedRemoteMedia.allowsRendering(message: privateMsg, privatePeer: geoChatPeer))
+        #expect(EncryptedRemoteMedia.allowsRendering(message: privateMsg, privatePeer: dmPeer))
+        #expect(EncryptedRemoteMedia.allowsRendering(message: privateMsg, privatePeer: groupPeer))
+        #expect(EncryptedRemoteMedia.allowsRendering(message: privateMsg, privatePeer: geoDMPeer))
+
+        // Automatic fetch requires explicit trust (or own outgoing message) and non-Stealth mode;
+        // unsolicited/unverified DMs and GeoDMs require tap-to-load.
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: publicMsg, privatePeer: dmPeer, isTrustedPeer: true, isStealthMode: false))
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: geoChatPeer, isTrustedPeer: true, isStealthMode: false))
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: dmPeer, isTrustedPeer: false, isStealthMode: false))
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: geoDMPeer, isTrustedPeer: true, isStealthMode: false))
+        #expect(EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: dmPeer, isTrustedPeer: true, isStealthMode: false))
+        #expect(EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: groupPeer, isTrustedPeer: true, isStealthMode: false))
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: dmPeer, isTrustedPeer: true, isStealthMode: true))
     }
 
     @Test @MainActor func panicWipeInvalidatesInFlightEncryptedMediaWrites() async throws {

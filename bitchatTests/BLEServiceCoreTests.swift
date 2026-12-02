@@ -715,23 +715,18 @@ struct BLEServiceCoreTests {
             preseedPeer: false
         )
 
-        // Waiting for the responder's message two proves the candidate was
-        // processed before checking its exact authentication result.
-        let candidateProcessed = await TestHelpers.waitUntil(
-            { outbound.count(ofType: .noiseHandshake) == 1 },
-            timeout: TestConstants.longTimeout
-        )
-        #expect(candidateProcessed)
+        // Non-initial (> 32-byte) handshake frames arriving for an already-established
+        // session must hit the ingress drop guard without emitting a handshake response,
+        // authenticating the link, or quarantining/freezing outbound encryption.
+        await ble._test_drainNoiseMessagePipeline()
+        #expect(outbound.count(ofType: .noiseHandshake) == 0)
         #expect(
             !ble._test_isNoiseAuthenticatedCentral(
                 centralUUID,
                 for: victimPeerID
             )
         )
-        // Ordinary reconnect hardening quarantines the cached transport while
-        // this candidate proves the claimed identity. It must be unavailable
-        // for sending as well as unable to authenticate this ingress link.
-        #expect(!ble.canDeliverSecurely(to: victimPeerID))
+        #expect(ble.canDeliverSecurely(to: victimPeerID))
     }
 
     @Test

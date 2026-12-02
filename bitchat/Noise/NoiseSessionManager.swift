@@ -581,11 +581,6 @@ final class NoiseSessionManager: @unchecked Sendable {
             let isFreshInitiation =
                 message.count == NoiseSecurityConstants.xxInitialMessageSize
                 || existingAtIngress == nil
-                || (
-                    existingAtIngress?.isEstablished() == true
-                    && message.count
-                        > NoiseSecurityConstants.xxInitialMessageSize
-                )
 
             if isFreshInitiation {
                 if let cooldownUntil = slots[peerID]?.quarantineRollbackCooldownUntil {

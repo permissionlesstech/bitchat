@@ -170,6 +170,9 @@ struct GroupStatePayload: Equatable {
     /// and canonical `memberRouting`. Older clients ignore unknown TLV `0x0C`
     /// and continue verifying `signature` (`0x07`) during rolling upgrades.
     let signatureV3: Data?
+    /// True whenever `memberRouting` (`TLV 0x08`) was present on the wire or any
+    /// roster member carries a Nostr routing key, requiring `signatureV3` (`TLV 0x0C`).
+    private let hasMemberRoutingField: Bool
 
     init(
         groupID: Data,
@@ -182,7 +185,8 @@ struct GroupStatePayload: Equatable {
         signerFingerprint: String? = nil,
         crewModeEnabled: Bool = false,
         signature: Data,
-        signatureV3: Data? = nil
+        signatureV3: Data? = nil,
+        hasMemberRoutingField: Bool? = nil
     ) {
         self.groupID = groupID
         self.name = name
@@ -195,6 +199,7 @@ struct GroupStatePayload: Equatable {
         self.crewModeEnabled = crewModeEnabled
         self.signature = signature
         self.signatureV3 = signatureV3
+        self.hasMemberRoutingField = hasMemberRoutingField ?? (Self.encodeMemberRouting(members) != nil)
     }
 
     private enum FieldType: UInt8 {
@@ -402,6 +407,7 @@ struct GroupStatePayload: Equatable {
         var creatorFingerprint: String?
         var signature: Data?
         var signatureV3: Data?
+        var rawMemberRouting: Data?
         var routingByFingerprint: [String: String] = [:]
         var adminFingerprints: [String]?
         var signerFingerprint: String?
@@ -425,16 +431,19 @@ struct GroupStatePayload: Equatable {
             case .signature where value.count == 64:
                 signature = value
             case .memberRouting:
-                if let decodedRouting = Self.decodeMemberRouting(value) {
-                    routingByFingerprint = decodedRouting
-                }
+                guard rawMemberRouting == nil,
+                      let decodedRouting = Self.decodeMemberRouting(value),
+                      !decodedRouting.isEmpty else { return nil }
+                rawMemberRouting = value
+                routingByFingerprint = decodedRouting
             case .adminFingerprints:
                 adminFingerprints = Self.decodeAdminFingerprints(value)
             case .signerFingerprint where value.count == 32:
                 signerFingerprint = value.hexEncodedString()
             case .crewModeEnabled where value.count == 1:
                 crewModeEnabled = value[0] == 0x01
-            case .signatureV3 where value.count == 64:
+            case .signatureV3:
+                guard value.count == 64, signatureV3 == nil else { return nil }
                 signatureV3 = value
             default:
                 break // forward compatible; ignore unknown TLVs
@@ -444,11 +453,17 @@ struct GroupStatePayload: Equatable {
         guard let groupID, let name, let key, let epoch,
               rosterBlob != nil, var resolvedMembers = members, !resolvedMembers.isEmpty,
               let creatorFingerprint, let signature else { return nil }
-        if !routingByFingerprint.isEmpty {
+        if let rawMemberRouting {
             for index in resolvedMembers.indices {
                 if let pubkeyHex = routingByFingerprint[resolvedMembers[index].fingerprint] {
                     resolvedMembers[index].nostrPubkeyHex = pubkeyHex
                 }
+            }
+            // Reject duplicate, non-roster, or non-canonical TLV 0x08 payloads,
+            // and never allow TLV 0x08 without a v3 signature binding it.
+            guard Self.encodeMemberRouting(resolvedMembers) == rawMemberRouting,
+                  signatureV3 != nil else {
+                return nil
             }
         }
         return GroupStatePayload(
@@ -462,7 +477,8 @@ struct GroupStatePayload: Equatable {
             signerFingerprint: signerFingerprint ?? creatorFingerprint,
             crewModeEnabled: crewModeEnabled,
             signature: signature,
-            signatureV3: signatureV3
+            signatureV3: signatureV3,
+            hasMemberRoutingField: rawMemberRouting != nil
         )
     }
 
@@ -582,7 +598,9 @@ struct GroupStatePayload: Equatable {
         guard GroupCrypto.verify(signature: signature, for: legacyContent, publicKey: verificationKey) else {
             return false
         }
-        if let signatureV3 {
+        let routingBlob = Self.encodeMemberRouting(members)
+        if hasMemberRoutingField || routingBlob != nil {
+            guard let signatureV3, signatureV3.count == 64 else { return false }
             let v3Content = GroupStatePayload.signingContentV3(
                 groupID: groupID,
                 epoch: epoch,
@@ -593,7 +611,23 @@ struct GroupStatePayload: Equatable {
                 adminFingerprints: adminFingerprints,
                 signerFingerprint: signerFingerprint,
                 crewModeEnabled: crewModeEnabled,
-                memberRoutingBlob: Self.encodeMemberRouting(members)
+                memberRoutingBlob: routingBlob
+            )
+            return GroupCrypto.verify(signature: signatureV3, for: v3Content, publicKey: verificationKey)
+        }
+        if let signatureV3 {
+            guard signatureV3.count == 64 else { return false }
+            let v3Content = GroupStatePayload.signingContentV3(
+                groupID: groupID,
+                epoch: epoch,
+                key: key,
+                rosterBlob: rosterBlob,
+                name: name,
+                creatorFingerprint: creatorFingerprint,
+                adminFingerprints: adminFingerprints,
+                signerFingerprint: signerFingerprint,
+                crewModeEnabled: crewModeEnabled,
+                memberRoutingBlob: nil
             )
             return GroupCrypto.verify(signature: signatureV3, for: v3Content, publicKey: verificationKey)
         }

@@ -745,7 +745,21 @@ struct NostrProtocol {
         ]
         if let id = dto.id { dict["id"] = id }
         if let sig = dto.sig { dict["sig"] = sig }
-        return try NostrEvent(from: dict)
+        var event = try NostrEvent(from: dict)
+        // Unsigned inner kind-14 NIP-17 rumors have no Schnorr signature, so always
+        // compute the canonical NIP-01 SHA-256 event ID (`[0, pubkey, created_at, kind, tags, content]`).
+        // Reject non-empty claimed IDs that do not match the canonical digest, and populate
+        // the canonical digest when omitted so re-wrapped/multi-relay copies deduplicate.
+        if event.kind == EventKind.dm.rawValue && event.sig == nil {
+            let canonical = try event.withComputedEventId()
+            if !event.id.isEmpty {
+                guard event.id == canonical.id else {
+                    throw NostrError.invalidEvent
+                }
+            }
+            event = canonical
+        }
+        return event
     }
 
     // MARK: - Standard NIP-44 v2 Encryption
