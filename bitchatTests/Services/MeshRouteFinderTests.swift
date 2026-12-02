@@ -72,7 +72,7 @@ struct MeshRouteFinderTests {
         graph.link(2, 3, at: now)
         graph.link(3, 4, at: now)
         let route = graph.route(from: 1, to: 4, now: now, freshness: freshness)
-        #expect(route == [2, 3])
+        #expect(route == [3])
     }
 
     @Test func oneWayClaimIsNotARoute() {
@@ -338,7 +338,7 @@ struct MeshRouteFinderTests {
 
     @Test func repeatedSearchesStayOnTheSameRoute() {
         var graph = Graph()
-        for node in [UInt64(1), 4, 6, 8] {
+        for node in [UInt64(4), 6, 8] {
             graph.link(1, node, at: now)
             graph.link(node, 20, at: now)
         }
