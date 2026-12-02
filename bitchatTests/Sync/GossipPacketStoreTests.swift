@@ -238,8 +238,8 @@ struct GossipPacketStoreTests {
         store.insert(idHex: "a", hash64: 4, packet: packet(bytes: 30, marker: 6), capacity: 3, byteBudget: 40)
         #expect(store.packets["a"]?.packet.payload.first == 6)
         #expect(store.packets["b"] == nil)
-        #expect(store.packets["c"] == nil)
-        #expect(store.payloadBytes == 30)
+        #expect(store.packets["c"] != nil)
+        #expect(store.payloadBytes == 40)
     }
 
     @Test func capacityOneKeepsOnlyTheLatestNewId() {

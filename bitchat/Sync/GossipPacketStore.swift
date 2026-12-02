@@ -25,6 +25,7 @@ struct GossipPacketStore {
     mutating func insert(idHex: String, hash64: UInt64, packet: BitchatPacket, capacity: Int, byteBudget: Int) {
         guard capacity > 0, byteBudget > 0, packet.payload.count <= byteBudget else { return }
         let entry = GossipStoredPacket(packet: packet, hash64: hash64)
+        let refreshing = packets[idHex] != nil
         if let existing = packets[idHex] {
             payloadBytes += packet.payload.count - existing.packet.payload.count
             packets[idHex] = entry
@@ -33,7 +34,13 @@ struct GossipPacketStore {
             order.append(idHex)
             payloadBytes += packet.payload.count
         }
-        evictOverflow(protecting: idHex, capacity: capacity, byteBudget: byteBudget)
+        let overCap = activeOrderCount > capacity || payloadBytes > byteBudget
+        guard overCap else { return }
+        if refreshing {
+            evictOverflow(protecting: idHex, capacity: capacity, byteBudget: byteBudget)
+        } else {
+            evictOldestUntilWithinCaps(capacity: capacity, byteBudget: byteBudget)
+        }
     }
 
     func freshCount(isFresh: (BitchatPacket) -> Bool) -> Int {
@@ -84,6 +91,24 @@ struct GossipPacketStore {
 
     mutating func removeExpired(isFresh: (BitchatPacket) -> Bool) {
         remove { !isFresh($0) }
+    }
+
+    /// New ids sit at the tail, so dropping the head is enough and stays
+    /// amortized constant time. A refresh that grows past the budget still
+    /// uses the protecting scan, because that id may be the oldest one.
+    private mutating func evictOldestUntilWithinCaps(capacity: Int, byteBudget: Int) {
+        while activeOrderCount > capacity || payloadBytes > byteBudget {
+            guard orderHead < order.count else { break }
+            let key = order[orderHead]
+            orderHead += 1
+            if let entry = packets.removeValue(forKey: key) {
+                payloadBytes -= entry.packet.payload.count
+            }
+        }
+        if orderHead > 64 && orderHead * 2 > order.count {
+            order.removeFirst(orderHead)
+            orderHead = 0
+        }
     }
 
     private mutating func evictOverflow(protecting protected: String, capacity: Int, byteBudget: Int) {
