@@ -332,7 +332,10 @@ final class GeoRelayDirectory {
 
     /// Returns up to `count` relay URLs (wss://) closest to the geohash center.
     func closestRelays(toGeohash geohash: String, count: Int = 5) -> [String] {
-        guard count > 0 else { return [] }
+        // `decodeCenter` skips bytes it does not recognise and, for an empty
+        // string, returns (0, 0). A channel name that is not a geohash would
+        // otherwise rank relays around the Gulf of Guinea.
+        guard count > 0, Geohash.isValidGeohash(geohash) else { return [] }
         let key = ClosestRelaysCacheKey(geohash: geohash, count: count)
         if let cached = closestRelaysCache[key] {
             return cached

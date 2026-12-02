@@ -211,6 +211,27 @@ final class GeoRelayDirectoryTests: XCTestCase {
         )
     }
 
+    func test_closestRelays_rejectsAGeohashThatDoesNotDecode() {
+        let harness = makeHarness(
+            cacheCSV: """
+            relay url,lat,lon
+            null.example,0,0
+            far.example,40,40
+            """
+        )
+        let directory = GeoRelayDirectory(dependencies: harness.dependencies)
+
+        XCTAssertEqual(directory.closestRelays(toGeohash: "", count: 5), [])
+        XCTAssertEqual(directory.closestRelays(toGeohash: "!!!", count: 5), [])
+        XCTAssertEqual(directory.closestRelays(toGeohash: "u4pr!!", count: 5), [])
+
+        let geohash = Geohash.encode(latitude: 0, longitude: 0, precision: 4)
+        XCTAssertEqual(
+            directory.closestRelays(toGeohash: geohash, count: 1),
+            ["wss://null.example"]
+        )
+    }
+
     func test_fetchSuccess_postsDirectoryRefreshNotification() async {
         let harness = makeHarness(fetchCSV: """
         relay url,lat,lon
