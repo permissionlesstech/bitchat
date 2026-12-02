@@ -24,432 +24,13 @@ import BitFoundation
 import BitLogger
 import Combine
 import CryptoKit
-import Foundation
+@preconcurrency import Foundation
 import Security
 import Tor
 #if os(iOS)
 import UIKit
 #endif
 
-enum PushWakeupRegistrationState: Equatable, Sendable {
-    case disabled
-    case awaitingToken
-    case registering
-    case registered(gatewayHost: String, updatedAt: Date)
-    case failed(String)
-}
-
-enum PushWakeupFetchOutcome: Equatable, Sendable {
-    case newData
-    case noData
-    case failed
-}
-
-enum PushWakeupSettings {
-    static let enabledKey = "bitchat.pushWakeup.enabled"
-    static let gatewayURLKey = "bitchat.pushWakeup.gatewayURL"
-    static let registeredGatewayURLKey = "bitchat.pushWakeup.registeredGatewayURL"
-    static let lastSyncedAtKey = "bitchat.pushWakeup.lastSyncedAt"
-    static let defaultGatewayURL = "https://bitchat-push.fly.dev"
-    /// Refresh active registrations every 7 days so they never hit the gateway's 30-day inactivity TTL.
-    static let registrationRefreshInterval: TimeInterval = 7 * 24 * 60 * 60
-    /// APNs only accepts pushes signed with the app publisher's `.p8` key, so
-    /// Release / App Store builds pin to Permissionless Tech's default gateway;
-    /// Debug builds retain custom URL overrides for local/staging development.
-    static var allowsCustomGatewayURL: Bool {
-        #if DEBUG
-        return true
-        #else
-        return false
-        #endif
-    }
-    #if os(iOS)
-    static let bgRefreshTaskIdentifier = "chat.bitchat.refresh"
-    #endif
-
-    static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
-        guard PrivacyModeSettings.currentMode(in: defaults) != .stealth else { return false }
-        return defaults.bool(forKey: enabledKey)
-    }
-
-    static func setEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
-        defaults.set(enabled && PrivacyModeSettings.currentMode(in: defaults) != .stealth, forKey: enabledKey)
-    }
-
-    static func gatewayURL(in defaults: UserDefaults = .standard) -> String {
-        defaults.string(forKey: gatewayURLKey) ?? ""
-    }
-
-    static func registeredGatewayURL(in defaults: UserDefaults = .standard) -> String {
-        defaults.string(forKey: registeredGatewayURLKey) ?? ""
-    }
-
-    static func setRegisteredGatewayURL(_ url: String, in defaults: UserDefaults = .standard) {
-        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            defaults.removeObject(forKey: registeredGatewayURLKey)
-        } else {
-            defaults.set(trimmed, forKey: registeredGatewayURLKey)
-        }
-    }
-
-    static func lastSyncedAt(in defaults: UserDefaults = .standard) -> Date? {
-        guard defaults.object(forKey: lastSyncedAtKey) != nil else { return nil }
-        let ts = defaults.double(forKey: lastSyncedAtKey)
-        return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
-    }
-
-    static func setLastSyncedAt(_ date: Date?, in defaults: UserDefaults = .standard) {
-        if let date {
-            defaults.set(date.timeIntervalSince1970, forKey: lastSyncedAtKey)
-        } else {
-            defaults.removeObject(forKey: lastSyncedAtKey)
-        }
-    }
-
-    /// Returns the effective push gateway URL: pinned to Permissionless Tech's
-    /// default gateway (`https://bitchat-push.fly.dev`) in Release builds, and
-    /// user-overridable in Debug builds.
-    static func effectiveGatewayURL(
-        in defaults: UserDefaults = .standard,
-        allowCustom: Bool = allowsCustomGatewayURL
-    ) -> String {
-        guard allowCustom else { return defaultGatewayURL }
-        let saved = gatewayURL(in: defaults).trimmingCharacters(in: .whitespacesAndNewlines)
-        return saved.isEmpty ? defaultGatewayURL : saved
-    }
-
-    static func setGatewayURL(_ url: String, in defaults: UserDefaults = .standard) {
-        defaults.set(url.trimmingCharacters(in: .whitespacesAndNewlines), forKey: gatewayURLKey)
-    }
-
-    static func reset(in defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: enabledKey)
-        defaults.removeObject(forKey: gatewayURLKey)
-        defaults.removeObject(forKey: registeredGatewayURLKey)
-        defaults.removeObject(forKey: lastSyncedAtKey)
-    }
-}
-
-struct PushAuthenticatedHandoff: Codable, Equatable, Sendable {
-    let id: String
-    let recipientPubkeyHex: String
-    let senderPubkeyHex: String
-    let peerID: String?
-    let rumorID: String?
-    let rumorTimestamp: Int?
-    let decryptedContent: String?
-    let storedAt: Int
-}
-
-/// Bridges minimal decryption material and display preferences between the main app
-/// and `bitchatNotificationServiceExtension` via the shared App Group and shared
-/// Keychain access group (`$(AppIdentifierPrefix)chat.bitchat.push`).
-///
-/// Only populated when opt-in push wake-ups are enabled in Everyday Mode, and wiped
-/// immediately when push is disabled, Stealth Mode activates, or Panic Wipe runs.
-enum PushNotificationExtensionBridge {
-    static let appGroupSuiteName = "group.\(BitchatApp.bundleID)"
-    #if os(iOS)
-    static let keychainService = "\(BitchatApp.bundleID).pushExt"
-    static let keychainAccount = "nostrPrivateKey"
-    static let keychainAccessGroupSuffix = "\(BitchatApp.bundleID).push"
-    #endif
-
-    static let hidePreviewsKey = "pushExt.hideMessagePreviews"
-    static let persistHistoryKey = "pushExt.persistPrivateHistory"
-    static let peerNamesKey = "pushExt.peerNames"
-    static let peerIDsKey = "pushExt.peerIDs"
-    static let blockedPubkeysKey = "pushExt.blockedPubkeys"
-    static let mutedPubkeysKey = "pushExt.mutedPubkeys"
-    static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
-    static let seenEventIDsKey = "pushExt.seenEventIDs"
-    static let pendingHandoffsKey = "pushExt.pendingHandoffs"
-    private static let handoffTTLSeconds = 24 * 60 * 60
-    private static let maxSeenEventIDs = 256
-
-    private static var sharedDefaults: UserDefaults? {
-        #if DEBUG
-        if TestEnvironment.isRunningTests { return nil }
-        #endif
-        return UserDefaults(suiteName: appGroupSuiteName)
-    }
-
-    #if os(iOS)
-    private static var resolvedKeychainAccessGroup: String? {
-        // Use Team ID prefix when available (matches $(AppIdentifierPrefix)chat.bitchat.push).
-        if let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String, !prefix.isEmpty {
-            return "\(prefix)\(keychainAccessGroupSuffix)"
-        }
-        return nil
-    }
-    #endif
-
-    static func sync(
-        nostrPrivateKey: Data,
-        hideMessagePreviews: Bool = NotificationPrivacySettings.hideMessagePreviews,
-        persistPrivateHistory: Bool = PrivacyModeSettings.persistPrivateHistory,
-        peerNames: [String: String]? = nil,
-        peerIDs: [String: String]? = nil,
-        blockedPubkeys: [String]? = nil,
-        mutedPubkeys: [String]? = nil,
-        in defaults: UserDefaults? = nil
-    ) {
-        if defaults == nil {
-            #if DEBUG
-            if TestEnvironment.isRunningTests { return }
-            #endif
-            savePrivateKeyToSharedKeychain(nostrPrivateKey)
-        }
-        guard let store = defaults ?? sharedDefaults else { return }
-        store.set(hideMessagePreviews, forKey: hidePreviewsKey)
-        store.set(persistPrivateHistory, forKey: persistHistoryKey)
-        if !persistPrivateHistory {
-            pruneContentBearingHandoffs(in: store, nostrPrivateKey: nostrPrivateKey)
-        }
-        if let peerNames {
-            store.set(peerNames, forKey: peerNamesKey)
-        }
-        if let peerIDs {
-            store.set(peerIDs, forKey: peerIDsKey)
-        }
-        if let blockedPubkeys {
-            store.set(blockedPubkeys, forKey: blockedPubkeysKey)
-        }
-        if let mutedPubkeys {
-            store.set(mutedPubkeys, forKey: mutedPubkeysKey)
-        }
-    }
-
-    private static func pruneContentBearingHandoffs(in store: UserDefaults, nostrPrivateKey: Data) {
-        guard let raw = store.data(forKey: pendingHandoffsKey) else { return }
-        guard nostrPrivateKey.count == 32,
-              let box = try? ChaChaPoly.SealedBox(combined: raw),
-              let plaintext = try? ChaChaPoly.open(
-                  box,
-                  using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
-              ),
-              let handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
-            store.removeObject(forKey: pendingHandoffsKey)
-            return
-        }
-        guard handoffs.contains(where: { $0.decryptedContent != nil }) else {
-            // Preserve metadata-only handoffs so cold-launch notification taps still route in RAM-only mode.
-            return
-        }
-        let metadataOnly = handoffs.filter { $0.decryptedContent == nil }
-        if metadataOnly.isEmpty {
-            store.removeObject(forKey: pendingHandoffsKey)
-        } else if let resealed = sealAuthenticatedHandoffs(metadataOnly, nostrPrivateKey: nostrPrivateKey) {
-            store.set(resealed, forKey: pendingHandoffsKey)
-        } else {
-            store.removeObject(forKey: pendingHandoffsKey)
-        }
-    }
-
-    static func syncHideMessagePreviews(_ hide: Bool) {
-        sharedDefaults?.set(hide, forKey: hidePreviewsKey)
-    }
-
-    static func syncPersistPrivateHistory(_ persist: Bool, in defaults: UserDefaults? = nil) {
-        guard let store = defaults ?? sharedDefaults else { return }
-        store.set(persist, forKey: persistHistoryKey)
-        if !persist {
-            store.removeObject(forKey: pendingHandoffsKey)
-        }
-    }
-
-    static func clearAll(in defaults: UserDefaults? = nil) {
-        if defaults == nil {
-            #if DEBUG
-            if TestEnvironment.isRunningTests { return }
-            #endif
-            deletePrivateKeyFromSharedKeychain()
-        }
-        guard let store = defaults ?? sharedDefaults else { return }
-        store.removeObject(forKey: hidePreviewsKey)
-        store.removeObject(forKey: persistHistoryKey)
-        store.removeObject(forKey: peerNamesKey)
-        store.removeObject(forKey: peerIDsKey)
-        store.removeObject(forKey: blockedPubkeysKey)
-        store.removeObject(forKey: mutedPubkeysKey)
-        store.removeObject(forKey: deliveredEventIDsKey)
-        store.removeObject(forKey: seenEventIDsKey)
-        store.removeObject(forKey: pendingHandoffsKey)
-    }
-
-    /// Derives the ChaCha20-Poly1305 sealing key for `pendingHandoffs` from the
-    /// user's 32-byte Nostr private key (matching `NotificationService`).
-    static func handoffSealingKey(nostrPrivateKey: Data) -> SymmetricKey {
-        HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: nostrPrivateKey),
-            salt: Data("bitchat-push-handoff-v1".utf8),
-            info: Data("pending-handoffs".utf8),
-            outputByteCount: 32
-        )
-    }
-
-    /// Seals an array of authenticated handoffs with ChaCha20-Poly1305 so no
-    /// decrypted DM content ever lands unencrypted in App Group `UserDefaults`.
-    static func sealAuthenticatedHandoffs(
-        _ handoffs: [PushAuthenticatedHandoff],
-        nostrPrivateKey: Data
-    ) -> Data? {
-        guard nostrPrivateKey.count == 32,
-              let encoded = try? JSONEncoder().encode(handoffs),
-              let sealed = try? ChaChaPoly.seal(
-                  encoded,
-                  using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
-              ) else {
-            return nil
-        }
-        return sealed.combined
-    }
-
-    /// Consumes a one-time ChaCha20-Poly1305-sealed authenticated push handoff
-    /// stored by `bitchatNotificationServiceExtension` inside the app-owned App
-    /// Group container after verifying the kind-13 Seal's Schnorr signature.
-    static func consumeAuthenticatedHandoff(
-        id: String,
-        expectedRecipientPubkeyHex: String,
-        nostrPrivateKey: Data,
-        now: Date = Date(),
-        in defaults: UserDefaults? = nil
-    ) -> PushAuthenticatedHandoff? {
-        let normalizedRecipient = expectedRecipientPubkeyHex.lowercased()
-        guard !id.isEmpty,
-              normalizedRecipient.count == 64,
-              nostrPrivateKey.count == 32,
-              let store = defaults ?? sharedDefaults,
-              let raw = store.data(forKey: pendingHandoffsKey) else {
-            return nil
-        }
-
-        let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
-        guard let box = try? ChaChaPoly.SealedBox(combined: raw),
-              let plaintext = try? ChaChaPoly.open(box, using: sealingKey),
-              var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
-            return nil
-        }
-
-        let nowSeconds = Int(now.timeIntervalSince1970)
-        let originalCount = handoffs.count
-        handoffs.removeAll { entry in
-            let age = nowSeconds - entry.storedAt
-            return age > handoffTTLSeconds || age < -900
-        }
-
-        var matched: PushAuthenticatedHandoff?
-        if let idx = handoffs.firstIndex(where: { $0.id == id }) {
-            let candidate = handoffs.remove(at: idx)
-            if candidate.recipientPubkeyHex.lowercased() == normalizedRecipient,
-               candidate.senderPubkeyHex.count == 64 {
-                matched = candidate
-            }
-        }
-
-        if matched != nil || handoffs.count != originalCount {
-            if handoffs.isEmpty {
-                store.removeObject(forKey: pendingHandoffsKey)
-            } else if let sealed = sealAuthenticatedHandoffs(handoffs, nostrPrivateKey: nostrPrivateKey) {
-                store.set(sealed, forKey: pendingHandoffsKey)
-            }
-        }
-        return matched
-    }
-
-    /// Returns `true` (and consumes all matching markers) if
-    /// `bitchatNotificationServiceExtension` already decrypted and displayed a
-    /// notification for any of the given IDs (outer gift-wrap ID, rumor ID, or
-    /// embedded BitChat message ID).
-    static func consumeDeliveredEventIDs(_ eventIDs: [String], in defaults: UserDefaults? = nil) -> Bool {
-        let candidates = Set(eventIDs.filter { !$0.isEmpty })
-        guard !candidates.isEmpty, let store = defaults ?? sharedDefaults else { return false }
-        var ids = store.stringArray(forKey: deliveredEventIDsKey) ?? []
-        let originalCount = ids.count
-        ids.removeAll { candidates.contains($0) }
-        guard ids.count != originalCount else { return false }
-        store.set(ids, forKey: deliveredEventIDsKey)
-        return true
-    }
-
-    /// Records event/message IDs already processed by the main app into the shared
-    /// App Group ring buffer so `bitchatNotificationServiceExtension` suppresses
-    /// duplicate alerts if a relay/gateway delivers the same DM late.
-    static func recordSeenEventIDs(_ eventIDs: [String], in defaults: UserDefaults? = nil) {
-        let nonEmpty = eventIDs.filter { !$0.isEmpty }
-        guard !nonEmpty.isEmpty else { return }
-        if defaults == nil {
-            guard PushWakeupSettings.isEnabled() else { return }
-        }
-        guard let store = defaults ?? sharedDefaults else { return }
-        var seen = store.stringArray(forKey: seenEventIDsKey) ?? []
-        var mutated = false
-        for id in nonEmpty where !seen.contains(id) {
-            seen.append(id)
-            mutated = true
-        }
-        guard mutated else { return }
-        if seen.count > maxSeenEventIDs {
-            seen.removeFirst(seen.count - maxSeenEventIDs)
-        }
-        store.set(seen, forKey: seenEventIDsKey)
-    }
-
-    private static func savePrivateKeyToSharedKeychain(_ keyData: Data) {
-        guard keyData.count == 32 else { return }
-        #if os(iOS)
-        var matchQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
-        ]
-        if let group = resolvedKeychainAccessGroup {
-            matchQuery[kSecAttrAccessGroup as String] = group
-        }
-        let attrs: [String: Any] = [
-            kSecValueData as String: keyData,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
-        var status = SecItemUpdate(matchQuery as CFDictionary, attrs as CFDictionary)
-        if status == errSecItemNotFound {
-            var addQuery = matchQuery
-            addQuery[kSecValueData as String] = keyData
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            status = SecItemAdd(addQuery as CFDictionary, nil)
-        }
-        // If explicit access group returned -34018 on an unsigned/simulator build, retry without access group.
-        if status == errSecMissingEntitlement, matchQuery[kSecAttrAccessGroup as String] != nil {
-            SecureLogger.warning("PushExtBridge: shared Keychain access group returned -34018, retrying default group", category: .push)
-            matchQuery.removeValue(forKey: kSecAttrAccessGroup as String)
-            status = SecItemUpdate(matchQuery as CFDictionary, attrs as CFDictionary)
-            if status == errSecItemNotFound {
-                var addQuery = matchQuery
-                addQuery[kSecValueData as String] = keyData
-                addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-                status = SecItemAdd(addQuery as CFDictionary, nil)
-            }
-        }
-        SecureLogger.info("PushExtBridge: synced Nostr key to shared Keychain (status=\(status), group=\(resolvedKeychainAccessGroup ?? "default"))", category: .push)
-        #endif
-    }
-
-    private static func deletePrivateKeyFromSharedKeychain() {
-        #if os(iOS)
-        var query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
-        ]
-        if let group = resolvedKeychainAccessGroup {
-            query[kSecAttrAccessGroup as String] = group
-            _ = SecItemDelete(query as CFDictionary)
-            query.removeValue(forKey: kSecAttrAccessGroup as String)
-        }
-        _ = SecItemDelete(query as CFDictionary)
-        #endif
-    }
-}
 
 @MainActor
 final class PushWakeupService: ObservableObject {
@@ -463,6 +44,16 @@ final class PushWakeupService: ObservableObject {
         let torEnabled: Bool
     }
 
+    struct ExtensionBridgeSyncPayload: Equatable, Sendable {
+        let nostrPrivateKey: Data
+        let hideMessagePreviews: Bool
+        let persistPrivateHistory: Bool
+        let peerNames: [String: String]
+        let peerIDs: [String: String]
+        let blockedPubkeys: [String]
+        let mutedPubkeys: [String]
+    }
+
     struct Dependencies: Sendable {
         var isNetworkActivationAllowed: @Sendable () async -> Bool
         var isTorEnabled: @Sendable () -> Bool
@@ -474,6 +65,9 @@ final class PushWakeupService: ObservableObject {
         var currentNostrIdentity: @Sendable () -> NostrIdentity?
         var requestSystemPushRegistration: @MainActor @Sendable () -> Void
         var unregisterSystemPushRegistration: @MainActor @Sendable () -> Void
+        var favorites: @MainActor @Sendable () -> [Data: FavoritesPersistenceService.FavoriteRelationship]
+        var blockedNostrPubkeys: @MainActor @Sendable () -> Set<String>
+        var syncExtensionBridge: @MainActor @Sendable (ExtensionBridgeSyncPayload) -> Void
         var now: @Sendable () -> Date
 
         init(
@@ -487,6 +81,23 @@ final class PushWakeupService: ObservableObject {
             currentNostrIdentity: @escaping @Sendable () -> NostrIdentity?,
             requestSystemPushRegistration: @escaping @MainActor @Sendable () -> Void,
             unregisterSystemPushRegistration: @escaping @MainActor @Sendable () -> Void = {},
+            favorites: @escaping @MainActor @Sendable () -> [Data: FavoritesPersistenceService.FavoriteRelationship] = {
+                FavoritesPersistenceService.shared.favorites
+            },
+            blockedNostrPubkeys: @escaping @MainActor @Sendable () -> Set<String> = {
+                LocalWebOfTrustService.shared.blockedNostrPubkeys()
+            },
+            syncExtensionBridge: @escaping @MainActor @Sendable (ExtensionBridgeSyncPayload) -> Void = { payload in
+                PushNotificationExtensionBridge.sync(
+                    nostrPrivateKey: payload.nostrPrivateKey,
+                    hideMessagePreviews: payload.hideMessagePreviews,
+                    persistPrivateHistory: payload.persistPrivateHistory,
+                    peerNames: payload.peerNames,
+                    peerIDs: payload.peerIDs,
+                    blockedPubkeys: payload.blockedPubkeys,
+                    mutedPubkeys: payload.mutedPubkeys
+                )
+            },
             now: @escaping @Sendable () -> Date
         ) {
             self.isNetworkActivationAllowed = isNetworkActivationAllowed
@@ -499,6 +110,9 @@ final class PushWakeupService: ObservableObject {
             self.currentNostrIdentity = currentNostrIdentity
             self.requestSystemPushRegistration = requestSystemPushRegistration
             self.unregisterSystemPushRegistration = unregisterSystemPushRegistration
+            self.favorites = favorites
+            self.blockedNostrPubkeys = blockedNostrPubkeys
+            self.syncExtensionBridge = syncExtensionBridge
             self.now = now
         }
 
@@ -586,8 +200,8 @@ final class PushWakeupService: ObservableObject {
     private let defaults: UserDefaults
     private let dependencies: Dependencies
     private var wipeGeneration: UInt64 = 0
-    private var blockedUsersObserver: NSObjectProtocol?
-    private var mutedChatsObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var blockedUsersObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var mutedChatsObserver: NSObjectProtocol?
     private var blockedNostrPubkeysProvider: (() -> Set<String>)?
     private var isFingerprintBlockedProvider: ((String) -> Bool)?
     private var nostrKeyMappingProvider: (@MainActor () -> [PeerID: String])?
@@ -910,13 +524,13 @@ final class PushWakeupService: ObservableObject {
         var names: [String: String] = [:]
         var peerIDs: [String: String] = [:]
         var blockedPubkeys = Set(
-            (blockedNostrPubkeysProvider?() ?? LocalWebOfTrustService.shared.blockedNostrPubkeys())
+            (blockedNostrPubkeysProvider?() ?? dependencies.blockedNostrPubkeys())
                 .map { $0.lowercased() }
         )
         let mutedKeys = InboxMutedChats.mutedKeys(in: defaults)
         var mutedPubkeys = Set<String>()
 
-        for fav in FavoritesPersistenceService.shared.favorites.values {
+        for fav in dependencies.favorites().values {
             guard let rawNostr = fav.peerNostrPublicKey, !rawNostr.isEmpty else { continue }
             let hex: String?
             if rawNostr.hasPrefix("npub1"),
@@ -953,14 +567,16 @@ final class PushWakeupService: ObservableObject {
                 }
             }
         }
-        PushNotificationExtensionBridge.sync(
-            nostrPrivateKey: identity.privateKey,
-            hideMessagePreviews: NotificationPrivacySettings.hideMessagePreviews,
-            persistPrivateHistory: PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults),
-            peerNames: names,
-            peerIDs: peerIDs,
-            blockedPubkeys: Array(blockedPubkeys),
-            mutedPubkeys: Array(mutedPubkeys)
+        dependencies.syncExtensionBridge(
+            ExtensionBridgeSyncPayload(
+                nostrPrivateKey: identity.privateKey,
+                hideMessagePreviews: NotificationPrivacySettings.hideMessagePreviews,
+                persistPrivateHistory: PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults),
+                peerNames: names,
+                peerIDs: peerIDs,
+                blockedPubkeys: Array(blockedPubkeys),
+                mutedPubkeys: Array(mutedPubkeys)
+            )
         )
     }
 
@@ -1191,7 +807,7 @@ final class PushWakeupService: ObservableObject {
     /// and post local notifications, flushes history, and disconnects cleanly.
     func performBackgroundWakeFetch(
         budgetSeconds: TimeInterval = 18.0,
-        fetchAction: @escaping @MainActor () async -> Int
+        fetchAction: @escaping @MainActor @Sendable () async -> Int
     ) async -> PushWakeupFetchOutcome {
         let gen = wipeGeneration
         guard !dependencies.isStealthMode(),
@@ -1199,13 +815,16 @@ final class PushWakeupService: ObservableObject {
               await dependencies.isNetworkActivationAllowed() else {
             return .noData
         }
+        let isTorEnabled = dependencies.isTorEnabled
+        let awaitTorReady = dependencies.awaitTorReady
         let receivedCount = await withTaskGroup(of: Int?.self) { group in
-            group.addTask { @MainActor in
-                if self.dependencies.isTorEnabled() {
-                    let ready = await self.dependencies.awaitTorReady()
-                    guard ready, !Task.isCancelled, self.wipeGeneration == gen else { return nil }
+            group.addTask {
+                if isTorEnabled() {
+                    let ready = await awaitTorReady()
+                    guard ready, !Task.isCancelled else { return nil }
                 }
-                guard self.wipeGeneration == gen else { return nil }
+                let stillValid = await MainActor.run { self.wipeGeneration == gen }
+                guard stillValid, !Task.isCancelled else { return nil }
                 return await fetchAction()
             }
             group.addTask {

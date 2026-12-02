@@ -553,7 +553,7 @@ struct NoiseCoverageTests {
 
         let didEstablish = await TestHelpers.waitUntil(
             { establishedRecorder.establishedCount == 2 },
-            timeout: 5.0
+            timeout: TestConstants.settleTimeout
         )
         #expect(didEstablish)
         #expect(establishedRecorder.establishedPeerIDs.contains(alicePeerID))
@@ -572,7 +572,7 @@ struct NoiseCoverageTests {
 
         let didFail = await TestHelpers.waitUntil(
             { failureRecorder.failureCount == 1 },
-            timeout: 5.0
+            timeout: TestConstants.settleTimeout
         )
         #expect(didFail)
         #expect(failingManager.getSession(for: charliePeerID) == nil)
@@ -757,7 +757,7 @@ struct NoiseCoverageTests {
         decryptThread.name = "NoiseCoverageTests.staleDecrypt.decrypt"
         decryptThread.qualityOfService = .userInitiated
         decryptThread.start()
-        try #require(oldSession.waitForDecryptStart(timeout: 5))
+        try #require(oldSession.waitForDecryptStart(timeout: TestConstants.settleTimeout))
 
         let promotionStarted = DispatchSemaphore(value: 0)
         let promotionResult = ConcurrentTestResult<Data?>()

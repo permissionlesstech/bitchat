@@ -247,7 +247,7 @@ extension BLEService: CBPeripheralManagerDelegate {
     }
 
     func drainPendingNotifications(logPrefix: String) {
-        let work = { [weak self] in
+        let work: @Sendable () -> Void = { [weak self] in
             guard let self = self,
                   let characteristic = self.characteristic,
                   !self.pendingNotifications.isEmpty else { return }

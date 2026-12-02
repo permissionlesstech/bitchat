@@ -70,29 +70,25 @@ final class NoiseRateLimiterTests: XCTestCase {
 
     // MARK: - Peer-map retention
 
-    /// Drives the limiter's clock so window expiry is observable.
-    private final class TestClock: @unchecked Sendable {
-        private let lock = NSLock()
-        private var _now: Date
-        init(_ start: Date) { _now = start }
-        var now: Date { lock.withLock { _now } }
-        func advance(_ seconds: TimeInterval) { lock.withLock { _now += seconds } }
+    private func makeLimiter() -> (limiter: NoiseRateLimiter, advance: (TimeInterval) -> Void) {
+        var current = ContinuousClock.now
+        let limiter = NoiseRateLimiter(now: { current })
+        return (limiter, { seconds in
+            current = current.advanced(by: .seconds(seconds))
+        })
     }
 
     func test_handshakeMap_doesNotRetainPeersPastTheirWindow() {
-        let clock = TestClock(Date(timeIntervalSince1970: 10_000))
-        let limiter = NoiseRateLimiter(now: { clock.now })
+        let (limiter, advance) = makeLimiter()
 
-        // A burst of one-shot peers, each handshaking once and never returning.
-        // Stay inside the global per-minute budget so every one is admitted.
+        // Stay inside the global per-minute budget so every peer is admitted.
         let peerCount = 20
         for index in 0..<peerCount {
             XCTAssertTrue(limiter.allowHandshake(from: makePeerID(index + 1)))
         }
         XCTAssertEqual(limiter.trackedHandshakePeerCount, peerCount)
 
-        // Past the one-minute handshake window, none of them is still relevant.
-        clock.advance(NoiseSecurityConstants.handshakeRateLimitWindow + 1)
+        advance(NoiseSecurityConstants.handshakeRateLimitWindow + 1)
         XCTAssertTrue(limiter.allowHandshake(from: makePeerID(200)))
 
         XCTAssertEqual(
@@ -103,8 +99,7 @@ final class NoiseRateLimiterTests: XCTestCase {
     }
 
     func test_messageMap_doesNotRetainPeersPastTheirWindow() {
-        let clock = TestClock(Date(timeIntervalSince1970: 20_000))
-        let limiter = NoiseRateLimiter(now: { clock.now })
+        let (limiter, advance) = makeLimiter()
 
         let peerCount = 10
         for index in 0..<peerCount {
@@ -112,7 +107,7 @@ final class NoiseRateLimiterTests: XCTestCase {
         }
         XCTAssertEqual(limiter.trackedMessagePeerCount, peerCount)
 
-        clock.advance(NoiseSecurityConstants.messageRateLimitWindow + 1)
+        advance(NoiseSecurityConstants.messageRateLimitWindow + 1)
         XCTAssertTrue(limiter.allowMessage(from: makePeerID(200)))
 
         XCTAssertEqual(
@@ -123,28 +118,24 @@ final class NoiseRateLimiterTests: XCTestCase {
     }
 
     func test_pruningUsesEachMapsWindow() {
-        let clock = TestClock(Date(timeIntervalSince1970: 25_000))
-        let limiter = NoiseRateLimiter(now: { clock.now })
+        let (limiter, advance) = makeLimiter()
         let peerID = makePeerID(1)
         XCTAssertTrue(limiter.allowHandshake(from: peerID))
         XCTAssertTrue(limiter.allowMessage(from: peerID))
 
-        clock.advance(NoiseSecurityConstants.messageRateLimitWindow)
+        advance(NoiseSecurityConstants.messageRateLimitWindow)
         XCTAssertTrue(limiter.allowHandshake(from: makePeerID(2)))
         XCTAssertEqual(limiter.trackedMessagePeerCount, 0)
         XCTAssertEqual(limiter.trackedHandshakePeerCount, 2)
 
-        clock.advance(NoiseSecurityConstants.handshakeRateLimitWindow)
+        advance(NoiseSecurityConstants.handshakeRateLimitWindow)
         XCTAssertTrue(limiter.allowMessage(from: peerID))
         XCTAssertEqual(limiter.trackedHandshakePeerCount, 0)
         XCTAssertEqual(limiter.trackedMessagePeerCount, 1)
     }
 
     func test_pruningKeepsAPeerStillInsideItsWindow() {
-        // The counterpart: pruning must not discard a peer whose budget is still
-        // being enforced, or the limit becomes trivially bypassable by waiting.
-        let clock = TestClock(Date(timeIntervalSince1970: 30_000))
-        let limiter = NoiseRateLimiter(now: { clock.now })
+        let (limiter, advance) = makeLimiter()
         let peerID = makePeerID(7)
 
         for _ in 0..<NoiseSecurityConstants.maxHandshakesPerMinute {
@@ -152,39 +143,54 @@ final class NoiseRateLimiterTests: XCTestCase {
         }
         XCTAssertFalse(limiter.allowHandshake(from: peerID))
 
-        // Well past the prune interval, but well inside the one-minute window.
-        clock.advance(5)
+        // Inside the one-minute window, pruning must keep the peer's budget spent.
+        advance(5)
         XCTAssertFalse(
             limiter.allowHandshake(from: peerID),
             "a peer still inside its window must stay rate limited across a prune"
         )
         XCTAssertEqual(limiter.trackedHandshakePeerCount, 1)
+
+        advance(NoiseSecurityConstants.handshakeRateLimitWindow - 5)
+        XCTAssertTrue(limiter.allowHandshake(from: peerID))
+        XCTAssertEqual(limiter.trackedHandshakePeerCount, 1)
     }
 
-    func test_pruneRecoversAfterBackwardClockStep() {
-        let clock = TestClock(Date(timeIntervalSince1970: 40_000))
-        let limiter = NoiseRateLimiter(now: { clock.now })
+    func test_resetForPeer_preservesGlobalBudgetAndPostResetExpiry() {
+        let (limiter, advance) = makeLimiter()
+        let targetPeer = makePeerID(1)
+        let perPeerLimit = NoiseSecurityConstants.maxHandshakesPerMinute
+        let globalLimit = NoiseSecurityConstants.maxGlobalHandshakesPerMinute
 
-        // Plant lastPrune ahead of wall time.
-        XCTAssertTrue(limiter.allowHandshake(from: makePeerID(1)))
-        clock.advance(-100) // now = 39_900; lastPrune = 40_000
-
-        let peerCount = 20
-        for index in 0..<peerCount {
-            XCTAssertTrue(limiter.allowHandshake(from: makePeerID(index + 10)))
+        for _ in 0..<perPeerLimit {
+            XCTAssertTrue(limiter.allowHandshake(from: targetPeer))
         }
+        XCTAssertFalse(limiter.allowHandshake(from: targetPeer))
+        XCTAssertEqual(limiter.trackedHandshakePeerCount, 1)
 
-        // Expire that cohort while lastPrune is still in the future without
-        // the fix (elapsed stays negative). With the fix, prune runs and the
-        // aged cohort is reclaimed.
-        clock.advance(NoiseSecurityConstants.handshakeRateLimitWindow + 1) // now = 39_961
+        limiter.reset(for: targetPeer)
+        XCTAssertEqual(limiter.trackedHandshakePeerCount, 0)
+
+        advance(10)
+        for _ in 0..<perPeerLimit {
+            XCTAssertTrue(limiter.allowHandshake(from: targetPeer))
+        }
+        XCTAssertFalse(limiter.allowHandshake(from: targetPeer))
+
+        let remainingPeers = globalLimit - 2 * perPeerLimit
+        for index in 0..<remainingPeers {
+            XCTAssertTrue(limiter.allowHandshake(from: makePeerID(100 + index)))
+        }
+        XCTAssertFalse(limiter.allowHandshake(from: makePeerID(200)))
+
+        // At t = 60, the t = 0 reset slots expire without clearing targetPeer's t = 10 budget.
+        advance(NoiseSecurityConstants.handshakeRateLimitWindow - 10)
+        XCTAssertFalse(limiter.allowHandshake(from: targetPeer))
         XCTAssertTrue(limiter.allowHandshake(from: makePeerID(200)))
+        XCTAssertEqual(limiter.trackedHandshakePeerCount, remainingPeers + 2)
 
-        XCTAssertLessThanOrEqual(
-            limiter.trackedHandshakePeerCount,
-            2,
-            "a backwards clock step must not latch pruning off"
-        )
-        XCTAssertGreaterThanOrEqual(limiter.trackedHandshakePeerCount, 1)
+        advance(10)
+        XCTAssertTrue(limiter.allowHandshake(from: targetPeer))
+        XCTAssertEqual(limiter.trackedHandshakePeerCount, 2)
     }
 }

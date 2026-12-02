@@ -30,11 +30,10 @@ struct SigningPreimageTests {
     /// Test key (seed 0x42…) and its signatures over `packet(unsignedSize: 600)`,
     /// made by the 1.8.1 rule (`94e81e8b`) and by the 2.0.0–2.1.0 rule (`e25b02b0`).
     static let publicKey: Curve25519.Signing.PublicKey = {
-        do {
-            return try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 0x42, count: 32)).publicKey
-        } catch {
-            fatalError("Failed to create test signing key: \(error)")
+        guard let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 0x42, count: 32)).publicKey else {
+            preconditionFailure("Valid 32-byte Ed25519 seed failed to construct")
         }
+        return key
     }()
     static let signedByOldRule = Data(base64Encoded: "KWktSMU5TUSvAQOM1tOcWXR5Piu3X2DuAHIiAN6gmykpAfMYG9XyPwcQhcvTp4wiYvIA0k7jWoouYYZ1zqRYAA==")!
     static let signedByStrideRule = Data(base64Encoded: "0sI07qzyyMakZIQCgvlYNUvVQwmbqEXp7goAg6FbH3vmVb6Stah3I9TRjwkcS3crLOfT5nFWJK8nhVqs8v/1BA==")!

@@ -113,7 +113,14 @@ enum NIP44v2 {
             }
             hmac.update(data: info)
             hmac.update(data: Data([UInt8(counter)]))
-            previous = Data(hmac.finalize())
+            let nextBlock = Data(hmac.finalize())
+            if !previous.isEmpty {
+                let prevCount = previous.count
+                previous.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress { _ = memset_s(base, prevCount, 0, prevCount) }
+                }
+            }
+            previous = nextBlock
             okm.append(previous)
         }
         let result = Data(okm.prefix(outputByteCount))
@@ -198,8 +205,14 @@ enum NIP44v2 {
             nonce = randomNonce
         }
 
-        let keys = try messageKeys(conversationKey: conversationKey, nonce: nonce)
-        let padded = try pad(plaintextData)
+        var keys = try messageKeys(conversationKey: conversationKey, nonce: nonce)
+        var padded = try pad(plaintextData)
+        defer {
+            wipe(&keys.chachaKey)
+            wipe(&keys.chachaNonce)
+            wipe(&keys.hmacKey)
+            wipe(&padded)
+        }
         let ciphertext = chacha20XOR(data: padded, key: keys.chachaKey, nonce: keys.chachaNonce, initialCounter: 0)
         let mac = hmacAAD(key: keys.hmacKey, message: ciphertext, aad: nonce)
 
@@ -237,18 +250,36 @@ enum NIP44v2 {
         let ciphertext = Data(decoded[33..<(decoded.count - 32)])
         let providedMAC = Data(decoded[(decoded.count - 32)...])
 
-        let keys = try messageKeys(conversationKey: conversationKey, nonce: nonce)
+        var keys = try messageKeys(conversationKey: conversationKey, nonce: nonce)
+        var padded = Data()
+        var unpadded = Data()
+        defer {
+            wipe(&keys.chachaKey)
+            wipe(&keys.chachaNonce)
+            wipe(&keys.hmacKey)
+            wipe(&padded)
+            wipe(&unpadded)
+        }
         let expectedMAC = hmacAAD(key: keys.hmacKey, message: ciphertext, aad: nonce)
         guard constantTimeEqual(providedMAC, expectedMAC) else {
             throw Error.invalidMAC
         }
 
-        let padded = chacha20XOR(data: ciphertext, key: keys.chachaKey, nonce: keys.chachaNonce, initialCounter: 0)
-        let unpadded = try unpad(padded)
+        padded = chacha20XOR(data: ciphertext, key: keys.chachaKey, nonce: keys.chachaNonce, initialCounter: 0)
+        unpadded = try unpad(padded)
         guard let text = String(data: unpadded, encoding: .utf8) else {
             throw Error.invalidUTF8
         }
         return text
+    }
+
+    private static func wipe(_ data: inout Data) {
+        data.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress, raw.count > 0 {
+                _ = memset_s(base, raw.count, 0, raw.count)
+            }
+        }
+        data = Data()
     }
 
     /// Cheap syntactic probe: returns true when `ciphertext` looks like a standard

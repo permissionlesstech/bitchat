@@ -852,7 +852,7 @@ struct NostrProtocol {
     /// Bounded, panic-wipeable cache of static-static private-envelope symmetric
     /// keys and winning Y-parity, eliminating repeated secp256k1 ECDH + HKDF
     /// across DMs in active conversations and history syncs.
-    private final class SharedKeyCache {
+    private final class SharedKeyCache: @unchecked Sendable {
         struct PairKey: Hashable {
             // periphery:ignore - read only via the synthesized Hashable
             let localPubkeyHex: String
@@ -899,11 +899,9 @@ struct NostrProtocol {
         }
 
         private static func zeroize(_ data: inout Data?) {
-            guard var buf = data else { return }
-            let count = buf.count
-            if count > 0 {
-                buf.withUnsafeMutableBytes { raw in
-                    if let base = raw.baseAddress { _ = memset_s(base, count, 0, count) }
+            data?.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    _ = memset_s(base, raw.count, 0, raw.count)
                 }
             }
             data = nil

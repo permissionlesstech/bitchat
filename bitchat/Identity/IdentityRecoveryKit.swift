@@ -107,7 +107,7 @@ enum IdentityRecoveryError: Error, Equatable, LocalizedError {
 enum IdentityRecoveryKit {
     static let wirePrefix = "bitchat-backup-v1:"
     static let formatVersion: UInt8 = 0x01
-    static let defaultIterations: UInt32 = 200_000
+    static let defaultIterations: UInt32 = 600_000
     static let minIterations: UInt32 = 10_000
     static let maxIterations: UInt32 = 2_000_000
     static let minPassphraseLength = 8
@@ -115,6 +115,15 @@ enum IdentityRecoveryKit {
 
     private static let noiseStaticKeyAccount = "noiseStaticKey"
     private static let ed25519SigningKeyAccount = "ed25519SigningKey"
+
+    private static func wipe(_ data: inout Data) {
+        data.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress, raw.count > 0 {
+                _ = memset_s(base, raw.count, 0, raw.count)
+            }
+        }
+        data = Data()
+    }
 
     // MARK: - Seal & Open
 
@@ -125,6 +134,9 @@ enum IdentityRecoveryKit {
     ) throws -> String {
         guard passphrase.count >= minPassphraseLength else {
             throw IdentityRecoveryError.passphraseTooShort
+        }
+        guard iterations >= minIterations, iterations <= maxIterations else {
+            throw IdentityRecoveryError.invalidBackupFormat
         }
         try validateKeyMaterial(payload)
 
@@ -137,7 +149,8 @@ enum IdentityRecoveryKit {
         }
 
         let key = try deriveKey(passphrase: passphrase, salt: salt, iterations: iterations)
-        let plaintext = try JSONEncoder().encode(payload)
+        var plaintext = try JSONEncoder().encode(payload)
+        defer { wipe(&plaintext) }
         let aad = buildAAD(salt: salt, iterations: iterations)
         let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: aad)
 
@@ -180,13 +193,14 @@ enum IdentityRecoveryKit {
         let combined = Data(body[21...])
         let key = try deriveKey(passphrase: passphrase, salt: salt, iterations: iterations)
         let aad = buildAAD(salt: salt, iterations: iterations)
-        let plaintext: Data
+        var plaintext: Data
         do {
             let box = try ChaChaPoly.SealedBox(combined: combined)
             plaintext = try ChaChaPoly.open(box, using: key, authenticating: aad)
         } catch {
             throw IdentityRecoveryError.decryptionFailed
         }
+        defer { wipe(&plaintext) }
 
         let payload: IdentityBackupPayload
         do {
@@ -373,6 +387,6 @@ enum IdentityRecoveryKit {
         guard status == kCCSuccess else {
             throw IdentityRecoveryError.decryptionFailed
         }
-        return SymmetricKey(data: Data(derived))
+        return SymmetricKey(data: derived)
     }
 }

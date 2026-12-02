@@ -8,13 +8,14 @@
 //
 // Replay protection against relays that ignore NIP-01 `limit: 0` or replay
 // historical gift wraps across reconnects/restarts:
-// - Every `REQ` uses a monotonic subscription ID (`bitchat-push-1059-<seq>`)
-//   with both `"limit": 0` and `"since": now - 72h`.
-// - Each relay connection enforces an EOSE gate: all `EVENT` frames received
-//   before `["EOSE", subID]` are recorded in the persisted dedup store and
-//   dropped without dispatching APNs.
-// - Subscription refreshes use make-before-break: the previous live sub stays
-//   active until the replacement sub hits `EOSE`, then the old sub is `CLOSE`d.
+// - Owned pubkeys are chunked into bounded `#p` filters (default 256 per `REQ`,
+//   named `gw-sub-0`, `gw-sub-1`, ...) with both `"limit": 0` and `"since": now - 72h`.
+// - Each relay connection enforces per-chunk EOSE gating: all `EVENT` frames
+//   received before `["EOSE", subID]` are dropped without dispatching APNs.
+// - Subscription refreshes use make-before-break: previous live chunks stay
+//   active until every replacement chunk hits `EOSE`, then old chunks are `CLOSE`d.
+// - Inbound WebSocket text frames exceeding `maxInboundFrameBytes` (default 128 KiB)
+//   are dropped before JSON parsing.
 // - Live events must carry a plausible NIP-59 `created_at` (within 54h past /
 //   15m future of current time; NIP-59 backdates up to 48h).
 //
@@ -46,10 +47,16 @@ public final class RelayWatcher: @unchecked Sendable {
     /// still accepting all future live NIP-59 gift wraps (whose `created_at` is
     /// always `>= now - 48h > reqTime - 72h`).
     public static let subscriptionSinceLookbackSeconds: TimeInterval = 72 * 60 * 60
+    /// Maximum `#p` pubkeys included in a single NIP-01 `REQ` filter so relay filter caps
+    /// are never exceeded.
+    public static let defaultMaxPubkeysPerSubscription = 256
+    /// Maximum inbound WebSocket text frame size in UTF-8 bytes accepted before JSON parsing.
+    public static let defaultMaxInboundFrameBytes = 128 * 1024
 
     private struct RelaySubscriptionState {
-        var liveSubID: String?
-        var pendingSubID: String?
+        var liveSubIDs: Set<String> = []
+        var pendingSubIDs: Set<String> = []
+        var pendingEOSEDSubIDs: Set<String> = []
     }
 
     private let relayURLs: [URL]
@@ -59,13 +66,15 @@ public final class RelayWatcher: @unchecked Sendable {
     private let ownedPubkeysFilter: (@Sendable ([String]) -> [String])?
     private let onTokenInvalidated: (@Sendable (String, String, Date) -> Void)?
     private let clock: @Sendable () -> Date
+    public let maxPubkeysPerSubscription: Int
+    public let maxInboundFrameBytes: Int
     private let lock = NSLock()
     private var isRunning = false
     private var sweepTimer: DispatchSourceTimer?
     private var lastSubscribedPubkeys: [String]?
-    private let subscriptionIDPrefix = "bitchat-push-1059"
+    private let subscriptionIDPrefix = "gw-sub"
     private var subscriptionSequence: UInt64 = 0
-    private var logicalActiveSubID: String?
+    private var logicalActiveSubIDs: [String] = []
     private var subStateByRelay: [String: RelaySubscriptionState] = [:]
     private var simulatedSendersByRelay: [String: @Sendable (String) -> Void] = [:]
     private static let expirySweepIntervalSeconds: TimeInterval = 3600
@@ -85,6 +94,8 @@ public final class RelayWatcher: @unchecked Sendable {
         frameSender: (@Sendable (String) -> Void)? = nil,
         ownedPubkeysFilter: (@Sendable ([String]) -> [String])? = nil,
         onTokenInvalidated: (@Sendable (String, String, Date) -> Void)? = nil,
+        maxPubkeysPerSubscription: Int = defaultMaxPubkeysPerSubscription,
+        maxInboundFrameBytes: Int = defaultMaxInboundFrameBytes,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.relayURLs = relayURLs.compactMap { URL(string: $0) }
@@ -93,6 +104,8 @@ public final class RelayWatcher: @unchecked Sendable {
         self.frameSender = frameSender
         self.ownedPubkeysFilter = ownedPubkeysFilter
         self.onTokenInvalidated = onTokenInvalidated
+        self.maxPubkeysPerSubscription = max(1, maxPubkeysPerSubscription)
+        self.maxInboundFrameBytes = max(1024, maxInboundFrameBytes)
         self.clock = now
         #if !os(Linux)
         let config = URLSessionConfiguration.ephemeral
@@ -146,34 +159,42 @@ public final class RelayWatcher: @unchecked Sendable {
     }
 
     /// Attaches a simulated relay connection (used by unit tests) and opens its
-    /// initial pending subscription awaiting `EOSE`.
+    /// initial pending chunked subscriptions awaiting `EOSE`.
     @discardableResult
     public func attachSimulatedRelay(
         key: String,
         send: @escaping @Sendable (String) -> Void
     ) -> String? {
+        attachSimulatedRelayAll(key: key, send: send).first
+    }
+
+    /// Attaches a simulated relay connection and returns all opened chunk subscription IDs.
+    @discardableResult
+    public func attachSimulatedRelayAll(
+        key: String,
+        send: @escaping @Sendable (String) -> Void
+    ) -> [String] {
         let pubkeys = currentOwnedPubkeys()
         let now = clock()
-        let frameToSend: (subID: String, frame: String)? = lock.withLock {
+        let chunksToSend: [(subID: String, frame: String)] = lock.withLock {
             simulatedSendersByRelay[key] = send
             lastSubscribedPubkeys = pubkeys
             guard !pubkeys.isEmpty else {
-                subStateByRelay[key] = RelaySubscriptionState(liveSubID: nil, pendingSubID: nil)
-                return nil
+                subStateByRelay[key] = RelaySubscriptionState()
+                return []
             }
-            let subID = nextSubscriptionIDLocked()
-            guard let frame = makeReqFrame(subID: subID, for: pubkeys, now: now) else {
-                subStateByRelay[key] = RelaySubscriptionState(liveSubID: nil, pendingSubID: nil)
-                return nil
-            }
-            subStateByRelay[key] = RelaySubscriptionState(liveSubID: nil, pendingSubID: subID)
-            return (subID, frame)
+            let chunks = makeChunkedReqFramesLocked(for: pubkeys, now: now)
+            subStateByRelay[key] = RelaySubscriptionState(
+                liveSubIDs: [],
+                pendingSubIDs: Set(chunks.map(\.subID)),
+                pendingEOSEDSubIDs: []
+            )
+            return chunks
         }
-        if let frameToSend {
-            send(frameToSend.frame)
-            return frameToSend.subID
+        for chunk in chunksToSend {
+            send(chunk.frame)
         }
-        return nil
+        return chunksToSend.map(\.subID)
     }
 
     private func startExpirySweepTimerLocked() {
@@ -195,8 +216,27 @@ public final class RelayWatcher: @unchecked Sendable {
     }
 
     private func nextSubscriptionIDLocked() -> String {
+        let id = "\(subscriptionIDPrefix)-\(subscriptionSequence)"
         subscriptionSequence &+= 1
-        return "\(subscriptionIDPrefix)-\(subscriptionSequence)"
+        return id
+    }
+
+    private func makeChunkedReqFramesLocked(for pubkeys: [String], now: Date) -> [(subID: String, frame: String)] {
+        guard !pubkeys.isEmpty else { return [] }
+        let chunkSize = maxPubkeysPerSubscription
+        var result: [(subID: String, frame: String)] = []
+        result.reserveCapacity((pubkeys.count + chunkSize - 1) / chunkSize)
+        var start = 0
+        while start < pubkeys.count {
+            let end = min(start + chunkSize, pubkeys.count)
+            let slice = Array(pubkeys[start..<end])
+            let subID = nextSubscriptionIDLocked()
+            if let frame = makeReqFrame(subID: subID, for: slice, now: now) {
+                result.append((subID, frame))
+            }
+            start = end
+        }
+        return result
     }
 
     /// Prunes expired registrations and updates relay subscriptions whenever the
@@ -242,24 +282,24 @@ public final class RelayWatcher: @unchecked Sendable {
                     let frames = closeAllSubscriptionsLocked(forRelayKey: key)
                     if !frames.isEmpty { outgoingSimulated.append((sender, frames)) }
                 }
-                if let active = logicalActiveSubID {
+                for active in logicalActiveSubIDs {
                     outgoingLogicalFrames.append(makeCloseFrame(subID: active))
-                    logicalActiveSubID = nil
                 }
+                logicalActiveSubIDs.removeAll()
             } else {
-                let newSubID = nextSubscriptionIDLocked()
-                guard let reqFrame = makeReqFrame(subID: newSubID, for: pubkeys, now: now) else { return }
+                let chunks = makeChunkedReqFramesLocked(for: pubkeys, now: now)
+                guard !chunks.isEmpty else { return }
                 for (url, ws) in socketsByURL {
                     let key = url.absoluteString
-                    let frames = openPendingSubscriptionLocked(newSubID: newSubID, reqFrame: reqFrame, forRelayKey: key)
+                    let frames = openPendingSubscriptionsLocked(newChunks: chunks, forRelayKey: key)
                     outgoingSockets.append((ws, frames))
                 }
                 for (key, sender) in simulatedSendersByRelay {
-                    let frames = openPendingSubscriptionLocked(newSubID: newSubID, reqFrame: reqFrame, forRelayKey: key)
+                    let frames = openPendingSubscriptionsLocked(newChunks: chunks, forRelayKey: key)
                     outgoingSimulated.append((sender, frames))
                 }
-                logicalActiveSubID = newSubID
-                outgoingLogicalFrames.append(reqFrame)
+                logicalActiveSubIDs = chunks.map(\.subID)
+                outgoingLogicalFrames.append(contentsOf: chunks.map(\.frame))
             }
         }
         for (ws, frames) in outgoingSockets {
@@ -279,24 +319,24 @@ public final class RelayWatcher: @unchecked Sendable {
                     let frames = closeAllSubscriptionsLocked(forRelayKey: key)
                     if !frames.isEmpty { outgoingSimulated.append((sender, frames)) }
                 }
-                if let active = logicalActiveSubID {
+                for active in logicalActiveSubIDs {
                     outgoingLogicalFrames.append(makeCloseFrame(subID: active))
-                    logicalActiveSubID = nil
                 }
+                logicalActiveSubIDs.removeAll()
             } else {
-                let newSubID = nextSubscriptionIDLocked()
-                guard let reqFrame = makeReqFrame(subID: newSubID, for: pubkeys, now: now) else { return }
+                let chunks = makeChunkedReqFramesLocked(for: pubkeys, now: now)
+                guard !chunks.isEmpty else { return }
                 for (url, task) in tasksByURL {
                     let key = url.absoluteString
-                    let frames = openPendingSubscriptionLocked(newSubID: newSubID, reqFrame: reqFrame, forRelayKey: key)
+                    let frames = openPendingSubscriptionsLocked(newChunks: chunks, forRelayKey: key)
                     outgoingTasks.append((task, frames))
                 }
                 for (key, sender) in simulatedSendersByRelay {
-                    let frames = openPendingSubscriptionLocked(newSubID: newSubID, reqFrame: reqFrame, forRelayKey: key)
+                    let frames = openPendingSubscriptionsLocked(newChunks: chunks, forRelayKey: key)
                     outgoingSimulated.append((sender, frames))
                 }
-                logicalActiveSubID = newSubID
-                outgoingLogicalFrames.append(reqFrame)
+                logicalActiveSubIDs = chunks.map(\.subID)
+                outgoingLogicalFrames.append(contentsOf: chunks.map(\.frame))
             }
         }
         for (task, frames) in outgoingTasks {
@@ -314,34 +354,36 @@ public final class RelayWatcher: @unchecked Sendable {
 
     private func closeAllSubscriptionsLocked(forRelayKey key: String) -> [String] {
         var state = subStateByRelay[key] ?? RelaySubscriptionState()
-        var frames: [String] = []
-        if let pending = state.pendingSubID {
-            frames.append(makeCloseFrame(subID: pending))
-            state.pendingSubID = nil
-        }
-        if let live = state.liveSubID {
-            frames.append(makeCloseFrame(subID: live))
-            state.liveSubID = nil
-        }
+        let allIDs = state.pendingSubIDs
+            .union(state.pendingEOSEDSubIDs)
+            .union(state.liveSubIDs)
+            .sorted()
+        state.pendingSubIDs.removeAll()
+        state.pendingEOSEDSubIDs.removeAll()
+        state.liveSubIDs.removeAll()
         subStateByRelay[key] = state
-        return frames
+        return allIDs.map { makeCloseFrame(subID: $0) }
     }
 
-    private func openPendingSubscriptionLocked(
-        newSubID: String,
-        reqFrame: String,
+    private func openPendingSubscriptionsLocked(
+        newChunks: [(subID: String, frame: String)],
         forRelayKey key: String
     ) -> [String] {
         var state = subStateByRelay[key] ?? RelaySubscriptionState()
         var frames: [String] = []
-        // Close any superseded pending subscription that never reached EOSE,
-        // while keeping `liveSubID` open (make-before-break) until `newSubID` hits EOSE.
-        if let oldPending = state.pendingSubID, oldPending != state.liveSubID {
+        // Close any superseded pending chunks that never finished EOSE as a full generation,
+        // while keeping `liveSubIDs` open (make-before-break) until all new chunks hit EOSE.
+        let supersededPending = state.pendingSubIDs
+            .union(state.pendingEOSEDSubIDs)
+            .subtracting(state.liveSubIDs)
+            .sorted()
+        for oldPending in supersededPending {
             frames.append(makeCloseFrame(subID: oldPending))
         }
-        state.pendingSubID = newSubID
+        state.pendingSubIDs = Set(newChunks.map(\.subID))
+        state.pendingEOSEDSubIDs.removeAll()
         subStateByRelay[key] = state
-        frames.append(reqFrame)
+        frames.append(contentsOf: newChunks.map(\.frame))
         return frames
     }
 
@@ -376,18 +418,32 @@ public final class RelayWatcher: @unchecked Sendable {
             }
             let pubkeys = self.currentOwnedPubkeys()
             let now = self.clock()
-            let initialReq: String? = self.lock.withLock {
-                self.socketsByURL[url] = ws
-                self.lastSubscribedPubkeys = pubkeys
-                guard !pubkeys.isEmpty else {
-                    self.subStateByRelay[relayKey] = RelaySubscriptionState(liveSubID: nil, pendingSubID: nil)
-                    return nil
+            let connectOutcome: (stillRunning: Bool, initialReqs: [String]) = self.lock.withLock {
+                guard self.isRunning else {
+                    return (false, [])
                 }
-                let subID = self.nextSubscriptionIDLocked()
-                self.subStateByRelay[relayKey] = RelaySubscriptionState(liveSubID: nil, pendingSubID: subID)
-                return self.makeReqFrame(subID: subID, for: pubkeys, now: now)
+                self.socketsByURL[url] = ws
+                if self.lastSubscribedPubkeys?.isEmpty ?? true {
+                    self.lastSubscribedPubkeys = pubkeys
+                }
+                let activePubkeys = self.lastSubscribedPubkeys ?? pubkeys
+                guard !activePubkeys.isEmpty else {
+                    self.subStateByRelay[relayKey] = RelaySubscriptionState()
+                    return (true, [])
+                }
+                let chunks = self.makeChunkedReqFramesLocked(for: activePubkeys, now: now)
+                self.subStateByRelay[relayKey] = RelaySubscriptionState(
+                    liveSubIDs: [],
+                    pendingSubIDs: Set(chunks.map(\.subID)),
+                    pendingEOSEDSubIDs: []
+                )
+                return (true, chunks.map(\.frame))
             }
-            if let msg = initialReq {
+            guard connectOutcome.stillRunning else {
+                _ = ws.close()
+                return
+            }
+            for msg in connectOutcome.initialReqs {
                 ws.send(msg)
             }
             ws.onText { [weak self] _, text in
@@ -396,8 +452,10 @@ public final class RelayWatcher: @unchecked Sendable {
             ws.onClose.whenComplete { [weak self] _ in
                 guard let self else { return }
                 let shouldReconnect = self.lock.withLock { () -> Bool in
-                    self.socketsByURL.removeValue(forKey: url)
-                    self.subStateByRelay.removeValue(forKey: relayKey)
+                    if self.socketsByURL[url] === ws {
+                        self.socketsByURL.removeValue(forKey: url)
+                        self.subStateByRelay.removeValue(forKey: relayKey)
+                    }
                     return self.isRunning
                 }
                 guard shouldReconnect else { return }
@@ -413,21 +471,26 @@ public final class RelayWatcher: @unchecked Sendable {
         }
         #else
         let task = session.webSocketTask(with: url)
+        task.maximumMessageSize = maxInboundFrameBytes
         let pubkeys = currentOwnedPubkeys()
         let now = clock()
-        let initialReq: String? = lock.withLock {
+        let initialReqs: [String] = lock.withLock {
             tasksByURL[url] = task
             lastSubscribedPubkeys = pubkeys
             guard !pubkeys.isEmpty else {
-                subStateByRelay[relayKey] = RelaySubscriptionState(liveSubID: nil, pendingSubID: nil)
-                return nil
+                subStateByRelay[relayKey] = RelaySubscriptionState()
+                return []
             }
-            let subID = nextSubscriptionIDLocked()
-            subStateByRelay[relayKey] = RelaySubscriptionState(liveSubID: nil, pendingSubID: subID)
-            return makeReqFrame(subID: subID, for: pubkeys, now: now)
+            let chunks = makeChunkedReqFramesLocked(for: pubkeys, now: now)
+            subStateByRelay[relayKey] = RelaySubscriptionState(
+                liveSubIDs: [],
+                pendingSubIDs: Set(chunks.map(\.subID)),
+                pendingEOSEDSubIDs: []
+            )
+            return chunks.map(\.frame)
         }
         task.resume()
-        if let msg = initialReq {
+        for msg in initialReqs {
             task.send(.string(msg)) { _ in }
         }
         receiveLoop(task: task, url: url)
@@ -465,6 +528,11 @@ public final class RelayWatcher: @unchecked Sendable {
     /// Parses a Nostr relay `["EOSE", subID]` or `["EVENT", subID, eventDict]` frame
     /// and dispatches APNs wake-ups for fresh, post-EOSE kind-1059 gift wraps.
     public func handleRelayMessage(_ text: String, fromRelay relayKey: String? = nil) {
+        // Enforce explicit inbound WebSocket text frame cap BEFORE JSON parsing to protect
+        // against rogue/compromised relays sending multi-megabyte JSON bombs.
+        guard text.utf8.count <= maxInboundFrameBytes else {
+            return
+        }
         guard let data = text.data(using: .utf8),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
               arr.count >= 2,
@@ -492,39 +560,24 @@ public final class RelayWatcher: @unchecked Sendable {
 
         let currentNow = clock()
 
-        // Enforce per-relay EOSE gating: any event arriving on a pending (pre-EOSE)
-        // subscription or an unrecognized subscription is historical backlog and must
-        // be dropped without dispatching APNs (and without poisoning seenEventIDs for
-        // another already-live relay that may legitimately deliver a concurrent new DM).
+        // Enforce per-relay, per-chunk EOSE gating: any event arriving on a pending
+        // (pre-EOSE) subscription or an unrecognized subscription is historical backlog
+        // and must be dropped without dispatching APNs (and without poisoning seenEventIDs
+        // for another already-live relay that may legitimately deliver a concurrent new DM).
         if let relayKey {
             let isLiveForSub = lock.withLock { () -> Bool in
                 guard let state = subStateByRelay[relayKey] else { return false }
-                return state.liveSubID == subID
+                return state.liveSubIDs.contains(subID) || state.pendingEOSEDSubIDs.contains(subID)
             }
             guard isLiveForSub else { return }
         }
 
         // Enforce NIP-59 `created_at` freshness: outer timestamps are randomized up to
         // 48h in the past, so anything older than 54h cannot be a newly sent DM.
-        // Reject booleans and out-of-range numeric literals (e.g. 2^63, where
-        // `Double(Int.max)` rounds up to `2^63` and `Int(doubleVal)` would trap).
-        let rawCreatedAt = event["created_at"]
         let createdAtInt: Int
-        if let number = rawCreatedAt as? NSNumber {
-            #if canImport(CoreFoundation)
-            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return }
-            #else
-            guard !(rawCreatedAt is Bool) else { return }
-            #endif
-            if let exactInt = Int(exactly: number) {
-                createdAtInt = exactInt
-            } else {
-                return
-            }
-        } else if let intVal = rawCreatedAt as? Int {
+        if let intVal = event["created_at"] as? Int {
             createdAtInt = intVal
-        } else if let doubleVal = rawCreatedAt as? Double,
-                  doubleVal.isFinite,
+        } else if let doubleVal = event["created_at"] as? Double,
                   let exactInt = Int(exactly: doubleVal) {
             createdAtInt = exactInt
         } else {
@@ -556,6 +609,27 @@ public final class RelayWatcher: @unchecked Sendable {
         }
         guard !recipientPubkeys.isEmpty else { return }
 
+        // Check registration membership BEFORE running BIP-340 verification or writing
+        // to the persisted `seenEventIDs` dedup cache, so rogue relays cannot burn CPU,
+        // evict legitimate dedup entries, or force disk rewrites with unregistered pubkeys.
+        var deliveries: [(pubkey: String, devices: [DeviceRegistration])] = []
+        var prunedPreviouslySubscribed = false
+        let subscribedSnapshot = lock.withLock { Set(lastSubscribedPubkeys ?? []) }
+        for pubkey in recipientPubkeys {
+            let devices = store.devices(forPubkeyHex: pubkey, now: currentNow)
+            if devices.isEmpty {
+                if subscribedSnapshot.contains(pubkey) {
+                    prunedPreviouslySubscribed = true
+                }
+                continue
+            }
+            deliveries.append((pubkey: pubkey, devices: devices))
+        }
+        if prunedPreviouslySubscribed {
+            sweepExpiredAndRefreshIfNeeded()
+        }
+        guard !deliveries.isEmpty else { return }
+
         // Verify canonical NIP-01 event ID and BIP-340 Schnorr signature BEFORE accepting
         // or recording in the persisted seenEventIDs cache (stops rogue relays from
         // forging APNs spam or evicting the 8,192-entry dedup table).
@@ -574,13 +648,7 @@ public final class RelayWatcher: @unchecked Sendable {
 
         guard store.markEventSeenIfNew(eventID, now: currentNow) else { return }
 
-        var prunedOnRead = false
-        for pubkey in recipientPubkeys {
-            let devices = store.devices(forPubkeyHex: pubkey)
-            if devices.isEmpty {
-                prunedOnRead = true
-                continue
-            }
+        for (pubkey, devices) in deliveries {
             for device in devices {
                 Task {
                     do {
@@ -605,62 +673,69 @@ public final class RelayWatcher: @unchecked Sendable {
                 }
             }
         }
-        if prunedOnRead {
-            sweepExpiredAndRefreshIfNeeded()
-        }
     }
 
     private func handleEOSE(subID: String, relayKey: String?) {
         guard let relayKey else { return }
         #if os(Linux)
-        var closeFrameAndSocket: (WebSocket, String)?
-        var closeFrameAndSim: (@Sendable (String) -> Void, String)?
+        var closeFramesAndSocket: (WebSocket, [String])?
+        var closeFramesAndSim: (@Sendable (String) -> Void, [String])?
         lock.withLock {
-            guard var state = subStateByRelay[relayKey], state.pendingSubID == subID else { return }
-            let oldLive = state.liveSubID
-            state.liveSubID = subID
-            state.pendingSubID = nil
+            guard var state = subStateByRelay[relayKey], state.pendingSubIDs.contains(subID) else { return }
+            state.pendingSubIDs.remove(subID)
+            state.pendingEOSEDSubIDs.insert(subID)
+            var closeFrames: [String] = []
+            if state.pendingSubIDs.isEmpty {
+                let oldLive = state.liveSubIDs.subtracting(state.pendingEOSEDSubIDs).sorted()
+                state.liveSubIDs = state.pendingEOSEDSubIDs
+                state.pendingEOSEDSubIDs.removeAll()
+                closeFrames = oldLive.map { makeCloseFrame(subID: $0) }
+            }
             subStateByRelay[relayKey] = state
-            if let oldLive, oldLive != subID {
-                let closeFrame = makeCloseFrame(subID: oldLive)
+            if !closeFrames.isEmpty {
                 if let url = URL(string: relayKey), let ws = socketsByURL[url] {
-                    closeFrameAndSocket = (ws, closeFrame)
+                    closeFramesAndSocket = (ws, closeFrames)
                 }
                 if let sim = simulatedSendersByRelay[relayKey] {
-                    closeFrameAndSim = (sim, closeFrame)
+                    closeFramesAndSim = (sim, closeFrames)
                 }
             }
         }
-        if let (ws, frame) = closeFrameAndSocket {
-            ws.send(frame)
+        if let (ws, frames) = closeFramesAndSocket {
+            for frame in frames { ws.send(frame) }
         }
-        if let (sim, frame) = closeFrameAndSim {
-            sim(frame)
+        if let (sim, frames) = closeFramesAndSim {
+            for frame in frames { sim(frame) }
         }
         #else
-        var closeFrameAndTask: (URLSessionWebSocketTask, String)?
-        var closeFrameAndSim: (@Sendable (String) -> Void, String)?
+        var closeFramesAndTask: (URLSessionWebSocketTask, [String])?
+        var closeFramesAndSim: (@Sendable (String) -> Void, [String])?
         lock.withLock {
-            guard var state = subStateByRelay[relayKey], state.pendingSubID == subID else { return }
-            let oldLive = state.liveSubID
-            state.liveSubID = subID
-            state.pendingSubID = nil
+            guard var state = subStateByRelay[relayKey], state.pendingSubIDs.contains(subID) else { return }
+            state.pendingSubIDs.remove(subID)
+            state.pendingEOSEDSubIDs.insert(subID)
+            var closeFrames: [String] = []
+            if state.pendingSubIDs.isEmpty {
+                let oldLive = state.liveSubIDs.subtracting(state.pendingEOSEDSubIDs).sorted()
+                state.liveSubIDs = state.pendingEOSEDSubIDs
+                state.pendingEOSEDSubIDs.removeAll()
+                closeFrames = oldLive.map { makeCloseFrame(subID: $0) }
+            }
             subStateByRelay[relayKey] = state
-            if let oldLive, oldLive != subID {
-                let closeFrame = makeCloseFrame(subID: oldLive)
+            if !closeFrames.isEmpty {
                 if let url = URL(string: relayKey), let task = tasksByURL[url] {
-                    closeFrameAndTask = (task, closeFrame)
+                    closeFramesAndTask = (task, closeFrames)
                 }
                 if let sim = simulatedSendersByRelay[relayKey] {
-                    closeFrameAndSim = (sim, closeFrame)
+                    closeFramesAndSim = (sim, closeFrames)
                 }
             }
         }
-        if let (task, frame) = closeFrameAndTask {
-            task.send(.string(frame)) { _ in }
+        if let (task, frames) = closeFramesAndTask {
+            for frame in frames { task.send(.string(frame)) { _ in } }
         }
-        if let (sim, frame) = closeFrameAndSim {
-            sim(frame)
+        if let (sim, frames) = closeFramesAndSim {
+            for frame in frames { sim(frame) }
         }
         #endif
     }

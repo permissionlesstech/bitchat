@@ -190,6 +190,7 @@ extension ChatViewModel: ChatPeerIdentityContext {
     }
 }
 
+@MainActor
 final class ChatPeerIdentityCoordinator {
     private unowned let context: any ChatPeerIdentityContext
 

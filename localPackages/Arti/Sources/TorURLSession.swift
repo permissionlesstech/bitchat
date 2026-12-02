@@ -1,5 +1,5 @@
 import Foundation
-import CFNetwork
+import Network
 
 /// Provides shared URLSessions that route traffic via Tor's SOCKS5 proxy
 /// when Tor is enforced/ready, with RFC 1929 per-context stream isolation so
@@ -17,7 +17,17 @@ public final class TorURLSession: @unchecked Sendable {
 
     public static let shared = TorURLSession()
 
-    public init() {}
+    private let socksHost: String
+    private let socksPort: UInt16
+
+    public convenience init() {
+        self.init(socksHost: TorProxyDefaults.host, socksPort: TorProxyDefaults.port)
+    }
+
+    public init(socksHost: String, socksPort: Int) {
+        self.socksHost = socksHost
+        self.socksPort = UInt16(clamping: socksPort)
+    }
 
     private let lock = NSLock()
 
@@ -33,12 +43,24 @@ public final class TorURLSession: @unchecked Sendable {
         session(for: .defaultContext)
     }
 
+    /// Current SOCKS5 isolation epoch nonce (rotated on every `rebuild()`).
+    public var currentEpochNonce: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return isolationEpochNonce
+    }
+
     public func session(for context: IsolationContext) -> URLSession {
         lock.lock()
         defer { lock.unlock() }
         if useTorProxy {
             if let existing = torSessions[context] { return existing }
-            let created = Self.makeTorSession(context: context, epochNonce: isolationEpochNonce)
+            let created = Self.makeTorSession(
+                host: socksHost,
+                port: socksPort,
+                context: context,
+                epochNonce: isolationEpochNonce
+            )
             torSessions[context] = created
             return created
         } else {
@@ -78,35 +100,40 @@ public final class TorURLSession: @unchecked Sendable {
         rebuild()
     }
 
-    private static func makeTorSession(context: IsolationContext, epochNonce: String) -> URLSession {
+    private static func makeTorSession(
+        host: String,
+        port: UInt16,
+        context: IsolationContext,
+        epochNonce: String
+    ) -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.waitsForConnectivity = true
-        let host = TorProxyDefaults.host
-        let port = TorProxyDefaults.port
-        #if os(macOS)
-        cfg.connectionProxyDictionary = [
-            kCFNetworkProxiesSOCKSEnable as String: 1,
-            kCFNetworkProxiesSOCKSProxy as String: host,
-            kCFNetworkProxiesSOCKSPort as String: port,
-            kCFProxyUsernameKey as String: context.rawValue,
-            kCFProxyPasswordKey as String: epochNonce
-        ]
-        #else
-        // iOS: CFNetwork SOCKS proxy keys are unavailable at compile time.
-        cfg.connectionProxyDictionary = [
-            "SOCKSEnable": 1,
-            "SOCKSProxy": host,
-            "SOCKSPort": port,
-            kCFProxyUsernameKey as String: context.rawValue,
-            kCFProxyPasswordKey as String: epochNonce
-        ]
-        #endif
+        // Tor sessions talk exclusively to the local loopback Arti SOCKS5 proxy;
+        // `waitsForConnectivity = true` can park WebSocket tasks silently after a
+        // SOCKS5 refusal (status 5) instead of failing fast so callers can rotate
+        // circuits and retry with backoff.
+        cfg.waitsForConnectivity = false
+        cfg.urlCache = nil
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        let endpoint = NWEndpoint.hostPort(
+            host: NWEndpoint.Host(host),
+            port: NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(integerLiteral: UInt16(TorProxyDefaults.port))
+        )
+        var proxy = ProxyConfiguration(socksv5Proxy: endpoint)
+        proxy.applyCredential(username: context.rawValue, password: epochNonce)
+        proxy.allowFailover = false
+        cfg.proxyConfigurations = [proxy]
         return URLSession(configuration: cfg)
     }
 
     private static func makeDefaultSession() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.waitsForConnectivity = true
+        cfg.urlCache = nil
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
         return URLSession(configuration: cfg)
     }
 }

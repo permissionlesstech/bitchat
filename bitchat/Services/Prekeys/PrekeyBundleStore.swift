@@ -20,7 +20,7 @@ import Foundation
 ///
 /// Only public key material lives here; it persists to disk so a sender can
 /// prekey-seal for recipients met long ago. Included in the panic wipe.
-final class PrekeyBundleStore {
+final class PrekeyBundleStore: @unchecked Sendable {
     struct StoredBundle: Codable {
         // noiseKey is read in loadFromDisk (dictionary keying), but the
         // Periphery indexer intermittently misses that read and flaked CI

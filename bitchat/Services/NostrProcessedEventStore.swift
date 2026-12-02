@@ -20,7 +20,7 @@ import Foundation
 /// until-first-unlock file protection is the right at-rest posture — the
 /// file must also load during a locked-background restoration relaunch.
 /// Wiped on panic via the dedup service's clear paths.
-final class NostrProcessedEventStore {
+final class NostrProcessedEventStore: @unchecked Sendable {
     private enum LoadResult {
         case loaded([String])
         case transientError

@@ -257,6 +257,32 @@ struct ChatLifecycleCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func handleScreenshotCaptured_debouncesRapidDuplicateNotificationsPerPeer() async {
+        let context = MockChatLifecycleContext()
+        var currentTime = Date(timeIntervalSince1970: 1_700_000_000)
+        let coordinator = ChatLifecycleCoordinator(context: context, now: { currentTime })
+        let peerID = PeerID(str: "1122334455667788")
+        context.selectedPrivateChatPeer = peerID
+        context.nicknamesByPeerID[peerID] = "alice"
+        context.noiseSessionStates[peerID] = .established
+
+        // Two rapid triggers within the debounce window send only one notice.
+        coordinator.handleScreenshotCaptured()
+        currentTime = currentTime.addingTimeInterval(0.2)
+        coordinator.handleScreenshotCaptured()
+
+        #expect(context.routedPrivateMessages.count == 1)
+        #expect(context.privateChats[peerID]?.count == 1)
+
+        // A distinct screenshot after the debounce window sends a second notice.
+        currentTime = currentTime.addingTimeInterval(ChatLifecycleCoordinator.screenshotDebounceSeconds)
+        coordinator.handleScreenshotCaptured()
+
+        #expect(context.routedPrivateMessages.count == 2)
+        #expect(context.privateChats[peerID]?.count == 2)
+    }
+
+    @Test @MainActor
     func handleScreenshotCaptured_publicChannel_staysSilent() async {
         let context = MockChatLifecycleContext()
         let coordinator = ChatLifecycleCoordinator(context: context)
