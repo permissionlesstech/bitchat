@@ -596,6 +596,359 @@ struct SimulatedMeshTests {
         }
     }
 
+    @Test
+    func nestedFragmentsOnABoundLinkAreDroppedAndSingleLayerFragmentedPingsStayPerLink() async throws {
+        // Wrapping an unsigned directed ping in two fragment layers on a bound
+        // link must be dropped before assembly (0 pongs), and single-layer
+        // fragmented pings rotating their inner senderID must stay charged to
+        // the bound physical link's response budget.
+        let mesh = SimulatedMesh()
+        let bob = mesh.addNode(nickname: "bob")
+        let carol = mesh.addNode(nickname: "carol")
+        mesh.connect(0, 1)
+        mesh.announceAll()
+        let bobLink = mesh.linkUUID(from: 0, at: 1)
+        #expect(carol.service._test_centralBinding(bobLink) == bob.service.myPeerID)
+
+        let bobID = try #require(Data(hexString: bob.service.myPeerID.id))
+        let carolID = try #require(Data(hexString: carol.service.myPeerID.id))
+        let budget = TransportConfig.meshPingInboundMaxPerLink
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+
+        for i in 0..<(budget * 2) {
+            let forgedSender = PeerID(str: String(format: "%016x", 0xA0_0000 + i))
+            let forgedSenderID = try #require(Data(hexString: forgedSender.id))
+            var nonce = Data(repeating: 0, count: MeshPingPayload.nonceLength)
+            nonce[0] = UInt8(i)
+            let pingPayload = try #require(MeshPingPayload(nonce: nonce, originTTL: 7))
+            let ping = BitchatPacket(
+                type: MessageType.ping.rawValue,
+                senderID: forgedSenderID,
+                recipientID: carolID,
+                timestamp: nowMs,
+                payload: pingPayload.encode(),
+                signature: nil,
+                ttl: 7
+            )
+            let innerFragment = try Self.singleFragment(
+                wrapping: ping,
+                fragmentID: Data([0x10, 0, 0, 0, 0, 0, 0, UInt8(i)]),
+                senderID: forgedSenderID,
+                recipientID: carolID,
+                timestamp: nowMs
+            )
+            let outerFragment = try Self.singleFragment(
+                wrapping: innerFragment,
+                fragmentID: Data([0x20, 0, 0, 0, 0, 0, 0, UInt8(i)]),
+                senderID: bobID,
+                recipientID: carolID,
+                timestamp: nowMs
+            )
+            carol.service._test_ingestFrame(outerFragment, link: .central(bobLink))
+        }
+
+        mesh.pump()
+        await carol.service._test_drainAllPipelines()
+        mesh.pump()
+
+        let nestedPongCount = mesh.emittedPackets(from: 1).filter { $0.type == MessageType.pong.rawValue }.count
+        #expect(nestedPongCount == 0)
+
+        // Single-layer fragmented pings with rotated forged senders on the same
+        // bound link must still share Bob's single per-link response budget.
+        for i in 0..<(budget * 2) {
+            let forgedSender = PeerID(str: String(format: "%016x", 0xB0_0000 + i))
+            let forgedSenderID = try #require(Data(hexString: forgedSender.id))
+            var nonce = Data(repeating: 0, count: MeshPingPayload.nonceLength)
+            nonce[0] = UInt8(0x80 + i)
+            let pingPayload = try #require(MeshPingPayload(nonce: nonce, originTTL: 7))
+            let ping = BitchatPacket(
+                type: MessageType.ping.rawValue,
+                senderID: forgedSenderID,
+                recipientID: carolID,
+                timestamp: nowMs,
+                payload: pingPayload.encode(),
+                signature: nil,
+                ttl: 7
+            )
+            let fragment = try Self.singleFragment(
+                wrapping: ping,
+                fragmentID: Data([0x30, 0, 0, 0, 0, 0, 0, UInt8(i)]),
+                senderID: forgedSenderID,
+                recipientID: carolID,
+                timestamp: nowMs
+            )
+            carol.service._test_ingestFrame(fragment, link: .central(bobLink))
+        }
+
+        mesh.pump()
+        await carol.service._test_drainAllPipelines()
+        mesh.pump()
+
+        let singleLayerPongCount = mesh.emittedPackets(from: 1).filter { $0.type == MessageType.pong.rawValue }.count
+        #expect(singleLayerPongCount == budget)
+    }
+
+    @Test
+    func prePlantedUnboundChunkZeroCannotBorrowBoundRSRFromHonestChunkOne() async throws {
+        // Carol holds a sync request only to Bob, not Alice. Whether an
+        // attacker on an unbound link pre-plants chunk 0 (carrying Alice's
+        // stale signed message with a fresh outer timestamp, isRSR = false)
+        // before Bob replays honest RSR chunk 0 + chunk 1, or delivers chunk 0
+        // after Bob's RSR chunk 1 arrives first out of order, chunk 1 must not
+        // promote the unbound chunk 0 to Bob's RSR.
+        for reverseOrder in [false, true] {
+            let mesh = SimulatedMesh()
+            let alice = mesh.addNode(nickname: "alice")
+            let bob = mesh.addNode(nickname: "bob")
+            let carol = mesh.addNode(nickname: "carol")
+            mesh.connect(0, 1)
+            mesh.connect(1, 2)
+            try Self.settleTwoHopDiscovery(mesh, author: alice, requester: carol)
+            let bobLink = mesh.linkUUID(from: 1, at: 2)
+            #expect(carol.service._test_centralBinding(bobLink) == bob.service.myPeerID)
+
+            let capture = TransportEventCapture()
+            carol.service.eventDelegate = capture
+            carol.service._test_registerSyncRequest(to: bob.service.myPeerID)
+
+            let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+            let staleContent = reverseOrder ? "stale-smuggled-reverse-order" : "stale-smuggled-via-chunk-0"
+            let staleOriginal = BitchatPacket(
+                type: MessageType.message.rawValue,
+                senderID: try #require(Data(hexString: alice.service.myPeerID.id)),
+                recipientID: nil,
+                timestamp: nowMs - 30 * 60 * 1000,
+                payload: Data(staleContent.utf8),
+                signature: nil,
+                ttl: TransportConfig.messageTTLDefault
+            )
+            let staleSigned = alice.service.signPacketForBroadcast(staleOriginal)
+            let staleBytes = try #require(staleSigned.toBinaryData(padding: false))
+
+            let streamSenderID = Data([0xDD, 0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, reverseOrder ? 0x02 : 0x01])
+            let fragmentID = Data([0x42, 0x42, 0x42, 0x42, 0x00, 0x00, 0x00, reverseOrder ? 0x02 : 0x01])
+            func makeStreamFragment(index: UInt16, chunk: Data, timestamp: UInt64, isRSR: Bool) -> BitchatPacket {
+                var payload = Data()
+                payload.append(fragmentID)
+                payload.append(contentsOf: [UInt8(index >> 8), UInt8(index & 0xFF), 0, 2, MessageType.message.rawValue])
+                payload.append(chunk)
+                return BitchatPacket(
+                    type: MessageType.fragment.rawValue,
+                    senderID: streamSenderID,
+                    recipientID: nil,
+                    timestamp: timestamp,
+                    payload: payload,
+                    signature: nil,
+                    ttl: isRSR ? 0 : TransportConfig.messageTTLDefault,
+                    isRSR: isRSR
+                )
+            }
+
+            let silentLink = "SIM-UNBOUND-EVE-LINK"
+            #expect(carol.service._test_centralBinding(silentLink) == nil)
+            let forgedChunk0 = makeStreamFragment(index: 0, chunk: staleBytes, timestamp: nowMs - 1_000, isRSR: false)
+            let honestChunk0 = makeStreamFragment(index: 0, chunk: Data(repeating: 0xAA, count: 32), timestamp: nowMs - 30 * 60 * 1000, isRSR: true)
+            let honestChunk1 = makeStreamFragment(index: 1, chunk: Data(repeating: 0xBB, count: 32), timestamp: nowMs - 30 * 60 * 1000, isRSR: true)
+
+            if reverseOrder {
+                carol.service._test_ingestFrame(honestChunk1, link: .central(bobLink))
+                carol.service._test_ingestFrame(forgedChunk0, link: .central(silentLink))
+            } else {
+                carol.service._test_ingestFrame(forgedChunk0, link: .central(silentLink))
+                carol.service._test_ingestFrame(honestChunk0, link: .central(bobLink))
+                carol.service._test_ingestFrame(honestChunk1, link: .central(bobLink))
+            }
+
+            mesh.pump()
+            await carol.service._test_drainFragmentPipeline()
+
+            let delivered = await capture.drainedPublicMessageCount(content: staleContent)
+            #expect(delivered == 0)
+
+            // Positive control: the exact same staleBytes + trailing chunk
+            // delivers when both chunks arrive bound-RSR over Bob's link.
+            let controlFragmentID = Data([0x43, 0x43, 0x43, 0x43, 0x00, 0x00, 0x00, reverseOrder ? 0x02 : 0x01])
+            func makeControlFragment(index: UInt16, chunk: Data) -> BitchatPacket {
+                var payload = Data()
+                payload.append(controlFragmentID)
+                payload.append(contentsOf: [UInt8(index >> 8), UInt8(index & 0xFF), 0, 2, MessageType.message.rawValue])
+                payload.append(chunk)
+                return BitchatPacket(
+                    type: MessageType.fragment.rawValue,
+                    senderID: streamSenderID,
+                    recipientID: nil,
+                    timestamp: nowMs - 30 * 60 * 1000,
+                    payload: payload,
+                    signature: nil,
+                    ttl: 0,
+                    isRSR: true
+                )
+            }
+            let controlChunk0 = makeControlFragment(index: 0, chunk: staleBytes)
+            let controlChunk1 = makeControlFragment(index: 1, chunk: Data(repeating: 0xBB, count: 32))
+            if reverseOrder {
+                carol.service._test_ingestFrame(controlChunk1, link: .central(bobLink))
+                carol.service._test_ingestFrame(controlChunk0, link: .central(bobLink))
+            } else {
+                carol.service._test_ingestFrame(controlChunk0, link: .central(bobLink))
+                carol.service._test_ingestFrame(controlChunk1, link: .central(bobLink))
+            }
+            mesh.pump()
+            await carol.service._test_drainFragmentPipeline()
+
+            let controlDelivered = await capture.drainedPublicMessageCount(content: staleContent)
+            #expect(controlDelivered == 1)
+        }
+    }
+
+    @Test
+    func oneByteBoundRSRChunkZeroCannotPromoteUnboundChunkOneSplice() async throws {
+        // Carol holds a sync request only to Bob, not Alice. Even if Bob
+        // delivers a 1-byte bound-RSR chunk 0 (`[0x01]`, the v1 version byte),
+        // an attacker on an unbound link supplying chunk 1 (`staleBytes.dropFirst(1)`,
+        // either non-RSR with a fresh outer timestamp or unbound RSR claiming
+        // Bob as outer sender) in either arrival order must not borrow Bob's
+        // RSR authorization.
+        for (caseIndex, chunk1IsRSR) in [false, true].enumerated() {
+            for reverseOrder in [false, true] {
+                let mesh = SimulatedMesh()
+                let alice = mesh.addNode(nickname: "alice")
+                let bob = mesh.addNode(nickname: "bob")
+                let carol = mesh.addNode(nickname: "carol")
+                mesh.connect(0, 1)
+                mesh.connect(1, 2)
+                try Self.settleTwoHopDiscovery(mesh, author: alice, requester: carol)
+                let bobLink = mesh.linkUUID(from: 1, at: 2)
+                #expect(carol.service._test_centralBinding(bobLink) == bob.service.myPeerID)
+
+                let capture = TransportEventCapture()
+                carol.service.eventDelegate = capture
+                carol.service._test_registerSyncRequest(to: bob.service.myPeerID)
+
+                let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+                let staleContent = "stale-one-byte-splice-\(caseIndex)-\(reverseOrder ? 1 : 0)"
+                let staleOriginal = BitchatPacket(
+                    type: MessageType.message.rawValue,
+                    senderID: try #require(Data(hexString: alice.service.myPeerID.id)),
+                    recipientID: nil,
+                    timestamp: nowMs - 30 * 60 * 1000,
+                    payload: Data(staleContent.utf8),
+                    signature: nil,
+                    ttl: TransportConfig.messageTTLDefault
+                )
+                let staleSigned = alice.service.signPacketForBroadcast(staleOriginal)
+                let staleBytes = try #require(staleSigned.toBinaryData(padding: false))
+                #expect(staleBytes.first == 0x01)
+
+                let bobID = try #require(Data(hexString: bob.service.myPeerID.id))
+                let idByte = UInt8(0x50 + caseIndex * 2 + (reverseOrder ? 1 : 0))
+                let fragmentID = Data([0x51, 0x51, 0x51, 0x51, 0x00, 0x00, 0x00, idByte])
+                func makeSpliceFragment(
+                    fragmentID: Data,
+                    index: UInt16,
+                    chunk: Data,
+                    timestamp: UInt64,
+                    isRSR: Bool
+                ) -> BitchatPacket {
+                    var payload = Data()
+                    payload.append(fragmentID)
+                    payload.append(contentsOf: [UInt8(index >> 8), UInt8(index & 0xFF), 0, 2, MessageType.message.rawValue])
+                    payload.append(chunk)
+                    return BitchatPacket(
+                        type: MessageType.fragment.rawValue,
+                        senderID: bobID,
+                        recipientID: nil,
+                        timestamp: timestamp,
+                        payload: payload,
+                        signature: nil,
+                        ttl: isRSR ? 0 : TransportConfig.messageTTLDefault,
+                        isRSR: isRSR
+                    )
+                }
+
+                let silentLink = "SIM-UNBOUND-SPLICE-LINK"
+                #expect(carol.service._test_centralBinding(silentLink) == nil)
+                let boundChunk0 = makeSpliceFragment(
+                    fragmentID: fragmentID,
+                    index: 0,
+                    chunk: Data(staleBytes.prefix(1)),
+                    timestamp: nowMs - 30 * 60 * 1000,
+                    isRSR: true
+                )
+                let unboundChunk1 = makeSpliceFragment(
+                    fragmentID: fragmentID,
+                    index: 1,
+                    chunk: Data(staleBytes.dropFirst(1)),
+                    timestamp: chunk1IsRSR ? (nowMs - 30 * 60 * 1000) : (nowMs - 1_000),
+                    isRSR: chunk1IsRSR
+                )
+
+                if reverseOrder {
+                    carol.service._test_ingestFrame(unboundChunk1, link: .central(silentLink))
+                    carol.service._test_ingestFrame(boundChunk0, link: .central(bobLink))
+                } else {
+                    carol.service._test_ingestFrame(boundChunk0, link: .central(bobLink))
+                    carol.service._test_ingestFrame(unboundChunk1, link: .central(silentLink))
+                }
+
+                mesh.pump()
+                await carol.service._test_drainFragmentPipeline()
+
+                let delivered = await capture.drainedPublicMessageCount(content: staleContent)
+                #expect(delivered == 0)
+
+                // Positive control: the exact same 1-byte chunk 0 + tail delivers
+                // when both chunks arrive bound-RSR on Bob's link.
+                let controlID = Data([0x52, 0x52, 0x52, 0x52, 0x00, 0x00, 0x00, idByte])
+                let controlChunk0 = makeSpliceFragment(
+                    fragmentID: controlID,
+                    index: 0,
+                    chunk: Data(staleBytes.prefix(1)),
+                    timestamp: nowMs - 30 * 60 * 1000,
+                    isRSR: true
+                )
+                let controlChunk1 = makeSpliceFragment(
+                    fragmentID: controlID,
+                    index: 1,
+                    chunk: Data(staleBytes.dropFirst(1)),
+                    timestamp: nowMs - 30 * 60 * 1000,
+                    isRSR: true
+                )
+                carol.service._test_ingestFrame(controlChunk0, link: .central(bobLink))
+                carol.service._test_ingestFrame(controlChunk1, link: .central(bobLink))
+                mesh.pump()
+                await carol.service._test_drainFragmentPipeline()
+
+                let controlDelivered = await capture.drainedPublicMessageCount(content: staleContent)
+                #expect(controlDelivered == 1)
+            }
+        }
+    }
+
+    private static func singleFragment(
+        wrapping inner: BitchatPacket,
+        fragmentID: Data,
+        senderID: Data,
+        recipientID: Data,
+        timestamp: UInt64
+    ) throws -> BitchatPacket {
+        let innerBytes = try #require(inner.toBinaryData(padding: false))
+        var payload = Data()
+        payload.append(fragmentID)
+        payload.append(contentsOf: [0, 0, 0, 1, inner.type])
+        payload.append(innerBytes)
+        return BitchatPacket(
+            type: MessageType.fragment.rawValue,
+            senderID: senderID,
+            recipientID: recipientID,
+            timestamp: timestamp,
+            payload: payload,
+            signature: nil,
+            ttl: 0
+        )
+    }
+
     private static func settleTwoHopDiscovery(_ mesh: SimulatedMesh, author: SimulatedMesh.Node, requester: SimulatedMesh.Node) throws {
         mesh.announceAll()
         var settled = mesh.deliveredFrameCount

@@ -518,7 +518,7 @@ struct BLEFragmentHandlerTests {
     }
 
     @Test
-    func mixedRSRAndLiveFragmentsPreserveRSRFlagThroughBuffer() throws {
+    func mixedRSRAndLiveFragmentsDoNotPromoteAssemblyToRSR() throws {
         let originalAuthor = PeerID(str: "99AABBCCDDEEFF00")
         let syncResponder = PeerID(str: "1122334455667788")
         let inner = BitchatPacket(
@@ -532,7 +532,9 @@ struct BLEFragmentHandlerTests {
         )
         var fragments = try fragmentsAsReceived(inner)
         #expect(fragments.count >= 2)
-        // Only the first fragment arrived via RSR; the final fragment was live.
+        // Only the first fragment arrived via RSR; later fragments were live.
+        // Without outer RSR on every chunk, the assembly must not borrow the
+        // RSR flag or responder from chunk 0.
         fragments[0].isRSR = true
 
         var buffer = BLEFragmentAssemblyBuffer()
@@ -548,9 +550,46 @@ struct BLEFragmentHandlerTests {
         }
 
         #expect(recorder.ingressChecks.count == 1)
-        #expect(recorder.ingressChecks[0].packet.isRSR == true)
-        #expect(recorder.ingressChecks[0].validationPeer == syncResponder)
+        #expect(recorder.ingressChecks[0].packet.isRSR == false)
+        #expect(recorder.ingressChecks[0].validationPeer == originalAuthor)
         #expect(recorder.reinjectedPackets.count == 1)
+    }
+
+    @Test
+    func cooperativeMultiPeerBoundRSRValidatesEveryContributingResponder() throws {
+        let author = PeerID(str: "99AABBCCDDEEFF00")
+        let responderA = remotePeerID
+        let responderB = PeerID(str: "8877665544332211")
+
+        // When both contributing bound responders were asked, the split RSR train succeeds.
+        let bothAskedRig = SyncReplyRig()
+        bothAskedRig.requestSyncManager.registerRequest(to: responderA)
+        bothAskedRig.requestSyncManager.registerRequest(to: responderB)
+        let bothAskedHandler = makeHandler(rig: bothAskedRig)
+        let reply = makeSyncReply(author: author, isRSR: false, timestamp: SyncReplyRig.nowMs - 3_600_000)
+        let train = try fragments(of: reply, claimedSender: author, isRSR: true, servedTo: localPeerID)
+        #expect(train.count >= 2)
+
+        for (index, fragment) in train.enumerated() {
+            let boundPeer = index == 0 ? responderA : responderB
+            _ = ingest([fragment], boundPeerID: boundPeer, rig: bothAskedRig, handler: bothAskedHandler)
+        }
+        #expect(bothAskedRig.ingressChecks.map(\.peer) == [responderA, responderB])
+        #expect(bothAskedRig.ingressChecks.map(\.accepted) == [true, true])
+        #expect(bothAskedRig.reinjectedPackets.count == 1)
+
+        // Even if called directly without outer ingress filtering, an unasked
+        // second bound responder fails reassembly validation.
+        let onlyOneAskedRig = SyncReplyRig()
+        onlyOneAskedRig.requestSyncManager.registerRequest(to: responderA)
+        let onlyOneAskedHandler = makeHandler(rig: onlyOneAskedRig)
+        for (index, fragment) in train.enumerated() {
+            let boundPeer = index == 0 ? responderA : responderB
+            onlyOneAskedHandler.handle(fragment, from: author, boundPeerID: boundPeer)
+        }
+        #expect(onlyOneAskedRig.ingressChecks.map(\.peer) == [responderA, responderB])
+        #expect(onlyOneAskedRig.ingressChecks.map(\.accepted) == [true, false])
+        #expect(onlyOneAskedRig.reinjectedPackets.isEmpty)
     }
 
     // MARK: Unbound-link RSR hardening
@@ -612,10 +651,14 @@ struct BLEFragmentHandlerTests {
             }
 
             #expect(admitted == train.count)
-            #expect(rig.ingressChecks.count == 1)
-            #expect(rig.ingressChecks.first?.packet.isRSR == true)
-            #expect(rig.ingressChecks.first?.peer == author)
-            #expect(rig.ingressChecks.first?.accepted == false)
+            if innerIsRSR {
+                #expect(rig.ingressChecks.isEmpty)
+            } else {
+                #expect(rig.ingressChecks.count == 1)
+                #expect(rig.ingressChecks.first?.packet.isRSR == false)
+                #expect(rig.ingressChecks.first?.peer == author)
+                #expect(rig.ingressChecks.first?.accepted == false)
+            }
             #expect(rig.reinjectedPackets.isEmpty)
         }
     }
@@ -650,10 +693,14 @@ struct BLEFragmentHandlerTests {
             }
 
             #expect(admitted == train.count)
-            #expect(rig.ingressChecks.count == 1)
-            #expect(rig.ingressChecks.first?.packet.isRSR == true)
-            #expect(rig.ingressChecks.first?.peer == author)
-            #expect(rig.ingressChecks.first?.accepted == false)
+            if innerIsRSR {
+                #expect(rig.ingressChecks.isEmpty)
+            } else {
+                #expect(rig.ingressChecks.count == 1)
+                #expect(rig.ingressChecks.first?.packet.isRSR == false)
+                #expect(rig.ingressChecks.first?.peer == author)
+                #expect(rig.ingressChecks.first?.accepted == false)
+            }
             #expect(rig.reinjectedPackets.isEmpty)
         }
     }
@@ -780,6 +827,33 @@ struct BLEFragmentHandlerTests {
 
         #expect(comparisons == 256)
         #expect(fullyAdmitted == 128)
+    }
+
+    @Test
+    func nestedFragmentsAreRejectedBeforeTrackingOrAssembly() {
+        for boundPeer in [remotePeerID, nil] as [PeerID?] {
+            for isRSR in [false, true] {
+                for recipient in [nil, localPeerID.routingData] as [Data?] {
+                    let recorder = Recorder()
+                    let handler = makeHandler(recorder: recorder)
+                    var nested = makeFragmentPacket(
+                        sender: remotePeerID,
+                        index: 0,
+                        total: 1,
+                        originalType: MessageType.fragment.rawValue,
+                        recipientID: recipient,
+                        ttl: 0
+                    )
+                    nested.isRSR = isRSR
+
+                    #expect(!handler.handle(nested, from: remotePeerID, boundPeerID: boundPeer))
+                    #expect(recorder.trackedPackets.isEmpty)
+                    #expect(recorder.appendedHeaders.isEmpty)
+                    #expect(recorder.ingressChecks.isEmpty)
+                    #expect(recorder.reinjectedPackets.isEmpty)
+                }
+            }
+        }
     }
 
     /// Every byte value once, then zeros: the encoder leaves the inner
