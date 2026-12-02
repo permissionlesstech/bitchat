@@ -2022,9 +2022,11 @@ struct ChatMediaTransferCoordinatorContextTests {
         defer { try? FileManager.default.removeItem(at: okURL.deletingLastPathComponent()) }
         coordinator.sendVoiceNote(at: okURL)
 
+        // The upload hops onto the shared main actor about five times: about 4 s
+        // in a full local run, over 10 s on a loaded CI runner.
         #expect(await TestHelpers.waitUntil(
             { !context.sentRemoteEncryptedMediaMarkers.isEmpty },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         ))
         #expect(uploadCount.get() == 1)
         let sent = try #require(context.sentRemoteEncryptedMediaMarkers.first)
@@ -2047,7 +2049,7 @@ struct ChatMediaTransferCoordinatorContextTests {
                     return false
                 }
             },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         ))
         #expect(uploadCount.get() == 1 + BlossomMediaService.defaultEncryptedBlobServerURLStrings.count)
     }
