@@ -30,6 +30,7 @@ protocol SecureIdentityStateManagerProtocol {
     // MARK: Geohash (Nostr) Blocking
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
     func setNostrBlocked(_ pubkeyHexLowercased: String, isBlocked: Bool)
+    func setAssociatedNostrBlock(forFingerprint fingerprint: String, nostrPubkeyHex: String)
     func getBlockedNostrPubkeys() -> Set<String>
 
     // MARK: Cleanup
@@ -57,6 +58,34 @@ protocol SecureIdentityStateManagerProtocol {
     // MARK: Private-media downgrade protection
     func markPrivateMediaCapable(fingerprint: String)
     func hasObservedPrivateMediaCapability(fingerprint: String) -> Bool
+
+    // MARK: Atomic batch mutations
+    func applyAuthenticatedPeerState(
+        fingerprint: String,
+        noisePublicKey: Data,
+        signingPublicKey: Data,
+        markPrivateMediaCapable: Bool
+    )
+}
+
+extension SecureIdentityStateManagerProtocol {
+    func applyAuthenticatedPeerState(
+        fingerprint: String,
+        noisePublicKey: Data,
+        signingPublicKey: Data,
+        markPrivateMediaCapable: Bool
+    ) {
+        bindAuthenticatedSigningPublicKey(signingPublicKey, fingerprint: fingerprint)
+        upsertCryptographicIdentity(
+            fingerprint: fingerprint,
+            noisePublicKey: noisePublicKey,
+            signingPublicKey: signingPublicKey,
+            claimedNickname: nil
+        )
+        if markPrivateMediaCapable {
+            self.markPrivateMediaCapable(fingerprint: fingerprint)
+        }
+    }
 }
 
 /// Singleton manager for secure identity state persistence and retrieval.
@@ -72,8 +101,9 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     // `cache` so they persist across app restarts; see IdentityCache.
     private var cache: IdentityCache = IdentityCache()
     
-    // Thread safety
-    private let queue = DispatchQueue(label: "bitchat.identity.state", attributes: .concurrent)
+    // Thread safety (serial queue ensures `queueSpecificKey` always guarantees
+    // exclusive mutable access — eliminating concurrent-reader mutation races).
+    private let queue = DispatchQueue(label: "bitchat.identity.state")
     private let queueSpecificKey = DispatchSpecificKey<UInt8>()
     
     // Pending-save coalescing flag. Reads/writes are serialized on `queue`.
@@ -102,6 +132,9 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     /// next launch can't decrypt) and must NOT delete the existing cache.
     private var encryptionKeyIsEphemeral: Bool
     private var cacheReadUnavailable: Bool = false
+    /// O(1) secondary index mapping 16-hex short peer ID prefixes to full
+    /// 64-hex fingerprints in `cache.cryptographicIdentities` (guarded by `queue`).
+    private var fingerprintsByShortPrefix: [String: Set<String>] = [:]
     
     init(_ keychain: KeychainManagerProtocol) {
         self.keychain = keychain
@@ -181,8 +214,10 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                 let sealedBox = try AES.GCM.SealedBox(combined: encryptedData)
                 let decryptedData = try AES.GCM.open(sealedBox, using: encryptionKey)
                 cache = try JSONDecoder().decode(IdentityCache.self, from: decryptedData)
+                rebuildShortPrefixIndexLocked()
             } catch {
                 cache = IdentityCache()
+                fingerprintsByShortPrefix.removeAll()
                 let deleted = keychain.deleteIdentityKey(forKey: cacheKey)
                 SecureLogger.warning(
                     "Discarded unreadable identity cache; starting fresh (deleted=\(deleted), error=\(error.localizedDescription))",
@@ -342,6 +377,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                     firstSeen: now
                 )
                 self.cache.cryptographicIdentities[fingerprint] = entry
+                self.indexShortPrefixLocked(for: fingerprint)
                 changed = true
             }
 
@@ -375,12 +411,89 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
         }
     }
 
-    /// Find cryptographic identities whose fingerprint prefix matches a peerID (16-hex) short ID
+    private func rebuildShortPrefixIndexLocked() {
+        fingerprintsByShortPrefix.removeAll(keepingCapacity: true)
+        for fingerprint in cache.cryptographicIdentities.keys {
+            indexShortPrefixLocked(for: fingerprint)
+        }
+    }
+
+    private func indexShortPrefixLocked(for fingerprint: String) {
+        guard fingerprint.utf8.count >= 16 else { return }
+        let prefix = String(fingerprint.prefix(16))
+        fingerprintsByShortPrefix[prefix, default: []].insert(fingerprint)
+    }
+
+    /// Find cryptographic identities whose fingerprint prefix matches a peerID (16-hex) short ID — O(1).
     func getCryptoIdentitiesByPeerIDPrefix(_ peerID: PeerID) -> [CryptographicIdentity] {
         queue.sync {
             // Defensive: ensure hex and correct length
             guard peerID.isShort else { return [] }
-            return cache.cryptographicIdentities.values.filter { $0.fingerprint.hasPrefix(peerID.id) }
+            guard let fps = fingerprintsByShortPrefix[peerID.id] else { return [] }
+            return fps.compactMap { cache.cryptographicIdentities[$0] }
+        }
+    }
+
+    /// Atomic single-barrier, single-Keychain-persist update for authenticated Noise peer state
+    /// (replaces 3 separate barriers + 3 JSON/AES-GCM/Keychain writes per handshake).
+    func applyAuthenticatedPeerState(
+        fingerprint: String,
+        noisePublicKey: Data,
+        signingPublicKey: Data,
+        markPrivateMediaCapable: Bool
+    ) {
+        guard !fingerprint.isEmpty else { return }
+        let apply = {
+            var changed = false
+            if signingPublicKey.count == AuthenticatedPeerStatePacket.signingPublicKeyLength {
+                var bindings = self.cache.authenticatedSigningKeysByFingerprint ?? [:]
+                if bindings[fingerprint] != signingPublicKey {
+                    bindings[fingerprint] = signingPublicKey
+                    self.cache.authenticatedSigningKeysByFingerprint = bindings
+                    changed = true
+                }
+            }
+            let now = Date()
+            if var existing = self.cache.cryptographicIdentities[fingerprint] {
+                if existing.publicKey != noisePublicKey {
+                    existing = CryptographicIdentity(
+                        fingerprint: fingerprint,
+                        publicKey: noisePublicKey,
+                        signingPublicKey: signingPublicKey,
+                        firstSeen: existing.firstSeen
+                    )
+                    self.cache.cryptographicIdentities[fingerprint] = existing
+                    self.indexShortPrefixLocked(for: fingerprint)
+                    changed = true
+                } else if existing.signingPublicKey != signingPublicKey {
+                    existing.signingPublicKey = signingPublicKey
+                    self.cache.cryptographicIdentities[fingerprint] = existing
+                    changed = true
+                }
+            } else {
+                self.cache.cryptographicIdentities[fingerprint] = CryptographicIdentity(
+                    fingerprint: fingerprint,
+                    publicKey: noisePublicKey,
+                    signingPublicKey: signingPublicKey,
+                    firstSeen: now
+                )
+                self.indexShortPrefixLocked(for: fingerprint)
+                changed = true
+            }
+            if markPrivateMediaCapable {
+                var pinned = self.cache.privateMediaCapableFingerprints ?? []
+                if pinned.insert(fingerprint).inserted {
+                    self.cache.privateMediaCapableFingerprints = pinned
+                    changed = true
+                }
+            }
+            guard changed || self.pendingSave else { return }
+            self.saveIdentityCache()
+        }
+        if DispatchQueue.getSpecific(key: queueSpecificKey) != nil {
+            apply()
+        } else {
+            queue.sync(flags: .barrier, execute: apply)
         }
     }
 
@@ -449,6 +562,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     
     func updateSocialIdentity(_ identity: SocialIdentity) {
         queue.sync(flags: .barrier) {
+            guard self.cache.socialIdentities[identity.fingerprint] != identity else { return }
             self.cache.socialIdentities[identity.fingerprint] = identity
             self.saveIdentityCache()
         }
@@ -466,15 +580,15 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
         SecureLogger.info("User \(isBlocked ? "blocked" : "unblocked"): \(fingerprint)", category: .security)
         
         queue.sync(flags: .barrier) {
+            var changed = false
             if var identity = self.cache.socialIdentities[fingerprint] {
                 let nextFavorite = isBlocked ? false : identity.isFavorite
-                let changed = identity.isBlocked != isBlocked || identity.isFavorite != nextFavorite
-                if changed {
+                if identity.isBlocked != isBlocked || identity.isFavorite != nextFavorite {
                     identity.isBlocked = isBlocked
                     identity.isFavorite = nextFavorite
                     self.cache.socialIdentities[fingerprint] = identity
+                    changed = true
                 }
-                guard changed || self.pendingSave else { return }
             } else {
                 // Create new social identity for this fingerprint
                 let newIdentity = SocialIdentity(
@@ -487,12 +601,27 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                     notes: nil
                 )
                 self.cache.socialIdentities[fingerprint] = newIdentity
+                changed = true
             }
+
+            if !isBlocked,
+               var mapping = self.cache.blockedNostrPubkeysByFingerprint,
+               let associatedHex = mapping.removeValue(forKey: fingerprint) {
+                self.cache.blockedNostrPubkeysByFingerprint = mapping.isEmpty ? nil : mapping
+                if !mapping.values.contains(associatedHex) {
+                    self.cache.blockedNostrPubkeys.remove(associatedHex)
+                }
+                changed = true
+            }
+
+            guard changed || self.pendingSave else { return }
             self.saveIdentityCache()
         }
     }
 
     // MARK: - Geohash (Nostr) Blocking
+
+    static let blockedUsersDidChangeNotification = Notification.Name("bitchat.blockedUsersDidChange")
     
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         queue.sync {
@@ -502,15 +631,52 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     
     func setNostrBlocked(_ pubkeyHexLowercased: String, isBlocked: Bool) {
         let key = pubkeyHexLowercased.lowercased()
+        var didChange = false
         queue.sync(flags: .barrier) {
-            let changed: Bool
+            var changed: Bool
             if isBlocked {
                 changed = self.cache.blockedNostrPubkeys.insert(key).inserted
             } else {
                 changed = self.cache.blockedNostrPubkeys.remove(key) != nil
+                if var mapping = self.cache.blockedNostrPubkeysByFingerprint {
+                    let beforeCount = mapping.count
+                    mapping = mapping.filter { $0.value != key }
+                    if mapping.count != beforeCount {
+                        self.cache.blockedNostrPubkeysByFingerprint = mapping.isEmpty ? nil : mapping
+                        changed = true
+                    }
+                }
             }
+            didChange = changed
             guard changed || self.pendingSave else { return }
             self.saveIdentityCache()
+        }
+        if didChange {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
+            }
+        }
+    }
+
+    func setAssociatedNostrBlock(forFingerprint fingerprint: String, nostrPubkeyHex: String) {
+        let key = nostrPubkeyHex.lowercased()
+        var didChange = false
+        queue.sync(flags: .barrier) {
+            var changed = self.cache.blockedNostrPubkeys.insert(key).inserted
+            var mapping = self.cache.blockedNostrPubkeysByFingerprint ?? [:]
+            if mapping[fingerprint] != key {
+                mapping[fingerprint] = key
+                self.cache.blockedNostrPubkeysByFingerprint = mapping
+                changed = true
+            }
+            didChange = changed
+            guard changed || self.pendingSave else { return }
+            self.saveIdentityCache()
+        }
+        if didChange {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
+            }
         }
     }
     
@@ -525,6 +691,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
         
         queue.sync(flags: .barrier) {
             self.cache = IdentityCache()
+            self.fingerprintsByShortPrefix.removeAll()
             self.cacheReadUnavailable = false
             self.pendingSave = false
 
@@ -543,14 +710,22 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             self.encryptionKeyIsEphemeral = !saved
             SecureLogger.logKeyOperation(.generate, keyType: "identity cache encryption key", success: saved)
         }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
+        }
     }
     
     // MARK: - Verification
     
     func setVerified(fingerprint: String, verified: Bool) {
-        SecureLogger.info("Fingerprint \(verified ? "verified" : "unverified"): \(fingerprint)", category: .security)
-        
         queue.sync(flags: .barrier) {
+            let wasVerified = self.cache.verifiedFingerprints.contains(fingerprint)
+            let desiredTrust: TrustLevel = verified ? .verified : .casual
+            let socialNeedsUpdate = self.cache.socialIdentities[fingerprint].map { $0.trustLevel != desiredTrust } ?? false
+            guard wasVerified != verified || socialNeedsUpdate else { return }
+
+            SecureLogger.info("Fingerprint \(verified ? "verified" : "unverified"): \(fingerprint)", category: .security)
+
             if verified {
                 self.cache.verifiedFingerprints.insert(fingerprint)
                 var verifiedAt = self.cache.verifiedAt ?? [:]
@@ -563,7 +738,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
 
             // Update trust level if social identity exists
             if var identity = self.cache.socialIdentities[fingerprint] {
-                identity.trustLevel = verified ? .verified : .casual
+                identity.trustLevel = desiredTrust
                 self.cache.socialIdentities[fingerprint] = identity
             }
 
@@ -621,7 +796,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                 return false
             }
 
-            var records = self.cache.vouchesByVouchee?[voucheeFingerprint] ?? []
+            let previousRecords = self.cache.vouchesByVouchee?[voucheeFingerprint] ?? []
+            var records = previousRecords
             if let index = records.firstIndex(where: { $0.voucherFingerprint == voucherFingerprint }) {
                 let newest = max(records[index].timestamp, timestamp)
                 records[index] = VouchRecord(voucherFingerprint: voucherFingerprint, timestamp: newest)
@@ -635,10 +811,12 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                 return false // Full of fresher vouches; nothing changed.
             }
 
-            var vouches = self.cache.vouchesByVouchee ?? [:]
-            vouches[voucheeFingerprint] = capped
-            self.cache.vouchesByVouchee = vouches
-            self.saveIdentityCache()
+            if capped != previousRecords {
+                var vouches = self.cache.vouchesByVouchee ?? [:]
+                vouches[voucheeFingerprint] = capped
+                self.cache.vouchesByVouchee = vouches
+                self.saveIdentityCache()
+            }
             return true
         }
     }
@@ -685,8 +863,9 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     }
 
     func markVouchBatchSent(to fingerprint: String, at date: Date) {
-        queue.async(flags: .barrier) {
+        queue.sync(flags: .barrier) {
             var sentAt = self.cache.vouchBatchSentAt ?? [:]
+            guard sentAt[fingerprint] != date else { return }
             sentAt[fingerprint] = date
             self.cache.vouchBatchSentAt = sentAt
             self.saveIdentityCache()

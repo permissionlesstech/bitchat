@@ -5,6 +5,7 @@
 // Tests for MessageRouter transport selection and outbox behavior.
 //
 
+import Combine
 import Testing
 import Foundation
 import BitFoundation
@@ -426,6 +427,26 @@ struct MessageRouterTests {
         router.sendReadReceipt(receipt, to: peerID)
 
         #expect(transport.sentReadReceipts.count == 1)
+    }
+
+    @Test @MainActor
+    func sendReadReceipt_prefersSecurelyDeliverableTransportOverStaleReachable() async {
+        let peerID = PeerID(str: "0000000000000003")
+        let staleBLE = MockTransport()
+        staleBLE.reachablePeers.insert(peerID)
+        staleBLE.securePeers = [] // e.g. 60s stale BLE retention window, no active session
+
+        let liveNostr = MockTransport()
+        liveNostr.reachablePeers.insert(peerID)
+        liveNostr.securePeers = [peerID] // relay connected and ready
+
+        let router = MessageRouter(transports: [staleBLE, liveNostr])
+        let receipt = ReadReceipt(originalMessageID: "m-prefer-live", readerID: staleBLE.myPeerID, readerNickname: "Me")
+        let routed = router.sendReadReceipt(receipt, to: peerID)
+
+        #expect(routed)
+        #expect(staleBLE.sentReadReceipts.isEmpty)
+        #expect(liveNostr.sentReadReceipts.map(\.receipt.originalMessageID) == ["m-prefer-live"])
     }
 
     @Test @MainActor
@@ -1395,6 +1416,338 @@ struct MessageRouterTests {
         router.retrySecurePrivateMessagesAfterAuthentication(for: [shortID])
 
         #expect(transport.sentPrivateMessages.map(\.messageID) == ["m1", "m2"])
+    }
+
+    @Test @MainActor
+    func sendPrivate_offlineNostrDoesNotBurnAttemptsAndFlushesOnReconnect() {
+        let peerID = PeerID(str: "00000000000000f1")
+        let ble = MockTransport()
+        let nostr = MockTransport()
+        nostr.reachablePeers.insert(peerID)
+        nostr.promptDelivery = false // relays offline
+
+        let router = MessageRouter(transports: [ble, nostr])
+        var dropped: [String] = []
+        var sentNotifications: [String] = []
+        router.onMessageDropped = { id, _ in dropped.append(id) }
+        router.onMessageSent = { id, _ in sentNotifications.append(id) }
+
+        router.sendPrivate("Offline hello", to: peerID, recipientNickname: "Alice", messageID: "off-1")
+        nostr.resetRecordings()
+
+        // Repeated flushes while offline must NOT send or burn attempts to failure.
+        for _ in 0..<12 {
+            router.flushAllOutbox()
+        }
+        #expect(nostr.sentPrivateMessages.isEmpty)
+        #expect(dropped.isEmpty)
+        #expect(sentNotifications.isEmpty)
+
+        // Relays come online: flushing delivers immediately and notifies `.sent`.
+        nostr.promptDelivery = true
+        router.flushAllOutbox()
+        #expect(nostr.sentPrivateMessages.map(\.messageID) == ["off-1"])
+        #expect(sentNotifications == ["off-1"])
+        #expect(dropped.isEmpty)
+    }
+
+    @Test @MainActor
+    func sendPrivate_staleBLERetentionStillDeliversOverLiveNostr() {
+        let peerID = PeerID(str: "00000000000000f2")
+        let ble = MockTransport()
+        ble.reachablePeers.insert(peerID) // in 60s retention window, NOT connected
+        let nostr = MockTransport()
+        nostr.reachablePeers.insert(peerID)
+        nostr.promptDelivery = true // DM relay connected
+
+        let router = MessageRouter(transports: [ble, nostr])
+        router.sendPrivate("Crossing boundary", to: peerID, recipientNickname: "Alice", messageID: "edge-1")
+
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["edge-1"])
+        #expect(nostr.sentPrivateMessages.map(\.messageID) == ["edge-1"])
+    }
+
+    @Test @MainActor
+    func failOverOutboxAfterMeshDisconnect_deliversUnackedBLEMessageOverLiveNostr() {
+        let noiseKey = Data(repeating: 0xF3, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = PeerID(publicKey: noiseKey)
+        let ble = MockTransport()
+        ble.connectedPeers.insert(shortID)
+        ble.securePeers = [shortID]
+        let nostr = MockTransport()
+        nostr.reachablePeers.formUnion([shortID, stableID])
+        nostr.promptDelivery = true
+
+        let router = MessageRouter(transports: [ble, nostr])
+        var sentNotifications: [String] = []
+        router.onMessageSent = { id, _ in sentNotifications.append(id) }
+
+        // Sent while directly BLE-connected -> BLE only.
+        router.sendPrivate("Before drop", to: shortID, recipientNickname: "Alice", messageID: "ble-drop-1")
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["ble-drop-1"])
+        #expect(nostr.sentPrivateMessages.isEmpty)
+
+        // BLE disconnects (even if BLE still reports stale reachability retention).
+        ble.connectedPeers.remove(shortID)
+        ble.reachablePeers.insert(shortID)
+        router.failOverOutbox(for: [shortID, stableID], excluding: ble)
+
+        // Must immediately fail over to live Nostr without resending on BLE.
+        #expect(ble.sentPrivateMessages.count == 1)
+        #expect(nostr.sentPrivateMessages.map(\.messageID) == ["ble-drop-1"])
+        #expect(sentNotifications == ["ble-drop-1"])
+    }
+
+    @Test @MainActor
+    func flushOutbox_offlineMessageHandedToPreHandshakeBLEDoesNotDuplicateOnAuth() {
+        let noiseKey = Data(repeating: 0xF4, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = PeerID(publicKey: noiseKey)
+        let ble = MockTransport()
+
+        let router = MessageRouter(
+            transports: [ble],
+            courierDirectory: CourierDirectory(noiseKey: { _ in nil }, isTrustedCourier: { _ in false })
+        )
+
+        // Queued while completely offline (sendAttempts == 0).
+        router.sendPrivate("Wait for BLE", to: stableID, recipientNickname: "Bob", messageID: "pre-hs-1")
+        #expect(ble.sentPrivateMessages.isEmpty)
+
+        // Peer reconnects over BLE (not yet Noise-authenticated); outbox flushes
+        // into BLE's pre-handshake queue.
+        ble.connectedPeers.insert(shortID)
+        ble.securePeers = []
+        router.flushOutbox(for: shortID)
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["pre-hs-1"])
+
+        // Noise authentication completes: BLE drains its own queue, so the
+        // router's auth retry must NOT emit a duplicate copy.
+        ble.securePeers = [shortID]
+        router.retrySecurePrivateMessagesAfterAuthentication(for: [shortID, stableID])
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["pre-hs-1"])
+    }
+
+    @Test @MainActor
+    func sendReadReceipt_returnsFalseWhenOnlyOfflineNostrIsReachable() {
+        let peerID = PeerID(str: "00000000000000f5")
+        let ble = MockTransport()
+        let nostr = MockTransport()
+        nostr.reachablePeers.insert(peerID)
+        nostr.promptDelivery = false // relays offline
+
+        let router = MessageRouter(transports: [ble, nostr])
+        let receipt = ReadReceipt(originalMessageID: "rr-offline", readerID: ble.myPeerID, readerNickname: "Me")
+
+        #expect(router.sendReadReceipt(receipt, to: peerID) == false)
+        #expect(nostr.sentReadReceipts.isEmpty)
+
+        // Once relays come back online, the retry succeeds.
+        nostr.promptDelivery = true
+        #expect(router.sendReadReceipt(receipt, to: peerID) == true)
+        #expect(nostr.sentReadReceipts.map(\.receipt.originalMessageID) == ["rr-offline"])
+    }
+
+    @Test @MainActor
+    func sendFavoriteNotification_queuesOfflineAndFlushesOnReconnect() {
+        let peerID = PeerID(str: "00000000000000f6")
+        let ble = MockTransport()
+        let router = MessageRouter(transports: [ble])
+
+        // Offline: notification is queued instead of silently dropped.
+        router.sendFavoriteNotification(to: peerID, isFavorite: true)
+        #expect(ble.sentFavoriteNotifications.isEmpty)
+
+        // Peer connects on BLE -> flush delivers the queued [FAVORITED] marker.
+        ble.connectedPeers.insert(peerID)
+        router.flushOutbox(for: peerID)
+        #expect(ble.sentFavoriteNotifications.count == 1)
+        #expect(ble.sentFavoriteNotifications.first?.peerID == peerID)
+        #expect(ble.sentFavoriteNotifications.first?.isFavorite == true)
+
+        // Subsequent flush does not re-send.
+        router.flushOutbox(for: peerID)
+        #expect(ble.sentFavoriteNotifications.count == 1)
+    }
+
+    @Test @MainActor
+    func nostrUnconfirmedPrivateMessage_retriesUntilRelayOKAndDoesNotSpamAfterOK() async throws {
+        let peerNoiseKey = Data(repeating: 0xAA, count: 32)
+        let peerID = PeerID(hexData: peerNoiseKey)
+        let peerShortID = PeerID(publicKey: peerNoiseKey)
+        let peerIdentity = try NostrIdentity.generate()
+        let senderIdentity = try NostrIdentity.generate()
+        let relaySubject = CurrentValueSubject<Bool, Never>(true)
+
+        var relayAccepts = false
+        var sendAttempts = 0
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { senderIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    sendAttempts += 1
+                    completion(relayAccepts)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        // Supplemental route (e.g. learned from mutual DM or shared group, no favorite required).
+        nostr.updateAdditionalNostrRoutes([peerID: peerIdentity.publicKeyHex])
+        #expect(nostr.isPeerReachable(peerID))
+        #expect(nostr.isPeerReachable(peerShortID))
+
+        let router = MessageRouter(transports: [nostr])
+        var sentMessageIDs: [String] = []
+        router.onMessageSent = { id, _ in sentMessageIDs.append(id) }
+        nostr.onPrivateMessageSendResult = { id, peer, accepted in
+            router.handleNostrPrivateMessageSendResult(messageID: id, peerID: peer, accepted: accepted)
+        }
+
+        // First send: relay rejects -> does NOT fire onMessageSent.
+        router.sendPrivate("hey there", to: peerID, recipientNickname: "Bob", messageID: "nostr-confirm-1")
+        let firstAttempted = await TestHelpers.waitUntil({ sendAttempts == 1 }, timeout: TestConstants.settleTimeout)
+        #expect(firstAttempted)
+        #expect(sentMessageIDs.isEmpty)
+
+        // Relay comes healthy -> retryUnconfirmedNostrMessages retries and confirms OK -> fires onMessageSent.
+        relayAccepts = true
+        router.retryUnconfirmedNostrMessages()
+        let secondAttempted = await TestHelpers.waitUntil({ sentMessageIDs == ["nostr-confirm-1"] }, timeout: TestConstants.settleTimeout)
+        #expect(secondAttempted)
+        #expect(sendAttempts == 2)
+
+        // Already confirmed by relay: subsequent retry sweeps must NOT re-spam relays.
+        router.retryUnconfirmedNostrMessages()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(sendAttempts == 2)
+    }
+
+    @Test @MainActor
+    func nostrRetry_doesNotResendWhileRetryAwaitsRelayOK() async throws {
+        let peerID = PeerID(hexData: Data(repeating: 0xAA, count: 32))
+        let peerIdentity = try NostrIdentity.generate()
+        let senderIdentity = try NostrIdentity.generate()
+        let relaySubject = CurrentValueSubject<Bool, Never>(true)
+
+        var sendAttempts = 0
+        var pendingCompletions: [@MainActor (Bool) -> Void] = []
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { senderIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    sendAttempts += 1
+                    pendingCompletions.append(completion)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        nostr.updateAdditionalNostrRoutes([peerID: peerIdentity.publicKeyHex])
+        let router = MessageRouter(transports: [nostr])
+        var sentMessageIDs: [String] = []
+        router.onMessageSent = { id, _ in sentMessageIDs.append(id) }
+        nostr.onPrivateMessageSendResult = { id, peer, accepted in
+            router.handleNostrPrivateMessageSendResult(messageID: id, peerID: peer, accepted: accepted)
+        }
+
+        router.sendPrivate("hey there", to: peerID, recipientNickname: "Bob", messageID: "nostr-in-flight-1")
+        #expect(await TestHelpers.waitUntil({ sendAttempts == 1 }, timeout: TestConstants.settleTimeout))
+        pendingCompletions.removeFirst()(false)
+
+        router.retryUnconfirmedNostrMessages()
+        #expect(await TestHelpers.waitUntil({ sendAttempts == 2 }, timeout: TestConstants.settleTimeout))
+
+        // The 15 s retry timer runs this same sweep. While send 2 still waits
+        // for its relay OK, the sweep must not send the message again.
+        router.retryUnconfirmedNostrMessages()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(sendAttempts == 2)
+
+        // If send 2 is rejected, the message is retried again.
+        pendingCompletions.removeFirst()(false)
+        router.retryUnconfirmedNostrMessages()
+        #expect(await TestHelpers.waitUntil({ sendAttempts == 3 }, timeout: TestConstants.settleTimeout))
+        pendingCompletions.removeFirst()(true)
+        #expect(sentMessageIDs == ["nostr-in-flight-1"])
+    }
+
+    @Test @MainActor
+    func sendPrivate_silentConnectedBLEAutomaticallyFailsOverUnackedMessageToLiveNostr() async {
+        let noiseKey = Data(repeating: 0xF7, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = PeerID(publicKey: noiseKey)
+        let ble = MockTransport()
+        ble.connectedPeers.insert(shortID)
+        ble.securePeers = [shortID]
+        let nostr = MockTransport()
+        nostr.reachablePeers.formUnion([shortID, stableID])
+        nostr.promptDelivery = true
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0.05
+        )
+        var sentNotifications: [String] = []
+        router.onMessageSent = { id, _ in sentNotifications.append(id) }
+
+        // Sent while BLE still reports connected (e.g. macOS↔iOS ACL kept alive
+        // after iOS Control Center Bluetooth toggle) -> initially BLE only.
+        router.sendPrivate("Are you there?", to: shortID, recipientNickname: "Alice", messageID: "silent-ble-1")
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["silent-ble-1"])
+        #expect(nostr.sentPrivateMessages.isEmpty)
+
+        // BLE stays silently connected and never delivers an ACK -> router
+        // automatically fails the same messageID over to live Nostr.
+        let failedOver = await TestHelpers.waitUntil(
+            { nostr.sentPrivateMessages.map(\.messageID) == ["silent-ble-1"] },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(failedOver)
+        #expect(ble.sentPrivateMessages.count == 1)
+        #expect(sentNotifications == ["silent-ble-1"])
+    }
+
+    @Test @MainActor
+    func sendPrivate_ackedBLEMessageDoesNotFailOverToNostr() async throws {
+        let noiseKey = Data(repeating: 0xF8, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = PeerID(publicKey: noiseKey)
+        let ble = MockTransport()
+        ble.connectedPeers.insert(shortID)
+        ble.securePeers = [shortID]
+        let nostr = MockTransport()
+        nostr.reachablePeers.formUnion([shortID, stableID])
+        nostr.promptDelivery = true
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0.05
+        )
+
+        router.sendPrivate("Quick ack", to: shortID, recipientNickname: "Alice", messageID: "acked-ble-1")
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["acked-ble-1"])
+        router.markDelivered("acked-ble-1", from: [shortID])
+
+        try await Task.sleep(nanoseconds: 120_000_000)
+        #expect(nostr.sentPrivateMessages.isEmpty)
     }
 }
 

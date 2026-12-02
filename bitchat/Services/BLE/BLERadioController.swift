@@ -1,5 +1,5 @@
 import BitLogger
-import CoreBluetooth
+@preconcurrency import CoreBluetooth
 import Foundation
 
 /// The radio's contact points back into the transport. All calls arrive on
@@ -29,7 +29,7 @@ protocol BLERadioControllerDelegate: AnyObject {
 /// shares the bleQueue-confined link-state store for admission reads and
 /// asks its delegate to tear down transport bookkeeping when an attempt
 /// dies.
-final class BLERadioController {
+final class BLERadioController: @unchecked Sendable {
     weak var delegate: BLERadioControllerDelegate?
     /// The transport is every peripheral's CBPeripheralDelegate; connects
     /// initiated here must point new peripherals at it.
@@ -55,6 +55,12 @@ final class BLERadioController {
     private var dutyActive: Bool = false
     private var lastScanAllowDuplicates: Bool?
     private var fragmentScanPauses = BLEFragmentScanPauseTracker<UUID, DispatchWorkItem>()
+    #if os(iOS)
+    // Stale restored pending connects explicitly cancelled on foreground return;
+    // CoreBluetooth still delivers `didFailToConnect` ("Device is invalid") for
+    // each one, so track them briefly to avoid false failure penalties/error logs.
+    private var expectedCancelledConnects: [String: Date] = [:]
+    #endif
 
     init(
         queue: DispatchQueue,
@@ -349,14 +355,12 @@ final class BLERadioController {
         let peripheralID = candidate.peripheralID
         linkStateStore.beginConnecting(to: peripheral, at: Date())
         peripheral.delegate = peripheralDelegate
-        let options: [String: Any] = [
-            CBConnectPeripheralOptionNotifyOnConnectionKey: true,
-            CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
-            CBConnectPeripheralOptionNotifyOnNotificationKey: true
-        ]
-        central.connect(peripheral, options: options)
+        // No CBConnectPeripheralOptionNotifyOn* keys. Those options are what
+        // makes iOS raise the lock-screen "accessory would like to open
+        // bitchat" prompt, and accepting it names the app.
+        central.connect(peripheral, options: nil)
         scheduler.recordConnectionAttempt(at: Date())
-        SecureLogger.debug("\(logPrefix): \(candidate.name) [RSSI:\(candidate.rssi)]", category: .session)
+        SecureLogger.debug("\(logPrefix): \(candidate.name) [RSSI:\(candidate.rssi)]", category: .ble)
 
         queue.asyncAfter(deadline: .now() + TransportConfig.bleConnectTimeoutSeconds) { [weak self] in
             guard let self,
@@ -364,7 +368,7 @@ final class BLERadioController {
                   state.isConnecting && !state.isConnected else { return }
 
             guard peripheral.state != .connected else {
-                SecureLogger.debug("⏱️ Timeout fired but peripheral already connected: \(candidate.name)", category: .session)
+                SecureLogger.debug("⏱️ Timeout fired but peripheral already connected: \(candidate.name)", category: .ble)
                 return
             }
 
@@ -374,11 +378,11 @@ final class BLERadioController {
                 // back into range, waking the app (state restoration
                 // relaunches us if we were terminated). Foreground return
                 // cancels stale pendings via cancelStalePendingConnects().
-                SecureLogger.info("🌙 Connect timeout deferred while backgrounded, left pending for wake-on-proximity: \(candidate.name)", category: .session)
+                SecureLogger.info("🌙 Connect timeout deferred while backgrounded, left pending for wake-on-proximity: \(candidate.name)", category: .ble)
                 return
             }
 
-            SecureLogger.debug("⏱️ Timeout: \(candidate.name)", category: .session)
+            SecureLogger.debug("⏱️ Timeout: \(candidate.name)", category: .ble)
             central.cancelPeripheralConnection(peripheral)
             self.delegate?.radioTearDownPeripheralLink(peripheralID)
             self.scheduler.recordConnectionTimeout(peripheralID: peripheralID, at: Date())
@@ -402,6 +406,10 @@ final class BLERadioController {
         scheduler.recordDisconnectError(peripheralID: peripheralID, at: date)
     }
 
+    func recordRedundantLinkRetirement(peripheralID: String, at date: Date = Date()) {
+        scheduler.recordRedundantLinkRetirement(peripheralID: peripheralID, at: date)
+    }
+
     func recordRecentPeripheral(_ peripheral: CBPeripheral, peripheralID: String, at date: Date) {
         recentPeripheralCache.record(peripheral, peripheralID: peripheralID, at: date)
     }
@@ -415,6 +423,9 @@ final class BLERadioController {
     func reset() {
         cancelFragmentScanPauses()
         scheduler.reset()
+        #if os(iOS)
+        expectedCancelledConnects.removeAll()
+        #endif
     }
 
     #if os(iOS)
@@ -462,13 +473,9 @@ final class BLERadioController {
                     for: target.peripheralID
                 )
                 target.peripheral.delegate = self.peripheralDelegate
-                central.connect(target.peripheral, options: [
-                    CBConnectPeripheralOptionNotifyOnConnectionKey: true,
-                    CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
-                    CBConnectPeripheralOptionNotifyOnNotificationKey: true
-                ])
+                central.connect(target.peripheral, options: nil)
             }
-            SecureLogger.info("🌙 Armed \(targets.count) pending background connect(s) for wake-on-proximity", category: .session)
+            SecureLogger.info("🌙 Armed \(targets.count) pending background connect(s) for wake-on-proximity", category: .ble)
         }
     }
 
@@ -486,15 +493,23 @@ final class BLERadioController {
                 let age = state.lastConnectionAttempt.map { now.timeIntervalSince($0) } ?? .infinity
                 guard age > TransportConfig.bleConnectTimeoutSeconds else { continue }
                 let peripheralID = state.peripheral.identifier.uuidString
+                self.expectedCancelledConnects[peripheralID] = now
                 central.cancelPeripheralConnection(state.peripheral)
                 self.delegate?.radioTearDownPeripheralLink(peripheralID)
                 cancelled += 1
             }
             if cancelled > 0 {
-                SecureLogger.info("🌅 Cancelled \(cancelled) stale pending connect(s) on foreground", category: .session)
+                SecureLogger.info("🌅 Cancelled \(cancelled) stale pending connect(s) on foreground", category: .ble)
                 self.tryConnectFromQueue()
             }
         }
+    }
+
+    func consumeExpectedCancelledConnect(peripheralID: String, now: Date = Date()) -> Bool {
+        expectedCancelledConnects = expectedCancelledConnects.filter {
+            now.timeIntervalSince($0.value) < 10.0
+        }
+        return expectedCancelledConnects.removeValue(forKey: peripheralID) != nil
     }
     #endif
 }

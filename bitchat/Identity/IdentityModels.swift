@@ -26,7 +26,7 @@ struct CryptographicIdentity: Codable {
 /// Represents the social layer of identity - user-assigned names and trust relationships.
 /// This layer provides human-friendly identification and relationship management.
 /// All data in this layer is local-only and never transmitted over the network.
-struct SocialIdentity: Codable {
+struct SocialIdentity: Codable, Equatable {
     let fingerprint: String
     var localPetname: String?   // User's name for this peer
     var claimedNickname: String // What peer calls themselves
@@ -82,6 +82,12 @@ struct IdentityCache: Codable {
     // Blocked Nostr pubkeys (lowercased hex) for geohash chats
     var blockedNostrPubkeys: Set<String> = []
 
+    // Fingerprint -> lowercased Nostr pubkey hex that was linked-blocked when
+    // blocking that Noise identity. Kept outside FavoritesPersistenceService so
+    // unblocking a previously one-sided favorite (whose favorites record was
+    // deleted on block) can still clear both blocklists, even across restarts.
+    var blockedNostrPubkeysByFingerprint: [String: String]? = nil
+
     // Vouching (transitive verification). All three fields are Optional so
     // caches persisted before this feature decode cleanly — decodeIfPresent
     // is used below, and a missing key must not trip the "unreadable cache"
@@ -130,6 +136,7 @@ struct IdentityCache: Codable {
         socialIdentities = try container.decodeIfPresent([String: SocialIdentity].self, forKey: .socialIdentities) ?? [:]
         verifiedFingerprints = try container.decodeIfPresent(Set<String>.self, forKey: .verifiedFingerprints) ?? []
         blockedNostrPubkeys = try container.decodeIfPresent(Set<String>.self, forKey: .blockedNostrPubkeys) ?? []
+        blockedNostrPubkeysByFingerprint = try container.decodeIfPresent([String: String].self, forKey: .blockedNostrPubkeysByFingerprint)
         vouchesByVouchee = try container.decodeIfPresent([String: [VouchRecord]].self, forKey: .vouchesByVouchee)
         vouchBatchSentAt = try container.decodeIfPresent([String: Date].self, forKey: .vouchBatchSentAt)
         verifiedAt = try container.decodeIfPresent([String: Date].self, forKey: .verifiedAt)

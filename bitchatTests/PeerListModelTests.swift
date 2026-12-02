@@ -9,15 +9,15 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
 import Testing
 @testable import bitchat
 
 @MainActor
 struct PeerListModelTests {
 
-    /// Every @Published write re-renders every view observing the model
-    /// (root view, header, open people sheet), so a refresh trigger that
-    /// leaves the rows as they were must not write anything.
+    /// A refresh trigger that leaves the rows as they were must not trigger
+    /// SwiftUI `@Observable` invalidations on any tracked property.
     @Test func refreshThatChangesNothingDoesNotRepublish() async {
         let viewModel = makeViewModel()
         let model = PeerListModel(
@@ -27,8 +27,19 @@ struct PeerListModelTests {
         )
         await drainMainQueue()
 
-        var changes = 0
-        let cancellable = model.objectWillChange.sink { _ in changes += 1 }
+        let changes = ObservationCounter()
+        withObservationTracking {
+            _ = model.meshRows
+            _ = model.geohashPeople
+            _ = model.groupRows
+            _ = model.recentChatRows
+            _ = model.inboxRows
+            _ = model.reachableMeshPeerCount
+            _ = model.connectedMeshPeerCount
+            _ = model.visibleGeohashPeerCount
+        } onChange: {
+            changes.increment()
+        }
         let roster = viewModel.allPeers
         for _ in 0..<5 {
             NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
@@ -37,8 +48,52 @@ struct PeerListModelTests {
         }
         await drainMainQueue()
 
-        #expect(changes == 0)
-        _ = cancellable
+        #expect(changes.value == 0)
+    }
+
+    /// Under `@Observable`, updating direct-message inbox rows must NOT
+    /// invalidate views that only observe mesh peer counts or mesh rows.
+    @Test func inboxUpdateDoesNotInvalidateMeshObservation() async {
+        let viewModel = makeViewModel()
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+        )
+        await drainMainQueue()
+
+        let meshInvalidations = ObservationCounter()
+        let inboxInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = model.meshRows
+            _ = model.connectedMeshPeerCount
+            _ = model.reachableMeshPeerCount
+        } onChange: {
+            meshInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = model.inboxRows
+        } onChange: {
+            inboxInvalidations.increment()
+        }
+
+        let peerID = PeerID(str: "00000000000000f4")
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "obs-dm-1",
+                sender: "alice",
+                content: "hello",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: .directPeer(peerID)
+        )
+        await drainMainQueue()
+
+        #expect(inboxInvalidations.value == 1)
+        #expect(meshInvalidations.value == 0)
     }
 
     /// `BitchatPeer.==` compares only peer IDs, so a roster in which someone
@@ -79,6 +134,243 @@ struct PeerListModelTests {
             model.meshRows.contains { $0.peerID == peerID && $0.displayName == "alicia" }
         }, timeout: TestConstants.settleTimeout)
         #expect(renamed)
+    }
+
+    @Test func inboxPreviewsFormatMediaAndReactionsCleanly() async throws {
+        let viewModel = makeViewModel()
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+        )
+
+        let peerID = PeerID(str: "00000000000000a1")
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // DM with a voice note should display "Voice message", never the raw filename.
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "dm-voice-1",
+                sender: "Lulose",
+                content: "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a",
+                timestamp: baseDate,
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: .directPeer(peerID)
+        )
+        let hasVoiceRow = await TestHelpers.waitUntil({
+            model.inboxRows.first(where: { $0.peerID == peerID })?.subtitle == "Voice message"
+        }, timeout: TestConstants.settleTimeout)
+        #expect(hasVoiceRow)
+
+        // Searching by raw UUID must not match; searching by "voice" must match cleanly.
+        #expect(model.filteredInboxRows(matching: "0D84B302").isEmpty)
+        let voiceSearch = model.filteredInboxRows(matching: "voice")
+        #expect(voiceSearch.first(where: { $0.peerID == peerID })?.subtitle == "Voice message")
+
+        // DM ending with a reaction shows "Reacted ❤️"; toggling it off falls back to "Voice message".
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "dm-react-1",
+                sender: "Lulose",
+                content: "[react:dm-voice:❤️]",
+                timestamp: baseDate.addingTimeInterval(5),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: .directPeer(peerID)
+        )
+        let hasReactRow = await TestHelpers.waitUntil({
+            model.inboxRows.first(where: { $0.peerID == peerID })?.subtitle == "Reacted ❤️"
+        }, timeout: TestConstants.settleTimeout)
+        #expect(hasReactRow)
+        #expect(model.filteredInboxRows(matching: "react:").isEmpty)
+
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "dm-react-2",
+                sender: "Lulose",
+                content: "[react:dm-voice:❤️]",
+                timestamp: baseDate.addingTimeInterval(6),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: .directPeer(peerID)
+        )
+        let fellBackToVoice = await TestHelpers.waitUntil({
+            model.inboxRows.first(where: { $0.peerID == peerID })?.subtitle == "Voice message"
+        }, timeout: TestConstants.settleTimeout)
+        #expect(fellBackToVoice)
+    }
+
+    @Test func groupInboxPreviewFormatsSenderReactionAndMedia() async throws {
+        let viewModel = makeViewModel()
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+        )
+
+        let creator = GroupMember(
+            fingerprint: String(repeating: "a", count: 64),
+            signingKey: Data(repeating: 0x22, count: 32),
+            nickname: "jack"
+        )
+        let group = try #require(viewModel.groupStore.createGroup(named: "kooks", creator: creator))
+        let groupPeerID = group.peerID
+        let senderPeerID = PeerID(str: "00000000000000b2")
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_100)
+
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "7831339C-group-msg",
+                sender: "jack",
+                content: "[image] ABCDEF12-3456.jpg",
+                timestamp: baseDate,
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: senderPeerID
+            ),
+            to: .directPeer(groupPeerID)
+        )
+        let hasPhotoPreview = await TestHelpers.waitUntil({
+            model.inboxRows.first(where: { $0.peerID == groupPeerID })?.subtitle == "jack: Photo"
+        }, timeout: TestConstants.settleTimeout)
+        #expect(hasPhotoPreview)
+
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "group-react-1",
+                sender: "jack",
+                content: "[react:7831339C:❤️]",
+                timestamp: baseDate.addingTimeInterval(5),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: senderPeerID
+            ),
+            to: .directPeer(groupPeerID)
+        )
+        let hasReactionPreview = await TestHelpers.waitUntil({
+            model.inboxRows.first(where: { $0.peerID == groupPeerID })?.subtitle == "jack reacted ❤️"
+        }, timeout: TestConstants.settleTimeout)
+        #expect(hasReactionPreview)
+    }
+
+    @Test func groupInviteCandidatesInboxRowsSearchMutePinAndDelete() async throws {
+        let transport = MockTransport()
+        let keychain = MockKeychain()
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: SecureIdentityStateManager(keychain),
+            transport: transport,
+            locationManager: makeLocationManager()
+        )
+        let now = Date()
+
+        // Peer 1: mutual favorite with pinned signing key + valid Nostr key.
+        let favNoiseKey = Data(repeating: 0x31, count: 32)
+        let favSigningKey = Data(repeating: 0x32, count: 32)
+        let favNostr = try NostrIdentity.generate()
+        let favFP = favNoiseKey.sha256Fingerprint()
+        let favPeerID = PeerID(hexData: favNoiseKey)
+        viewModel.identityManager.upsertCryptographicIdentity(
+            fingerprint: favFP,
+            noisePublicKey: favNoiseKey,
+            signingPublicKey: favSigningKey,
+            claimedNickname: "FavAlice"
+        )
+        let favRel = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: favNoiseKey,
+            peerNostrPublicKey: favNostr.npub,
+            peerNickname: "FavAlice",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: now,
+            lastUpdated: now
+        )
+
+        // Peer 2: learned Nostr route contact with pinned signing key.
+        let routeNoiseKey = Data(repeating: 0x41, count: 32)
+        let routeSigningKey = Data(repeating: 0x42, count: 32)
+        let routeNostr = try NostrIdentity.generate()
+        let routeFP = routeNoiseKey.sha256Fingerprint()
+        let routePeerID = PeerID(hexData: routeNoiseKey)
+        viewModel.identityManager.upsertCryptographicIdentity(
+            fingerprint: routeFP,
+            noisePublicKey: routeNoiseKey,
+            signingPublicKey: routeSigningKey,
+            claimedNickname: "RouteBob"
+        )
+        viewModel.nostrPeerRouteStore.upsert(
+            noisePublicKey: routeNoiseKey,
+            nostrPubkey: routeNostr.publicKeyHex,
+            nickname: "RouteBob"
+        )
+
+        // Append a direct message so filteredInboxRows exercises full message-content search.
+        _ = viewModel.conversations.append(
+            BitchatMessage(
+                id: "inbox-search-1",
+                sender: "FavAlice",
+                content: "Meet at lighthouse pier",
+                timestamp: now,
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: favPeerID
+            ),
+            to: .directPeer(favPeerID)
+        )
+
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            favoritesProvider: { [favNoiseKey: favRel] }
+        )
+        await drainMainQueue()
+
+        // 1. groupInviteCandidates returns both contacts and respects excludingFingerprints.
+        let candidates = model.groupInviteCandidates()
+        #expect(candidates.contains(where: { $0.fingerprint == favFP && $0.isNostrReachable }))
+        #expect(candidates.contains(where: { $0.fingerprint == routeFP && $0.isNostrReachable }))
+        let excluded = model.groupInviteCandidates(excludingFingerprints: [favFP])
+        #expect(!excluded.contains(where: { $0.fingerprint == favFP }))
+        #expect(excluded.contains(where: { $0.fingerprint == routeFP }))
+
+        // 2. Inbox rows contain both mutual favorite and learned Nostr route with expected reachability.
+        let favRow = try #require(model.inboxRows.first(where: { $0.pinKey == favFP }))
+        #expect(favRow.isFavorite)
+        #expect(favRow.reachability == .nostr)
+        let routeRow = try #require(model.inboxRows.first(where: { $0.pinKey == routeFP }))
+        #expect(!routeRow.isFavorite)
+        #expect(routeRow.reachability == .nostr)
+
+        // 3. filteredInboxRows matches by message body snippet (triggers ensureDirectIndexes).
+        let searchHits = model.filteredInboxRows(matching: "lighthouse")
+        #expect(searchHits.contains(where: { $0.pinKey == favFP }))
+        #expect(!searchHits.contains(where: { $0.pinKey == routeFP }))
+
+        // 4. togglePin, toggleMute (mute + unmute), toggleUnread, and deleteInboxChat work cleanly.
+        model.togglePin(for: favRow)
+        defer { InboxPinnedChats.unpin(favRow.pinKey) }
+        #expect(InboxPinnedChats.isPinned(favRow.pinKey))
+        model.togglePin(for: favRow)
+        #expect(!InboxPinnedChats.isPinned(favRow.pinKey))
+
+        model.toggleMute(for: favRow)
+        defer { InboxMutedChats.unmute(favRow.pinKey) }
+        #expect(InboxMutedChats.isMuted(favRow.pinKey))
+        let mutedRow = try #require(model.inboxRows.first(where: { $0.pinKey == favFP }))
+        model.toggleMute(for: mutedRow)
+        #expect(!InboxMutedChats.isMuted(favRow.pinKey))
+
+        model.toggleUnread(for: routeRow)
+        model.deleteInboxChat(routeRow)
+        #expect(viewModel.conversations.conversationsByID[.directPeer(routePeerID)] == nil)
     }
 
     // MARK: - Helpers

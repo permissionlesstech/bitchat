@@ -7,7 +7,7 @@ import AppKit
 #endif
 
 /// Decodes images via ImageIO thumbnail downsampling after validating header
-/// dimensions against `ImageContainerValidator` bounds, preventing OOM crashes
+/// dimensions against `ImageUtils` bounds, preventing OOM crashes
 /// from decompression bombs even if an unvalidated file exists on disk.
 enum ImageDownsampler {
     static let blurredPreviewMaxPixelSize = 64
@@ -20,46 +20,306 @@ enum ImageDownsampler {
     typealias PlatformImage = NSImage
     #endif
 
-    private final class DownsampledCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var wipeGeneration: UInt64 = 0
-        private let storage: NSCache<NSString, PlatformImage> = {
-            let cache = NSCache<NSString, PlatformImage>()
-            cache.countLimit = 48
-            cache.totalCostLimit = 32 * 1024 * 1024
-            return cache
-        }()
+    private struct FileIdentity: Equatable {
+        let size: UInt64
+        let modDateNanoseconds: Int64
+    }
 
-        func lookup(_ key: NSString) -> (image: PlatformImage?, generation: UInt64) {
-            lock.lock()
-            defer { lock.unlock() }
-            return (storage.object(forKey: key), wipeGeneration)
+    private final class CacheEntry {
+        let image: PlatformImage
+        let standardizedPath: String
+        let key: NSString
+        let fileIdentity: FileIdentity
+        let token: UInt64
+
+        init(
+            image: PlatformImage,
+            standardizedPath: String,
+            key: NSString,
+            fileIdentity: FileIdentity,
+            token: UInt64
+        ) {
+            self.image = image
+            self.standardizedPath = standardizedPath
+            self.key = key
+            self.fileIdentity = fileIdentity
+            self.token = token
+        }
+    }
+
+    final class DownsampledCache: NSObject, NSCacheDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        // Dedicated inner lock for keysByPath/activeTokenByKey so NSCacheDelegate
+        // callbacks invoked synchronously inside NSCache never re-enter `lock`.
+        private let keysLock = NSLock()
+        private var wipeGeneration: UInt64 = 0
+        private var nextEntryToken: UInt64 = 0
+        private var keysByPath: [String: Set<NSString>] = [:]
+        private var activeTokenByKey: [NSString: UInt64] = [:]
+        private let storage: NSCache<NSString, CacheEntry>
+
+        init(countLimit: Int = 48, totalCostLimit: Int = 32 * 1024 * 1024) {
+            let cache = NSCache<NSString, CacheEntry>()
+            cache.countLimit = countLimit
+            cache.totalCostLimit = totalCostLimit
+            self.storage = cache
+            super.init()
+            cache.delegate = self
         }
 
-        func store(_ image: PlatformImage, for key: NSString, cost: Int, expectedGeneration: UInt64) {
-            lock.lock()
-            defer { lock.unlock() }
-            guard wipeGeneration == expectedGeneration else { return }
-            storage.setObject(image, forKey: key, cost: cost)
+        deinit {
+            // NSCache holds an unowned(unsafe) delegate reference; detach before
+            // ivar teardown so -[NSCache dealloc] cannot invoke willEvictObject
+            // while properties such as `keysLock` are being destroyed.
+            storage.delegate = nil
+        }
+
+        var _test_trackedPathCount: Int {
+            keysLock.lock()
+            defer { keysLock.unlock() }
+            return keysByPath.count
+        }
+
+        var _test_trackedKeyCount: Int {
+            keysLock.lock()
+            defer { keysLock.unlock() }
+            return keysByPath.values.reduce(0) { $0 + $1.count }
+        }
+
+        func cache(_ cache: NSCache<AnyObject, AnyObject>, willEvictObject obj: Any) {
+            guard let entry = obj as? CacheEntry else { return }
+            keysLock.lock()
+            defer { keysLock.unlock() }
+            guard activeTokenByKey[entry.key] == entry.token else { return }
+            activeTokenByKey.removeValue(forKey: entry.key)
+            removeTrackedKeyLocked(entry.key, forPath: entry.standardizedPath)
+        }
+
+        func cachedImage(for url: URL, maxPixelSize: Int) -> PlatformImage? {
+            guard maxPixelSize > 0 else { return nil }
+            let standardizedPath = url.standardizedFileURL.path
+            guard let identity = Self.fileIdentity(atPath: standardizedPath) else {
+                purge(standardizedPath: standardizedPath)
+                return nil
+            }
+            let key = Self.cacheKey(forPath: standardizedPath, maxPixelSize: maxPixelSize, identity: identity)
+            return lookup(key, standardizedPath: standardizedPath, currentIdentity: identity).image
+        }
+
+        func loadDownsampledImage(
+            from url: URL,
+            maxPixelSize: Int,
+            onDecodedBeforeStore: (() -> Void)? = nil
+        ) -> PlatformImage? {
+            guard maxPixelSize > 0 else { return nil }
+            let standardizedURL = url.standardizedFileURL
+            let standardizedPath = standardizedURL.path
+            guard let initialIdentity = Self.fileIdentity(atPath: standardizedPath) else {
+                purge(standardizedPath: standardizedPath)
+                return nil
+            }
+            let key = Self.cacheKey(forPath: standardizedPath, maxPixelSize: maxPixelSize, identity: initialIdentity)
+            let initial = lookup(key, standardizedPath: standardizedPath, currentIdentity: initialIdentity)
+            if let cached = initial.image {
+                return cached
+            }
+            let generation = initial.generation
+            let sourceOptions: CFDictionary = [
+                kCGImageSourceShouldCache: false
+            ] as CFDictionary
+            guard let source = CGImageSourceCreateWithURL(standardizedURL as CFURL, sourceOptions) else {
+                return nil
+            }
+            guard ImageUtils.validateDimensions(of: source) == nil else {
+                return nil
+            }
+
+            let thumbnailOptions: CFDictionary = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ] as CFDictionary
+
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions) else {
+                return nil
+            }
+
+            let image: PlatformImage
+            #if os(iOS)
+            image = UIImage(cgImage: cgImage)
+            #else
+            image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            #endif
+            let cost = max(1, cgImage.width * cgImage.height * 4)
+
+            onDecodedBeforeStore?()
+
+            guard let currentIdentity = Self.fileIdentity(atPath: standardizedPath) else {
+                purge(standardizedPath: standardizedPath)
+                return nil
+            }
+            guard currentIdentity == initialIdentity else {
+                purge(standardizedPath: standardizedPath)
+                return image
+            }
+
+            store(
+                image,
+                for: key,
+                standardizedPath: standardizedPath,
+                fileIdentity: currentIdentity,
+                cost: cost,
+                expectedGeneration: generation
+            )
+            return image
+        }
+
+        func purge(url: URL) {
+            purge(standardizedPath: url.standardizedFileURL.path)
         }
 
         func reset() {
             lock.lock()
             defer { lock.unlock() }
             wipeGeneration &+= 1
+            keysLock.lock()
+            keysByPath.removeAll(keepingCapacity: false)
+            activeTokenByKey.removeAll(keepingCapacity: false)
+            keysLock.unlock()
             storage.removeAllObjects()
+        }
+
+        private func lookup(
+            _ key: NSString,
+            standardizedPath: String,
+            currentIdentity: FileIdentity
+        ) -> (image: PlatformImage?, generation: UInt64) {
+            lock.lock()
+            defer { lock.unlock() }
+            purgeStaleEntriesLocked(forPath: standardizedPath, matching: currentIdentity)
+            guard let entry = storage.object(forKey: key),
+                  entry.fileIdentity == currentIdentity else {
+                return (nil, wipeGeneration)
+            }
+            return (entry.image, wipeGeneration)
+        }
+
+        private func store(
+            _ image: PlatformImage,
+            for key: NSString,
+            standardizedPath: String,
+            fileIdentity: FileIdentity,
+            cost: Int,
+            expectedGeneration: UInt64
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard wipeGeneration == expectedGeneration else { return }
+            purgeStaleEntriesLocked(forPath: standardizedPath, matching: fileIdentity)
+
+            keysLock.lock()
+            nextEntryToken &+= 1
+            let token = nextEntryToken
+            let entry = CacheEntry(
+                image: image,
+                standardizedPath: standardizedPath,
+                key: key,
+                fileIdentity: fileIdentity,
+                token: token
+            )
+            keysByPath[standardizedPath, default: []].insert(key)
+            activeTokenByKey[key] = token
+            keysLock.unlock()
+
+            storage.setObject(entry, forKey: key, cost: cost)
+        }
+
+        private func purge(standardizedPath: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            keysLock.lock()
+            let keys = keysByPath.removeValue(forKey: standardizedPath)
+            if let keys {
+                for key in keys {
+                    activeTokenByKey.removeValue(forKey: key)
+                }
+            }
+            keysLock.unlock()
+
+            if let keys {
+                for key in keys {
+                    storage.removeObject(forKey: key)
+                }
+            }
+        }
+
+        private func purgeStaleEntriesLocked(forPath path: String, matching currentIdentity: FileIdentity) {
+            keysLock.lock()
+            let existingKeys = keysByPath[path] ?? []
+            keysLock.unlock()
+            guard !existingKeys.isEmpty else { return }
+
+            var staleKeys: [NSString] = []
+            for existingKey in existingKeys {
+                if let existingEntry = storage.object(forKey: existingKey) {
+                    if existingEntry.fileIdentity != currentIdentity {
+                        staleKeys.append(existingKey)
+                    }
+                } else {
+                    staleKeys.append(existingKey)
+                }
+            }
+            guard !staleKeys.isEmpty else { return }
+
+            keysLock.lock()
+            for staleKey in staleKeys {
+                activeTokenByKey.removeValue(forKey: staleKey)
+                removeTrackedKeyLocked(staleKey, forPath: path)
+            }
+            keysLock.unlock()
+
+            for staleKey in staleKeys {
+                storage.removeObject(forKey: staleKey)
+            }
+        }
+
+        private func removeTrackedKeyLocked(_ key: NSString, forPath path: String) {
+            guard var keys = keysByPath[path] else { return }
+            keys.remove(key)
+            keysByPath[path] = keys.isEmpty ? nil : keys
+        }
+
+        private static func cacheKey(forPath path: String, maxPixelSize: Int, identity: FileIdentity) -> NSString {
+            "\(path)#\(maxPixelSize)#\(identity.size)#\(identity.modDateNanoseconds)" as NSString
+        }
+
+        private static func fileIdentity(atPath path: String) -> FileIdentity? {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+                  let size = (attributes[.size] as? NSNumber)?.uint64Value,
+                  let modDate = attributes[.modificationDate] as? Date else {
+                return nil
+            }
+            return FileIdentity(size: size, modDateNanoseconds: nanoseconds(for: modDate))
+        }
+
+        private static func nanoseconds(for date: Date) -> Int64 {
+            let scaled = (date.timeIntervalSince1970 * 1_000_000_000).rounded()
+            guard scaled.isFinite else { return 0 }
+            if scaled >= 9.0e18 { return Int64.max }
+            if scaled <= -9.0e18 { return Int64.min }
+            return Int64(scaled)
         }
     }
 
     private static let cache = DownsampledCache()
 
-    private static func cacheKey(for url: URL, maxPixelSize: Int) -> NSString {
-        "\(url.path)#\(maxPixelSize)" as NSString
+    static func cachedImage(for url: URL, maxPixelSize: Int) -> PlatformImage? {
+        cache.cachedImage(for: url, maxPixelSize: maxPixelSize)
     }
 
-    static func cachedImage(for url: URL, maxPixelSize: Int) -> PlatformImage? {
-        guard maxPixelSize > 0 else { return nil }
-        return cache.lookup(cacheKey(for: url, maxPixelSize: maxPixelSize)).image
+    static func purge(url: URL) {
+        cache.purge(url: url)
     }
 
     static func resetForPanic() {
@@ -67,42 +327,6 @@ enum ImageDownsampler {
     }
 
     static func loadDownsampledImage(from url: URL, maxPixelSize: Int) -> PlatformImage? {
-        guard maxPixelSize > 0 else { return nil }
-        let key = cacheKey(for: url, maxPixelSize: maxPixelSize)
-        let initial = cache.lookup(key)
-        if let cached = initial.image {
-            return cached
-        }
-        let generation = initial.generation
-        let sourceOptions: CFDictionary = [
-            kCGImageSourceShouldCache: false
-        ] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else {
-            return nil
-        }
-        guard ImageContainerValidator.validateDimensions(of: source) == nil else {
-            return nil
-        }
-
-        let thumbnailOptions: CFDictionary = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-        ] as CFDictionary
-
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions) else {
-            return nil
-        }
-
-        let image: PlatformImage
-        #if os(iOS)
-        image = UIImage(cgImage: cgImage)
-        #else
-        image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        #endif
-        let cost = max(1, cgImage.width * cgImage.height * 4)
-        cache.store(image, for: key, cost: cost, expectedGeneration: generation)
-        return image
+        cache.loadDownsampledImage(from: url, maxPixelSize: maxPixelSize)
     }
 }

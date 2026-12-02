@@ -1,21 +1,36 @@
 import Combine
 import Foundation
+import Observation
 
+@Observable
 @MainActor
-final class LocationChannelsModel: ObservableObject {
-    @Published private(set) var permissionState: LocationChannelManager.PermissionState
-    @Published private(set) var availableChannels: [GeohashChannel]
-    @Published private(set) var selectedChannel: ChannelID
-    @Published private(set) var teleported: Bool
-    @Published private(set) var bookmarks: [String]
-    @Published private(set) var bookmarkNames: [String: String]
-    @Published private(set) var locationNames: [GeohashChannelLevel: String]
-    @Published private(set) var userTorEnabled: Bool
-    @Published private(set) var gatewayEnabled: Bool
+final class LocationChannelsModel {
+    private(set) var permissionState: LocationChannelManager.PermissionState
+    private(set) var availableChannels: [GeohashChannel]
+    private(set) var selectedChannel: ChannelID
+    private(set) var teleported: Bool
+    private(set) var bookmarks: [String]
+    private(set) var bookmarkNames: [String: String]
+    private(set) var locationNames: [GeohashChannelLevel: String]
+    private(set) var userTorEnabled: Bool
+    private(set) var gatewayEnabled: Bool
 
-    private let manager: LocationChannelManager
-    private let network: NetworkActivationService
-    private let gateway: GatewayService
+    @ObservationIgnored private let manager: LocationChannelManager
+    @ObservationIgnored private let network: NetworkActivationService
+    @ObservationIgnored private let gateway: GatewayService
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+
+    var selectedChannelPublisher: AnyPublisher<ChannelID, Never> {
+        manager.$selectedChannel.eraseToAnyPublisher()
+    }
+
+    var teleportedPublisher: AnyPublisher<Bool, Never> {
+        manager.$teleported.eraseToAnyPublisher()
+    }
+
+    var availableChannelsPublisher: AnyPublisher<[GeohashChannel], Never> {
+        manager.$availableChannels.eraseToAnyPublisher()
+    }
 
     init(
         manager: LocationChannelManager? = nil,
@@ -46,11 +61,6 @@ final class LocationChannelsModel: ObservableObject {
         availableChannels.first(where: { $0.level == .building })?.geohash
     }
 
-    func isSelected(_ channel: GeohashChannel) -> Bool {
-        guard case .location(let selected) = selectedChannel else { return false }
-        return selected == channel
-    }
-
     func isBookmarked(_ geohash: String) -> Bool {
         manager.isBookmarked(geohash)
     }
@@ -64,16 +74,17 @@ final class LocationChannelsModel: ObservableObject {
     }
 
     func enableAndRefresh() {
+        // `enableLocationChannels()` already requests a one-shot location when
+        // authorized; only call `refreshChannels()` if not already triggered.
         manager.enableLocationChannels()
-        manager.refreshChannels()
     }
 
-    func beginLiveRefresh() {
-        manager.beginLiveRefresh()
+    func beginLiveRefresh(owner: String = "default") {
+        manager.beginLiveRefresh(owner: owner)
     }
 
-    func endLiveRefresh() {
-        manager.endLiveRefresh()
+    func endLiveRefresh(owner: String = "default") {
+        manager.endLiveRefresh(owner: owner)
     }
 
     func select(_ channel: ChannelID) {
@@ -96,6 +107,41 @@ final class LocationChannelsModel: ObservableObject {
         locationNames[level]
     }
 
+    /// Resolves the header title for a place room without letting the user's
+    /// own GPS location names bleed into teleported or popular regions.
+    nonisolated static func resolveDisplayTitle(
+        for channel: GeohashChannel,
+        availableChannels: [GeohashChannel],
+        locationNames: [GeohashChannelLevel: String],
+        bookmarkNames: [String: String],
+        explicitTitle: String? = nil
+    ) -> String {
+        if let explicit = explicitTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+        if availableChannels.contains(where: { $0.geohash == channel.geohash }),
+           let localName = locationNames[channel.level]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !localName.isEmpty {
+            return localName
+        }
+        if let bookmarkName = bookmarkNames[channel.geohash]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bookmarkName.isEmpty {
+            return bookmarkName
+        }
+        return "#\(channel.geohash)"
+    }
+
+    func displayTitle(for channel: GeohashChannel, explicitTitle: String? = nil) -> String {
+        Self.resolveDisplayTitle(
+            for: channel,
+            availableChannels: availableChannels,
+            locationNames: locationNames,
+            bookmarkNames: bookmarkNames,
+            explicitTitle: explicitTitle
+        )
+    }
+
     func setUserTorEnabled(_ enabled: Bool) {
         network.setUserTorEnabled(enabled)
     }
@@ -109,94 +155,63 @@ final class LocationChannelsModel: ObservableObject {
         refreshChannels()
     }
 
-    func openLocationChannel(for geohash: String) {
-        let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let allowed = Set("0123456789bcdefghjkmnpqrstuvwxyz")
-        guard (2...12).contains(normalized.count),
-              normalized.allSatisfy({ allowed.contains($0) }) else {
-            return
-        }
-
-        let channel = GeohashChannel(level: level(forLength: normalized.count), geohash: normalized)
-        let isRegional = availableChannels.contains { $0.geohash == normalized }
-        if !isRegional && !availableChannels.isEmpty {
-            markTeleported(for: normalized, true)
+    /// Selects a place channel (from bookmarks, Home Feed, or deep links) while
+    /// keeping saved teleport state intact when no current regional fix is
+    /// loaded (for example after location permission is revoked).
+    func selectPlaceChannel(_ channel: GeohashChannel) {
+        if !availableChannels.isEmpty {
+            let isRegional = availableChannels.contains { $0.geohash == channel.geohash }
+            markTeleported(for: channel.geohash, !isRegional)
         }
         select(.location(channel))
     }
 
+    func openLocationChannel(for geohash: String) {
+        let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard (2...12).contains(normalized.count),
+              Geohash.isValidGeohash(normalized) else {
+            return
+        }
+
+        let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
+        selectPlaceChannel(channel)
+    }
+
     func teleport(to geohash: String) {
         let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let channel = GeohashChannel(level: level(forLength: normalized.count), geohash: normalized)
+        guard (2...12).contains(normalized.count),
+              Geohash.isValidGeohash(normalized) else {
+            return
+        }
+        let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
         markTeleported(for: normalized, true)
         select(.location(channel))
     }
 
     private func bind() {
-        manager.$permissionState
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$permissionState)
-
-        manager.$availableChannels
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$availableChannels)
-
-        manager.$selectedChannel
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$selectedChannel)
-
-        manager.$teleported
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$teleported)
-
-        manager.$bookmarks
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$bookmarks)
-
-        manager.$bookmarkNames
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$bookmarkNames)
-
-        manager.$locationNames
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$locationNames)
-
-        network.$userTorEnabled
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$userTorEnabled)
-
-        gateway.$isEnabled
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$gatewayEnabled)
+        mirror(manager.$permissionState, to: \.permissionState)
+        mirror(manager.$availableChannels, to: \.availableChannels)
+        mirror(manager.$selectedChannel, to: \.selectedChannel)
+        mirror(manager.$teleported, to: \.teleported)
+        mirror(manager.$bookmarks, to: \.bookmarks)
+        mirror(manager.$bookmarkNames, to: \.bookmarkNames)
+        mirror(manager.$locationNames, to: \.locationNames)
+        mirror(network.$userTorEnabled, to: \.userTorEnabled)
+        mirror(gateway.$isEnabled, to: \.gatewayEnabled)
     }
 
-    private func level(forLength length: Int) -> GeohashChannelLevel {
-        switch length {
-        case 0...2: return .region
-        case 3...4: return .province
-        case 5: return .city
-        case 6: return .neighborhood
-        case 7: return .block
-        case 8...12: return .building
-        default: return .block
-        }
+    private func mirror<Value: Equatable>(
+        _ publisher: Published<Value>.Publisher,
+        to keyPath: ReferenceWritableKeyPath<LocationChannelsModel, Value>
+    ) {
+        publisher
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] value in
+                guard let self, self[keyPath: keyPath] != value else { return }
+                self[keyPath: keyPath] = value
+            }
+            .store(in: &cancellables)
     }
 }

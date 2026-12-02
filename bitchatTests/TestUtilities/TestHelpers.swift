@@ -68,7 +68,7 @@ final class TestHelpers {
 
     // MARK: - Async Helpers
     
-    static func waitFor(_ condition: @escaping () -> Bool, timeout: TimeInterval = TestConstants.defaultTimeout) async throws {
+    static func waitFor(_ condition: @escaping () -> Bool, timeout: TimeInterval = TestConstants.settleTimeout) async throws {
         let start = Date()
         while !condition() {
             if Date().timeIntervalSince(start) > timeout {
@@ -81,7 +81,7 @@ final class TestHelpers {
     @MainActor
     static func waitUntil(
         _ condition: @escaping () -> Bool,
-        timeout: TimeInterval = TestConstants.defaultTimeout,
+        timeout: TimeInterval = TestConstants.settleTimeout,
         pollInterval: TimeInterval = 0.01
     ) async -> Bool {
         let start = Date()

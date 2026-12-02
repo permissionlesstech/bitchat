@@ -1,0 +1,819 @@
+//
+// EncryptedHistoryStore.swift
+// bitchat
+//
+// Encrypted local persistence for private direct messages and private group
+// chats, plus per-conversation disappearing message timers.
+//
+// Sealed with a 256-bit ChaChaPoly symmetric key stored in the Keychain on top
+// of iOS FileProtectionType.completeUntilFirstUserAuthentication. Public mesh
+// and geohash timelines are never stored here. Cleared synchronously on panic
+// wipe or when switching to Stealth Mode.
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import BitLogger
+import Combine
+import CryptoKit
+import Foundation
+
+/// Per-conversation message retention window.
+enum DisappearingTimer: String, Codable, CaseIterable, Identifiable, Equatable {
+    case off
+    case hours24
+    case days7
+    case ephemeral
+
+    var id: String { rawValue }
+
+    /// Retention duration in seconds. `nil` means keep until cleared/wiped;
+    /// `0` means RAM-only (never written to disk).
+    var duration: TimeInterval? {
+        switch self {
+        case .off: return nil
+        case .hours24: return 24 * 60 * 60
+        case .days7: return 7 * 24 * 60 * 60
+        case .ephemeral: return 0
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .off: return String(localized: "timer.short.off", defaultValue: "Off", comment: "Short label when disappearing messages are off")
+        case .hours24: return String(localized: "timer.short.24h", defaultValue: "24h", comment: "Short label for 24-hour disappearing messages")
+        case .days7: return String(localized: "timer.short.7d", defaultValue: "7d", comment: "Short label for 7-day disappearing messages")
+        case .ephemeral: return String(localized: "timer.short.ephemeral", defaultValue: "RAM only", comment: "Short label for RAM-only ephemeral chat")
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .off: return String(localized: "timer.display.off", defaultValue: "Keep history", comment: "Menu label for keeping encrypted chat history")
+        case .hours24: return String(localized: "timer.display.24h", defaultValue: "Disappear after 24 hours", comment: "Menu label for 24-hour disappearing messages")
+        case .days7: return String(localized: "timer.display.7d", defaultValue: "Disappear after 7 days", comment: "Menu label for 7-day disappearing messages")
+        case .ephemeral: return String(localized: "timer.display.ephemeral", defaultValue: "Ephemeral (don't save)", comment: "Menu label for RAM-only ephemeral messages")
+        }
+    }
+
+    /// Privacy strictness rank used when reconciling timers across peer ID
+    /// aliases: ephemeral (RAM-only) > 24h > 7d > off.
+    var strictnessRank: Int {
+        switch self {
+        case .off: return 0
+        case .days7: return 1
+        case .hours24: return 2
+        case .ephemeral: return 3
+        }
+    }
+
+    /// Returns the stricter (more privacy-preserving) of two timers.
+    static func stricter(_ lhs: DisappearingTimer, _ rhs: DisappearingTimer) -> DisappearingTimer {
+        lhs.strictnessRank >= rhs.strictnessRank ? lhs : rhs
+    }
+
+    var iconName: String {
+        switch self {
+        case .off: return "clock.arrow.circlepath"
+        case .hours24, .days7: return "timer"
+        case .ephemeral: return "flame"
+        }
+    }
+}
+
+@MainActor
+final class EncryptedHistoryStore: ObservableObject {
+    struct Snapshot: Codable, Equatable, @unchecked Sendable {
+        static let currentVersion = 1
+
+        let version: Int
+        var messagesByPeerID: [String: [BitchatMessage]]
+        var timersByPeerID: [String: DisappearingTimer]
+        var unreadPeerIDs: [String]
+        var nostrKeyMapping: [String: String]
+        var geoDMGeohashByPeerID: [String: String]
+        var nostrWireModesByPubkey: [String: String]
+        var sentReadReceipts: [String]
+        var deletedMessageIDs: [String]
+        var deletedBeforeByKey: [String: Date]
+
+        init(
+            version: Int = currentVersion,
+            messagesByPeerID: [String: [BitchatMessage]] = [:],
+            timersByPeerID: [String: DisappearingTimer] = [:],
+            unreadPeerIDs: [String] = [],
+            nostrKeyMapping: [String: String] = [:],
+            geoDMGeohashByPeerID: [String: String] = [:],
+            nostrWireModesByPubkey: [String: String] = [:],
+            sentReadReceipts: [String] = [],
+            deletedMessageIDs: [String] = [],
+            deletedBeforeByKey: [String: Date] = [:]
+        ) {
+            self.version = version
+            self.messagesByPeerID = messagesByPeerID
+            self.timersByPeerID = timersByPeerID
+            self.unreadPeerIDs = unreadPeerIDs
+            self.nostrKeyMapping = nostrKeyMapping
+            self.geoDMGeohashByPeerID = geoDMGeohashByPeerID
+            self.nostrWireModesByPubkey = nostrWireModesByPubkey
+            self.sentReadReceipts = sentReadReceipts
+            self.deletedMessageIDs = deletedMessageIDs
+            self.deletedBeforeByKey = deletedBeforeByKey
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case version
+            case messagesByPeerID
+            case timersByPeerID
+            case unreadPeerIDs
+            case nostrKeyMapping
+            case geoDMGeohashByPeerID
+            case nostrWireModesByPubkey
+            case sentReadReceipts
+            case deletedMessageIDs
+            case deletedBeforeByKey
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.version = try container.decode(Int.self, forKey: .version)
+            self.messagesByPeerID = try container.decode([String: [BitchatMessage]].self, forKey: .messagesByPeerID)
+            self.timersByPeerID = try container.decode([String: DisappearingTimer].self, forKey: .timersByPeerID)
+            self.unreadPeerIDs = try container.decode([String].self, forKey: .unreadPeerIDs)
+            self.nostrKeyMapping = try container.decode([String: String].self, forKey: .nostrKeyMapping)
+            self.geoDMGeohashByPeerID = try container.decodeIfPresent([String: String].self, forKey: .geoDMGeohashByPeerID) ?? [:]
+            self.nostrWireModesByPubkey = try container.decodeIfPresent([String: String].self, forKey: .nostrWireModesByPubkey) ?? [:]
+            self.sentReadReceipts = try container.decodeIfPresent([String].self, forKey: .sentReadReceipts) ?? []
+            self.deletedMessageIDs = try container.decodeIfPresent([String].self, forKey: .deletedMessageIDs) ?? []
+            self.deletedBeforeByKey = try container.decodeIfPresent([String: Date].self, forKey: .deletedBeforeByKey) ?? [:]
+        }
+
+        var isEmpty: Bool {
+            messagesByPeerID.values.allSatisfy(\.isEmpty)
+                && timersByPeerID.isEmpty
+                && deletedMessageIDs.isEmpty
+                && deletedBeforeByKey.isEmpty
+        }
+    }
+
+    nonisolated static let maxMessagesPerConversation = 500
+    nonisolated static let maxDeletedMessageIDs = 512
+    nonisolated static let deletedTombstoneTTL: TimeInterval = 7 * 24 * 60 * 60
+    private nonisolated static let encryptionKeyName = "privateHistoryEncryptionKey"
+
+    @Published private(set) var timers: [PeerID: DisappearingTimer] = [:]
+    private var deletedMessageIDs: [String] = []
+    private var deletedMessageIDSet: Set<String> = []
+    private var deletedBeforeByKey: [String: Date] = [:]
+
+    /// Thread-safe generation token shared between `@MainActor` callers and
+    /// `AppSupportFileStore.ioQueue` so a panic wipe provably invalidates any
+    /// in-flight reads AND queued writes.
+    private final class GenerationGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: UInt64 = 0
+
+        func current() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+
+        @discardableResult
+        func bump() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            value &+= 1
+            return value
+        }
+
+        func matches(_ expected: UInt64) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return value == expected
+        }
+    }
+
+    private let keychain: KeychainManagerProtocol
+    private let fileStore: AppSupportFileStore
+    private let persistenceEnabledProvider: () -> Bool
+    private var cachedKey: SymmetricKey?
+    /// True when a transient Keychain or disk failure prevented reading durable
+    /// data at launch. Refuses to overwrite durable history until healthy.
+    private var loadUnavailable = false
+    /// True while a cold-launch `loadAsync` is in flight so early saves never
+    /// overwrite unread durable history before restoration completes.
+    private var isLoadInFlight = false
+    /// Set when a `save(...)` arrives while `isLoadInFlight` is true so the
+    /// caller can flush the merged/new state once `loadAsync` settles (even
+    /// when the disk file did not exist yet).
+    private var deferredSaveDuringLoad = false
+    /// Lifecycle gate bumped on wipe/clear to cancel in-flight loads & writes.
+    private let generationGate = GenerationGate()
+    /// Write-only coalescing gate bumped on each save so newer off-main
+    /// encodes supersede stale queued writes without cancelling an active load.
+    private let writeGate = GenerationGate()
+
+    init(
+        keychain: KeychainManagerProtocol,
+        persistsToDisk: Bool = true,
+        fileURL: URL? = nil,
+        persistenceEnabledProvider: @escaping () -> Bool = { PrivacyModeSettings.persistPrivateHistory }
+    ) {
+        self.keychain = keychain
+        self.fileStore = AppSupportFileStore(
+            persistsToDisk: persistsToDisk,
+            fileURL: fileURL,
+            subdirectory: "history",
+            fileName: "private-chats.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        self.persistenceEnabledProvider = persistenceEnabledProvider
+    }
+
+    // MARK: - Timers
+
+    func timer(for peerID: PeerID) -> DisappearingTimer {
+        timers[peerID] ?? .off
+    }
+
+    func setTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
+        if timer == .off {
+            timers.removeValue(forKey: peerID)
+        } else {
+            timers[peerID] = timer
+        }
+    }
+
+    /// Moves a disappearing timer when a conversation migrates from one peer ID
+    /// alias to another (e.g. full 64-hex Noise key ↔ 16-hex short mesh ID),
+    /// keeping the stricter timer when both aliases already have settings so
+    /// RAM-only or short-retention messages can never silently lose protection.
+    func migrateTimer(from oldPeerID: PeerID, to newPeerID: PeerID) {
+        guard oldPeerID != newPeerID else { return }
+        let oldTimer = timer(for: oldPeerID)
+        let newTimer = timer(for: newPeerID)
+        timers.removeValue(forKey: oldPeerID)
+        let merged = DisappearingTimer.stricter(oldTimer, newTimer)
+        setTimer(merged, for: newPeerID)
+    }
+
+    /// Reconciles the destination peer ID's timer with the source peer ID's
+    /// timer without removing the source (used for partial migrations).
+    func reconcileTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID) {
+        guard sourcePeerID != destinationPeerID else { return }
+        let merged = DisappearingTimer.stricter(timer(for: sourcePeerID), timer(for: destinationPeerID))
+        setTimer(merged, for: destinationPeerID)
+    }
+
+    // MARK: - Deletion Tombstones (Prevent Nostr Replay Resurrection)
+
+    func recordDeletedPrivateMessages(
+        messageIDs: [String],
+        keys: [String],
+        deletedAt: Date = Date()
+    ) {
+        for id in messageIDs where !id.isEmpty {
+            if deletedMessageIDSet.insert(id).inserted {
+                deletedMessageIDs.append(id)
+            }
+        }
+        if deletedMessageIDs.count > Self.maxDeletedMessageIDs {
+            let overflow = deletedMessageIDs.count - Self.maxDeletedMessageIDs
+            let removed = deletedMessageIDs.prefix(overflow)
+            deletedMessageIDs.removeFirst(overflow)
+            for id in removed {
+                deletedMessageIDSet.remove(id)
+            }
+        }
+        for rawKey in keys {
+            let key = rawKey.lowercased()
+            guard !key.isEmpty else { continue }
+            if let existing = deletedBeforeByKey[key] {
+                if deletedAt > existing {
+                    deletedBeforeByKey[key] = deletedAt
+                }
+            } else {
+                deletedBeforeByKey[key] = deletedAt
+            }
+        }
+    }
+
+    func isDeletedPrivateMessage(
+        messageID: String,
+        peerID: PeerID,
+        senderPubkey: String?,
+        timestamp: Date
+    ) -> Bool {
+        if deletedMessageIDSet.contains(messageID) {
+            return true
+        }
+        let candidateKeys: [String] = [
+            peerID.id.lowercased(),
+            senderPubkey?.lowercased()
+        ].compactMap { $0 }
+        for key in candidateKeys {
+            if let cutoff = deletedBeforeByKey[key], timestamp <= cutoff {
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: - Load & Save
+
+    /// Synchronous test-only loader (`Data(contentsOf:)` on `@MainActor`).
+    /// Production cold launch must use `loadAsync(now:completion:)`.
+    internal func load(now: Date = Date()) -> Snapshot? {
+        guard persistenceEnabledProvider() else {
+            return nil
+        }
+        guard let fileURL = fileStore.fileURL else {
+            return nil
+        }
+        AppSupportFileStore.drainPendingWrites()
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            loadUnavailable = false
+            return nil
+        }
+
+        guard let key = resolveExistingKey() else {
+            return nil
+        }
+
+        let sealedBytes: Data
+        do {
+            sealedBytes = try Data(contentsOf: fileURL)
+        } catch {
+            if AppSupportFileStore.isMissingFileError(error) {
+                loadUnavailable = false
+                return nil
+            }
+            loadUnavailable = true
+            SecureLogger.warning("Private history unreadable; deferring writes: \(error)", category: .security)
+            return nil
+        }
+
+        return decodeAndPrune(sealedBytes: sealedBytes, key: key, now: now)
+    }
+
+    /// Reads, decrypts, decodes, and prunes the sealed history file entirely off
+    /// the main thread, delivering only the finished snapshot on `@MainActor`.
+    func loadAsync(now: Date = Date(), completion: @escaping @MainActor @Sendable (Snapshot?) -> Void) {
+        guard persistenceEnabledProvider(), fileStore.fileURL != nil else {
+            completion(nil)
+            return
+        }
+        let generation = generationGate.current()
+        let gate = generationGate
+        let existingCachedKey = cachedKey
+        let keychainRef = keychain
+        isLoadInFlight = true
+        fileStore.readRawAsync { [weak self] result in
+            enum OffMainOutcome {
+                case empty
+                case loaded(Snapshot, SymmetricKey)
+                case unavailable(Error)
+                case keyUnavailable
+                case failed
+            }
+
+            let outcome: OffMainOutcome = {
+                guard gate.matches(generation) else { return .empty }
+                switch result {
+                case .success(nil):
+                    return .empty
+                case .success(let sealedBytes?):
+                    let resolvedKey: SymmetricKey?
+                    if let existingCachedKey {
+                        resolvedKey = existingCachedKey
+                    } else {
+                        switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
+                        case .success(let keyData) where keyData.count == 32:
+                            resolvedKey = SymmetricKey(data: keyData)
+                        case .success, .itemNotFound:
+                            resolvedKey = nil
+                        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                            return .keyUnavailable
+                        }
+                    }
+                    guard let key = resolvedKey else { return .failed }
+                    do {
+                        let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
+                        var plaintext = try ChaChaPoly.open(sealedBox, using: key)
+                        defer { Self.wipe(&plaintext) }
+                        let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
+                        let pruned = Self.prunedSnapshot(decoded, now: now)
+                        return .loaded(pruned, key)
+                    } catch {
+                        SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
+                        return .failed
+                    }
+                case .failure(let error):
+                    if AppSupportFileStore.isMissingFileError(error) {
+                        return .empty
+                    }
+                    return .unavailable(error)
+                }
+            }()
+
+            Task { @MainActor [weak self] in
+                guard let self, self.generationGate.matches(generation) else {
+                    completion(nil)
+                    return
+                }
+                self.isLoadInFlight = false
+                guard self.persistenceEnabledProvider() else {
+                    completion(nil)
+                    return
+                }
+                switch outcome {
+                case .empty:
+                    self.loadUnavailable = false
+                    completion(nil)
+                case .loaded(let pruned, let key):
+                    self.cachedKey = key
+                    self.loadUnavailable = false
+                    self.applyLoadedTimers(pruned.timersByPeerID)
+                    self.applyLoadedTombstones(messageIDs: pruned.deletedMessageIDs, beforeByKey: pruned.deletedBeforeByKey)
+                    completion(pruned)
+                case .unavailable(let error):
+                    self.loadUnavailable = true
+                    SecureLogger.warning("Private history unreadable; deferring writes: \(error)", category: .security)
+                    completion(nil)
+                case .keyUnavailable:
+                    self.loadUnavailable = true
+                    SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
+                    completion(nil)
+                case .failed:
+                    completion(nil)
+                }
+            }
+        }
+    }
+
+    private func decodeAndPrune(sealedBytes: Data, key: SymmetricKey, now: Date) -> Snapshot? {
+        do {
+            let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
+            var plaintext = try ChaChaPoly.open(sealedBox, using: key)
+            defer { Self.wipe(&plaintext) }
+            let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
+            let pruned = Self.prunedSnapshot(decoded, now: now)
+            loadUnavailable = false
+            applyLoadedTimers(pruned.timersByPeerID)
+            applyLoadedTombstones(messageIDs: pruned.deletedMessageIDs, beforeByKey: pruned.deletedBeforeByKey)
+            return pruned
+        } catch {
+            SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
+            return nil
+        }
+    }
+
+    /// Seals and persists private conversations + disappearing timers to disk.
+    /// Removes the file if persistence is disabled or the sanitized snapshot is empty.
+    /// Pass `synchronous: true` on lifecycle boundaries (`background` / `terminate`)
+    /// so the queued I/O write lands on disk before the call returns.
+    func save(
+        from store: ConversationStore,
+        nostrKeyMapping: [PeerID: String],
+        geoDMGeohashByPeerID: [PeerID: String] = [:],
+        nostrWireModesByPubkey: [String: String] = [:],
+        sentReadReceipts: Set<String> = [],
+        now: Date = Date(),
+        synchronous: Bool = false
+    ) {
+        guard persistenceEnabledProvider() else {
+            clearDiskFileOnly()
+            return
+        }
+        guard !loadUnavailable else {
+            SecureLogger.warning("Skipping private history save while prior load was unavailable", category: .security)
+            return
+        }
+        guard !isLoadInFlight else {
+            deferredSaveDuringLoad = true
+            SecureLogger.warning("Deferring private history save while initial load is in flight", category: .security)
+            return
+        }
+        guard fileStore.fileURL != nil else { return }
+
+        var messagesByPeerID: [String: [BitchatMessage]] = [:]
+        var unreadPeerIDs: [String] = []
+        var mappedKeys: [String: String] = [:]
+        var mappedGeohashes: [String: String] = [:]
+        var persistedMessageIDs = Set<String>()
+
+        for (id, conversation) in store.conversationsByID {
+            guard case .direct(let handle) = id else { continue }
+            let peerID = handle.routingPeerID
+            let rawPeerID = peerID.id
+            let chatTimer = timer(for: peerID)
+            guard chatTimer != .ephemeral else { continue }
+
+            let retained = Self.filterMessages(conversation.messages, timer: chatTimer, now: now)
+            guard !retained.isEmpty else { continue }
+
+            let bounded = retained.count > Self.maxMessagesPerConversation
+                ? Array(retained.suffix(Self.maxMessagesPerConversation))
+                : retained
+            // Capture independent message snapshots on @MainActor so off-main
+            // JSONEncoder never races with concurrent `deliveryStatus` writes
+            // on the live reference-typed `BitchatMessage` instances.
+            var detached: [BitchatMessage] = []
+            detached.reserveCapacity(bounded.count)
+            for message in bounded {
+                persistedMessageIDs.insert(message.id)
+                detached.append(
+                    BitchatMessage(
+                        id: message.id,
+                        sender: message.sender,
+                        content: message.content,
+                        timestamp: message.timestamp,
+                        isRelay: message.isRelay,
+                        originalSender: message.originalSender,
+                        isPrivate: message.isPrivate,
+                        recipientNickname: message.recipientNickname,
+                        senderPeerID: message.senderPeerID,
+                        mentions: message.mentions,
+                        deliveryStatus: message.deliveryStatus,
+                        isBridged: message.isBridged
+                    )
+                )
+            }
+            messagesByPeerID[rawPeerID] = detached
+
+            if conversation.isUnread {
+                unreadPeerIDs.append(rawPeerID)
+            }
+            if let nostrKey = nostrKeyMapping[peerID] {
+                mappedKeys[rawPeerID] = nostrKey
+            }
+            if let geohash = geoDMGeohashByPeerID[peerID] {
+                mappedGeohashes[rawPeerID] = geohash
+            }
+        }
+
+        var timersByPeerID: [String: DisappearingTimer] = [:]
+        for (peerID, timer) in timers where timer != .off {
+            timersByPeerID[peerID.id] = timer
+        }
+
+        // Only seal read-receipt IDs for retained non-ephemeral messages so
+        // RAM-only or disappeared chats never leak message IDs onto disk.
+        let retainedReadReceipts = sentReadReceipts.intersection(persistedMessageIDs).sorted()
+
+        let cutoff = now.addingTimeInterval(-Self.deletedTombstoneTTL)
+        let activeDeletedBefore = deletedBeforeByKey.filter { $0.value >= cutoff }
+        let retainedPubkeys = Set(mappedKeys.values.map { $0.lowercased() })
+        let keptWireModes = nostrWireModesByPubkey.filter { retainedPubkeys.contains($0.key.lowercased()) }
+
+        let snapshot = Snapshot(
+            messagesByPeerID: messagesByPeerID,
+            timersByPeerID: timersByPeerID,
+            unreadPeerIDs: unreadPeerIDs,
+            nostrKeyMapping: mappedKeys,
+            geoDMGeohashByPeerID: mappedGeohashes,
+            nostrWireModesByPubkey: keptWireModes,
+            sentReadReceipts: retainedReadReceipts,
+            deletedMessageIDs: deletedMessageIDs,
+            deletedBeforeByKey: activeDeletedBefore
+        )
+        persistSnapshot(snapshot, synchronous: synchronous)
+    }
+
+    /// Returns and clears whether a save was deferred while `loadAsync` was in flight.
+    func consumeDeferredSaveDuringLoad() -> Bool {
+        let wasDeferred = deferredSaveDuringLoad
+        deferredSaveDuringLoad = false
+        return wasDeferred && !loadUnavailable
+    }
+
+    /// Removes persisted history from disk while leaving the encryption key
+    /// untouched (e.g., when switching to Stealth Mode).
+    func clearPersistedHistory() {
+        generationGate.bump()
+        isLoadInFlight = false
+        deferredSaveDuringLoad = false
+        deletedMessageIDs.removeAll()
+        deletedMessageIDSet.removeAll()
+        deletedBeforeByKey.removeAll()
+        clearDiskFileOnly()
+    }
+
+    /// Panic wipe: destroys disk file, Keychain encryption key, and timer state.
+    func wipe() {
+        generationGate.bump()
+        isLoadInFlight = false
+        deferredSaveDuringLoad = false
+        loadUnavailable = false
+        cachedKey = nil
+        timers.removeAll()
+        deletedMessageIDs.removeAll()
+        deletedMessageIDSet.removeAll()
+        deletedBeforeByKey.removeAll()
+        fileStore.removeIgnoringErrors()
+        _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeyName)
+    }
+
+    private func applyLoadedTombstones(messageIDs: [String], beforeByKey: [String: Date]) {
+        for id in messageIDs where !id.isEmpty {
+            if deletedMessageIDSet.insert(id).inserted {
+                deletedMessageIDs.append(id)
+            }
+        }
+        if deletedMessageIDs.count > Self.maxDeletedMessageIDs {
+            let overflow = deletedMessageIDs.count - Self.maxDeletedMessageIDs
+            let removed = deletedMessageIDs.prefix(overflow)
+            deletedMessageIDs.removeFirst(overflow)
+            for id in removed {
+                deletedMessageIDSet.remove(id)
+            }
+        }
+        for (key, date) in beforeByKey {
+            let normalized = key.lowercased()
+            if let existing = deletedBeforeByKey[normalized] {
+                deletedBeforeByKey[normalized] = max(existing, date)
+            } else {
+                deletedBeforeByKey[normalized] = date
+            }
+        }
+    }
+
+    // MARK: - Expiration Filtering
+
+    nonisolated static func prunedSnapshot(_ snapshot: Snapshot, now: Date) -> Snapshot {
+        var prunedMessages: [String: [BitchatMessage]] = [:]
+        var validUnread: [String] = []
+        let unreadSet = Set(snapshot.unreadPeerIDs)
+
+        for (rawPeerID, messages) in snapshot.messagesByPeerID {
+            let timer = snapshot.timersByPeerID[rawPeerID] ?? .off
+            guard timer != .ephemeral else { continue }
+            let retained = filterMessages(messages, timer: timer, now: now)
+            guard !retained.isEmpty else { continue }
+            let bounded = retained.count > maxMessagesPerConversation
+                ? Array(retained.suffix(maxMessagesPerConversation))
+                : retained
+            prunedMessages[rawPeerID] = bounded
+            if unreadSet.contains(rawPeerID) {
+                validUnread.append(rawPeerID)
+            }
+        }
+
+        let activeTimers = snapshot.timersByPeerID.filter { $0.value != .off }
+        let keptKeys = snapshot.nostrKeyMapping.filter { prunedMessages[$0.key] != nil }
+        let keptGeohashes = snapshot.geoDMGeohashByPeerID.filter { prunedMessages[$0.key] != nil }
+        let keptPubkeys = Set(keptKeys.values.map { $0.lowercased() })
+        let keptWireModes = snapshot.nostrWireModesByPubkey.filter { keptPubkeys.contains($0.key.lowercased()) }
+        let retainedIDs = Set(prunedMessages.values.flatMap { $0.map(\.id) })
+        let keptReadReceipts = snapshot.sentReadReceipts.filter { retainedIDs.contains($0) }
+        let tombstoneCutoff = now.addingTimeInterval(-deletedTombstoneTTL)
+        let keptDeletedBefore = snapshot.deletedBeforeByKey.filter { $0.value >= tombstoneCutoff }
+        let keptDeletedIDs = snapshot.deletedMessageIDs.count > maxDeletedMessageIDs
+            ? Array(snapshot.deletedMessageIDs.suffix(maxDeletedMessageIDs))
+            : snapshot.deletedMessageIDs
+
+        return Snapshot(
+            version: Snapshot.currentVersion,
+            messagesByPeerID: prunedMessages,
+            timersByPeerID: activeTimers,
+            unreadPeerIDs: validUnread,
+            nostrKeyMapping: keptKeys,
+            geoDMGeohashByPeerID: keptGeohashes,
+            nostrWireModesByPubkey: keptWireModes,
+            sentReadReceipts: keptReadReceipts,
+            deletedMessageIDs: keptDeletedIDs,
+            deletedBeforeByKey: keptDeletedBefore
+        )
+    }
+
+    nonisolated static func filterMessages(
+        _ messages: [BitchatMessage],
+        timer: DisappearingTimer,
+        now: Date
+    ) -> [BitchatMessage] {
+        switch timer {
+        case .off:
+            return messages
+        case .ephemeral:
+            return []
+        case .hours24, .days7:
+            guard let duration = timer.duration else { return messages }
+            let cutoff = now.addingTimeInterval(-duration)
+            return messages.filter { $0.timestamp >= cutoff }
+        }
+    }
+
+    // MARK: - Internals
+
+    private func applyLoadedTimers(_ stored: [String: DisappearingTimer]) {
+        for (rawPeerID, timer) in stored where timer != .off {
+            let peerID = PeerID(str: rawPeerID)
+            if let existing = timers[peerID] {
+                timers[peerID] = DisappearingTimer.stricter(existing, timer)
+            } else {
+                timers[peerID] = timer
+            }
+        }
+    }
+
+    private func clearDiskFileOnly() {
+        fileStore.removeIgnoringErrors()
+    }
+
+    private func persistSnapshot(_ snapshot: Snapshot, synchronous: Bool) {
+        guard fileStore.fileURL != nil else { return }
+        // Advance writeGate so any older still-queued off-main encode/seal
+        // becomes a no-op (latest-wins coalescing) without cancelling loads.
+        let expectedLifecycle = generationGate.current()
+        let expectedWrite = writeGate.bump()
+        let lifecycleGate = generationGate
+        let coalescingGate = writeGate
+        let shouldExecute: @Sendable () -> Bool = {
+            lifecycleGate.matches(expectedLifecycle) && coalescingGate.matches(expectedWrite)
+        }
+        if snapshot.isEmpty {
+            fileStore.removeOffMain(shouldExecute: shouldExecute)
+            if synchronous {
+                AppSupportFileStore.drainPendingWrites()
+            }
+            return
+        }
+        guard let key = resolveOrCreateKey() else {
+            return
+        }
+        let store = fileStore
+        // Move multi-MB JSONEncoder().encode + ChaChaPoly.seal completely off @MainActor.
+        AppSupportFileStore.performOffMain {
+            guard shouldExecute() else { return }
+            do {
+                var plaintext = try JSONEncoder().encode(snapshot)
+                defer { Self.wipe(&plaintext) }
+                guard shouldExecute() else { return }
+                let sealed = try ChaChaPoly.seal(plaintext, using: key)
+                guard shouldExecute() else { return }
+                try store.writeRaw(sealed.combined)
+            } catch {
+                SecureLogger.error("Failed to seal and persist private history: \(error)", category: .security)
+            }
+        }
+        if synchronous {
+            AppSupportFileStore.drainPendingWrites()
+        }
+    }
+
+    private func resolveExistingKey() -> SymmetricKey? {
+        if let cachedKey {
+            return cachedKey
+        }
+        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
+        case .success(let data) where data.count == 32:
+            let key = SymmetricKey(data: data)
+            cachedKey = key
+            return key
+        case .success, .itemNotFound:
+            return nil
+        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+            loadUnavailable = true
+            SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
+            return nil
+        }
+    }
+
+    private func resolveOrCreateKey() -> SymmetricKey? {
+        if let cachedKey {
+            return cachedKey
+        }
+        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
+        case .success(let data) where data.count == 32:
+            let key = SymmetricKey(data: data)
+            cachedKey = key
+            return key
+        case .success, .itemNotFound:
+            let newKey = SymmetricKey(size: .bits256)
+            var raw = newKey.withUnsafeBytes { Data($0) }
+            defer { Self.wipe(&raw) }
+            guard keychain.saveIdentityKey(raw, forKey: Self.encryptionKeyName) else {
+                SecureLogger.error("Failed to save private history key in keychain", category: .security)
+                return nil
+            }
+            cachedKey = newKey
+            return newKey
+        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+            loadUnavailable = true
+            SecureLogger.warning("Private history key unavailable; skipping write", category: .security)
+            return nil
+        }
+    }
+
+    nonisolated private static func wipe(_ data: inout Data) {
+        data.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress, raw.count > 0 {
+                _ = memset_s(base, raw.count, 0, raw.count)
+            }
+        }
+        data = Data()
+    }
+}

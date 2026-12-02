@@ -58,6 +58,10 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
 
     var connectedPeers: Set<PeerID> = []
     var reachablePeers: Set<PeerID> = []
+    /// Mirrors `NostrTransport.canDeliverPromptly`: when `false`, `reachablePeers`
+    /// still report reachable (known npub) while prompt delivery is unavailable
+    /// (relays down / offline).
+    var promptDelivery = true
     /// Peers with an established secure session. `nil` mirrors the protocol
     /// default (prompt delivery), so connected peers stay "secure" for tests
     /// that never care about the distinction.
@@ -107,6 +111,10 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
 
     func isPeerReachable(_ peerID: PeerID) -> Bool {
         reachablePeers.contains(peerID) || connectedPeers.contains(peerID)
+    }
+
+    func canDeliverPromptly(to peerID: PeerID) -> Bool {
+        isPeerReachable(peerID) && promptDelivery
     }
 
     func canDeliverSecurely(to peerID: PeerID) -> Bool {
@@ -228,7 +236,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
 
     func resolvePrivateMediaSendPolicy(
         to peerID: PeerID,
-        completion: @escaping @MainActor (PrivateMediaSendPolicy) -> Void
+        completion: @escaping @MainActor @Sendable (PrivateMediaSendPolicy) -> Void
     ) {
         let policy = privateMediaPolicies[peerID] ?? .encrypted
         Task { @MainActor in completion(policy) }
@@ -251,7 +259,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     func persistDeletedPrivateMedia(
         messageIDs: [String],
         payloadRelativePaths: [String: String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         deletedPrivateMediaMessageIDBatches.append(messageIDs)
         deletedPrivateMediaRelativePaths.append(payloadRelativePaths)
@@ -304,7 +312,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     var meshPaths: [PeerID: [PeerID]] = [:]
     var meshTopologySnapshot: MeshTopologySnapshot?
 
-    func sendMeshPing(to peerID: PeerID, completion: @escaping @MainActor (MeshPingResult?) -> Void) {
+    func sendMeshPing(to peerID: PeerID, completion: @escaping @MainActor @Sendable (MeshPingResult?) -> Void) {
         sentMeshPings.append(peerID)
         let result = meshPingResult
         Task { @MainActor in completion(result) }
@@ -327,7 +335,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
 
     var archivedPublicMessages: [ArchivedPublicMessage] = []
     private(set) var purgedAllArchived = false
-    func collectArchivedPublicMessages(completion: @escaping @MainActor ([ArchivedPublicMessage]) -> Void) {
+    func collectArchivedPublicMessages(completion: @escaping @MainActor @Sendable ([ArchivedPublicMessage]) -> Void) {
         let archived = archivedPublicMessages
         Task { @MainActor in completion(archived) }
     }

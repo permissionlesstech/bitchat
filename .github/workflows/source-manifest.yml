@@ -29,6 +29,7 @@ permissions:
 jobs:
   manifest:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # A tag-push run and the later release publication must not race uploads.
     concurrency:
       group: source-manifest-${{ github.event.inputs.ref || github.ref }}

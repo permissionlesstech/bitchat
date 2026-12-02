@@ -41,6 +41,7 @@ final class CarrierRelayEngine {
     private var uplinkDepositTimes: [PeerID: [Date]] = [:]
     private var downlinkSendTimes: [Date] = []
     private var downlinkDrainScheduled = false
+    private var downlinkDrainTask: Task<Void, Never>?
 
     private let config: Config
     private let now: () -> Date
@@ -53,17 +54,26 @@ final class CarrierRelayEngine {
         self.rebroadcastEventIDs = BoundedIDSet(capacity: config.maxTrackedEventIDs)
     }
 
+    deinit {
+        downlinkDrainTask?.cancel()
+    }
+
     // MARK: - Lifecycle
 
     func clearQueuesOnDisable() {
         queuedUplinks.removeAll()
         pendingDownlinks.removeAll()
+        downlinkDrainTask?.cancel()
+        downlinkDrainTask = nil
+        downlinkDrainScheduled = false
         uplinkDepositTimes.removeAll()
     }
 
     func resetForPanic() {
         queuedUplinks.removeAll(keepingCapacity: false)
         pendingDownlinks.removeAll(keepingCapacity: false)
+        downlinkDrainTask?.cancel()
+        downlinkDrainTask = nil
         downlinkDrainScheduled = false
         uplinkDepositTimes.removeAll(keepingCapacity: false)
         downlinkSendTimes.removeAll(keepingCapacity: false)
@@ -194,8 +204,11 @@ final class CarrierRelayEngine {
         if let scheduleTimer {
             scheduleTimer(delay, fire)
         } else {
-            Task { @MainActor in
+            downlinkDrainTask?.cancel()
+            downlinkDrainTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                self.downlinkDrainTask = nil
                 fire()
             }
         }

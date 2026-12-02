@@ -34,59 +34,46 @@ struct MeshTopologyView: View {
 
     /// Fetches a fresh model; called on appear and on manual refresh.
     let provider: @MainActor () -> MeshTopologyDisplayModel
+    var isEmbedded: Bool = false
+    var refreshToken: Int = 0
     @State private var model: MeshTopologyDisplayModel = .empty
 
     var body: some View {
-        #if os(macOS)
-        VStack(spacing: 0) {
-            HStack {
-                Text(String(localized: "topology.title"))
-                    .bitchatFont(size: 16, weight: .bold)
-                    .foregroundColor(palette.primary)
-                Spacer()
-                refreshButton
-                Button(String(localized: "app_info.done")) {
-                    dismiss()
+        if isEmbedded {
+            content
+                .overlay(alignment: .topTrailing) {
+                    TopBarIconButton(
+                        systemImage: "arrow.clockwise",
+                        accessibilityLabel: String(localized: "topology.refresh", defaultValue: "Refresh", comment: "Refresh mesh topology"),
+                        color: palette.secondary,
+                        action: { model = provider() }
+                    )
+                    .padding(10)
                 }
-                .buttonStyle(.plain)
-                .foregroundColor(palette.primary)
+                .onChange(of: refreshToken) {
+                    model = provider()
+                }
+        } else {
+            VStack(spacing: 0) {
+                ThemedSheetHeader(
+                    title: String(localized: "topology.title", defaultValue: "Mesh Topology", comment: "Title for mesh topology sheet"),
+                    trailing: {
+                        TopBarIconButton(
+                            systemImage: "arrow.clockwise",
+                            accessibilityLabel: String(localized: "topology.refresh", defaultValue: "Refresh", comment: "Refresh mesh topology"),
+                            action: { model = provider() }
+                        )
+                    },
+                    onClose: { dismiss() }
+                )
+
+                content
             }
-            .padding()
-            .themedSurface(opacity: 0.95)
-
-            content
+            #if os(macOS)
+            .frame(width: 500, height: 520)
+            #endif
+            .themedSheetBackground()
         }
-        .frame(width: 500, height: 520)
-        .themedSheetBackground()
-        #else
-        NavigationView {
-            content
-                .themedSheetBackground()
-                .navigationTitle(Text(String(localized: "topology.title")))
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarLeading) {
-                        refreshButton
-                    }
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        SheetCloseButton { dismiss() }
-                            .foregroundColor(palette.primary)
-                    }
-                }
-        }
-        #endif
-    }
-
-    private var refreshButton: some View {
-        Button {
-            model = provider()
-        } label: {
-            Image(systemName: "arrow.clockwise")
-                .font(.bitchatSystem(size: 14))
-                .foregroundColor(palette.primary)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(Text(String(localized: "topology.refresh")))
     }
 
     @ViewBuilder

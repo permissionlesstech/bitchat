@@ -1,13 +1,14 @@
 import BitFoundation
 import SwiftUI
 
-/// Compact "groups" section for the people sheet: one row per private group
+/// "Groups" section for the people sheet: one card row per private group
 /// this device belongs to, tappable to open the group chat window.
 struct GroupChatList: View {
     @ThemedPalette private var palette
 
     let groups: [GroupChatRow]
     let onTapGroup: (PeerID) -> Void
+    var searchQuery: String = ""
 
     private enum Strings {
         static let header = String(localized: "groups.section.header", comment: "Section header above the private groups list")
@@ -18,52 +19,87 @@ struct GroupChatList: View {
         static let memberCountFormat = String(localized: "groups.member_count %@", comment: "Member count shown next to a group name; placeholder is the count")
     }
 
+    private var trimmedQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var body: some View {
-        if !groups.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                // Same glyph+label header shape as #mesh / across the bridge.
+        let filteredGroups = trimmedQuery.isEmpty
+            ? groups
+            : groups.filter { $0.name.localizedCaseInsensitiveContains(trimmedQuery) }
+
+        if !filteredGroups.isEmpty {
+            let lastID = filteredGroups.last?.id
+            VStack(alignment: .leading, spacing: 8) {
                 PeopleSectionHeader(
                     icon: "person.3.fill",
-                    iconColor: palette.primary,
-                    title: Strings.header
+                    iconColor: palette.accent,
+                    title: Strings.header,
+                    count: filteredGroups.count
                 )
 
-                ForEach(groups) { group in
-                    HStack(spacing: 4) {
-                        hashtagText(for: group)
-                            .bitchatFont(size: 14)
-                            .foregroundColor(palette.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                ThemedCard(padding: 0, spacing: 0) {
+                    ForEach(filteredGroups) { group in
+                        Button {
+                            onTapGroup(group.peerID)
+                        } label: {
+                            HStack(spacing: PeopleRowMetrics.rowSpacing) {
+                                PeopleRowAvatar(
+                                    label: group.name,
+                                    systemImage: "person.3.fill",
+                                    tint: palette.accent
+                                )
 
-                        Text(String(format: Strings.memberCountFormat, locale: .current, "\(group.memberCount)"))
-                            .bitchatFont(size: 12)
-                            .foregroundColor(palette.secondary)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 5) {
+                                        hashtagText(for: group)
+                                            .bitchatFont(size: 15, weight: group.hasUnread ? .bold : .semibold)
+                                            .foregroundColor(palette.primary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
 
-                        if group.isCreator {
-                            Image(systemName: "crown.fill")
-                                .font(.bitchatSystem(size: 9))
-                                .foregroundColor(.yellow)
-                                .help(Strings.creator)
+                                        if group.isCreator {
+                                            Image(systemName: "crown.fill")
+                                                .font(.system(size: 11))
+                                                .foregroundColor(.yellow)
+                                                .help(Strings.creator)
+                                        }
+                                    }
+
+                                    Text(String(format: Strings.memberCountFormat, locale: .current, "\(group.memberCount)"))
+                                        .bitchatFont(size: 12)
+                                        .foregroundColor(palette.secondary)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 4)
+
+                                if group.hasUnread {
+                                    Circle()
+                                        .fill(Color.orange)
+                                        .frame(width: 8, height: 8)
+                                        .help(Strings.newMessagesTooltip)
+                                }
+
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                                    .foregroundColor(palette.secondary.opacity(0.6))
+                            }
+                            .padding(.horizontal, PeopleRowMetrics.rowHorizontalPadding)
+                            .padding(.vertical, PeopleRowMetrics.rowVerticalPadding)
+                            .frame(minHeight: PeopleRowMetrics.minRowHeight)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(accessibilityDescription(for: group))
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityHint(Strings.openGroupHint)
 
-                        Spacer()
-
-                        if group.hasUnread {
-                            Image(systemName: "envelope.fill")
-                                .font(.bitchatSystem(size: 10))
-                                .foregroundColor(.orange)
-                                .help(Strings.newMessagesTooltip)
+                        if group.id != lastID {
+                            PeopleRowDivider()
                         }
                     }
-                    .padding(.horizontal)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                    .onTapGesture { onTapGroup(group.peerID) }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(accessibilityDescription(for: group))
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityHint(Strings.openGroupHint)
                 }
             }
         }

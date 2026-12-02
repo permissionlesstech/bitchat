@@ -1,45 +1,24 @@
 # Test Harness Guide
 
-This test suite uses an in-memory networking harness to make end-to-end and integration tests deterministic, fast, and race-free without touching production code.
+This test suite uses deterministic in-memory harnesses so protocol, BLE mesh, Nostr, and UI-architecture tests run fast and race-free without requiring physical Bluetooth hardware or live internet relays.
 
-## In-Memory Bus
+## Harnesses
 
+### 1. Deterministic Real-Engine Mesh Simulation (`SimulatedMesh`)
+- **Files:** `bitchatTests/Simulation/SimulatedMesh.swift`, `bitchatTests/Mocks/BLEEngineManualScheduler.swift`
+- **Purpose:** Drives real `BLEService` engines edge-to-edge without CoreBluetooth using a manual clock scheduler and engine fences to test announces, link binding, Noise handshakes, duplicate links, replay protection, courier handovers, and peer-ID rotation storms deterministically.
+
+### 2. Instance-Scoped Mock BLE Bus (`MockBLEBus` / `MockBLEService`)
 - **File:** `bitchatTests/Mocks/MockBLEService.swift`
-- **Registry/Adjacency:** Global `registry` maps `peerID` to a `MockBLEService` instance; `adjacency` records simulated links between peers.
-- **Setup:** Call `MockBLEService.resetTestBus()` in `setUp()` to clear state between tests.
-- **Topology:** Use `simulateConnectedPeer(_:)` and `simulateDisconnectedPeer(_:)` to add/remove links. `connectFullMesh()` helpers in tests build larger topologies.
-- **Handlers:** Tests can observe data via `messageDeliveryHandler` (decoded `BitchatMessage`) and `packetDeliveryHandler` (raw `BitchatPacket`).
-- **De‑duplication:** A thread-safe `seenMessageIDs` prevents duplicate deliveries during flooding/relays.
+- **Isolation:** Each test creates its own `MockBLEBus` instance (no shared global static bus), allowing tests to run cleanly in parallel without cross-test contamination.
+- **Topology:** Connect peers with `simulateConnectedPeer(_:)` / `simulateDisconnectedPeer(_:)` and observe deliveries via `messageDeliveryHandler` and `packetDeliveryHandler`.
 
-## Broadcast Flooding
+### 3. Narrow Protocol Mocks
+- `bitchatTests/Mocks/MockTransport.swift`: Lightweight `Transport` double for ViewModel, router, and coordinator tests.
+- `bitchatTests/Mocks/MockKeychain.swift`: Lock-synchronized in-memory `KeychainManagerProtocol` double (`MockKeychain`, `TrackingMockKeychain`) with configurable fault injection.
 
-- **Flag:** `MockBLEService.autoFloodEnabled`
-- **Intent:** When `true`, public broadcasts propagate across the entire connected component (ignores TTL for reach) while still de‑duping to prevent loops.
-- **Usage:** Enabled in Integration tests (`setUp`) to simulate large-network broadcast; disabled in E2E tests to keep routing explicit and verify TTL behavior (see `PublicChatE2ETests.testZeroTTLNotRelayed`).
+## Writing New Tests
 
-## Rehandshake Flow (Noise)
-
-- **Why:** The legacy NACK recovery path was removed; recovery now relies on Noise session rehandshake after decrypt failure or desync.
-- **Manager:** `NoiseSessionManager` manages per-peer sessions.
-- **Pattern:** On decrypt failure, proactively clear the local session and re-initiate a handshake. The peer accepts and replaces their session.
-- **Test:** `IntegrationTests.testRehandshakeAfterDecryptionFailure`
-  - Corrupts ciphertext to induce a decrypt error.
-  - Calls `removeSession(for:)` on the initiator’s manager before `initiateHandshake(with:)` to avoid `alreadyEstablished`.
-  - Verifies encrypt/decrypt succeeds post-rehandshake.
-
-## Tips
-
-- **Determinism:** Add small async delays only where handler installation/topology changes could race the first send.
-- **Scoping:** Keep `autoFloodEnabled` toggled only within Integration tests; always reset in `tearDown()` to avoid cross-test contamination.
-- **Direct vs Relay:** Private messages target a specific peer when adjacent; otherwise they are surfaced to neighbors for relay and, if known, also delivered to the target.
-
-## Quick Start
-
-- Create nodes and connect them:
-  - `let svc = MockBLEService(); svc.myPeerID = "PEER1"`
-  - `svc.simulateConnectedPeer("PEER2")`
-- Observe messages:
-  - `svc.messageDeliveryHandler = { msg in /* asserts */ }`
-- Enable broadcast flooding for Integration suites only:
-  - `MockBLEService.autoFloodEnabled = true`
-
+- Prefer **Swift Testing** (`import Testing`, `@Test`, `#expect`) for new tests; XCTest remains supported for legacy suites.
+- Always use `TestConstants.settleTimeout` (≥ 10s) for positive async waits and never assert upper bounds on elapsed wall-clock time (`TestTimingHygieneTests` statically enforces both rules).
+- Keep all security, crypto, and extension-processor changes covered by focused regression tests (`swift test` and `swift test --package-path push-gateway`).

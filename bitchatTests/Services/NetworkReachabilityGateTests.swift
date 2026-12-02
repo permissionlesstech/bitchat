@@ -162,15 +162,125 @@ final class NetworkReachabilityGateTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(ctx.torController.shutdownCompletelyCallCount, 1)
     }
 
+    func test_monitor_interfaceSwitchAndShortBlipEmitPathDidChange() {
+        let clock = MutableDate(now: Date(timeIntervalSince1970: 1_784_000_000))
+        let monitor = NWPathReachabilityMonitor(debounceInterval: 2.5, now: { clock.now })
+        var pathChanges = 0
+        let cancellable = monitor.pathDidChangePublisher.sink { pathChanges += 1 }
+        defer { cancellable.cancel() }
+
+        let wifi = NetworkInterfaceSignature(usesWiFi: true)
+        let cellular = NetworkInterfaceSignature(usesCellular: true)
+
+        // Initial Wi-Fi observation establishes baseline (no spurious path change).
+        monitor.ingest(reachable: true, interfaceSignature: wifi)
+        XCTAssertEqual(pathChanges, 0)
+
+        // Switching Wi-Fi → Cellular emits a path change while staying reachable.
+        monitor.ingest(reachable: true, interfaceSignature: cellular)
+        XCTAssertEqual(pathChanges, 1)
+        XCTAssertTrue(monitor.isReachable)
+
+        // A brief (<2.5s) unsatisfied blip that recovers also emits a path change.
+        monitor.ingest(reachable: false, interfaceSignature: nil)
+        clock.now = clock.now.addingTimeInterval(0.8)
+        monitor.ingest(reachable: true, interfaceSignature: cellular)
+        XCTAssertEqual(pathChanges, 2)
+        XCTAssertTrue(monitor.isReachable)
+    }
+
+    func test_reachabilityRecoveryAndPathChange_driveRelayRecoveryHooks() async {
+        let ctx = makeService(permission: .authorized, reachable: false)
+        ctx.service.start()
+        XCTAssertEqual(ctx.relayController.resetForNetworkRecoveryCallCount, 0)
+
+        ctx.reachability.set(true)
+        let resumed = await waitUntil { ctx.service.activationAllowed }
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(ctx.relayController.resetForNetworkRecoveryCallCount, 1)
+
+        ctx.reachability.emitPathChange()
+        let recovered = await waitUntil { ctx.relayController.recoverFailedRelaysCallCount == 1 }
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(ctx.torController.pathChangeInterfaceFlags, [false])
+    }
+
+    func test_monitor_stop_resetsPendingDebounceState() {
+        let clock = MutableDate(now: Date(timeIntervalSince1970: 1_784_000_000))
+        let monitor = NWPathReachabilityMonitor(debounceInterval: 2.5, now: { clock.now })
+        var pathChanges = 0
+        let cancellable = monitor.pathDidChangePublisher.sink { pathChanges += 1 }
+        defer { cancellable.cancel() }
+
+        monitor.start()
+        monitor.ingest(reachable: false, interfaceSignature: nil)
+        monitor.stop()
+
+        // After restart, a normal reachable update must not see the pre-stop
+        // pending drop as a short-blip recovery.
+        monitor.start()
+        clock.now = clock.now.addingTimeInterval(0.5)
+        monitor.ingest(reachable: true, interfaceSignature: NetworkInterfaceSignature(usesWiFi: true))
+        XCTAssertEqual(pathChanges, 0)
+        XCTAssertTrue(monitor.isReachable)
+    }
+
+    func test_interfaceChange_notifiesTorControllerWhenTorEnabled() async {
+        let ctx = makeService(permission: .authorized, reachable: true, seedTorPreference: true)
+        ctx.service.start()
+
+        ctx.reachability.emitPathChangeEvent(.interfaceChanged)
+        let notified = await waitUntil { !ctx.torController.pathChangeInterfaceFlags.isEmpty }
+        XCTAssertTrue(notified)
+        XCTAssertEqual(ctx.torController.pathChangeInterfaceFlags, [true])
+    }
+
+    func test_setUserTorEnabled_callsResetForNetworkRecoveryOnProxyToggle() {
+        let ctx = makeService(permission: .authorized, reachable: true, seedTorPreference: true)
+        ctx.service.start()
+        let resetsBefore = ctx.relayController.resetForNetworkRecoveryCallCount
+
+        ctx.service.setUserTorEnabled(false)
+        XCTAssertEqual(ctx.relayController.resetForNetworkRecoveryCallCount, resetsBefore + 1)
+    }
+
+    func test_torDefaultsOnAndDisablingRequiresEverydayMode() {
+        let ctx = makeService(permission: .authorized, reachable: true, seedTorPreference: nil)
+        ctx.service.start()
+
+        // Fresh install in Everyday Mode defaults Tor ON.
+        XCTAssertTrue(ctx.service.userTorEnabled)
+        XCTAssertEqual(ctx.torController.startIfNeededCallCount, 1)
+
+        // Explicitly disabling Tor in Everyday Mode shuts Tor down.
+        ctx.service.setUserTorEnabled(false)
+        XCTAssertFalse(ctx.service.userTorEnabled)
+        XCTAssertEqual(ctx.torController.shutdownCompletelyCallCount, 1)
+
+        // Switching to Stealth Mode re-enforces Tor ON and blocks disabling it.
+        PrivacyModeSettings.applyMode(.stealth, in: ctx.storage, networkActivation: ctx.service)
+        XCTAssertTrue(ctx.service.userTorEnabled)
+        ctx.service.setUserTorEnabled(false)
+        XCTAssertTrue(ctx.service.userTorEnabled)
+
+        // Switching back to Everyday Mode never silently turns Tor off.
+        PrivacyModeSettings.applyMode(.everyday, in: ctx.storage, networkActivation: ctx.service)
+        XCTAssertTrue(ctx.service.userTorEnabled)
+    }
+
     // MARK: - Harness
 
     private func makeService(
         permission: LocationChannelManager.PermissionState,
-        reachable: Bool
+        reachable: Bool,
+        seedTorPreference: Bool? = true
     ) -> Context {
         let suiteName = "NetworkReachabilityGateTests-\(UUID().uuidString)"
         let storage = UserDefaults(suiteName: suiteName)!
         storage.removePersistentDomain(forName: suiteName)
+        if let seedTorPreference {
+            storage.set(seedTorPreference, forKey: NetworkActivationService.torPreferenceKey)
+        }
 
         let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(permission)
         let favoritesSubject = CurrentValueSubject<Set<Data>, Never>([])
@@ -192,6 +302,7 @@ final class NetworkReachabilityGateTests: XCTestCase {
         )
         return Context(
             service: service,
+            storage: storage,
             reachability: reachability,
             torController: torController,
             relayController: relayController
@@ -214,6 +325,7 @@ final class NetworkReachabilityGateTests: XCTestCase {
 @MainActor
 private struct Context {
     let service: NetworkActivationService
+    let storage: UserDefaults
     let reachability: ControllableReachabilityMonitor
     let torController: GateMockTorController
     let relayController: GateMockRelayController
@@ -222,6 +334,7 @@ private struct Context {
 @MainActor
 private final class ControllableReachabilityMonitor: NetworkReachabilityMonitoring {
     private let subject: CurrentValueSubject<Bool, Never>
+    private let pathChangeSubject = PassthroughSubject<NetworkPathChangeEvent, Never>()
     private(set) var startCalled = false
 
     init(initial: Bool) {
@@ -232,9 +345,17 @@ private final class ControllableReachabilityMonitor: NetworkReachabilityMonitori
     var reachabilityPublisher: AnyPublisher<Bool, Never> {
         subject.removeDuplicates().dropFirst().eraseToAnyPublisher()
     }
+    var pathDidChangePublisher: AnyPublisher<Void, Never> {
+        pathChangeSubject.map { _ in () }.eraseToAnyPublisher()
+    }
+    var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> {
+        pathChangeSubject.eraseToAnyPublisher()
+    }
     func start() { startCalled = true }
     func stop() { startCalled = false }
     func set(_ reachable: Bool) { subject.send(reachable) }
+    func emitPathChange() { pathChangeSubject.send(.shortBlipRecovery) }
+    func emitPathChangeEvent(_ event: NetworkPathChangeEvent) { pathChangeSubject.send(event) }
 }
 
 @MainActor
@@ -242,17 +363,30 @@ private final class GateMockTorController: NetworkActivationTorControlling {
     private(set) var autoStartAllowedValues: [Bool] = []
     private(set) var startIfNeededCallCount = 0
     private(set) var shutdownCompletelyCallCount = 0
+    private(set) var pathChangeInterfaceFlags: [Bool] = []
     func setAutoStartAllowed(_ allowed: Bool) { autoStartAllowedValues.append(allowed) }
     func startIfNeeded() { startIfNeededCallCount += 1 }
     func shutdownCompletely() { shutdownCompletelyCallCount += 1 }
+    func handleNetworkPathChange(interfaceChanged: Bool) {
+        pathChangeInterfaceFlags.append(interfaceChanged)
+    }
 }
 
 @MainActor
 private final class GateMockRelayController: NetworkActivationRelayControlling {
     private(set) var connectCallCount = 0
     private(set) var disconnectCallCount = 0
+    private(set) var resetForNetworkRecoveryCallCount = 0
+    private(set) var recoverFailedRelaysCallCount = 0
     func connect() { connectCallCount += 1 }
     func disconnect() { disconnectCallCount += 1 }
+    func resetForNetworkRecovery() {
+        resetForNetworkRecoveryCallCount += 1
+        connectCallCount += 1
+    }
+    func recoverFailedRelays() {
+        recoverFailedRelaysCallCount += 1
+    }
 }
 
 private final class GateMockProxyController: NetworkActivationProxyControlling {

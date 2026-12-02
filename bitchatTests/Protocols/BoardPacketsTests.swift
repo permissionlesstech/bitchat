@@ -191,6 +191,15 @@ struct BoardPacketsTests {
         #expect(decoded.verifySignature())
     }
 
+    @Test func ignoresATrailingByte() throws {
+        let post = try makeSignedPost()
+        let encoded = BoardWire.post(post).encode()
+        // A lone byte after the last TLV is shorter than a TLV header; this
+        // decoder stops there instead of failing.
+        let decoded = try #require(BoardWire.decode(from: encoded + Data([0x7F])))
+        #expect(decoded == .post(post))
+    }
+
     @Test func rejectsTruncatedPayload() throws {
         let post = try makeSignedPost()
         let encoded = BoardWire.post(post).encode()

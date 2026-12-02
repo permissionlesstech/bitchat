@@ -7,11 +7,6 @@
 // `ChatViewModel`, following the `ChatDeliveryCoordinatorContextTests` /
 // `ChatPrivateConversationCoordinatorContextTests` exemplars.
 //
-// Scope note: favorites are injected through the context
-// (`favoriteRelationship(forNoiseKey:)` / `addFavorite` / `removeFavorite`),
-// so the favorite toggle and lookup flows are covered here alongside the
-// session, migration, encryption-status, and nickname resolution flows.
-//
 
 import Testing
 import Foundation
@@ -61,7 +56,6 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
 
     // Private chat session lifecycle
     private(set) var consolidatedPeers: [PeerID] = []
-    private(set) var syncedReadReceiptPeers: [PeerID] = []
     private(set) var begunChatSessions: [PeerID] = []
     private(set) var markedReadPeers: [PeerID] = []
 
@@ -69,10 +63,6 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     func consolidatePrivateMessages(for peerID: PeerID) -> Bool {
         consolidatedPeers.append(peerID)
         return false
-    }
-
-    func syncReadReceiptsForSentMessages(for peerID: PeerID) {
-        syncedReadReceiptPeers.append(peerID)
     }
 
     func beginPrivateChatSession(with peerID: PeerID) {
@@ -87,15 +77,11 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     var blockedPeers: Set<PeerID> = []
     var fingerprintsByPeerID: [PeerID: String] = [:]
     var peerIDsByNickname: [String: PeerID] = [:]
-    var ephemeralPeerIDsByNoiseKey: [Data: PeerID] = [:]
-    private(set) var toggledFavoritePeers: [PeerID] = []
 
     func unifiedPeer(for peerID: PeerID) -> BitchatPeer? { peersByID[peerID] }
     func unifiedIsBlocked(_ peerID: PeerID) -> Bool { blockedPeers.contains(peerID) }
-    func unifiedToggleFavorite(_ peerID: PeerID) { toggledFavoritePeers.append(peerID) }
     func unifiedFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
     func unifiedPeerID(forNickname nickname: String) -> PeerID? { peerIDsByNickname[nickname] }
-    func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID? { ephemeralPeerIDsByNoiseKey[noiseKey] }
 
     // Mesh & Noise sessions
     var nicknamesByPeerID: [PeerID: String] = [:]
@@ -128,14 +114,6 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     func setStoredFingerprint(_ fingerprint: String, for peerID: PeerID) {
         storedFingerprints.append((fingerprint, peerID))
         fingerprintsByPeerID[peerID] = fingerprint
-    }
-
-    func migrateFingerprintMapping(from oldPeerID: PeerID, to newPeerID: PeerID, fallback: String?) -> String? {
-        let fingerprint = fingerprintsByPeerID.removeValue(forKey: oldPeerID) ?? fallback
-        if let fingerprint {
-            fingerprintsByPeerID[newPeerID] = fingerprint
-        }
-        return fingerprint
     }
 
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool {
@@ -171,8 +149,6 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     var geoNicknames: [String: String] = [:]
     var geohashPeople: [GeoPerson] = []
     private(set) var registeredNostrKeyMappings: [(pubkey: String, peerID: PeerID)] = []
-    private(set) var nostrFavoriteNotifications: [(noisePublicKey: Data, isFavorite: Bool)] = []
-    var bridgedNostrKeysByNoiseKey: [Data: String] = [:]
 
     func visibleGeohashPeople() -> [GeoPerson] { geohashPeople }
 
@@ -180,19 +156,9 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
         registeredNostrKeyMappings.append((pubkey, peerID))
     }
 
-    func bridgedNostrPublicKey(for noiseKey: Data) -> String? {
-        bridgedNostrKeysByNoiseKey[noiseKey]
-    }
-
-    func sendFavoriteNotificationViaNostr(noisePublicKey: Data, isFavorite: Bool) {
-        nostrFavoriteNotifications.append((noisePublicKey, isFavorite))
-    }
-
     // Favorites
     var favoriteRelationshipsByNoiseKey: [Data: FavoritesPersistenceService.FavoriteRelationship] = [:]
     var favoriteRelationshipsByPeerID: [PeerID: FavoritesPersistenceService.FavoriteRelationship] = [:]
-    private(set) var addedFavorites: [(noiseKey: Data, nostrPublicKey: String?, nickname: String)] = []
-    private(set) var removedFavorites: [Data] = []
 
     func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship? {
         favoriteRelationshipsByNoiseKey[noiseKey]
@@ -201,35 +167,9 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     func favoriteRelationship(forPeerID peerID: PeerID) -> FavoritesPersistenceService.FavoriteRelationship? {
         favoriteRelationshipsByPeerID[peerID]
     }
-
-    func addFavorite(noiseKey: Data, nostrPublicKey: String?, nickname: String) {
-        addedFavorites.append((noiseKey, nostrPublicKey, nickname))
-    }
-
-    func removeFavorite(noiseKey: Data) {
-        removedFavorites.append(noiseKey)
-    }
 }
 
 // MARK: - Helpers
-
-private func makeFavoriteRelationship(
-    noiseKey: Data,
-    nostrPublicKey: String? = nil,
-    nickname: String = "alice",
-    isFavorite: Bool = false,
-    theyFavoritedUs: Bool = false
-) -> FavoritesPersistenceService.FavoriteRelationship {
-    FavoritesPersistenceService.FavoriteRelationship(
-        peerNoisePublicKey: noiseKey,
-        peerNostrPublicKey: nostrPublicKey,
-        peerNickname: nickname,
-        isFavorite: isFavorite,
-        theyFavoritedUs: theyFavoritedUs,
-        favoritedAt: Date(timeIntervalSince1970: 0),
-        lastUpdated: Date(timeIntervalSince1970: 0)
-    )
-}
 
 @MainActor
 private func makePrivateMessage(
@@ -273,7 +213,6 @@ struct ChatPeerIdentityCoordinatorContextTests {
         #expect(context.consolidatedPeers == [peerID])
         // No Noise session yet -> handshake triggered.
         #expect(context.triggeredHandshakes == [peerID])
-        #expect(context.syncedReadReceiptPeers == [peerID])
         #expect(context.storedFingerprints.map(\.fingerprint) == ["fp-alice"])
         #expect(context.selectedPrivateChatFingerprint == "fp-alice")
         #expect(context.begunChatSessions == [peerID])
@@ -326,6 +265,37 @@ struct ChatPeerIdentityCoordinatorContextTests {
         #expect(context.selectedPrivateChatPeer == newPeerID)
         // Unread moved to the new peer, then cleared for the now-open chat.
         #expect(context.unreadPrivateMessages.isEmpty)
+        #expect(context.markedReadPeers == [newPeerID])
+    }
+
+    @Test @MainActor
+    func startPrivateChat_offlineNoiseKeyPeerRetainsFingerprintAndMigratesOnBLEConnect() async {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let noiseKey = Data((1...32).map(UInt8.init))
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let bleShortPeerID = stablePeerID.toShort()
+        let expectedFingerprint = noiseKey.sha256Fingerprint()
+
+        context.privateChats[stablePeerID] = [
+            makePrivateMessage(id: "offline-1", timestamp: Date(timeIntervalSince1970: 10))
+        ]
+
+        // Opening an offline 64-hex non-favorite chat retains its fingerprint
+        // even though no live BLE/favorite mapping exists yet.
+        coordinator.startPrivateChat(with: stablePeerID)
+        #expect(context.selectedPrivateChatFingerprint == expectedFingerprint)
+        context.selectedPrivateChatPeer = stablePeerID
+
+        // Peer reconnects on BLE with the matching fingerprint.
+        context.connectedPeers = [bleShortPeerID]
+        context.fingerprintsByPeerID[bleShortPeerID] = expectedFingerprint
+        coordinator.updatePrivateChatPeerIfNeeded()
+
+        #expect(context.selectedPrivateChatPeer == bleShortPeerID)
+        #expect(context.privateChats[stablePeerID] == nil)
+        #expect(context.privateChats[bleShortPeerID]?.map(\.id) == ["offline-1"])
+        #expect(context.markedReadPeers.last == bleShortPeerID)
     }
 
     @Test @MainActor
@@ -463,41 +433,4 @@ struct ChatPeerIdentityCoordinatorContextTests {
         #expect(coordinator.getPeerIDForNickname("alice#aaaa") == PeerID(nostr_: aliceA))
         #expect(coordinator.getPeerIDForNickname("alice#bbbb") == PeerID(nostr_: aliceB))
     }
-
-    @Test @MainActor
-    func toggleFavorite_forNoiseKeyPeer_usesInjectedFavoritesStore() async {
-        let context = MockChatPeerIdentityContext()
-        let coordinator = ChatPeerIdentityCoordinator(context: context)
-        let noiseKey = Data(repeating: 0xAB, count: 32)
-        let peerID = PeerID(hexData: noiseKey)
-
-        // No prior relationship: adds a favorite, no Nostr notification yet.
-        coordinator.toggleFavorite(peerID: peerID)
-        #expect(context.addedFavorites.count == 1)
-        #expect(context.addedFavorites.first?.noiseKey == noiseKey)
-        #expect(context.addedFavorites.first?.nickname == "Unknown")
-        #expect(context.nostrFavoriteNotifications.isEmpty)
-        #expect(coordinator.isFavorite(peerID: peerID) == false)
-
-        // They already favorite us: adding sends the mutual notification.
-        context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
-            noiseKey: noiseKey,
-            theyFavoritedUs: true
-        )
-        coordinator.toggleFavorite(peerID: peerID)
-        #expect(context.addedFavorites.count == 2)
-        #expect(context.addedFavorites.last?.nickname == "alice")
-        #expect(context.nostrFavoriteNotifications.map(\.isFavorite) == [true])
-
-        // Existing favorite: toggling removes it and notifies the unfavorite.
-        context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
-            noiseKey: noiseKey,
-            isFavorite: true
-        )
-        #expect(coordinator.isFavorite(peerID: peerID) == true)
-        coordinator.toggleFavorite(peerID: peerID)
-        #expect(context.removedFavorites == [noiseKey])
-        #expect(context.nostrFavoriteNotifications.map(\.isFavorite) == [true, false])
-    }
-
 }
