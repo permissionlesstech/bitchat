@@ -166,6 +166,9 @@ extension BLEService {
         // instead of four separate async hops per cleanup cycle.
         messageQueue.async { [weak self] in
             guard let self else { return }
+            // Sample here. `now` above was taken on bleQueue, and a send
+            // that lands on this queue first can look like a future stamp.
+            let now = Date()
             if !self.fragmentAssemblyBuffer.isEmpty {
                 let fragmentCutoff = now.addingTimeInterval(-TransportConfig.bleFragmentLifetimeSeconds)
                 self.fragmentAssemblyBuffer.removeExpired(before: fragmentCutoff)
