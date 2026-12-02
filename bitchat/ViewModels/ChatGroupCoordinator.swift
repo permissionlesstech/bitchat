@@ -248,13 +248,22 @@ final class ChatGroupCoordinator {
         if context.groupStore.hasCompleteRosterState {
             let myFingerprint = context.myNoiseFingerprint()
             var validMembersByGroupID: [Data: Set<String>] = [:]
+            var currentEpochByGroupID: [Data: UInt32] = [:]
             for group in context.groupStore.groups {
                 validMembersByGroupID[group.groupID] = Set(
                     group.members.filter { $0.fingerprint != myFingerprint }.map(\.fingerprint)
                 )
+                currentEpochByGroupID[group.groupID] = group.epoch
             }
             let expiredFailures = outboxStore.prune(now: now, validMembersByGroupID: validMembersByGroupID)
             for dropped in expiredFailures {
+                markGroupMessageFailed(dropped.messageID)
+            }
+            // A copy sealed before a roster change is dropped by members at
+            // the new epoch, so fail it here and let the user resend (#2159).
+            // This covers only the case where we already know the new epoch.
+            let staleEpochFailures = outboxStore.dropEntriesSealedBeforeCurrentEpoch(currentEpochByGroupID)
+            for dropped in staleEpochFailures {
                 markGroupMessageFailed(dropped.messageID)
             }
         }

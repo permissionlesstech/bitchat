@@ -296,6 +296,33 @@ final class GroupOutboxStore {
         }
     }
 
+    /// Drops entries whose payload was sealed at an older epoch than the
+    /// group's current one. Members at the current epoch drop such a copy,
+    /// so sending it would only let a relay `OK` mark the row `.sent`.
+    /// Returns the dropped entries that had neither mesh delivery nor any
+    /// Nostr confirmation, so the caller can mark them failed. Groups
+    /// missing from `currentEpochByGroupID` are left alone.
+    @discardableResult
+    func dropEntriesSealedBeforeCurrentEpoch(_ currentEpochByGroupID: [Data: UInt32]) -> [Entry] {
+        var failedEntries: [Entry] = []
+        let countBefore = entries.count
+        entries.removeAll { entry in
+            guard let currentEpoch = currentEpochByGroupID[entry.groupID],
+                  let sealedEpoch = GroupMessageEnvelope.decode(entry.payload)?.epoch,
+                  sealedEpoch < currentEpoch else {
+                return false
+            }
+            if !entry.hadMeshDeliveryAtSend && !entry.hadAnyNostrConfirmation {
+                failedEntries.append(entry)
+            }
+            return true
+        }
+        if entries.count != countBefore {
+            persist()
+        }
+        return failedEntries
+    }
+
     func wipe() {
         lifecycleGeneration &+= 1
         isInitialLoadPending = false

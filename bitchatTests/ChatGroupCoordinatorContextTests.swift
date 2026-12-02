@@ -1031,4 +1031,105 @@ struct ChatGroupCoordinatorContextTests {
         coord.sendGroupMessage("hello?", to: unknownGroupPeer)
         #expect(ctx.appendedMessages.count >= messagesBefore)
     }
+
+    // MARK: Outbox copies sealed before a roster change (#2159)
+
+    @Test
+    func outboxDropsEntriesSealedBeforeTheCurrentEpoch() throws {
+        let now = Date()
+        func entry(
+            _ messageID: String,
+            epoch: UInt32,
+            pending: Set<String> = ["a", "b"],
+            meshAtSend: Bool = false
+        ) throws -> GroupOutboxStore.Entry {
+            let envelope = GroupMessageEnvelope(
+                groupID: groupID,
+                epoch: epoch,
+                nonce: Data(repeating: 0x01, count: 12),
+                ciphertext: Data([0xAB])
+            )
+            return GroupOutboxStore.Entry(
+                groupID: groupID,
+                messageID: messageID,
+                payload: try envelope.encode(),
+                pendingMemberFingerprints: pending,
+                hadMeshDeliveryAtSend: meshAtSend,
+                createdAt: now
+            )
+        }
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        outbox.enqueue(try entry("old-unconfirmed", epoch: 1))
+        outbox.enqueue(try entry("old-mesh-at-send", epoch: 1, meshAtSend: true))
+        outbox.enqueue(try entry("old-relay-confirmed", epoch: 1, pending: ["a", "b", "c"]))
+        outbox.markDelivered(messageID: "old-relay-confirmed", groupID: groupID, memberFingerprint: "c")
+        outbox.enqueue(try entry("current-epoch", epoch: 2))
+        outbox.enqueue(GroupOutboxStore.Entry(
+            groupID: groupID,
+            messageID: "undecodable",
+            payload: Data([0x01]),
+            pendingMemberFingerprints: ["a"],
+            hadMeshDeliveryAtSend: false,
+            createdAt: now
+        ))
+
+        // A group with no known epoch is left alone.
+        #expect(outbox.dropEntriesSealedBeforeCurrentEpoch([:]).isEmpty)
+        #expect(outbox.entries.count == 5)
+
+        let failed = outbox.dropEntriesSealedBeforeCurrentEpoch([groupID: 2])
+
+        #expect(failed.map(\.messageID) == ["old-unconfirmed"])
+        #expect(outbox.entries.map(\.messageID) == ["current-epoch", "undecodable"])
+    }
+
+    @Test
+    func rosterChangeBeforeTheFlushFailsTheQueuedCopyInsteadOfSendingIt() throws {
+        let context = MockChatGroupContext(identity: me)
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        context.groupOutboxStore = outbox
+        context.dmRelayConnected = false
+        var memberA = member.member
+        memberA.nostrPubkeyHex = String(repeating: "22", count: 32)
+        var memberB = creator.member
+        memberB.nostrPubkeyHex = String(repeating: "33", count: 32)
+        let group = BitchatGroup(
+            groupID: groupID,
+            name: "trio",
+            epoch: 1,
+            members: [me.member, memberA, memberB],
+            creatorFingerprint: me.fingerprint
+        )
+        #expect(context.groupStore.upsert(group, key: groupKey))
+        let coordinator = ChatGroupCoordinator(context: context)
+
+        coordinator.sendGroupMessage("meet at the gate", to: group.peerID)
+        let echoed = try #require(context.appendedMessages.last?.message)
+        #expect(echoed.deliveryStatus == .sending)
+
+        // Before any relay OK, I remove B. The group moves to epoch 2.
+        guard case .success = coordinator.removeMember(fingerprint: memberB.fingerprint, from: group.peerID) else {
+            Issue.record("Expected removeMember to succeed")
+            return
+        }
+        #expect(context.groupStore.group(withID: groupID)?.epoch == 2)
+
+        // Relays come back: the epoch-1 copy is not sent to A, and the row fails.
+        context.dmRelayConnected = true
+        coordinator.flushPendingNostrDeliveries()
+
+        #expect(context.confirmedNostrSends.isEmpty)
+        #expect(outbox.entries.isEmpty)
+        #expect(!context.deliveryStatusUpdates.contains { $0.messageID == echoed.id && $0.status == .sent })
+        #expect(context.deliveryStatusUpdates.contains { update in
+            if update.messageID == echoed.id, case .failed = update.status {
+                return true
+            }
+            return false
+        })
+
+        // A message sent at the new epoch is still delivered.
+        coordinator.sendGroupMessage("new epoch", to: group.peerID)
+        #expect(context.confirmedNostrSends.map(\.pubkeyHex) == [String(repeating: "22", count: 32)])
+    }
 }
