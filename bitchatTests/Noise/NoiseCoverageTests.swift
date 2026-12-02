@@ -619,6 +619,54 @@ struct NoiseCoverageTests {
         #expect(manager.getSession(for: alicePeerID) == nil)
     }
 
+    @Test("Handshake failures never read a localized error description under the manager barrier")
+    func handshakeFailuresDoNotReadLocalizedDescription() throws {
+        // A cold `localizedDescription` blocked the barrier for 10-37 s on CI,
+        // so a restore drain behind it missed its wait.
+        let control = LocalizedFailureControl()
+        let manager = NoiseSessionManager(
+            localStaticKey: aliceStaticKey,
+            keychain: keychain,
+            sessionFactory: { peerID, role in
+                LocalizedFailureNoiseSession(
+                    peerID: peerID,
+                    role: role,
+                    keychain: self.keychain,
+                    localStaticKey: self.aliceStaticKey,
+                    control: control
+                )
+            }
+        )
+        let bobManager = NoiseSessionManager(localStaticKey: bobStaticKey, keychain: keychain)
+        try establishManagerSessions(aliceManager: manager, bobManager: bobManager)
+        control.arm()
+
+        #expect(throws: CountingLocalizedError.self) {
+            try manager.initiateHandshake(with: charliePeerID)
+        }
+        #expect(throws: CountingLocalizedError.self) {
+            try manager.initiateHandshakeIfAbsent(
+                with: charliePeerID,
+                notifyOnTimeout: false,
+                authorize: {}
+            )
+        }
+        #expect(throws: CountingLocalizedError.self) {
+            try manager.initiateReconnectHandshake(
+                with: alicePeerID,
+                notifyOnTimeout: false,
+                authorize: {}
+            )
+        }
+        #expect(throws: CountingLocalizedError.self) {
+            try manager.handleIncomingHandshake(
+                from: charliePeerID,
+                message: Data(count: NoiseSecurityConstants.xxInitialMessageSize)
+            )
+        }
+        #expect(control.readCount == 0)
+    }
+
     @Test("Session manager rekeys established sessions and replaces partial handshakes")
     func sessionManagerRekeysAndReplacesSessions() throws {
         let manager = NoiseSessionManager(localStaticKey: aliceStaticKey, keychain: keychain)
@@ -1064,6 +1112,59 @@ private final class FailingNoiseSession: NoiseSession, @unchecked Sendable {
 
     override func startHandshake() throws -> Data {
         throw Error.synthetic
+    }
+}
+
+/// Once armed, new sessions fail with an error that counts reads of its
+/// localized description.
+private final class LocalizedFailureControl: @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed = false
+    private var reads = 0
+
+    var isArmed: Bool { lock.withLock { armed } }
+    var readCount: Int { lock.withLock { reads } }
+
+    func arm() { lock.withLock { armed = true } }
+    func recordRead() { lock.withLock { reads += 1 } }
+}
+
+private struct CountingLocalizedError: LocalizedError {
+    let control: LocalizedFailureControl
+
+    var errorDescription: String? {
+        control.recordRead()
+        return "synthetic handshake failure"
+    }
+}
+
+private final class LocalizedFailureNoiseSession: NoiseSession, @unchecked Sendable {
+    private let failure: CountingLocalizedError?
+
+    init(
+        peerID: PeerID,
+        role: NoiseRole,
+        keychain: KeychainManagerProtocol,
+        localStaticKey: Curve25519.KeyAgreement.PrivateKey,
+        control: LocalizedFailureControl
+    ) {
+        failure = control.isArmed ? CountingLocalizedError(control: control) : nil
+        super.init(
+            peerID: peerID,
+            role: role,
+            keychain: keychain,
+            localStaticKey: localStaticKey
+        )
+    }
+
+    override func startHandshake() throws -> Data {
+        if let failure { throw failure }
+        return try super.startHandshake()
+    }
+
+    override func processHandshakeMessage(_ message: Data) throws -> Data? {
+        if let failure { throw failure }
+        return try super.processHandshakeMessage(message)
     }
 }
 
