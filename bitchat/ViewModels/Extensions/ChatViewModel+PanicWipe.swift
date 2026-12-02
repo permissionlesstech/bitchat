@@ -143,11 +143,11 @@ extension ChatViewModel {
         messageRouter.wipeOutbox()
         GossipMessageArchive.wipeDefault()
 
-        // Ambient-liveliness bookkeeping: sampled nearby-chat previews, the
-        // daily sightings tally, and legacy persisted activity keys
+        // Ambient-liveliness bookkeeping: sampled nearby-chat previews and
+        // legacy persisted activity keys
         GeohashChatActivityTracker.shared.clear()
-        MeshSightingsTracker.shared.clear()
         UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
+        ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
         MeshEchoSettings.reset()
         NotificationPrivacySettings.reset()
         // The spam filter keeps recent message text and sender keys for its repeat checks
@@ -167,6 +167,8 @@ extension ChatViewModel {
         NostrProfileStore.shared.resetForPanic()
         BlossomMediaService.shared.resetForPanic()
         WaveformCache.shared.resetForPanic()
+        VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
+        LocalWebOfTrustService.shared.resetForPanic()
         ImageDownsampler.resetForPanic()
         CashuTokenDecoder.resetForPanic()
         CashuWalletStore.shared.wipe()
@@ -174,7 +176,10 @@ extension ChatViewModel {
         CrewRadarStore.shared.wipe()
         LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
         DeviceLinkingService.shared.resetForPanic()
-        PushWakeupService.shared.resetForPanic(revocation: pushRevocation)
+        // Wipe all local push state & OS APNs registration synchronously now;
+        // the pre-signed revocation request is dispatched after `panicNetworkLifecycle.restart()`
+        // below so a freshly restarted Tor instance can transmit it fail-closed.
+        PushWakeupService.shared.wipeLocalStateForPanic()
         PublicChatModel.clearPersistedLastViewedMeshTimestamp()
         Color.clearPeerColorCache()
 
@@ -250,9 +255,10 @@ extension ChatViewModel {
 
         // Wipe cached geo relay list and Arti Tor state on disk (keep unit
         // tests away from the host user's Application Support tree).
+        var torStateWipeCompleted = true
         if !TestEnvironment.isRunningTests {
             GeoRelayDirectory.shared.resetForPanic()
-            TorManager.shared.wipeStateDirectoryForPanic()
+            torStateWipeCompleted = TorManager.shared.wipeStateDirectoryForPanic()
         }
 
         // Replace the BLE identity while keeping the radio stopped. It may
@@ -272,7 +278,7 @@ extension ChatViewModel {
         let panicCompleted: Bool
         do {
             try panicRecoveryOperations.wipeMedia(recoveryIntent)
-            if keychainWipeCompleted {
+            if keychainWipeCompleted && torStateWipeCompleted {
                 try panicRecoveryOperations.complete()
                 panicCompleted = true
                 SecureLogger.info(
@@ -304,7 +310,10 @@ extension ChatViewModel {
         // Clear in-memory debug log ring buffer so pre-panic entries do not survive wipe.
         SecureLogger.clearBuffer()
 
-        guard panicCompleted else { return false }
+        guard panicCompleted else {
+            PushWakeupService.shared.dispatchPanicRevocation(pushRevocation)
+            return false
+        }
 
         if let panicTransport = meshService as? PanicResettingTransport {
             // Startup recovery reopens admission but leaves actual service
@@ -328,6 +337,10 @@ extension ChatViewModel {
             }
             panicNetworkLifecycle.restart()
         }
+
+        // Dispatch best-effort pre-signed push gateway revocation now that any
+        // restarted Tor runtime is starting with a wiped state directory.
+        PushWakeupService.shared.dispatchPanicRevocation(pushRevocation)
 
         // In a duress scenario "did it work?" must not be a guess — the
         // natural response to uncertainty is to trigger the wipe again.

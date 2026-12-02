@@ -1,5 +1,5 @@
 import BitLogger
-import CoreBluetooth
+@preconcurrency import CoreBluetooth
 import Foundation
 
 /// The radio's contact points back into the transport. All calls arrive on
@@ -29,7 +29,7 @@ protocol BLERadioControllerDelegate: AnyObject {
 /// shares the bleQueue-confined link-state store for admission reads and
 /// asks its delegate to tear down transport bookkeeping when an attempt
 /// dies.
-final class BLERadioController {
+final class BLERadioController: @unchecked Sendable {
     weak var delegate: BLERadioControllerDelegate?
     /// The transport is every peripheral's CBPeripheralDelegate; connects
     /// initiated here must point new peripherals at it.

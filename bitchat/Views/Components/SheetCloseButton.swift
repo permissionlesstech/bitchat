@@ -44,6 +44,7 @@ struct SheetCloseButton: View {
             }
         }
         .buttonStyle(.plain)
+        .keyboardShortcut(.cancelAction)
         .accessibilityLabel(String(localized: "common.close", comment: "Accessibility label for close buttons"))
     }
 }

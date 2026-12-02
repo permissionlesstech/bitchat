@@ -762,6 +762,106 @@ struct LocationNotesManagerTests {
         #expect(manager.notes.count == 1)
     }
 
+    @Test
+    func liveDeletionRetractionReactionToggleAndFeedPostSuccessPaths() throws {
+        var storedHandler: ((NostrEvent) -> Void)?
+        var sentEvents: [NostrEvent] = []
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let ownIdentity = try NostrIdentity.generate()
+        let attacker = try NostrIdentity.generate()
+        let replyAuthor = try NostrIdentity.generate()
+
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in storedHandler = handler },
+            unsubscribe: { _ in },
+            sendEvent: { event, _ in sentEvents.append(event) },
+            deriveIdentity: { _ in ownIdentity },
+            now: { now }
+        )
+
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+
+        // 1. sendFeedPost publishes a kind-1 note and adds it locally.
+        #expect(manager.sendFeedPost(content: "Feed hello", nickname: "alice"))
+        #expect(sentEvents.count == 1)
+        let rootNote = try #require(manager.notes.first)
+        #expect(rootNote.content == "Feed hello")
+
+        // 2. toggleReaction adds a kind-7 reaction, then toggles it off with a kind-5 deletion.
+        #expect(manager.toggleReaction(emoji: "🔥", on: rootNote))
+        #expect(sentEvents.count == 2)
+        #expect(manager.reactions(forNoteID: rootNote.id).first(where: { $0.emoji == "🔥" })?.count == 1)
+
+        #expect(manager.toggleReaction(emoji: "🔥", on: rootNote))
+        #expect(sentEvents.count == 3)
+        #expect(sentEvents.last?.kind == NostrProtocol.EventKind.deletion.rawValue)
+        #expect(manager.reactions(forNoteID: rootNote.id).isEmpty)
+
+        // 3. Inbound kind-7 reaction + kind-5 deletion: attacker cannot delete, actor can.
+        let actorReaction = try NostrProtocol.createGeohashReactionEvent(
+            emoji: "👍",
+            targetEventID: rootNote.id,
+            targetAuthorPubkey: rootNote.pubkey,
+            geohash: "u4pruydq",
+            senderIdentity: replyAuthor,
+            createdAt: now.addingTimeInterval(2)
+        )
+        storedHandler?(actorReaction)
+        #expect(manager.reactions(forNoteID: rootNote.id).first(where: { $0.emoji == "👍" })?.count == 1)
+
+        let attackerDeleteReaction = try NostrProtocol.createDeleteEvent(
+            ofEventID: actorReaction.id,
+            senderIdentity: attacker,
+            geohash: "u4pruydq"
+        )
+        storedHandler?(attackerDeleteReaction)
+        #expect(manager.reactions(forNoteID: rootNote.id).first(where: { $0.emoji == "👍" })?.count == 1)
+
+        let actorDeleteReaction = try NostrProtocol.createDeleteEvent(
+            ofEventID: actorReaction.id,
+            senderIdentity: replyAuthor,
+            geohash: "u4pruydq"
+        )
+        storedHandler?(actorDeleteReaction)
+        #expect(manager.reactions(forNoteID: rootNote.id).isEmpty)
+
+        // 4. Inbound reply + author-scoped kind-5 deletion removes reply and cleans up map.
+        let reply1 = try NostrEvent(
+            pubkey: replyAuthor.publicKeyHex,
+            createdAt: now.addingTimeInterval(5),
+            kind: .textNote,
+            tags: [["g", "u4pruydq"], ["e", rootNote.id, "", "root"]],
+            content: "reply one"
+        ).sign(with: replyAuthor.schnorrSigningKey())
+        let reply2 = try NostrEvent(
+            pubkey: replyAuthor.publicKeyHex,
+            createdAt: now.addingTimeInterval(6),
+            kind: .textNote,
+            tags: [["g", "u4pruydq"], ["e", rootNote.id, "", "root"]],
+            content: "reply two"
+        ).sign(with: replyAuthor.schnorrSigningKey())
+        storedHandler?(reply1)
+        storedHandler?(reply2)
+        #expect(manager.repliesByRootID[rootNote.id]?.count == 2)
+
+        // Attacker cannot delete reply1; author can.
+        storedHandler?(try NostrProtocol.createDeleteEvent(ofEventID: reply1.id, senderIdentity: attacker, geohash: "u4pruydq"))
+        #expect(manager.repliesByRootID[rootNote.id]?.count == 2)
+        storedHandler?(try NostrProtocol.createDeleteEvent(ofEventID: reply1.id, senderIdentity: replyAuthor, geohash: "u4pruydq"))
+        #expect(manager.repliesByRootID[rootNote.id]?.count == 1)
+
+        // retractLocalEvent removes remaining reply and cleans up empty bucket.
+        manager.retractLocalEvent(id: reply2.id)
+        #expect(manager.repliesByRootID[rootNote.id] == nil)
+
+        // 5. Attacker cannot delete top-level note; author kind-5 deletes it.
+        storedHandler?(try NostrProtocol.createDeleteEvent(ofEventID: rootNote.id, senderIdentity: attacker, geohash: "u4pruydq"))
+        #expect(manager.notes.count == 1)
+        storedHandler?(try NostrProtocol.createDeleteEvent(ofEventID: rootNote.id, senderIdentity: ownIdentity, geohash: "u4pruydq"))
+        #expect(manager.notes.isEmpty)
+    }
+
     private enum TestError: Error {
         case shouldNotDerive
     }

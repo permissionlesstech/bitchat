@@ -516,8 +516,8 @@ enum CashuProtocol {
     }
 
     private static func decodeV4CBOR(_ data: Data) throws -> CashuToken {
-        var reader = FullCBORReader(data: data)
-        guard case .map(let pairs) = try reader.readValue() else {
+        var reader = CashuCBORReader(data: data, mode: .wallet)
+        guard case .map(let pairs)? = reader.readCompleteValue() else {
             throw CashuProtocolError.invalidToken
         }
 
@@ -528,25 +528,25 @@ enum CashuProtocol {
         var aggregateAmount = 0
 
         for (k, v) in pairs {
-            guard case .text(let key) = k else { continue }
+            guard case .text(let key, _) = k else { continue }
             switch key {
             case "m":
-                if case .text(let m) = v { mintURL = m.trimmedOrNilIfEmpty }
+                if case .text(let m, _) = v { mintURL = m.trimmedOrNilIfEmpty }
             case "u":
-                if case .text(let u) = v, let cleaned = u.trimmedOrNilIfEmpty { unit = cleaned }
+                if case .text(let u, _) = v, let cleaned = u.trimmedOrNilIfEmpty { unit = cleaned }
             case "d":
-                if case .text(let d) = v { memo = d.trimmedOrNilIfEmpty }
+                if case .text(let d, _) = v { memo = d.trimmedOrNilIfEmpty }
             case "t":
                 guard case .array(let entries) = v else { throw CashuProtocolError.invalidToken }
                 for entry in entries {
                     guard case .map(let entryPairs) = entry else { throw CashuProtocolError.invalidToken }
                     var keysetID: String?
-                    var rawProofs: [FullCBORValue] = []
+                    var rawProofs: [CashuCBORReader.Value] = []
                     for (ek, ev) in entryPairs {
-                        guard case .text(let eKey) = ek else { continue }
+                        guard case .text(let eKey, _) = ek else { continue }
                         if eKey == "i" {
                             if case .bytes(let b) = ev { keysetID = b.hexEncodedString() }
-                            else if case .text(let t) = ev { keysetID = t }
+                            else if case .text(let t, _) = ev { keysetID = t }
                         } else if eKey == "p", case .array(let pArr) = ev {
                             rawProofs = pArr
                         }
@@ -560,26 +560,26 @@ enum CashuProtocol {
                         var cHex: String?
                         var dleq: CashuDLEQ?
                         for (pk, pv) in pPairs {
-                            guard case .text(let pKey) = pk else { continue }
+                            guard case .text(let pKey, _) = pk else { continue }
                             switch pKey {
                             case "a":
                                 if case .uint(let u) = pv, u > 0, u <= UInt64(maxAggregateTokenAmount) { amount = Int(u) }
                             case "s":
-                                if case .text(let s) = pv { secret = s }
+                                if case .text(let s, _) = pv { secret = s }
                             case "c":
                                 if case .bytes(let c) = pv, c.count == 33 { cHex = c.hexEncodedString() }
-                                else if case .text(let c) = pv, Data(hexString: c)?.count == 33 { cHex = c.lowercased() }
+                                else if case .text(let c, _) = pv, Data(hexString: c)?.count == 33 { cHex = c.lowercased() }
                             case "d":
                                 if case .map(let dPairs) = pv {
                                     var eHex: String?
                                     var sHex: String?
                                     var rHex: String?
                                     for (dk, dv) in dPairs {
-                                        guard case .text(let dKey) = dk else { continue }
+                                        guard case .text(let dKey, _) = dk else { continue }
                                         let hexVal: String?
                                         switch dv {
                                         case .bytes(let b): hexVal = b.hexEncodedString()
-                                        case .text(let t): hexVal = t
+                                        case .text(let t, _): hexVal = t
                                         default: hexVal = nil
                                         }
                                         if dKey == "e" { eHex = hexVal }
@@ -641,98 +641,7 @@ enum CashuProtocol {
     }
 }
 
-// MARK: - Minimal Bounded CBOR Reader & Writer (RFC 8949 definite-length)
-
-private enum FullCBORValue {
-    case uint(UInt64)
-    case bytes(Data)
-    case text(String)
-    case array([FullCBORValue])
-    case map([(FullCBORValue, FullCBORValue)])
-    case other
-}
-
-private struct FullCBORReader {
-    let data: Data
-    var offset = 0
-    var itemsRemaining = 2048
-    let maxDepth = 12
-
-    mutating func readValue(depth: Int = 0) throws -> FullCBORValue {
-        guard depth <= maxDepth, itemsRemaining > 0, offset < data.count else {
-            throw CashuProtocolError.invalidToken
-        }
-        itemsRemaining -= 1
-        let initial = data[offset]
-        offset += 1
-        let major = initial >> 5
-        let addl = initial & 0x1F
-        let arg = try readArg(addl)
-
-        switch major {
-        case 0:
-            return .uint(arg)
-        case 1:
-            return .other
-        case 2:
-            guard arg <= UInt64(data.count - offset) else { throw CashuProtocolError.invalidToken }
-            let len = Int(arg)
-            let slice = Data(data[offset..<(offset + len)])
-            offset += len
-            return .bytes(slice)
-        case 3:
-            guard arg <= UInt64(data.count - offset) else { throw CashuProtocolError.invalidToken }
-            let len = Int(arg)
-            let slice = Data(data[offset..<(offset + len)])
-            offset += len
-            guard let str = String(data: slice, encoding: .utf8) else { throw CashuProtocolError.invalidToken }
-            return .text(str)
-        case 4:
-            guard arg <= UInt64(itemsRemaining) else { throw CashuProtocolError.invalidToken }
-            var arr: [FullCBORValue] = []
-            arr.reserveCapacity(Int(arg))
-            for _ in 0..<Int(arg) {
-                arr.append(try readValue(depth: depth + 1))
-            }
-            return .array(arr)
-        case 5:
-            guard arg <= UInt64(itemsRemaining / 2) else { throw CashuProtocolError.invalidToken }
-            var pairs: [(FullCBORValue, FullCBORValue)] = []
-            pairs.reserveCapacity(Int(arg))
-            for _ in 0..<Int(arg) {
-                let k = try readValue(depth: depth + 1)
-                let v = try readValue(depth: depth + 1)
-                pairs.append((k, v))
-            }
-            return .map(pairs)
-        case 6:
-            return try readValue(depth: depth + 1)
-        case 7:
-            return .other
-        default:
-            throw CashuProtocolError.invalidToken
-        }
-    }
-
-    private mutating func readArg(_ addl: UInt8) throws -> UInt64 {
-        if addl < 24 { return UInt64(addl) }
-        let byteCount: Int
-        switch addl {
-        case 24: byteCount = 1
-        case 25: byteCount = 2
-        case 26: byteCount = 4
-        case 27: byteCount = 8
-        default: throw CashuProtocolError.invalidToken
-        }
-        guard offset + byteCount <= data.count else { throw CashuProtocolError.invalidToken }
-        var val: UInt64 = 0
-        for _ in 0..<byteCount {
-            val = (val << 8) | UInt64(data[offset])
-            offset += 1
-        }
-        return val
-    }
-}
+// MARK: - CBOR Writer (RFC 8949 definite-length)
 
 private struct CBORWriter {
     var data = Data()

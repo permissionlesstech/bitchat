@@ -200,6 +200,53 @@ struct BLEDirectedRelaySpoolTests {
         #expect(expiredDrain.isEmpty)
     }
 
+    @Test
+    func enqueueChargesRetainedCompressedWireBytes() throws {
+        let recipient = PeerID(str: "1122334455667788")
+        let now = Date()
+        let payload = Data(repeating: 0x41, count: 100)
+        // Stored DEFLATE block is 105 bytes, so total retained memory is 205 bytes.
+        let recipientID = try #require(Data(hexString: recipient.id))
+        let packet = try makeCompressedWirePacket(payload: payload, recipientID: recipientID)
+        #expect(packet.payload.count == 100)
+        #expect(packet.retainedPayloadBytes == 205)
+
+        // A budget that fits payload.count (100) but not retainedPayloadBytes (205) rejects it.
+        var tightSpool = BLEDirectedRelaySpool(capacity: 10, byteBudget: 150)
+        let acceptedTight = tightSpool.enqueue(packet: packet, recipient: recipient, messageID: "m1", enqueuedAt: now)
+        #expect(!acceptedTight)
+        #expect(tightSpool.isEmpty)
+
+        // A budget that holds one compressed packet (205) but not two (410) evicts the first.
+        var evictingSpool = BLEDirectedRelaySpool(capacity: 10, byteBudget: 300)
+        let acceptedFirst = evictingSpool.enqueue(packet: packet, recipient: recipient, messageID: "m1", enqueuedAt: now)
+        let acceptedSecond = evictingSpool.enqueue(packet: packet, recipient: recipient, messageID: "m2", enqueuedAt: now)
+        #expect(acceptedFirst)
+        #expect(acceptedSecond)
+        #expect(evictingSpool.count == 1)
+    }
+
+    private func makeCompressedWirePacket(payload: Data, recipientID: Data) throws -> BitchatPacket {
+        var stored = Data([0x01])
+        let len = UInt16(payload.count)
+        let nlen = ~len
+        stored.append(contentsOf: [UInt8(len & 0xFF), UInt8(len >> 8), UInt8(nlen & 0xFF), UInt8(nlen >> 8)])
+        stored.append(payload)
+
+        var frame = Data([2, MessageType.noiseEncrypted.rawValue, TransportConfig.messageTTLDefault])
+        var tsBE = UInt64(1234).bigEndian
+        withUnsafeBytes(of: &tsBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+        frame.append(BinaryProtocol.Flags.hasRecipient | BinaryProtocol.Flags.isCompressed)
+        var lenBE = UInt32(4 + stored.count).bigEndian
+        withUnsafeBytes(of: &lenBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+        frame.append(Data(hexString: "8877665544332211") ?? Data())
+        frame.append(recipientID)
+        var origBE = UInt32(payload.count).bigEndian
+        withUnsafeBytes(of: &origBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+        frame.append(stored)
+        return try #require(BinaryProtocol.decode(frame))
+    }
+
     private func makePacket(payload: [UInt8]) -> BitchatPacket {
         makePacket(payload: Data(payload))
     }

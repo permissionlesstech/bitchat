@@ -65,7 +65,10 @@ struct BridgeServiceTests {
             let suite = "BridgeServiceTests-\(UUID().uuidString)"
             defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
-            identity = try! NostrIdentity.generate()
+            guard let generatedIdentity = try? NostrIdentity.generate() else {
+                preconditionFailure("Failed to generate NostrIdentity in BridgeServiceTests harness")
+            }
+            identity = generatedIdentity
             let clock = clock
             service = BridgeService(
                 defaults: defaults,

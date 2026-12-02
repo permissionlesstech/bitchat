@@ -22,7 +22,7 @@ struct BLEPendingPrivateMediaPolicyResolution {
     let fingerprint: String
     var sessionGeneration: UUID?
     var timeoutNonce: UUID
-    var completions: [UUID: @MainActor (PrivateMediaSendPolicy) -> Void]
+    var completions: [UUID: @MainActor @Sendable (PrivateMediaSendPolicy) -> Void]
 }
 
 struct BLEAuthenticatedPeerStateSendProgress {
@@ -146,7 +146,7 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
         for peerID: PeerID,
         fingerprint: String,
         generation: UUID
-    ) -> (watchdogNonce: UUID, rejected: [@MainActor (PrivateMediaSendPolicy) -> Void])? {
+    ) -> (watchdogNonce: UUID, rejected: [@MainActor @Sendable (PrivateMediaSendPolicy) -> Void])? {
         lock.withLock {
             var state = peers[peerID] ?? PeerSessionState()
             guard state.sessionGeneration != generation else { return nil }
@@ -188,7 +188,7 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
         fingerprint: String,
         generation: UUID,
         capabilities: PeerCapabilities
-    ) -> [@MainActor (PrivateMediaSendPolicy) -> Void]? {
+    ) -> [@MainActor @Sendable (PrivateMediaSendPolicy) -> Void]? {
         lock.withLock {
             guard var state = peers[peerID], state.sessionGeneration == generation else { return nil }
             state.authenticatedState = BLEAuthenticatedPeerStateObservation(
@@ -256,7 +256,7 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
         fingerprint: String,
         sessionGeneration: UUID?,
         nonce: UUID
-    ) -> (expired: Bool, deferredOutbound: Bool, completions: [@MainActor (PrivateMediaSendPolicy) -> Void]) {
+    ) -> (expired: Bool, deferredOutbound: Bool, completions: [@MainActor @Sendable (PrivateMediaSendPolicy) -> Void]) {
         lock.withLock {
             guard var state = peers[peerID] else { return (false, false, []) }
             let pending = state.pendingPolicyResolution
@@ -271,7 +271,7 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
             guard pendingMatches || watchdogMatches else {
                 return (false, false, [])
             }
-            var completions: [@MainActor (PrivateMediaSendPolicy) -> Void] = []
+            var completions: [@MainActor @Sendable (PrivateMediaSendPolicy) -> Void] = []
             if pendingMatches, let pending {
                 completions = Array(pending.completions.values)
                 state.pendingPolicyResolution = nil
@@ -298,7 +298,7 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
         for peerID: PeerID,
         fingerprint: String,
         requestID: UUID,
-        completion: @escaping @MainActor (PrivateMediaSendPolicy) -> Void
+        completion: @escaping @MainActor @Sendable (PrivateMediaSendPolicy) -> Void
     ) -> (registered: Bool, shouldSchedule: Bool, nonce: UUID, generation: UUID?) {
         lock.withLock {
             var state = peers[peerID] ?? PeerSessionState()

@@ -41,7 +41,12 @@ struct CashuTokenDecoderTests {
         ]
         if let unit { json["unit"] = unit }
         if let memo { json["memo"] = memo }
-        let data = try! JSONSerialization.data(withJSONObject: json)
+        let data: Data
+        do {
+            data = try JSONSerialization.data(withJSONObject: json)
+        } catch {
+            fatalError("Failed to encode test V3 Cashu token: \(error)")
+        }
         return "cashuA" + base64URL(data)
     }
 
@@ -82,6 +87,16 @@ struct CashuTokenDecoderTests {
         memo: String? = nil,
         amounts: [UInt64] = [1, 4]
     ) -> String {
+        "cashuB" + base64URL(makeV4Payload(mint: mint, unit: unit, memo: memo, amounts: amounts))
+    }
+
+    private func makeV4Payload(
+        mint: String = "https://mint.example.com",
+        unit: String = "sat",
+        memo: String? = nil,
+        amounts: [UInt64] = [1, 4],
+        extensions: [(String, [UInt8])] = []
+    ) -> Data {
         var pairs: [(String, [UInt8])] = [
             ("m", CBOREncode.text(mint)),
             ("u", CBOREncode.text(unit))
@@ -91,7 +106,7 @@ struct CashuTokenDecoderTests {
             CBOREncode.map([
                 ("a", CBOREncode.uint(amount)),
                 ("s", CBOREncode.text("secret")),
-                ("c", CBOREncode.bytes([0x02, 0xAB, 0xCD]))
+                ("c", CBOREncode.bytes([0x02] + Array(repeating: 0xAB, count: 32)))
             ])
         }
         pairs.append(("t", CBOREncode.array([
@@ -100,7 +115,7 @@ struct CashuTokenDecoderTests {
                 ("p", CBOREncode.array(proofs))
             ])
         ])))
-        return "cashuB" + base64URL(Data(CBOREncode.map(pairs)))
+        return Data(CBOREncode.map(pairs + extensions))
     }
 
     // MARK: - V3 Decode
@@ -139,7 +154,7 @@ struct CashuTokenDecoderTests {
         #expect(info?.displayAmount == "5 sat")
     }
 
-    @Test func v3RejectsNonsenseAmounts() {
+    @Test func v3RejectsNonsenseAmounts() throws {
         // Negative and absurd amounts must not poison the sum
         let json: [String: Any] = [
             "token": [[
@@ -150,7 +165,7 @@ struct CashuTokenDecoderTests {
                 ]
             ] as [String: Any]]
         ]
-        let token = "cashuA" + base64URL(try! JSONSerialization.data(withJSONObject: json))
+        let token = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: json))
         #expect(CashuTokenDecoder.decode(token)?.amount == 3)
     }
 
@@ -219,7 +234,7 @@ struct CashuTokenDecoderTests {
         #expect(CashuTokenDecoder.decode(truncated, strict: true) == nil)
     }
 
-    @Test func strictRejectsAmountlessToken() {
+    @Test func strictRejectsAmountlessToken() throws {
         // A well-formed V3 token that carries no positive proof amount.
         let json: [String: Any] = [
             "token": [[
@@ -227,7 +242,7 @@ struct CashuTokenDecoderTests {
                 "proofs": [["amount": 0, "id": "x", "secret": "s", "C": "c"] as [String: Any]]
             ] as [String: Any]]
         ]
-        let token = "cashuA" + base64URL(try! JSONSerialization.data(withJSONObject: json))
+        let token = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: json))
         #expect(CashuTokenDecoder.decode(token)?.amount == nil)
         #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
     }
@@ -285,7 +300,7 @@ struct CashuTokenDecoderTests {
         #expect(CashuTokenDecoder.decode(huge) == nil)
     }
 
-    @Test func absurdAmountsFailClosed() {
+    @Test func absurdAmountsFailClosed() throws {
         // Each proof exceeds the per-proof sanity cap: skipped, no amount.
         let perProofJSON: [String: Any] = [
             "token": [[
@@ -293,7 +308,7 @@ struct CashuTokenDecoderTests {
                 "proofs": [["amount": Int64.max / 2, "id": "x", "secret": "s", "C": "c"] as [String: Any]]
             ] as [String: Any]]
         ]
-        let perProofToken = "cashuA" + base64URL(try! JSONSerialization.data(withJSONObject: perProofJSON))
+        let perProofToken = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: perProofJSON))
         #expect(CashuTokenDecoder.decode(perProofToken)?.amount == nil)
 
         // Individually plausible proofs whose *sum* overflows the cap: the
@@ -306,7 +321,7 @@ struct CashuTokenDecoderTests {
                 }
             ] as [String: Any]]
         ]
-        let sumToken = "cashuA" + base64URL(try! JSONSerialization.data(withJSONObject: sumJSON))
+        let sumToken = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: sumJSON))
         #expect(CashuTokenDecoder.decode(sumToken) == nil)
     }
 
@@ -346,16 +361,24 @@ struct CashuTokenDecoderTests {
     }
 
     @Test func v4RejectsTrailingBytes() {
-        let token = makeV4Token()
-        let encoded = String(token.dropFirst(6))
-        let padded = encoded + String(repeating: "=", count: (4 - encoded.count % 4) % 4)
-        let payload = Data(base64Encoded: padded.replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/"))!
+        let payload = makeV4Payload()
         for suffix in [[UInt8(0)], CBOREncode.map([])] {
             let malformed = "cashuB" + base64URL(payload + Data(suffix))
             #expect(CashuTokenDecoder.decode(malformed, strict: true) == nil)
             #expect(CashuTokenDecoder.decode(malformed)?.amount == nil)
         }
+    }
+
+    @Test func v4AcceptsByteDistinctExtensionKeys() throws {
+        // Swift considers these keys canonically equivalent. CBOR compares their UTF-8 bytes.
+        let payload = makeV4Payload(extensions: [
+            ("\u{212B}", CBOREncode.uint(1)), ("\u{00C5}", CBOREncode.uint(2))
+        ])
+        let token = "cashuB" + base64URL(payload)
+
+        #expect(CashuTokenDecoder.decode(token)?.amount == 5)
+        #expect(CashuTokenDecoder.decode(token, strict: true)?.amount == 5)
+        #expect(try CashuProtocol.decodeTokens(from: token).first?.totalAmount == 5)
     }
 
     @Test func v4RejectsDuplicateKeysAtEveryDepth() {

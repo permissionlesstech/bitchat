@@ -181,9 +181,9 @@ struct AppSupportFileStore {
 
     /// Reads and decodes JSON on the background I/O queue so cold-launch
     /// restores never perform synchronous file I/O on the main thread.
-    func loadJSONAsync<T: Decodable>(
+    func loadJSONAsync<T: Decodable & Sendable>(
         _ type: T.Type,
-        completion: @escaping (Result<T?, Error>) -> Void
+        completion: @escaping @Sendable (Result<T?, Error>) -> Void
     ) {
         guard let fileURL else {
             completion(.success(nil))
@@ -206,7 +206,7 @@ struct AppSupportFileStore {
 
     /// Reads raw bytes on the background I/O queue, returning `nil` when the
     /// file does not exist.
-    func readRawAsync(completion: @escaping (Result<Data?, Error>) -> Void) {
+    func readRawAsync(completion: @escaping @Sendable (Result<Data?, Error>) -> Void) {
         guard let fileURL else {
             completion(.success(nil))
             return

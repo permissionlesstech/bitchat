@@ -93,9 +93,8 @@ struct NostrProtocol {
 
     /// Bound work before Base64-decoding either encrypted layer of an inbound
     /// private envelope, and before parsing each decrypted nested JSON layer.
-    /// Real envelopes are normally a few KiB; 64 KiB leaves ample headroom
-    /// without letting an addressed relay event drive unbounded allocation.
-    static let maximumPrivateEnvelopeCiphertextBytes = 64 * 1024
+    /// NIP-44 v2 maximum valid base64 ciphertext length is 87,472 bytes (65,535B plaintext).
+    static let maximumPrivateEnvelopeCiphertextBytes = 87_472
 
     /// Create a BitChat private envelope for relay transport (outer kind 1059).
     static func createPrivateMessage(
@@ -853,7 +852,7 @@ struct NostrProtocol {
     /// Bounded, panic-wipeable cache of static-static private-envelope symmetric
     /// keys and winning Y-parity, eliminating repeated secp256k1 ECDH + HKDF
     /// across DMs in active conversations and history syncs.
-    private final class SharedKeyCache {
+    private final class SharedKeyCache: @unchecked Sendable {
         struct PairKey: Hashable {
             // periphery:ignore - read only via the synthesized Hashable
             let localPubkeyHex: String
@@ -890,8 +889,22 @@ struct NostrProtocol {
         func clear() {
             lock.withLock {
                 generation &+= 1
+                cache.mutateAllValues { entry in
+                    Self.zeroize(&entry.evenKey)
+                    Self.zeroize(&entry.oddKey)
+                    Self.zeroize(&entry.nip44ConversationKey)
+                }
                 cache.removeAll(keepingCapacity: false)
             }
+        }
+
+        private static func zeroize(_ data: inout Data?) {
+            data?.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+            data = nil
         }
     }
 

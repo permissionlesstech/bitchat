@@ -11,30 +11,43 @@
 
 import Combine
 import Foundation
+import Observation
 
+@Observable
 @MainActor
-final class NearbyNotesCounter: ObservableObject {
+final class NearbyNotesCounter {
     static let shared = NearbyNotesCounter()
 
-    @Published private(set) var noteCount = 0
+    private(set) var noteCount = 0
     /// Whether an explicit notes act (the empty-timeline "check for notes"
     /// tap, opening the notices sheet's geo tab, or a successful /drop) has
     /// unlocked the counter this session. Until then nothing subscribes:
     /// merely looking at the mesh timeline must not open a building-precision
     /// relay REQ that leaks location passively.
-    @Published private(set) var revealed = false
+    private(set) var revealed = false {
+        didSet {
+            if revealed != oldValue {
+                revealedSubject.send(revealed)
+            }
+        }
+    }
 
-    private var manager: LocationNotesManager?
-    private var managerCancellable: AnyCancellable?
-    private var channelsCancellable: AnyCancellable?
-    private var permissionCancellable: AnyCancellable?
-    private var settingCancellable: AnyCancellable?
-    private var activeHolders = 0
-    private let locationManager: LocationChannelManager
-    private let managerFactory: @MainActor (String) -> LocationNotesManager
-    private let releaseManager: @MainActor (LocationNotesManager?) -> Void
-    private let locationNotesEnabled: @MainActor () -> Bool
-    private let locationNotesSettingsPublisher: AnyPublisher<Void, Never>
+    @ObservationIgnored private let revealedSubject = CurrentValueSubject<Bool, Never>(false)
+    var revealedPublisher: AnyPublisher<Bool, Never> {
+        revealedSubject.eraseToAnyPublisher()
+    }
+
+    @ObservationIgnored private var manager: LocationNotesManager?
+    @ObservationIgnored private var managerCancellable: AnyCancellable?
+    @ObservationIgnored private var channelsCancellable: AnyCancellable?
+    @ObservationIgnored private var permissionCancellable: AnyCancellable?
+    @ObservationIgnored private var settingCancellable: AnyCancellable?
+    @ObservationIgnored private var activeHolders = 0
+    @ObservationIgnored private let locationManager: LocationChannelManager
+    @ObservationIgnored private let managerFactory: @MainActor (String) -> LocationNotesManager
+    @ObservationIgnored private let releaseManager: @MainActor (LocationNotesManager?) -> Void
+    @ObservationIgnored private let locationNotesEnabled: @MainActor () -> Bool
+    @ObservationIgnored private let locationNotesSettingsPublisher: AnyPublisher<Void, Never>
 
     init(
         locationManager: LocationChannelManager = .shared,

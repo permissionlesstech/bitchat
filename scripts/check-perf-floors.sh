@@ -58,8 +58,12 @@ if [[ "${BITCHAT_SKIP_PERF_BASELINES:-}" == "1" ]]; then
 fi
 
 if [[ ! -f "$OUTPUT_FILE" ]]; then
-    echo "perf-floors: output file '$OUTPUT_FILE' not found — skipping gate." >&2
-    exit 0
+    if [[ "${BITCHAT_ALLOW_EMPTY_PERF:-}" == "1" ]]; then
+        echo "perf-floors: output file '$OUTPUT_FILE' not found — skipping gate (BITCHAT_ALLOW_EMPTY_PERF=1)." >&2
+        exit 0
+    fi
+    echo "perf-floors: FAILED — output file '$OUTPUT_FILE' not found (refusing to fail open)." >&2
+    exit 2
 fi
 
 if [[ ! -f "$FLOORS_FILE" ]]; then
@@ -68,8 +72,12 @@ if [[ ! -f "$FLOORS_FILE" ]]; then
 fi
 
 if ! grep -q 'PERF\[' "$OUTPUT_FILE"; then
-    echo "perf-floors: no PERF lines in '$OUTPUT_FILE' — skipping gate."
-    exit 0
+    if [[ "${BITCHAT_ALLOW_EMPTY_PERF:-}" == "1" ]]; then
+        echo "perf-floors: no PERF lines in '$OUTPUT_FILE' — skipping gate (BITCHAT_ALLOW_EMPTY_PERF=1)."
+        exit 0
+    fi
+    echo "perf-floors: FAILED — no PERF[...] lines found in '$OUTPUT_FILE' (refusing to fail open)." >&2
+    exit 2
 fi
 
 # Absolute path so re-measurement appends to the same file regardless of the

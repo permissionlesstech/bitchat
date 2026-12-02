@@ -86,7 +86,7 @@ private final class SystemPTTPlaybackEngine: PTTPlaybackEngine {
             // `AVAudioPlayerNode.stop()` holds the engine lock while it waits
             // synchronously for that queue, so `isRunning` here deadlocks a
             // main-thread stop (category-escalation rebuild, teardown).
-            Self.completionClassifier.async {
+            Self.completionClassifier.async { [weak scheduledEngine] in
                 // The API invokes this callback when the player is stopped as
                 // well. A configuration change can stop the engine before its
                 // notification reaches MainActor, so do not misclassify that
@@ -311,11 +311,12 @@ final class PTTBurstPlayer {
         decodeWorker.decode(frames) { [weak self] decoded in
             // Serial decodeWorker -> serial DispatchQueue.main preserves strict
             // FIFO delivery across consecutive batches without Task reordering.
+            nonisolated(unsafe) let decodedBuffers = decoded
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, !self.stopped else { return }
                     self.pendingDecodeCount = max(0, self.pendingDecodeCount - 1)
-                    for pcm in decoded {
+                    for pcm in decodedBuffers {
                         if self.engineStarted {
                             self.schedule(pcm)
                         } else {

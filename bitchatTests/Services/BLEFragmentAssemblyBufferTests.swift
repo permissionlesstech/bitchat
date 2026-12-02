@@ -81,6 +81,49 @@ struct BLEFragmentAssemblyBufferTests {
     }
 
     @Test
+    func oversizedFirstFragmentDoesNotEvictAnotherAssembly() throws {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let kept = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: Data(repeating: 0x21, count: 8),
+            index: 0,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x01])
+        )))
+        let limit = PacketPayloadLimits.maxFrameBytes(forType: MessageType.message.rawValue)
+        let oversized = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: Data(repeating: 0x22, count: 8),
+            index: 0,
+            total: 1,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data(repeating: 0x02, count: limit + 1)
+        )))
+
+        _ = buffer.append(kept, maxInFlightAssemblies: 1)
+        if case let .oversized(_, projectedSize, reportedLimit, started) = buffer.append(oversized, maxInFlightAssemblies: 1) {
+            #expect(projectedSize == limit + 1)
+            #expect(reportedLimit == limit)
+            #expect(!started)
+        } else {
+            Issue.record("Expected the oversized first fragment to be rejected")
+        }
+
+        let rest = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: Data(repeating: 0x21, count: 8),
+            index: 1,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x03])
+        )))
+        if case let .complete(_, data, started) = buffer.append(rest, maxInFlightAssemblies: 1) {
+            #expect(data == Data([0x01, 0x03]))
+            #expect(!started)
+        } else {
+            Issue.record("Expected the earlier assembly to still complete")
+        }
+    }
+
+    @Test
     func appendOversizedAssemblyDropsPartialState() throws {
         var buffer = BLEFragmentAssemblyBuffer()
         let fragmentID = Data(repeating: 0x05, count: 8)

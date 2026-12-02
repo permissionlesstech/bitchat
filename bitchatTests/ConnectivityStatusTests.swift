@@ -28,4 +28,13 @@ struct ConnectivityIssueTests {
         // A tor stall still surfaces once known, even while the radio starts.
         #expect(ConnectivityIssue.resolve(bluetoothState: .unknown, torBlocked: true) == .torBlocked)
     }
+
+    @Test("Banner actions route Bluetooth issues to Settings and Tor stalls to retry")
+    func resolveBannerActions() {
+        #expect(ConnectivityBannerAction.resolve(for: .bluetoothOff) == .openSettings(.bluetoothPower))
+        #expect(ConnectivityBannerAction.resolve(for: .bluetoothDenied) == .openSettings(.bluetooth))
+        #expect(ConnectivityBannerAction.resolve(for: .torBlocked) == .retryTor)
+        #expect(ConnectivityBannerAction.resolve(for: .bluetoothUnsupported) == .none)
+        #expect(ConnectivityBannerAction.resolve(for: .panicWipeBlocked) == .none)
+    }
 }

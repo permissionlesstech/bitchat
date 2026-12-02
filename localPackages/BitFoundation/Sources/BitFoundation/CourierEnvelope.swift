@@ -17,7 +17,7 @@ private import CryptoKit
 /// from the recipient's Noise static public key and the UTC day, so envelopes
 /// addressed to the same peer on different days do not correlate for
 /// observers who don't already know that peer's public key.
-public struct CourierEnvelope: Equatable {
+public struct CourierEnvelope: Equatable, Sendable {
     /// Rotating recipient hint: HMAC-SHA256(recipient static key, context || epoch day), truncated.
     public let recipientTag: Data
     /// Milliseconds since epoch after which the envelope must be discarded.

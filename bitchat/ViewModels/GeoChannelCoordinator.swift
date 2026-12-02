@@ -65,7 +65,7 @@ final class GeoChannelCoordinator {
         self.permissionState = resolvedLocationManager.permissionState
         self.locationNotesEnabled = locationNotesEnabled ?? LocationNotesSettings.enabled
         self.notesRevealedPublisher = notesRevealed
-            ?? NearbyNotesCounter.shared.$revealed.eraseToAnyPublisher()
+            ?? NearbyNotesCounter.shared.revealedPublisher
         self.locationNotesSettingsPublisher = locationNotesSettings
             ?? NotificationCenter.default
                 .publisher(for: LocationNotesSettings.didChangeNotification)

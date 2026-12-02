@@ -229,13 +229,20 @@ extension ChatViewModel {
     #endif
 
     @MainActor
-    func sendImage(from sourceURL: URL, cleanup: (() -> Void)? = nil) {
+    func sendImage(from sourceURL: URL, cleanup: (@Sendable () -> Void)? = nil) {
         mediaTransferCoordinator.sendImage(from: sourceURL, cleanup: cleanup)
     }
 
     @MainActor
     func enqueueMediaMessage(content: String, targetPeer: PeerID?) -> BitchatMessage {
-        mediaTransferCoordinator.enqueueMediaMessage(content: content, targetPeer: targetPeer)
+        let message = mediaTransferCoordinator.enqueueMediaMessage(content: content, targetPeer: targetPeer)
+        if let targetPeer,
+           !targetPeer.isGroup,
+           !targetPeer.isGeoDM,
+           meshService.isPeerConnected(targetPeer) || meshService.isPeerReachable(targetPeer) {
+            privateConversationCoordinator.exchangeNostrRouteIfEligible(with: targetPeer)
+        }
+        return message
     }
 
     @MainActor
