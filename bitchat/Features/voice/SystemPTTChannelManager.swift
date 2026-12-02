@@ -94,6 +94,7 @@ final class SystemPTTChannelManager: ObservableObject {
     private let isRuntimeAvailable: () -> Bool
     private nonisolated let isStealthModeProvider: @Sendable () -> Bool
     private let leaveSystemChannelHandler: ((UUID) -> Void)?
+    private let redactSystemChannelHandler: ((UUID) -> Void)?
     private var joinedChannelUUID: UUID?
     private var pendingLeaveUUIDs: Set<UUID> = []
     private var joinGeneration: UInt64 = 0
@@ -167,11 +168,13 @@ final class SystemPTTChannelManager: ObservableObject {
     init(
         isRuntimeAvailable: @escaping () -> Bool = SystemPTTChannelManager.defaultRuntimeAvailability,
         isStealthModeProvider: @escaping @Sendable () -> Bool = { PrivacyModeSettings.currentMode() == .stealth },
-        leaveSystemChannelHandler: ((UUID) -> Void)? = nil
+        leaveSystemChannelHandler: ((UUID) -> Void)? = nil,
+        redactSystemChannelHandler: ((UUID) -> Void)? = nil
     ) {
         self.isRuntimeAvailable = isRuntimeAvailable
         self.isStealthModeProvider = isStealthModeProvider
         self.leaveSystemChannelHandler = leaveSystemChannelHandler
+        self.redactSystemChannelHandler = redactSystemChannelHandler
     }
     #else
     private init() {}
@@ -417,15 +420,25 @@ final class SystemPTTChannelManager: ObservableObject {
     internal func handleFailedToLeave(channelUUID: UUID, error: Error) {
         SecureLogger.warning("PTT: system PushToTalk failedToLeaveChannel (uuid=\(channelUUID)): \(error.localizedDescription)", category: .voice)
         pendingLeaveUUIDs.insert(channelUUID)
-        if isStealthModeProvider(), let manager = channelManager {
-            let redacted = PTChannelDescriptor(
-                name: Self.redactedChannelName,
-                image: Self.channelAvatarImage()
-            )
-            Task {
-                try? await manager.setChannelDescriptor(redacted, channelUUID: channelUUID)
-                try? await manager.setActiveRemoteParticipant(nil, channelUUID: channelUUID)
-            }
+        // iOS still shows this channel. Redact it in every mode: the user asked
+        // to leave (for example with Panic Wipe), so a peer or group name must
+        // not stay on the Lock Screen until a retried leave succeeds.
+        requestSystemRedaction(for: channelUUID)
+    }
+
+    private func requestSystemRedaction(for uuid: UUID) {
+        if let redactSystemChannelHandler {
+            redactSystemChannelHandler(uuid)
+            return
+        }
+        guard let manager = channelManager else { return }
+        let redacted = PTChannelDescriptor(
+            name: Self.redactedChannelName,
+            image: Self.channelAvatarImage()
+        )
+        Task {
+            try? await manager.setChannelDescriptor(redacted, channelUUID: uuid)
+            try? await manager.setActiveRemoteParticipant(nil, channelUUID: uuid)
         }
     }
 

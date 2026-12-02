@@ -468,6 +468,42 @@ struct WalkieTalkieTests {
         #expect(manager.status == .idle)
     }
 
+    @Test(
+        "A failed leave redacts the Lock-Screen channel in Everyday and Stealth Mode",
+        arguments: [false, true]
+    )
+    func test_systemPTTFailedLeaveRedactsChannel(isStealthMode: Bool) {
+        var leftUUIDs: [UUID] = []
+        var redactedUUIDs: [UUID] = []
+        let manager = SystemPTTChannelManager(
+            isRuntimeAvailable: { true },
+            isStealthModeProvider: { isStealthMode },
+            leaveSystemChannelHandler: { leftUUIDs.append($0) },
+            redactSystemChannelHandler: { redactedUUIDs.append($0) }
+        )
+        let dm = SystemPTTChannelInfo(
+            channelKey: "fp-carol-failed-leave",
+            displayName: "@carol",
+            target: .privateChat(PeerID(str: "aaaabbbbcccc0007"))
+        )
+        manager.joinChannel(dm)
+
+        // Panic Wipe or Stealth entry asks iOS to leave. Nothing is redacted yet.
+        manager.leaveCurrentChannel()
+        #expect(leftUUIDs == [dm.channelUUID])
+        #expect(redactedUUIDs.isEmpty)
+
+        // iOS rejects the leave and keeps "@carol · PTT" on the Lock Screen,
+        // so the channel must be redacted in both modes.
+        struct FakeLeaveError: Error {}
+        manager.handleFailedToLeave(channelUUID: dm.channelUUID, error: FakeLeaveError())
+        #expect(redactedUUIDs == [dm.channelUUID])
+
+        // The UUID stays queued, so the next leave retries it.
+        manager.leaveCurrentChannel()
+        #expect(leftUUIDs == [dm.channelUUID, dm.channelUUID])
+    }
+
     @Test("Late callbacks from a superseded channel do not clear the active channel")
     func test_systemPTTIgnoresSupersededChannelCallbacks() {
         var leftUUIDs: [UUID] = []
