@@ -141,8 +141,10 @@ final class ChatGroupCoordinator {
 
     // MARK: - Sending
 
-    /// Fire-and-flood send: local echo goes straight to `.sent` because group
-    /// messages have no per-member acknowledgments in v1.
+    /// Floods the mesh and queues a Nostr copy for every other member. The
+    /// local echo is `.sent` when a member is on mesh (or nobody else is in
+    /// the group), else `.sending` until the first relay `OK`. Group messages
+    /// have no per-member acknowledgments in v1.
     func sendGroupMessage(_ content: String, to groupPeerID: PeerID) {
         guard !content.isEmpty, content.count <= TransportConfig.maxMessageLength else { return }
         guard let group = context.groupStore.group(for: groupPeerID),
@@ -184,12 +186,14 @@ final class ChatGroupCoordinator {
         let myFingerprint = context.myNoiseFingerprint()
         let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
         let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
-        let anyNostrRoute = otherMembers.contains { resolvedNostrPubkeyHex(for: $0) != nil }
         let hasDurableOutbox = context.groupOutboxStore != nil
-        // When nobody is on BLE mesh right now and we have a Nostr route, start
-        // in `.sending` so the user sees queued progress until a DM relay
-        // confirms NIP-01 `OK` (either immediately or on reconnect).
-        let initialStatus: DeliveryStatus = (hasDurableOutbox && !anyMeshConnected && anyNostrRoute) ? .sending : .sent
+        // When nobody is on BLE mesh right now, start in `.sending`: the
+        // message waits in the outbox until a DM relay confirms NIP-01 `OK`,
+        // which may first need a member's Nostr pubkey to be learned. An
+        // unconfirmed entry is marked `.failed` when it expires, so it must
+        // not start as `.sent`, which group chats hide. Same rule as
+        // `sendCrewCheckIn`.
+        let initialStatus: DeliveryStatus = (hasDurableOutbox && !anyMeshConnected && !otherMembers.isEmpty) ? .sending : .sent
 
         let message = BitchatMessage(
             id: messageID,
