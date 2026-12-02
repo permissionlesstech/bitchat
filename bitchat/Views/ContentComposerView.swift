@@ -34,11 +34,7 @@ struct ContentComposerView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(autocompleteModel.autocompleteSuggestions.prefix(4).enumerated()), id: \.element) { index, suggestion in
                         Button(action: {
-                            _ = autocompleteModel.completeNickname(
-                                suggestion,
-                                in: &draftModel.messageText,
-                                ownerID: draftModel.id
-                            )
+                            autocompleteModel.completeNickname(suggestion, in: draftModel)
                         }) {
                             HStack {
                                 Text(suggestion)
@@ -64,7 +60,10 @@ struct ContentComposerView: View {
             }
 
             if draftModel.messageText.hasPrefix("/") {
-                CommandSuggestionsView(messageText: $draftModel.messageText)
+                CommandSuggestionsView(messageText: Binding(
+                    get: { draftModel.messageText },
+                    set: { draftModel.replaceText($0) }
+                ))
             }
 
             if let talker = activeTalkerInCurrentContext {
@@ -96,10 +95,7 @@ struct ContentComposerView: View {
                         autocompleteModel.moveAutocompleteSelection(by: delta, ownerID: draftModel.id)
                     },
                     onAccept: {
-                        autocompleteModel.completeSelectedSuggestion(
-                            in: &draftModel.messageText,
-                            ownerID: draftModel.id
-                        )
+                        autocompleteModel.completeSelectedSuggestion(in: draftModel)
                     },
                     onDismiss: {
                         autocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
@@ -109,10 +105,7 @@ struct ContentComposerView: View {
                 // highlight instead of sending — matches command suggestions
                 // (#1504) and keeps Tab/Return/Escape on one convention.
                 .onSubmit {
-                    if autocompleteModel.completeSelectedSuggestion(
-                        in: &draftModel.messageText,
-                        ownerID: draftModel.id
-                    ) {
+                    if autocompleteModel.completeSelectedSuggestion(in: draftModel) {
                         return
                     }
                     onSendMessage()
@@ -183,19 +176,19 @@ extension ContentComposerView {
 
 @available(iOS 18.0, macOS 15.0, *)
 private struct ComposerTextField: View {
-    @Binding var text: String
+    @Bindable var draftModel: ComposerDraftModel
     let prompt: Text
     var focus: FocusState<Bool>.Binding
-    @State private var selection: TextSelection?
 
     var body: some View {
-        TextField("", text: $text, selection: $selection, prompt: prompt)
+        let text = draftModel.messageText
+        TextField("", text: $draftModel.messageText, selection: $draftModel.textSelection, prompt: prompt)
             .focused(focus)
-            .autocorrectionDisabled(ContentComposerView.shouldDisableAutocorrection(for: text, at: insertionPoint))
+            .autocorrectionDisabled(ContentComposerView.shouldDisableAutocorrection(for: text, at: insertionPoint(in: text)))
     }
 
-    private var insertionPoint: String.Index? {
-        guard let selection, case let .selection(range) = selection.indices else { return nil }
+    private func insertionPoint(in text: String) -> String.Index? {
+        guard let selection = draftModel.textSelection, case let .selection(range) = selection.indices else { return nil }
         let index = range.lowerBound
         guard index >= text.startIndex, index <= text.endIndex else { return nil }
         return index.samePosition(in: text)
@@ -207,7 +200,7 @@ private extension ContentComposerView {
     var messageTextField: some View {
         let prompt = Text(placeholderText).foregroundColor(palette.secondary.opacity(0.6))
         if #available(iOS 18.0, macOS 15.0, *) {
-            ComposerTextField(text: $draftModel.messageText, prompt: prompt, focus: isTextFieldFocused)
+            ComposerTextField(draftModel: draftModel, prompt: prompt, focus: isTextFieldFocused)
         } else {
             // Older SwiftUI text fields expose the draft text without the selection.
             TextField("", text: $draftModel.messageText, prompt: prompt)

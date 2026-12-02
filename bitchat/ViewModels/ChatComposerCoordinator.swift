@@ -121,6 +121,7 @@ final class ChatComposerCoordinator {
     func completeNickname(_ nickname: String, in text: inout String) -> Int {
         guard let range = context.autocompleteRange else { return text.count }
 
+        let replacementStart = Range(range, in: text).map { text.distance(from: text.startIndex, to: $0.lowerBound) }
         text = context.applyAutocompleteSuggestion(nickname, to: text, range: range)
 
         context.showAutocomplete = false
@@ -128,7 +129,7 @@ final class ChatComposerCoordinator {
         context.autocompleteRange = nil
         context.selectedAutocompleteIndex = 0
 
-        return range.location + nickname.count + (nickname.hasPrefix("@") ? 1 : 2)
+        return replacementStart.map { $0 + nickname.count } ?? text.count
     }
 
     func parseMentions(from content: String) -> [String] {

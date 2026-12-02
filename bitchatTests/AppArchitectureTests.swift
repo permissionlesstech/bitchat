@@ -1050,10 +1050,10 @@ struct AppArchitectureTests {
         let draftA = ComposerDraftModel()
         let draftB = ComposerDraftModel()
 
-        draftA.replaceText("hi @a")
+        draftA.replaceText("👋 hi @a and bob")
         draftB.replaceText("unrelated message")
 
-        autocompleteModel.updateAutocomplete(for: draftA.messageText, cursorPosition: draftA.messageText.count, ownerID: draftA.id)
+        autocompleteModel.updateAutocomplete(for: draftA.messageText, cursorPosition: "👋 hi @a".count, ownerID: draftA.id)
         await waitUntil { autocompleteModel.isShowingAutocomplete(for: draftA.id) }
 
         #expect(autocompleteModel.isShowingAutocomplete(for: draftA.id))
@@ -1065,14 +1065,18 @@ struct AppArchitectureTests {
         #expect(autocompleteModel.isShowingAutocomplete(for: draftA.id))
 
         // Return in window B must not complete window A's range into window B's draft.
-        let completedInB = autocompleteModel.completeSelectedSuggestion(in: &draftB.messageText, ownerID: draftB.id)
+        let completedInB = autocompleteModel.completeSelectedSuggestion(in: draftB)
         #expect(!completedInB)
         #expect(draftB.messageText == "unrelated message")
 
         // Accepting in the owning window completes into A and clears ownership.
-        let completedInA = autocompleteModel.completeSelectedSuggestion(in: &draftA.messageText, ownerID: draftA.id)
+        let completedInA = autocompleteModel.completeSelectedSuggestion(in: draftA)
         #expect(completedInA)
-        #expect(draftA.messageText == "hi @alice")
+        #expect(draftA.messageText == "👋 hi @alice and bob")
+        if #available(iOS 18.0, macOS 15.0, *) {
+            let insertionPoint = draftA.messageText.index(draftA.messageText.startIndex, offsetBy: "👋 hi @alice".count)
+            #expect(draftA.textSelection == .init(insertionPoint: insertionPoint))
+        }
         #expect(autocompleteModel.activeOwnerID == nil)
     }
 

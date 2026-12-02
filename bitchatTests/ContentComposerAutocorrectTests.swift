@@ -29,4 +29,17 @@ struct ContentComposerAutocorrectTests {
         #expect(ContentComposerView.shouldDisableAutocorrection(for: draft, at: insideToken))
         #expect(!ContentComposerView.shouldDisableAutocorrection(for: draft))
     }
+
+    @Test @MainActor
+    func commandReplacementMovesCaretAndSendingClearsIt() {
+        guard #available(iOS 18.0, macOS 15.0, *) else { return }
+        let draft = ComposerDraftModel()
+        draft.replaceText("/ni")
+
+        draft.replaceText("/nick ")
+        #expect(draft.textSelection == .init(insertionPoint: draft.messageText.endIndex))
+
+        #expect(draft.takeMessageToSend() == "/nick")
+        #expect(draft.textSelection == nil)
+    }
 }
