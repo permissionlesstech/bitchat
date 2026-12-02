@@ -2670,6 +2670,46 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts, 1)
     }
 
+    @MainActor
+    func test_connectToRelay_blackholedInitialPingTimesOutCancelsSocketAndSchedulesReconnect() async {
+        let relayURL = "wss://connect-ping-timeout.example"
+        let context = makeContext(permission: .denied)
+        context.sessionFactory.deferPingCompletionsByURL.insert(relayURL)
+        context.manager.connectPingTimeoutSeconds = 0.05
+
+        context.manager.ensureConnections(to: [relayURL])
+        let initialCreated = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.pendingPingHandlers.count == 1
+        }
+        XCTAssertTrue(initialCreated)
+        guard let wedgedConnection = context.sessionFactory.latestConnection(for: relayURL) else {
+            return XCTFail("Expected wedged initial connection")
+        }
+
+        // Simulate a wedged SOCKS5 / TLS / WebSocket connect where `sendPing` never calls back.
+        let timedOut = await waitUntil {
+            wedgedConnection.cancelCallCount == 1 &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == false &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts == 1 &&
+            context.scheduler.scheduled.count == 1
+        }
+        XCTAssertTrue(timedOut)
+
+        // A late pong callback for the timed-out socket must be ignored.
+        wedgedConnection.popPendingPingHandler()?(nil)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, false)
+
+        // Running the backoff timer opens a fresh connection that succeeds cleanly.
+        context.sessionFactory.deferPingCompletionsByURL.remove(relayURL)
+        context.scheduler.runNext()
+        let reconnected = await waitUntil {
+            context.sessionFactory.connectionsByURL[relayURL]?.count == 2 &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(reconnected)
+    }
+
     private func makeContext(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data> = [],

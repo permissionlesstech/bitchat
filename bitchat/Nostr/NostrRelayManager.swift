@@ -197,6 +197,13 @@ final class NostrRelayManager: ObservableObject {
     var keepaliveTasks: [String: Task<Void, Never>] = [:]
     /// Per-relay tokens invalidating in-flight keepalive ping callbacks when cancelled.
     var keepaliveTokens: [String: UUID] = [:]
+    /// Per-relay initial connect timeout tasks so wedged SOCKS5/WebSocket
+    /// handshakes cannot leave `connections[url]` occupied forever.
+    var connectTimeoutTasks: [String: Task<Void, Never>] = [:]
+    /// Initial handshake + ping deadline before treating a connect attempt as
+    /// timed out. Mutable internally so unit tests can exercise timeout paths
+    /// without real 20s waits.
+    var connectPingTimeoutSeconds: TimeInterval = NostrRelayManager.defaultConnectPingTimeoutSeconds
 
     // Per-relay off-main inbound pipeline: raw socket frames are parsed and
     // Schnorr-verified in arrival order OFF the main actor (this is the single
@@ -491,6 +498,7 @@ final class NostrRelayManager: ObservableObject {
     func disconnect() {
         connectionGeneration &+= 1
         idleTeardownTokens.removeAll()
+        cancelAllConnectTimeoutTasks()
         cancelAllKeepaliveTasks()
         for (_, task) in connections {
             task.cancel(with: .goingAway, reason: nil)
@@ -527,6 +535,7 @@ final class NostrRelayManager: ObservableObject {
     func resetForPanicWipe() {
         connectionGeneration &+= 1
         idleTeardownTokens.removeAll()
+        cancelAllConnectTimeoutTasks()
         cancelAllKeepaliveTasks()
         for (_, task) in connections {
             task.cancel(with: .goingAway, reason: nil)
@@ -1051,6 +1060,7 @@ final class NostrRelayManager: ObservableObject {
         guard !urls.isEmpty else { return }
         for url in urls {
             idleTeardownTokens.removeValue(forKey: url)
+            cancelConnectTimeoutTask(for: url)
             cancelKeepaliveTask(for: url)
             if let connection = connections[url] {
                 connection.cancel(with: .goingAway, reason: nil)

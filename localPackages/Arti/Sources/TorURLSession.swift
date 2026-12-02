@@ -107,7 +107,11 @@ public final class TorURLSession: @unchecked Sendable {
         epochNonce: String
     ) -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.waitsForConnectivity = true
+        // Tor sessions talk exclusively to the local loopback Arti SOCKS5 proxy;
+        // `waitsForConnectivity = true` can park WebSocket tasks silently after a
+        // SOCKS5 refusal (status 5) instead of failing fast so callers can rotate
+        // circuits and retry with backoff.
+        cfg.waitsForConnectivity = false
         cfg.urlCache = nil
         cfg.httpCookieAcceptPolicy = .never
         cfg.httpShouldSetCookies = false

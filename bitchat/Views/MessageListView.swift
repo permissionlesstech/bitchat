@@ -65,6 +65,7 @@ struct PublicMessageListView: View {
         MessageListContentView(
             privatePeer: nil,
             messages: publicChatModel.messages,
+            timelineRevision: publicChatModel.timelineRevision,
             contextKey: publicChatModel.activeChannel.contextKey,
             selectedPublicChannel: locationChannelsModel.selectedChannel,
             topContentInset: topContentInset,
@@ -124,6 +125,7 @@ struct PrivateMessageListView: View {
         MessageListContentView(
             privatePeer: privatePeer,
             messages: privateInboxModel.messages(for: privatePeer),
+            timelineRevision: privateInboxModel.selectedTimelineRevision,
             contextKey: Self.contextKey(for: privatePeer),
             selectedPublicChannel: nil,
             topContentInset: 0,
@@ -167,6 +169,12 @@ private struct MessageListContentView: View {
 
     let privatePeer: PeerID?
     let messages: [BitchatMessage]
+    /// Monotonic revision token from the owning timeline model. `BitchatMessage`
+    /// is a reference type whose `deliveryStatus` is mutated in place by
+    /// `ConversationStore`, so status-only changes (sending → sent → delivered
+    /// → read) leave `messages` element-by-element pointer-equal; carrying the
+    /// revision here prevents SwiftUI from skipping `body` until the next append.
+    let timelineRevision: UInt64
     let contextKey: String
     let selectedPublicChannel: ChannelID?
     let topContentInset: CGFloat
@@ -222,6 +230,7 @@ private struct MessageListContentView: View {
     @ThemedPalette private var palette
 
     var body: some View {
+        let _ = timelineRevision
         let currentWindowCount = liveWindowCount(privatePeer)
         let reactionSummary = reactionCache.summary(
             contextKey: contextKey,
