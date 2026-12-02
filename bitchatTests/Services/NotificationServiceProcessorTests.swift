@@ -156,7 +156,7 @@ struct NotificationServiceProcessorTests {
         )
         #expect(visibleContent.title == "Alice")
         #expect(visibleContent.body == "Cashu ecash")
-        #expect(visibleContent.threadIdentifier.hasPrefix("private-"))
+        #expect(visibleContent.threadIdentifier == "dm-nostr_\(sender.publicKeyHex.lowercased().prefix(16))")
 
         // 3. Blocked sender is silenced
         let giftWrap3 = try NostrProtocol.createNIP17PrivateMessage(
@@ -860,7 +860,7 @@ struct NotificationServiceProcessorTests {
         )
         #expect(aliceContent.title == "Alice")
         #expect(aliceContent.body == "Secret ping")
-        #expect(aliceContent.threadIdentifier == "private-deadbeef01234567")
+        #expect(aliceContent.threadIdentifier == "dm-deadbeef01234567")
 
         // 2. Blocked & muted senders are silenced using sealed metadata.
         for silencedSender in [blocked, muted] {

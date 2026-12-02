@@ -411,7 +411,11 @@ public final class RelayWatcher: @unchecked Sendable {
         guard lock.withLock({ isRunning }) else { return }
         let relayKey = url.absoluteString
         #if os(Linux)
-        WebSocket.connect(to: url.absoluteString, on: eventLoopGroup) { [weak self] ws in
+        WebSocket.connect(
+            to: url.absoluteString,
+            configuration: WebSocketClient.Configuration(maxFrameSize: maxInboundFrameBytes),
+            on: eventLoopGroup
+        ) { [weak self] ws in
             guard let self else {
                 _ = ws.close()
                 return

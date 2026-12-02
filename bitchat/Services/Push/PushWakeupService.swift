@@ -149,26 +149,12 @@ final class PushWakeupService: ObservableObject {
                 )
             },
             performPanicRevocationRequest: { request, torEnabled in
-                let session: URLSession
-                let shouldInvalidate: Bool
-                if torEnabled {
-                    // Strictly fail-closed over Tor; never fall back to clearnet.
-                    session = TorURLSession.shared.session(for: .push)
-                    shouldInvalidate = false
-                } else {
-                    // `NetworkActivationService.stopForPanic()` synchronously switches
-                    // `TorURLSession.shared` back to Tor-only mode before `resetForPanic`
-                    // runs, so use an ephemeral direct session when Tor was explicitly off.
-                    let cfg = URLSessionConfiguration.ephemeral
-                    cfg.timeoutIntervalForRequest = 15
-                    session = URLSession(configuration: cfg)
-                    shouldInvalidate = true
+                // Strictly fail-closed over Tor; never spawn a clearnet URLSession
+                // after panic wipe to transmit the wiped pubkey or APNs device token.
+                guard torEnabled else {
+                    throw URLError(.networkConnectionLost)
                 }
-                defer {
-                    if shouldInvalidate {
-                        session.finishTasksAndInvalidate()
-                    }
-                }
+                let session = TorURLSession.shared.session(for: .push)
                 return try await BoundedHTTPDataReader.fetchResponse(
                     request: request,
                     using: session,
@@ -375,6 +361,9 @@ final class PushWakeupService: ObservableObject {
         PushWakeupSettings.setEnabled(false, in: defaults)
         PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
         PushNotificationExtensionBridge.clearAll()
+        if !TestEnvironment.isRunningTests, let sharedDefaults = BitchatApp.sharedUserDefaults() {
+            SharedContentStore(defaults: sharedDefaults).setEphemeralPrivacyMode(true)
+        }
         dependencies.unregisterSystemPushRegistration()
         let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
         let configured = PushWakeupSettings.gatewayURL(in: defaults)
@@ -433,7 +422,11 @@ final class PushWakeupService: ObservableObject {
         let candidate = !registered.isEmpty ? registered : PushWakeupSettings.effectiveGatewayURL(in: defaults)
         let rawGateway = Self.normalizedGatewayURL(candidate)
         let torEnabled = dependencies.isTorEnabled()
-        guard let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: torEnabled) else {
+        // Never prepare or transmit a post-panic revocation over clearnet: if Tor
+        // was disabled, wipe local state immediately without revealing the wiped
+        // pubkey + APNs device token over a direct clearnet socket.
+        guard torEnabled,
+              let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: true) else {
             return nil
         }
         struct UnregisterBody: Encodable {
@@ -481,14 +474,12 @@ final class PushWakeupService: ObservableObject {
     /// `panicNetworkLifecycle.restart()` when Tor is enabled so a freshly-restarted
     /// Tor instance can deliver the revocation over a clean circuit.
     func dispatchPanicRevocation(_ plan: PanicRevocationPlan?) {
-        guard let plan else { return }
+        guard let plan, plan.torEnabled else { return }
         let deps = dependencies
         Task.detached(priority: .utility) {
-            if plan.torEnabled {
-                guard await deps.awaitTorReadyForPanic() else { return }
-            }
+            guard await deps.awaitTorReadyForPanic() else { return }
             if let performPanic = deps.performPanicRevocationRequest {
-                _ = try? await performPanic(plan.request, plan.torEnabled)
+                _ = try? await performPanic(plan.request, true)
             } else {
                 _ = try? await deps.performRequest(plan.request)
             }

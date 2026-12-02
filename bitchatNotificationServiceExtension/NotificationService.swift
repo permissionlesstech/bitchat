@@ -78,7 +78,7 @@ final class NotificationService: UNNotificationServiceExtension {
         _ = decrypted
         #endif
 
-        deliverOnce(mutable)
+        deliverOnce(NotificationServiceProcessor.deliveryContent(for: mutable))
     }
 
     override func serviceExtensionTimeWillExpire() {
