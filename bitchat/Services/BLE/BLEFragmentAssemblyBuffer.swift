@@ -154,7 +154,8 @@ struct BLEFragmentAssemblyBuffer {
     ) -> AppendResult {
         var started = false
         var assembly: Assembly
-        if let existing = assembliesByKey.removeValue(forKey: header.key) {
+        let existingAssembly = assembliesByKey.removeValue(forKey: header.key)
+        if let existing = existingAssembly {
             totalBufferedBytes = max(0, totalBufferedBytes - existing.totalBytes)
             guard header.total == existing.total,
                   header.originalType == existing.originalType,
@@ -203,18 +204,40 @@ struct BLEFragmentAssemblyBuffer {
         }
 
         let limit = min(Self.assemblyLimit(for: assembly.originalType), maxTotalBufferedBytes)
-        let existingChunk = assembly.chunks[header.index]
-        let replacedSize = existingChunk?.count ?? 0
-        let projectedSize = assembly.totalBytes - replacedSize + header.fragmentData.count
+
+        // True first-wins chunk storage: never overwrite an already-received
+        // chunk index, and preserve `existingAssembly` if a duplicate frame
+        // exceeds the type's frame limit.
+        if assembly.chunks[header.index] != nil {
+            if header.fragmentData.count > limit {
+                if let existing = existingAssembly {
+                    assembliesByKey[header.key] = existing
+                    totalBufferedBytes += existing.totalBytes
+                }
+                return .oversized(
+                    header: header,
+                    projectedSize: header.fragmentData.count,
+                    limit: limit,
+                    started: false
+                )
+            }
+            assembliesByKey[header.key] = assembly
+            totalBufferedBytes += assembly.totalBytes
+            return .stored(header: header, started: false)
+        }
+
+        let projectedSize = assembly.totalBytes + header.fragmentData.count
 
         guard projectedSize <= limit else {
+            if let existing = existingAssembly {
+                assembliesByKey[header.key] = existing
+                totalBufferedBytes += existing.totalBytes
+            }
             return .oversized(header: header, projectedSize: projectedSize, limit: limit, started: started)
         }
 
-        if existingChunk == nil {
-            assembly.receivedCount &+= 1
-            assembly.lastFragmentAt = now
-        }
+        assembly.receivedCount &+= 1
+        assembly.lastFragmentAt = now
         assembly.chunks[header.index] = header.fragmentData
         assembly.totalBytes = projectedSize
         if header.isRSR {

@@ -174,7 +174,12 @@ extension BLEService {
 
         let myKey = noiseService.getStaticPublicKeyData()
         if CourierEnvelope.candidateTags(noiseStaticKey: myKey, around: Date()).contains(envelope.recipientTag) {
-            openCourierEnvelope(envelope)
+            if !openCourierEnvelope(envelope) {
+                // Tag collision or prekey rotation on a sibling linked device:
+                // we could not open the envelope locally, so offer it to our
+                // carry/bridge store rather than dropping it on the floor.
+                acceptCourierDeposit(envelope.withCopies(1), from: peerID, packet: packet)
+            }
         } else {
             acceptCourierDeposit(envelope, from: peerID, packet: packet)
         }
@@ -299,7 +304,20 @@ extension BLEService {
 
     /// Hand over any carried envelopes addressed to a peer we just heard from.
     func deliverCourierMail(to peerID: PeerID, noiseKey: Data) {
-        let accepted = courierStore.handoverEnvelopes(for: noiseKey) { [weak self] envelope in
+        let authenticatedLinkKey: String? = onEngine {
+            let keys = linkAuth.links(ownedBy: peerID).map { link -> String in
+                switch link {
+                case .peripheral(let uuid): return "p:\(uuid)"
+                case .central(let uuid): return "c:\(uuid)"
+                }
+            }.sorted()
+            return keys.first
+        }
+        let accepted = courierStore.handoverEnvelopes(
+            for: noiseKey,
+            linkKey: authenticatedLinkKey,
+            prekeyRetentionCooldown: TransportConfig.courierRemoteHandoverCooldownSeconds
+        ) { [weak self] envelope in
             guard let self,
                   let payload = envelope.encode(),
                   self.sendPacketDirected(

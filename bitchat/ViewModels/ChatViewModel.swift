@@ -379,6 +379,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         set { locationPresenceStore.setCurrentGeohash(newValue) }
     }
     var cachedGeohashIdentity: (geohash: String, identity: NostrIdentity)? = nil // Cache current geohash identity
+
+    func invalidateCachedGeohashIdentity() {
+        cachedGeohashIdentity = nil
+    }
     var geoNicknames: [String: String] {
         get { locationPresenceStore.geoNicknames }
         set { locationPresenceStore.replaceGeoNicknames(newValue) }

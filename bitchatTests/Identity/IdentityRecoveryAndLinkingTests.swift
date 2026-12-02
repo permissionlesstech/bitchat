@@ -117,7 +117,8 @@ struct IdentityRecoveryAndLinkingTests {
             sourcePlatform: "iOS"
         )
         #expect(DeviceLinkingService.normalizePairingSecret(offer.pin).count == DeviceLinkingService.pairingSecretCharacterCount)
-        #expect(primaryService.hasLinkedDevices)
+        #expect(!primaryService.hasLinkedDevices)
+        #expect(primaryService.hasPendingLinkOffer)
 
         // Wrong pairing code fails
         #expect(throws: DeviceLinkError.wrongPin) {
@@ -138,6 +139,8 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(source.name == "Jack's iPhone")
         secondaryService.addLinkedDevice(source)
         #expect(secondaryService.hasLinkedDevices)
+        #expect(primaryService.confirmLinkOffer(id: source.id))
+        #expect(primaryService.hasLinkedDevices)
 
         // Expired offer fails after 5 minutes
         clock = clock.addingTimeInterval(DeviceLinkingService.offerLifetimeSeconds + 1)

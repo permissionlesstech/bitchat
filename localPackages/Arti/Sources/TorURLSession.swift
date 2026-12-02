@@ -83,9 +83,9 @@ public final class TorURLSession: @unchecked Sendable {
         isolationEpochNonce = UUID().uuidString
         lock.unlock()
 
-        oldDefault?.finishTasksAndInvalidate()
+        oldDefault?.invalidateAndCancel()
         for oldTor in oldTorSessions {
-            oldTor.finishTasksAndInvalidate()
+            oldTor.invalidateAndCancel()
         }
     }
 

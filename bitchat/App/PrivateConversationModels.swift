@@ -322,9 +322,19 @@ final class PrivateConversationModel {
     }
 
     func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
+        let currentNostrPubkey = (try? nostrIdentityBridge.getCurrentNostrIdentity())?.publicKeyHex.lowercased()
+        if let previousPubkey = previousNostrIdentity?.publicKeyHex.lowercased(),
+           previousPubkey != currentNostrPubkey {
+            chatViewModel.nostrPeerRouteStore.wipe()
+            chatViewModel.encryptedHistoryStore.wipe()
+            conversations.clearAll()
+        }
+        chatViewModel.invalidateCachedGeohashIdentity()
         if let ble = chatViewModel.meshService as? BLEService {
             ble.reloadIdentityFromKeychain()
         }
+        BridgeCourierService.shared.refresh()
+        chatViewModel.syncDirectNostrRoutes()
         chatViewModel.nostrCoordinator.subscriptions.replaceNostrMessageHandlingSubscription()
         let linkedDevicesProvider = hasLinkedDevicesProvider
         chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {

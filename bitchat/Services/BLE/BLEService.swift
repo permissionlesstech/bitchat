@@ -620,6 +620,11 @@ final class BLEService: NSObject, @unchecked Sendable {
         onEngine {
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
+            ingressLinks.removeAll()
+            verifiedDirectAnnounceOwners.removeAll()
+            linkAuth.removeAll()
+            privateMediaSessions.panicReset()
+            lastPrekeyBundleSentAt = nil
             noiseService.clearEphemeralStateForPanic()
             let reloaded = NoiseEncryptionService(
                 keychain: keychain,
@@ -631,7 +636,22 @@ final class BLEService: NSObject, @unchecked Sendable {
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
         }
+        if !isPanicSuspended {
+            restartGossipManager()
+        }
         requestPeerDataPublish()
+        if !isPanicSuspended {
+            sendAnnounce(forceSend: true)
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                BridgeCourierService.shared.refresh()
+            }
+        } else {
+            Task { @MainActor in
+                BridgeCourierService.shared.refresh()
+            }
+        }
     }
 
     func resetIdentityForPanic(

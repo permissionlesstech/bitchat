@@ -37,6 +37,7 @@ protocol GeohashSubscriptionContext: AnyObject {
 
     // MARK: Nostr identity & dedup
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
+    func invalidateCachedGeohashIdentity()
     func currentNostrIdentity() -> NostrIdentity?
     func recordProcessedEphemeralNostrEvent(_ eventID: String)
     func clearProcessedNostrEvents()
@@ -65,6 +66,8 @@ extension GeohashSubscriptionContext {
     func addGeohashSystemMessage(_ content: String, geohash: String) {
         addPublicSystemMessage(content)
     }
+
+    func invalidateCachedGeohashIdentity() {}
 }
 
 extension ChatViewModel: GeohashSubscriptionContext {
@@ -571,13 +574,51 @@ final class GeohashSubscriptionManager {
         setupNostrMessageHandling()
     }
 
-    /// Replaces the account DM / group gift-wrap subscription against the current
-    /// Nostr identity (e.g. after restoring a backup or completing device linking).
+    /// Replaces the account DM / group gift-wrap subscription AND any active
+    /// geohash DM subscription against the current Nostr identity & device seed
+    /// (e.g. after restoring a backup or completing device linking).
     @MainActor
     func replaceNostrMessageHandlingSubscription() {
         guard let context else { return }
         let relayManager = relayManager(for: context)
+        context.invalidateCachedGeohashIdentity()
         relayManager.unsubscribe(id: "chat-messages")
         setupNostrMessageHandling()
+
+        if let existingDmSub = context.geoDmSubscriptionID {
+            relayManager.unsubscribe(id: existingDmSub)
+            context.setGeoDmSubscriptionID(nil)
+        }
+        guard case .location(let channel) = context.activeChannel else { return }
+        if let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) {
+            context.recordGeoParticipant(pubkeyHex: identity.publicKeyHex, seenAt: Date())
+            let key = identity.publicKeyHex.lowercased()
+            if context.isTeleported && context.isGeohashOutsideRegionalChannels(channel.geohash) {
+                context.markGeoTeleported(key)
+            } else {
+                context.clearGeoTeleported(key)
+            }
+            guard let chatSub = context.geoSubscriptionID,
+                  relayManager.hasRegisteredSubscription(id: chatSub) else {
+                resubscribeCurrentGeohash()
+                return
+            }
+            let dmSub = Self.makeOpaqueSubscriptionID(prefix: "dm")
+            context.setGeoDmSubscriptionID(dmSub)
+            let dmFilter = NostrFilter.giftWrapsFor(
+                pubkey: identity.publicKeyHex,
+                since: Date().addingTimeInterval(-TransportConfig.nostrDMSubscribeLookbackSeconds)
+            )
+            relayManager.subscribe(filter: dmFilter, id: dmSub) { [weak self] giftWrap in
+                MainActor.assumeIsolated {
+                    self?.inbound.handleGiftWrap(
+                        giftWrap,
+                        id: identity,
+                        geohash: channel.geohash,
+                        outerSignatureAlreadyVerified: true
+                    )
+                }
+            }
+        }
     }
 }

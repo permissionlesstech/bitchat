@@ -28,6 +28,14 @@ struct LinkedDeviceRecord: Codable, Equatable, Identifiable, Sendable {
     let linkedAt: Date
 }
 
+struct PendingLinkOffer: Equatable, Identifiable, Sendable {
+    let id: String
+    let expectedDeviceName: String
+    let expectedPlatform: String
+    let createdAt: Date
+    let expiresAt: Date
+}
+
 struct DeviceLinkOffer: Equatable, Sendable {
     let pin: String
     let codeURL: URL
@@ -67,12 +75,20 @@ final class DeviceLinkingService: ObservableObject {
     /// established identities with many contacts/groups round-trip reliably while
     /// untrusted paste/QR inputs remain bounded before URL/Base64URL decoding.
     static let maxLinkCodeUTF8Bytes = 512 * 1024
-    private static let linkedDevicesKey = "linkedDevicesV1"
+    static let linkedDevicesKey = "linkedDevicesV1"
 
     @Published private(set) var linkedDevices: [LinkedDeviceRecord] = []
+    @Published private(set) var pendingOffers: [PendingLinkOffer] = []
 
+    /// True only when at least one secondary/primary device has completed pairing
+    /// (pending offers never activate permanent NIP-17 self-copy fanout).
     var hasLinkedDevices: Bool {
         !linkedDevices.isEmpty
+    }
+
+    var hasPendingLinkOffer: Bool {
+        let current = now()
+        return pendingOffers.contains { $0.expiresAt >= current }
     }
 
     private let keychain: KeychainManagerProtocol
@@ -97,6 +113,24 @@ final class DeviceLinkingService: ObservableObject {
         let sourcePlatform = providedPlatform ?? Self.currentPlatformName
         try IdentityRecoveryKit.validateKeyMaterial(payload)
 
+        // Ensure one-time prekey state (`prekeysV1`) travels with the pairing
+        // offer so both linked devices hold the exact same prekey privates and
+        // never clobber each other's gossiped PrekeyBundles on peers.
+        let resolvedPrekeys = payload.prekeysV1
+            ?? LocalPrekeyStore(keychain: keychain, now: now).exportSerialized(mintIfNeeded: true)
+        let syncedPayload = IdentityBackupPayload(
+            version: payload.version,
+            createdAt: payload.createdAt,
+            nickname: payload.nickname,
+            noiseStaticPrivateKey: payload.noiseStaticPrivateKey,
+            ed25519SigningPrivateKey: payload.ed25519SigningPrivateKey,
+            nostrPrivateKey: payload.nostrPrivateKey,
+            nostrDeviceSeed: payload.nostrDeviceSeed,
+            favorites: payload.favorites,
+            groups: payload.groups,
+            prekeysV1: resolvedPrekeys
+        )
+
         // Generate a high-entropy (120-bit) pairing secret + 16-byte random salt
         // so captured link URLs cannot be brute-forced offline.
         let pin = try Self.generatePairingSecret()
@@ -106,7 +140,8 @@ final class DeviceLinkingService: ObservableObject {
         }
 
         let sessionID = UUID().uuidString
-        let expiresAt = now().addingTimeInterval(Self.offerLifetimeSeconds)
+        let currentDate = now()
+        let expiresAt = currentDate.addingTimeInterval(Self.offerLifetimeSeconds)
         let expiresEpoch = Int64(expiresAt.timeIntervalSince1970)
 
         struct LinkEnvelope: Codable {
@@ -115,6 +150,7 @@ final class DeviceLinkingService: ObservableObject {
             let sourcePlatform: String
             let expiresAtEpoch: Int64
             let payload: IdentityBackupPayload
+            let prekeysV1: Data?
         }
 
         let envelope = LinkEnvelope(
@@ -122,7 +158,8 @@ final class DeviceLinkingService: ObservableObject {
             sourceDeviceName: sourceDeviceName,
             sourcePlatform: sourcePlatform,
             expiresAtEpoch: expiresEpoch,
-            payload: payload
+            payload: syncedPayload,
+            prekeysV1: resolvedPrekeys
         )
         var plaintext = try JSONEncoder().encode(envelope)
         defer { Self.wipe(&plaintext) }
@@ -147,12 +184,15 @@ final class DeviceLinkingService: ObservableObject {
             throw DeviceLinkError.payloadTooLarge
         }
 
-        // Record that this primary device has linked another device (so NIP-17 self-copies activate).
-        addLinkedDevice(LinkedDeviceRecord(
+        // Track the offer as pending in memory only; never persist a phantom
+        // `LinkedDeviceRecord` to Keychain before a secondary device pairs.
+        pruneExpiredPendingOffers(at: currentDate)
+        pendingOffers.append(PendingLinkOffer(
             id: sessionID,
-            name: sourcePlatform == "iOS" ? "Linked Mac / Device" : "Linked iPhone / Device",
-            platform: sourcePlatform == "iOS" ? "macOS" : "iOS",
-            linkedAt: now()
+            expectedDeviceName: sourcePlatform == "iOS" ? "Linked Mac / Device" : "Linked iPhone / Device",
+            expectedPlatform: sourcePlatform == "iOS" ? "macOS" : "iOS",
+            createdAt: currentDate,
+            expiresAt: expiresAt
         ))
 
         return DeviceLinkOffer(
@@ -210,6 +250,7 @@ final class DeviceLinkingService: ObservableObject {
             let sourcePlatform: String
             let expiresAtEpoch: Int64
             let payload: IdentityBackupPayload
+            let prekeysV1: Data?
         }
 
         var plaintext: Data
@@ -225,7 +266,21 @@ final class DeviceLinkingService: ObservableObject {
               envelope.expiresAtEpoch == expiresEpoch else {
             throw DeviceLinkError.invalidCode
         }
-        try IdentityRecoveryKit.validateKeyMaterial(envelope.payload)
+
+        let resolvedPrekeys = envelope.payload.prekeysV1 ?? envelope.prekeysV1
+        let resolvedPayload = IdentityBackupPayload(
+            version: envelope.payload.version,
+            createdAt: envelope.payload.createdAt,
+            nickname: envelope.payload.nickname,
+            noiseStaticPrivateKey: envelope.payload.noiseStaticPrivateKey,
+            ed25519SigningPrivateKey: envelope.payload.ed25519SigningPrivateKey,
+            nostrPrivateKey: envelope.payload.nostrPrivateKey,
+            nostrDeviceSeed: envelope.payload.nostrDeviceSeed,
+            favorites: envelope.payload.favorites,
+            groups: envelope.payload.groups,
+            prekeysV1: resolvedPrekeys
+        )
+        try IdentityRecoveryKit.validateKeyMaterial(resolvedPayload)
 
         let sourceRecord = LinkedDeviceRecord(
             id: envelope.sourceDeviceID,
@@ -233,24 +288,63 @@ final class DeviceLinkingService: ObservableObject {
             platform: envelope.sourcePlatform,
             linkedAt: now()
         )
-        return (envelope.payload, sourceRecord)
+        return (resolvedPayload, sourceRecord)
     }
 
     func addLinkedDevice(_ record: LinkedDeviceRecord) {
+        pendingOffers.removeAll { $0.id == record.id }
         if !linkedDevices.contains(where: { $0.id == record.id }) {
             linkedDevices.append(record)
             persistLinkedDevices()
         }
     }
 
+    /// Promotes a pending link offer to a confirmed `LinkedDeviceRecord` once
+    /// pairing completes (or records a confirmed linked sibling).
+    @discardableResult
+    func confirmLinkOffer(
+        id: String,
+        deviceName: String? = nil,
+        platform: String? = nil
+    ) -> Bool {
+        let currentDate = now()
+        pruneExpiredPendingOffers(at: currentDate)
+        if let index = pendingOffers.firstIndex(where: { $0.id == id }) {
+            let pending = pendingOffers.remove(at: index)
+            addLinkedDevice(LinkedDeviceRecord(
+                id: pending.id,
+                name: deviceName ?? pending.expectedDeviceName,
+                platform: platform ?? pending.expectedPlatform,
+                linkedAt: currentDate
+            ))
+            return true
+        }
+        guard let deviceName, let platform else {
+            return linkedDevices.contains(where: { $0.id == id })
+        }
+        addLinkedDevice(LinkedDeviceRecord(
+            id: id,
+            name: deviceName,
+            platform: platform,
+            linkedAt: currentDate
+        ))
+        return true
+    }
+
     func removeLinkedDevice(id: String) {
+        pendingOffers.removeAll { $0.id == id }
         linkedDevices.removeAll { $0.id == id }
         persistLinkedDevices()
     }
 
     func resetForPanic() {
+        pendingOffers.removeAll(keepingCapacity: false)
         linkedDevices.removeAll(keepingCapacity: false)
         _ = keychain.deleteIdentityKey(forKey: Self.linkedDevicesKey)
+    }
+
+    private func pruneExpiredPendingOffers(at currentDate: Date) {
+        pendingOffers.removeAll { $0.expiresAt < currentDate }
     }
 
     // MARK: - Helpers
