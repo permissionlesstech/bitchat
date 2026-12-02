@@ -357,14 +357,7 @@ extension CashuWalletStore {
         intent: PendingSwapIntent,
         restoreConfirmedEmpty: Bool
     ) {
-        let states = Dictionary(
-            rawStates.map { ($0.key.lowercased(), $0.value) },
-            uniquingKeysWith: { lhs, rhs in
-                if lhs == .pending || rhs == .pending { return .pending }
-                if lhs == .unspent || rhs == .unspent { return .unspent }
-                return .spent
-            }
-        )
+        let states = CashuMintClient.normalizeCheckStates(rawStates)
 
         var unspentEntries: [(proof: CashuProof, pid: String)] = []
         var spentEntries: [(proof: CashuProof, pid: String)] = []
