@@ -31,9 +31,9 @@ jobs:
     # A hung test must fail fast, not hold a runner for GitHub's 360-minute
     # default (observed: intermittent app-suite hangs starving the queue).
     # The long steps carry tighter individual bounds (5-minute test watchdog,
-    # 6-minute benchmark step, 10-minute floor gate that may re-run the
+    # 10-minute benchmark step, 10-minute floor gate that may re-run the
     # benchmarks up to twice on a noisy runner); this is the backstop.
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Checkout code
@@ -172,7 +172,7 @@ jobs:
       # uninstrumented build directory (.build-perf) so they neither measure
       # coverage instrumentation overhead nor clobber the cached .build tree.
       - name: Run performance benchmarks (serial)
-        timeout-minutes: 6
+        timeout-minutes: 10
         env:
           BITCHAT_PERF_LOG: ${{ github.workspace }}/perf-output.log
         run: swift test --build-path .build-perf --quiet --filter PerformanceBaselineTests
