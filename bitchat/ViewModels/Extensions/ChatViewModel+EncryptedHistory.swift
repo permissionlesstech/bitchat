@@ -28,10 +28,22 @@ extension ChatViewModel {
     }
 
     private func invalidateEncryptedRemoteMedia(in messages: [BitchatMessage]) {
-        for msg in messages {
-            if let descriptor = EncryptedRemoteMedia.parseMarker(from: msg.content) {
-                BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+        let descriptors = messages.compactMap {
+            EncryptedRemoteMedia.parseMarker(from: $0.content)
+        }
+        guard !descriptors.isEmpty else { return }
+
+        var survivingHashes = Set<String>()
+        for conversation in conversations.conversationsByID.values {
+            for existing in conversation.messages {
+                if let surviving = EncryptedRemoteMedia.parseMarker(from: existing.content) {
+                    survivingHashes.insert(surviving.p.lowercased())
+                }
             }
+        }
+
+        for descriptor in descriptors where !survivingHashes.contains(descriptor.p.lowercased()) {
+            BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
         }
     }
 
@@ -46,8 +58,8 @@ extension ChatViewModel {
             let existing = conversations.conversationsByID[id]?.messages ?? []
             let expired = existing.filter { $0.timestamp < cutoff }
             if !expired.isEmpty {
-                invalidateEncryptedRemoteMedia(in: expired)
                 conversations.removeMessages(from: id) { $0.timestamp < cutoff }
+                invalidateEncryptedRemoteMedia(in: expired)
                 didRemove = true
             }
         }
@@ -166,8 +178,8 @@ extension ChatViewModel {
 
         if isGroup {
             let groupMessages = conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
-            invalidateEncryptedRemoteMedia(in: groupMessages)
             _ = groupCoordinator.leaveGroup(peerID: peerID)
+            invalidateEncryptedRemoteMedia(in: groupMessages)
             encryptedHistoryStore.setTimer(.off, for: peerID)
             flushPersistedPrivateHistorySynchronously()
             return
@@ -192,9 +204,10 @@ extension ChatViewModel {
         var deletedIDs: [String] = []
         var deletedKeys: [String] = [peerID.id, pinKey]
         var latestTimestamp = Date()
+        var allRemovedMessages: [BitchatMessage] = []
         for id in peerIDsToRemove {
             let existingMessages = conversations.conversationsByID[.directPeer(id)]?.messages ?? []
-            invalidateEncryptedRemoteMedia(in: existingMessages)
+            allRemovedMessages.append(contentsOf: existingMessages)
             for msg in existingMessages {
                 deletedIDs.append(msg.id)
                 if msg.timestamp > latestTimestamp {
@@ -209,6 +222,7 @@ extension ChatViewModel {
             encryptedHistoryStore.setTimer(.off, for: id)
             removeGeoDMGeohash(for: id)
         }
+        invalidateEncryptedRemoteMedia(in: allRemovedMessages)
         encryptedHistoryStore.recordDeletedPrivateMessages(
             messageIDs: deletedIDs,
             keys: deletedKeys,
@@ -265,8 +279,8 @@ extension ChatViewModel {
         let existing = conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
         let expired = existing.filter { $0.timestamp < cutoff }
         guard !expired.isEmpty else { return }
-        invalidateEncryptedRemoteMedia(in: expired)
         conversations.removeMessages(from: .directPeer(peerID)) { $0.timestamp < cutoff }
+        invalidateEncryptedRemoteMedia(in: expired)
     }
 
     func pruneExpiredIfIncomingDirectChange(_ change: ConversationChange, now: Date = Date()) {
@@ -282,11 +296,13 @@ extension ChatViewModel {
         let timer = encryptedHistoryStore.timer(for: peerID)
         guard let duration = timer.duration, duration > 0 else { return }
         let cutoff = now.addingTimeInterval(-duration)
-        guard let conversation = conversations.conversationsByID[targetID],
-              conversation.messages.contains(where: { $0.timestamp < cutoff }) else {
+        guard let conversation = conversations.conversationsByID[targetID] else {
             return
         }
+        let expired = conversation.messages.filter { $0.timestamp < cutoff }
+        guard !expired.isEmpty else { return }
         conversations.removeMessages(from: targetID) { $0.timestamp < cutoff }
+        invalidateEncryptedRemoteMedia(in: expired)
     }
 
     func scheduleNextExpirationSweep(now: Date = Date()) {
@@ -321,6 +337,18 @@ extension ChatViewModel {
     }
 
     func restorePersistedPrivateHistoryIfEnabled() {
+        encryptedHistoryStore.onProtectedDataRecovery = { [weak self] snapshot, hadDeferredSave in
+            guard let self, !self.isPanicResetting else { return }
+            let hadLiveDirectMessages = self.conversations.conversationsByID.contains { id, conv in
+                if case .direct = id { return !conv.messages.isEmpty }
+                return false
+            }
+            if let snapshot {
+                self.applyRestoredPrivateHistory(snapshot, persistImmediately: true)
+            } else if hadDeferredSave || hadLiveDirectMessages {
+                self.persistPrivateHistoryImmediately()
+            }
+        }
         encryptedHistoryStore.loadAsync { [weak self] snapshot in
             guard let self, !self.isPanicResetting else { return }
             let hadDeferredSave = self.encryptedHistoryStore.consumeDeferredSaveDuringLoad()
@@ -333,17 +361,23 @@ extension ChatViewModel {
         }
     }
 
-    private func applyRestoredPrivateHistory(_ snapshot: EncryptedHistoryStore.Snapshot) {
+    private func applyRestoredPrivateHistory(
+        _ snapshot: EncryptedHistoryStore.Snapshot,
+        persistImmediately: Bool = false
+    ) {
         let hadPreexistingDirectMessages = conversations.conversationsByID.contains { id, conv in
             if case .direct = id { return !conv.messages.isEmpty }
             return false
         }
         var didConsolidateSelectedPeer = false
+        let now = Date()
         isRestoringPersistedHistory = true
         defer {
             isRestoringPersistedHistory = false
-            scheduleNextExpirationSweep()
-            if hadPreexistingDirectMessages || didConsolidateSelectedPeer {
+            scheduleNextExpirationSweep(now: now)
+            if persistImmediately {
+                persistPrivateHistoryImmediately()
+            } else if hadPreexistingDirectMessages || didConsolidateSelectedPeer {
                 schedulePersistPrivateHistory()
             }
         }
@@ -370,25 +404,59 @@ extension ChatViewModel {
         if !snapshot.sentReadReceipts.isEmpty {
             sentReadReceipts.formUnion(snapshot.sentReadReceipts)
         }
+        var restoredUnreadPeers = Set<PeerID>()
         let unreadSet = Set(snapshot.unreadPeerIDs)
         for (rawPeerID, messages) in snapshot.messagesByPeerID where !messages.isEmpty {
             let peerID = PeerID(str: rawPeerID)
+            let currentTimer = encryptedHistoryStore.timer(for: peerID)
+            guard currentTimer != .ephemeral else { continue }
+            let mappedSenderPubkey = snapshot.nostrKeyMapping[rawPeerID] ?? nostrKeyMapping[peerID]
+            let retained = EncryptedHistoryStore.filterMessages(messages, timer: currentTimer, now: now)
+                .filter { message in
+                    !encryptedHistoryStore.isDeletedPrivateMessage(
+                        messageID: message.id,
+                        peerID: peerID,
+                        senderPubkey: mappedSenderPubkey,
+                        timestamp: message.timestamp
+                    )
+                }
+            guard !retained.isEmpty else { continue }
             let convID = ConversationID.directPeer(peerID)
-            _ = conversations.appendBatch(messages, to: convID)
+            conversations.mergeRestoredPrivateMessages(retained, into: convID)
             if unreadSet.contains(rawPeerID) {
-                conversations.markUnread(convID)
+                restoredUnreadPeers.insert(peerID)
             }
         }
+        let activeViewedPeer = isAppActive ? selectedPrivateChatPeer : nil
+        conversations.mergeRestoredUnreadPeers(restoredUnreadPeers, activeViewedPeerID: activeViewedPeer)
+
         // If a chat was already open before async history restore finished,
         // fold any authenticated short/stable alias that just loaded from disk.
-        if let selectedPeer = selectedPrivateChatPeer, !selectedPeer.isGroup, !selectedPeer.isGeoDM {
-            let countBefore = conversations.conversationsByID.count
-            _ = consolidatePrivateMessages(for: selectedPeer)
-            didConsolidateSelectedPeer = conversations.conversationsByID.count != countBefore
-            // Keep the actively open conversation read even if the folded alias
-            // contained a recent (< 60s) incoming message without a persisted receipt.
-            conversations.markRead(.directPeer(selectedPeer))
+        if let selectedPeer = selectedPrivateChatPeer {
+            if !selectedPeer.isGroup, !selectedPeer.isGeoDM {
+                let countBefore = conversations.conversationsByID.count
+                _ = consolidatePrivateMessages(for: selectedPeer)
+                didConsolidateSelectedPeer = conversations.conversationsByID.count != countBefore
+            }
+            if isAppActive {
+                // Keep the actively open conversation read even if the folded alias
+                // contained a recent (< 60s) incoming message without a persisted receipt.
+                conversations.markRead(.directPeer(selectedPeer))
+            }
         }
+    }
+
+    func persistPrivateHistoryImmediately() {
+        historyPersistTask?.cancel()
+        historyPersistTask = nil
+        guard !isPanicResetting, !isRestoringPersistedHistory else { return }
+        encryptedHistoryStore.save(
+            from: conversations,
+            nostrKeyMapping: nostrKeyMapping,
+            geoDMGeohashByPeerID: geoDMGeohashByPeerID,
+            nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
+            sentReadReceipts: sentReadReceipts
+        )
     }
 
     func schedulePersistPrivateHistory() {
@@ -426,6 +494,30 @@ extension ChatViewModel {
             if case .direct = from { return true }
             if case .direct = to { return true }
             return false
+        }
+    }
+}
+
+extension ConversationStore {
+    /// Reconciles decrypted persisted private messages into `id` alongside any
+    /// live messages sent or received while initial/locked-screen load was
+    /// pending: deduplicates by message ID, maintains timestamp order, and
+    /// upgrades delivery status without ever downgrading newer live receipts.
+    func mergeRestoredPrivateMessages(_ restoredMessages: [BitchatMessage], into id: ConversationID) {
+        guard !restoredMessages.isEmpty else { return }
+        _ = appendBatch(restoredMessages, to: id)
+        for message in restoredMessages {
+            _ = setDeliveryStatus(message.deliveryStatus, forMessageID: message.id, in: id)
+        }
+    }
+
+    /// Applies restored unread flags without erasing live unread threads or
+    /// re-marking the conversation currently open in the foreground as unread.
+    func mergeRestoredUnreadPeers(_ restoredUnreadPeerIDs: Set<PeerID>, activeViewedPeerID: PeerID?) {
+        for peerID in restoredUnreadPeerIDs where peerID != activeViewedPeerID {
+            let convID = ConversationID.directPeer(peerID)
+            guard conversationsByID[convID]?.messages.isEmpty == false else { continue }
+            markUnread(convID)
         }
     }
 }

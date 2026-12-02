@@ -8,6 +8,7 @@
 import Testing
 import Foundation
 import Combine
+import os
 #if os(iOS)
 import UIKit
 #else
@@ -20,19 +21,23 @@ import BitFoundation
 
 @MainActor
 private func makeTestableViewModel(
-    userDefaults: UserDefaults = .standard
+    userDefaults: UserDefaults = .standard,
+    locationManager: LocationChannelManager? = nil
 ) -> (viewModel: ChatViewModel, transport: MockTransport) {
     let keychain = MockKeychain()
     let keychainHelper = MockKeychainHelper()
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let transport = MockTransport()
+    let isolatedLocationStorage = UserDefaults(suiteName: "ChatViewModelExtensionsTests.loc.\(UUID().uuidString)") ?? userDefaults
+    let resolvedLocationManager = locationManager ?? LocationChannelManager(storage: isolatedLocationStorage)
 
     let viewModel = ChatViewModel(
         keychain: keychain,
         idBridge: idBridge,
         identityManager: identityManager,
         transport: transport,
+        locationManager: resolvedLocationManager,
         userDefaults: userDefaults
     )
 
@@ -385,16 +390,26 @@ struct ChatViewModelNostrExtensionTests {
     func subscribeNostrEvent_addsToTimeline_ifMatchesGeohash() async throws {
         let geohash = "u4pruydq"
         let channel = ChannelID.location(GeohashChannel(level: .city, geohash: geohash))
+        let suiteName = "ChatViewModelExtensionsTests.geo.\(UUID().uuidString)"
+        let storage = try #require(UserDefaults(suiteName: suiteName))
+        defer { storage.removePersistentDomain(forName: suiteName) }
+        let locationManager = LocationChannelManager(storage: storage)
 
-        LocationChannelManager.shared.select(channel)
-        defer { LocationChannelManager.shared.select(.mesh) }
+        locationManager.select(channel)
+        let didSelect = await TestHelpers.waitUntil(
+            { locationManager.selectedChannel == channel },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(didSelect)
 
-        _ = await TestHelpers.waitUntil({ LocationChannelManager.shared.selectedChannel == channel }, timeout: TestConstants.settleTimeout)
+        let (viewModel, _) = makeTestableViewModel(locationManager: locationManager)
 
-        let (viewModel, _) = makeTestableViewModel()
-        
-        _ = await TestHelpers.waitUntil({ viewModel.activeChannel == channel }, timeout: TestConstants.settleTimeout)
-        
+        let didActivate = await TestHelpers.waitUntil(
+            { viewModel.activeChannel == channel },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(didActivate)
+
         let signer = try NostrIdentity.generate()
         let event = NostrEvent(
             pubkey: signer.publicKeyHex,
@@ -405,25 +420,10 @@ struct ChatViewModelNostrExtensionTests {
         )
         let signed = try event.sign(with: signer.schnorrSigningKey())
         viewModel.handleNostrEvent(signed)
-        
+
         let didAppend = await TestHelpers.waitUntil({
             viewModel.publicMessagePipeline.flushIfNeeded()
-            if viewModel.messages.contains(where: { $0.content == "Hello Geo" }) { return true }
-            // LocationChannelManager is a process-wide singleton: a suite
-            // running in parallel (e.g. CommandProcessorTests) can flip the
-            // selected channel mid-test, which reroutes or drops the event
-            // permanently — no amount of waiting recovers it. Re-assert the
-            // channel and redeliver on each poll: every channel switch clears
-            // the processed-event set and the store dedups by message ID, so
-            // redelivery is idempotent and interference heals on the next
-            // poll while a genuine failure still times out.
-            if LocationChannelManager.shared.selectedChannel != channel {
-                LocationChannelManager.shared.select(channel)
-            }
-            if viewModel.activeChannel == channel {
-                viewModel.handleNostrEvent(signed)
-            }
-            return false
+            return viewModel.messages.contains(where: { $0.content == "Hello Geo" })
         }, timeout: TestConstants.settleTimeout)
         #expect(didAppend)
     }
@@ -1104,14 +1104,14 @@ struct ChatViewModelMediaTransferTests {
     func sendImage_outsideAllowedContextRunsCleanup() async {
         let (viewModel, _) = makeTestableViewModel()
         let geohash = "u4pruydq"
-        var cleanupCalled = false
+        let cleanupCalled = OSAllocatedUnfairLock(initialState: false)
 
         viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: geohash)))
         viewModel.sendImage(from: URL(fileURLWithPath: "/tmp/ignored.jpg")) {
-            cleanupCalled = true
+            cleanupCalled.withLock { $0 = true }
         }
 
-        #expect(cleanupCalled)
+        #expect(cleanupCalled.withLock { $0 })
         #expect(viewModel.messages.contains(where: { $0.sender == "system" }))
     }
 

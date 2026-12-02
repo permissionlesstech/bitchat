@@ -3,6 +3,23 @@ import BitLogger
 import Foundation
 
 @MainActor
+protocol ChatPrivateMediaDeliveryConfirming: AnyObject {
+    func confirmPrivateMediaDelivery(_ messageID: String)
+}
+
+extension ChatViewModel: ChatPrivateMediaDeliveryConfirming {}
+
+private extension ChatPrivateConversationContext {
+    func confirmPrivateMediaDelivery(_ messageID: String) {
+        if let confirming = self as? any ChatPrivateMediaDeliveryConfirming {
+            confirming.confirmPrivateMediaDelivery(messageID)
+        } else if let delivery = self as? any ChatDeliveryContext {
+            delivery.confirmPrivateMediaDelivery(messageID)
+        }
+    }
+}
+
+@MainActor
 final class ChatPrivateConversationCoordinator {
     private unowned let context: any ChatPrivateConversationContext
 
@@ -220,6 +237,132 @@ final class ChatPrivateConversationCoordinator {
         // Otherwise the message stays "sending"; router callbacks move it to
         // sent (on NIP-01 OK), carried (📦) when a courier/bridge copy ships,
         // delivered/read on acks, or failed when the outbox TTL expires.
+    }
+
+    func sendPrivateEmote(_ wireContent: String, localEcho: String, to peerID: PeerID) {
+        guard !wireContent.isEmpty else { return }
+
+        if context.isPeerBlocked(peerID) {
+            let nickname = context.peerNickname(for: peerID) ?? "anon"
+            context.addLocalPrivateSystemMessage(
+                String(
+                    format: String(localized: "system.dm.blocked_recipient", comment: "System message when attempting to message a blocked person"),
+                    locale: .current,
+                    nickname
+                ),
+                to: peerID
+            )
+            return
+        }
+
+        guard PrivateMessagePacket.contentFitsOnWire(wireContent) else {
+            context.addLocalPrivateSystemMessage(
+                String(
+                    localized: "content.delivery.reason.too_long",
+                    defaultValue: "message too long",
+                    comment: "Failure reason when a private message exceeds the wire size limit"
+                ),
+                to: peerID
+            )
+            return
+        }
+
+        if peerID.isGeoDM {
+            let mappedPubkey = context.nostrKeyMapping[peerID]
+            let isStandardAccountNIP17 = context.geohashForGeoDM(peerID) == nil
+                && mappedPubkey.map { NostrPeerInteropStore.shared.mode(forPubkeyHex: $0) == .standardNIP17Plaintext } == true
+            if !isStandardAccountNIP17 {
+                sendGeohashEmote(wireContent, localEcho: localEcho, to: peerID)
+                return
+            }
+            if let recipientHex = mappedPubkey,
+               context.isNostrBlocked(pubkeyHexLowercased: recipientHex.lowercased()) {
+                context.addLocalPrivateSystemMessage(
+                    String(localized: "system.dm.blocked_generic", comment: "System message when sending fails because the person is blocked"),
+                    to: peerID
+                )
+                return
+            }
+        }
+
+        let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
+        let favoriteStatus = noiseKey.flatMap { context.favoriteRelationship(forNoiseKey: $0) }
+            ?? context.favoriteRelationship(forPeerID: peerID)
+        let recipientNickname = context.peerNickname(for: peerID)
+            ?? favoriteStatus?.peerNickname
+            ?? context.hybridSenderNickname(for: peerID, noiseKey: noiseKey)
+            ?? "anon"
+
+        let messageID = UUID().uuidString
+        context.addLocalPrivateSystemMessage(localEcho, to: peerID)
+        context.routePrivateMessage(
+            wireContent,
+            to: peerID,
+            recipientNickname: recipientNickname,
+            messageID: messageID
+        )
+        if context.isPeerConnected(peerID) || context.isPeerReachable(peerID) {
+            maybeExchangeNostrRouteOverNoise(with: peerID)
+        }
+    }
+
+    private func sendGeohashEmote(_ wireContent: String, localEcho: String, to peerID: PeerID) {
+        let resolvedGeohash: String? = context.geohashForGeoDM(peerID) ?? {
+            if case .location(let channel) = context.activeChannel {
+                return channel.geohash
+            }
+            return nil
+        }()
+        guard let geohash = resolvedGeohash else {
+            context.addLocalPrivateSystemMessage(
+                String(localized: "system.location.not_in_channel", comment: "System message when attempting to send without being in a location channel"),
+                to: peerID
+            )
+            return
+        }
+        guard let recipientHex = context.nostrKeyMapping[peerID] else {
+            context.addLocalPrivateSystemMessage(
+                String(localized: "content.delivery.reason.unknown_recipient", comment: "Failure reason when the recipient is unknown"),
+                to: peerID
+            )
+            return
+        }
+        if context.isNostrBlocked(pubkeyHexLowercased: recipientHex) {
+            context.addLocalPrivateSystemMessage(
+                String(localized: "system.dm.blocked_generic", comment: "System message when sending fails because the person is blocked"),
+                to: peerID
+            )
+            return
+        }
+        do {
+            let identity = try context.deriveNostrIdentity(forGeohash: geohash)
+            if recipientHex.lowercased() == identity.publicKeyHex.lowercased() {
+                context.addLocalPrivateSystemMessage(
+                    String(localized: "content.delivery.reason.self", comment: "Failure reason when attempting to message yourself"),
+                    to: peerID
+                )
+                return
+            }
+            let messageID = UUID().uuidString
+            context.addLocalPrivateSystemMessage(localEcho, to: peerID)
+            pendingGeohashDMs.append(PendingGeoDM(
+                messageID: messageID,
+                peerID: peerID,
+                content: wireContent,
+                recipientHex: recipientHex,
+                geohash: geohash,
+                createdAt: Date()
+            ))
+            if pendingGeohashDMs.count > 100 {
+                _ = pendingGeohashDMs.removeFirst()
+            }
+            flushPendingGeohashDMs()
+        } catch {
+            context.addLocalPrivateSystemMessage(
+                String(localized: "content.delivery.reason.send_error", comment: "Failure reason for a generic send error"),
+                to: peerID
+            )
+        }
     }
 
     private func initialDeliveryStatus(for content: String) -> DeliveryStatus {
@@ -661,11 +804,13 @@ final class ChatPrivateConversationCoordinator {
                 forMessageID: messageID,
                 peerID: conversationPeerID
             )
+            context.confirmPrivateMediaDelivery(messageID)
             SecureLogger.info(
                 "GeoDM: recv \(label) for mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
                 category: .session
             )
         } else if clearedRetainedMessage {
+            context.confirmPrivateMediaDelivery(messageID)
             SecureLogger.debug(
                 "GeoDM: recv \(label) for cleared mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
                 category: .session
