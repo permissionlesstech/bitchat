@@ -148,6 +148,15 @@ struct BLEConnectionQueueTests {
             return
         }
         #expect(chosen.peripheralID == "peer")
+        let followUp = scheduler.nextCandidate(
+            connectedOrConnectingCount: 0,
+            isAlreadyConnectingOrConnected: { _ in false },
+            now: now
+        )
+        guard case .none = followUp else {
+            Issue.record("Expected the non-connectable advert to be dropped, got \(followUp)")
+            return
+        }
         #expect(scheduler.candidateCount == 0)
     }
 
