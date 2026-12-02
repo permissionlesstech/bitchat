@@ -159,6 +159,11 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var isNostrRelayConnected: Bool { nostrRelayConnected }
     func currentNostrIdentity() -> NostrIdentity? { myNostrIdentityOverride }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { geohashesByGeoDM[peerID] }
+    func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
+        peerIDs.contains { peerID in
+            privateMessages(for: peerID).contains { $0.id == messageID && $0.senderPeerID == myPeerID }
+        }
+    }
     func mySigningPublicKey() -> Data { mySigningKeyOverride }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {
         sentNostrRouteExchanges.append((payload, peerID))

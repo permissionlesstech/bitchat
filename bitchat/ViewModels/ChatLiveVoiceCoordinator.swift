@@ -70,13 +70,6 @@ protocol ChatLiveVoiceContext: AnyObject {
 }
 
 extension ChatLiveVoiceContext {
-    var isAppActive: Bool { true }
-    var sendReadReceiptsEnabled: Bool { true }
-    @discardableResult
-    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
-        sendMeshReadReceipt(receipt, to: peerID)
-        return true
-    }
     func setActiveDirectVoiceTalker(_ talker: LiveVoiceTalker?) {}
     func resolveAuthorizedGroupPeerID(forGroupID groupID: Data, senderPeerID: PeerID) -> PeerID? { nil }
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {}

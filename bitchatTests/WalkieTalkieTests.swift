@@ -58,6 +58,8 @@ private final class StubWalkieLiveContext: ChatLiveVoiceContext {
     var myPeerID = PeerID(str: "0102030405060708")
     var selectedPrivateChatPeer: PeerID?
     var isViewingPublicMeshTimeline = false
+    var isAppActive = true
+    var sendReadReceiptsEnabled = true
 
     var authorizedGroupID: Data?
     var authorizedGroupPeerID: PeerID?
@@ -65,6 +67,9 @@ private final class StubWalkieLiveContext: ChatLiveVoiceContext {
     private(set) var appendedGroupMessages: [(message: BitchatMessage, groupPeerID: PeerID)] = []
     private(set) var publicTalker: String?
     private(set) var directTalker: LiveVoiceTalker?
+
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool { true }
 
     func isPeerBlocked(_ peerID: PeerID) -> Bool { false }
     func resolveNickname(for peerID: PeerID) -> String { "alice" }

@@ -158,7 +158,6 @@ extension ChatPrivateConversationContext {
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
         notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
     }
-    var sendReadReceiptsEnabled: Bool { true }
     var usesConfirmedNostrPrivateSend: Bool { false }
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
@@ -184,18 +183,6 @@ extension ChatPrivateConversationContext {
     ) {
         sendGeohashPrivateMessage(content, toRecipientHex: recipientHex, from: identity, messageID: messageID)
         completion(true)
-    }
-    @discardableResult
-    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
-        sendMeshReadReceipt(receipt, to: peerID)
-        return true
-    }
-    func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
-        peerIDs.contains { peerID in
-            privateMessages(for: peerID).contains { message in
-                message.id == messageID && message.senderPeerID == myPeerID
-            }
-        }
     }
 }
 
