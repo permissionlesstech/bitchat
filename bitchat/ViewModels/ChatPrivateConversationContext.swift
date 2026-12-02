@@ -105,7 +105,6 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func markMessageDelivered(_ messageID: String, for peerIDs: [PeerID]) -> Bool
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID)
     func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String)
     func sendGeohashPrivateMessageConfirmed(
         _ content: String,
@@ -325,10 +324,6 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func routeFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
         messageRouter.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
-    }
-
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {
-        meshService.sendReadReceipt(receipt, to: peerID)
     }
 
     func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
