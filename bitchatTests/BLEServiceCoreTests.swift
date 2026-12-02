@@ -7,6 +7,7 @@
 
 import Testing
 import Foundation
+import os
 import CoreBluetooth
 import BitFoundation
 @testable import bitchat
@@ -324,7 +325,7 @@ struct BLEServiceCoreTests {
 
         let outbound = OutboundPacketTap()
         ble._test_onOutboundPacket = outbound.record
-        let sentSyncReply = { outbound.snapshot().contains { $0.isRSR } }
+        let sentSyncReply: @MainActor () -> Bool = { outbound.snapshot().contains { $0.isRSR } }
         let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: .publicMessages).encode()
 
         ble._test_ingestFrame(
@@ -1360,24 +1361,24 @@ struct BLEServiceCoreTests {
             recipientNickname: "Me",
             senderPeerID: PeerID(str: "1122334455667788")
         )
-        var completions = 0
-        var outcomes: [TransportEventDeliveryOutcome] = []
+        let state = OSAllocatedUnfairLock(initialState: (completions: 0, outcomes: [TransportEventDeliveryOutcome]()))
 
         ble._test_emitTransportEvent(
             .messageReceived(message),
-            completion: { completions += 1 },
-            finalization: { outcomes.append($0) }
+            completion: { state.withLock { $0.completions += 1 } },
+            finalization: { outcome in state.withLock { $0.outcomes.append(outcome) } }
         )
         ble.suspendForPanicReset()
         ble._test_emitTransportEvent(
             .messageReceived(message),
-            completion: { completions += 1 },
-            finalization: { outcomes.append($0) }
+            completion: { state.withLock { $0.completions += 1 } },
+            finalization: { outcome in state.withLock { $0.outcomes.append(outcome) } }
         )
         for _ in 0..<4 {
             await Task.yield()
         }
 
+        let (completions, outcomes) = state.withLock { $0 }
         #expect(delegate.messageIDs.isEmpty)
         #expect(completions == 0)
         #expect(outcomes == [.rejected, .rejected])
@@ -1547,7 +1548,7 @@ struct BLEServiceCoreTests {
 }
 
 /// Thread-safe capture of packets leaving the service under test.
-private final class OutboundPacketTap {
+private final class OutboundPacketTap: @unchecked Sendable {
     private let lock = NSLock()
     private var packets: [BitchatPacket] = []
 
@@ -1709,7 +1710,7 @@ private func makeLeavePacket(sender: PeerID, marker: String) -> BitchatPacket {
     )
 }
 
-private final class PublicCaptureDelegate: TransportEventDelegate {
+private final class PublicCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private(set) var publicMessages: [BitchatMessage] = []
 

@@ -30,8 +30,9 @@ protocol MockBLEDelegate: AnyObject {
     func didReceiveMessage(_ message: BitchatMessage)
 }
 
-final class MockBLEService: NSObject {
+final class MockBLEService: NSObject, @unchecked Sendable {
     private let bus: MockBLEBus
+    private let stateLock = NSLock()
     
     // MARK: - Properties matching BLEService
     
@@ -124,8 +125,10 @@ final class MockBLEService: NSObject {
                 ttl: 3
             )
             
-            sentMessages.append((message, packet))
-            sentPackets.append(packet)
+            stateLock.withLock {
+                sentMessages.append((message, packet))
+                sentPackets.append(packet)
+            }
             
             deliverLocalEcho(message)
             
@@ -166,8 +169,10 @@ final class MockBLEService: NSObject {
                 ttl: 3
             )
             
-            sentMessages.append((message, packet))
-            sentPackets.append(packet)
+            stateLock.withLock {
+                sentMessages.append((message, packet))
+                sentPackets.append(packet)
+            }
             
             deliverLocalEcho(message)
             

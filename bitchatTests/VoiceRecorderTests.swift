@@ -79,7 +79,7 @@ private final class VoiceRecorderTestSession: SessionApplying, @unchecked Sendab
     }
 }
 
-private final class TestVoiceAudioRecorder: VoiceAudioRecording {
+private final class TestVoiceAudioRecorder: VoiceAudioRecording, @unchecked Sendable {
     let prepareResult: Bool
     let recordResult: Bool
 
@@ -128,8 +128,8 @@ private final class TestVoiceAudioRecorder: VoiceAudioRecording {
     }
 }
 
-private final class TestVoiceAudioRecorderFactory: VoiceAudioRecorderCreating {
-    struct Plan {
+private final class TestVoiceAudioRecorderFactory: VoiceAudioRecorderCreating, @unchecked Sendable {
+    struct Plan: Sendable {
         let prepareResult: Bool
         let recordResult: Bool
 
@@ -205,6 +205,23 @@ private final class VoiceRecorderPaddingGate: @unchecked Sendable {
 
 @MainActor
 struct VoiceRecorderTests {
+    private nonisolated static func makeVoiceRecorder(
+        sessionCoordinator: AudioSessionCoordinator,
+        recorderFactory: TestVoiceAudioRecorderFactory,
+        paddingInterval: TimeInterval = 0,
+        outputDirectory: URL,
+        testingHooks: VoiceRecorder.TestingHooks = VoiceRecorder.TestingHooks()
+    ) -> VoiceRecorder {
+        VoiceRecorder(
+            sessionCoordinator: sessionCoordinator,
+            recorderFactory: recorderFactory,
+            permissionGranted: { true },
+            paddingInterval: paddingInterval,
+            outputDirectory: outputDirectory,
+            testingHooks: testingHooks
+        )
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("voice-recorder-tests-\(UUID().uuidString)", isDirectory: true)
@@ -219,10 +236,9 @@ struct VoiceRecorderTests {
         let session = VoiceRecorderTestSession(gateFirstActivation: true)
         let coordinator = AudioSessionCoordinator(session: session)
         let factory = TestVoiceAudioRecorderFactory(plans: [.success])
-        let voiceRecorder = VoiceRecorder(
+        let voiceRecorder = Self.makeVoiceRecorder(
             sessionCoordinator: coordinator,
             recorderFactory: factory,
-            permissionGranted: { true },
             paddingInterval: 0,
             outputDirectory: directory
         )
@@ -269,10 +285,9 @@ struct VoiceRecorderTests {
         let session = VoiceRecorderTestSession()
         let coordinator = AudioSessionCoordinator(session: session)
         let factory = TestVoiceAudioRecorderFactory(plans: [.success, .success])
-        let voiceRecorder = VoiceRecorder(
+        let voiceRecorder = Self.makeVoiceRecorder(
             sessionCoordinator: coordinator,
             recorderFactory: factory,
-            permissionGranted: { true },
             paddingInterval: 0,
             outputDirectory: directory
         )
@@ -313,10 +328,9 @@ struct VoiceRecorderTests {
         let coordinator = AudioSessionCoordinator(session: session)
         let factory = TestVoiceAudioRecorderFactory(plans: [.success, .success])
         let paddingGate = VoiceRecorderPaddingGate()
-        let voiceRecorder = VoiceRecorder(
+        let voiceRecorder = Self.makeVoiceRecorder(
             sessionCoordinator: coordinator,
             recorderFactory: factory,
-            permissionGranted: { true },
             paddingInterval: 0.05,
             outputDirectory: directory,
             testingHooks: .init(waitForStopPadding: { _ in await paddingGate.wait() })
@@ -351,10 +365,9 @@ struct VoiceRecorderTests {
         let session = VoiceRecorderTestSession()
         let coordinator = AudioSessionCoordinator(session: session)
         let factory = TestVoiceAudioRecorderFactory(plans: [.success, .success])
-        let voiceRecorder = VoiceRecorder(
+        let voiceRecorder = Self.makeVoiceRecorder(
             sessionCoordinator: coordinator,
             recorderFactory: factory,
-            permissionGranted: { true },
             paddingInterval: 0,
             outputDirectory: directory
         )
@@ -386,10 +399,9 @@ struct VoiceRecorderTests {
         let rawSession = VoiceRecorderTestSession()
         let coordinator = AudioSessionCoordinator(session: rawSession)
         let factory = TestVoiceAudioRecorderFactory(plans: [.success])
-        let voiceRecorder = VoiceRecorder(
+        let voiceRecorder = Self.makeVoiceRecorder(
             sessionCoordinator: coordinator,
             recorderFactory: factory,
-            permissionGranted: { true },
             paddingInterval: 0,
             outputDirectory: directory
         )
@@ -419,10 +431,9 @@ struct VoiceRecorderTests {
         let session = VoiceRecorderTestSession()
         let coordinator = AudioSessionCoordinator(session: session)
         let factory = TestVoiceAudioRecorderFactory(plans: [firstPlan, .success])
-        let voiceRecorder = VoiceRecorder(
+        let voiceRecorder = Self.makeVoiceRecorder(
             sessionCoordinator: coordinator,
             recorderFactory: factory,
-            permissionGranted: { true },
             paddingInterval: 0,
             outputDirectory: directory
         )

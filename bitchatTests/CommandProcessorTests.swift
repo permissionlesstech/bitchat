@@ -572,24 +572,26 @@ struct CommandProcessorTests {
     }
 
     @MainActor
-    @Test func dropCommandEnforcesNotesToggleUsageAndLocationPermission() {
-        let context = MockCommandContextProvider()
-        let processor = makePayProcessor(context: context)
-        let prevEnabled = LocationNotesSettings.enabled
-        defer { LocationNotesSettings.enabled = prevEnabled }
+    @Test func dropCommandEnforcesNotesToggleUsageAndLocationPermission() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let context = MockCommandContextProvider()
+            let processor = makePayProcessor(context: context)
+            let prevEnabled = LocationNotesSettings.enabled
+            defer { LocationNotesSettings.enabled = prevEnabled }
 
-        LocationNotesSettings.enabled = false
-        if case .error = processor.process("/drop hello") {
-            // Expected notes-off error
-        } else {
-            Issue.record("Expected error when location notes disabled")
-        }
+            LocationNotesSettings.enabled = false
+            if case .error = processor.process("/drop hello") {
+                // Expected notes-off error
+            } else {
+                Issue.record("Expected error when location notes disabled")
+            }
 
-        LocationNotesSettings.enabled = true
-        if case .error = processor.process("/drop   ") {
-            // Expected usage error
-        } else {
-            Issue.record("Expected usage error for empty /drop")
+            LocationNotesSettings.enabled = true
+            if case .error = processor.process("/drop   ") {
+                // Expected usage error
+            } else {
+                Issue.record("Expected usage error for empty /drop")
+            }
         }
     }
 
@@ -660,18 +662,20 @@ struct CommandProcessorTests {
     private func withSelectedChannel<T>(
         _ channel: ChannelID,
         context: MockCommandContextProvider? = nil,
-        perform work: @escaping () throws -> T
+        perform work: @MainActor () throws -> T
     ) async rethrows -> T {
-        let originalChannel = LocationChannelManager.shared.selectedChannel
-        let originalContextChannel = context?.activeChannel
-        await setSelectedChannel(channel, context: context)
-        do {
-            let result = try work()
-            await setSelectedChannel(originalChannel, context: context, explicitChannel: originalContextChannel)
-            return result
-        } catch {
-            await setSelectedChannel(originalChannel, context: context, explicitChannel: originalContextChannel)
-            throw error
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let originalChannel = LocationChannelManager.shared.selectedChannel
+            let originalContextChannel = context?.activeChannel
+            await setSelectedChannel(channel, context: context)
+            do {
+                let result = try work()
+                await setSelectedChannel(originalChannel, context: context, explicitChannel: originalContextChannel)
+                return result
+            } catch {
+                await setSelectedChannel(originalChannel, context: context, explicitChannel: originalContextChannel)
+                throw error
+            }
         }
     }
 
@@ -683,13 +687,7 @@ struct CommandProcessorTests {
     ) async {
         context?.activeChannel = explicitChannel ?? channel
         LocationChannelManager.shared.select(channel)
-        for _ in 0..<40 {
-            if LocationChannelManager.shared.selectedChannel == channel {
-                return
-            }
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
+        _ = await TestHelpers.waitUntil({ LocationChannelManager.shared.selectedChannel == channel })
     }
 
     private func makeMessage(sender: String, content: String) -> BitchatMessage {

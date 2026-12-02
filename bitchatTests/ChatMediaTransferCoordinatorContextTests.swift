@@ -901,8 +901,7 @@ struct ChatMediaTransferCoordinatorContextTests {
 
         coordinator.cancelMediaSend(messageID: messageID)
         preparer.release()
-        #expect(await TestHelpers.waitUntil({ preparer.hasFinished }, timeout: TestConstants.longTimeout))
-        for _ in 0..<10 { await Task.yield() }
+        #expect(await TestHelpers.waitUntil({ preparer.hasFinished && context.cancelledTransfers == [transferId] }, timeout: TestConstants.longTimeout))
 
         #expect(context.cancelledTransfers == [transferId])
         #expect(context.privateFileSends.isEmpty)
@@ -935,8 +934,7 @@ struct ChatMediaTransferCoordinatorContextTests {
 
         coordinator.deleteMediaMessage(messageID: messageID)
         preparer.release()
-        #expect(await TestHelpers.waitUntil({ preparer.hasFinished }, timeout: TestConstants.longTimeout))
-        for _ in 0..<10 { await Task.yield() }
+        #expect(await TestHelpers.waitUntil({ preparer.hasFinished && context.cancelledTransfers == [transferId] }, timeout: TestConstants.longTimeout))
 
         #expect(context.cancelledTransfers == [transferId])
         #expect(context.broadcastFileSends.isEmpty)
@@ -1994,7 +1992,7 @@ struct ChatMediaTransferCoordinatorContextTests {
                     let json = "{\"url\":\"https://blossom.primal.net/encrypted-blob-1.bin\"}"
                     return (Data(json.utf8), status)
                 },
-                now: Date.init
+                now: { Date() }
             )
         )
 
@@ -2159,27 +2157,10 @@ private final class PausedImagePreparer: @unchecked Sendable {
 private func makeCoordinatorTestImageURL() throws -> URL {
     let url = FileManager.default.temporaryDirectory
         .appendingPathComponent("coordinator-image-\(UUID().uuidString).png")
-    #if os(iOS)
-    let image = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16))
-        .image { context in
-            UIColor.systemBlue.setFill()
-            context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
-        }
-    guard let data = image.pngData() else {
+    let data = TestImageFixtures.makePNG(width: 16, height: 16)
+    guard !data.isEmpty else {
         throw CoordinatorImageTestError.encodingFailed
     }
-    #else
-    let image = NSImage(size: NSSize(width: 16, height: 16))
-    image.lockFocus()
-    NSColor.systemBlue.setFill()
-    NSRect(x: 0, y: 0, width: 16, height: 16).fill()
-    image.unlockFocus()
-    guard let tiff = image.tiffRepresentation,
-          let bitmap = NSBitmapImageRep(data: tiff),
-          let data = bitmap.representation(using: .png, properties: [:]) else {
-        throw CoordinatorImageTestError.encodingFailed
-    }
-    #endif
     try data.write(to: url, options: .atomic)
     return url
 }

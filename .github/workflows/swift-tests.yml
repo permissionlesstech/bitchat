@@ -102,6 +102,12 @@ jobs:
           swift test --parallel --quiet --package-path localPackages/BitSecp256k1
           swift test --parallel --quiet --package-path localPackages/Arti
 
+      - name: Run Arti Rust unit tests
+        run: |
+          set -euo pipefail
+          cargo fetch --manifest-path localPackages/Arti/Cargo.toml --locked
+          cargo test --manifest-path localPackages/Arti/Cargo.toml --target-dir /tmp/arti-cargo-target --locked --offline
+
       - name: Build app tests
         # Built separately so the hang watchdog below times only test
         # execution: a cold-cache coverage build on a slow runner can
@@ -289,6 +295,20 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             -onlyUsePackageVersionsFromResolvedFile \
             build
+
+      - name: Build macOS test target (bitchatTests_macOS, no signing)
+        if: matrix.target == 'macos'
+        run: |
+          set -o pipefail
+          xcodebuild -project bitchat.xcodeproj \
+            -scheme "bitchat (macOS)" \
+            -configuration Debug \
+            -destination 'generic/platform=macOS' \
+            ARCHS='arm64' \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            -onlyUsePackageVersionsFromResolvedFile \
+            build-for-testing
 
   # The SwiftPM suite runs on macOS and already executes all cross-platform tests
   # in parallel. Select an available iPhone simulator via simctl (skipping the

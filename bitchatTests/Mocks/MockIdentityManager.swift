@@ -10,7 +10,8 @@ import Foundation
 import BitFoundation
 @testable import bitchat
 
-final class MockIdentityManager: SecureIdentityStateManagerProtocol {
+final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked Sendable {
+    private let lock = NSLock()
     private var blockedFingerprints: Set<String> = []
     private var blockedNostrPubkeys: Set<String> = []
     private var blockedNostrByFingerprint: [String: String] = [:]
@@ -23,7 +24,7 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol {
     func forceSave() {}
     
     func getSocialIdentity(for fingerprint: String) -> SocialIdentity? {
-        socialIdentities[fingerprint]
+        lock.withLock { socialIdentities[fingerprint] }
     }
     
     func upsertCryptographicIdentity(fingerprint: String, noisePublicKey: Data, signingPublicKey: Data?, claimedNickname: String?) {}
@@ -33,72 +34,86 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol {
     }
     
     func updateSocialIdentity(_ identity: SocialIdentity) {
-        socialIdentities[identity.fingerprint] = identity
-        if identity.isBlocked {
-            blockedFingerprints.insert(identity.fingerprint)
-        } else {
-            blockedFingerprints.remove(identity.fingerprint)
+        lock.withLock {
+            socialIdentities[identity.fingerprint] = identity
+            if identity.isBlocked {
+                blockedFingerprints.insert(identity.fingerprint)
+            } else {
+                blockedFingerprints.remove(identity.fingerprint)
+            }
         }
     }
     
     func isBlocked(fingerprint: String) -> Bool {
-        blockedFingerprints.contains(fingerprint) || socialIdentities[fingerprint]?.isBlocked == true
+        lock.withLock {
+            blockedFingerprints.contains(fingerprint) || socialIdentities[fingerprint]?.isBlocked == true
+        }
     }
     
     func setBlocked(_ fingerprint: String, isBlocked: Bool) {
-        if var identity = socialIdentities[fingerprint] {
-            identity.isBlocked = isBlocked
-            socialIdentities[fingerprint] = identity
-        } else {
-            let identity = SocialIdentity(
-                fingerprint: fingerprint,
-                localPetname: nil,
-                claimedNickname: "",
-                trustLevel: .unknown,
-                isFavorite: false,
-                isBlocked: isBlocked,
-                notes: nil
-            )
-            socialIdentities[fingerprint] = identity
-        }
-        if isBlocked {
-            blockedFingerprints.insert(fingerprint)
-        } else {
-            blockedFingerprints.remove(fingerprint)
-            if let associated = blockedNostrByFingerprint.removeValue(forKey: fingerprint),
-               !blockedNostrByFingerprint.values.contains(associated) {
-                blockedNostrPubkeys.remove(associated)
+        lock.withLock {
+            if var identity = socialIdentities[fingerprint] {
+                identity.isBlocked = isBlocked
+                socialIdentities[fingerprint] = identity
+            } else {
+                let identity = SocialIdentity(
+                    fingerprint: fingerprint,
+                    localPetname: nil,
+                    claimedNickname: "",
+                    trustLevel: .unknown,
+                    isFavorite: false,
+                    isBlocked: isBlocked,
+                    notes: nil
+                )
+                socialIdentities[fingerprint] = identity
+            }
+            if isBlocked {
+                blockedFingerprints.insert(fingerprint)
+            } else {
+                blockedFingerprints.remove(fingerprint)
+                if let associated = blockedNostrByFingerprint.removeValue(forKey: fingerprint),
+                   !blockedNostrByFingerprint.values.contains(associated) {
+                    blockedNostrPubkeys.remove(associated)
+                }
             }
         }
     }
     
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
-        blockedNostrPubkeys.contains(pubkeyHexLowercased.lowercased())
+        lock.withLock {
+            blockedNostrPubkeys.contains(pubkeyHexLowercased.lowercased())
+        }
     }
     
     func setNostrBlocked(_ pubkeyHexLowercased: String, isBlocked: Bool) {
         let key = pubkeyHexLowercased.lowercased()
-        if isBlocked {
-            blockedNostrPubkeys.insert(key)
-        } else {
-            blockedNostrPubkeys.remove(key)
-            blockedNostrByFingerprint = blockedNostrByFingerprint.filter { $0.value != key }
+        lock.withLock {
+            if isBlocked {
+                blockedNostrPubkeys.insert(key)
+            } else {
+                blockedNostrPubkeys.remove(key)
+                blockedNostrByFingerprint = blockedNostrByFingerprint.filter { $0.value != key }
+            }
         }
     }
 
     func setAssociatedNostrBlock(forFingerprint fingerprint: String, nostrPubkeyHex: String) {
         let key = nostrPubkeyHex.lowercased()
-        blockedNostrPubkeys.insert(key)
-        blockedNostrByFingerprint[fingerprint] = key
+        lock.withLock {
+            blockedNostrPubkeys.insert(key)
+            blockedNostrByFingerprint[fingerprint] = key
+        }
     }
     
     func getBlockedNostrPubkeys() -> Set<String> {
-        blockedNostrPubkeys
+        lock.withLock { blockedNostrPubkeys }
     }
     
     func clearAllIdentityData() {
-        privateMediaCapableFingerprints.removeAll()
-        authenticatedSigningKeys.removeAll()
+        lock.withLock {
+            privateMediaCapableFingerprints.removeAll()
+            authenticatedSigningKeys.removeAll()
+        }
     }
     
     func setVerified(fingerprint: String, verified: Bool) {}
@@ -112,19 +127,19 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol {
     }
 
     func markPrivateMediaCapable(fingerprint: String) {
-        privateMediaCapableFingerprints.insert(fingerprint)
+        _ = lock.withLock { privateMediaCapableFingerprints.insert(fingerprint) }
     }
 
     func hasObservedPrivateMediaCapability(fingerprint: String) -> Bool {
-        privateMediaCapableFingerprints.contains(fingerprint)
+        lock.withLock { privateMediaCapableFingerprints.contains(fingerprint) }
     }
 
     func bindAuthenticatedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String) {
-        authenticatedSigningKeys[fingerprint] = signingPublicKey
+        lock.withLock { authenticatedSigningKeys[fingerprint] = signingPublicKey }
     }
 
     func authenticatedSigningPublicKey(forFingerprint fingerprint: String) -> Data? {
-        authenticatedSigningKeys[fingerprint]
+        lock.withLock { authenticatedSigningKeys[fingerprint] }
     }
 
     // MARK: Vouching (transitive verification)
@@ -135,27 +150,29 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol {
     @discardableResult
     func recordVouch(voucheeFingerprint: String, voucherFingerprint: String, timestamp: Date) -> Bool {
         guard voucheeFingerprint != voucherFingerprint else { return false }
-        var records = vouchesByVouchee[voucheeFingerprint] ?? []
-        records.removeAll { $0.voucherFingerprint == voucherFingerprint }
-        records.append(VouchRecord(voucherFingerprint: voucherFingerprint, timestamp: timestamp))
-        vouchesByVouchee[voucheeFingerprint] = records
-        return true
+        return lock.withLock {
+            var records = vouchesByVouchee[voucheeFingerprint] ?? []
+            records.removeAll { $0.voucherFingerprint == voucherFingerprint }
+            records.append(VouchRecord(voucherFingerprint: voucherFingerprint, timestamp: timestamp))
+            vouchesByVouchee[voucheeFingerprint] = records
+            return true
+        }
     }
 
     func validVouchers(for fingerprint: String) -> [VouchRecord] {
-        vouchesByVouchee[fingerprint] ?? []
+        lock.withLock { vouchesByVouchee[fingerprint] ?? [] }
     }
 
     func isVouched(fingerprint: String) -> Bool {
-        !(vouchesByVouchee[fingerprint] ?? []).isEmpty
+        lock.withLock { !(vouchesByVouchee[fingerprint] ?? []).isEmpty }
     }
 
     func lastVouchBatchSent(to fingerprint: String) -> Date? {
-        vouchBatchSentAt[fingerprint]
+        lock.withLock { vouchBatchSentAt[fingerprint] }
     }
 
     func markVouchBatchSent(to fingerprint: String, at date: Date) {
-        vouchBatchSentAt[fingerprint] = date
+        lock.withLock { vouchBatchSentAt[fingerprint] = date }
     }
 
     func signingPublicKey(forFingerprint fingerprint: String) -> Data? {

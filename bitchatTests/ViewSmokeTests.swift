@@ -19,13 +19,16 @@ private func makeSmokeViewModel() -> (viewModel: ChatViewModel, transport: MockT
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let transport = MockTransport()
+    let defaults = UserDefaults(suiteName: "ViewSmokeTests.ud.\(UUID().uuidString)")!
 
     let viewModel = ChatViewModel(
         keychain: keychain,
         idBridge: idBridge,
         identityManager: identityManager,
         transport: transport,
-        locationManager: makeSmokeLocationManager()
+        locationManager: makeSmokeLocationManager(),
+        userDefaults: defaults,
+        panicMediaWipe: {}
     )
 
     return (viewModel, transport, identityManager)

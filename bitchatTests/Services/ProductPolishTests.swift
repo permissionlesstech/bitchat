@@ -194,12 +194,12 @@ struct ProductPolishTests {
             s: plaintext.count
         )
 
-        BlossomMediaService.clearEncryptedRemoteMediaCache()
+        BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
         let suite = "ProductPolishTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer {
             defaults.removePersistentDomain(forName: suite)
-            BlossomMediaService.clearEncryptedRemoteMediaCache()
+            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
         }
 
         // Trigger panic wipe while performRequest is suspended on download.
@@ -215,19 +215,21 @@ struct ProductPolishTests {
                     }
                     return (sealed.ciphertext, 200)
                 },
-                now: Date.init
+                now: { Date() }
             )
         )
         serviceRef = service
 
-        await #expect(throws: CancellationError.self) {
-            _ = try await service.downloadAndDecryptBlob(descriptor)
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            await #expect(throws: CancellationError.self) {
+                _ = try await service.downloadAndDecryptBlob(descriptor)
+            }
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
         }
-        #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
     }
 
     @Test @MainActor func clearInvalidatesInFlightEncryptedMediaDownload() async throws {
-        let plaintext = Data("secret-photo-bytes-during-clear".utf8)
+        let plaintext = Data("secret-photo-bytes-during-clear-\(UUID().uuidString)".utf8)
         let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
         let descriptor = EncryptedRemoteMediaDescriptor(
             v: EncryptedRemoteMediaDescriptor.currentVersion,
@@ -240,12 +242,12 @@ struct ProductPolishTests {
             s: plaintext.count
         )
 
-        BlossomMediaService.clearEncryptedRemoteMediaCache()
+        BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
         let suite = "ProductPolishTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer {
             defaults.removePersistentDomain(forName: suite)
-            BlossomMediaService.clearEncryptedRemoteMediaCache()
+            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
         }
 
         var serviceRef: BlossomMediaService?
@@ -260,7 +262,7 @@ struct ProductPolishTests {
                     }
                     return (sealed.ciphertext, 200)
                 },
-                now: Date.init
+                now: { Date() }
             )
         )
         serviceRef = service

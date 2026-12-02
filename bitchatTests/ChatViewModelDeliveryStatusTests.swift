@@ -22,13 +22,19 @@ private func makeTestableViewModel(
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let transport = MockTransport()
+    let suiteName = "ChatViewModelDeliveryStatusTests.\(UUID().uuidString)"
+    let storage = UserDefaults(suiteName: suiteName) ?? .standard
+    storage.removePersistentDomain(forName: suiteName)
 
     let viewModel = ChatViewModel(
         keychain: keychain,
         idBridge: idBridge,
         identityManager: identityManager,
         transport: transport,
-        outboxStore: outboxStore
+        locationManager: LocationChannelManager(storage: storage),
+        userDefaults: storage,
+        outboxStore: outboxStore,
+        panicMediaWipe: {}
     )
 
     return (viewModel, transport)
@@ -322,9 +328,9 @@ struct ChatViewModelDeliveryStatusTests {
             payload: Data(messageID.utf8),
             timestamp: Date()
         ))
-        for _ in 0..<10 { await Task.yield() }
-
-        #expect(isDelivered(viewModel.conversations.deliveryStatus(forMessageID: messageID)))
+        #expect(await TestHelpers.waitUntil({
+            isDelivered(viewModel.conversations.deliveryStatus(forMessageID: messageID))
+        }))
         viewModel.messageRouter.flushOutbox(for: intendedPeer)
         #expect(transport.sentPrivateMessages.count == 2)
     }
