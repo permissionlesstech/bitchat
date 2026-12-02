@@ -52,9 +52,6 @@ let package = Package(
             ],
             swiftSettings: [
                 .unsafeFlags(["-strict-concurrency=complete"])
-            ],
-            swiftSettings: [
-                .unsafeFlags(["-strict-concurrency=targeted"])
             ]
         ),
         .testTarget(

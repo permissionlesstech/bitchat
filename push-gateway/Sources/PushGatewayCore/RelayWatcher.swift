@@ -578,11 +578,8 @@ public final class RelayWatcher: @unchecked Sendable {
         if let intVal = event["created_at"] as? Int {
             createdAtInt = intVal
         } else if let doubleVal = event["created_at"] as? Double,
-                  doubleVal.isFinite,
-                  doubleVal.rounded(.towardZero) == doubleVal,
-                  doubleVal >= Double(Int.min),
-                  doubleVal <= Double(Int.max) {
-            createdAtInt = Int(doubleVal)
+                  let exactInt = Int(exactly: doubleVal) {
+            createdAtInt = exactInt
         } else {
             return
         }

@@ -3,6 +3,7 @@ import AVFoundation
 import BitLogger
 
 /// Controls playback for a single voice note and coordinates exclusive playback across the app.
+@MainActor
 final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var currentTime: TimeInterval = 0
@@ -71,8 +72,10 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
                 let sampleRate = audioFile.processingFormat.sampleRate
                 let loadedDuration = sampleRate > 0 ? Double(audioFile.length) / sampleRate : 0
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.url == targetURL, self.duration == 0, loadedDuration > 0 else { return }
-                    self.duration = loadedDuration
+                    MainActor.assumeIsolated {
+                        guard let self, self.url == targetURL, self.duration == 0, loadedDuration > 0 else { return }
+                        self.duration = loadedDuration
+                    }
                 }
             } catch {
                 SecureLogger.error("Failed to load audio duration: \(error)", category: .voice)
@@ -146,15 +149,20 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
 
     // MARK: - AVAudioPlayerDelegate
 
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         // Delegate callback may be on background thread - ensure main thread for UI updates
-        DispatchQueue.main.async { [weak self, weak player] in
-            guard let self, let player, self.player === player else { return }
-            self.stopTimer()
-            self.updateProgress()
-            self.isPlaying = false
-            self.releaseSession()
-            self.exclusivity.deactivate(self)
+        let finishedPlayerID = ObjectIdentifier(player)
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      let currentPlayer = self.player,
+                      ObjectIdentifier(currentPlayer) == finishedPlayerID else { return }
+                self.stopTimer()
+                self.updateProgress()
+                self.isPlaying = false
+                self.releaseSession()
+                self.exclusivity.deactivate(self)
+            }
         }
     }
 

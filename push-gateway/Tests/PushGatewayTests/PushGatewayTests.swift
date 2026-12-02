@@ -92,7 +92,7 @@ struct PushGatewayTests {
             "sig": sigHex
         ]
         let frameData = try JSONSerialization.data(withJSONObject: ["EVENT", subID, event], options: [.withoutEscapingSlashes])
-        return (String(decoding: frameData, as: UTF8.self), id)
+        return (String(bytes: frameData, encoding: .utf8) ?? "", id)
     }
 
     @Test func apnsKeyIDInferenceAndES256JWTSigning() throws {
@@ -1582,7 +1582,7 @@ struct PushGatewayTests {
                 if n <= 0 { break }
                 responseData.append(contentsOf: buf[0..<n])
             }
-            return String(decoding: responseData, as: UTF8.self)
+            return String(bytes: responseData, encoding: .utf8) ?? ""
         }
 
         let healthReply = try sendRawOverSocketPair("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
@@ -2021,11 +2021,44 @@ struct PushGatewayTests {
     @Test("HTTPServer wire responses include Cache-Control: no-store and X-Content-Type-Options: nosniff")
     func httpWireResponsesIncludeSecurityHeaders() {
         let resp = HTTPResponse(statusCode: 200, body: Data("{\"ok\":true}".utf8))
-        let wire = String(decoding: POSIXHTTPServer.formatWireResponse(resp), as: UTF8.self)
+        let wire = String(bytes: POSIXHTTPServer.formatWireResponse(resp), encoding: .utf8) ?? ""
         #expect(wire.contains("Cache-Control: no-store\r\n"))
         #expect(wire.contains("X-Content-Type-Options: nosniff\r\n"))
         #expect(wire.contains("Content-Type: application/json\r\n"))
         #expect(wire.contains("Connection: close\r\n"))
+    }
+
+    @Test("RelayWatcher safely drops out-of-range Int64+1 created_at timestamps without trapping")
+    func relayWatcherDropsOutOfRangeCreatedAtWithoutTrapping() throws {
+        let p256 = P256.Signing.PrivateKey()
+        let delivered = LockedList<String>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                delivered.append(req.url?.absoluteString ?? "")
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let store = RegistrationStore()
+        let recipient = String(repeating: "a", count: 64)
+        let sender = String(repeating: "b", count: 64)
+        let eventID = String(repeating: "c", count: 64)
+        store.register(
+            pubkeyHex: recipient,
+            device: DeviceRegistration(token: "deadbeef01020304", platform: "ios", bundleID: "chat.bitchat", sandbox: false, silentOnly: false)
+        )
+        let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns)
+        // 9223372036854775808 == 2^63, which decodes as Double(Int.max) and would trap Int(doubleVal).
+        let overflowFrame = #"["EVENT","sub",{"id":"\#(eventID)","pubkey":"\#(sender)","created_at":9223372036854775808,"kind":1059,"tags":[["p","\#(recipient)"]],"content":"deadbeef","sig":"\#(String(repeating: "d", count: 128))"}]"#
+        watcher.handleRelayMessage(overflowFrame)
+        #expect(!store.hasSeenEvent(eventID))
+        #expect(delivered.snapshot.isEmpty)
     }
 }
 

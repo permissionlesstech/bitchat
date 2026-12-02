@@ -88,4 +88,3 @@ enum CashuWalletError: Error, Equatable, LocalizedError {
         }
     }
 }
-
