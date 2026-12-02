@@ -227,8 +227,6 @@ extension ChatViewModel {
         identityManager.isVouched(fingerprint: fingerprint)
     }
 
-    // MARK: - BitchatDelegate Methods
-
     // MARK: - Command Handling
 
     /// Processes IRC-style commands starting with '/'.
