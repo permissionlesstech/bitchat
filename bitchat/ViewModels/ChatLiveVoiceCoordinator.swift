@@ -47,7 +47,6 @@ protocol ChatLiveVoiceContext: AnyObject {
     func markReadReceiptSent(_ messageID: String) -> Bool
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID)
     /// Removes a message from whichever conversation holds it.
     func removeMessage(withID messageID: String, cleanupFile: Bool)
     /// Publishes who is currently talking live in the public mesh channel
@@ -71,13 +70,6 @@ protocol ChatLiveVoiceContext: AnyObject {
 }
 
 extension ChatLiveVoiceContext {
-    var isAppActive: Bool { true }
-    var sendReadReceiptsEnabled: Bool { true }
-    @discardableResult
-    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
-        sendMeshReadReceipt(receipt, to: peerID)
-        return true
-    }
     func setActiveDirectVoiceTalker(_ talker: LiveVoiceTalker?) {}
     func resolveAuthorizedGroupPeerID(forGroupID groupID: Data, senderPeerID: PeerID) -> PeerID? { nil }
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {}

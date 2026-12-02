@@ -82,9 +82,6 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
         sentReadReceipts.append((receipt, peerID))
         return routeReadReceiptResult
     }
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {
-        sentReadReceipts.append((receipt, peerID))
-    }
     func removeMessage(withID messageID: String, cleanupFile: Bool) {
         removedMessageIDs.append(messageID)
     }

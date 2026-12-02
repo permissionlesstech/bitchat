@@ -105,7 +105,6 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func markMessageDelivered(_ messageID: String, for peerIDs: [PeerID]) -> Bool
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID)
     func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String)
     func sendGeohashPrivateMessageConfirmed(
         _ content: String,
@@ -158,8 +157,6 @@ extension ChatPrivateConversationContext {
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
         notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
     }
-    var sendReadReceiptsEnabled: Bool { true }
-    var isNostrRelayConnected: Bool { true }
     var usesConfirmedNostrPrivateSend: Bool { false }
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
@@ -185,18 +182,6 @@ extension ChatPrivateConversationContext {
     ) {
         sendGeohashPrivateMessage(content, toRecipientHex: recipientHex, from: identity, messageID: messageID)
         completion(true)
-    }
-    @discardableResult
-    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
-        sendMeshReadReceipt(receipt, to: peerID)
-        return true
-    }
-    func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
-        peerIDs.contains { peerID in
-            privateMessages(for: peerID).contains { message in
-                message.id == messageID && message.senderPeerID == myPeerID
-            }
-        }
     }
 }
 
@@ -339,10 +324,6 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func routeFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
         messageRouter.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
-    }
-
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {
-        meshService.sendReadReceipt(receipt, to: peerID)
     }
 
     func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
