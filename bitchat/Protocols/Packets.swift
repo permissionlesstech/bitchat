@@ -54,8 +54,13 @@ struct AnnouncementPacket {
 
         // TLV for direct neighbors (optional)
         if let neighbors = directNeighbors, !neighbors.isEmpty {
-            let neighborsData = neighbors.prefix(10).reduce(Data()) { $0 + $1 }
-            if !neighborsData.isEmpty && neighborsData.count % 8 == 0 {
+            let prefixNeighbors = neighbors.prefix(10)
+            var totalBytes = 0
+            for n in prefixNeighbors { totalBytes += n.count }
+            if totalBytes > 0 && totalBytes % 8 == 0 {
+                var neighborsData = Data()
+                neighborsData.reserveCapacity(totalBytes)
+                for n in prefixNeighbors { neighborsData.append(n) }
                 writer.append(TLVType.directNeighbors.rawValue, neighborsData)
             }
         }

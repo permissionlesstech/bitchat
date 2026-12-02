@@ -21,7 +21,7 @@ struct BlockRevealImageView: View {
 
     @State private var platformImage: PlatformImage?
     @State private var aspectRatio: CGFloat = 1
-    @State private var isBlurred: Bool = false
+    @State private var isBlurred: Bool
     @State private var showDeleteConfirmation = false
     @State private var loadFailed = false
     @State private var loadGeneration: Int = 0
@@ -60,6 +60,7 @@ struct BlockRevealImageView: View {
         self.initiallyBlurred = initiallyBlurred
         self.onOpen = onOpen
         self.onDelete = onDelete
+        self._isBlurred = State(initialValue: initiallyBlurred)
     }
 
     private var fraction: Double {
@@ -96,17 +97,24 @@ struct BlockRevealImageView: View {
         }
         .simultaneousGesture(hideSwipe)
         .onAppear {
-            isBlurred = initiallyBlurred
-            loadImage(maxPixelSize: initiallyBlurred ? ImageDownsampler.blurredPreviewMaxPixelSize : ImageDownsampler.inlineMaxPixelSize)
+            let targetMaxPixelSize = isBlurred
+                ? ImageDownsampler.blurredPreviewMaxPixelSize
+                : ImageDownsampler.inlineMaxPixelSize
+            if platformImage == nil || loadedMaxPixelSize < targetMaxPixelSize {
+                loadImage(maxPixelSize: targetMaxPixelSize)
+            }
         }
-        .onChange(of: url) { _ in
+        .onChange(of: url) {
             isBlurred = initiallyBlurred
             loadedMaxPixelSize = 0
             loadImage(maxPixelSize: initiallyBlurred ? ImageDownsampler.blurredPreviewMaxPixelSize : ImageDownsampler.inlineMaxPixelSize)
         }
-        .onChange(of: isBlurred) { blurred in
+        .onChange(of: isBlurred) { _, blurred in
             if !blurred && loadedMaxPixelSize < ImageDownsampler.inlineMaxPixelSize {
                 loadImage(maxPixelSize: ImageDownsampler.inlineMaxPixelSize)
+            } else if blurred && loadedMaxPixelSize > ImageDownsampler.blurredPreviewMaxPixelSize {
+                // Reclaim full inline bitmap when user hides the image again.
+                loadImage(maxPixelSize: ImageDownsampler.blurredPreviewMaxPixelSize)
             }
         }
         .contextMenu {
@@ -116,10 +124,9 @@ struct BlockRevealImageView: View {
                 imageActions
             }
         }
-        .confirmationDialog(
+        .alert(
             Strings.deleteConfirmTitle,
-            isPresented: $showDeleteConfirmation,
-            titleVisibility: .visible
+            isPresented: $showDeleteConfirmation
         ) {
             Button(Strings.delete, role: .destructive) {
                 onDelete?()
@@ -320,9 +327,14 @@ struct BlockRevealImageView: View {
 }
 
 private struct BlockRevealMask: Shape {
-    let fraction: Double
+    var fraction: Double
     let columns: Int
     let rows: Int
+
+    var animatableData: Double {
+        get { fraction }
+        set { fraction = newValue }
+    }
 
     func path(in rect: CGRect) -> Path {
         var path = Path()
@@ -350,15 +362,5 @@ private struct BlockRevealMask: Shape {
             ))
         }
         return path
-    }
-}
-
-private extension Image {
-    init(platformImage: PlatformImage) {
-        #if os(iOS)
-        self.init(uiImage: platformImage)
-        #else
-        self.init(nsImage: platformImage)
-        #endif
     }
 }

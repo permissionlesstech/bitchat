@@ -43,7 +43,7 @@ final class BLEConnectionScheduler<Peripheral> {
     private let weakLinkRSSICutoff: Int
 
     private var lastGlobalConnectAttempt: Date = .distantPast
-    private var candidates: [BLEConnectionCandidate<Peripheral>] = []
+    private var candidatesByID: [String: BLEConnectionCandidate<Peripheral>] = [:]
     private var failureCounts: [String: Int] = [:]
     private var recentConnectTimeouts: [String: Date] = [:]
     // Tracked separately from connect timeouts: a peer we held a connection
@@ -51,13 +51,17 @@ final class BLEConnectionScheduler<Peripheral> {
     // a brief rediscovery ignore — not the timeout backoff/cooldown treatment
     // reserved for peers that never answered a connect attempt.
     private var recentDisconnects: [String: Date] = [:]
+    // Peripheral UUIDs explicitly retired because another live link is already
+    // bound to the same logical peer; suppressed from scan/queue reconnects
+    // until expiry so CoreBluetooth doesn't immediately reconnect 100ms later.
+    private var redundantLinkCooldownUntil: [String: Date] = [:]
     private var lastIsolatedAt: Date?
 
     private let initialDynamicRSSIThreshold: Int
     private(set) var dynamicRSSIThreshold: Int
 
     var candidateCount: Int {
-        candidates.count
+        candidatesByID.count
     }
 
     init(
@@ -85,6 +89,11 @@ final class BLEConnectionScheduler<Peripheral> {
         now: Date
     ) -> BLEDiscoveryDecision {
         guard candidate.isConnectable else { return .ignore }
+
+        if let cooldownUntil = redundantLinkCooldownUntil[candidate.peripheralID],
+           now < cooldownUntil {
+            return .ignore
+        }
 
         if candidate.rssi <= dynamicRSSIThreshold {
             enqueue(candidate)
@@ -131,20 +140,15 @@ final class BLEConnectionScheduler<Peripheral> {
     }
 
     func enqueue(_ candidate: BLEConnectionCandidate<Peripheral>) {
-        if let existingIndex = candidates.firstIndex(where: { $0.peripheralID == candidate.peripheralID }) {
-            candidates[existingIndex] = candidate
-        } else {
-            candidates.append(candidate)
-        }
-
-        if candidates.count > 1 {
-            candidates.sort {
-                if $0.rssi != $1.rssi { return $0.rssi > $1.rssi }
-                return $0.discoveredAt < $1.discoveredAt
+        candidatesByID[candidate.peripheralID] = candidate
+        if candidatesByID.count > candidateCap {
+            // Evict the worst candidate (lowest RSSI, tie-breaking on newest discoveredAt).
+            if let worstKey = candidatesByID.min(by: { lhs, rhs in
+                if lhs.value.rssi != rhs.value.rssi { return lhs.value.rssi < rhs.value.rssi }
+                return lhs.value.discoveredAt > rhs.value.discoveredAt
+            })?.key {
+                candidatesByID.removeValue(forKey: worstKey)
             }
-        }
-        if candidates.count > candidateCap {
-            candidates.removeLast(candidates.count - candidateCap)
         }
     }
 
@@ -154,31 +158,30 @@ final class BLEConnectionScheduler<Peripheral> {
         now: Date
     ) -> BLEConnectionQueueDecision<Peripheral> {
         guard connectedOrConnectingCount < maxCentralLinks else { return .none }
-        guard !candidates.isEmpty else { return .none }
+        guard !candidatesByID.isEmpty else { return .none }
 
         if let retryDelay = rateLimitRetryDelay(now: now) {
             return .retryAfter(retryDelay)
         }
 
-        // Sort once by descending score instead of re-sorting on every loop step.
-        if candidates.count > 1 {
-            candidates.sort { score($0, now: now) > score($1, now: now) }
-        }
+        // Sort once by descending score only when actually selecting a connection target.
+        let ordered = candidatesByID.values.sorted { score($0, now: now) > score($1, now: now) }
 
-        var index = 0
-        while index < candidates.count {
-            let candidate = candidates[index]
-            index += 1
+        for candidate in ordered {
+            candidatesByID.removeValue(forKey: candidate.peripheralID)
             guard candidate.isConnectable else { continue }
 
+            if let cooldownUntil = redundantLinkCooldownUntil[candidate.peripheralID],
+               now < cooldownUntil {
+                continue
+            }
+
             if let delay = weakLinkRetryDelay(for: candidate, now: now) {
-                candidates.removeFirst(index)
                 enqueue(candidate)
                 return .retryAfter(delay)
             }
 
             if let delay = disconnectSettleDelay(for: candidate, now: now) {
-                candidates.removeFirst(index)
                 enqueue(candidate)
                 return .retryAfter(delay)
             }
@@ -187,11 +190,9 @@ final class BLEConnectionScheduler<Peripheral> {
                 continue
             }
 
-            candidates.removeFirst(index)
             return .connect(candidate)
         }
 
-        candidates.removeAll(keepingCapacity: true)
         return .none
     }
 
@@ -203,6 +204,16 @@ final class BLEConnectionScheduler<Peripheral> {
         failureCounts[peripheralID] = 0
         recentConnectTimeouts.removeValue(forKey: peripheralID)
         recentDisconnects.removeValue(forKey: peripheralID)
+        redundantLinkCooldownUntil.removeValue(forKey: peripheralID)
+    }
+
+    func recordRedundantLinkRetirement(
+        peripheralID: String,
+        cooldown: TimeInterval = TransportConfig.bleRedundantLinkCooldownSeconds,
+        at now: Date
+    ) {
+        candidatesByID.removeValue(forKey: peripheralID)
+        redundantLinkCooldownUntil[peripheralID] = now.addingTimeInterval(cooldown)
     }
 
     func recordConnectionFailure(peripheralID: String) {
@@ -221,14 +232,16 @@ final class BLEConnectionScheduler<Peripheral> {
     func pruneConnectionTimeouts(before cutoff: Date) {
         recentConnectTimeouts = recentConnectTimeouts.filter { $0.value >= cutoff }
         recentDisconnects = recentDisconnects.filter { $0.value >= cutoff }
+        redundantLinkCooldownUntil = redundantLinkCooldownUntil.filter { $0.value > Date() }
     }
 
     func reset() {
         lastGlobalConnectAttempt = .distantPast
-        candidates.removeAll()
+        candidatesByID.removeAll()
         failureCounts.removeAll()
         recentConnectTimeouts.removeAll()
         recentDisconnects.removeAll()
+        redundantLinkCooldownUntil.removeAll()
         lastIsolatedAt = nil
         dynamicRSSIThreshold = initialDynamicRSSIThreshold
     }
@@ -240,6 +253,9 @@ final class BLEConnectionScheduler<Peripheral> {
         now: Date
     ) -> Int {
         if connectedCount == 0 {
+            // If every live peer link is gone, lift redundant-link suppression
+            // immediately so we can reconnect on whichever UUID answers first.
+            redundantLinkCooldownUntil.removeAll()
             if lastIsolatedAt == nil { lastIsolatedAt = now }
             let isolatedAt = lastIsolatedAt ?? now
             let elapsed = now.timeIntervalSince(isolatedAt)
@@ -254,7 +270,7 @@ final class BLEConnectionScheduler<Peripheral> {
         // ignore window, score bias) — never globally, so one flaky distant peer
         // can't blind us to every other edge-of-range peer.
         var threshold = TransportConfig.bleDynamicRSSIThresholdDefault
-        if connectedOrConnectingLinkCount >= maxCentralLinks || candidates.count >= candidateCap {
+        if connectedOrConnectingLinkCount >= maxCentralLinks || candidatesByID.count >= candidateCap {
             threshold = TransportConfig.bleRSSIConnectedThreshold
         }
 

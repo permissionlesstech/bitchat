@@ -34,7 +34,10 @@ final class ShareViewController: UIViewController {
     private let statusLabel: UILabel = {
         let l = UILabel()
         l.translatesAutoresizingMaskIntoConstraints = false
-        l.font = .systemFont(ofSize: 15, weight: .semibold)
+        let baseDescriptor = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .subheadline)
+        let boldDescriptor = baseDescriptor.withSymbolicTraits(.traitBold) ?? baseDescriptor
+        l.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: UIFont(descriptor: boldDescriptor, size: 0))
+        l.adjustsFontForContentSizeCategory = true
         l.textAlignment = .center
         l.numberOfLines = 0
         l.textColor = .label
@@ -81,16 +84,19 @@ final class ShareViewController: UIViewController {
         }
 
         // Load URL or text asynchronously
-        loadFirstURL(from: providers) { [weak self] url in
+        let itemTitle = item.attributedTitle?.string
+        nonisolated(unsafe) let itemProviders = providers
+        loadFirstURL(from: itemProviders) { [weak self] url in
             guard let self = self else { return }
             if let url = url {
-                self.saveAndFinish(url: url, title: item.attributedTitle?.string)
+                self.saveAndFinish(url: url, title: itemTitle)
             } else {
-                self.loadFirstPlainText(from: providers) { text in
+                self.loadFirstPlainText(from: itemProviders) { [weak self] text in
+                    guard let self = self else { return }
                     if let t = text, !t.isEmpty {
                         // Treat as URL if parseable http(s), else plain text
                         if let u = URL(string: t), ["http", "https"].contains(u.scheme?.lowercased() ?? "") {
-                            self.saveAndFinish(url: u, title: item.attributedTitle?.string)
+                            self.saveAndFinish(url: u, title: itemTitle)
                         } else {
                             self.saveAndFinish(text: t)
                         }
@@ -110,35 +116,43 @@ final class ShareViewController: UIViewController {
         return match?.url
     }
 
-    private func loadFirstURL(from providers: [NSItemProvider], completion: @escaping (URL?) -> Void) {
-        let identifiers = [UTType.url.identifier, "public.url", "public.file-url"]
+    private func loadFirstURL(from providers: [NSItemProvider], completion: @escaping @MainActor @Sendable (URL?) -> Void) {
+        let identifiers = [UTType.url.identifier, "public.url"]
         for provider in providers {
             guard let identifier = identifiers.first(where: { provider.hasItemConformingToTypeIdentifier($0) }) else {
                 continue
             }
             provider.loadItem(forTypeIdentifier: identifier, options: nil) { item, _ in
-                let result: URL?
+                let raw: URL?
                 if let url = item as? URL {
-                    result = url
+                    raw = url
                 } else if let string = item as? String {
-                    result = URL(string: string)
+                    raw = URL(string: string)
                 } else if let data = item as? Data,
                           let string = String(data: data, encoding: .utf8) {
-                    result = URL(string: string)
+                    raw = URL(string: string)
                 } else {
-                    result = nil
+                    raw = nil
                 }
-                DispatchQueue.main.async { completion(result) }
+                // Only stage shareable web URLs; reject local file:// URLs that cannot
+                // be opened or shared meaningfully through the chat composer.
+                let result: URL? = raw.flatMap { url in
+                    guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+                        return nil
+                    }
+                    return url
+                }
+                Task { @MainActor in completion(result) }
             }
             return
         }
-        DispatchQueue.main.async { completion(nil) }
+        Task { @MainActor in completion(nil) }
     }
 
-    private func loadFirstPlainText(from providers: [NSItemProvider], completion: @escaping (String?) -> Void) {
+    private func loadFirstPlainText(from providers: [NSItemProvider], completion: @escaping @MainActor @Sendable (String?) -> Void) {
         let identifier = UTType.plainText.identifier
         guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(identifier) }) else {
-            DispatchQueue.main.async { completion(nil) }
+            Task { @MainActor in completion(nil) }
             return
         }
         provider.loadItem(forTypeIdentifier: identifier, options: nil) { item, _ in
@@ -150,7 +164,7 @@ final class ShareViewController: UIViewController {
             } else {
                 result = nil
             }
-            DispatchQueue.main.async { completion(result) }
+            Task { @MainActor in completion(result) }
         }
     }
 
@@ -190,8 +204,12 @@ final class ShareViewController: UIViewController {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.statusLabel.text = msg
-            // Complete shortly after showing status.
-            DispatchQueue.main.asyncAfter(deadline: .now() + TransportConfig.uiShareExtensionDismissDelaySeconds) { [weak self] in
+            UIAccessibility.post(notification: .announcement, argument: msg)
+            // Give VoiceOver extra time to finish speaking before dismissing the extension.
+            let delay = UIAccessibility.isVoiceOverRunning
+                ? max(TransportConfig.uiShareExtensionDismissDelaySeconds, 4.0)
+                : TransportConfig.uiShareExtensionDismissDelaySeconds
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
             }
         }

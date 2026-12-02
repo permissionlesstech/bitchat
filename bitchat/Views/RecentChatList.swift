@@ -9,16 +9,19 @@
 import BitFoundation
 import SwiftUI
 
-/// "chats" section for the people sheet: direct conversations with people
+/// "Chats" section for the people sheet: direct conversations with people
 /// who are not in any roster above it (offline passersby, geoDMs from a
 /// channel since left). Before this section existed, those threads were
 /// unreachable the moment the unread envelope cleared — still in memory,
 /// no row anywhere in the UI. Renders nothing when there are none.
 struct RecentChatList: View {
+    @Environment(PeerListModel.self) private var peerListModel: PeerListModel?
+    @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
 
     let chats: [RecentChatRow]
     let onTapChat: (PeerID) -> Void
+    var searchQuery: String = ""
 
     private enum Strings {
         static let header = String(localized: "chats.section.header", defaultValue: "chats", comment: "Section header above recent direct conversations in the people sheet")
@@ -34,45 +37,88 @@ struct RecentChatList: View {
         return formatter
     }()
 
+    private var trimmedQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var body: some View {
-        if !chats.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                // Same glyph+label header shape as #mesh / groups.
+        let filteredChats = trimmedQuery.isEmpty
+            ? chats
+            : chats.filter { $0.displayName.localizedCaseInsensitiveContains(trimmedQuery) }
+
+        if !filteredChats.isEmpty {
+            let lastID = filteredChats.last?.id
+            VStack(alignment: .leading, spacing: 8) {
                 PeopleSectionHeader(
                     icon: "bubble.left.and.bubble.right",
                     iconColor: palette.secondary,
-                    title: Strings.header
+                    title: Strings.header,
+                    count: filteredChats.count
                 )
 
-                ForEach(chats) { chat in
-                    HStack(spacing: 4) {
-                        Text(verbatim: chat.displayName)
-                            .bitchatFont(size: 14)
-                            .foregroundColor(palette.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                ThemedCard(padding: 0, spacing: 0) {
+                    ForEach(filteredChats) { chat in
+                        let (base, suffix) = chat.displayName.splitSuffix()
+                        let avatarTint = peerListModel?.colorForPeer(id: chat.peerID, isDark: colorScheme == .dark)
+                            ?? palette.accent
+                        Button {
+                            onTapChat(chat.peerID)
+                        } label: {
+                            HStack(spacing: PeopleRowMetrics.rowSpacing) {
+                                PeopleRowAvatar(
+                                    label: base.isEmpty ? chat.displayName : base,
+                                    tint: avatarTint
+                                )
 
-                        Text(verbatim: Self.relativeFormatter.localizedString(for: chat.lastActivity, relativeTo: Date()))
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.secondary.opacity(0.8))
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 0) {
+                                        Text(base)
+                                            .bitchatFont(size: 15, weight: chat.hasUnread ? .bold : .semibold)
+                                            .foregroundColor(palette.primary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        if !suffix.isEmpty {
+                                            Text(suffix)
+                                                .bitchatFont(size: 13)
+                                                .foregroundColor(palette.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
 
-                        Spacer()
+                                    Text(verbatim: Self.relativeFormatter.localizedString(for: chat.lastActivity, relativeTo: Date()))
+                                        .bitchatFont(size: 12)
+                                        .foregroundColor(palette.secondary)
+                                        .lineLimit(1)
+                                }
 
-                        if chat.hasUnread {
-                            Image(systemName: "envelope.fill")
-                                .font(.bitchatSystem(size: 10))
-                                .foregroundColor(.orange)
-                                .help(Strings.newMessagesTooltip)
+                                Spacer(minLength: 4)
+
+                                if chat.hasUnread {
+                                    Circle()
+                                        .fill(Color.orange)
+                                        .frame(width: 8, height: 8)
+                                        .help(Strings.newMessagesTooltip)
+                                }
+
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                                    .foregroundColor(palette.secondary.opacity(0.6))
+                            }
+                            .padding(.horizontal, PeopleRowMetrics.rowHorizontalPadding)
+                            .padding(.vertical, PeopleRowMetrics.rowVerticalPadding)
+                            .frame(minHeight: PeopleRowMetrics.minRowHeight)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(accessibilityDescription(for: chat))
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityHint(Strings.openChatHint)
+
+                        if chat.id != lastID {
+                            PeopleRowDivider()
                         }
                     }
-                    .padding(.horizontal)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                    .onTapGesture { onTapChat(chat.peerID) }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(accessibilityDescription(for: chat))
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityHint(Strings.openChatHint)
                 }
             }
         }

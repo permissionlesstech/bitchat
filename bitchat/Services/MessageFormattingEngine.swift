@@ -86,8 +86,17 @@ enum MessageFormattingEngine {
                 }
             case UInt8(ascii: "l"), UInt8(ascii: "L"):
                 if !hints.hasLightning {
-                    if i + 1 < count && (utf8[i + 1] | 0x20) == UInt8(ascii: "n") {
-                        hints.hasLightning = true
+                    if i + 3 < count && (utf8[i + 1] | 0x20) == UInt8(ascii: "n") {
+                        let c2 = utf8[i + 2] | 0x20
+                        let c3 = utf8[i + 3] | 0x20
+                        // Match bolt11 ("lnbc", "lntb", "lnbcrt") or lnurl ("lnurl")
+                        // without false positives on ordinary English words like "wellness" or "walnut".
+                        if (c2 == UInt8(ascii: "b") && c3 == UInt8(ascii: "c"))
+                            || (c2 == UInt8(ascii: "t") && c3 == UInt8(ascii: "b"))
+                            || (c2 == UInt8(ascii: "u") && c3 == UInt8(ascii: "r")
+                                && i + 4 < count && (utf8[i + 4] | 0x20) == UInt8(ascii: "l")) {
+                            hints.hasLightning = true
+                        }
                     } else if i + 9 < count
                         && (utf8[i + 1] | 0x20) == UInt8(ascii: "i")
                         && (utf8[i + 2] | 0x20) == UInt8(ascii: "g")

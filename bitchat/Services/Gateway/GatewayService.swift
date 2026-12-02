@@ -148,7 +148,7 @@ final class GatewayService: ObservableObject {
         if !enabled {
             relayEngine.clearQueuesOnDisable()
         }
-        SecureLogger.info("🌐 Gateway mode \(enabled ? "enabled" : "disabled")", category: .session)
+        SecureLogger.info("🌐 Gateway mode \(enabled ? "enabled" : "disabled")", category: .courier)
         onEnabledChanged?(enabled)
     }
 
@@ -168,7 +168,7 @@ final class GatewayService: ObservableObject {
     /// for broadcasts (downlink rebroadcasts from a gateway).
     func handleMeshCarrier(_ payload: Data, from peerID: PeerID, directedToUs: Bool) {
         guard let carrier = NostrCarrierPacket.decode(payload) else {
-            SecureLogger.debug("🌐 Gateway: dropping undecodable carrier from \(peerID.id.prefix(8))…", category: .session)
+            SecureLogger.debug("🌐 Gateway: dropping undecodable carrier from \(peerID.id.prefix(8))…", category: .courier)
             return
         }
         switch carrier.direction {
@@ -210,7 +210,7 @@ final class GatewayService: ObservableObject {
         // a flood of distinct forged/junk deposits is bounded by cheap work,
         // not by main-actor Schnorr verifications.
         guard relayEngine.allowUplinkDeposit(from: depositor) else {
-            SecureLogger.debug("🌐 Gateway: rate-limited uplink deposit from \(depositor.id.prefix(8))…", category: .session)
+            SecureLogger.debug("🌐 Gateway: rate-limited uplink deposit from \(depositor.id.prefix(8))…", category: .courier)
             return
         }
         // Only now pay for cryptographic verification; receivers verify again.
@@ -226,7 +226,7 @@ final class GatewayService: ObservableObject {
         } else {
             accepted = relayEngine.enqueueUplink(depositor: depositor, scope: carrier.geohash, event: event)
             if !accepted {
-                SecureLogger.debug("🌐 Gateway: uplink queue quota reached for \(depositor.id.prefix(8))…", category: .session)
+                SecureLogger.debug("🌐 Gateway: uplink queue quota reached for \(depositor.id.prefix(8))…", category: .courier)
             }
         }
 
@@ -251,7 +251,7 @@ final class GatewayService: ObservableObject {
     private func publish(_ event: NostrEvent, geohash: String) {
         relayEngine.publishedEventIDs.insert(event.id)
         publishToRelays?(event, geohash)
-        SecureLogger.info("🌐 Gateway: published carried event \(event.id.prefix(8))… to relays for #\(geohash)", category: .session)
+        SecureLogger.info("🌐 Gateway: published carried event \(event.id.prefix(8))… to relays for #\(geohash)", category: .courier)
     }
 
     // MARK: - Downlink (gateway role: internet -> mesh)
@@ -307,12 +307,12 @@ final class GatewayService: ObservableObject {
     // MARK: - Downlink (receiver role: carried event arrives over mesh)
 
     private func handleDownlinkBroadcast(_ carrier: NostrCarrierPacket) {
-        guard let event = validatedEvent(from: carrier) else { return }
-        // Mark only AFTER signature verification, so a forged copy carrying a
-        // real event's ID cannot poison the never-republish set, and use the
-        // marking as dedup: the same broadcast relayed along several mesh
-        // paths injects once (the pipeline's Nostr event-ID cache additionally
-        // dedups against our own relay subscription).
+        // Dedup BEFORE Schnorr verify: only verified IDs are ever inserted into
+        // `meshBroadcastEventIDs`, so a forged copy can never poison the set,
+        // while multi-hop BLE duplicates skip redundant MainActor Schnorr checks.
+        guard let event = structurallyValidEvent(from: carrier),
+              !relayEngine.meshBroadcastEventIDs.contains(event.id),
+              event.isValidSignature() else { return }
         guard relayEngine.meshBroadcastEventIDs.insert(event.id) else { return }
         deliverCarriedEvent(event, geohash: carrier.geohash)
     }
@@ -354,22 +354,11 @@ final class GatewayService: ObservableObject {
             return false
         }
         guard sendToGatewayPeer?(payload, gateway) ?? false else { return false }
-        SecureLogger.info("🌐 Gateway: uplinked event \(event.id.prefix(8))… for #\(geohash) via mesh gateway \(gateway.id.prefix(8))…", category: .session)
+        SecureLogger.info("🌐 Gateway: uplinked event \(event.id.prefix(8))… for #\(geohash) via mesh gateway \(gateway.id.prefix(8))…", category: .courier)
         return true
     }
 
     // MARK: - Validation
-
-    /// Structural and cryptographic checks every carried event must pass
-    /// before a gateway publishes it or a receiver displays it. Ordered
-    /// cheap-first; Schnorr verification runs last.
-    private func validatedEvent(from carrier: NostrCarrierPacket) -> NostrEvent? {
-        guard let event = structurallyValidEvent(from: carrier),
-              event.isValidSignature() else {
-            return nil
-        }
-        return event
-    }
 
     /// Event kinds permitted across the BLE <-> Nostr gateway carrier:
     /// kind 20000 (ephemeral geohash chat), kind 1 (Place Feed posts & NIP-10

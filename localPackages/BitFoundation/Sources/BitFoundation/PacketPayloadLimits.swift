@@ -43,10 +43,12 @@
 /// | noiseHandshake               | 96 B (XX with empty payloads, both platforms)                | 4 KiB              |
 /// | leave                        | ≤ 255 B: empty on iOS, nickname from Android Wi-Fi Aware     | 4 KiB              |
 /// | ping, pong                   | 9 B (iOS only)                                               | 4 KiB              |
-/// | unknown / future types       | a v1 frame (65,535 B) stays relayable                        | 128 KiB            |
+/// | unknown / future types       | a v1 frame (65,535 B); decoded but not relayed               | 128 KiB            |
 ///
 /// A future type that needs more than a v1 frame must be added here before it
-/// ships, or current receivers will drop it at decode.
+/// ships, or current receivers will drop it at decode. `BLEService` also drops
+/// a type it does not know instead of relaying it, so a new type sent as one
+/// packet reaches only nodes that know it. Its fragments still relay.
 public enum PacketPayloadLimits {
     /// Raw DEFLATE's hard expansion ceiling: every 258-byte match costs at
     /// least a 1-bit length code plus a 1-bit distance code. A declared

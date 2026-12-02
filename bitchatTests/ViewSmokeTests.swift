@@ -136,12 +136,9 @@ private func installSmokeEnvironment<V: View>(
 private struct ContentPeopleSheetHarness: View {
     let draftModel = ComposerDraftModel()
     @State private var showSidebar = true
-    @State private var selectedMessageSender: String?
-    @State private var selectedMessageSenderID: PeerID?
-    @State private var imagePreviewURL: URL?
     @State private var windowCountPrivate: [PeerID: Int] = [:]
     @State private var isAtBottomPrivate = true
-    @StateObject private var voiceRecordingVM = VoiceRecordingViewModel()
+    @State private var voiceRecordingVM = VoiceRecordingViewModel()
     @FocusState private var isTextFieldFocused: Bool
     @State private var mediaPickerMode: MediaPickerMode?
 
@@ -149,9 +146,6 @@ private struct ContentPeopleSheetHarness: View {
         ContentPeopleSheetView(
             showSidebar: $showSidebar,
             draftModel: draftModel,
-            selectedMessageSender: $selectedMessageSender,
-            selectedMessageSenderID: $selectedMessageSenderID,
-            imagePreviewURL: $imagePreviewURL,
             windowCountPrivate: $windowCountPrivate,
             isAtBottomPrivate: $isAtBottomPrivate,
             isTextFieldFocused: $isTextFieldFocused,
@@ -267,15 +261,60 @@ struct ViewSmokeTests {
 
         viewModel.verifiedFingerprints.insert(verifiedFingerprint)
 
-        let verifiedView = FingerprintView(peerID: verifiedPeer)
-            .environmentObject(featureModels.verificationModel)
-        let pendingView = FingerprintView(peerID: pendingPeer)
-            .environmentObject(featureModels.verificationModel)
+        let verifiedView = installSmokeEnvironment(
+            ContactDetailSheet(
+                peerID: verifiedPeer,
+                conversationPeerID: verifiedPeer,
+                isInDirectChat: true
+            ),
+            featureModels: featureModels
+        )
+        let pendingView = installSmokeEnvironment(
+            ContactDetailSheet(
+                peerID: pendingPeer,
+                conversationPeerID: nil,
+                fallbackDisplayName: "Bob",
+                actions: ContactDetailActions(
+                    onDirectMessage: {},
+                    onMention: { _ in },
+                    onHug: { _ in },
+                    onSlap: { _ in }
+                )
+            ),
+            featureModels: featureModels
+        )
+        let bridgedPeer = PeerID(str: "bridge:0102030405060708")
+        let bridgedSummary = featureModels.privateConversationModel.contactProfileSummary(
+            for: bridgedPeer,
+            fallbackDisplayName: "BridgeAlice"
+        )
+        let bridgedView = installSmokeEnvironment(
+            ContactDetailSheet(
+                peerID: bridgedPeer,
+                conversationPeerID: nil,
+                fallbackDisplayName: "BridgeAlice",
+                actions: ContactDetailActions(onMention: { _ in })
+            ),
+            featureModels: featureModels
+        )
 
         _ = mount(verifiedView)
         _ = mount(pendingView)
+        _ = mount(bridgedView)
 
         #expect(viewModel.verifiedFingerprints.contains(verifiedFingerprint))
+        #expect(bridgedSummary.isBridgedPeer)
+        #expect(!bridgedSummary.canDirectMessage)
+        #expect(!bridgedSummary.canBlock)
+        #expect(bridgedSummary.displayName == "BridgeAlice")
+
+        featureModels.verificationModel.setLocalPetname("PrivateAlias", for: verifiedPeer)
+        let aliasedSummary = featureModels.privateConversationModel.contactProfileSummary(
+            for: verifiedPeer,
+            fallbackDisplayName: "Alice"
+        )
+        #expect(aliasedSummary.displayName == "PrivateAlias")
+        #expect(aliasedSummary.mentionName == "Alice")
     }
 
     @Test
@@ -305,7 +344,7 @@ struct ViewSmokeTests {
                     set: { isPresented = $0 }
                 )
             )
-            .environmentObject(featureModels.verificationModel)
+            .environment(featureModels.verificationModel)
         )
     }
 
@@ -320,17 +359,15 @@ struct ViewSmokeTests {
         _ = mount(
             MeshPeerList(
                 onTapPeer: { _ in },
-                onToggleFavorite: { _ in },
                 onShowFingerprint: { _ in }
             )
-            .environmentObject(featureModels.peerListModel)
+            .environment(featureModels.peerListModel)
         )
         _ = MeshPeerList(
             onTapPeer: { _ in },
-            onToggleFavorite: { _ in },
             onShowFingerprint: { _ in }
         )
-        .environmentObject(featureModels.peerListModel)
+        .environment(featureModels.peerListModel)
 
         transport.peerFingerprints[blockedPeer] = blockedFingerprint
         identityManager.setBlocked(blockedFingerprint, isBlocked: true)
@@ -344,12 +381,50 @@ struct ViewSmokeTests {
         _ = mount(
             MeshPeerList(
                 onTapPeer: { _ in },
-                onToggleFavorite: { _ in },
                 onShowFingerprint: { _ in }
             )
-            .environmentObject(featureModels.peerListModel)
+            .environment(featureModels.peerListModel)
+        )
+        _ = mount(
+            MeshPeerList(
+                onTapPeer: { _ in },
+                onShowFingerprint: { _ in },
+                searchQuery: "ali"
+            )
+            .environment(featureModels.peerListModel)
+        )
+        _ = mount(
+            GroupChatList(
+                groups: [
+                    GroupChatRow(
+                        peerID: PeerID(str: "group_smoke_1"),
+                        name: "crew",
+                        memberCount: 3,
+                        isCreator: true,
+                        hasUnread: true
+                    )
+                ],
+                onTapGroup: { _ in },
+                searchQuery: ""
+            )
+        )
+        _ = mount(
+            RecentChatList(
+                chats: [
+                    RecentChatRow(
+                        peerID: connectedPeer,
+                        displayName: "Alice#1a2b",
+                        hasUnread: true,
+                        lastActivity: Date()
+                    )
+                ],
+                onTapChat: { _ in },
+                searchQuery: ""
+            )
+            .environment(featureModels.peerListModel)
         )
 
+        #expect(PeopleRowMetrics.minRowHeight >= 44)
         #expect(viewModel.hasUnreadMessages(for: blockedPeer))
     }
 
@@ -369,14 +444,8 @@ struct ViewSmokeTests {
                     set: { messageText = $0 }
                 )
             )
-            .environmentObject(featureModels.privateConversationModel)
-            .environmentObject(featureModels.locationChannelsModel)
-        )
-
-        _ = mount(
-            LocationChannelsSheet(isPresented: .constant(true))
-                .environmentObject(featureModels.locationChannelsModel)
-                .environmentObject(featureModels.peerListModel)
+            .environment(featureModels.privateConversationModel)
+            .environment(featureModels.locationChannelsModel)
         )
 
         #expect(messageText == "/f")
@@ -444,7 +513,7 @@ struct ViewSmokeTests {
                 initialTab: .geo,
                 notesManager: noRelayManager
             )
-            .environmentObject(featureModels.locationChannelsModel)
+            .environment(featureModels.locationChannelsModel)
         )
         _ = mount(
             NoticesView(
@@ -453,7 +522,7 @@ struct ViewSmokeTests {
                 initialTab: .geo,
                 notesManager: loadedManager
             )
-            .environmentObject(featureModels.locationChannelsModel)
+            .environment(featureModels.locationChannelsModel)
         )
         _ = mount(
             NoticesView(
@@ -461,7 +530,7 @@ struct ViewSmokeTests {
                 board: board,
                 initialTab: .mesh
             )
-            .environmentObject(featureModels.locationChannelsModel)
+            .environment(featureModels.locationChannelsModel)
         )
 
         #expect(loadedManager.notes.count == 1)
@@ -479,7 +548,7 @@ struct ViewSmokeTests {
         // AppInfoView's settings pane reads LocationChannelsModel from the
         // environment, so it can only render mounted with one installed.
         let appInfo = AppInfoView()
-            .environmentObject(LocationChannelsModel(manager: makeSmokeLocationManager()))
+            .environment(LocationChannelsModel(manager: makeSmokeLocationManager()))
         let header = SectionHeader("app_info.features.title")
         let featureRow = FeatureRow(info: feature)
         let paymentCashu = PaymentChipView(paymentType: .cashu("cashuA_test-token"))
@@ -532,14 +601,9 @@ struct ViewSmokeTests {
         #expect(featureModels.privateConversationModel.selectedHeaderState?.headerPeerID == peerID)
     }
 
-    @Test("Root Bluetooth alert waits for location and notices sheets")
+    @Test("Root Bluetooth alert waits for notices sheet")
     func rootBluetoothAlertGuard_includesHeaderSheets() {
         #expect(!ContentRootModalPresentationState().hasPresentation)
-        #expect(
-            ContentRootModalPresentationState(
-                isLocationChannelsSheetPresented: true
-            ).hasPresentation
-        )
         #expect(
             ContentRootModalPresentationState(
                 isNoticesSheetPresented: true
@@ -636,6 +700,12 @@ struct ViewSmokeTests {
         let geohashPeopleList = GeohashPeopleList(
             onTapPerson: {}
         )
+        let filteredGeohashPeopleList = GeohashPeopleList(
+            onTapPerson: {},
+            searchQuery: "alice"
+        )
+        #expect(geohashPeopleList == GeohashPeopleList(onTapPerson: {}))
+        #expect(geohashPeopleList != filteredGeohashPeopleList)
         let truncatableMessage = BitchatMessage(
             sender: viewModel.nickname,
             content: String(repeating: "verylongtoken ", count: 160),
@@ -657,10 +727,10 @@ struct ViewSmokeTests {
             deliveryStatus: .partiallyDelivered(reached: 1, total: 2)
         )
 
-        _ = mount(geohashPeopleList.environmentObject(featureModels.peerListModel))
-        _ = mount(geohashPeopleList.environmentObject(featureModels.peerListModel))
-        _ = mount(TextMessageView(message: truncatableMessage).environmentObject(featureModels.conversationUIModel))
-        _ = mount(TextMessageView(message: paymentMessage).environmentObject(featureModels.conversationUIModel))
+        _ = mount(geohashPeopleList.environment(featureModels.peerListModel))
+        _ = mount(geohashPeopleList.environment(featureModels.peerListModel))
+        _ = mount(TextMessageView(message: truncatableMessage).environment(featureModels.conversationUIModel))
+        _ = mount(TextMessageView(message: paymentMessage).environment(featureModels.conversationUIModel))
 
         #expect(truncatableMessage.content.count > TransportConfig.uiLongMessageLengthThreshold)
         #expect(paymentMessage.content.contains("lightning:") && paymentMessage.content.contains("cashu"))
@@ -775,8 +845,7 @@ struct ViewSmokeTests {
 
         let mediaRow = MediaMessageView(
             message: message,
-            media: .image(URL(fileURLWithPath: "/tmp/never-loaded.jpg")),
-            imagePreviewURL: .constant(nil)
+            media: .image(URL(fileURLWithPath: "/tmp/never-loaded.jpg"))
         )
         #expect(deliveryStatusSnapshot(of: mediaRow) == read)
     }
@@ -957,8 +1026,8 @@ struct ViewSmokeTests {
         let (viewModel, _, _) = makeSmokeViewModel()
         let featureModels = makeSmokeFeatureModels(for: viewModel)
 
-        // Reproduce the exact #mesh state from field testing:
-        // 1 system header + 6 archived echoes, then append a taller voice-note-sized message.
+        // Reproduce a genuinely short #mesh timeline under Liquid Glass bubbles:
+        // 1 system header + 3 archived echoes, then append a taller multi-line message.
         var archived: [BitchatMessage] = [
             BitchatMessage(
                 id: "hdr-1",
@@ -968,7 +1037,7 @@ struct ViewSmokeTests {
                 isRelay: false
             )
         ]
-        for i in 0..<6 {
+        for i in 0..<3 {
             archived.append(
                 BitchatMessage(
                     id: "echo-\(i)",
@@ -1014,10 +1083,13 @@ struct ViewSmokeTests {
             }
             let contentZeroY = sv.convert(CGPoint.zero, to: window).y
             let safeTop = host.view.safeAreaInsets.top
-            #expect(
-                contentZeroY >= safeTop + 40 && contentZeroY <= safeTop + maxExtraTop,
-                "\(label): First message drifted to \(contentZeroY) (safeTop=\(safeTop), offset=\(sv.contentOffset), adjInset=\(sv.adjustedContentInset), size=\(sv.contentSize))"
-            )
+            let visibleHeight = sv.bounds.height - sv.adjustedContentInset.top - sv.adjustedContentInset.bottom
+            if sv.contentSize.height <= visibleHeight + 1 {
+                #expect(
+                    contentZeroY >= safeTop + 40 && contentZeroY <= safeTop + maxExtraTop,
+                    "\(label): First message drifted to \(contentZeroY) (safeTop=\(safeTop), offset=\(sv.contentOffset), adjInset=\(sv.adjustedContentInset), size=\(sv.contentSize))"
+                )
+            }
             #expect(
                 sv.contentOffset.y >= -sv.adjustedContentInset.top - 0.5,
                 "\(label): ScrollView overscrolled past top (offset=\(sv.contentOffset), adjInset=\(sv.adjustedContentInset))"
@@ -1088,5 +1160,194 @@ struct ViewSmokeTests {
             let url = try #require(URL(string: raw))
             #expect(!MessageListExternalURLPolicy.isAllowed(url), "Expected \(raw) to be blocked")
         }
+    }
+
+    #if os(iOS)
+    @Test("Duo book split layout mounts all 4 tabs cleanly in Glass and Matrix themes")
+    func duoBookSplitAllTabsMount() {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let featureModels = makeSmokeFeatureModels(for: viewModel)
+        let themes: [AppTheme] = [.liquidGlass, .matrix]
+        let tabs: [AppRootTab] = [.chats, .nearby, .places, .settings]
+
+        for theme in themes {
+            for tab in tabs {
+                let view = installSmokeEnvironment(
+                    ContentView(initialTab: tab)
+                        .environment(\.appTheme, theme)
+                        .environment(\.horizontalSizeClass, .regular)
+                        .frame(width: 951, height: 669),
+                    featureModels: featureModels
+                )
+                let host = mount(view)
+                _ = host
+            }
+        }
+    }
+
+    @Test("Duo Flex tabletop layout mounts Walkie-Talkie and Verification cleanly")
+    func duoFlexTabletopViewsMount() {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let featureModels = makeSmokeFeatureModels(for: viewModel)
+        let flex = ContentFlexLayout(topHeight: 455, gapHeight: 40, bottomHeight: 455)
+        let voiceVM = VoiceRecordingViewModel()
+
+        let walkie = installSmokeEnvironment(
+            WalkieTalkieSheetView(voiceRecordingVM: voiceVM)
+                .environment(\.contentFlexLayout, flex)
+                .frame(width: 669, height: 950),
+            featureModels: featureModels
+        )
+        _ = mount(walkie)
+
+        let verify = VerificationSheetView(isPresented: .constant(true))
+            .environment(featureModels.verificationModel)
+            .environment(\.contentFlexLayout, flex)
+            .frame(width: 669, height: 950)
+        _ = mount(verify)
+    }
+    #endif
+
+    @Test("ImagePreviewZoomPolicy clamps pan offsets, anchors double-tap zoom, and evaluates swipe-down dismiss")
+    func imagePreviewZoomPolicy_geometryAndGestures() {
+        let container = CGSize(width: 400, height: 800)
+        let landscape = CGSize(width: 1600, height: 800) // fits to 400 x 200
+
+        let fitted = ImagePreviewZoomPolicy.fittedImageSize(imageSize: landscape, in: container)
+        #expect(fitted == CGSize(width: 400, height: 200))
+
+        // At 1x zoom, pan is always clamped to zero.
+        let unzoomed = ImagePreviewZoomPolicy.clampedOffset(
+            CGSize(width: 120, height: -80),
+            scale: 1.0,
+            imageSize: landscape,
+            containerSize: container
+        )
+        #expect(unzoomed == .zero)
+
+        // At 2.5x zoom on 400x200 in 400x800: scaled is 1000x500 -> maxX = 300, maxY = 0.
+        let clampedLandscape = ImagePreviewZoomPolicy.clampedOffset(
+            CGSize(width: 500, height: 200),
+            scale: 2.5,
+            imageSize: landscape,
+            containerSize: container
+        )
+        #expect(clampedLandscape == CGSize(width: 300, height: 0))
+
+        // Double-tapping right of center shifts image left (negative x) and clamps within bounds.
+        let rightTapOffset = ImagePreviewZoomPolicy.doubleTapZoomOffset(
+            tapLocation: CGPoint(x: 350, y: 400),
+            containerSize: container,
+            targetScale: ImagePreviewZoomPolicy.doubleTapScale,
+            imageSize: landscape
+        )
+        #expect(rightTapOffset.width < 0)
+        #expect(rightTapOffset.width >= -300)
+        #expect(rightTapOffset.height == 0)
+
+        // Swipe-down dismiss requires downward predominantly-vertical motion past threshold.
+        #expect(ImagePreviewZoomPolicy.shouldDismiss(
+            translation: CGSize(width: 10, height: 120),
+            predictedEndTranslation: CGSize(width: 10, height: 130)
+        ))
+        #expect(ImagePreviewZoomPolicy.shouldDismiss(
+            translation: CGSize(width: 0, height: 45),
+            predictedEndTranslation: CGSize(width: 0, height: 180)
+        ))
+        #expect(!ImagePreviewZoomPolicy.shouldDismiss(
+            translation: CGSize(width: 140, height: 60),
+            predictedEndTranslation: CGSize(width: 220, height: 80)
+        ))
+        #expect(!ImagePreviewZoomPolicy.shouldDismiss(
+            translation: CGSize(width: 0, height: -150),
+            predictedEndTranslation: CGSize(width: 0, height: -220)
+        ))
+
+        // Backdrop dims and image subtly shrinks during downward drag.
+        #expect(ImagePreviewZoomPolicy.dismissBackdropOpacity(for: 0) == 1.0)
+        #expect(ImagePreviewZoomPolicy.dismissBackdropOpacity(for: 150) < 1.0)
+        #expect(ImagePreviewZoomPolicy.dismissBackdropOpacity(for: 600) == 0.25)
+        #expect(ImagePreviewZoomPolicy.dismissScale(for: 0) == 1.0)
+        #expect(ImagePreviewZoomPolicy.dismissScale(for: 300) < 1.0)
+    }
+
+    @Test("Image preview host and lightbox mount cleanly and route OpenImagePreviewAction")
+    func imagePreviewHost_andActionSmoke() throws {
+        var openedURL: URL?
+        let sampleURL = try makeTemporaryImageURL()
+        defer { try? FileManager.default.removeItem(at: sampleURL) }
+
+        let action = OpenImagePreviewAction { openedURL = $0 }
+        action(sampleURL)
+        #expect(openedURL == sampleURL)
+
+        #expect(
+            ContentRootModalPresentationState(isImagePreviewPresented: true).hasPresentation
+        )
+        #expect(
+            ContentPeopleSheetModalPresentationState(isImagePreviewPresented: true).hasPresentation
+        )
+
+        _ = mount(ImagePreviewView(url: sampleURL))
+        _ = mount(Text("Hosted").imagePreviewHost(isPresented: .constant(false)))
+    }
+
+    @Test("PrivateMessageListView advances timelineRevision across in-place delivery status transitions")
+    func privateMessageListView_advancesRevisionOnStatusOnlyTransitions() {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let models = makeSmokeFeatureModels(for: viewModel)
+        let peerID = PeerID(str: "0123456789abcdef")
+
+        viewModel.conversations.setSelectedPrivatePeer(peerID)
+        let message = BitchatMessage(
+            id: "status-refresh-1",
+            sender: viewModel.nickname,
+            content: "hello",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "lulu",
+            senderPeerID: viewModel.meshService.myPeerID,
+            deliveryStatus: .sending
+        )
+        viewModel.conversations.append(message, to: .directPeer(peerID))
+
+        struct Host: View {
+            let peerID: PeerID
+            let models: SmokeFeatureModels
+            @State private var isAtBottom = true
+            @State private var windowCount: [PeerID: Int] = [:]
+            @State private var showSidebar = false
+            @FocusState private var isTextFieldFocused: Bool
+
+            var body: some View {
+                PrivateMessageListView(
+                    privatePeer: peerID,
+                    isAtBottom: $isAtBottom,
+                    windowCountPrivate: $windowCount,
+                    showSidebar: $showSidebar,
+                    isTextFieldFocused: $isTextFieldFocused
+                )
+                .installAppEnvironment(models.environmentModels)
+            }
+        }
+
+        _ = mount(Host(peerID: peerID, models: models))
+
+        let revAfterAppend = models.privateInboxModel.selectedTimelineRevision
+        #expect(viewModel.conversations.setDeliveryStatus(.sent, forMessageID: message.id, in: .directPeer(peerID)))
+        let revAfterSent = models.privateInboxModel.selectedTimelineRevision
+        #expect(revAfterSent == revAfterAppend + 1)
+
+        #expect(viewModel.conversations.setDeliveryStatus(.delivered(to: "lulu", at: Date()), forMessageID: message.id, in: .directPeer(peerID)))
+        let revAfterDelivered = models.privateInboxModel.selectedTimelineRevision
+        #expect(revAfterDelivered == revAfterSent + 1)
+
+        #expect(viewModel.conversations.setDeliveryStatus(.read(by: "lulu", at: Date()), forMessageID: message.id, in: .directPeer(peerID)))
+        let revAfterRead = models.privateInboxModel.selectedTimelineRevision
+        #expect(revAfterRead == revAfterDelivered + 1)
+
+        #expect(models.privateInboxModel.messages(for: peerID).count == 1)
+        _ = mount(Host(peerID: peerID, models: models))
     }
 }

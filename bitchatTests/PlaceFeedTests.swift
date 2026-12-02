@@ -478,7 +478,7 @@ struct PlaceFeedManagerTests {
             isTeleported: false,
             notesManager: manager
         )
-        .environmentObject(locationModel)
+        .environment(locationModel)
 
         let rootNote = LocationNotesManager.Note(
             id: String(repeating: "a", count: 64),

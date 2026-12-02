@@ -5,6 +5,7 @@
 // Tor lifecycle handling for ChatViewModel
 //
 
+import BitLogger
 import Foundation
 import Combine
 import Tor
@@ -15,8 +16,10 @@ extension ChatViewModel {
     
     func handleTorWillStart() {
         Task { @MainActor in
-            // A fresh attempt can stall again, so let it be reported again.
+            // A fresh attempt can stall again, so let it be reported again,
+            // and clear any stale blocked banner from a prior stalled attempt.
             self.torStallAnnounced = false
+            self.torBlocked = false
             if !self.torStatusAnnounced && TorManager.shared.torEnforced {
                 self.torStatusAnnounced = true
                 // Post only in geohash channels (queue if not active)
@@ -29,6 +32,8 @@ extension ChatViewModel {
 
     func handleTorWillRestart() {
         Task { @MainActor in
+            self.torStallAnnounced = false
+            self.torBlocked = false
             self.torRestartPending = true
             // Post only in geohash channels (queue if not active)
             self.addGeohashOnlySystemMessage(
@@ -69,6 +74,10 @@ extension ChatViewModel {
             // runtime preference is what says whether anyone is waiting on
             // Tor. Turning Tor off mid-bootstrap must not read as blocking.
             guard NetworkActivationService.persistedTorPreference(in: self.userDefaults) else { return }
+            let summary = TorManager.shared.bootstrapSummary
+            if !summary.isEmpty {
+                SecureLogger.warning("ChatViewModel: Tor bootstrap stalled (\(summary))", category: .tor)
+            }
             self.torBlocked = true
             guard !self.torStallAnnounced else { return }
             self.torStallAnnounced = true

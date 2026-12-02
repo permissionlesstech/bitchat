@@ -2,18 +2,22 @@
 //!
 //! Implements a minimal SOCKS5 server that forwards connections through Tor.
 
+use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use arti_client::{TorClient, IntoTorAddr};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use arti_client::{IntoTorAddr, IsolationToken, StreamPrefs, TorAddr, TorClient};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tor_rtcompat::PreferredRuntime;
 
 // SOCKS5 constants
 const SOCKS5_VERSION: u8 = 0x05;
 const SOCKS5_AUTH_NONE: u8 = 0x00;
+const SOCKS5_AUTH_USERPASS: u8 = 0x02;
+const SOCKS5_USERPASS_VERSION: u8 = 0x01;
 const SOCKS5_CMD_CONNECT: u8 = 0x01;
 const SOCKS5_ATYP_IPV4: u8 = 0x01;
 const SOCKS5_ATYP_DOMAIN: u8 = 0x03;
@@ -21,17 +25,102 @@ const SOCKS5_ATYP_IPV6: u8 = 0x04;
 const SOCKS5_REP_SUCCESS: u8 = 0x00;
 const SOCKS5_REP_FAILURE: u8 = 0x01;
 const SOCKS5_REP_CONN_REFUSED: u8 = 0x05;
+const SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_ISOLATION_TOKENS: usize = 256;
+
+/// Maps SOCKS5 RFC 1929 `(username, password)` credentials to Arti circuit
+/// `IsolationToken`s so callers can isolate Tor circuits per context (e.g. DM
+/// vs geohash vs Blossom vs directory) via standard `CFNetwork` SOCKS auth.
+#[derive(Default)]
+pub struct IsolationRegistry {
+    tokens: Mutex<HashMap<(Vec<u8>, Vec<u8>), IsolationToken>>,
+}
+
+impl IsolationRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn token_for(&self, key: (Vec<u8>, Vec<u8>)) -> IsolationToken {
+        let Ok(mut map) = self.tokens.lock() else {
+            return IsolationToken::new();
+        };
+        if let Some(existing) = map.get(&key) {
+            return *existing;
+        }
+        if map.len() >= MAX_ISOLATION_TOKENS {
+            map.clear();
+        }
+        let token = IsolationToken::new();
+        map.insert(key, token);
+        token
+    }
+}
+
+#[derive(Debug)]
+struct ParsedSocksRequest {
+    tor_addr: TorAddr,
+    isolation_key: Option<(Vec<u8>, Vec<u8>)>,
+}
 
 /// Handle a single SOCKS5 connection
 pub async fn handle_socks_connection(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     client: Arc<TorClient<PreferredRuntime>>,
+    isolation: Arc<IsolationRegistry>,
 ) -> io::Result<()> {
     // Disable Nagle on the local loopback socket to avoid delayed-ACK stalls on
     // small SOCKS5 handshake replies and WebSocket control/event frames.
     let _ = stream.set_nodelay(true);
 
+    // Bound the local SOCKS5 greeting + request handshake so a stalled client
+    // cannot leak tasks or file descriptors indefinitely.
+    let parsed = tokio::time::timeout(
+        SOCKS5_HANDSHAKE_TIMEOUT,
+        read_socks5_request(&mut stream, peer_addr),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out"))??;
+
+    let connect_result = if let Some(key) = parsed.isolation_key {
+        let mut prefs = StreamPrefs::new();
+        prefs.set_isolation(isolation.token_for(key));
+        client.connect_with_prefs(parsed.tor_addr, &prefs).await
+    } else {
+        client.connect(parsed.tor_addr).await
+    };
+
+    let mut tor_stream = match connect_result {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!("Tor connect failed: {}", e);
+            send_reply(&mut stream, SOCKS5_REP_CONN_REFUSED).await?;
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                e.to_string(),
+            ));
+        }
+    };
+
+    // Send success reply
+    // Reply: VER | REP | RSV | ATYP | BND.ADDR | BND.PORT
+    // We use 0.0.0.0:0 as the bound address since we're proxying
+    send_reply(&mut stream, SOCKS5_REP_SUCCESS).await?;
+
+    // Full-duplex bidirectional copy that preserves TCP half-close semantics
+    // (client EOF propagates shutdown to Tor without truncating the response).
+    if let Err(e) = proxy_bidirectional(&mut stream, &mut tor_stream).await {
+        tracing::debug!("SOCKS bidirectional copy error for {}: {}", peer_addr, e);
+    }
+
+    Ok(())
+}
+
+async fn read_socks5_request<S>(stream: &mut S, peer_addr: SocketAddr) -> io::Result<ParsedSocksRequest>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // --- Greeting ---
     // Client sends: VER | NMETHODS | METHODS
     let mut greeting = [0u8; 2];
@@ -48,18 +137,47 @@ pub async fn handle_socks_connection(
     let mut methods = vec![0u8; nmethods];
     stream.read_exact(&mut methods).await?;
 
-    // We only support no-auth
-    if !methods.contains(&SOCKS5_AUTH_NONE) {
+    // Prefer RFC 1929 username/password when offered so callers can pass
+    // per-context circuit isolation tokens; fall back to no-auth.
+    let isolation_key = if methods.contains(&SOCKS5_AUTH_USERPASS) {
+        stream.write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_USERPASS]).await?;
+
+        let mut auth_hdr = [0u8; 2];
+        stream.read_exact(&mut auth_hdr).await?;
+        if auth_hdr[0] != SOCKS5_USERPASS_VERSION {
+            stream.write_all(&[SOCKS5_USERPASS_VERSION, 0x01]).await?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid SOCKS5 auth version",
+            ));
+        }
+        let ulen = auth_hdr[1] as usize;
+        let mut uname = vec![0u8; ulen];
+        stream.read_exact(&mut uname).await?;
+
+        let mut plen_buf = [0u8; 1];
+        stream.read_exact(&mut plen_buf).await?;
+        let plen = plen_buf[0] as usize;
+        let mut passwd = vec![0u8; plen];
+        stream.read_exact(&mut passwd).await?;
+
+        stream.write_all(&[SOCKS5_USERPASS_VERSION, 0x00]).await?;
+        if uname.is_empty() && passwd.is_empty() {
+            None
+        } else {
+            Some((uname, passwd))
+        }
+    } else if methods.contains(&SOCKS5_AUTH_NONE) {
+        stream.write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NONE]).await?;
+        None
+    } else {
         // Send failure: no acceptable methods
         stream.write_all(&[SOCKS5_VERSION, 0xFF]).await?;
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "No acceptable auth methods",
         ));
-    }
-
-    // Accept no-auth
-    stream.write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NONE]).await?;
+    };
 
     // --- Request ---
     // Client sends: VER | CMD | RSV | ATYP | DST.ADDR | DST.PORT
@@ -78,23 +196,28 @@ pub async fn handle_socks_connection(
 
     if cmd != SOCKS5_CMD_CONNECT {
         // We only support CONNECT
-        send_reply(&mut stream, SOCKS5_REP_FAILURE).await?;
+        send_reply(stream, SOCKS5_REP_FAILURE).await?;
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Only CONNECT supported",
         ));
     }
 
-    // Parse destination address
-    let (dest_host, dest_port) = match atyp {
+    // Parse destination address directly into typed TorAddr without string formatting.
+    let tor_addr_result = match atyp {
         SOCKS5_ATYP_IPV4 => {
             let mut addr = [0u8; 4];
             stream.read_exact(&mut addr).await?;
             let mut port_buf = [0u8; 2];
             stream.read_exact(&mut port_buf).await?;
             let port = u16::from_be_bytes(port_buf);
-            let host = format!("{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3]);
-            (host, port)
+            if port == 0 {
+                Err("Port 0 is not allowed".to_string())
+            } else {
+                (Ipv4Addr::from(addr).to_string(), port)
+                    .into_tor_addr()
+                    .map_err(|e| e.to_string())
+            }
         }
         SOCKS5_ATYP_DOMAIN => {
             let mut len_buf = [0u8; 1];
@@ -105,8 +228,7 @@ pub async fn handle_socks_connection(
             let mut port_buf = [0u8; 2];
             stream.read_exact(&mut port_buf).await?;
             let port = u16::from_be_bytes(port_buf);
-            let host = String::from_utf8_lossy(&domain).to_string();
-            (host, port)
+            build_domain_tor_addr(&domain, port)
         }
         SOCKS5_ATYP_IPV6 => {
             let mut addr = [0u8; 16];
@@ -114,16 +236,16 @@ pub async fn handle_socks_connection(
             let mut port_buf = [0u8; 2];
             stream.read_exact(&mut port_buf).await?;
             let port = u16::from_be_bytes(port_buf);
-            // Format IPv6 address
-            let segments: Vec<String> = addr
-                .chunks(2)
-                .map(|c| format!("{:02x}{:02x}", c[0], c[1]))
-                .collect();
-            let host = format!("[{}]", segments.join(":"));
-            (host, port)
+            if port == 0 {
+                Err("Port 0 is not allowed".to_string())
+            } else {
+                (Ipv6Addr::from(addr).to_string(), port)
+                    .into_tor_addr()
+                    .map_err(|e| e.to_string())
+            }
         }
         _ => {
-            send_reply(&mut stream, SOCKS5_REP_FAILURE).await?;
+            send_reply(stream, SOCKS5_REP_FAILURE).await?;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Unsupported address type",
@@ -131,75 +253,48 @@ pub async fn handle_socks_connection(
         }
     };
 
-    tracing::debug!("SOCKS5 CONNECT from {} to {}:{}", peer_addr, dest_host, dest_port);
-
-    // Connect through Tor
-    let tor_addr = format!("{}:{}", dest_host, dest_port);
-    let tor_addr = match tor_addr.as_str().into_tor_addr() {
-        Ok(a) => a,
+    match tor_addr_result {
+        Ok(addr) => {
+            tracing::debug!("SOCKS5 CONNECT from {} to {:?}", peer_addr, addr);
+            Ok(ParsedSocksRequest {
+                tor_addr: addr,
+                isolation_key,
+            })
+        }
         Err(e) => {
             tracing::debug!("Invalid Tor address: {}", e);
-            send_reply(&mut stream, SOCKS5_REP_FAILURE).await?;
-            return Err(io::Error::new(
+            send_reply(stream, SOCKS5_REP_FAILURE).await?;
+            Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Invalid Tor address: {}", e),
-            ));
-        }
-    };
-
-    let tor_stream = match client.connect(tor_addr).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::debug!("Tor connect failed: {}", e);
-            send_reply(&mut stream, SOCKS5_REP_CONN_REFUSED).await?;
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                e.to_string(),
-            ));
-        }
-    };
-
-    // Send success reply
-    // Reply: VER | REP | RSV | ATYP | BND.ADDR | BND.PORT
-    // We use 0.0.0.0:0 as the bound address since we're proxying
-    let reply = [
-        SOCKS5_VERSION,
-        SOCKS5_REP_SUCCESS,
-        0x00, // RSV
-        SOCKS5_ATYP_IPV4,
-        0, 0, 0, 0, // BND.ADDR
-        0, 0, // BND.PORT
-    ];
-    stream.write_all(&reply).await?;
-
-    // Bidirectional copy
-    let (mut client_read, mut client_write) = stream.into_split();
-    let (mut tor_read, mut tor_write) = tor_stream.split();
-
-    let client_to_tor = async {
-        tokio::io::copy(&mut client_read, &mut tor_write).await
-    };
-    let tor_to_client = async {
-        tokio::io::copy(&mut tor_read, &mut client_write).await
-    };
-
-    tokio::select! {
-        result = client_to_tor => {
-            if let Err(e) = result {
-                tracing::debug!("Client to Tor copy error: {}", e);
-            }
-        }
-        result = tor_to_client => {
-            if let Err(e) = result {
-                tracing::debug!("Tor to client copy error: {}", e);
-            }
+            ))
         }
     }
-
-    Ok(())
 }
 
-async fn send_reply(stream: &mut TcpStream, rep: u8) -> io::Result<()> {
+fn build_domain_tor_addr(domain: &[u8], port: u16) -> Result<TorAddr, String> {
+    if domain.is_empty() || port == 0 {
+        return Err("Empty domain or port 0".to_string());
+    }
+    let host = std::str::from_utf8(domain).map_err(|_| "Non-UTF8 domain".to_string())?;
+    if host.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b':') {
+        return Err("Invalid characters in domain".to_string());
+    }
+    (host, port).into_tor_addr().map_err(|e| e.to_string())
+}
+
+async fn proxy_bidirectional<A, B>(a: &mut A, b: &mut B) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    tokio::io::copy_bidirectional(a, b).await
+}
+
+async fn send_reply<S>(stream: &mut S, rep: u8) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let reply = [
         SOCKS5_VERSION,
         rep,
@@ -209,4 +304,125 @@ async fn send_reply(stream: &mut TcpStream, rep: u8) -> io::Result<()> {
         0, 0, // BND.PORT
     ];
     stream.write_all(&reply).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn proxy_bidirectional_preserves_response_after_client_half_close() {
+        let (mut client_end, mut proxy_client) = tokio::io::duplex(256);
+        let (mut proxy_remote, mut remote_end) = tokio::io::duplex(256);
+
+        let proxy = tokio::spawn(async move {
+            proxy_bidirectional(&mut proxy_client, &mut proxy_remote).await
+        });
+
+        // Client sends request and half-closes its write side before server replies.
+        client_end.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        client_end.shutdown().await.unwrap();
+
+        // Remote reads until EOF, then writes the full response.
+        let mut req = Vec::new();
+        remote_end.read_to_end(&mut req).await.unwrap();
+        assert_eq!(req, b"GET / HTTP/1.0\r\n\r\n");
+
+        remote_end.write_all(b"HTTP/1.0 200 OK\r\n\r\nhello").await.unwrap();
+        remote_end.shutdown().await.unwrap();
+
+        // Client must still receive the entire response after half-closing.
+        let mut resp = Vec::new();
+        client_end.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"HTTP/1.0 200 OK\r\n\r\nhello");
+
+        let (c_to_r, r_to_c) = proxy.await.unwrap().unwrap();
+        assert_eq!(c_to_r, 18);
+        assert_eq!(r_to_c, 24);
+    }
+
+    #[test]
+    fn build_domain_tor_addr_validates_host_and_port() {
+        assert!(build_domain_tor_addr(b"relay.damus.io", 443).is_ok());
+        assert!(build_domain_tor_addr(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion", 443).is_ok());
+        assert!(build_domain_tor_addr(b"", 443).is_err());
+        assert!(build_domain_tor_addr(b"relay.damus.io", 0).is_err());
+        assert!(build_domain_tor_addr(b"evil.com:80", 443).is_err());
+        assert!(build_domain_tor_addr(b"bad host", 443).is_err());
+        assert!(build_domain_tor_addr(b"\xff\xfe", 443).is_err());
+    }
+
+    #[tokio::test]
+    async fn socks5_handshake_rejects_port_zero_with_failure_reply() {
+        let (mut client_end, mut server_end) = tokio::io::duplex(256);
+        let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+
+        let server = tokio::spawn(async move {
+            read_socks5_request(&mut server_end, peer).await
+        });
+
+        client_end.write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE]).await.unwrap();
+        let mut method_reply = [0u8; 2];
+        client_end.read_exact(&mut method_reply).await.unwrap();
+        assert_eq!(method_reply, [SOCKS5_VERSION, SOCKS5_AUTH_NONE]);
+
+        // CONNECT 127.0.0.1:0 -> must fail with SOCKS5_REP_FAILURE
+        client_end
+            .write_all(&[SOCKS5_VERSION, SOCKS5_CMD_CONNECT, 0, SOCKS5_ATYP_IPV4, 1, 2, 3, 4, 0, 0])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        client_end.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], SOCKS5_REP_FAILURE);
+
+        let err = server.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn socks5_userpass_extracts_isolation_key_and_registry_isolates_distinct_keys() {
+        let (mut client_end, mut server_end) = tokio::io::duplex(256);
+        let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+
+        let server = tokio::spawn(async move {
+            read_socks5_request(&mut server_end, peer).await
+        });
+
+        // Offer both no-auth and RFC 1929 userpass -> server prefers userpass.
+        client_end
+            .write_all(&[SOCKS5_VERSION, 2, SOCKS5_AUTH_NONE, SOCKS5_AUTH_USERPASS])
+            .await
+            .unwrap();
+        let mut method_reply = [0u8; 2];
+        client_end.read_exact(&mut method_reply).await.unwrap();
+        assert_eq!(method_reply, [SOCKS5_VERSION, SOCKS5_AUTH_USERPASS]);
+
+        // Send RFC 1929 credentials: user="geo:9q8yy", pass="s1"
+        let mut auth = vec![SOCKS5_USERPASS_VERSION, 9];
+        auth.extend_from_slice(b"geo:9q8yy");
+        auth.push(2);
+        auth.extend_from_slice(b"s1");
+        client_end.write_all(&auth).await.unwrap();
+
+        let mut auth_reply = [0u8; 2];
+        client_end.read_exact(&mut auth_reply).await.unwrap();
+        assert_eq!(auth_reply, [SOCKS5_USERPASS_VERSION, 0x00]);
+
+        // CONNECT relay.damus.io:443
+        let host = b"relay.damus.io";
+        let mut req = vec![SOCKS5_VERSION, SOCKS5_CMD_CONNECT, 0, SOCKS5_ATYP_DOMAIN, host.len() as u8];
+        req.extend_from_slice(host);
+        req.extend_from_slice(&443u16.to_be_bytes());
+        client_end.write_all(&req).await.unwrap();
+
+        let parsed = server.await.unwrap().unwrap();
+        assert_eq!(parsed.isolation_key, Some((b"geo:9q8yy".to_vec(), b"s1".to_vec())));
+
+        let registry = IsolationRegistry::new();
+        let t1 = registry.token_for((b"geo:9q8yy".to_vec(), b"s1".to_vec()));
+        let t2 = registry.token_for((b"geo:9q8yy".to_vec(), b"s1".to_vec()));
+        let t3 = registry.token_for((b"dm".to_vec(), b"s1".to_vec()));
+        assert_eq!(t1, t2);
+        assert_ne!(t1, t3);
+    }
 }

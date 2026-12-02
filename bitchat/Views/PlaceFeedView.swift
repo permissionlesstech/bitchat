@@ -24,7 +24,7 @@ struct PlaceFeedView: View {
     /// Optional injected manager for tests and previews; live use pools via `LocationNotesPool`.
     let injectedNotesManager: LocationNotesManager?
 
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ThemedPalette private var palette
@@ -33,9 +33,8 @@ struct PlaceFeedView: View {
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var sort: PlaceFeedSort = .latest
     @State private var filter: PlaceFeedFilter = .all
-    @State private var draft = ""
-    /// Days until the post fades; `0` means permanent (no NIP-40 expiration tag).
-    @State private var expiryDays = 0
+    /// Lifetime until the post fades; defaults to the user's last choice (or permanent `∞`).
+    @State private var expiry: PostExpiry = PostExpiry.lastUsed(allowsPermanent: true)
     @State private var identityMode: PostingIdentityMode = .placePersona
     @State private var showPublicProfileSheet = false
     @State private var selectedThreadRoot: LocationNotesManager.Note?
@@ -44,6 +43,7 @@ struct PlaceFeedView: View {
     @State private var pendingAttachments: [NostrProtocol.MediaAttachment] = []
     @State private var isUploadingMedia = false
     @State private var mediaUploadError: String?
+    @State private var mediaUploadTask: Task<Void, Never>?
 
     init(
         channel: GeohashChannel,
@@ -94,8 +94,7 @@ struct PlaceFeedView: View {
                     usesOverlayChrome: usesOverlayChrome,
                     sort: $sort,
                     filter: $filter,
-                    draft: $draft,
-                    expiryDays: $expiryDays,
+                    expiry: $expiry,
                     identityMode: $identityMode,
                     showPublicProfileSheet: $showPublicProfileSheet,
                     selectedThreadRoot: $selectedThreadRoot,
@@ -117,15 +116,26 @@ struct PlaceFeedView: View {
             appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [geohash])
             reconcileManager()
         }
-        .onChange(of: geohash) { newGeohash in
+        .onChange(of: geohash) { _, newGeohash in
+            resetPendingMediaUploads()
+            selectedThreadRoot = nil
             appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [newGeohash])
             reconcileManager()
+        }
+        .onChange(of: identityMode) { _, _ in
+            // Blossom BUD-02 upload auth binds the uploaded blob's SHA-256 to
+            // the signing identity; discard attachments uploaded under the
+            // previous identity mode so switching personas never links them.
+            resetPendingMediaUploads()
         }
         .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
             locationNotesEnabled = LocationNotesSettings.enabled
             reconcileManager()
         }
         .onDisappear {
+            mediaUploadTask?.cancel()
+            mediaUploadTask = nil
+            isUploadingMedia = false
             releaseLiveManager()
         }
         .sheet(item: $selectedThreadRoot) { rootNote in
@@ -146,8 +156,8 @@ struct PlaceFeedView: View {
         .fullScreenCover(isPresented: $showPhotoPicker) {
             ImagePickerView(sourceType: .photoLibrary) { image in
                 showPhotoPicker = false
-                if let image, let jpeg = image.jpegData(compressionQuality: 0.9) {
-                    uploadSelectedImageData(jpeg)
+                if let image {
+                    uploadSelectedImage(image)
                 }
             }
             .ignoresSafeArea()
@@ -156,22 +166,63 @@ struct PlaceFeedView: View {
         .sheet(isPresented: $showPhotoPicker) {
             MacImagePickerView { url in
                 showPhotoPicker = false
-                if let url, let data = try? Data(contentsOf: url) {
-                    uploadSelectedImageData(data)
+                if let url {
+                    uploadSelectedImageURL(url)
                 }
             }
         }
         #endif
     }
 
-    private func uploadSelectedImageData(_ rawData: Data) {
+    #if os(iOS)
+    private func uploadSelectedImage(_ image: UIImage) {
         guard !isUploadingMedia else { return }
         isUploadingMedia = true
         mediaUploadError = nil
-        let usePublicHandle = identityMode == .publicHandle && NostrProfileStore.shared.isPublicHandleEnabled
+        Task {
+            let jpeg = await Task.detached(priority: .userInitiated) {
+                image.jpegData(compressionQuality: 0.9)
+            }.value
+            if let jpeg {
+                uploadPreparedImageData(jpeg)
+            } else {
+                isUploadingMedia = false
+            }
+        }
+    }
+    #else
+    private func uploadSelectedImageURL(_ url: URL) {
+        guard !isUploadingMedia else { return }
+        isUploadingMedia = true
+        mediaUploadError = nil
+        Task {
+            let data = await Task.detached(priority: .userInitiated) {
+                try? Data(contentsOf: url)
+            }.value
+            if let data {
+                uploadPreparedImageData(data)
+            } else {
+                isUploadingMedia = false
+            }
+        }
+    }
+    #endif
+
+    private func resetPendingMediaUploads() {
+        mediaUploadTask?.cancel()
+        mediaUploadTask = nil
+        isUploadingMedia = false
+        mediaUploadError = nil
+        pendingAttachments.removeAll()
+    }
+
+    private func uploadPreparedImageData(_ rawData: Data) {
+        let targetIdentityMode = identityMode
+        let usePublicHandle = targetIdentityMode == .publicHandle && NostrProfileStore.shared.isPublicHandleEnabled
         let targetGeohash = geohash
 
-        Task {
+        mediaUploadTask?.cancel()
+        mediaUploadTask = Task {
             do {
                 let identity: NostrIdentity
                 if usePublicHandle, let persistent = try NostrIdentityBridge.shared.getCurrentNostrIdentity() {
@@ -183,16 +234,35 @@ struct PlaceFeedView: View {
                     rawData: rawData,
                     senderIdentity: identity
                 )
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard self.geohash == targetGeohash,
+                          self.identityMode == targetIdentityMode else {
+                        self.isUploadingMedia = false
+                        self.mediaUploadTask = nil
+                        return
+                    }
                     if pendingAttachments.count < NostrProtocol.maxAttachmentsPerNote {
                         pendingAttachments.append(attachment)
                     }
                     isUploadingMedia = false
+                    mediaUploadTask = nil
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    isUploadingMedia = false
+                    mediaUploadTask = nil
                 }
             } catch {
                 await MainActor.run {
+                    guard self.geohash == targetGeohash else {
+                        isUploadingMedia = false
+                        mediaUploadTask = nil
+                        return
+                    }
                     mediaUploadError = error.localizedDescription
                     isUploadingMedia = false
+                    mediaUploadTask = nil
                 }
             }
         }
@@ -269,8 +339,7 @@ private struct PlaceFeedContent: View {
     let usesOverlayChrome: Bool
     @Binding var sort: PlaceFeedSort
     @Binding var filter: PlaceFeedFilter
-    @Binding var draft: String
-    @Binding var expiryDays: Int
+    @Binding var expiry: PostExpiry
     @Binding var identityMode: PostingIdentityMode
     @Binding var showPublicProfileSheet: Bool
     @Binding var selectedThreadRoot: LocationNotesManager.Note?
@@ -281,9 +350,8 @@ private struct PlaceFeedContent: View {
     @Binding var mediaUploadError: String?
     let maxDraftLines: Int
 
-    @ObservedObject private var profileStore = NostrProfileStore.shared
-    @ObservedObject private var followsStore = NostrFollowsStore.shared
-    @Environment(\.colorScheme) private var colorScheme
+    private let profileStore = NostrProfileStore.shared
+    private let followsStore = NostrFollowsStore.shared
     @ThemedPalette private var palette
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
 
@@ -334,38 +402,26 @@ private struct PlaceFeedContent: View {
         return base
     }
 
-    private var sendEnabled: Bool {
-        let trimmed = draft.trimmed
-        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes && !manager.isSending
-    }
-
     var body: some View {
         if usesOverlayChrome {
-            if #available(iOS 17.0, macOS 14.0, *) {
-                scrollList
-                    .contentMargins(.top, topContentInset, for: .scrollContent)
-                    .contentMargins(.top, topContentInset, for: .scrollIndicators)
-                    .contentMargins(.bottom, max(bottomComposerHeight, 96), for: .scrollContent)
-                    .contentMargins(.bottom, max(bottomComposerHeight, 96), for: .scrollIndicators)
-                    .overlay(alignment: .bottom) {
-                        composer
-                            .background(
-                                GeometryReader { proxy in
-                                    Color.clear.preference(key: FeedComposerHeightKey.self, value: proxy.size.height)
-                                }
-                            )
+            scrollList
+                .contentMargins(.top, topContentInset, for: .scrollContent)
+                .contentMargins(.top, topContentInset, for: .scrollIndicators)
+                .contentMargins(.bottom, max(bottomComposerHeight, 96), for: .scrollContent)
+                .contentMargins(.bottom, max(bottomComposerHeight, 96), for: .scrollIndicators)
+                .overlay(alignment: .bottom) {
+                    composer
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: FeedComposerHeightKey.self, value: proxy.size.height)
+                            }
+                        )
+                }
+                .onPreferenceChange(FeedComposerHeightKey.self) { height in
+                    if abs(bottomComposerHeight - height) > 0.5 {
+                        bottomComposerHeight = height
                     }
-                    .onPreferenceChange(FeedComposerHeightKey.self) { height in
-                        if abs(bottomComposerHeight - height) > 0.5 {
-                            bottomComposerHeight = height
-                        }
-                    }
-            } else {
-                scrollList
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        composer
-                    }
-            }
+                }
         } else {
             VStack(spacing: 0) {
                 scrollList
@@ -375,24 +431,33 @@ private struct PlaceFeedContent: View {
     }
 
     private var scrollList: some View {
-        ScrollView {
+        let items = visibleItems
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 filterBar
                 statusRows
 
-                if visibleItems.isEmpty {
+                if items.isEmpty {
                     if showEmptyState {
                         emptyStateCard
                     }
                 } else {
-                    ForEach(visibleItems) { item in
+                    ForEach(items) { item in
                         let own = isOwn(item)
                         let authorHex = item.nostrNote?.pubkey
+                        let resolvedAuthor = item.nostrNote.map {
+                            profileStore.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
+                        } ?? item.author
+                        let resolvedNip05 = authorHex.flatMap { profileStore.profile(for: $0)?.nip05 }
+                        let resolvedTrust = authorHex.map { LocalWebOfTrustService.shared.trust(forNostrPubkey: $0) } ?? .none
                         PlaceFeedPostCard(
                             item: item,
                             isOwn: own,
                             replyCount: item.nostrNote.map { manager.replyCount(forRootID: $0.id) } ?? 0,
                             reactions: item.nostrNote.map { manager.reactions(forNoteID: $0.id) } ?? [],
+                            authorDisplayName: resolvedAuthor,
+                            authorNip05: resolvedNip05,
+                            authorTrust: resolvedTrust,
                             isFollowingAuthor: authorHex.map { followsStore.isFollowing($0) } ?? false,
                             onToggleFollow: (!own && authorHex != nil) ? {
                                 guard let hex = authorHex else { return }
@@ -603,190 +668,33 @@ private struct PlaceFeedContent: View {
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Button {
-                    if identityMode == .placePersona {
-                        if profileStore.isPublicHandleEnabled {
-                            identityMode = .publicHandle
-                        } else {
-                            showPublicProfileSheet = true
-                        }
+        PlaceFeedComposerBar(
+            composerIdentityLabel: composerIdentityLabel,
+            isPublicHandleActive: identityMode == .publicHandle && profileStore.isPublicHandleEnabled,
+            isTeleported: isTeleported,
+            isSending: manager.isSending,
+            maxDraftLines: maxDraftLines,
+            expiry: $expiry,
+            pendingAttachments: $pendingAttachments,
+            isUploadingMedia: isUploadingMedia,
+            mediaUploadError: $mediaUploadError,
+            onToggleIdentity: {
+                if identityMode == .placePersona {
+                    if profileStore.isPublicHandleEnabled {
+                        identityMode = .publicHandle
                     } else {
-                        identityMode = .placePersona
+                        showPublicProfileSheet = true
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: identityMode == .publicHandle && profileStore.isPublicHandleEnabled ? "person.crop.circle.fill" : "theatermasks.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(identityMode == .publicHandle && profileStore.isPublicHandleEnabled ? palette.accent : PeerColorContrast.selfColor(isDark: colorScheme == .dark))
-                        Text(
-                            String(
-                                format: String(localized: "place_feed.composer.posting_as", defaultValue: "Posting as %@", comment: "Label showing the unlinkable per-place identity used to sign a feed post"),
-                                locale: .current,
-                                composerIdentityLabel
-                            )
-                        )
-                        .bitchatFont(size: 11, weight: .medium)
-                        .foregroundColor(palette.secondary)
-                        .lineLimit(1)
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundColor(palette.secondary.opacity(0.75))
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(palette.cardBackground)
-                    .overlay(Capsule().stroke(palette.cardBorder, lineWidth: 1))
-                    .clipShape(Capsule())
+                } else {
+                    identityMode = .placePersona
                 }
-                .buttonStyle(.plain)
-
-                if isTeleported {
-                    Text(String(localized: "place_feed.badge.teleported", defaultValue: "teleported", comment: "Badge indicating a post was published remotely while teleported"))
-                        .bitchatFont(size: 10, weight: .medium)
-                        .foregroundColor(palette.accentBlue)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(palette.accentBlue.opacity(0.14))
-                        .clipShape(Capsule())
-                }
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 4) {
-                    let expiryOptions: [(tag: Int, label: String, a11y: String)] = {
-                        var options: [(Int, String, String)] = [
-                            (0, "∞", String(localized: "notices.expiry.permanent", defaultValue: "permanent", comment: "Accessibility label for permanent post option"))
-                        ]
-                        for days in [1, 3, 7] {
-                            let label = String(
-                                format: String(localized: "board.compose.expiry_days", defaultValue: "%lldd", comment: "Expiry picker option, number of days abbreviated"),
-                                locale: .current,
-                                days
-                            )
-                            options.append((days, label, label))
-                        }
-                        return options
-                    }()
-
-                    ForEach(expiryOptions, id: \.tag) { option in
-                        let isSelected = expiryDays == option.tag
-                        Button {
-                            expiryDays = option.tag
-                        } label: {
-                            Text(verbatim: option.label)
-                                .bitchatFont(size: 11, weight: isSelected ? .semibold : .medium)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(isSelected ? palette.accent : palette.cardBackground)
-                                .foregroundColor(isSelected ? palette.accentForeground : palette.secondary)
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(option.a11y)
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-
-            if isUploadingMedia || !pendingAttachments.isEmpty || mediaUploadError != nil {
-                HStack(spacing: 6) {
-                    if isUploadingMedia {
-                        ProgressView()
-                            .scaleEffect(0.75)
-                        Text(String(localized: "place_feed.media.uploading", defaultValue: "Uploading over Tor…", comment: "Status while uploading an EXIF-stripped image to Blossom"))
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.secondary)
-                    } else if !pendingAttachments.isEmpty {
-                        Image(systemName: "photo.badge.checkmark")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(palette.locationAccent)
-                        Text(String(localized: "place_feed.media.attached", defaultValue: "1 photo attached", comment: "Indicator that an uploaded Blossom image is attached to the draft"))
-                            .bitchatFont(size: 11, weight: .medium)
-                            .foregroundColor(palette.locationAccent)
-                        Spacer()
-                        Button {
-                            pendingAttachments.removeAll()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
-                                .foregroundColor(palette.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    } else if let mediaUploadError {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
-                            .foregroundColor(palette.alertRed)
-                        Text(mediaUploadError)
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.alertRed)
-                            .lineLimit(1)
-                        Spacer()
-                        Button {
-                            self.mediaUploadError = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
-                                .foregroundColor(palette.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 12)
-            }
-
-            HStack(alignment: .bottom, spacing: 8) {
-                Button {
-                    showPhotoPicker = true
-                } label: {
-                    Image(systemName: "photo")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundColor(pendingAttachments.isEmpty ? palette.secondary : palette.locationAccent)
-                        .frame(width: 32, height: 32)
-                }
-                .buttonStyle(.plain)
-                .disabled(isUploadingMedia || pendingAttachments.count >= NostrProtocol.maxAttachmentsPerNote)
-                .accessibilityLabel(String(localized: "place_feed.media.attach", defaultValue: "Attach image", comment: "Button to attach an EXIF-stripped image via Blossom"))
-
-                TextField(
-                    String(localized: "place_feed.composer.placeholder", defaultValue: "Post to this place…", comment: "Placeholder text for the Place Feed post composer"),
-                    text: $draft,
-                    axis: .vertical
-                )
-                .textFieldStyle(.plain)
-                .bitchatFont(size: 15)
-                .foregroundColor(palette.primary)
-                .lineLimit(1...maxDraftLines)
-                .padding(.vertical, 8)
-                .padding(.horizontal, 10)
-                .themedInputBackground()
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Button(action: submitPost) {
-                    if manager.isSending {
-                        ProgressView()
-                            .frame(width: 32, height: 32)
-                    } else {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 26, weight: .medium))
-                            .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
-                            .frame(width: 32, height: 32)
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(!sendEnabled)
-                .accessibilityLabel(String(localized: "place_feed.action.post", defaultValue: "Post", comment: "Accessibility label for the Place Feed submit button"))
-            }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 6)
-        }
-        .padding(.top, 8)
-        .themedChromePanel(edge: .bottom)
+            },
+            onAttachPhoto: { showPhotoPicker = true },
+            onSubmit: { content in submitPost(content) }
+        )
     }
 
-    private func submitPost() {
-        guard let content = draft.trimmedOrNilIfEmpty else { return }
+    private func submitPost(_ content: String) -> Bool {
         let activeMode: PostingIdentityMode = (identityMode == .publicHandle && profileStore.isPublicHandleEnabled)
             ? .publicHandle
             : .placePersona
@@ -794,10 +702,8 @@ private struct PlaceFeedContent: View {
             ? (profileStore.ownProfile.displayName.trimmedOrNilIfEmpty ?? senderNickname)
             : senderNickname
 
-        if expiryDays == 0 || activeMode == .publicHandle || !pendingAttachments.isEmpty {
-            let expiresAt = expiryDays > 0
-                ? Date().addingTimeInterval(TimeInterval(expiryDays * 24 * 60 * 60))
-                : nil
+        if expiry.isPermanent || activeMode == .publicHandle || !pendingAttachments.isEmpty {
+            let expiresAt = expiry.expirationDate()
             if manager.sendFeedPost(
                 content: content,
                 nickname: postNickname,
@@ -808,14 +714,15 @@ private struct PlaceFeedContent: View {
                 identityMode: activeMode,
                 attachments: pendingAttachments
             ) {
-                draft = ""
                 pendingAttachments.removeAll()
+                return true
             }
+            return false
         } else {
             // Expiring per-place post: bridges to both mesh board (when nearby) and Nostr with NIP-40 expiry.
-            let expiresAt = Date().addingTimeInterval(TimeInterval(expiryDays * 24 * 60 * 60))
+            let expiresAt = expiry.expirationDate()
             if isTeleported {
-                if manager.sendFeedPost(
+                return manager.sendFeedPost(
                     content: content,
                     nickname: senderNickname,
                     expiresAt: expiresAt,
@@ -823,20 +730,16 @@ private struct PlaceFeedContent: View {
                     teleported: true,
                     replyTo: nil,
                     identityMode: .placePersona
-                ) {
-                    draft = ""
-                }
+                )
             } else {
-                let sent = board.createPost(
+                guard let lifetime = expiry.duration else { return false }
+                return board.createPost(
                     content: content,
                     geohash: geohash,
                     urgent: false,
-                    expiryDays: expiryDays,
+                    lifetime: lifetime,
                     nickname: senderNickname
                 )
-                if sent {
-                    draft = ""
-                }
             }
         }
     }
@@ -887,417 +790,187 @@ private struct PlaceFeedContent: View {
     }
 }
 
-// MARK: - Feed Post Card
+/// Isolated composer child view so typing in the Place Feed text field never
+/// invalidates `PlaceFeedView`/`PlaceFeedContent` or re-runs `UnifiedNotices.merge`
+/// and `PlaceFeedOrganizer.organize` on every keystroke.
+private struct PlaceFeedComposerBar: View {
+    let composerIdentityLabel: String
+    let isPublicHandleActive: Bool
+    let isTeleported: Bool
+    let isSending: Bool
+    let maxDraftLines: Int
+    @Binding var expiry: PostExpiry
+    @Binding var pendingAttachments: [NostrProtocol.MediaAttachment]
+    let isUploadingMedia: Bool
+    @Binding var mediaUploadError: String?
+    let onToggleIdentity: () -> Void
+    let onAttachPhoto: () -> Void
+    let onSubmit: (String) -> Bool
 
-struct PlaceFeedPostCard: View {
-    let item: NoticeItem
-    let isOwn: Bool
-    let replyCount: Int
-    let reactions: [AggregatedReaction]
-    var placeBadgeLabel: String? = nil
-    var isFollowingAuthor: Bool = false
-    var onTapPlace: (() -> Void)? = nil
-    var onToggleFollow: (() -> Void)? = nil
-    var onBlockAuthor: (() -> Void)? = nil
-    let onOpenThread: () -> Void
-    let onToggleReaction: (String) -> Void
-    let onDelete: () -> Void
-
-    @ObservedObject private var profileStore = NostrProfileStore.shared
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
+    @State private var draft = ""
 
-    private var resolvedAuthorName: String {
-        if let note = item.nostrNote {
-            return profileStore.displayName(for: note.pubkey, fallbackNickname: note.nickname)
-        }
-        return item.author
-    }
-
-    private var resolvedNip05: String? {
-        guard let note = item.nostrNote else { return nil }
-        return profileStore.profile(for: note.pubkey)?.nip05
-    }
-
-    private var authorColor: Color {
-        isOwn
-            ? PeerColorContrast.selfColor(isDark: colorScheme == .dark)
-            : Color(peerSeed: item.authorColorSeed, isDark: colorScheme == .dark)
-    }
-
-    private var avatarInitial: String {
-        String(resolvedAuthorName.prefix(1)).uppercased()
+    private var sendEnabled: Bool {
+        let trimmed = draft.trimmed
+        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes && !isSending
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Header row: avatar + author + timestamp + badges + follow/delete
-            HStack(alignment: .top, spacing: 10) {
-                Text(verbatim: avatarInitial)
-                    .bitchatFont(size: 13, weight: .bold)
-                    .foregroundColor(authorColor)
-                    .frame(width: 32, height: 32)
-                    .background(authorColor.opacity(0.15))
-                    .clipShape(Circle())
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(verbatim: "@\(resolvedAuthorName)")
-                            .bitchatFont(size: 14, weight: .semibold)
-                            .foregroundColor(authorColor)
-                            .lineLimit(1)
-
-                        if let suffix = item.authorSuffix {
-                            Text(verbatim: "#\(suffix)")
-                                .bitchatFont(size: 11)
-                                .foregroundColor(palette.secondary)
-                                .lineLimit(1)
-                        }
-
-                        Text(verbatim: "·")
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.secondary)
-
-                        Text(PlaceFeedTimestamp.text(for: item.createdAt))
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.secondary)
-                            .lineLimit(1)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Button(action: onToggleIdentity) {
+                    HStack(spacing: 4) {
+                        Image(systemName: isPublicHandleActive ? "person.crop.circle.fill" : "theatermasks.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(isPublicHandleActive ? palette.accent : PeerColorContrast.selfColor(isDark: colorScheme == .dark))
+                        Text(
+                            String(
+                                format: String(localized: "place_feed.composer.posting_as", defaultValue: "Posting as %@", comment: "Label showing the unlinkable per-place identity used to sign a feed post"),
+                                locale: .current,
+                                composerIdentityLabel
+                            )
+                        )
+                        .bitchatFont(size: 11, weight: .medium)
+                        .foregroundColor(palette.secondary)
+                        .lineLimit(1)
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(palette.secondary.opacity(0.75))
                     }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(palette.cardBackground)
+                    .overlay(Capsule().stroke(palette.cardBorder, lineWidth: 1))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
 
-                    if let nip05 = resolvedNip05, !nip05.isEmpty {
-                        Text(verbatim: nip05)
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.locationAccent)
-                            .lineLimit(1)
-                    }
-
-                    metadataBadges
+                if isTeleported {
+                    Text(String(localized: "place_feed.badge.teleported", defaultValue: "teleported", comment: "Badge indicating a post was published remotely while teleported"))
+                        .bitchatFont(size: 10, weight: .medium)
+                        .foregroundColor(palette.accentBlue)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(palette.accentBlue.opacity(0.14))
+                        .clipShape(Capsule())
                 }
 
                 Spacer(minLength: 4)
 
-                if let onToggleFollow, !isOwn {
-                    Button(action: onToggleFollow) {
+                PostExpiryMenu(selection: $expiry, allowsPermanent: true)
+            }
+            .padding(.horizontal, 12)
+
+            if isUploadingMedia || !pendingAttachments.isEmpty || mediaUploadError != nil {
+                HStack(spacing: 6) {
+                    if isUploadingMedia {
+                        ProgressView()
+                            .scaleEffect(0.75)
                         Text(
-                            isFollowingAuthor
-                                ? String(localized: "public_profile.status.following", defaultValue: "Following", comment: "Badge button indicating author is currently followed")
-                                : String(localized: "public_profile.action.follow", defaultValue: "Follow", comment: "Button to follow an author")
+                            NetworkActivationService.persistedTorPreference()
+                                ? String(localized: "place_feed.media.uploading", defaultValue: "Uploading over Tor…", comment: "Status while uploading an EXIF-stripped image to Blossom over Tor")
+                                : String(localized: "media.image.accessibility.sending")
                         )
-                        .bitchatFont(size: 11, weight: .semibold)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(isFollowingAuthor ? palette.accent.opacity(0.14) : palette.secondary.opacity(0.10))
-                        .foregroundColor(isFollowingAuthor ? palette.accent : palette.secondary)
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if let onBlockAuthor, !isOwn {
-                    Menu {
-                        Button(role: .destructive, action: onBlockAuthor) {
-                            Label(
-                                String(localized: "content.actions.block"),
-                                systemImage: "hand.raised.slash"
-                            )
+                            .bitchatFont(size: 11)
+                            .foregroundColor(palette.secondary)
+                    } else if !pendingAttachments.isEmpty {
+                        Image(systemName: "photo.badge.checkmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(palette.locationAccent)
+                        Text(
+                            pendingAttachments.count == 1
+                                ? String(localized: "place_feed.media.attached", defaultValue: "1 photo attached", comment: "Indicator that an uploaded Blossom image is attached to the draft")
+                                : "\(pendingAttachments.count) · \(String(localized: "media.image.accessibility.revealed"))"
+                        )
+                            .bitchatFont(size: 11, weight: .medium)
+                            .foregroundColor(palette.locationAccent)
+                        Spacer()
+                        Button {
+                            pendingAttachments.removeAll()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundColor(palette.secondary)
                         }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(palette.secondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                    } else if let mediaUploadError {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.alertRed)
+                        Text(mediaUploadError)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(palette.alertRed)
+                            .lineLimit(1)
+                        Spacer()
+                        Button {
+                            self.mediaUploadError = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundColor(palette.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .accessibilityLabel(String(localized: "content.actions.title"))
                 }
-
-                if isOwn {
-                    Button(action: onDelete) {
-                        Image(systemName: "trash")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(palette.secondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(String(localized: "board.action.delete", defaultValue: "delete", comment: "Delete action for own posts"))
-                }
+                .padding(.horizontal, 12)
             }
 
-            if let placeBadgeLabel {
-                Button {
-                    onTapPlace?()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "mappin.and.ellipse")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(verbatim: placeBadgeLabel)
-                            .bitchatFont(size: 11, weight: .medium)
-                            .lineLimit(1)
-                    }
-                    .foregroundColor(palette.locationAccent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(palette.locationAccent.opacity(0.12))
-                    .clipShape(Capsule())
+            HStack(alignment: .bottom, spacing: 8) {
+                Button(action: onAttachPhoto) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundColor(pendingAttachments.isEmpty ? palette.secondary : palette.locationAccent)
+                        .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
-            }
+                .disabled(isUploadingMedia || pendingAttachments.count >= NostrProtocol.maxAttachmentsPerNote)
+                .accessibilityLabel(String(localized: "place_feed.media.attach", defaultValue: "Attach image", comment: "Button to attach an EXIF-stripped image via Blossom"))
 
-            // Post content
-            Text(item.content)
+                TextField(
+                    String(localized: "place_feed.composer.placeholder", defaultValue: "Post to this place…", comment: "Placeholder text for the Place Feed post composer"),
+                    text: $draft,
+                    axis: .vertical
+                )
+                .textFieldStyle(.plain)
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
-                .fixedSize(horizontal: false, vertical: true)
+                .autocorrectionDisabled(false)
+                #if os(iOS)
+                .textInputAutocapitalization(.sentences)
+                #endif
+                .lineLimit(1...maxDraftLines)
+                .padding(.vertical, 8)
+                .padding(.horizontal, 10)
+                .themedInputBackground()
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Validated Blossom media attachments (Stealth/Tor tap-to-load)
-            if let attachments = item.nostrNote?.attachments, !attachments.isEmpty {
-                VStack(spacing: 8) {
-                    ForEach(attachments) { attachment in
-                        BlossomMediaAttachmentView(attachment: attachment)
-                    }
-                }
-            }
-
-            // Action & reaction bar (Nostr posts support NIP-10 replies and NIP-25 reactions)
-            if item.nostrNote != nil {
-                actionBar
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.cardBackground)
-        .overlay(
-            RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
-                .stroke(item.isUrgent ? palette.alertRed.opacity(0.4) : palette.cardBorder, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if item.nostrNote != nil {
-                onOpenThread()
-            }
-        }
-    }
-
-    private var authorTrust: FeedAuthorTrust {
-        guard let pubkey = item.nostrNote?.pubkey else { return .none }
-        return LocalWebOfTrustService.shared.trust(forNostrPubkey: pubkey)
-    }
-
-    @ViewBuilder
-    private var metadataBadges: some View {
-        let trust = authorTrust
-        let hasExpiry = item.expiresAt.map { $0 > Date() } ?? false
-        let showBadges = item.isUrgent || trust.isTrusted || item.isTeleported || item.powDifficulty >= NostrProtocol.verifiedPoWThresholdBits || item.isBoardPost || hasExpiry
-        if showBadges {
-            HStack(spacing: 6) {
-                if case .verified = trust {
-                    HStack(spacing: 3) {
-                        Image(systemName: "checkmark.seal.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(String(localized: "place_feed.badge.verified", defaultValue: "verified", comment: "Badge for an author directly verified in person"))
-                            .bitchatFont(size: 10, weight: .semibold)
-                    }
-                    .foregroundColor(.green)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.green.opacity(0.14))
-                    .clipShape(Capsule())
-                } else if case .vouched = trust {
-                    HStack(spacing: 3) {
-                        Image(systemName: "person.badge.shield.checkmark.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(String(localized: "place_feed.badge.vouched", defaultValue: "vouched", comment: "Badge for an author transitively vouched by verified peers"))
-                            .bitchatFont(size: 10, weight: .semibold)
-                    }
-                    .foregroundColor(palette.locationAccent)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.locationAccent.opacity(0.14))
-                    .clipShape(Capsule())
-                }
-                if item.isUrgent {
-                    HStack(spacing: 3) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(String(localized: "board.urgent_badge", defaultValue: "urgent", comment: "Badge shown on urgent board posts"))
-                            .bitchatFont(size: 10, weight: .semibold)
-                    }
-                    .foregroundColor(palette.alertRed)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.alertRed.opacity(0.14))
-                    .clipShape(Capsule())
-                }
-
-                if item.isBoardPost {
-                    HStack(spacing: 3) {
-                        Image(systemName: "antenna.radiowaves.left.and.right")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(String(localized: "notices.source.mesh", defaultValue: "mesh", comment: "Source badge for notices carried by the mesh"))
-                            .bitchatFont(size: 10, weight: .medium)
-                    }
-                    .foregroundColor(palette.locationAccent)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.locationAccent.opacity(0.12))
-                    .clipShape(Capsule())
-                }
-
-                if item.isTeleported {
-                    HStack(spacing: 3) {
-                        Image(systemName: "globe")
-                            .font(.system(size: 9, weight: .medium))
-                        Text(String(localized: "place_feed.badge.teleported", defaultValue: "teleported", comment: "Badge indicating a post was published remotely while teleported"))
-                            .bitchatFont(size: 10, weight: .medium)
-                    }
-                    .foregroundColor(palette.accentBlue)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.accentBlue.opacity(0.12))
-                    .clipShape(Capsule())
-                }
-
-                if item.powDifficulty >= NostrProtocol.verifiedPoWThresholdBits {
-                    HStack(spacing: 2) {
-                        Image(systemName: "bolt.shield.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(verbatim: "\(String(localized: "place_feed.badge.pow", defaultValue: "PoW", comment: "Proof of work badge label")) \(item.powDifficulty)")
-                            .bitchatFont(size: 10, weight: .medium)
-                    }
-                    .foregroundColor(palette.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.secondary.opacity(0.10))
-                    .clipShape(Capsule())
-                }
-
-                if let expiresAt = item.expiresAt, expiresAt > Date() {
-                    Text(
-                        String(
-                            format: String(localized: "notices.fades", defaultValue: "fades %@", comment: "Shown on notices with an expiry"),
-                            locale: .current,
-                            PlaceFeedTimestamp.relativeFormatter.localizedString(for: expiresAt, relativeTo: Date())
-                        )
-                    )
-                    .bitchatFont(size: 10)
-                    .foregroundColor(palette.secondary.opacity(0.85))
-                    .lineLimit(1)
-                }
-            }
-        }
-    }
-
-    private var actionBar: some View {
-        HStack(spacing: 8) {
-            Button(action: onOpenThread) {
-                HStack(spacing: 4) {
-                    Image(systemName: replyCount > 0 ? "bubble.right.fill" : "bubble.right")
-                        .font(.system(size: 12, weight: .medium))
-                    if replyCount > 0 {
-                        Text(verbatim: "\(replyCount)")
-                            .bitchatFont(size: 12, weight: .semibold)
-                    } else {
-                        Text(String(localized: "place_feed.action.reply", defaultValue: "Reply", comment: "Button to open thread and reply to a post"))
-                            .bitchatFont(size: 12, weight: .medium)
-                    }
-                }
-                .foregroundColor(replyCount > 0 ? palette.accent : palette.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(palette.secondary.opacity(0.08))
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-
-            // Existing NIP-25 reaction chips
-            ForEach(reactions) { reaction in
                 Button {
-                    onToggleReaction(reaction.emoji)
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(verbatim: reaction.emoji)
-                            .font(.system(size: 12))
-                        Text(verbatim: "\(reaction.count)")
-                            .bitchatFont(size: 11, weight: .semibold)
+                    guard let content = draft.trimmedOrNilIfEmpty else { return }
+                    if onSubmit(content) {
+                        draft = ""
                     }
-                    .foregroundColor(reaction.includesCurrentUser ? palette.accent : palette.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        reaction.includesCurrentUser
-                            ? palette.accent.opacity(0.16)
-                            : palette.secondary.opacity(0.08)
-                    )
-                    .overlay(
-                        Capsule().stroke(
-                            reaction.includesCurrentUser ? palette.accent.opacity(0.4) : Color.clear,
-                            lineWidth: 1
-                        )
-                    )
-                    .clipShape(Capsule())
+                } label: {
+                    if isSending {
+                        ProgressView()
+                            .frame(width: 32, height: 32)
+                    } else {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 26, weight: .medium))
+                            .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
+                            .frame(width: 32, height: 32)
+                    }
                 }
                 .buttonStyle(.plain)
+                .disabled(!sendEnabled)
+                .accessibilityLabel(String(localized: "place_feed.action.post", defaultValue: "Post", comment: "Accessibility label for the Place Feed submit button"))
             }
-
-            // Quick NIP-25 reaction picker menu
-            Menu {
-                ForEach(MessageInteractionCodec.quickReactionPalette, id: \.self) { emoji in
-                    Button {
-                        onToggleReaction(emoji)
-                    } label: {
-                        Text(verbatim: emoji)
-                    }
-                }
-            } label: {
-                Image(systemName: "face.smiling")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(palette.secondary)
-                    .frame(width: 28, height: 24)
-                    .background(palette.secondary.opacity(0.08))
-                    .clipShape(Capsule())
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .accessibilityLabel(String(localized: "place_feed.action.react", defaultValue: "React", comment: "Accessibility label for adding an emoji reaction to a post"))
-
-            Spacer(minLength: 0)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 6)
         }
+        .padding(.top, 8)
+        .themedChromePanel(edge: .bottom)
     }
-}
-
-// MARK: - Timestamp Helpers
-
-enum PlaceFeedTimestamp {
-    static let relativeFormatter: RelativeDateTimeFormatter = {
-        let f = RelativeDateTimeFormatter()
-        f.unitsStyle = .abbreviated
-        return f
-    }()
-
-    static func text(for date: Date, now: Date = Date()) -> String {
-        if let days = Calendar.current.dateComponents([.day], from: date, to: now).day, days < 7 {
-            return relativeFormatter.localizedString(for: date, relativeTo: now)
-        }
-        let sameYear = Calendar.current.isDate(date, equalTo: now, toGranularity: .year)
-        return (sameYear ? absDateFormatter : absDateYearFormatter).string(from: date)
-    }
-
-    private static let absDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d")
-        return f
-    }()
-
-    private static let absDateYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d, y")
-        return f
-    }()
 }
 
 private struct FeedComposerHeightKey: PreferenceKey {

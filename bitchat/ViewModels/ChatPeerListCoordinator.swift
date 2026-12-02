@@ -35,8 +35,6 @@ protocol ChatPeerListContext: AnyObject {
     /// Posts the "bitchatters nearby" local notification.
     func notifyNetworkAvailable(peerCount: Int)
 
-    /// Records peers seen within range for the daily ambient sightings tally.
-    func recordMeshSightings(peerIDs: [PeerID])
 }
 
 extension ChatViewModel: ChatPeerListContext {
@@ -61,13 +59,10 @@ extension ChatViewModel: ChatPeerListContext {
     func notifyNetworkAvailable(peerCount: Int) {
         NotificationService.shared.sendNetworkAvailableNotification(peerCount: peerCount)
     }
-
-    func recordMeshSightings(peerIDs: [PeerID]) {
-        MeshSightingsTracker.shared.recordSightings(peerIDs)
-    }
 }
 
-final class ChatPeerListCoordinator: @unchecked Sendable {
+@MainActor
+final class ChatPeerListCoordinator {
     private unowned let context: any ChatPeerListContext
     private var recentlySeenPeers: Set<PeerID> = []
     // The "bitchatters nearby" notification only fires on the transition from
@@ -76,8 +71,8 @@ final class ChatPeerListCoordinator: @unchecked Sendable {
     // a confirmed-empty reset, so brief link flaps stay silent.
     private var meshWasEmpty = true
     private var lastNetworkNotificationTime = Date.distantPast
-    private var networkResetTimer: Timer?
-    private var networkEmptyTimer: Timer?
+    nonisolated(unsafe) private var networkResetTimer: Timer?
+    nonisolated(unsafe) private var networkEmptyTimer: Timer?
     private let networkResetGraceSeconds = TransportConfig.networkResetGraceSeconds
     private let notificationCooldownSeconds: TimeInterval
 
@@ -94,13 +89,12 @@ final class ChatPeerListCoordinator: @unchecked Sendable {
         networkEmptyTimer?.invalidate()
     }
 
-    func didUpdatePeerList(_ peers: [PeerID]) {
+    nonisolated func didUpdatePeerList(_ peers: [PeerID]) {
         Task { @MainActor [weak self] in
             self?.didUpdatePeerListSynchronously(peers)
         }
     }
 
-    @MainActor
     func didUpdatePeerListSynchronously(_ peers: [PeerID]) {
         handlePeerListUpdate(peers)
     }
@@ -134,7 +128,6 @@ private extension ChatPeerListCoordinator {
         }
 
         invalidateNetworkEmptyTimer()
-        context.recordMeshSightings(peerIDs: meshPeers)
 
         let newPeers = meshPeerSet.subtracting(recentlySeenPeers)
         // Record every sighted peer even when no notification fires. A peer
@@ -195,7 +188,7 @@ private extension ChatPeerListCoordinator {
     @MainActor
     func scheduleOneShotTimer(
         interval: TimeInterval,
-        handler: @escaping @MainActor (ChatPeerListCoordinator) -> Void
+        handler: @escaping @MainActor @Sendable (ChatPeerListCoordinator) -> Void
     ) -> Timer {
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { [weak self] in

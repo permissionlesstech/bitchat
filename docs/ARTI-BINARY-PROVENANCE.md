@@ -78,18 +78,18 @@ Current hashes:
 
 ```text
 cac99db408280bbef15cae8ce64c8ccdbf2e8863c205168d59f83fe8ab680f94  localPackages/Arti/Frameworks/arti.xcframework/Info.plist
-551655904834748c9dc36034fdbc9465e7533aef1e4a6514b4fcc75875b93058  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/Headers/arti.h
-9f8bda29077abdcfb1ad1cd59dd112119057256c44542fecfe5e47d941760d75  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a
-551655904834748c9dc36034fdbc9465e7533aef1e4a6514b4fcc75875b93058  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64_x86_64-simulator/Headers/arti.h
-6765588fa9cc6601a0467cc7af07f51b302fe29828029cb68b7d294e61c0277b  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64_x86_64-simulator/libarti_bitchat.a
-551655904834748c9dc36034fdbc9465e7533aef1e4a6514b4fcc75875b93058  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/Headers/arti.h
-f76134e09706af4bd9535676b0a53eb898b6ec7a1750165acee9a754d499412e  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/libarti_bitchat.a
+e8d4191895f21ca3281e06eeed3f7e4b315fd66572b1dd9372e3ca6cdb29b419  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/Headers/arti.h
+0a16504f00fca1ac097d2c16489c2ff8fb574b1fb5f9f33f7724bee3b06b0c45  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a
+e8d4191895f21ca3281e06eeed3f7e4b315fd66572b1dd9372e3ca6cdb29b419  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64_x86_64-simulator/Headers/arti.h
+ee25a351f899a3dc709569eefd3d2de75ebe8dde52fcc33134ddc6667810ff26  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64_x86_64-simulator/libarti_bitchat.a
+e8d4191895f21ca3281e06eeed3f7e4b315fd66572b1dd9372e3ca6cdb29b419  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/Headers/arti.h
+7e46663ace6ed88294d110e16cf4c7026d692198ebf2de64ea20444fe7faca9c  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/libarti_bitchat.a
 ```
 
 ## Review Checklist
 
 - Record `rustc --version`, `cargo --version`, `cbindgen --version`, and `xcodebuild -version` in the PR when refreshing the binary.
 - Include the hash output above after any binary change.
-- If a rebuild changes only xcframework/library bytes, record the new hashes and app validation evidence in the PR.
+- CI fails a binary change unless the same PR also changes `localPackages/Arti/Cargo.toml`, `Cargo.lock`, `build-ios.sh`, or `arti-bitchat/` (a change to this doc alone does not count). Record the new hashes and app validation evidence in the PR.
 - Keep `target/`, `.build/`, and `.swiftpm/` out of source control.
 - Do not accept an xcframework-only update without matching source, lockfile, or build-script evidence explaining where it came from.
