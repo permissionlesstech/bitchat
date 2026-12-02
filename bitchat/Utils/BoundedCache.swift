@@ -170,14 +170,27 @@ struct BoundedCache<Key: Hashable, Value> {
     mutating func pruneExpiredFast(nowSeconds: TimeInterval) {
         guard let ttl, head < order.count else { return }
         // Fast path: 0 dictionary lookups when the oldest item has not expired.
-        if let headTs = order[head].timestamp, nowSeconds - headTs <= ttl {
-            return
+        // A head stamped in the future is not "still fresh": the clock stepped
+        // backward, and older entries behind it still have to expire.
+        if let headTs = order[head].timestamp {
+            let elapsed = nowSeconds - headTs
+            if elapsed < 0,
+               let entry = storage[order[head].key], entry.seq == order[head].seq {
+                dropExpiredEntriesBehindFutureHead(nowSeconds: nowSeconds, ttl: ttl)
+                return
+            }
+            if elapsed >= 0, elapsed <= ttl {
+                return
+            }
         }
         while head < order.count {
             let item = order[head]
             if let itemTs = item.timestamp, nowSeconds - itemTs <= ttl {
                 // Only stop if this item is still live; otherwise skip stale tombstone.
                 if let entry = storage[item.key], entry.seq == item.seq {
+                    if nowSeconds - itemTs < 0 {
+                        dropExpiredEntriesBehindFutureHead(nowSeconds: nowSeconds, ttl: ttl)
+                    }
                     break
                 }
                 head &+= 1
@@ -195,6 +208,21 @@ struct BoundedCache<Key: Hashable, Value> {
             }
         }
         compactIfNeeded()
+    }
+
+    /// `head` is a live entry whose timestamp is ahead of `now`. Leave it in
+    /// place (moving `head` past a live entry would drop it from the eviction
+    /// order) and delete the expired entries queued behind it.
+    private mutating func dropExpiredEntriesBehindFutureHead(nowSeconds: TimeInterval, ttl: TimeInterval) {
+        var index = head &+ 1
+        while index < order.count {
+            let item = order[index]
+            if let entry = storage[item.key], entry.seq == item.seq,
+               let recorded = entry.timestamp, nowSeconds - recorded > ttl {
+                storage.removeValue(forKey: item.key)
+            }
+            index &+= 1
+        }
     }
 
     mutating func shrinkIfOversized() {

@@ -96,4 +96,19 @@ struct BoundedCacheTests {
         #expect(reinsertedC)
         #expect(cache.value(for: "c") == 30)
     }
+
+    @Test func futureDatedHeadDoesNotKeepExpiredEntriesBehindIt() {
+        var cache = BoundedCache<String, Int>(capacity: 4, ttl: 10)
+        let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
+
+        cache.set("future", value: 1, now: t0.addingTimeInterval(10_000))
+        cache.set("old", value: 2, now: t0)
+
+        let now = t0.addingTimeInterval(11)
+        cache.pruneExpired(now: now)
+
+        #expect(cache.count == 1)
+        #expect(cache.value(for: "future", now: now) == 1)
+        #expect(cache.value(for: "old", now: now) == nil)
+    }
 }
