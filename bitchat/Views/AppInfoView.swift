@@ -160,6 +160,9 @@ struct AppInfoView: View {
             persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
             sendReadReceipts = PrivacyModeSettings.sendReadReceipts
             hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
+            #if os(iOS)
+            hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+            #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ThemedRootBackground())
@@ -207,12 +210,12 @@ struct AppInfoView: View {
             }
         } trailing: {
             Picker(Strings.Settings.tabPickerLabel, selection: $selectedPane) {
-                Text(Strings.Settings.tabSettings.capitalized).tag(Pane.settings)
-                Text(Strings.Settings.tabInfo.capitalized).tag(Pane.info)
+                Text(Strings.Settings.tabSettings).tag(Pane.settings)
+                Text(Strings.Settings.tabInfo).tag(Pane.info)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 156)
+            .frame(minWidth: 156, maxWidth: 220)
         }
         .stealthTripleTapPanicWipe {
             onTripleTapPanic?()
@@ -478,10 +481,9 @@ struct AppInfoView: View {
                         isOn: torToggleBinding
                     )
                     .disabled(privacyMode == .stealth)
-                    .confirmationDialog(
+                    .alert(
                         Strings.Settings.torDisableConfirmTitle,
-                        isPresented: $showDisableTorConfirmation,
-                        titleVisibility: .visible
+                        isPresented: $showDisableTorConfirmation
                     ) {
                         Button(Strings.Settings.torDisableConfirmAction, role: .destructive) {
                             locationChannelsModel.setUserTorEnabled(false)
@@ -659,6 +661,8 @@ struct AppInfoView: View {
                         }
                         .contentShape(Rectangle())
                     }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .buttonStyle(.plain)
 
                     if showLanguageRestartNote {
@@ -754,6 +758,11 @@ struct AppInfoView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityValue(
+                        showAdvancedNetwork
+                            ? String(localized: "common.expanded", defaultValue: "Expanded", comment: "Accessibility state for an expanded disclosure section")
+                            : String(localized: "common.collapsed", defaultValue: "Collapsed", comment: "Accessibility state for a collapsed disclosure section")
+                    )
                 }
 
                 if showAdvancedNetwork {
@@ -1020,10 +1029,9 @@ struct AppInfoView: View {
                             .cornerRadius(6)
                     }
                     .buttonStyle(.plain)
-                    .confirmationDialog(
+                    .alert(
                         Strings.Settings.panicConfirmTitle,
-                        isPresented: $showPanicConfirmation,
-                        titleVisibility: .visible
+                        isPresented: $showPanicConfirmation
                     ) {
                         Button(Strings.Settings.panicConfirmAction, role: .destructive) {
                             onPanicWipe?()
@@ -1169,13 +1177,15 @@ struct AppInfoView: View {
                         .keyboardType(.URL)
                         #endif
                         .onSubmit(addRelay)
+                    let relayAddDisabled = relayInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     Button(action: addRelay) {
                         Text(verbatim: Strings.Settings.relayAdd)
                             .bitchatFont(size: 11, weight: .semibold)
                             .foregroundColor(palette.accent)
                     }
                     .buttonStyle(.plain)
-                    .disabled(relayInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(relayAddDisabled)
+                    .opacity(relayAddDisabled ? 0.4 : 1.0)
                 }
             }
 

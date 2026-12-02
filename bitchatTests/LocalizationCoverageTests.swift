@@ -75,6 +75,42 @@ struct LocalizationCoverageTests {
         #expect(missing.isEmpty, "share extension is missing locales: \(missing.joined(separator: ", "))")
     }
 
+    @Test func notificationServiceExtensionCatalogCoversAllLocalesForEveryKey() throws {
+        let catalog = try Self.loadCatalog("bitchatNotificationServiceExtension/Localization/Localizable.xcstrings")
+        let expected = catalog.allLocales
+        #expect(expected.count > 1, "NSE catalog should declare more locales than the source language")
+        for (key, locales) in catalog.coverage.sorted(by: { $0.key < $1.key }) {
+            let missing = expected.subtracting(locales).sorted()
+            #expect(missing.isEmpty, "NSE key \(key) is missing locales: \(missing.joined(separator: ", "))")
+        }
+    }
+
+    @Test func notificationServiceExtensionSupportsSameLocalesAsMainApp() throws {
+        let main = try Self.loadCatalog("bitchat/Localizable.xcstrings")
+        let nse = try Self.loadCatalog("bitchatNotificationServiceExtension/Localization/Localizable.xcstrings")
+        let missing = main.allLocales.subtracting(nse.allLocales).sorted()
+        #expect(missing.isEmpty, "NSE catalog is missing locales: \(missing.joined(separator: ", "))")
+    }
+
+    @Test func everyNotificationServiceProcessorKeyExistsInNSECatalog() throws {
+        let source = try String(
+            contentsOf: Self.repoRoot.appendingPathComponent("bitchat/Services/Push/NotificationServiceProcessor.swift"),
+            encoding: .utf8
+        )
+        let pattern = try NSRegularExpression(pattern: #"localized\(\s*"([^"]+)""#)
+        let range = NSRange(source.startIndex..., in: source)
+        var referencedKeys = Set<String>()
+        pattern.enumerateMatches(in: source, range: range) { match, _, _ in
+            if let match, let r = Range(match.range(at: 1), in: source) {
+                referencedKeys.insert(String(source[r]))
+            }
+        }
+        #expect(!referencedKeys.isEmpty)
+        let nseStrings = try Self.loadStrings("bitchatNotificationServiceExtension/Localization/Localizable.xcstrings")
+        let missing = referencedKeys.subtracting(nseStrings.keys).sorted()
+        #expect(missing.isEmpty, "NotificationServiceProcessor keys missing from NSE catalog: \(missing.joined(separator: ", "))")
+    }
+
     /// SwiftPM's default build system on Swift 6.4+ (swiftbuild) generates a
     /// Swift symbol for every manually managed catalog key, and fails the
     /// whole build on a key it cannot name ("%@", "#%@", "%lld/%lld"). CI may

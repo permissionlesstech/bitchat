@@ -269,7 +269,7 @@ private struct GlobeCrosshair: View, Equatable {
     @Environment(\.scenePhase) private var scenePhase
     @State private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
 
-    static func == (lhs: GlobeCrosshair, rhs: GlobeCrosshair) -> Bool {
+    nonisolated static func == (lhs: GlobeCrosshair, rhs: GlobeCrosshair) -> Bool {
         lhs.color == rhs.color && lhs.isInMotion == rhs.isInMotion
     }
 
