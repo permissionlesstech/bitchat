@@ -58,7 +58,7 @@ struct MeshDeliverySim {
 
     mutating func broadcast(_ packet: BitchatPacket, from origin: String) {
         guard neighbors[origin] != nil else { return }
-        flood(packet, startingAt: origin)
+        flood(packet, startingAt: origin, originated: true)
     }
 
     /// Injects raw bytes as if they arrived on the link into `node`.
@@ -69,7 +69,7 @@ struct MeshDeliverySim {
             decodeDrops += 1
             return
         }
-        flood(packet, startingAt: node)
+        flood(packet, startingAt: node, originated: false)
     }
 
     private struct Visit {
@@ -82,7 +82,7 @@ struct MeshDeliverySim {
     /// Breadth-first so the recorded hop count is the shortest path that
     /// still has TTL left. A later arrival of the same packet is a duplicate
     /// and is not forwarded.
-    private mutating func flood(_ packet: BitchatPacket, startingAt origin: String) {
+    private mutating func flood(_ packet: BitchatPacket, startingAt origin: String, originated: Bool) {
         var queue: [Visit] = [Visit(packet: packet, node: origin, hops: 0, previous: nil)]
         var head = 0
         while head < queue.count {
@@ -97,12 +97,18 @@ struct MeshDeliverySim {
             inbox[visit.node, default: []].append(
                 Delivery(node: visit.node, packet: visit.packet, hops: visit.hops)
             )
-            guard visit.packet.ttl > 0 else {
+            // Origin keeps the TTL it sent. A received frame stops at TTL <= 1,
+            // matching RelayController, and otherwise goes out one lower.
+            let originatedHere = originated && visit.hops == 0
+            let canForward = originatedHere ? visit.packet.ttl > 0 : visit.packet.ttl > 1
+            guard canForward else {
                 ttlDrops += 1
                 continue
             }
             var relayed = visit.packet
-            relayed.ttl = visit.packet.ttl - 1
+            if !originatedHere {
+                relayed.ttl = visit.packet.ttl - 1
+            }
             guard let frame = relayed.toBinaryData(padding: false),
                   let decoded = BinaryProtocol.decode(frame) else {
                 decodeDrops += 1

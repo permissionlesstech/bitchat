@@ -23,13 +23,13 @@ struct MeshDeliverySimTests {
         #expect(local[0].packet.payload == text("hello"))
     }
 
-    @Test func aDirectNeighborReceivesWithTtlDecremented() {
+    @Test func aDirectNeighborReceivesTheOriginTtl() {
         var sim = MeshDeliverySim(links: [("a", "b")])
         sim.broadcast(packet(from: 1, ttl: 4, body: "ping"), from: "a")
         let far = sim.delivered(to: "b")
         #expect(far.count == 1)
         #expect(far[0].hops == 1)
-        #expect(far[0].packet.ttl == 3)
+        #expect(far[0].packet.ttl == 4)
         #expect(far[0].packet.payload == text("ping"))
         #expect(sim.forwarded == 1)
         #expect(sim.duplicateDrops == 0)
@@ -50,7 +50,7 @@ struct MeshDeliverySimTests {
         var sim = MeshDeliverySim(links: MeshDeliverySim.line(length: 5))
         sim.broadcast(packet(from: 3, ttl: 1, body: "one"), from: "n0")
         #expect(sim.delivered(to: "n1").count == 1)
-        #expect(sim.delivered(to: "n1")[0].packet.ttl == 0)
+        #expect(sim.delivered(to: "n1")[0].packet.ttl == 1)
         #expect(sim.delivered(to: "n2").isEmpty)
         #expect(sim.ttlDrops == 1)
     }
@@ -62,7 +62,7 @@ struct MeshDeliverySimTests {
             let delivery = sim.delivered(to: "n\(index)")
             #expect(delivery.count == 1)
             #expect(delivery[0].hops == index)
-            #expect(delivery[0].packet.ttl == 8 - UInt8(index))
+            #expect(delivery[0].packet.ttl == (index == 0 ? 8 : 8 - UInt8(index - 1)))
             #expect(delivery[0].packet.payload == text("line"))
         }
         #expect(sim.duplicateDrops == 0)
@@ -76,7 +76,7 @@ struct MeshDeliverySimTests {
         let atD = sim.delivered(to: "d")
         #expect(atD.count == 1)
         #expect(atD[0].hops == 2)
-        #expect(atD[0].packet.ttl == 4)
+        #expect(atD[0].packet.ttl == 5)
         #expect(sim.duplicateDrops == 1)
         #expect(sim.delivered(to: "b").count == 1)
         #expect(sim.delivered(to: "c").count == 1)
@@ -164,7 +164,7 @@ struct MeshDeliverySimTests {
         #expect(far.route == route)
         #expect(far.signature == signature)
         #expect(far.isRSR)
-        #expect(far.ttl == 2)
+        #expect(far.ttl == 3)
     }
 
     @Test func aDirectedRecipientIsPreserved() {
@@ -188,8 +188,9 @@ struct MeshDeliverySimTests {
         let message = packet(from: 13, ttl: 2, body: "injected")
         let frame = message.toBinaryData(padding: false)!
         sim.inject(frame, at: "n0")
-        #expect(sim.delivered(to: "n2").count == 1)
-        #expect(sim.delivered(to: "n2")[0].packet.payload == text("injected"))
+        #expect(sim.delivered(to: "n1").count == 1)
+        #expect(sim.delivered(to: "n1")[0].packet.payload == text("injected"))
+        #expect(sim.delivered(to: "n2").isEmpty)
     }
 
     @Test func payloadsOfManyLengthsRoundTripAcrossTwoHops() {
@@ -212,7 +213,7 @@ struct MeshDeliverySimTests {
             let delivery = sim.delivered(to: leaf)
             #expect(delivery.count == 1)
             #expect(delivery[0].hops == 1)
-            #expect(delivery[0].packet.ttl == 1)
+            #expect(delivery[0].packet.ttl == 2)
         }
         #expect(sim.duplicateDrops == 0)
     }
