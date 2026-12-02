@@ -2333,7 +2333,7 @@ final class BLEService: NSObject {
     /// full process-local queue must be reported as rejection, not success.
     private func enqueuePendingNotificationIfAccepted(
         data: Data,
-        centrals: [CBCentral],
+        centrals: [CBCentral]?,
         context: String
     ) -> Bool {
         dispatchPrecondition(condition: .onQueue(bleQueue))
@@ -2403,7 +2403,7 @@ final class BLEService: NSObject {
                     guard enqueueOnBackpressure else { return false }
                     return enqueuePendingNotificationIfAccepted(
                         data: data,
-                        centrals: centrals ?? [],
+                        centrals: centrals,
                         context: context
                     )
                 }
