@@ -2,23 +2,26 @@ import Foundation
 import Testing
 @testable import bitchat
 
-/// The geo-relay directory refresh runs off the main actor and has to decide
-/// whether waiting for Tor is meaningful. It previously waited unconditionally,
-/// so with Tor switched off — and `TorManager` therefore shut down — every
-/// refresh spent the full bootstrap timeout and the directory froze on its
-/// cached copy.
+/// Verifies off-main Tor preference reads used by background tasks like geo-relay
+/// directory refresh. Tor defaults ON everywhere; only an explicit `false` in
+/// Everyday Mode disables it, and Stealth Mode always enforces Tor fail-closed.
 struct TorPreferenceReadTests {
     private func makeDefaults() -> UserDefaults {
         UserDefaults(suiteName: "bitchat.tests.tor.\(UUID().uuidString)")!
     }
 
-    @Test func defaultsToOnWhenNothingHasBeenStored() {
-        // Fail safe: an unwritten preference must not read as "Tor off", which
-        // would let a fetch go direct.
+    @Test func defaultsToOnInEverydayModeWhenNothingHasBeenStored() {
         #expect(NetworkActivationService.persistedTorPreference(in: makeDefaults()))
     }
 
-    @Test func reflectsTheStoredPreference() {
+    @Test func defaultsToOnInStealthModeEvenWhenExplicitFalseStored() {
+        let defaults = makeDefaults()
+        defaults.set(false, forKey: NetworkActivationService.torPreferenceKey)
+        defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        #expect(NetworkActivationService.persistedTorPreference(in: defaults))
+    }
+
+    @Test func reflectsTheStoredPreferenceInEverydayMode() {
         let defaults = makeDefaults()
 
         defaults.set(false, forKey: NetworkActivationService.torPreferenceKey)
@@ -28,11 +31,12 @@ struct TorPreferenceReadTests {
         #expect(NetworkActivationService.persistedTorPreference(in: defaults))
     }
 
-    @Test func nonBooleanStoredValueReadsAsOn() {
+    @Test func nonBooleanStoredValueFallsBackFailClosedToTrue() {
         let defaults = makeDefaults()
         defaults.set("nonsense", forKey: NetworkActivationService.torPreferenceKey)
+        #expect(NetworkActivationService.persistedTorPreference(in: defaults))
 
-        // Same fail-safe direction: anything unrecognized means keep using Tor.
+        defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
         #expect(NetworkActivationService.persistedTorPreference(in: defaults))
     }
 }

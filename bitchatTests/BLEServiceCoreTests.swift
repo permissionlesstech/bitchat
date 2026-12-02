@@ -108,7 +108,7 @@ struct BLEServiceCoreTests {
 
         ble._test_handlePacket(packet, fromPeerID: sender)
 
-        let didReceive = await TestHelpers.waitUntil({ !delegate.publicMessagesSnapshot().isEmpty }, timeout: 0.3)
+        let didReceive = await TestHelpers.waitUntil({ !delegate.publicMessagesSnapshot().isEmpty }, timeout: TestConstants.negativeWaitWindow)
         #expect(!didReceive)
         #expect(delegate.publicMessagesSnapshot().isEmpty)
     }
@@ -143,7 +143,7 @@ struct BLEServiceCoreTests {
 
         ble._test_handlePacket(signed, fromPeerID: wrongPeerID, preseedPeer: false)
 
-        _ = await TestHelpers.waitUntil({ !ble.currentPeerSnapshots().isEmpty }, timeout: 0.3)
+        _ = await TestHelpers.waitUntil({ !ble.currentPeerSnapshots().isEmpty }, timeout: TestConstants.negativeWaitWindow)
         #expect(ble.currentPeerSnapshots().isEmpty)
     }
 
@@ -282,6 +282,67 @@ struct BLEServiceCoreTests {
         #expect(!ble._test_acceptsIngress(packet: packet, boundPeerID: boundPeer))
     }
 
+    /// A directed REQUEST_SYNC is for its recipient only. One periodic round
+    /// sends a copy to each connected peer, and the copies can share a packet
+    /// ID, because the ID has no recipient. A copy for another peer must get
+    /// no reply, and it must not make our own copy look like a duplicate.
+    @Test
+    func requestSyncIsAnsweredOnlyByItsRecipient() async throws {
+        let ble = makeService()
+        // Our own announce goes into the gossip store, so a request with an
+        // empty filter has something to receive.
+        ble.setNickname("tester")
+        ble._test_fenceEngine()
+
+        let requester = NoiseEncryptionService(keychain: MockKeychain())
+        let requesterID = PeerID(publicKey: requester.getStaticPublicKeyData())
+        let now = UInt64(Date().timeIntervalSince1970 * 1000)
+        func signed(_ type: MessageType, to recipient: PeerID?, payload: Data, ttl: UInt8) throws -> BitchatPacket {
+            let unsigned = BitchatPacket(
+                type: type.rawValue,
+                senderID: Data(hexString: requesterID.id) ?? Data(),
+                recipientID: recipient?.routingData,
+                timestamp: now,
+                payload: payload,
+                signature: nil,
+                ttl: ttl
+            )
+            return try #require(requester.signPacket(unsigned), "Failed to sign \(type)")
+        }
+
+        // The requester announces on the link first, so its requests verify.
+        let link = BLEIngressLinkID.central("central-requester")
+        let announcement = AnnouncementPacket(
+            nickname: "requester",
+            noisePublicKey: requester.getStaticPublicKeyData(),
+            signingPublicKey: requester.getSigningPublicKeyData(),
+            directNeighbors: nil
+        )
+        let announcePayload = try #require(announcement.encode(), "Failed to encode announcement")
+        ble._test_ingestFrame(try signed(.announce, to: nil, payload: announcePayload, ttl: 7), link: link)
+        ble._test_fenceEngine()
+
+        let outbound = OutboundPacketTap()
+        ble._test_onOutboundPacket = outbound.record
+        let sentSyncReply = { outbound.snapshot().contains { $0.isRSR } }
+        let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: .publicMessages).encode()
+
+        ble._test_ingestFrame(
+            try signed(.requestSync, to: PeerID(str: "8899aabbccddeeff"), payload: request, ttl: 0),
+            link: link
+        )
+        let answeredForAnotherPeer = await TestHelpers.waitUntil(
+            sentSyncReply,
+            timeout: TestConstants.negativeWaitWindow
+        )
+        #expect(!answeredForAnotherPeer)
+
+        // The same packet ID, addressed to us.
+        ble._test_ingestFrame(try signed(.requestSync, to: ble.myPeerID, payload: request, ttl: 0), link: link)
+        let answeredForUs = await TestHelpers.waitUntil(sentSyncReply, timeout: TestConstants.longTimeout)
+        #expect(answeredForUs)
+    }
+
     @Test
     func verifiedDirectAnnounceRebindsRotatedLinkAndRetiresOldPeer() async throws {
         let ble = makeService()
@@ -418,7 +479,7 @@ struct BLEServiceCoreTests {
         // The rebind must be refused: the identity already owns a live link.
         let stolen = await TestHelpers.waitUntil(
             { ble._test_centralBinding(attackerLink) == victimPeerID },
-            timeout: 0.3
+            timeout: TestConstants.negativeWaitWindow
         )
         #expect(!stolen)
         #expect(ble._test_centralBinding(attackerLink) == attackerPeerID)
@@ -845,7 +906,20 @@ struct BLEServiceCoreTests {
     /// has to wait for the convergence handshake and use its new session.
     @Test
     func timeoutRestoredSessionDefersQueueDrainUntilConvergence() async throws {
-        let ble = makeService(noiseResponderHandshakeTimeout: 0.3)
+        // The responder deadline also arms during the setup handshake below,
+        // where a stalled runner would let a short one tear the half-open
+        // responder down. It is unlosable here and fired explicitly.
+        //
+        // The engine clock is injected for the same reason. With an unlosable
+        // deadline the quarantine lasts until this test fires it, and on a
+        // slow runner the real 5s capability-proof watchdog armed at the
+        // setup authentication can expire inside it. Its drain cannot
+        // encrypt under a quarantined session and drops the parked payload,
+        // so the final drain comes up one packet short.
+        let ble = makeService(
+            noiseResponderHandshakeTimeout: TestConstants.unlosableInterval,
+            engineScheduler: BLEEngineManualScheduler()
+        )
         let alice = NoiseEncryptionService(keychain: MockKeychain())
         let mallory = NoiseEncryptionService(keychain: MockKeychain())
         let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
@@ -919,10 +993,9 @@ struct BLEServiceCoreTests {
             ttl: 7
         )
         ble._test_handlePacket(reconnectPacket, fromPeerID: alicePeerID)
-        // The responder's message 2 is a monotonic quarantine signal; the
-        // secure-delivery dip itself only lasts until the responder deadline,
-        // which parallel test load can outrun. (The recovery gate keeps the
-        // convergence retry's message 1 out of the tap until released.)
+        // The responder's message 2 signals that the quarantine is in place
+        // and its deadline armed. (The recovery gate keeps the convergence
+        // retry's message 1 out of the tap until released.)
         let responderReady = await TestHelpers.waitUntil(
             { outbound.count(ofType: .noiseHandshake) >= 1 },
             timeout: TestConstants.longTimeout
@@ -932,6 +1005,7 @@ struct BLEServiceCoreTests {
 
         // The responder timeout restores the quarantined generation; the
         // gate guarantees its handler runs before the convergence retry.
+        #expect(ble._test_fireNoiseResponderTimeout(for: alicePeerID))
         let restoreRan = await TestHelpers.waitUntil(
             { reconciled.count(for: alicePeerID) == 1 },
             timeout: TestConstants.longTimeout
@@ -944,8 +1018,8 @@ struct BLEServiceCoreTests {
         #expect(outbound.count(ofType: .noiseEncrypted) == 0)
 
         // The capability-proof watchdog armed at the original authentication
-        // is still live and can genuinely reach its real 5s deadline here on
-        // a stalled CI runner. Fire it deterministically: its drain must
+        // is still live, and on the injected clock it expires only when
+        // fired. Fire it here, while the restore is current: its drain must
         // respect the deferred-until-convergence state instead of encrypting
         // the parked queues under the restored keys (the exact silent loss
         // the defer path exists to prevent). The retry below then still

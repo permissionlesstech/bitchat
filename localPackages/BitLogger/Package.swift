@@ -5,8 +5,8 @@ import PackageDescription
 let package = Package(
     name: "BitLogger",
     platforms: [
-        .iOS(.v16),
-        .macOS(.v13)
+        .iOS(.v17),
+        .macOS(.v14)
     ],
     products: [
         .library(
@@ -17,7 +17,11 @@ let package = Package(
     targets: [
         .target(
             name: "BitLogger",
-            path: "Sources"
+            path: "Sources",
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency"),
+                .unsafeFlags(["-Osize"], .when(configuration: .release))
+            ]
         ),
         .testTarget(
             name: "BitLoggerTests",

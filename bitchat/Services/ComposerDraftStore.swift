@@ -25,7 +25,7 @@ enum ComposerDraftStore {
     /// Cap how many conversations keep a draft; oldest entries fall off first.
     static let maxDraftCount = 64
 
-    private static var cache = BoundedCache<String, String>(capacity: maxDraftCount)
+    private nonisolated(unsafe) static var cache = BoundedCache<String, String>(capacity: maxDraftCount)
     private static let lock = NSLock()
 
     enum Key: Hashable, Equatable {
@@ -56,6 +56,12 @@ enum ComposerDraftStore {
                 if let fingerprint, !fingerprint.isEmpty {
                     return .privateChat(stableID: fingerprint)
                 }
+                // Derive the Noise fingerprint directly from a 64-hex Noise key
+                // peerID so drafts survive BLE short-ID <-> Noise-key handoffs
+                // even before the session table reports a fingerprint.
+                if let noiseKey = peerID.noiseKey {
+                    return .privateChat(stableID: noiseKey.sha256Fingerprint())
+                }
                 return .privateChat(stableID: peerID.id)
             }
             switch channel {
@@ -67,17 +73,33 @@ enum ComposerDraftStore {
         }
     }
 
-    static func load(_ key: Key) -> String {
-        lock.withLock { cache.value(for: key.storageString) ?? "" }
+    private static func storageKey(for key: Key, scope: UUID?) -> String {
+        guard let scope else { return key.storageString }
+        return "\(scope.uuidString.lowercased())|\(key.storageString)"
     }
 
-    static func save(_ text: String, for key: Key) {
+    static func load(_ key: Key, scope: UUID? = nil) -> String {
+        let resolvedKey = storageKey(for: key, scope: scope)
+        return lock.withLock { cache.value(for: resolvedKey) ?? "" }
+    }
+
+    static func save(_ text: String, for key: Key, scope: UUID? = nil) {
+        let resolvedKey = storageKey(for: key, scope: scope)
         lock.withLock {
             let trimmed = String(text.prefix(maxDraftLength))
             if trimmed.isEmpty {
-                cache.remove(key.storageString)
+                cache.remove(resolvedKey)
             } else {
-                cache.set(key.storageString, value: trimmed, refreshOrder: true)
+                cache.set(resolvedKey, value: trimmed, refreshOrder: true)
+            }
+        }
+    }
+
+    static func clear(scope: UUID) {
+        let prefix = "\(scope.uuidString.lowercased())|"
+        lock.withLock {
+            for key in cache.allValues.keys where key.hasPrefix(prefix) {
+                cache.remove(key)
             }
         }
     }

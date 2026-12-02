@@ -79,6 +79,10 @@ enum TransportEvent: @unchecked Sendable {
     case peerDisconnected(PeerID)
     case peerListUpdated([PeerID])
     case messageDeliveryStatusUpdated(messageID: String, status: DeliveryStatus)
+    /// Emitted when a pre-handshake queued read receipt is evicted from a
+    /// bounded transport queue so the view model unmarks it for retry after
+    /// authentication completes.
+    case readReceiptEvicted(messageID: String)
     case bluetoothStateUpdated(CBManagerState)
 }
 
@@ -104,7 +108,7 @@ protocol PrivateMediaDeletionPersisting: AnyObject {
     func persistDeletedPrivateMedia(
         messageIDs: [String],
         payloadRelativePaths: [String: String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
 
     /// Unlinks a legacy (non-stable-ID) incoming payload whose bubble was
@@ -138,7 +142,8 @@ protocol Transport: AnyObject {
     var myNickname: String { get }
     func setNickname(_ nickname: String)
 
-    // Lifecycle
+    // Lifecycle. No defaults: the panic wipe calls `emergencyDisconnectAll()`,
+    // so a transport that lacks one of these must fail to build.
     func startServices()
     func stopServices()
     func emergencyDisconnectAll()
@@ -233,9 +238,6 @@ extension Transport {
     func currentPeerSnapshots() -> [TransportPeerSnapshot] { [] }
     var myNickname: String { "" }
     func setNickname(_ nickname: String) {}
-    func startServices() {}
-    func stopServices() {}
-    func emergencyDisconnectAll() {}
     func isPeerConnected(_ peerID: PeerID) -> Bool { false }
     func peerNickname(peerID: PeerID) -> String? { nil }
     func getPeerNicknames() -> [PeerID: String] { [:] }

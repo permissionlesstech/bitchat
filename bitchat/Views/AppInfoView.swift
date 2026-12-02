@@ -1,4 +1,7 @@
 import SwiftUI
+#if DEBUG
+import BitLogger
+#endif
 
 /// The sheet behind the "bitchat/" logo: a segmented Settings/Info surface.
 /// Settings gathers every user preference (appearance, voice, connectivity
@@ -6,10 +9,15 @@ import SwiftUI
 /// privacy, symbols legend).
 struct AppInfoView: View {
     @Environment(\.dismiss) var dismiss
-    @ThemedPalette private var palette
-    @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.matrix.rawValue
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(\.appTheme) private var theme
+    @Environment(\.topCornerClearance) private var cornerClearance
+    @ThemedPalette var palette
+    @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel: PrivateConversationModel?
     @ObservedObject private var bridgeService = BridgeService.shared
+    @ObservedObject private var pushWakeupService = PushWakeupService.shared
+    @ObservedObject private var cashuWallet = CashuWalletStore.shared
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
     /// hides the topology row entirely.
@@ -17,11 +25,44 @@ struct AppInfoView: View {
     /// Wipes all local data. Nil (previews, missing wiring) hides the danger
     /// zone entirely.
     var onPanicWipe: (@MainActor () -> Void)?
+    /// Clears persisted encrypted chat history when switching to Stealth Mode or disabling history.
+    var onClearPersistedHistory: (@MainActor () -> Void)?
+    /// Optional nickname binding so users can edit their display name directly
+    /// in Settings from any tab.
+    var nicknameBinding: Binding<String>? = nil
+    var onCommitNickname: (@MainActor () -> Void)? = nil
+    /// When true, renders as a native root section using `AppTopBar` and
+    /// `ThemedRootBackground` instead of a modal sheet with a Close button.
+    var isEmbeddedInTab: Bool = false
+    var navItems: [SectionNavItem<AppRootTab>] = []
+    var onSelectTab: ((AppRootTab) -> Void)? = nil
+    var onTripleTapPanic: (() -> Void)? = nil
+    /// Non-nil on iPhone Duo's unfolded inner display: splits Settings (leading)
+    /// and Info / Topology (trailing) across the physical hinge.
+    var splitLayout: ContentSplitLayout? = nil
 
-    @State private var showTopology = false
-    @State private var liveVoiceEnabled = PTTSettings.liveVoiceEnabled
+    @State var showTopology = false
+    #if DEBUG
+    @State private var showDebugLogsSheet = false
+    @State private var debugLogLevel: SecureLogger.LogLevel = SecureLogger.minimumLevel
+    @State private var debugLogCount: Int = SecureLogger.bufferedEntryCount
+    #endif
+    @State private var showCashuWalletSheet = false
+    @State private var showIdentitySyncSheet = false
+    @State private var pushWakeupEnabled = PushWakeupSettings.isEnabled()
+    #if DEBUG
+    @State private var pushGatewayInput = PushWakeupSettings.effectiveGatewayURL()
+    #endif
+    @State private var privacyMode = PrivacyModeSettings.mode
+    @State private var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
+    @State private var sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+    #if os(iOS)
+    @State private var hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+    #endif
+    private let pttPreferences = PTTPreferences.shared
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
+    @State private var spamFilterEnabled = SpamFilterSettings.isEnabled
     @State private var customRelays = NostrRelaySettings.customRelays()
     @State private var relayInput = ""
     @State private var relayError: String?
@@ -29,6 +70,8 @@ struct AppInfoView: View {
     /// introduction), and afterwards the sheet reopens wherever it was left.
     @AppStorage(AppInfoView.selectedPaneStorageKey) private var selectedPane: Pane = .info
     @State private var showPanicConfirmation = false
+    @State private var showDisableTorConfirmation = false
+    @State private var showAdvancedNetwork = false
     @AppStorage(AppLanguageSettings.overrideKey) private var languageOverride = ""
     /// The override changed this session; localization resolves at process
     /// start, so surface the restart hint.
@@ -43,238 +86,186 @@ struct AppInfoView: View {
 
     /// Overwrites the remembered pane so the next presentation opens there.
     /// `selectedPane` is sticky by design; a caller whose control promises a
-    /// specific pane (e.g., the gateway globe opens settings) uses this so the
+    /// specific pane (e.g., the Chats nickname button opens settings) uses this so the
     /// sheet doesn't land first-time users on the Info default instead.
     static func setSelectedPane(_ pane: Pane) {
         UserDefaults.standard.set(pane.rawValue, forKey: selectedPaneStorageKey)
     }
 
-    private var selectedTheme: AppTheme {
-        AppTheme(rawValue: appThemeRawValue) ?? .matrix
+    var selectedTheme: AppTheme {
+        AppTheme(rawValue: appThemeRawValue) ?? .liquidGlass
     }
 
-    private var textColor: Color { palette.primary }
+    var textColor: Color { palette.primary }
 
-    private var secondaryTextColor: Color { palette.secondary }
+    var secondaryTextColor: Color { palette.secondary }
 
     // MARK: - Constants
-    private enum Strings {
-        static let appName: LocalizedStringKey = "app_info.app_name"
-        static let tagline: LocalizedStringKey = "app_info.tagline"
-        static let appearanceTitle: LocalizedStringKey = "app_info.appearance.title"
+    @ViewBuilder
+    private var tabBody: some View {
+        if let layout = splitLayout {
+            splitTabBody(layout: layout)
+        } else {
+            singleColumnTabBody
+        }
+    }
 
-        /// New keys carry their English copy inline (defaultValue) until the
-        /// i18n pass lands them in the catalog; moved keys keep their homes.
-        enum Settings {
-            static let tabPickerLabel = String(localized: "app_info.tab.picker_label", defaultValue: "view", comment: "Accessibility label for the segmented control switching between the settings and info panes of the app info sheet")
-            static let tabSettings = String(localized: "app_info.tab.settings", defaultValue: "settings", comment: "Segmented control label for the settings pane of the app info sheet")
-            static let tabInfo = String(localized: "app_info.tab.info", defaultValue: "info", comment: "Segmented control label for the info pane of the app info sheet")
-
-            static let connectivityTitle = String(localized: "app_info.settings.connectivity.title", defaultValue: "CONNECTIVITY", comment: "Section header (uppercase) for the connectivity toggles: mesh bridge, internet gateway, tor routing")
-
-            static let languageTitle = String(localized: "app_info.settings.language.title", defaultValue: "LANGUAGE", comment: "Section header (uppercase) for the app language picker in settings")
-            static let languagePickerLabel = String(localized: "app_info.settings.language.picker_label", defaultValue: "app language", comment: "Label of the app language picker row in settings")
-            static let languageSystem = String(localized: "app_info.settings.language.system", defaultValue: "system default", comment: "Menu option that clears the in-app language override so the app follows the device language")
-            static let languageRestartNote = String(localized: "app_info.settings.language.restart_note", defaultValue: "restart bitchat to apply the new language", comment: "Caption shown after the user picks a different app language; the change takes effect on next launch")
-
-            static let bridgeTitle = String(localized: "app_info.settings.bridge.title", defaultValue: "mesh bridge", comment: "Title of the mesh bridge toggle in settings")
-            static let bridgeSubtitle = String(localized: "app_info.settings.bridge.subtitle", defaultValue: "joins nearby mesh islands over the internet: what you say in the mesh channel also reaches people in your area beyond radio range, and their messages appear here marked with the network glyph. while you have internet, your device also carries bridge and location-channel traffic for phones around you that have none.", comment: "Subtitle explaining what the mesh bridge toggle does")
-            static func bridgeCell(_ cell: String) -> String {
-                String(
-                    format: String(localized: "app_info.settings.bridge.cell", defaultValue: "rendezvous cell: %@", comment: "Caption under the mesh bridge toggle showing the geohash cell the bridge is meeting on"),
-                    locale: .current,
-                    cell
+    private func splitTabBody(layout: ContentSplitLayout) -> some View {
+        let leadingBar = AppTopBar {
+            if !navItems.isEmpty, let onSelectTab {
+                SectionNavMenu(
+                    currentTab: .settings,
+                    items: navItems,
+                    onSelect: onSelectTab
                 )
+            } else {
+                Text(String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Title for Settings tab"))
+                    .bitchatFont(size: 19, weight: .bold)
+                    .foregroundColor(palette.primary)
+                    .lineLimit(1)
             }
-            /// The cell caption plus how many people are across the bridge.
-            /// The count is a plural substitution, so "1 person" and "2 people"
-            /// are separate translations.
-            static func bridgeCell(_ cell: String, people: Int) -> String {
-                String(
-                    format: String(
-                        localized: "app_info.settings.bridge.cell_people",
-                        defaultValue: "rendezvous cell: %1$@ · %2$#@people@",
-                        comment: "Caption under the mesh bridge toggle: the rendezvous cell and a plural count of people across the bridge"
-                    ),
-                    locale: .current,
-                    cell,
-                    people
+        } trailing: {
+            EmptyView()
+        }
+        .stealthTripleTapPanicWipe {
+            onTripleTapPanic?()
+        }
+
+        let trailingBar = AppTopBar {
+            Text(Strings.Settings.tabInfo.capitalized)
+                .bitchatFont(size: 19, weight: .bold)
+                .foregroundColor(palette.primary)
+                .lineLimit(1)
+        } trailing: {
+            EmptyView()
+        }
+
+        return HStack(spacing: 0) {
+            splitPane(topBar: leadingBar) {
+                settingsContent
+            }
+            .frame(width: layout.leadingWidth)
+            .environment(\.topCornerClearance, cornerClearance.forLeadingPane)
+
+            ContentColumnGap(width: layout.gapWidth)
+
+            splitPane(topBar: trailingBar) {
+                infoContent
+            }
+            .frame(width: layout.trailingWidth)
+            .environment(\.topCornerClearance, cornerClearance.forTrailingPane)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)) { _ in
+            privacyMode = PrivacyModeSettings.mode
+            persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
+            sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+            hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
+            #if os(iOS)
+            hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+            #endif
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ThemedRootBackground())
+        .onDisappear {
+            onCommitNickname?()
+        }
+    }
+
+    @ViewBuilder
+    private func splitPane<Bar: View, Content: View>(
+        topBar: Bar,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let scroll = ScrollView { content() }
+        if theme.usesGlassChrome {
+            scroll
+                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
+                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                .overlay(alignment: .top) { topBar }
+        } else {
+            VStack(spacing: 0) {
+                topBar
+                scroll
+            }
+        }
+    }
+
+    private var singleColumnTabBody: some View {
+        let topBar = AppTopBar {
+            if !navItems.isEmpty, let onSelectTab {
+                SectionNavMenu(
+                    currentTab: .settings,
+                    items: navItems,
+                    onSelect: onSelectTab
                 )
+            } else {
+                Text(
+                    selectedPane == .settings
+                        ? String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Title for Settings tab")
+                        : Strings.Settings.tabInfo.capitalized
+                )
+                .bitchatFont(size: 19, weight: .bold)
+                .foregroundColor(palette.primary)
+                .lineLimit(1)
             }
-            static let bridgeNoCell = String(localized: "app_info.settings.bridge.no_cell", defaultValue: "no rendezvous cell yet — needs location access or a nearby bridge peer", comment: "Caption under the mesh bridge toggle when the bridge is on but has no geohash cell to meet on")
+        } trailing: {
+            Picker(Strings.Settings.tabPickerLabel, selection: $selectedPane) {
+                Text(Strings.Settings.tabSettings).tag(Pane.settings)
+                Text(Strings.Settings.tabInfo).tag(Pane.info)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(minWidth: 156, maxWidth: 220)
+        }
+        .stealthTripleTapPanicWipe {
+            onTripleTapPanic?()
+        }
 
-            // Moved from LocationChannelsSheet; keys unchanged. (The former
-            // internet-gateway toggle is gone: the bridge switch drives all
-            // internet sharing, including geohash-channel gatewaying.)
-            static let torTitle: LocalizedStringKey = "location_channels.tor.title"
-            // Replaces `location_channels.tor.subtitle`, which described the
-            // setting as location-channels-only. It covers private messages and
-            // relay-directory refreshes too, and said nothing about the cost of
-            // switching it off.
-            static let torSubtitle = String(localized: "app_info.settings.tor.subtitle", defaultValue: "sends internet traffic through tor, so relay operators see tor's address instead of yours. covers location channels and private messages delivered over the internet. recommended: on.", comment: "Subtitle for the tor routing toggle in settings, explaining what it covers")
-            static let torOffWarning = String(localized: "app_info.settings.tor.off_warning", defaultValue: "tor is off: every relay you connect to can see your IP address, including relays carrying your private messages.", comment: "Warning shown under the tor toggle while tor is switched off, stating that relay operators can see the device IP address")
+        let scrollBody = ScrollView {
+            paneContent
+        }
 
-            static let relaysTitle = String(localized: "app_info.settings.relays.title", defaultValue: "private message relays", comment: "Title of the relay list editor in settings")
-            static let relaysSubtitle = String(localized: "app_info.settings.relays.subtitle", defaultValue: "when the mesh can't reach someone, private messages travel through these relays. the built-in ones are well-known addresses that a network filter can block, so you can add your own.", comment: "Subtitle explaining what the relay list is for and why someone would add a relay")
-            static let relayBuiltIn = String(localized: "app_info.settings.relays.built_in", defaultValue: "built in", comment: "Label marking a relay as one of the built-in relays, which cannot be removed")
-            static let relayPlaceholder = String(localized: "app_info.settings.relays.placeholder", defaultValue: "wss://relay.example.com", comment: "Placeholder text in the field for adding a relay address")
-            static let relayAdd = String(localized: "app_info.settings.relays.add", defaultValue: "add", comment: "Button that adds the typed relay address to the list")
-            static let relayRemove = String(localized: "app_info.settings.relays.remove", defaultValue: "remove relay", comment: "Accessibility label for the button that removes an added relay")
-
-            static func relayError(_ failure: NostrRelaySettings.AddFailure) -> String {
-                switch failure {
-                case .malformed:
-                    return String(localized: "app_info.settings.relays.error.malformed", defaultValue: "that doesn't look like a relay address. try wss://host.", comment: "Error shown when a typed relay address cannot be parsed")
-                case .alreadyPresent:
-                    return String(localized: "app_info.settings.relays.error.duplicate", defaultValue: "that relay is already in the list.", comment: "Error shown when the typed relay address is already in the list")
-                case .limitReached:
-                    return String(
-                        format: String(localized: "app_info.settings.relays.error.limit", defaultValue: "you can add up to %d relays.", comment: "Error shown when the relay list is already at its maximum size; %d is that maximum"),
-                        locale: .current,
-                        NostrRelaySettings.maxCustomRelays
-                    )
+        return Group {
+            if theme.usesGlassChrome {
+                scrollBody
+                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
+                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                    .overlay(alignment: .top) { topBar }
+            } else {
+                VStack(spacing: 0) {
+                    topBar
+                    scrollBody
                 }
             }
-            static let toggleOn: LocalizedStringKey = "common.toggle.on"
-            static let toggleOff: LocalizedStringKey = "common.toggle.off"
-
-            static let privacyTitle = String(localized: "app_info.settings.privacy.title", defaultValue: "PRIVACY", comment: "Section header (uppercase) for privacy settings such as hiding notification previews")
-            static let hidePreviewsTitle = String(localized: "app_info.settings.hide_previews.title", defaultValue: "hide message previews", comment: "Title of the setting that keeps message text, sender names, and geohashes out of lock-screen notifications")
-            static let hidePreviewsSubtitle = String(localized: "app_info.settings.hide_previews.subtitle", defaultValue: "notifications say that something arrived without showing the message, who sent it, or which location channel it came from. anyone holding your locked phone learns nothing from the lock screen. on by default.", comment: "Subtitle explaining what hiding notification message previews does")
-
-            static let dangerTitle = String(localized: "app_info.settings.danger.title", defaultValue: "DANGER ZONE", comment: "Section header (uppercase) for destructive actions in settings")
-            static let panicButton = String(localized: "app_info.settings.danger.panic_button", defaultValue: "panic wipe", comment: "Button in the settings danger zone that erases all local data after confirmation")
-            static let panicNote = String(localized: "app_info.settings.danger.panic_note", defaultValue: "erases all messages, keys, and identity. triple-tapping the bitchat/ logo does the same, instantly.", comment: "Caption under the panic wipe button explaining what it does and the triple-tap shortcut")
-            static let panicConfirmTitle = String(localized: "app_info.settings.danger.panic_confirm_title", defaultValue: "wipe all data?", comment: "Title of the confirmation dialog before a panic wipe")
-            static let panicConfirmAction = String(localized: "app_info.settings.danger.panic_confirm_action", defaultValue: "wipe everything", comment: "Destructive confirmation button that performs the panic wipe")
         }
-
-        enum Features {
-            static let title: LocalizedStringKey = "app_info.features.title"
-            static let offlineComm = AppInfoFeatureInfo(
-                icon: "wifi.slash",
-                title: "app_info.features.offline.title",
-                description: "app_info.features.offline.description"
-            )
-            static let encryption = AppInfoFeatureInfo(
-                icon: "lock.shield",
-                title: "app_info.features.encryption.title",
-                description: "app_info.features.encryption.description"
-            )
-            static let extendedRange = AppInfoFeatureInfo(
-                icon: "antenna.radiowaves.left.and.right",
-                title: "app_info.features.extended_range.title",
-                description: "app_info.features.extended_range.description"
-            )
-            static let mentions = AppInfoFeatureInfo(
-                icon: "at",
-                title: "app_info.features.mentions.title",
-                description: "app_info.features.mentions.description"
-            )
-            static let favorites = AppInfoFeatureInfo(
-                icon: "star.fill",
-                title: "app_info.features.favorites.title",
-                description: "app_info.features.favorites.description"
-            )
-            static let geohash = AppInfoFeatureInfo(
-                icon: "number",
-                title: "app_info.features.geohash.title",
-                description: "app_info.features.geohash.description"
-            )
-            static let bridge = AppInfoFeatureInfo(
-                icon: "network",
-                resolvedTitle: String(localized: "app_info.features.bridge.title", defaultValue: "mesh bridging", comment: "Feature row title for the mesh bridge in the app info sheet"),
-                resolvedDescription: String(localized: "app_info.features.bridge.description", defaultValue: "links nearby mesh islands through the internet so one crowd isn't split by radio range", comment: "Feature row description for the mesh bridge in the app info sheet")
-            )
+        .onReceive(NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)) { _ in
+            privacyMode = PrivacyModeSettings.mode
+            persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
+            sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+            #if os(iOS)
+            hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+            #endif
+            hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
         }
-
-        enum Legend {
-            static let title: LocalizedStringKey = "app_info.legend.title"
-            /// Every glyph the peer lists and headers use, in one place —
-            /// nothing else in the app defines them. A nil color renders in
-            /// the theme's primary text color.
-            static let items: [(icon: String, color: Color?, text: String)] = [
-                ("antenna.radiowaves.left.and.right", nil, String(localized: "app_info.legend.mesh_connected")),
-                ("point.3.filled.connected.trianglepath.dotted", nil, String(localized: "app_info.legend.mesh_relayed")),
-                ("globe", nil, String(localized: "app_info.legend.nostr")),
-                ("network", Color.cyan, String(localized: "app_info.legend.bridged", defaultValue: "message arrived across a mesh bridge", comment: "Symbols legend entry for the cyan network glyph shown on messages carried across a mesh bridge")),
-                ("person", nil, String(localized: "app_info.legend.offline")),
-                ("mappin.and.ellipse", nil, String(localized: "app_info.legend.location_nearby")),
-                ("face.dashed", nil, String(localized: "app_info.legend.teleported")),
-                ("lock.fill", nil, String(localized: "app_info.legend.encrypted")),
-                ("lock.slash", nil, String(localized: "app_info.legend.encryption_failed")),
-                ("checkmark.seal.fill", nil, String(localized: "app_info.legend.verified")),
-                ("star.fill", nil, String(localized: "app_info.legend.favorite")),
-                ("envelope.fill", nil, String(localized: "app_info.legend.unread")),
-                ("nosign", nil, String(localized: "app_info.legend.blocked"))
-            ]
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ThemedRootBackground())
+        .onDisappear {
+            onCommitNickname?()
         }
-
-        enum Voice {
-            static let title: LocalizedStringKey = "app_info.voice.title"
-            // The live-voice title/description keys are referenced inline at
-            // the toggle (they ride the shared settingToggle now).
-        }
-
-        enum Location {
-            static let notes = AppInfoFeatureInfo(
-                icon: "mappin.and.ellipse",
-                title: "app_info.location.notes.title",
-                description: "app_info.location.notes.description"
-            )
-        }
-
-        enum Network {
-            static let title: LocalizedStringKey = "app_info.network.title"
-            static let topology = AppInfoFeatureInfo(
-                icon: "point.3.connected.trianglepath.dotted",
-                title: "app_info.network.topology.title",
-                description: "app_info.network.topology.description"
-            )
-        }
-
-        enum Privacy {
-            static let title: LocalizedStringKey = "app_info.privacy.title"
-            static let noTracking = AppInfoFeatureInfo(
-                icon: "eye.slash",
-                title: "app_info.privacy.no_tracking.title",
-                description: "app_info.privacy.no_tracking.description"
-            )
-            static let ephemeral = AppInfoFeatureInfo(
-                icon: "shuffle",
-                title: "app_info.privacy.ephemeral.title",
-                description: "app_info.privacy.ephemeral.description"
-            )
-            static let panic = AppInfoFeatureInfo(
-                icon: "hand.raised.fill",
-                title: "app_info.privacy.panic.title",
-                description: "app_info.privacy.panic.description"
-            )
-        }
-
-        enum HowToUse {
-            static let title: LocalizedStringKey = "app_info.how_to_use.title"
-            /// The instruction strings flowed into one comma-separated
-            /// paragraph. The translations carry their legacy bullet-list
-            /// prefix ("• "), so it is stripped here.
-            static var paragraph: String {
-                [
-                    String(localized: "app_info.how_to_use.set_nickname"),
-                    String(localized: "app_info.how_to_use.change_channels"),
-                    String(localized: "app_info.how_to_use.open_sidebar"),
-                    String(localized: "app_info.how_to_use.start_dm"),
-                    String(localized: "app_info.how_to_use.clear_chat"),
-                    String(localized: "app_info.how_to_use.commands")
-                ]
-                .map { $0.hasPrefix("• ") ? String($0.dropFirst(2)) : $0 }
-                .joined(separator: ", ")
-            }
-        }
-
     }
 
     private var sheetBody: some View {
         VStack(spacing: 0) {
+            ThemedSheetHeader(
+                title: selectedPane == .settings
+                    ? String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Title for Settings sheet")
+                    : String(localized: "app_info.tab.info", defaultValue: "Info", comment: "Title for Info sheet"),
+                onClose: {
+                    onCommitNickname?()
+                    dismiss()
+                }
+            )
+
             panePicker
 
             ScrollView {
@@ -286,36 +277,16 @@ struct AppInfoView: View {
 
     var body: some View {
         Group {
-            #if os(macOS)
-            VStack(spacing: 0) {
-                // Custom header for macOS
-                HStack {
-                    Spacer()
-                    Button("app_info.done") {
-                        dismiss()
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundColor(textColor)
-                    .padding()
-                }
-                .themedSurface(opacity: 0.95)
-
+            if isEmbeddedInTab {
+                tabBody
+            } else {
                 sheetBody
+                    #if os(macOS)
+                    .frame(minWidth: 520, idealWidth: 580, minHeight: 620, idealHeight: 680)
+                    #endif
             }
-            .frame(width: 600, height: 700)
-            #else
-            NavigationView {
-                sheetBody
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .navigationBarTrailing) {
-                            SheetCloseButton { dismiss() }
-                                .foregroundColor(textColor)
-                        }
-                    }
-            }
-            #endif
         }
+        .foregroundColor(textColor)
         .sheet(isPresented: $showTopology) {
             if let topologyProvider {
                 MeshTopologyView(provider: topologyProvider)
@@ -327,13 +298,14 @@ struct AppInfoView: View {
 
     private var panePicker: some View {
         Picker(Strings.Settings.tabPickerLabel, selection: $selectedPane) {
-            Text(Strings.Settings.tabInfo).tag(Pane.info)
-            Text(Strings.Settings.tabSettings).tag(Pane.settings)
+            Text(Strings.Settings.tabSettings.capitalized).tag(Pane.settings)
+            Text(Strings.Settings.tabInfo.capitalized).tag(Pane.info)
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .padding(.horizontal)
+        .padding(.horizontal, 16)
         .padding(.top, 12)
+        .padding(.bottom, 4)
     }
 
     @ViewBuilder
@@ -350,37 +322,312 @@ struct AppInfoView: View {
 
     @ViewBuilder
     private var settingsContent: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            // Appearance — single row: label left, theme chips right
-            HStack(spacing: 12) {
-                SectionHeader(Strings.appearanceTitle)
-                Spacer()
-                ForEach(AppTheme.allCases) { theme in
-                    Button {
-                        appThemeRawValue = theme.rawValue
-                    } label: {
-                        Text(theme.displayNameKey)
-                            .bitchatFont(size: 13, weight: selectedTheme == theme ? .semibold : .regular)
-                            .foregroundColor(selectedTheme == theme ? palette.accent : secondaryTextColor)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(selectedTheme == theme ? palette.accent.opacity(0.15) : Color.clear)
+        VStack(alignment: .leading, spacing: 20) {
+            // 1. Profile
+            if let nicknameBinding {
+                VStack(alignment: .leading, spacing: 8) {
+                    SectionHeader(verbatim: String(localized: "app_info.settings.profile.title", defaultValue: "PROFILE", comment: "Section header for display nickname in settings"))
+
+                    settingsCard {
+                        HStack(spacing: 8) {
+                            Image(systemName: "person.circle.fill")
+                                .font(.system(size: 20))
+                                .foregroundColor(palette.accent)
+                            Text(verbatim: "@")
+                                .bitchatFont(size: 15, weight: .semibold)
+                                .foregroundColor(secondaryTextColor)
+                            TextField(
+                                String(localized: "content.input.nickname_placeholder", defaultValue: "Nickname", comment: "Placeholder in the settings field where the user edits their nickname"),
+                                text: nicknameBinding
                             )
-                            .contentShape(Rectangle())
+                                .textFieldStyle(.plain)
+                                .bitchatFont(size: 15, weight: .medium)
+                                .foregroundColor(textColor)
+                                .autocorrectionDisabled(true)
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                                .onSubmit { onCommitNickname?() }
+                        }
+                        Text(String(localized: "app_info.settings.profile.subtitle", defaultValue: "Your display name in chats, nearby mesh, and invite links.", comment: "Caption under nickname field in settings"))
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selectedTheme == theme ? .isSelected : [])
                 }
             }
 
-            // Language — an in-app override so the UI language can differ
-            // from the device language (takes effect on next launch).
-            VStack(alignment: .leading, spacing: 12) {
-                SectionHeader(verbatim: Strings.Settings.languageTitle)
+            // 2. Privacy & Mode (grouped cleanly in one cohesive section)
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(verbatim: String(localized: "app_info.settings.privacy_mode.title", defaultValue: "PRIVACY & MODE", comment: "Section header for Everyday vs Stealth privacy mode"))
 
                 settingsCard {
+                    Picker(
+                        String(localized: "app_info.settings.privacy_mode.picker", defaultValue: "Privacy Mode", comment: "Picker label for Everyday vs Stealth mode"),
+                        selection: Binding(
+                            get: { privacyMode },
+                            set: { newMode in
+                                privacyMode = newMode
+                                PrivacyModeSettings.applyMode(
+                                    newMode,
+                                    onClearPersistedHistory: onClearPersistedHistory
+                                )
+                                persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
+                                PushNotificationExtensionBridge.syncPersistPrivateHistory(persistPrivateHistory)
+                                sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+                                #if os(iOS)
+                                hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+                                #endif
+                                hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
+                            }
+                        )
+                    ) {
+                        Text(String(localized: "app_info.settings.privacy_mode.everyday", defaultValue: "Everyday", comment: "Everyday mode option")).tag(PrivacyMode.everyday)
+                        Text(String(localized: "app_info.settings.privacy_mode.stealth", defaultValue: "Stealth", comment: "Stealth mode option")).tag(PrivacyMode.stealth)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+
+                    Text(
+                        privacyMode == .everyday
+                            ? String(localized: "app_info.settings.privacy_mode.everyday_desc", defaultValue: "Encrypted local chat history, background notifications, and customizable privacy controls.", comment: "Description of Everyday mode")
+                            : String(localized: "app_info.settings.privacy_mode.stealth_desc", defaultValue: "RAM-only chats cleared on close, enforced Tor, no push wake-ups, hidden lock-screen previews, and triple-tap panic wipe.", comment: "Description of Stealth mode")
+                    )
+                    .bitchatFont(size: 11)
+                    .foregroundColor(secondaryTextColor)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    Divider().opacity(0.35)
+
+                    settingToggle(
+                        title: Text(String(localized: "app_info.settings.history.title", defaultValue: "Save Encrypted Chat History", comment: "Title of the setting that enables encrypted local persistence for private DMs and groups")),
+                        subtitle: Text(String(localized: "app_info.settings.history.subtitle", defaultValue: "Keeps private DMs and groups across restarts using a device Keychain key.", comment: "Subtitle explaining encrypted local chat history")),
+                        isOn: Binding(
+                            get: { persistPrivateHistory && privacyMode == .everyday },
+                            set: { newValue in
+                                persistPrivateHistory = newValue
+                                PrivacyModeSettings.setPersistPrivateHistory(newValue)
+                                #if os(iOS)
+                                hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+                                #endif
+                                PushNotificationExtensionBridge.syncPersistPrivateHistory(newValue)
+                                if !newValue {
+                                    onClearPersistedHistory?()
+                                }
+                            }
+                        )
+                    )
+                    .disabled(privacyMode == .stealth)
+
+                    Divider().opacity(0.35)
+
+                    settingToggle(
+                        title: Text(String(localized: "app_info.settings.read_receipts.title", defaultValue: "Send Read Receipts", comment: "Title of the setting that controls whether private message read receipts are sent")),
+                        subtitle: Text(String(localized: "app_info.settings.read_receipts.subtitle", defaultValue: "Shows contacts when you've viewed their messages.", comment: "Subtitle explaining the read receipts toggle")),
+                        isOn: Binding(
+                            get: { sendReadReceipts && privacyMode == .everyday },
+                            set: { newValue in
+                                sendReadReceipts = newValue
+                                PrivacyModeSettings.setSendReadReceipts(newValue)
+                            }
+                        )
+                    )
+                    .disabled(privacyMode == .stealth)
+
+                    Divider().opacity(0.35)
+
+                    settingToggle(
+                        title: Text(verbatim: Strings.Settings.hidePreviewsTitle),
+                        subtitle: Text(verbatim: Strings.Settings.hidePreviewsSubtitle),
+                        isOn: Binding(
+                            get: { hideMessagePreviews || privacyMode == .stealth },
+                            set: { newValue in
+                                hideMessagePreviews = newValue
+                                NotificationPrivacySettings.hideMessagePreviews = newValue
+                                PushNotificationExtensionBridge.syncHideMessagePreviews(newValue)
+                            }
+                        )
+                    )
+                    .disabled(privacyMode == .stealth)
+
+                    #if os(iOS)
+                    Divider().opacity(0.35)
+
+                    let forcedOn = privacyMode == .stealth || !persistPrivateHistory
+                    settingToggle(
+                        title: Text(verbatim: Strings.Settings.hideAppSwitcherTitle),
+                        subtitle: Text(verbatim: Strings.Settings.hideAppSwitcherSubtitle),
+                        isOn: Binding(
+                            get: { hideAppSwitcherScreen || forcedOn },
+                            set: { newValue in
+                                hideAppSwitcherScreen = newValue
+                                PrivacyModeSettings.setHideAppSwitcherScreen(newValue)
+                            }
+                        )
+                    )
+                    .disabled(forcedOn)
+                    if privacyMode != .stealth && !persistPrivateHistory {
+                        Text(verbatim: Strings.Settings.ramOnlyAlwaysOnNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    }
+                    #endif
+
+                    Divider().opacity(0.35)
+
+                    settingToggle(
+                        title: Text(Strings.Settings.torTitle),
+                        subtitle: Text(verbatim: Strings.Settings.torSubtitle),
+                        isOn: torToggleBinding
+                    )
+                    .disabled(privacyMode == .stealth)
+                    .alert(
+                        Strings.Settings.torDisableConfirmTitle,
+                        isPresented: $showDisableTorConfirmation
+                    ) {
+                        Button(Strings.Settings.torDisableConfirmAction, role: .destructive) {
+                            locationChannelsModel.setUserTorEnabled(false)
+                        }
+                        Button(Strings.Settings.torDisableConfirmCancel, role: .cancel) {}
+                    } message: {
+                        Text(verbatim: Strings.Settings.torDisableConfirmMessage)
+                    }
+                    if privacyMode == .stealth {
+                        Text(verbatim: Strings.Settings.stealthAlwaysOnNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    } else if !locationChannelsModel.userTorEnabled {
+                        Text(verbatim: Strings.Settings.torOffWarning)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(palette.alertRed)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            // 3. Notifications (zero-config toggle; custom gateway URL lives in Advanced)
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(verbatim: String(localized: "app_info.settings.notifications.title", defaultValue: "NOTIFICATIONS", comment: "Section header for background push notifications"))
+
+                settingsCard {
+                    settingToggle(
+                        title: Text(String(localized: "push.wakeup.title_friendly", defaultValue: "Background Notifications", comment: "Friendly settings toggle title for zero-config background push notifications")),
+                        subtitle: Text(String(localized: "push.wakeup.subtitle_friendly", defaultValue: "Wake bitchat when private messages arrive while closed. End-to-end encrypted and decrypted only on your device.", comment: "Friendly settings toggle subtitle for background push notifications")),
+                        isOn: Binding(
+                            get: { pushWakeupEnabled && privacyMode == .everyday },
+                            set: { newValue in
+                                pushWakeupEnabled = newValue
+                                Task {
+                                    await pushWakeupService.configure(
+                                        enabled: newValue,
+                                        gatewayURL: PushWakeupSettings.effectiveGatewayURL()
+                                    )
+                                }
+                            }
+                        )
+                    )
+                    .disabled(privacyMode == .stealth)
+
+                    if privacyMode == .stealth {
+                        Text(verbatim: Strings.Settings.stealthAutomaticallyOffNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    } else if pushWakeupEnabled {
+                        pushWakeupStatusLabel
+                    }
+                }
+            }
+
+            // 4. Sync, Wallet & Appearance
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(verbatim: String(localized: "app_info.settings.essentials.title", defaultValue: "SYNC, WALLET & STYLE", comment: "Section header for device sync, pocket wallet, appearance, and language"))
+
+                settingsCard {
+                    Button {
+                        showIdentitySyncSheet = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "laptopcomputer.and.iphone")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(palette.accent)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(localized: "identity.sync.title", defaultValue: "Backup & Linked Devices", comment: "Title of the Identity Backup and Mac/iPhone Linking sheet"))
+                                    .bitchatFont(size: 13, weight: .semibold)
+                                    .foregroundColor(textColor)
+                                Text(String(localized: "identity.sync.subtitle", defaultValue: "Back up your keys or link your Mac and iPhone.", comment: "Subtitle of the Identity Backup and Linking sheet"))
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(secondaryTextColor)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(secondaryTextColor)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Divider().opacity(0.35)
+
+                    Button {
+                        showCashuWalletSheet = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "bolt.circle.fill")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(.orange)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(localized: "cashu.wallet.title", defaultValue: "Pocket Wallet", comment: "Title of the built-in offline Cashu ecash wallet sheet"))
+                                    .bitchatFont(size: 13, weight: .semibold)
+                                    .foregroundColor(textColor)
+                                Text(verbatim: "\(cashuWallet.spendableBalance(unit: "sat")) sat")
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(secondaryTextColor)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(secondaryTextColor)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Divider().opacity(0.35)
+
+                    HStack(spacing: 10) {
+                        Image(systemName: "paintbrush.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(palette.accentBlue)
+                            .frame(width: 24)
+                        Text(Strings.appearanceTitle)
+                            .bitchatFont(size: 13, weight: .semibold)
+                            .foregroundColor(textColor)
+                        Spacer()
+                        ForEach(AppTheme.allCases) { theme in
+                            Button {
+                                appThemeRawValue = theme.rawValue
+                            } label: {
+                                Text(theme.displayNameKey)
+                                    .bitchatFont(size: 12, weight: selectedTheme == theme ? .semibold : .regular)
+                                    .foregroundColor(selectedTheme == theme ? palette.accent : secondaryTextColor)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(selectedTheme == theme ? palette.accent.opacity(0.15) : Color.clear)
+                                    )
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(selectedTheme == theme ? .isSelected : [])
+                        }
+                    }
+
+                    Divider().opacity(0.35)
+
                     Menu {
                         Button {
                             selectLanguage(nil)
@@ -396,9 +643,13 @@ struct AppInfoView: View {
                             }
                         }
                     } label: {
-                        HStack {
+                        HStack(spacing: 10) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(.purple)
+                                .frame(width: 24)
                             Text(Strings.Settings.languagePickerLabel)
-                                .bitchatFont(size: 12, weight: .semibold)
+                                .bitchatFont(size: 13, weight: .semibold)
                                 .foregroundColor(textColor)
                             Spacer()
                             Text(languageOverride.isEmpty ? Strings.Settings.languageSystem : AppLanguageSettings.endonym(for: languageOverride))
@@ -410,6 +661,8 @@ struct AppInfoView: View {
                         }
                         .contentShape(Rectangle())
                     }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .buttonStyle(.plain)
 
                     if showLanguageRestartNote {
@@ -420,146 +673,346 @@ struct AppInfoView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showCashuWalletSheet) {
+                CashuWalletSheetView()
+            }
+            .sheet(isPresented: $showIdentitySyncSheet) {
+                IdentitySyncSheetView(
+                    currentNickname: nicknameBinding?.wrappedValue ?? "",
+                    groupStore: privateConversationModel?.groupStore ?? GroupStore(keychain: KeychainManager.makeDefault(), persistsToDisk: false),
+                    onNicknameRestored: { newNick in
+                        nicknameBinding?.wrappedValue = newNick
+                        onCommitNickname?()
+                    },
+                    onIdentityReloaded: { previousNostrIdentity in
+                        privateConversationModel?.reloadIdentityAfterRestore(previousNostrIdentity: previousNostrIdentity)
+                    }
+                )
+            }
 
-            // Voice — same card + IRC pill as every other toggle setting.
-            VStack(alignment: .leading, spacing: 12) {
+            // 5. Voice & Walkie-Talkie
+            VStack(alignment: .leading, spacing: 10) {
                 SectionHeader(Strings.Voice.title)
 
                 settingsCard {
                     settingToggle(
-                        title: Text("app_info.voice.live.title"),
-                        subtitle: Text("app_info.voice.live.description"),
+                        title: Text(String(localized: "app_info.voice.live.title")),
+                        subtitle: Text(String(localized: "app_info.voice.live.description")),
                         isOn: Binding(
-                            get: { liveVoiceEnabled },
-                            set: { newValue in
-                                liveVoiceEnabled = newValue
-                                PTTSettings.liveVoiceEnabled = newValue
-                            }
+                            get: { pttPreferences.liveVoiceEnabled },
+                            set: { pttPreferences.setLiveVoiceEnabled($0) }
+                        )
+                    )
+
+                    Divider().opacity(0.35)
+
+                    settingToggle(
+                        title: Text(String(localized: "app_info.voice.public_autoplay.title", defaultValue: "Auto-play in Nearby (#mesh)", comment: "Settings toggle title for automatic speaker playback in public Nearby mesh")),
+                        subtitle: Text(String(localized: "app_info.voice.public_autoplay.description", defaultValue: "Off by default. Play incoming live voices aloud in public Nearby; trusted DMs and groups always auto-play unless muted.", comment: "Settings toggle description for public Nearby live voice auto-play")),
+                        isOn: Binding(
+                            get: { pttPreferences.publicAutoPlayEnabled && privacyMode == .everyday },
+                            set: { pttPreferences.setPublicAutoPlayEnabled($0) }
+                        )
+                    )
+                    .disabled(privacyMode == .stealth)
+
+                    Divider().opacity(0.35)
+
+                    settingToggle(
+                        title: Text(String(localized: "app_info.voice.cues.title", defaultValue: "Walkie-talkie cue tones", comment: "Settings toggle title for subtle walkie-talkie start/stop audio cues")),
+                        subtitle: Text(String(localized: "app_info.voice.cues.description", defaultValue: "Play a brief tone and haptic tap when your live mic opens and closes.", comment: "Settings toggle description for walkie-talkie cue tones")),
+                        isOn: Binding(
+                            get: { pttPreferences.toneCuesEnabled },
+                            set: { pttPreferences.setToneCuesEnabled($0) }
                         )
                     )
                 }
             }
 
-            // Connectivity: mesh bridge, internet gateway, tor routing
-            VStack(alignment: .leading, spacing: 12) {
-                SectionHeader(verbatim: Strings.Settings.connectivityTitle)
-
+            // 6. Advanced & Network (progressively disclosed so everyday Settings stays clean)
+            VStack(alignment: .leading, spacing: 10) {
                 settingsCard {
-                    settingToggle(
-                        title: Text(Strings.Settings.bridgeTitle),
-                        subtitle: Text(Strings.Settings.bridgeSubtitle),
-                        isOn: bridgeToggleBinding
-                    )
-                    // Where the bridge meets: the geohash rendezvous cell, or
-                    // a hint about why there isn't one yet (no location and no
-                    // bridge peer advertising a cell).
-                    if bridgeService.isEnabled {
-                        Text(bridgeCaption)
-                            .bitchatFont(size: 11)
-                            .foregroundColor(secondaryTextColor)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showAdvancedNetwork.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(palette.secondary)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(localized: "app_info.settings.advanced.title", defaultValue: "Advanced & Network", comment: "Collapsible section title for relays, mesh bridge, custom push gateway, and location controls"))
+                                    .bitchatFont(size: 13, weight: .semibold)
+                                    .foregroundColor(textColor)
+                                Text(String(localized: "app_info.settings.advanced.subtitle", defaultValue: "Mesh Bridge, Nostr relays, custom push server, location, and topology.", comment: "Collapsible section subtitle for advanced network controls"))
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(secondaryTextColor)
+                            }
+                            Spacer()
+                            Image(systemName: showAdvancedNetwork ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(secondaryTextColor)
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(
+                        showAdvancedNetwork
+                            ? String(localized: "common.expanded", defaultValue: "Expanded", comment: "Accessibility state for an expanded disclosure section")
+                            : String(localized: "common.collapsed", defaultValue: "Collapsed", comment: "Accessibility state for a collapsed disclosure section")
+                    )
                 }
 
-                settingsCard {
-                    settingToggle(
-                        title: Text(Strings.Settings.torTitle),
-                        subtitle: Text(verbatim: Strings.Settings.torSubtitle),
-                        isOn: torToggleBinding
-                    )
-                    // Turning tor off is not a location-channels-only choice, so
-                    // say what it costs while it is off rather than in the
-                    // subtitle everyone skims.
-                    if !locationChannelsModel.userTorEnabled {
-                        Text(verbatim: Strings.Settings.torOffWarning)
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.alertRed)
-                            .fixedSize(horizontal: false, vertical: true)
+                if showAdvancedNetwork {
+                    settingsCard {
+                        settingToggle(
+                            title: Text(Strings.Settings.bridgeTitle),
+                            subtitle: Text(Strings.Settings.bridgeSubtitle),
+                            isOn: bridgeToggleBinding
+                        )
+                        .disabled(privacyMode == .stealth)
+                        if privacyMode == .stealth {
+                            Text(verbatim: Strings.Settings.stealthAutomaticallyOffNote)
+                                .bitchatFont(size: 11)
+                                .foregroundColor(secondaryTextColor)
+                        } else if bridgeService.isEnabled {
+                            Text(bridgeCaption)
+                                .bitchatFont(size: 11)
+                                .foregroundColor(secondaryTextColor)
+                        }
                     }
-                }
 
-                relaySettingsCard
+                    relaySettingsCard
 
-                // Location notes / dead drops (merged from main's flat
-                // layout into the shared card + pill style). Turning it on
-                // may need the location prompt; the permission control below
-                // covers the denied path.
-                settingsCard {
-                    settingToggle(
-                        title: Strings.Location.notes.title,
-                        subtitle: Strings.Location.notes.description,
-                        isOn: Binding(
-                            get: { locationNotesEnabled },
-                            set: { newValue in
-                                locationNotesEnabled = newValue
-                                LocationNotesSettings.enabled = newValue
-                                if newValue {
-                                    locationChannelsModel.enableLocationChannels()
+                    #if DEBUG
+                    if privacyMode == .everyday {
+                        settingsCard {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(String(localized: "push.wakeup.custom_gateway_title", defaultValue: "Custom Push Gateway", comment: "Advanced setting title for self-hosted push gateway URL"))
+                                    .bitchatFont(size: 12, weight: .semibold)
+                                    .foregroundColor(textColor)
+                                Text(String(localized: "push.wakeup.custom_gateway_subtitle", defaultValue: "Optional: point background notifications at your own self-hosted gateway.", comment: "Advanced setting subtitle for custom push gateway URL"))
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(secondaryTextColor)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                HStack(spacing: 8) {
+                                    TextField(
+                                        String(localized: "push.wakeup.gateway_placeholder", defaultValue: "https://bitchat-push.fly.dev", comment: "Placeholder for the optional push wakeup gateway URL"),
+                                        text: $pushGatewayInput
+                                    )
+                                    .textFieldStyle(.roundedBorder)
+                                    .autocorrectionDisabled()
+                                    #if os(iOS)
+                                    .textInputAutocapitalization(.never)
+                                    .keyboardType(.URL)
+                                    #endif
+                                    Button {
+                                        pushWakeupEnabled = true
+                                        Task {
+                                            await pushWakeupService.configure(enabled: true, gatewayURL: pushGatewayInput)
+                                        }
+                                    } label: {
+                                        Text(String(localized: "push.wakeup.save", defaultValue: "Save", comment: "Button to save the push wakeup gateway URL"))
+                                            .bitchatFont(size: 12, weight: .semibold)
+                                            .foregroundColor(palette.accent)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
-                        )
-                    )
-                }
+                        }
+                    }
+                    #endif
 
-                // Location powers the channels list and the bridge cell, so
-                // its control lives with the other connectivity settings.
-                // Platform reality shapes the three states: the app may only
-                // prompt while never-asked; granted/denied both flip in the
-                // system permission screen.
-                switch locationChannelsModel.permissionState {
-                case .authorized:
-                    Button(action: SystemSettings.location.open) {
-                        Text("location_channels.action.remove_access")
-                            .bitchatFont(size: 12)
-                            .foregroundColor(palette.alertRed)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(Color.red.opacity(0.08))
-                            .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-                case .notDetermined:
-                    Button(action: { locationChannelsModel.enableLocationChannels() }) {
-                        Text("location_channels.action.request_permissions")
-                            .bitchatFont(size: 12)
-                            .foregroundColor(palette.accent)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(palette.accent.opacity(0.12))
-                            .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-                case .denied, .restricted:
                     settingsCard {
-                        Text("location_channels.permission_denied")
-                            .bitchatFont(size: 11)
-                            .foregroundColor(secondaryTextColor)
-                        Button("location_channels.action.open_settings", action: SystemSettings.location.open)
+                        settingToggle(
+                            title: Strings.Location.notes.title,
+                            subtitle: Strings.Location.notes.description,
+                            isOn: Binding(
+                                get: { locationNotesEnabled },
+                                set: { newValue in
+                                    locationNotesEnabled = newValue
+                                    LocationNotesSettings.enabled = newValue
+                                    if newValue {
+                                        locationChannelsModel.enableLocationChannels()
+                                    }
+                                }
+                            )
+                        )
+
+                        Divider().opacity(0.35)
+
+                        switch locationChannelsModel.permissionState {
+                        case .authorized:
+                            Button(action: SystemSettings.location.open) {
+                                Text(String(localized: "location_channels.action.remove_access"))
+                                    .bitchatFont(size: 12, weight: .medium)
+                                    .foregroundColor(palette.alertRed)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .background(Color.red.opacity(0.08))
+                                    .cornerRadius(8)
+                            }
                             .buttonStyle(.plain)
-                            .bitchatFont(size: 12)
-                            .foregroundColor(palette.accent)
+                        case .notDetermined:
+                            Button(action: { locationChannelsModel.enableLocationChannels() }) {
+                                Text(String(localized: "location_channels.action.request_permissions"))
+                                    .bitchatFont(size: 12, weight: .medium)
+                                    .foregroundColor(palette.accent)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .background(palette.accent.opacity(0.12))
+                                    .cornerRadius(8)
+                            }
+                            .buttonStyle(.plain)
+                        case .denied, .restricted:
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(String(localized: "location_channels.permission_denied"))
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(secondaryTextColor)
+                                Button(String(localized: "location_channels.action.open_settings"), action: SystemSettings.location.open)
+                                    .buttonStyle(.plain)
+                                    .bitchatFont(size: 12, weight: .semibold)
+                                    .foregroundColor(palette.accent)
+                            }
+                        }
+                    }
+
+                    if topologyProvider != nil {
+                        settingsCard {
+                            Button {
+                                showTopology = true
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundColor(palette.accentBlue)
+                                        .frame(width: 24)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Strings.Network.topology.title
+                                            .bitchatFont(size: 13, weight: .semibold)
+                                            .foregroundColor(textColor)
+                                        Strings.Network.topology.description
+                                            .bitchatFont(size: 11)
+                                            .foregroundColor(secondaryTextColor)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(secondaryTextColor)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
             }
 
-            // Privacy: what a locked, seized, or borrowed phone gives away
-            // without being unlocked.
-            VStack(alignment: .leading, spacing: 12) {
-                SectionHeader(verbatim: Strings.Settings.privacyTitle)
+            // Public chats: what the mesh and location channels show.
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(verbatim: Strings.Settings.publicChatsTitle)
 
                 settingsCard {
                     settingToggle(
-                        title: Text(verbatim: Strings.Settings.hidePreviewsTitle),
-                        subtitle: Text(verbatim: Strings.Settings.hidePreviewsSubtitle),
+                        title: Text(verbatim: Strings.Settings.spamFilterTitle),
+                        subtitle: Text(verbatim: Strings.Settings.spamFilterSubtitle),
                         isOn: Binding(
-                            get: { hideMessagePreviews },
+                            get: { spamFilterEnabled },
                             set: { newValue in
-                                hideMessagePreviews = newValue
-                                NotificationPrivacySettings.hideMessagePreviews = newValue
+                                spamFilterEnabled = newValue
+                                SpamFilterSettings.isEnabled = newValue
                             }
                         )
                     )
                 }
             }
+
+            #if DEBUG
+            // Debug logging controls (untethered level override + ring-buffer export)
+            VStack(alignment: .leading, spacing: 12) {
+                SectionHeader(verbatim: "DEBUG LOGS")
+
+                settingsCard {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(verbatim: "Capture Level")
+                                .bitchatFont(size: 12, weight: .semibold)
+                                .foregroundColor(textColor)
+                            Spacer()
+                            Text(verbatim: "\(debugLogCount) buffered")
+                                .bitchatFont(size: 11)
+                                .foregroundColor(secondaryTextColor)
+                        }
+
+                        Picker(selection: $debugLogLevel) {
+                            Text(verbatim: "Debug").tag(SecureLogger.LogLevel.debug)
+                            Text(verbatim: "Info").tag(SecureLogger.LogLevel.info)
+                            Text(verbatim: "Warn").tag(SecureLogger.LogLevel.warning)
+                            Text(verbatim: "Error").tag(SecureLogger.LogLevel.error)
+                        } label: {
+                            Text(verbatim: "Capture Level")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .onChange(of: debugLogLevel) { _, newValue in
+                            SecureLogger.setPersistedMinimumLevel(newValue)
+                            SecureLogger.info("Debug log level set to \(newValue.rawValue)", category: .session)
+                            debugLogCount = SecureLogger.bufferedEntryCount
+                        }
+
+                        Text(
+                            verbatim: SecureLogger.hasEnvironmentLevelOverride
+                                ? "Launch env BITCHAT_LOG_LEVEL is active; changes here apply immediately and persist for untethered launches."
+                                : "Persists across untethered launches on this device. Compiled out of Release builds."
+                        )
+                        .bitchatFont(size: 11)
+                        .foregroundColor(secondaryTextColor)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 12) {
+                            Button {
+                                debugLogCount = SecureLogger.bufferedEntryCount
+                                showDebugLogsSheet = true
+                            } label: {
+                                Label {
+                                    Text(verbatim: "View & Export Logs")
+                                } icon: {
+                                    Image(systemName: "doc.text.magnifyingglass")
+                                }
+                                .bitchatFont(size: 12, weight: .semibold)
+                                .foregroundColor(palette.accent)
+                            }
+                            .buttonStyle(.plain)
+
+                            Spacer()
+
+                            Button {
+                                SecureLogger.clearBuffer()
+                                debugLogCount = SecureLogger.bufferedEntryCount
+                            } label: {
+                                Text(verbatim: "Clear")
+                                    .bitchatFont(size: 12)
+                                    .foregroundColor(palette.alertRed)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+            }
+            .onAppear {
+                debugLogLevel = SecureLogger.minimumLevel
+                debugLogCount = SecureLogger.bufferedEntryCount
+            }
+            .sheet(isPresented: $showDebugLogsSheet, onDismiss: {
+                debugLogCount = SecureLogger.bufferedEntryCount
+            }) {
+                DebugLogSheetView()
+            }
+            #endif
 
             // Danger zone
             if onPanicWipe != nil {
@@ -576,15 +1029,14 @@ struct AppInfoView: View {
                             .cornerRadius(6)
                     }
                     .buttonStyle(.plain)
-                    .confirmationDialog(
+                    .alert(
                         Strings.Settings.panicConfirmTitle,
-                        isPresented: $showPanicConfirmation,
-                        titleVisibility: .visible
+                        isPresented: $showPanicConfirmation
                     ) {
                         Button(Strings.Settings.panicConfirmAction, role: .destructive) {
                             onPanicWipe?()
                         }
-                        Button("common.cancel", role: .cancel) {}
+                        Button(String(localized: "common.cancel"), role: .cancel) {}
                     }
 
                     Text(Strings.Settings.panicNote)
@@ -595,6 +1047,30 @@ struct AppInfoView: View {
             }
         }
         .padding()
+    }
+
+    @ViewBuilder
+    private var pushWakeupStatusLabel: some View {
+        switch pushWakeupService.state {
+        case .registered(let host, _):
+            Text(String(localized: "push.wakeup.status.registered", defaultValue: "Registered on \(host)", comment: "Status shown when background push wake-ups are registered with a gateway"))
+                .bitchatFont(size: 11)
+                .foregroundColor(palette.accent)
+        case .registering:
+            Text(String(localized: "push.wakeup.status.registering", defaultValue: "Registering with push gateway…", comment: "Status shown while registering with the push gateway"))
+                .bitchatFont(size: 11)
+                .foregroundColor(secondaryTextColor)
+        case .awaitingToken:
+            Text(String(localized: "push.wakeup.status.awaiting_token", defaultValue: "Waiting for APNs device token…", comment: "Status shown while waiting for iOS APNs token"))
+                .bitchatFont(size: 11)
+                .foregroundColor(secondaryTextColor)
+        case .failed(let message):
+            Text(message)
+                .bitchatFont(size: 11)
+                .foregroundColor(palette.alertRed)
+        case .disabled:
+            EmptyView()
+        }
     }
 
     private func selectLanguage(_ code: String?) {
@@ -701,13 +1177,15 @@ struct AppInfoView: View {
                         .keyboardType(.URL)
                         #endif
                         .onSubmit(addRelay)
+                    let relayAddDisabled = relayInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     Button(action: addRelay) {
                         Text(verbatim: Strings.Settings.relayAdd)
                             .bitchatFont(size: 11, weight: .semibold)
                             .foregroundColor(palette.accent)
                     }
                     .buttonStyle(.plain)
-                    .disabled(relayInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(relayAddDisabled)
+                    .opacity(relayAddDisabled ? 0.4 : 1.0)
                 }
             }
 
@@ -743,18 +1221,20 @@ struct AppInfoView: View {
 
     private var torToggleBinding: Binding<Bool> {
         Binding(
-            get: { locationChannelsModel.userTorEnabled },
-            set: { locationChannelsModel.setUserTorEnabled($0) }
+            get: { locationChannelsModel.userTorEnabled || privacyMode == .stealth },
+            set: { newValue in
+                if newValue {
+                    locationChannelsModel.setUserTorEnabled(true)
+                } else if privacyMode != .stealth {
+                    showDisableTorConfirmation = true
+                }
+            }
         )
     }
 
-    /// The padded card every connectivity setting sits in (moved look from
-    /// LocationChannelsSheet's toggle sections).
-    private func settingsCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8, content: content)
-            .padding(12)
-            .background(palette.secondary.opacity(0.12))
-            .cornerRadius(8)
+    /// Unified card container matching Places, Groups, and Add Friend sheets.
+    func settingsCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        ThemedCard(padding: 14, spacing: 8, content: content)
     }
 
     /// A title+subtitle row driving an IRC-style on/off pill — the one
@@ -773,199 +1253,4 @@ struct AppInfoView: View {
         .toggleStyle(IRCToggleStyle(accent: palette.accent, onLabel: Strings.Settings.toggleOn, offLabel: Strings.Settings.toggleOff))
     }
 
-    // MARK: - Info pane
-
-    @ViewBuilder
-    private var infoContent: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            // Header
-            VStack(alignment: .center, spacing: 8) {
-                Text(Strings.appName)
-                    .bitchatFont(size: 32, weight: .bold)
-                    .foregroundColor(textColor)
-
-                Text(Strings.tagline)
-                    .bitchatFont(size: 16)
-                    .foregroundColor(secondaryTextColor)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical)
-
-            // How to Use
-            VStack(alignment: .leading, spacing: 16) {
-                SectionHeader(Strings.HowToUse.title)
-
-                Text(verbatim: Strings.HowToUse.paragraph)
-                    .bitchatFont(size: 14)
-                    .foregroundColor(textColor)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            // Network diagnostics
-            if topologyProvider != nil {
-                VStack(alignment: .leading, spacing: 16) {
-                    SectionHeader(Strings.Network.title)
-
-                    Button {
-                        showTopology = true
-                    } label: {
-                        HStack(spacing: 0) {
-                            FeatureRow(info: Strings.Network.topology)
-                            Image(systemName: "chevron.right")
-                                .font(.bitchatSystem(size: 12))
-                                .foregroundColor(secondaryTextColor)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHint(Text("app_info.network.topology.hint"))
-                }
-            }
-
-            // Features
-            VStack(alignment: .leading, spacing: 16) {
-                SectionHeader(Strings.Features.title)
-
-                FeatureRow(info: Strings.Features.offlineComm)
-
-                FeatureRow(info: Strings.Features.encryption)
-
-                FeatureRow(info: Strings.Features.extendedRange)
-
-                FeatureRow(info: Strings.Features.bridge)
-
-                FeatureRow(info: Strings.Features.favorites)
-
-                FeatureRow(info: Strings.Features.geohash)
-
-                FeatureRow(info: Strings.Features.mentions)
-            }
-
-            // Privacy
-            VStack(alignment: .leading, spacing: 16) {
-                SectionHeader(Strings.Privacy.title)
-
-                FeatureRow(info: Strings.Privacy.noTracking)
-
-                FeatureRow(info: Strings.Privacy.ephemeral)
-
-                FeatureRow(info: Strings.Privacy.panic)
-            }
-
-            // Symbols legend
-            VStack(alignment: .leading, spacing: 10) {
-                SectionHeader(Strings.Legend.title)
-
-                ForEach(Strings.Legend.items, id: \.icon) { item in
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: item.icon)
-                            .font(.bitchatSystem(size: 14))
-                            .foregroundColor(item.color ?? textColor)
-                            .frame(width: 30)
-
-                        Text(item.text)
-                            .bitchatFont(size: 13)
-                            .foregroundColor(secondaryTextColor)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Spacer()
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-            }
-        }
-        .padding()
-    }
-}
-
-struct AppInfoFeatureInfo {
-    let icon: String
-    let title: Text
-    let description: Text
-
-    /// Catalog-backed strings (existing keys).
-    init(icon: String, title: LocalizedStringKey, description: LocalizedStringKey) {
-        self.icon = icon
-        self.title = Text(title)
-        self.description = Text(description)
-    }
-
-    /// Pre-resolved strings — new keys that carry their English defaultValue
-    /// inline until the i18n pass adds them to the catalog.
-    init(icon: String, resolvedTitle: String, resolvedDescription: String) {
-        self.icon = icon
-        self.title = Text(resolvedTitle)
-        self.description = Text(resolvedDescription)
-    }
-}
-
-struct SectionHeader: View {
-    private let title: Text
-    @ThemedPalette private var palette
-
-    private var textColor: Color { palette.primary }
-
-    init(_ title: LocalizedStringKey) {
-        self.title = Text(title)
-    }
-
-    /// For pre-resolved strings (new keys with inline defaultValue).
-    init(verbatim title: String) {
-        self.title = Text(title)
-    }
-
-    var body: some View {
-        title
-            .bitchatFont(size: 16, weight: .bold)
-            .foregroundColor(textColor)
-            .padding(.top, 8)
-    }
-}
-
-struct FeatureRow: View {
-    let info: AppInfoFeatureInfo
-    @ThemedPalette private var palette
-
-    private var textColor: Color { palette.primary }
-
-    private var secondaryTextColor: Color { palette.secondary }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: info.icon)
-                .font(.bitchatSystem(size: 20))
-                .foregroundColor(textColor)
-                .frame(width: 30)
-
-            VStack(alignment: .leading, spacing: 4) {
-                info.title
-                    .bitchatFont(size: 14, weight: .semibold)
-                    .foregroundColor(textColor)
-
-                info.description
-                    .bitchatFont(size: 12)
-                    .foregroundColor(secondaryTextColor)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer()
-        }
-    }
-}
-
-#Preview("Default") {
-    AppInfoView()
-        .environmentObject(LocationChannelsModel())
-}
-
-#Preview("Dynamic Type XXL") {
-    AppInfoView()
-        .environmentObject(LocationChannelsModel())
-        .environment(\.sizeCategory, .accessibilityExtraExtraExtraLarge)
-}
-
-#Preview("Dynamic Type XS") {
-    AppInfoView()
-        .environmentObject(LocationChannelsModel())
-        .environment(\.sizeCategory, .extraSmall)
 }

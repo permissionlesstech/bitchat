@@ -22,7 +22,18 @@ import Foundation
 protocol SessionApplying: Sendable {
     func setCategory(_ category: AudioSessionCoordinator.Category) throws
     func setActive(_ active: Bool, notifyOthersOnDeactivation: Bool) throws
+    #if os(iOS)
+    func setCategoryForPushToTalk() throws
+    #endif
 }
+
+#if os(iOS)
+extension SessionApplying {
+    func setCategoryForPushToTalk() throws {
+        try setCategory(.playAndRecord)
+    }
+}
+#endif
 
 /// Sole owner of `AVAudioSession` category/activation for voice features.
 ///
@@ -230,6 +241,13 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     private var holders: [ObjectIdentifier: WeakHolder] = [:]
     private var currentCategory: Category?
     private var sessionActive = false
+    #if os(iOS)
+    /// True while iOS `PushToTalk` owns `AVAudioSession` activation/deactivation
+    /// (between `didActivateAudioSession` and `didDeactivateAudioSession`).
+    /// Calling `setActive(true)` in the background fails with `'!pri'` (561015905),
+    /// and calling `setActive(false)` conflicts with PushToTalk's session lifecycle.
+    private var externallyManaged = false
+    #endif
     /// Written once in init, read in deinit — never touched concurrently.
     private var observers: [NSObjectProtocol] = []
 
@@ -289,7 +307,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         // Escalating playback -> playAndRecord reconfigures the hardware
         // route; engines started against the old configuration must restart.
         if !reconfigured.isEmpty {
-            SecureLogger.info("AudioSession: category escalated to playAndRecord with \(reconfigured.count) live holder(s)", category: .session)
+            SecureLogger.info("AudioSession: category escalated to playAndRecord with \(reconfigured.count) live holder(s)", category: .voice)
             await deliver(reconfigured)
         }
         if let beforeAcquireHandoff = testingHooks.beforeAcquireHandoff {
@@ -360,13 +378,19 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     private func releaseOnQueue(id: ObjectIdentifier) {
         guard holders.removeValue(forKey: id) != nil else { return }
         guard holders.isEmpty else { return }
+        #if os(iOS)
+        if externallyManaged {
+            // iOS PushToTalk owns deactivation and will call didDeactivateAudioSession.
+            return
+        }
+        #endif
         currentCategory = nil
         guard sessionActive else { return }
         sessionActive = false
         do {
             try session.setActive(false, notifyOthersOnDeactivation: true)
         } catch {
-            SecureLogger.error("AudioSession: deactivation failed: \(error)", category: .session)
+            SecureLogger.error("AudioSession: deactivation failed: \(error)", category: .voice)
         }
     }
 
@@ -397,11 +421,67 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// No auto-resume — the next acquire re-activates.
     func handleInterruptionBegan() async {
         let tickets = await onQueue { () -> [Token.CallbackTicket] in
+            #if os(iOS)
+            self.externallyManaged = false
+            #endif
             self.sessionActive = false
             return self.holders.values.compactMap { $0.token?.record(.interrupted) }
         }
         await deliver(tickets)
     }
+
+    #if os(iOS)
+    /// Pre-configures the audio session category before iOS `PushToTalk`
+    /// activates the session on our behalf (must NOT call `setActive(true)`).
+    /// Uses exclusive `.playAndRecord` (without `.mixWithOthers`) so iOS
+    /// PushToTalk grants background transmission audio priority.
+    func prepareForExternalActivation(_ use: Use) {
+        queue.sync {
+            guard self.holders.isEmpty else { return }
+            let target: Category = (use == .capture || self.currentCategory == .playAndRecord) ? .playAndRecord : .playback
+            do {
+                if target == .playAndRecord {
+                    try self.session.setCategoryForPushToTalk()
+                } else {
+                    try self.session.setCategory(target)
+                }
+                self.currentCategory = target
+            } catch {
+                SecureLogger.warning("AudioSession: failed configuring category for external activation: \(error)", category: .voice)
+            }
+        }
+    }
+
+    /// Records that iOS `PushToTalk` has activated `AVAudioSession` on our
+    /// behalf. Subsequent `acquire` calls skip `setActive(true)` and `release`
+    /// skips `setActive(false)` until `handleExternalDeactivation()` runs.
+    func handleExternalActivation() {
+        queue.sync {
+            self.externallyManaged = true
+            self.sessionActive = true
+            if self.holders.isEmpty, self.currentCategory != .playAndRecord {
+                do {
+                    try self.session.setCategoryForPushToTalk()
+                    self.currentCategory = .playAndRecord
+                } catch {
+                    SecureLogger.warning("AudioSession: failed setting playAndRecord after external activation: \(error)", category: .voice)
+                }
+            }
+        }
+    }
+
+    /// Called when iOS `PushToTalk` deactivates `AVAudioSession`. Releases
+    /// external ownership and interrupts any remaining holders.
+    func handleExternalDeactivation() async {
+        let tickets = await onQueue { () -> [Token.CallbackTicket] in
+            self.externallyManaged = false
+            self.sessionActive = false
+            self.currentCategory = nil
+            return self.holders.values.compactMap { $0.token?.record(.interrupted) }
+        }
+        await deliver(tickets)
+    }
+    #endif
 
     /// The active route's input/output device disappeared (e.g. BT headset
     /// off): ready holders' engines are wedged against a dead route — stop
@@ -431,7 +511,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
                   AVAudioSession.InterruptionType(rawValue: raw) == .began,
                   let self
             else { return }
-            SecureLogger.info("AudioSession: interruption began", category: .session)
+            SecureLogger.info("AudioSession: interruption began", category: .voice)
             Task { await self.handleInterruptionBegan() }
         })
         observers.append(center.addObserver(
@@ -443,7 +523,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
                   AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable,
                   let self
             else { return }
-            SecureLogger.info("AudioSession: route device became unavailable", category: .session)
+            SecureLogger.info("AudioSession: route device became unavailable", category: .voice)
             Task { await self.handleRouteDeviceUnavailable() }
         })
         #endif
@@ -475,6 +555,23 @@ private struct SystemAudioSession: SessionApplying {
             )
             #endif
         }
+    }
+
+    func setCategoryForPushToTalk() throws {
+        let session = AVAudioSession.sharedInstance()
+        #if targetEnvironment(simulator)
+        try session.setCategory(
+            .playAndRecord,
+            mode: .default,
+            options: [.defaultToSpeaker, .allowBluetoothA2DP]
+        )
+        #else
+        try session.setCategory(
+            .playAndRecord,
+            mode: .default,
+            options: [.defaultToSpeaker, .allowBluetoothA2DP, .allowBluetoothHFP]
+        )
+        #endif
     }
 
     func setActive(_ active: Bool, notifyOthersOnDeactivation: Bool) throws {

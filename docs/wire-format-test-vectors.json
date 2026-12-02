@@ -1,0 +1,386 @@
+{
+  "_comment" : [
+    "Cross-platform wire-format golden vectors for BitChat (iOS \/ Android \/ Rust).",
+    "Single source of truth checked by BitFoundationTests (WireFormatVectorTests)",
+    "and bitchatTests (WireFormatAppVectorTests). All hex is lowercase; multi-byte",
+    "frame integers are big-endian except PeerCapabilities (minimal little-endian).",
+    "",
+    "DEFLATE interop vectors use raw-DEFLATE stored blocks (BFINAL=1, BTYPE=00)",
+    "and uncompressed-but-compressible payloads to verify the platform-independent",
+    "invariant: decode any valid raw DEFLATE stream and preserve received wire",
+    "payload bytes across signature verification and relay re-encoding."
+  ],
+  "announcementPacket" : {
+    "cases" : [
+      {
+        "encodedHex" : "0105616c6963650220a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf03202152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+        "name" : "minimal",
+        "nickname" : "alice",
+        "noisePublicKey" : "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+        "signingPublicKey" : "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+      },
+      {
+        "bridgeGeohash" : "u4pru",
+        "capabilitiesRawValue" : 896,
+        "directNeighbors" : [
+          "aa01020304050607",
+          "bb01020304050607"
+        ],
+        "encodedHex" : "0105616c6963650220a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf03202152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db120410aa01020304050607bb010203040506070502800306057534707275",
+        "name" : "full_with_neighbors_capabilities_bridge",
+        "nickname" : "alice",
+        "noisePublicKey" : "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+        "signingPublicKey" : "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+      }
+    ]
+  },
+  "authenticatedPeerStatePacket" : {
+    "capabilitiesRawValue" : 896,
+    "encodedHex" : "010102800302202152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+    "signingPublicKey" : "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+  },
+  "binaryProtocol" : {
+    "frames" : [
+      {
+        "isRSR" : false,
+        "name" : "v1_public_message",
+        "paddedHex" : "0102070000019ad20f280000000a112233445566778868656c6c6f206d657368e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+        "payloadHex" : "68656c6c6f206d657368",
+        "senderID" : "1122334455667788",
+        "timestampMillis" : 1764460800000,
+        "ttl" : 7,
+        "type" : 2,
+        "unpaddedHex" : "0102070000019ad20f280000000a112233445566778868656c6c6f206d657368",
+        "version" : 1
+      },
+      {
+        "isRSR" : false,
+        "name" : "v1_directed_signed",
+        "paddedHex" : "0111050000019ad20f2800030008112233445566778899aabbccddeeff00deadbeef01020304000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a",
+        "payloadHex" : "deadbeef01020304",
+        "recipientID" : "99aabbccddeeff00",
+        "senderID" : "1122334455667788",
+        "signatureHex" : "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        "timestampMillis" : 1764460800000,
+        "ttl" : 5,
+        "type" : 17,
+        "unpaddedHex" : "0111050000019ad20f2800030008112233445566778899aabbccddeeff00deadbeef01020304000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        "version" : 1
+      },
+      {
+        "isRSR" : true,
+        "name" : "v2_routed_rsr_signed",
+        "paddedHex" : "0211030000019ad20f28001b00000008112233445566778899aabbccddeeff0002aa01020304050607bb01020304050607deadbeef01020304000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787",
+        "payloadHex" : "deadbeef01020304",
+        "recipientID" : "99aabbccddeeff00",
+        "route" : [
+          "aa01020304050607",
+          "bb01020304050607"
+        ],
+        "senderID" : "1122334455667788",
+        "signatureHex" : "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        "timestampMillis" : 1764460800000,
+        "ttl" : 3,
+        "type" : 17,
+        "unpaddedHex" : "0211030000019ad20f28001b00000008112233445566778899aabbccddeeff0002aa01020304050607bb01020304050607deadbeef01020304000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        "version" : 2
+      }
+    ]
+  },
+  "filePacket" : {
+    "contentHex" : "ffd8ffe000104a464946000101000001",
+    "encodedHex" : "01000970686f746f2e6a70670200040000001003000a696d6167652f6a7065670400000010ffd8ffe000104a464946000101000001",
+    "fileName" : "photo.jpg",
+    "fileSize" : 16,
+    "mimeType" : "image\/jpeg"
+  },
+  "fragmentation" : {
+    "chunkSize" : 64,
+    "fragmentIDHex" : "0102030405060708",
+    "fragmentPayloadsHex" : [
+      "010203040506070800000003020102050000019ad20f280000008011223344556677886b43fc37730dbd2bc289426b306a1059fe6f3fcfbf56cc201cc698a223103fc1a7683b420627a0e47bbf",
+      "010203040506070800010003026367ab84830f3ea8769cc9f7e6b0327e775665ca3f0b7ffa9c5dbe2bd2d536dcdb9ea8190f69b6394261ed26d4bd30f4b37dcca5ae307fb5429a2f47343b0e59",
+      "01020304050607080002000302d65b3870036c0926dfff3997079771e260c59e7bdca6"
+    ],
+    "innerFrameHex" : "0102050000019ad20f280000008011223344556677886b43fc37730dbd2bc289426b306a1059fe6f3fcfbf56cc201cc698a223103fc1a7683b420627a0e47bbf6367ab84830f3ea8769cc9f7e6b0327e775665ca3f0b7ffa9c5dbe2bd2d536dcdb9ea8190f69b6394261ed26d4bd30f4b37dcca5ae307fb5429a2f47343b0e59d65b3870036c0926dfff3997079771e260c59e7bdca6",
+    "innerPayloadHex" : "6b43fc37730dbd2bc289426b306a1059fe6f3fcfbf56cc201cc698a223103fc1a7683b420627a0e47bbf6367ab84830f3ea8769cc9f7e6b0327e775665ca3f0b7ffa9c5dbe2bd2d536dcdb9ea8190f69b6394261ed26d4bd30f4b37dcca5ae307fb5429a2f47343b0e59d65b3870036c0926dfff3997079771e260c59e7bdca6",
+    "originalType" : 2,
+    "senderID" : "1122334455667788",
+    "timestampMillis" : 1764460800000,
+    "ttl" : 5
+  },
+  "inputs" : {
+    "noisePublicKey" : "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "recipientID" : "99aabbccddeeff00",
+    "routeHops" : [
+      "aa01020304050607",
+      "bb01020304050607"
+    ],
+    "senderID" : "1122334455667788",
+    "signingPublicKey" : "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+    "signingSeed" : "4242424242424242424242424242424242424242424242424242424242424242",
+    "timestampMillis" : 1764460800000
+  },
+  "noisePayload" : {
+    "cases" : [
+      {
+        "bodyHex" : "000c6d73672d7665632d30303031011268656c6c6f2066726f6d2062697463686174",
+        "encodedHex" : "01000c6d73672d7665632d30303031011268656c6c6f2066726f6d2062697463686174",
+        "name" : "private_message",
+        "typeByte" : 1
+      },
+      {
+        "bodyHex" : "6d73672d7665632d30303031",
+        "encodedHex" : "026d73672d7665632d30303031",
+        "name" : "read_receipt",
+        "typeByte" : 2
+      },
+      {
+        "bodyHex" : "6d73672d7665632d30303031",
+        "encodedHex" : "036d73672d7665632d30303031",
+        "name" : "delivered",
+        "typeByte" : 3
+      },
+      {
+        "bodyHex" : "01000970686f746f2e6a70670200040000001003000a696d6167652f6a7065670400000010ffd8ffe000104a464946000101000001",
+        "encodedHex" : "2001000970686f746f2e6a70670200040000001003000a696d6167652f6a7065670400000010ffd8ffe000104a464946000101000001",
+        "name" : "private_file",
+        "typeByte" : 32
+      },
+      {
+        "bodyHex" : "010102800302202152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+        "encodedHex" : "21010102800302202152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+        "name" : "authenticated_peer_state",
+        "typeByte" : 33
+      }
+    ],
+    "legacyPrivateFileAliasHex" : "09deadbeef"
+  },
+  "padding" : {
+    "pkcs7Samples" : [
+      {
+        "inputHex" : "010203",
+        "paddedHex" : "0102030505050505",
+        "targetLength" : 8
+      },
+      {
+        "inputHex" : "aabbccdd",
+        "paddedHex" : "aabbccdd",
+        "targetLength" : 4
+      }
+    ],
+    "signingBlockSizes" : [
+      {
+        "inputLength" : 200,
+        "targetLength" : 256
+      },
+      {
+        "inputLength" : 240,
+        "targetLength" : 256
+      },
+      {
+        "inputLength" : 241,
+        "targetLength" : 512
+      },
+      {
+        "inputLength" : 256,
+        "targetLength" : 512
+      },
+      {
+        "inputLength" : 300,
+        "targetLength" : 512
+      },
+      {
+        "inputLength" : 497,
+        "targetLength" : 1024
+      },
+      {
+        "inputLength" : 600,
+        "targetLength" : 1024
+      },
+      {
+        "inputLength" : 768,
+        "targetLength" : 1024
+      },
+      {
+        "inputLength" : 900,
+        "targetLength" : 1024
+      },
+      {
+        "inputLength" : 1009,
+        "targetLength" : 2048
+      },
+      {
+        "inputLength" : 1100,
+        "targetLength" : 2048
+      },
+      {
+        "inputLength" : 1500,
+        "targetLength" : 2048
+      },
+      {
+        "inputLength" : 1800,
+        "targetLength" : 2048
+      },
+      {
+        "inputLength" : 2040,
+        "targetLength" : 2040
+      },
+      {
+        "inputLength" : 2100,
+        "targetLength" : 2100
+      }
+    ],
+    "wireBlockSizes" : [
+      {
+        "inputLength" : 1,
+        "targetLength" : 256
+      },
+      {
+        "inputLength" : 200,
+        "targetLength" : 256
+      },
+      {
+        "inputLength" : 240,
+        "targetLength" : 256
+      },
+      {
+        "inputLength" : 241,
+        "targetLength" : 256
+      },
+      {
+        "inputLength" : 256,
+        "targetLength" : 256
+      },
+      {
+        "inputLength" : 257,
+        "targetLength" : 512
+      },
+      {
+        "inputLength" : 512,
+        "targetLength" : 512
+      },
+      {
+        "inputLength" : 600,
+        "targetLength" : 768
+      },
+      {
+        "inputLength" : 768,
+        "targetLength" : 768
+      },
+      {
+        "inputLength" : 900,
+        "targetLength" : 1024
+      },
+      {
+        "inputLength" : 1024,
+        "targetLength" : 1024
+      },
+      {
+        "inputLength" : 1800,
+        "targetLength" : 2048
+      },
+      {
+        "inputLength" : 2048,
+        "targetLength" : 2048
+      },
+      {
+        "inputLength" : 2100,
+        "targetLength" : 2100
+      }
+    ]
+  },
+  "peerCapabilities" : {
+    "cases" : [
+      {
+        "encodedHex" : "00",
+        "name" : "empty",
+        "rawValue" : 0
+      },
+      {
+        "encodedHex" : "81",
+        "name" : "prekeys_and_bridge",
+        "rawValue" : 129
+      },
+      {
+        "encodedHex" : "0001",
+        "name" : "private_media",
+        "rawValue" : 256
+      },
+      {
+        "encodedHex" : "8003",
+        "name" : "bridge_private_media_and_receipts",
+        "rawValue" : 896
+      }
+    ]
+  },
+  "peerID" : {
+    "fingerprintHex" : "00e988677eecf94c0bb9233371c7c0d6f4db8ebdcdecb7c5ebaa666f17249227",
+    "publicKeyHex" : "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "routingDataHex" : "00e988677eecf94c",
+    "shortPeerID" : "00e988677eecf94c"
+  },
+  "privateMessagePacket" : {
+    "content" : "hello from bitchat",
+    "encodedHex" : "000c6d73672d7665632d30303031011268656c6c6f2066726f6d2062697463686174",
+    "messageID" : "msg-vec-0001"
+  },
+  "schemaVersion" : 1,
+  "wirePayloadInterop" : {
+    "cases" : [
+      {
+        "isCompressedOnWire" : true,
+        "name" : "v1_foreign_deflate_stored_block",
+        "payloadUTF8" : "the mesh is up near the north gate; relay running all evening. the mesh is up near the north gate; relay running all evening. the mesh is up near the north gate; relay running all evening. the mesh is up near the north gate; relay running all evening. ",
+        "relayedWireFrameHex" : "0102040000019ad20f2800160103112233445566778800fc01fc0003ff746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20ec11a4867cf7acff2923ae3c9edc2c20c83fe2ed3573df5617fab414004a8890677284569070a861411c07f46a03e9bcbc5115cf73569bb19683a6b74822bf08",
+        "relayIsRSR" : true,
+        "relayTTL" : 4,
+        "senderID" : "1122334455667788",
+        "signatureHex" : "ec11a4867cf7acff2923ae3c9edc2c20c83fe2ed3573df5617fab414004a8890677284569070a861411c07f46a03e9bcbc5115cf73569bb19683a6b74822bf08",
+        "signingPreimageHex" : "0102000000019ad20f2800040103112233445566778800fc01fc0003ff746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7",
+        "timestampMillis" : 1764460800000,
+        "ttl" : 5,
+        "type" : 2,
+        "version" : 1,
+        "wireFrameHex" : "0102050000019ad20f2800060103112233445566778800fc01fc0003ff746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20ec11a4867cf7acff2923ae3c9edc2c20c83fe2ed3573df5617fab414004a8890677284569070a861411c07f46a03e9bcbc5115cf73569bb19683a6b74822bf08"
+      },
+      {
+        "isCompressedOnWire" : true,
+        "name" : "v2_routed_foreign_deflate_stored_block",
+        "payloadUTF8" : "the mesh is up near the north gate; relay running all evening. the mesh is up near the north gate; relay running all evening. the mesh is up near the north gate; relay running all evening. the mesh is up near the north gate; relay running all evening. ",
+        "recipientID" : "99aabbccddeeff00",
+        "relayedWireFrameHex" : "0202050000019ad20f28000f00000105112233445566778899aabbccddeeff0002aa01020304050607bb01020304050607000000fc01fc0003ff746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e207a6a641c12019092d98ddee65bda93b1df3b7766a42c08e588b875501a0961b878d571bc6c7416ddfa9c5e54fcadc0010c08da23f67d789bde245c317b072706",
+        "relayIsRSR" : false,
+        "relayTTL" : 5,
+        "route" : [
+          "aa01020304050607",
+          "bb01020304050607"
+        ],
+        "senderID" : "1122334455667788",
+        "signatureHex" : "7a6a641c12019092d98ddee65bda93b1df3b7766a42c08e588b875501a0961b878d571bc6c7416ddfa9c5e54fcadc0010c08da23f67d789bde245c317b072706",
+        "signingPreimageHex" : "0202000000019ad20f28000d00000105112233445566778899aabbccddeeff0002aa01020304050607bb01020304050607000000fc01fc0003ff746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20cacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca",
+        "timestampMillis" : 1764460800000,
+        "ttl" : 6,
+        "type" : 2,
+        "version" : 2,
+        "wireFrameHex" : "0202060000019ad20f28000f00000105112233445566778899aabbccddeeff0002aa01020304050607bb01020304050607000000fc01fc0003ff746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e207a6a641c12019092d98ddee65bda93b1df3b7766a42c08e588b875501a0961b878d571bc6c7416ddfa9c5e54fcadc0010c08da23f67d789bde245c317b072706"
+      },
+      {
+        "isCompressedOnWire" : false,
+        "name" : "v1_uncompressed_compressible_payload",
+        "payloadUTF8" : "the mesh is up near the north gate; relay running all evening. the mesh is up near the north gate; relay running all evening. the mesh is up near the north gate; relay running all evening. the mesh is up near the north gate; relay running all evening. ",
+        "relayedWireFrameHex" : "0102060000019ad20f28000200fc1122334455667788746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20f9b6ccddb405f3b9992df38cf2a0550b46bec908d40dfebb5f55e7d92f3f33b60095dbc8b8350d2df98c1458a993966e4e40534fde442d8fb242a21859b01507",
+        "relayIsRSR" : false,
+        "relayTTL" : 6,
+        "senderID" : "1122334455667788",
+        "signatureHex" : "f9b6ccddb405f3b9992df38cf2a0550b46bec908d40dfebb5f55e7d92f3f33b60095dbc8b8350d2df98c1458a993966e4e40534fde442d8fb242a21859b01507",
+        "signingPreimageHex" : "0102000000019ad20f28000000fc1122334455667788746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "timestampMillis" : 1764460800000,
+        "ttl" : 7,
+        "type" : 2,
+        "version" : 1,
+        "wireFrameHex" : "0102070000019ad20f28000200fc1122334455667788746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20f9b6ccddb405f3b9992df38cf2a0550b46bec908d40dfebb5f55e7d92f3f33b60095dbc8b8350d2df98c1458a993966e4e40534fde442d8fb242a21859b01507"
+      }
+    ]
+  }
+}

@@ -37,7 +37,7 @@ extension BLEService {
     }
 
     /// Simulated-link ingress: the full production attribution path —
-    /// binding lookup, spoof rejection, raw-announce binding, ingress
+    /// binding lookup, spoof rejection, verified-announce binding, ingress
     /// recording — for a frame arriving on a synthetic link. The
     /// SimulatedMesh harness feeds every node through this, so multi-node
     /// tests exercise the same engine code as CoreBluetooth ingress.
@@ -69,8 +69,8 @@ extension BLEService {
 
     func _test_emitTransportEvent(
         _ event: TransportEvent,
-        completion: @escaping () -> Void,
-        finalization: @escaping (TransportEventDeliveryOutcome) -> Void
+        completion: @escaping @Sendable () -> Void,
+        finalization: @escaping @Sendable (TransportEventDeliveryOutcome) -> Void
     ) {
         emitTransportEvent(
             event,
@@ -145,6 +145,11 @@ extension BLEService {
 
     func _test_hasGossipPrekeyBundle(for peerID: PeerID) -> Bool {
         gossipSyncManager?._hasPrekeyBundle(for: peerID) ?? false
+    }
+
+    /// Number of prekey bundles that wait for a Noise-authenticated signing key.
+    var _test_pendingPrekeyBundleCount: Int {
+        onEngine { pendingPrekeyBundles.count }
     }
 
     func _test_acceptsIngress(packet: BitchatPacket, boundPeerID: PeerID?) -> Bool {
@@ -228,6 +233,14 @@ extension BLEService {
         try noiseService.processHandshakeMessage(from: peerID, message: message)
     }
 
+    /// Expires the pending Noise responder handshake (and its rollback
+    /// quarantine) now, so a test can inject a deadline no run can outlive
+    /// instead of racing a short one through its setup handshake. Returns
+    /// whether a timeout was armed.
+    func _test_fireNoiseResponderTimeout(for peerID: PeerID) -> Bool {
+        noiseService._test_fireOrdinaryResponderTimeout(for: peerID)
+    }
+
     func _test_enqueuePendingPrivateMessage(
         content: String,
         messageID: String,
@@ -249,7 +262,7 @@ extension BLEService {
     ) {
         guard privateMediaTransferAdmissions.begin(transferId) == .admitted else { return }
         onEngine {
-            pendingNoiseSessionQueues.appendTypedPayload(
+            _ = pendingNoiseSessionQueues.appendTypedPayload(
                 payload,
                 transferId: transferId,
                 for: peerID
@@ -293,6 +306,14 @@ extension BLEService {
             scheduler.1,
             scheduler.2
         )
+    }
+
+    /// Typed payloads parked for `peerID` behind a handshake, with or
+    /// without a transfer ID (acks and receipts carry none).
+    func _test_pendingTypedPayloadCount(for peerID: PeerID) -> Int {
+        onEngine {
+            pendingNoiseSessionQueues.typedPayloadCount(for: peerID)
+        }
     }
 
     func _test_privateMediaAdmissionEntryCount() -> Int {

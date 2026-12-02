@@ -285,7 +285,6 @@ private final class DiagnosticsMockContext: CommandContextProvider {
     func groupList() -> CommandResult { .handled }
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {}
     func addPublicSystemMessage(_ content: String) {}
-    func toggleFavorite(peerID: PeerID) {}
 
     func currentCommandDestination() -> CommandOutputDestination {
         if let peerID = selectedPrivateChatPeer {

@@ -303,17 +303,33 @@ enum GlobeGeometry {
     /// the ±180° seam. Comparing raw relative longitudes there misjudged whole oceans
     /// as inside Eurasia, which flipped its fill over the Pacific and Atlantic.
     static func ringContains(_ ring: GlobeRing, lat: Double, lon: Double) -> Bool {
-        guard ring.count >= 3 else { return false }
+        let count = ring.count
+        guard count >= 3 else { return false }
+        // Ray is cast north (> lat): probes north of maxLat can never cross any edge,
+        // and for non-polar rings probes south of minLat cross an even number of edges.
+        if lat > ring.maxLat { return false }
+        if !ring.wrapsPole && lat < ring.minLat { return false }
+
+        let lats = ring.lats
+        let lons = ring.lons
+        let edgeDLon = ring.edgeDLon
         var inside = false
-        var previousIndex = ring.count - 1
-        for index in 0..<ring.count {
-            let startLat = ring.lats[previousIndex]
-            let endLat = ring.lats[index]
-            let start = GlobeMath.normalizeLon(ring.lons[previousIndex] - lon)
+        var previousIndex = count - 1
+        for index in 0..<count {
+            var start = lons[previousIndex] - lon
+            if start > 180 {
+                start -= 360
+                if start > 180 { start = GlobeMath.normalizeLon(start) }
+            } else if start < -180 {
+                start += 360
+                if start < -180 { start = GlobeMath.normalizeLon(start) }
+            }
             // Unbounded on purpose: the end only changes sign relative to the start
             // when the edge crosses the probe meridian, never when it crosses ±180°.
-            let end = start + GlobeMath.normalizeLon(ring.lons[index] - ring.lons[previousIndex])
+            let end = start + edgeDLon[index]
             if (start > 0) != (end > 0) {
+                let startLat = lats[previousIndex]
+                let endLat = lats[index]
                 let t = start / (start - end)
                 if startLat + (endLat - startLat) * t > lat { inside.toggle() }
             }

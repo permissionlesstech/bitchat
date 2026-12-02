@@ -271,15 +271,21 @@ struct ConversationUIModelTests {
     }
 
     @Test @MainActor
-    func verifiedNamesakeKeepsTheSealOnTheirDMs() {
+    func verifiedNamesakeGetsSealOnPublicMessagesButNotPrivateRows() {
         let (viewModel, transport) = makeChatViewModel(nickname: "alice")
         let uiModel = makeUIModel(for: viewModel)
         transport.peerFingerprints[Self.peerID] = "namesake-fingerprint"
         viewModel.peerIdentityStore.setVerified("namesake-fingerprint", verified: true)
 
-        // The seal is what tells a verified "alice" from an impersonator.
-        #expect(uiModel.showsVerifiedSeal(for: row("alice", Self.peerID, isPrivate: true)))
-        #expect(!uiModel.showsVerifiedSeal(for: row("alice", Self.myPeerID, isPrivate: true)))
+        // Public mesh rows mark a verified namesake with ✓ so they stay
+        // distinct from an impersonator; private rows omit per-row badges
+        // since verification is shown in the chat header.
+        let publicFromNamesake = String(uiModel.formatMessage(row("alice", Self.peerID, isPrivate: false), colorScheme: .dark, theme: .matrix).characters)
+        let publicFromMe = String(uiModel.formatMessage(row("alice", Self.myPeerID, isPrivate: false), colorScheme: .dark, theme: .matrix).characters)
+        let privateFromNamesake = String(uiModel.formatMessage(row("alice", Self.peerID, isPrivate: true), colorScheme: .dark, theme: .matrix).characters)
+        #expect(publicFromNamesake.contains("✓"))
+        #expect(!publicFromMe.contains("✓"))
+        #expect(!privateFromNamesake.contains("✓"))
     }
 
     @Test @MainActor
@@ -411,8 +417,9 @@ struct ConversationUIModelTests {
         uiModel.sendMessage("hi stranger")
 
         let sent = try #require(Self.privateRow("hi stranger", with: conversation, of: viewModel))
-        // Handed to the Nostr transport, not failed on the way there.
-        #expect(sent.deliveryStatus == .sent)
+        // Queued for confirmed Nostr relay delivery while offline in tests,
+        // not failed on the way there.
+        #expect(sent.deliveryStatus == .sending)
         #expect(uiModel.isSentByCurrentUser(sent))
     }
 
@@ -466,5 +473,37 @@ struct ConversationUIModelTests {
         #expect(await TestHelpers.waitUntil({ transport.sentPrivateFiles.count == 1 }, timeout: TestConstants.settleTimeout))
         let sent = try #require(Self.privateRow("[voice] \(note.lastPathComponent)", with: Self.peerID, of: viewModel))
         #expect(uiModel.isSentByCurrentUser(sent))
+    }
+
+    @Test @MainActor
+    func showsDeliveryStatus_hidesDeadEndSentGlyphInGroupChatsOnly() {
+        let (viewModel, _) = makeChatViewModel(nickname: "alice")
+        let uiModel = makeUIModel(for: viewModel)
+        let ownMessage = row("alice", Self.myPeerID, content: "hello", isPrivate: true, deliveryStatus: .sent)
+        let incomingMessage = row("bob", Self.peerID, content: "hi", isPrivate: true, deliveryStatus: .sent)
+
+        // 1:1 DM shows receipt states (sent, delivered, read) as well as progress/failure.
+        viewModel.startPrivateChat(with: Self.peerID)
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .sent))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .delivered(to: "bob", at: Date())))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .read(by: "bob", at: Date())))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .sending))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .failed(reason: "offline")))
+        #expect(!uiModel.showsDeliveryStatus(for: ownMessage, status: .notSentYet))
+        #expect(!uiModel.showsDeliveryStatus(for: incomingMessage, status: .sent))
+
+        // Group chat hides dead-end receipt glyphs (.sent/.delivered/.read) while
+        // still surfacing actionable sending/progress/failure states.
+        let groupPeerID = PeerID(groupID: Data((0..<16).map(UInt8.init)))
+        viewModel.startPrivateChat(with: groupPeerID)
+        #expect(!uiModel.showsDeliveryStatus(for: ownMessage, status: .sent))
+        #expect(!uiModel.showsDeliveryStatus(for: ownMessage, status: .delivered(to: "bob", at: Date())))
+        #expect(!uiModel.showsDeliveryStatus(for: ownMessage, status: .read(by: "bob", at: Date())))
+        #expect(!uiModel.showsDeliveryStatus(for: ownMessage, status: .carried))
+        #expect(!uiModel.showsDeliveryStatus(for: ownMessage, status: .notSentYet))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .sending))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .partiallyDelivered(reached: 1, total: 3)))
+        #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .failed(reason: "failed")))
+        #expect(!uiModel.showsDeliveryStatus(for: incomingMessage, status: .failed(reason: "failed")))
     }
 }

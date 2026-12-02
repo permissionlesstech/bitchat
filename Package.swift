@@ -6,8 +6,8 @@ let package = Package(
     name: "bitchat",
     defaultLocalization: "en",
     platforms: [
-        .iOS(.v16),
-        .macOS(.v13)
+        .iOS(.v17),
+        .macOS(.v14)
     ],
     products: [
         .executable(
@@ -40,12 +40,18 @@ let package = Package(
                 "bitchat-macOS.entitlements",
                 "LaunchScreen.storyboard",
                 "ViewModels/Extensions/README.md",
+                // Plural-only catalog used by the Xcode app targets alongside
+                // Localizations.zlib; SwiftPM compiles Localizable.xcstrings directly.
+                "Resources/LocalizablePlurals.xcstrings",
                 // Globe picker geometry, bundled by the Xcode app targets and read
                 // from Bundle.main; the SwiftPM build only runs tests.
                 "Resources/Globe"
             ],
             resources: [
                 .process("Localizable.xcstrings")
+            ],
+            swiftSettings: [
+                .unsafeFlags(["-strict-concurrency=complete"])
             ]
         ),
         .testTarget(

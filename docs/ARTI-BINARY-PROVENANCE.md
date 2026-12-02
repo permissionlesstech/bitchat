@@ -22,7 +22,7 @@ The crate declares `rust-version = "1.90"` and uses `arti-client` / `tor-rtcompa
 - `aarch64-apple-darwin`
 - `x86_64-apple-darwin`
 
-It builds release static libraries with size-oriented flags (`opt-level=z`, fat LTO, one codegen unit, `panic=abort`, stripped symbols), normalizes static-archive metadata with `xcrun libtool -static -D`, then packages them with `xcodebuild -create-xcframework`.
+It builds release static libraries with size-oriented flags (`opt-level=z`, fat LTO, one codegen unit, `-Z build-std=std,panic_abort`, `-Z build-std-features=optimize_for_size`, `-C panic=immediate-abort`, `-Z location-detail=none`, stripped symbols, and `tracing`/`log` compile-time `release_max_level_off`), while keeping `arti-client` (`rustls` + `tokio` `rt-multi-thread`) runtime behavior unchanged. It normalizes static-archive metadata with `xcrun libtool -static -D`, then packages them with `xcodebuild -create-xcframework`.
 
 ## Regenerating The Artifact
 
@@ -30,14 +30,15 @@ From the repo root:
 
 ```sh
 cd localPackages/Arti
-rustup toolchain install 1.96.0
-rustup target add --toolchain 1.96.0 aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
-rustup run 1.96.0 cargo install cbindgen --version 0.29.4 --locked
+rustup toolchain install nightly-2026-11-28
+rustup component add --toolchain nightly-2026-11-28 rust-src
+rustup target add --toolchain nightly-2026-11-28 aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+rustup run nightly-2026-11-28 cargo install cbindgen --version 0.29.4 --locked
 ./build-ios.sh
 ```
 
-`build-ios.sh` defaults to the audited `1.96.0` toolchain and refuses a rustc
-version other than `1.96.0`; it likewise requires cbindgen `0.29.4`. Set
+`build-ios.sh` defaults to the audited `nightly-2026-11-28` toolchain and refuses a rustc
+version other than `1.102.0-nightly`; it likewise requires cbindgen `0.29.4`. Set
 `RUST_TOOLCHAIN`, `RUSTC_VERSION`, or `CBINDGEN_VERSION` explicitly only when
 intentionally updating the binary provenance and hashes below.
 
@@ -50,20 +51,20 @@ After rebuilding, verify that:
 
 ## Audited Rebuild
 
-The July 2026 artifact below was rebuilt from source on this host with:
+The November 2026 artifact below was rebuilt from source on this host with:
 
 ```text
-rustc 1.96.0 (ac68faa20 2026-05-25)
-cargo 1.96.0 (30a34c682 2026-05-25)
-rustup 1.29.0 (28d1352db 2026-03-05)
+rustc 1.102.0-nightly (c82ce1563 2026-11-27)
+cargo 1.102.0-nightly (ae8f06eb4 2026-11-21)
+rustup 1.29.3 (2026-11-02)
 cbindgen 0.29.4
-Xcode 26.6
-Build version 17F113
+Xcode 27.2
+Build version 27B52
 ```
 
 Rust 1.86.0 was also checked during the audit and no longer builds this lockfile because `typed-index-collections@3.4.0` requires Rust 1.90.0 or newer.
 
-The build script now normalizes static-archive metadata and writes a stable xcframework `Info.plist`. Two consecutive no-source-change rebuilds on this host produced the same hashes below.
+The build script normalizes static-archive metadata and writes a stable xcframework `Info.plist`.
 
 ## Current Artifact Hashes
 
@@ -77,18 +78,18 @@ Current hashes:
 
 ```text
 cac99db408280bbef15cae8ce64c8ccdbf2e8863c205168d59f83fe8ab680f94  localPackages/Arti/Frameworks/arti.xcframework/Info.plist
-551655904834748c9dc36034fdbc9465e7533aef1e4a6514b4fcc75875b93058  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/Headers/arti.h
-5461a231a786812e91e7965290031ea3479fdc5c6459553e46988ecafbbc2a3d  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a
-551655904834748c9dc36034fdbc9465e7533aef1e4a6514b4fcc75875b93058  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64_x86_64-simulator/Headers/arti.h
-af8f5f636eb6affb309b3e44f13e48498eb2540c77af44ddcd7fdf9241b1e317  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64_x86_64-simulator/libarti_bitchat.a
-551655904834748c9dc36034fdbc9465e7533aef1e4a6514b4fcc75875b93058  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/Headers/arti.h
-7c9afe98227f1767567ddcd4e35d9dfffe70309c302c4dbc9a6c9d6aeefab007  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/libarti_bitchat.a
+e8d4191895f21ca3281e06eeed3f7e4b315fd66572b1dd9372e3ca6cdb29b419  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/Headers/arti.h
+0a16504f00fca1ac097d2c16489c2ff8fb574b1fb5f9f33f7724bee3b06b0c45  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a
+e8d4191895f21ca3281e06eeed3f7e4b315fd66572b1dd9372e3ca6cdb29b419  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64_x86_64-simulator/Headers/arti.h
+ee25a351f899a3dc709569eefd3d2de75ebe8dde52fcc33134ddc6667810ff26  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64_x86_64-simulator/libarti_bitchat.a
+e8d4191895f21ca3281e06eeed3f7e4b315fd66572b1dd9372e3ca6cdb29b419  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/Headers/arti.h
+7e46663ace6ed88294d110e16cf4c7026d692198ebf2de64ea20444fe7faca9c  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/libarti_bitchat.a
 ```
 
 ## Review Checklist
 
 - Record `rustc --version`, `cargo --version`, `cbindgen --version`, and `xcodebuild -version` in the PR when refreshing the binary.
 - Include the hash output above after any binary change.
-- If a rebuild changes only xcframework/library bytes, record the new hashes and app validation evidence in the PR.
+- CI fails a binary change unless the same PR also changes `localPackages/Arti/Cargo.toml`, `Cargo.lock`, `build-ios.sh`, or `arti-bitchat/` (a change to this doc alone does not count). Record the new hashes and app validation evidence in the PR.
 - Keep `target/`, `.build/`, and `.swiftpm/` out of source control.
 - Do not accept an xcframework-only update without matching source, lockfile, or build-script evidence explaining where it came from.

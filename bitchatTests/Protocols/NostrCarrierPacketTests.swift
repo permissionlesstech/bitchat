@@ -77,6 +77,15 @@ struct NostrCarrierPacketTests {
         #expect(decoded == packet)
     }
 
+    @Test("rejects a trailing byte that is shorter than a TLV header")
+    func trailingByteRejected() throws {
+        let event = try makeEvent()
+        let packet = try #require(NostrCarrierPacket(direction: .toGateway, geohash: "u4pruy", event: event))
+        let encoded = try #require(packet.encode())
+        #expect(NostrCarrierPacket.decode(encoded) == packet)
+        #expect(NostrCarrierPacket.decode(encoded + Data([0x7F])) == nil)
+    }
+
     @Test("rejects truncated and missing-field payloads")
     func malformedRejected() throws {
         let event = try makeEvent()

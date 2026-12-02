@@ -64,7 +64,7 @@ extension BLEService {
 
         SecureLogger.info(
             "🔄 Revalidating cached Noise session on fresh direct link to \(peerID.id.prefix(8))…",
-            category: .session
+            category: .noise
         )
         initiateNoiseReconnectHandshake(with: peerID)
     }
@@ -83,7 +83,10 @@ extension BLEService {
         }
 
         service.onPeerAuthenticatedWithGeneration = { [weak self] peerID, fingerprint, generation in
-            SecureLogger.debug("🔐 Noise session authenticated with \(peerID.id.prefix(8))…, fingerprint: \(fingerprint.prefix(16))…")
+            SecureLogger.info(
+                "🔐 Noise session authenticated peer=\(peerID.id.prefix(8))… fp=\(fingerprint.prefix(16))… gen=\(generation)",
+                category: .noise
+            )
             // Authentication can be reported while an initiator is still
             // returning XX message 3. Serialize generation-bound state and
             // every post-handshake drain behind the handshake packet handler.
@@ -154,7 +157,7 @@ extension BLEService {
                 } catch {
                     SecureLogger.error(
                         "Failed to prepare handshake recovery with \(peerID.id.prefix(8))…: \(error)",
-                        category: .session
+                        category: .noise
                     )
                 }
             }
@@ -172,7 +175,7 @@ extension BLEService {
                 }
                 SecureLogger.debug(
                     "🔐 Restored quarantined Noise session with \(peerID.id.prefix(8))…",
-                    category: .session
+                    category: .noise
                 )
                 // Re-enter the same generation-bound transition used after a
                 // successful handshake to restore authenticated protocol
@@ -282,6 +285,14 @@ extension BLEService {
         #endif
         sendPendingMessagesAfterHandshake(for: peerID)
         sendPendingNoisePayloadsAfterHandshake(for: peerID)
+        if !courierStore.isEmpty,
+           hasCurrentNoiseAuthenticatedLink(to: peerID),
+           let noiseKey = noiseService.getPeerPublicKeyData(peerID)
+                ?? peerRegistry.info(for: peerID)?.noisePublicKey {
+            let isVerifiedPeer = peerRegistry.info(for: peerID)?.isVerifiedNickname ?? false
+            deliverCourierMail(to: peerID, noiseKey: noiseKey)
+            sprayCourierMail(to: peerID, noiseKey: noiseKey, isVerifiedPeer: isVerifiedPeer)
+        }
         if sendInitialStateAndAnnounce {
             sendAnnounce(forceSend: true)
         }
@@ -336,7 +347,7 @@ extension BLEService {
             for: normalizedPeerID,
             expected: generation,
             {
-                () -> (accepted: Bool, completions: [@MainActor (PrivateMediaSendPolicy) -> Void]) in
+                () -> (accepted: Bool, completions: [@MainActor @Sendable (PrivateMediaSendPolicy) -> Void]) in
                 guard privateMediaSessions.currentGeneration(for: normalizedPeerID) == generation else {
                     return (false, [])
                 }
@@ -344,19 +355,12 @@ extension BLEService {
                 // The generation lease (plus the engine slot this section
                 // holds) prevents rekey/session promotion from interleaving
                 // between validation and these durable mutations.
-                identityManager.bindAuthenticatedSigningPublicKey(
-                    state.signingPublicKey,
-                    fingerprint: fingerprint
-                )
-                identityManager.upsertCryptographicIdentity(
+                identityManager.applyAuthenticatedPeerState(
                     fingerprint: fingerprint,
                     noisePublicKey: publicKey,
                     signingPublicKey: state.signingPublicKey,
-                    claimedNickname: nil
+                    markPrivateMediaCapable: state.capabilities.contains(.privateMedia)
                 )
-                if state.capabilities.contains(.privateMedia) {
-                    identityManager.markPrivateMediaCapable(fingerprint: fingerprint)
-                }
 
                 peerRegistry.mutate {
                     $0.bindAuthenticatedSigningPublicKey(
@@ -456,8 +460,8 @@ extension BLEService {
         // may pass the full 64-hex noise key.
         let peerID = peerID.toShort()
         guard noiseService.hasEstablishedSession(with: peerID) else {
-            pendingNoiseSessionQueues.appendTypedPayload(typedPayload, for: peerID)
-            SecureLogger.debug("📥 Queued \(logLabel) for \(peerID.id.prefix(8))… pending handshake", category: .session)
+            enqueuePendingTypedPayload(typedPayload, for: peerID)
+            SecureLogger.debug("📥 Queued \(logLabel) for \(peerID.id.prefix(8))… pending handshake", category: .noise)
             if !initiateOnlyIfReachable || (!noiseService.hasSession(with: peerID) && isPeerReachable(peerID)) {
                 initiateNoiseHandshake(with: peerID)
             }
@@ -467,6 +471,32 @@ extension BLEService {
             broadcastPacket(try makeEncryptedNoisePacket(typedPayload, to: peerID))
         } catch {
             SecureLogger.error("Failed to send \(logLabel): \(error)")
+        }
+    }
+
+    /// Queues a pre-handshake typed Noise payload on `messageQueue` and
+    /// notifies the UI if an older `.readReceipt` payload was evicted so it
+    /// remains eligible for retry once authentication finishes.
+    func enqueuePendingTypedPayload(
+        _ typedPayload: Data,
+        transferId: String? = nil,
+        for peerID: PeerID
+    ) {
+        guard let evicted = pendingNoiseSessionQueues.appendTypedPayload(
+            typedPayload,
+            transferId: transferId,
+            for: peerID
+        ) else {
+            return
+        }
+        guard let rawType = evicted.payload.first,
+              NoisePayloadType.decoded(rawValue: rawType) == .readReceipt,
+              let messageID = String(data: evicted.payload.dropFirst(), encoding: .utf8),
+              !messageID.isEmpty else {
+            return
+        }
+        notifyUI { [weak self] in
+            self?.deliverTransportEvent(.readReceiptEvicted(messageID: messageID))
         }
     }
 

@@ -4,8 +4,8 @@ import PackageDescription
 let package = Package(
     name: "BitSecp256k1",
     platforms: [
-        .iOS(.v16),
-        .macOS(.v13)
+        .iOS(.v17),
+        .macOS(.v14)
     ],
     products: [
         .library(
@@ -14,13 +14,14 @@ let package = Package(
         )
     ],
     targets: [
+        // Vendored bitcoin-core/secp256k1 v0.7.1. See docs/SECP256K1-PROVENANCE.md.
         .target(
             name: "CLibSecp256k1",
             exclude: [
                 "COPYING"
             ],
             sources: [
-                "src/secp256k1.c",
+                "secp256k1_wrapper.c",
                 "src/precomputed_ecmult.c",
                 "src/precomputed_ecmult_gen.c"
             ],
@@ -31,12 +32,17 @@ let package = Package(
                 .define("COMB_TEETH", to: "5"),
                 .define("ENABLE_MODULE_EXTRAKEYS"),
                 .define("ENABLE_MODULE_SCHNORRSIG"),
-                .define("ENABLE_MODULE_ECDH")
+                .define("ENABLE_MODULE_ECDH"),
+                .unsafeFlags(["-O3"], .when(configuration: .release))
             ]
         ),
         .target(
             name: "BitSecp256k1",
-            dependencies: ["CLibSecp256k1"]
+            dependencies: ["CLibSecp256k1"],
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency"),
+                .unsafeFlags(["-O"], .when(configuration: .release))
+            ]
         ),
         .testTarget(
             name: "BitSecp256k1Tests",

@@ -5,8 +5,10 @@ import SwiftUI
 /// surfaces (App Info's connectivity toggles and friends).
 struct IRCToggleStyle: ToggleStyle {
     let accent: Color
-    let onLabel: LocalizedStringKey
-    let offLabel: LocalizedStringKey
+    let onLabel: String
+    let offLabel: String
+
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         Button(action: { configuration.isOn.toggle() }) {
@@ -16,19 +18,23 @@ struct IRCToggleStyle: ToggleStyle {
                 Text(configuration.isOn ? onLabel : offLabel)
                     .textCase(.uppercase)
                     .bitchatFont(size: 12, weight: .semibold)
-                    .foregroundColor(configuration.isOn ? accent : .secondary)
+                    .foregroundColor(isEnabled ? (configuration.isOn ? accent : .secondary) : .secondary)
                     .padding(.vertical, 4)
                     .padding(.horizontal, 10)
                     .background(
                         RoundedRectangle(cornerRadius: 6)
-                            .fill(accent.opacity(configuration.isOn ? 0.18 : 0.08))
+                            .fill(accent.opacity(isEnabled ? (configuration.isOn ? 0.18 : 0.08) : 0.05))
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
-                            .stroke(accent.opacity(configuration.isOn ? 0.35 : 0.15), lineWidth: 1)
+                            .stroke(accent.opacity(isEnabled ? (configuration.isOn ? 0.35 : 0.15) : 0.10), lineWidth: 1)
                     )
             }
+            .opacity(isEnabled ? 1.0 : 0.45)
         }
         .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(configuration.isOn ? onLabel : offLabel)
+        .accessibilityAddTraits(.isButton)
     }
 }

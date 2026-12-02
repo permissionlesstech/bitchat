@@ -4,8 +4,8 @@ import PackageDescription
 let package = Package(
     name: "Tor",  // Keep name "Tor" for drop-in compatibility
     platforms: [
-        .iOS(.v16),
-        .macOS(.v13)
+        .iOS(.v17),
+        .macOS(.v14)
     ],
     products: [
         .library(
@@ -31,6 +31,10 @@ let package = Package(
                 "TorURLSession.swift",
                 "TorNotifications.swift"
             ],
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency"),
+                .unsafeFlags(["-Osize"], .when(configuration: .release))
+            ],
             linkerSettings: [
                 .linkedLibrary("resolv"),
                 .linkedLibrary("z"),
@@ -42,6 +46,11 @@ let package = Package(
         .binaryTarget(
             name: "arti",
             path: "Frameworks/arti.xcframework"
+        ),
+        .testTarget(
+            name: "TorTests",
+            dependencies: ["Tor"],
+            path: "Tests/TorTests"
         )
     ]
 )

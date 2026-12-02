@@ -24,6 +24,135 @@ final class PanicWipeCoverageTests: XCTestCase {
         XCTAssertNotEqual(beforeA.publicKeyHex, afterB.publicKeyHex)
     }
 
+    func test_nostrIdentityBridge_clearAllAssociations_serializesWithConcurrentKeyCreation() async throws {
+        final class PauseOnSaveKeychain: KeychainManagerProtocol, @unchecked Sendable {
+            private let lock = NSLock()
+            private var serviceStorage: [String: [String: Data]] = [:]
+            private var pausedFirstSave = false
+            private(set) var events: [String] = []
+            let saveEntered = DispatchSemaphore(value: 0)
+            let allowSave = DispatchSemaphore(value: 0)
+
+            func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool { true }
+            func getIdentityKey(forKey key: String) -> Data? { nil }
+            func deleteIdentityKey(forKey key: String) -> Bool { true }
+            func deleteAllKeychainData() -> Bool { true }
+            func secureClear(_ data: inout Data) { data = Data() }
+            func verifyIdentityKeyExists() -> Bool { false }
+            func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult { .itemNotFound }
+            func saveIdentityKeyWithResult(_ keyData: Data, forKey key: String) -> KeychainSaveResult { .success }
+
+            func save(key: String, data: Data, service: String, accessible: CFString?) {
+                let shouldPause: Bool = lock.withLock {
+                    events.append("save.start")
+                    if !pausedFirstSave {
+                        pausedFirstSave = true
+                        return true
+                    }
+                    return false
+                }
+                if shouldPause {
+                    saveEntered.signal()
+                    allowSave.wait()
+                }
+                lock.withLock {
+                    if serviceStorage[service] == nil {
+                        serviceStorage[service] = [:]
+                    }
+                    serviceStorage[service]?[key] = data
+                    events.append("save.end")
+                }
+            }
+
+            func load(key: String, service: String) -> Data? {
+                lock.withLock { serviceStorage[service]?[key] }
+            }
+
+            func loadWithResult(key: String, service: String) -> KeychainReadResult {
+                lock.withLock {
+                    if let data = serviceStorage[service]?[key] {
+                        return .success(data)
+                    }
+                    return .itemNotFound
+                }
+            }
+
+            func delete(key: String, service: String) {
+                lock.withLock {
+                    _ = serviceStorage[service]?.removeValue(forKey: key)
+                }
+            }
+
+            func deleteAll(service: String) {
+                lock.withLock {
+                    serviceStorage.removeValue(forKey: service)
+                    events.append("deleteAll")
+                }
+            }
+
+            func isEmpty(servicePrefix: String) -> Bool {
+                lock.withLock {
+                    serviceStorage.values.allSatisfy(\.isEmpty)
+                }
+            }
+        }
+
+        let keychain = PauseOnSaveKeychain()
+        let bridge = NostrIdentityBridge(keychain: keychain)
+        let creationDone = DispatchSemaphore(value: 0)
+        let wipeStarted = DispatchSemaphore(value: 0)
+        let wipeDone = DispatchSemaphore(value: 0)
+
+        final class IdentityBox: @unchecked Sendable {
+            var value: NostrIdentity?
+        }
+        final class BridgeBox: @unchecked Sendable {
+            let value: NostrIdentityBridge
+            init(_ value: NostrIdentityBridge) { self.value = value }
+        }
+        func waitOffMain(_ semaphore: DispatchSemaphore) async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    semaphore.wait()
+                    continuation.resume()
+                }
+            }
+        }
+
+        let createdBeforeWipe = IdentityBox()
+        let bridgeBox = BridgeBox(bridge)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            createdBeforeWipe.value = try? bridgeBox.value.getCurrentNostrIdentity()
+            creationDone.signal()
+        }
+
+        await waitOffMain(keychain.saveEntered)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            wipeStarted.signal()
+            bridgeBox.value.clearAllAssociations()
+            wipeDone.signal()
+        }
+
+        await waitOffMain(wipeStarted)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        // Before releasing the in-flight save, `clearAllAssociations()` must remain
+        // blocked on `keyCreationLock` and must NOT run `deleteAll` out of order.
+        XCTAssertEqual(keychain.events, ["save.start"])
+
+        keychain.allowSave.signal()
+        await waitOffMain(creationDone)
+        await waitOffMain(wipeDone)
+
+        XCTAssertEqual(keychain.events, ["save.start", "save.end", "deleteAll"])
+        XCTAssertTrue(keychain.isEmpty(servicePrefix: ""))
+
+        let createdAfterWipe = try XCTUnwrap(try bridge.getCurrentNostrIdentity())
+        XCTAssertNotEqual(createdAfterWipe.publicKeyHex, createdBeforeWipe.value?.publicKeyHex)
+    }
+
     func test_geohashPresenceService_stopForPanic_invokesClearIdentityCache() {
         var clearCalls = 0
         let service = GeohashPresenceService(
@@ -237,14 +366,66 @@ final class PanicWipeCoverageTests: XCTestCase {
         XCTAssertTrue(store.load().isEmpty)
     }
 
-    func test_privateChatManager_resetForPanic_clearsSentReadReceipts() {
-        let manager = PrivateChatManager()
-        manager.sentReadReceipts.insert("msg-1")
-        manager.sentReadReceipts.insert("msg-2")
+    func test_privacyModeSettings_resetForPanic_clearsSendReadReceiptsPreference() {
+        let suite = "PanicWipeReadReceipts-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
 
-        manager.resetForPanic()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults)
+        XCTAssertFalse(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
 
-        XCTAssertTrue(manager.sentReadReceipts.isEmpty)
+        PrivacyModeSettings.resetForPanic(in: defaults)
+        XCTAssertNil(defaults.object(forKey: PrivacyModeSettings.sendReadReceiptsKey))
+        XCTAssertTrue(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
+        XCTAssertTrue(NetworkActivationService.persistedTorPreference(in: defaults))
+
+        // Stealth mode preserves read-receipts-off posture across panic wipe.
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+        XCTAssertFalse(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
+        PrivacyModeSettings.resetForPanic(in: defaults)
+        XCTAssertFalse(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
+        XCTAssertTrue(NetworkActivationService.persistedTorPreference(in: defaults))
+    }
+
+    func test_encryptedHistoryStore_wipe_clearsSealedReadReceipts() {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("panic-history-receipts-\(UUID().uuidString).sealed")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let keychain = MockKeychain()
+        let historyStore = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let conversations = ConversationStore()
+        let peerID = PeerID(str: "0102030405060708")
+        conversations.append(
+            BitchatMessage(
+                id: "msg-1",
+                sender: "Alice",
+                content: "Secret",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: .directPeer(peerID)
+        )
+        historyStore.save(
+            from: conversations,
+            nostrKeyMapping: [:],
+            sentReadReceipts: ["msg-1"],
+            synchronous: true
+        )
+        XCTAssertEqual(historyStore.load()?.sentReadReceipts, ["msg-1"])
+
+        historyStore.wipe()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertNil(historyStore.load())
     }
 
     func test_nearbyNotesCounter_resetForPanic_clearsRevealedAndReleasesManager() {
@@ -339,15 +520,22 @@ final class PanicWipeCoverageTests: XCTestCase {
     }
 
     func test_nostrTransport_senderPeerIDProvider_tracksRotatedIdentityAfterPanic() {
-        var currentPeerID = PeerID(str: "0123456789abcdef")
+        final class LockedPeerID: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: PeerID
+            init(_ initial: PeerID) { self.value = initial }
+            func get() -> PeerID { lock.withLock { value } }
+            func set(_ next: PeerID) { lock.withLock { value = next } }
+        }
+        let currentPeerID = LockedPeerID(PeerID(str: "0123456789abcdef"))
         let transport = NostrTransport(
             keychain: PreviewKeychainManager(),
             idBridge: NostrIdentityBridge(keychain: PreviewKeychainManager())
         )
-        transport.senderPeerIDProvider = { currentPeerID }
+        transport.senderPeerIDProvider = { currentPeerID.get() }
         XCTAssertEqual(transport.senderPeerID, PeerID(str: "0123456789abcdef"))
 
-        currentPeerID = PeerID(str: "fedcba9876543210")
+        currentPeerID.set(PeerID(str: "fedcba9876543210"))
         XCTAssertEqual(transport.senderPeerID, PeerID(str: "fedcba9876543210"))
     }
 
@@ -496,6 +684,17 @@ final class PanicWipeCoverageTests: XCTestCase {
 
         XCTAssertNil(CashuTokenDecoder.decode(huge))
         XCTAssertFalse(CashuTokenDecoder.hasCachedDecode(for: huge))
+    }
+
+    func test_peerColorCache_clearPeerColorCache_evictsCachedSeed() {
+        let seed = "panic-peer-seed-\(UUID().uuidString)"
+
+        _ = Color(peerSeed: seed, isDark: true)
+        XCTAssertTrue(Color.hasCachedPeerColor(for: seed, isDark: true))
+
+        Color.clearPeerColorCache()
+
+        XCTAssertFalse(Color.hasCachedPeerColor(for: seed, isDark: true))
     }
 
     func test_bleService_courierDepositAndSpray_fencedAcrossPanicLifecycle() async throws {

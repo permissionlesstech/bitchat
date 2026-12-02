@@ -14,6 +14,9 @@ struct BitchatPeer: Equatable {
     
     // Nostr identity (if known)
     var nostrPublicKey: String?
+    /// True when this peer has a verified 1:1 Nostr route (learned from a
+    /// mutual BLE DM exchange, friend invite, or shared encrypted group).
+    var hasDirectNostrRoute: Bool = false
 
     /// Device-local alias (petname). Never sent over the wire; when set it
     /// outranks the peer-claimed `nickname` for display only.
@@ -23,7 +26,7 @@ struct BitchatPeer: Equatable {
     enum ConnectionState {
         case bluetoothConnected
         case meshReachable      // Seen via mesh recently, not directly connected
-        case nostrAvailable     // Mutual favorite, reachable via Nostr
+        case nostrAvailable     // Contact reachable via Nostr
         case offline            // Not connected via any transport
     }
     
@@ -32,12 +35,9 @@ struct BitchatPeer: Equatable {
             return .bluetoothConnected
         } else if isReachable {
             return .meshReachable
-        } else if favoriteStatus?.isMutual == true, reachableNostrPublicKey != nil {
-            // Mutual favorites can communicate via Nostr when offline — but
-            // only with a stored recipient key. NostrTransport applies the
-            // same rule when computing reachable peers; without a key,
-            // "available" would be a lie, and the DM header's
-            // "end-to-end encrypted" caption keys off this state.
+        } else if (favoriteStatus?.isMutual == true || hasDirectNostrRoute), reachableNostrPublicKey != nil {
+            // Contacts with a verified Nostr key can communicate over Nostr
+            // when out of BLE range.
             return .nostrAvailable
         } else {
             return .offline

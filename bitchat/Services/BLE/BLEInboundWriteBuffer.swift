@@ -41,7 +41,9 @@ struct BLEInboundWriteBuffer {
         capBytes: Int,
         maxTrackedCentrals: Int = BLEInboundWriteBuffer.defaultMaxTrackedCentrals
     ) -> AppendResult {
-        var combined = buffersByCentralID[centralID] ?? Data()
+        // Remove before mutating so `combined` stays uniquely referenced (no O(N²) COW copies).
+        let existed = buffersByCentralID[centralID] != nil
+        var combined = buffersByCentralID.removeValue(forKey: centralID) ?? Data()
         var appendedBytes = 0
         var offsets: [Int] = []
         offsets.reserveCapacity(chunks.count)
@@ -51,7 +53,9 @@ struct BLEInboundWriteBuffer {
             let (end, overflow) = chunk.offset.addingReportingOverflow(chunk.data.count)
 
             guard chunk.offset >= 0, !overflow, end <= capBytes else {
-                remove(for: centralID)
+                if existed {
+                    centralOrder.removeAll { $0 == centralID }
+                }
                 let reportedAccumulated = (chunk.offset < 0 || overflow)
                     ? max(combined.count, capBytes + 1)
                     : max(combined.count, end)
@@ -74,7 +78,7 @@ struct BLEInboundWriteBuffer {
                 }
             } else {
                 if combined.count < end {
-                    combined.append(Data(repeating: 0, count: end - combined.count))
+                    combined.count = end
                 }
                 let base = combined.startIndex
                 combined.replaceSubrange((base + chunk.offset)..<(base + end), with: chunk.data)
@@ -90,16 +94,20 @@ struct BLEInboundWriteBuffer {
         )
 
         if Self.hasCompleteFrame(combined), let packet = BinaryProtocol.decode(combined) {
-            remove(for: centralID)
+            if existed {
+                centralOrder.removeAll { $0 == centralID }
+            }
             return .decoded(packet: packet, metadata: metadata)
         }
 
         guard combined.count <= capBytes else {
-            remove(for: centralID)
+            if existed {
+                centralOrder.removeAll { $0 == centralID }
+            }
             return .oversized(metadata: metadata)
         }
 
-        if buffersByCentralID[centralID] == nil {
+        if !existed {
             let cap = max(1, maxTrackedCentrals)
             while buffersByCentralID.count >= cap, !centralOrder.isEmpty {
                 let oldest = centralOrder.removeFirst()

@@ -90,7 +90,6 @@
 ///
 
 import struct Foundation.Data
-import class Foundation.NSData
 private import BitLogger
 
 /// Implements binary encoding and decoding for BitChat protocol messages.
@@ -193,23 +192,37 @@ public struct BinaryProtocol {
         let version = packet.version
         guard version == 1 || version == 2 else { return nil }
 
-        // Try to compress payload when beneficial, keeping original size for later decoding
+        // Preserve the received wire payload encoding when re-encoding a decoded
+        // packet (for signature verification or relay) so cross-platform DEFLATE
+        // differences and differing compression decisions never alter the signed
+        // bytes. Newly constructed packets (`wirePayload == nil`) compress as usual.
         var payload = packet.payload
         var isCompressed = false
         var originalPayloadSize: Int?
-        if CompressionUtil.shouldCompress(payload) {
-            // Only compress when we can represent the original length in the outbound frame
-            // and the compressed ratio stays within the decoder's per-type deflate cap.
+        switch packet.wirePayload {
+        case .compressed(let compressedPayload):
             let maxRepresentable = version == 2 ? Int(UInt32.max) : Int(UInt16.max)
-            let maxDeflateRatio = PacketPayloadLimits.maxDeflateRatio(forType: packet.type)
-            if payload.count <= maxRepresentable,
-               let compressedPayload = CompressionUtil.compress(payload),
-               !compressedPayload.isEmpty {
-                let (maxAllowed, overflow) = compressedPayload.count.multipliedReportingOverflow(by: maxDeflateRatio)
-                if overflow || payload.count <= maxAllowed {
-                    originalPayloadSize = payload.count
-                    payload = compressedPayload
-                    isCompressed = true
+            guard !compressedPayload.isEmpty, payload.count <= maxRepresentable else { return nil }
+            originalPayloadSize = payload.count
+            payload = compressedPayload
+            isCompressed = true
+        case .uncompressed:
+            break
+        case .none:
+            if CompressionUtil.shouldCompress(payload) {
+                // Only compress when we can represent the original length in the outbound frame
+                // and the compressed ratio stays within the decoder's per-type deflate cap.
+                let maxRepresentable = version == 2 ? Int(UInt32.max) : Int(UInt16.max)
+                let maxDeflateRatio = PacketPayloadLimits.maxDeflateRatio(forType: packet.type)
+                if payload.count <= maxRepresentable,
+                   let compressedPayload = CompressionUtil.compress(payload),
+                   !compressedPayload.isEmpty {
+                    let (maxAllowed, overflow) = compressedPayload.count.multipliedReportingOverflow(by: maxDeflateRatio)
+                    if overflow || payload.count <= maxAllowed {
+                        originalPayloadSize = payload.count
+                        payload = compressedPayload
+                        isCompressed = true
+                    }
                 }
             }
         }
@@ -217,19 +230,14 @@ public struct BinaryProtocol {
         let lengthFieldBytes = lengthFieldSize(for: version)
         
         // Route is only supported for v2+ packets (per SOURCE_ROUTING.md spec)
-        let originalRoute = (version >= 2) ? (packet.route ?? []) : []
-        if originalRoute.contains(where: { $0.isEmpty }) { return nil }
-        let sanitizedRoute: [Data] = originalRoute.map { hop in
-            if hop.count == senderIDSize { return hop }
-            if hop.count > senderIDSize { return Data(hop.prefix(senderIDSize)) }
-            var padded = hop
-            padded.append(Data(repeating: 0, count: senderIDSize - hop.count))
-            return padded
+        let originalRoute: [Data] = (version >= 2) ? (packet.route ?? []) : []
+        let hasRoute = !originalRoute.isEmpty
+        if hasRoute {
+            guard originalRoute.count <= 255 else { return nil }
+            for hop in originalRoute where hop.isEmpty { return nil }
         }
-        guard sanitizedRoute.count <= 255 else { return nil }
 
-        let hasRoute = !sanitizedRoute.isEmpty
-        let routeLength = hasRoute ? 1 + sanitizedRoute.count * senderIDSize : 0
+        let routeLength = hasRoute ? 1 + originalRoute.count * senderIDSize : 0
         let originalSizeFieldBytes = isCompressed ? lengthFieldBytes : 0
         // payloadLength in header is payload-only (does NOT include route bytes)
         let payloadDataSize = payload.count + originalSizeFieldBytes
@@ -283,9 +291,13 @@ public struct BinaryProtocol {
         }
 
         if hasRoute {
-            data.append(UInt8(sanitizedRoute.count))
-            for hop in sanitizedRoute {
-                data.append(hop)
+            data.append(UInt8(originalRoute.count))
+            for hop in originalRoute {
+                let hopBytes = hop.prefix(senderIDSize)
+                data.append(hopBytes)
+                if hopBytes.count < senderIDSize {
+                    data.count += senderIDSize - hopBytes.count
+                }
             }
         }
 
@@ -306,7 +318,7 @@ public struct BinaryProtocol {
 
         if padding {
             let optimalSize = MessagePadding.optimalBlockSize(for: data.count)
-            return MessagePadding.pad(data, toSize: optimalSize)
+            MessagePadding.padInPlace(&data, toSize: optimalSize)
         }
         return data
     }
@@ -314,102 +326,75 @@ public struct BinaryProtocol {
     // Decode binary data to BitchatPacket
     public static func decode(_ data: Data) -> BitchatPacket? {
         // Try decode as-is first (robust when padding wasn't applied)
-        if let pkt = decodeCore(data) { return pkt }
-        // If that fails, try after removing padding
-        let unpadded = MessagePadding.unpad(data)
-        if unpadded as NSData === data as NSData { return nil }
-        return decodeCore(unpadded)
+        if let pkt = decodeCore(data, validCount: data.count) { return pkt }
+        // If that fails, try after computing unpadded length without copying
+        guard let unpaddedCount = MessagePadding.unpaddedCount(for: data) else { return nil }
+        return decodeCore(data, validCount: unpaddedCount)
     }
 
     // Core decoding implementation used by decode(_:) with and without padding removal
-    private static func decodeCore(_ raw: Data) -> BitchatPacket? {
-        guard raw.count >= v1HeaderSize + senderIDSize else { return nil }
+    private static func decodeCore(_ raw: Data, validCount: Int) -> BitchatPacket? {
+        guard validCount >= v1HeaderSize + senderIDSize else { return nil }
 
         return raw.withUnsafeBytes { (buf: UnsafeRawBufferPointer) -> BitchatPacket? in
-            guard let base = buf.baseAddress else { return nil }
-            var offset = 0
-            func require(_ n: Int) -> Bool { offset + n <= buf.count }
-            func read8() -> UInt8? {
-                guard require(1) else { return nil }
-                let value = base.advanced(by: offset).assumingMemoryBound(to: UInt8.self).pointee
-                offset += 1
-                return value
-            }
-            func read16() -> UInt16? {
-                guard require(2) else { return nil }
-                let ptr = base.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
-                let value = (UInt16(ptr[0]) << 8) | UInt16(ptr[1])
-                offset += 2
-                return value
-            }
-            func read32() -> UInt32? {
-                guard require(4) else { return nil }
-                let ptr = base.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
-                let value = (UInt32(ptr[0]) << 24) | (UInt32(ptr[1]) << 16) | (UInt32(ptr[2]) << 8) | UInt32(ptr[3])
-                offset += 4
-                return value
-            }
-            func read64() -> UInt64? {
-                guard require(8) else { return nil }
-                let ptr = base.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
-                let hi = (UInt64(ptr[0]) << 56) | (UInt64(ptr[1]) << 48) | (UInt64(ptr[2]) << 40) | (UInt64(ptr[3]) << 32)
-                let lo = (UInt64(ptr[4]) << 24) | (UInt64(ptr[5]) << 16) | (UInt64(ptr[6]) << 8) | UInt64(ptr[7])
-                offset += 8
-                return hi | lo
-            }
-            func readData(_ n: Int) -> Data? {
-                guard require(n) else { return nil }
-                let ptr = base.advanced(by: offset)
-                let data = Data(bytes: ptr, count: n)
-                offset += n
-                return data
-            }
+            guard let base = buf.baseAddress, validCount <= buf.count else { return nil }
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
 
-            guard let version = read8(), version == 1 || version == 2 else { return nil }
-            let lengthFieldBytes = lengthFieldSize(for: version)
-            guard let headerSize = headerSize(for: version) else { return nil }
-            let minimumRequired = headerSize + senderIDSize
-            guard raw.count >= minimumRequired else { return nil }
+            let version = bytes[0]
+            guard version == 1 || version == 2 else { return nil }
+            let lengthFieldBytes = version == 2 ? 4 : 2
+            let headerSize = version == 2 ? v2HeaderSize : v1HeaderSize
+            guard validCount >= headerSize + senderIDSize else { return nil }
 
-            guard let type = read8(), let ttl = read8(), let timestamp = read64() else { return nil }
+            let type = bytes[1]
+            let ttl = bytes[2]
+            let timestamp = buf.loadUnaligned(fromByteOffset: 3, as: UInt64.self).bigEndian
+            let flags = bytes[11]
 
-            guard let flags = read8() else { return nil }
             let hasRecipient = (flags & Flags.hasRecipient) != 0
             let hasSignature = (flags & Flags.hasSignature) != 0
             let isCompressed = (flags & Flags.isCompressed) != 0
             // HAS_ROUTE is only valid for v2+ packets; ignore the flag for v1
             let hasRoute = (version >= 2) && (flags & Flags.hasRoute) != 0
             let isRSR = (flags & Flags.isRSR) != 0
-            
+
             let payloadLength: Int
+            var offset: Int
             if version == 2 {
-                guard let len = read32() else { return nil }
-                payloadLength = Int(len)
+                payloadLength = Int(buf.loadUnaligned(fromByteOffset: 12, as: UInt32.self).bigEndian)
+                offset = 16
             } else {
-                guard let len = read16() else { return nil }
-                payloadLength = Int(len)
+                payloadLength = Int(buf.loadUnaligned(fromByteOffset: 12, as: UInt16.self).bigEndian)
+                offset = 14
             }
 
-            guard payloadLength >= 0 else { return nil }
-            guard payloadLength <= FileTransferLimits.maxFramedFileBytes else { return nil }
+            guard payloadLength >= 0, payloadLength <= FileTransferLimits.maxFramedFileBytes else { return nil }
 
-            guard let senderID = readData(senderIDSize) else { return nil }
+            guard offset &+ senderIDSize <= validCount else { return nil }
+            let senderID = Data(bytes: base.advanced(by: offset), count: senderIDSize)
+            offset &+= senderIDSize
 
             var recipientID: Data? = nil
             if hasRecipient {
-                recipientID = readData(recipientIDSize)
-                if recipientID == nil { return nil }
+                guard offset &+ recipientIDSize <= validCount else { return nil }
+                recipientID = Data(bytes: base.advanced(by: offset), count: recipientIDSize)
+                offset &+= recipientIDSize
             }
 
             // Route (optional, v2+ only): route bytes are NOT included in payloadLength
             var route: [Data]? = nil
             if hasRoute {
-                guard let routeCount = read8() else { return nil }
+                guard offset < validCount else { return nil }
+                let routeCount = Int(bytes[offset])
+                offset &+= 1
                 if routeCount > 0 {
+                    let routeBytes = routeCount &* senderIDSize
+                    guard offset &+ routeBytes <= validCount else { return nil }
                     var hops: [Data] = []
-                    for _ in 0..<Int(routeCount) {
-                        guard let hop = readData(senderIDSize) else { return nil }
-                        hops.append(hop)
+                    hops.reserveCapacity(routeCount)
+                    for _ in 0..<routeCount {
+                        hops.append(Data(bytes: base.advanced(by: offset), count: senderIDSize))
+                        offset &+= senderIDSize
                     }
                     route = hops
                 }
@@ -421,32 +406,44 @@ public struct BinaryProtocol {
             // one frame-wide cap is not enough.
             let maxPayloadSize = PacketPayloadLimits.maxPayloadBytes(forType: type)
             let payload: Data
+            let wirePayload: WirePayloadEncoding
             if isCompressed {
-                guard payloadLength >= lengthFieldBytes else { return nil }
+                guard payloadLength >= lengthFieldBytes, offset &+ payloadLength <= validCount else { return nil }
                 let originalSize: Int
                 if version == 2 {
-                    guard let rawSize = read32() else { return nil }
-                    originalSize = Int(rawSize)
+                    originalSize = Int(buf.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian)
+                    offset &+= 4
                 } else {
-                    guard let rawSize = read16() else { return nil }
-                    originalSize = Int(rawSize)
+                    originalSize = Int(buf.loadUnaligned(fromByteOffset: offset, as: UInt16.self).bigEndian)
+                    offset &+= 2
                 }
                 guard originalSize >= 0 && originalSize <= maxPayloadSize else {
-                    SecureLogger.debug("🚫 Compressed payload for type \(type) declares \(originalSize) bytes (cap \(maxPayloadSize))", category: .security)
+                    SecureLogger.warning("🚫 Compressed payload for type \(type) declares \(originalSize) bytes (cap \(maxPayloadSize))", category: .security)
                     return nil
                 }
-                let compressedSize = payloadLength - lengthFieldBytes
-                guard compressedSize > 0, let compressed = readData(compressedSize) else { return nil }
+                let compressedSize = payloadLength &- lengthFieldBytes
+                guard compressedSize > 0 else { return nil }
+                guard compressedSize <= maxPayloadSize else {
+                    SecureLogger.warning("🚫 Compressed wire payload for type \(type) is \(compressedSize) bytes (cap \(maxPayloadSize))", category: .security)
+                    return nil
+                }
 
                 let ratioCap = PacketPayloadLimits.maxDeflateRatio(forType: type)
                 guard originalSize <= compressedSize * ratioCap else {
-                    SecureLogger.debug("🚫 Impossible compression ratio: \(originalSize) bytes from \(compressedSize)", category: .security)
+                    SecureLogger.warning("🚫 Impossible compression ratio for type \(type): \(originalSize) bytes from \(compressedSize) (max \(ratioCap)x)", category: .security)
                     return nil
                 }
 
-                guard let decompressed = CompressionUtil.decompress(compressed, originalSize: originalSize),
-                      decompressed.count == originalSize else { return nil }
+                let compressedStart = bytes.advanced(by: offset)
+                guard let decompressed = CompressionUtil.decompress(
+                    compressedStart,
+                    sourceCount: compressedSize,
+                    originalSize: originalSize
+                ), decompressed.count == originalSize else { return nil }
+                let compressedBytes = Data(bytes: compressedStart, count: compressedSize)
+                offset &+= compressedSize
                 payload = decompressed
+                wirePayload = .compressed(compressedBytes)
             } else {
                 // Uncompressed payloads get the same ceiling, or a large frame
                 // could arrive as small compressed fragments and be reassembled.
@@ -454,17 +451,20 @@ public struct BinaryProtocol {
                     SecureLogger.debug("🚫 Payload for type \(type) is \(payloadLength) bytes (cap \(maxPayloadSize))", category: .security)
                     return nil
                 }
-                guard let rawPayload = readData(payloadLength) else { return nil }
-                payload = rawPayload
+                guard offset &+ payloadLength <= validCount else { return nil }
+                payload = Data(bytes: base.advanced(by: offset), count: payloadLength)
+                offset &+= payloadLength
+                wirePayload = .uncompressed
             }
 
             var signature: Data? = nil
             if hasSignature {
-                signature = readData(signatureSize)
-                if signature == nil { return nil }
+                guard offset &+ signatureSize <= validCount else { return nil }
+                signature = Data(bytes: base.advanced(by: offset), count: signatureSize)
+                offset &+= signatureSize
             }
 
-            guard offset <= buf.count else { return nil }
+            guard offset == validCount else { return nil }
 
             return BitchatPacket(
                 type: type,
@@ -476,7 +476,8 @@ public struct BinaryProtocol {
                 ttl: ttl,
                 version: version,
                 route: route,
-                isRSR: isRSR
+                isRSR: isRSR,
+                wirePayload: wirePayload
             )
         }
     }

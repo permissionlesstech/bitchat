@@ -14,8 +14,14 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     // MARK: Chat & receipt state
     var unreadPrivateMessages: Set<PeerID> { get }
     var selectedPrivateChatPeer: PeerID? { get }
+    var isAppActive: Bool { get }
+    var sendReadReceiptsEnabled: Bool { get }
     var sentReadReceipts: Set<String> { get }
     var nostrKeyMapping: [PeerID: String] { get }
+    /// Originating geohash bound to a GeoDM conversation, if recorded.
+    func geohashForGeoDM(_ peerID: PeerID) -> String?
+    /// Whether Nostr network activation permits sending a GeoDM read receipt now.
+    var canSendGeohashReadReceipt: Bool { get }
     /// Records that a read receipt is being sent for `messageID`.
     /// Returns `false` when one was already recorded — the caller must skip sending.
     @discardableResult
@@ -47,16 +53,19 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     // MARK: Nostr & geohash
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
 
-    // MARK: Favorites (shared with `ChatPrivateConversationContext`)
-    /// The persisted favorite relationship for the peer's Noise static key, if any.
-    func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship?
-
     // MARK: Identity persistence
     /// Forces the identity manager to persist its state now.
     func forceSaveIdentity()
     /// Confirms the Noise identity key is still present in the keychain.
     @discardableResult
     func verifyIdentityKeyExists() -> Bool
+}
+
+extension ChatLifecycleContext {
+    var isAppActive: Bool { true }
+    var sendReadReceiptsEnabled: Bool { true }
+    func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
+    var canSendGeohashReadReceipt: Bool { true }
 }
 
 extension ChatViewModel: ChatLifecycleContext {
@@ -66,15 +75,26 @@ extension ChatViewModel: ChatLifecycleContext {
     // `markPrivateMessagesAsRead(from:)`, `appendPrivateMessage(_:to:)`,
     // `markPrivateChatRead(_:)`,
     // `peerNickname(for:)`, `unifiedPeer(for:)`, `noiseSessionState(for:)`,
-    // the routing/ack members,
-    // `deriveNostrIdentity(forGeohash:)`,
-    // and `favoriteRelationship(forNoiseKey:)`
+    // the routing/ack members, and
+    // `deriveNostrIdentity(forGeohash:)`
     // are shared requirements with the other contexts or satisfied by
     // existing `ChatViewModel` members. The members below flatten nested
     // service accesses into intent-named calls.
 
     func markChatAsRead(from peerID: PeerID) {
         privateChatManager.markAsRead(from: peerID)
+    }
+
+    var canSendGeohashReadReceipt: Bool {
+        // Require network activation AND at least one connected DM relay so
+        // offline GeoDM reads stay unmarked instead of entering
+        // NostrRelayManager's bounded in-memory send queue (cap 200), where
+        // evicted or pre-termination receipts would be permanently lost.
+        // ChatViewModelBootstrapper re-scans the open chat when
+        // `$isDMRelayConnected` or `$activationAllowed` becomes true.
+        networkActivationAllowed
+            && NetworkActivationService.shared.activationAllowed
+            && NostrRelayManager.shared.isDMRelayConnected
     }
 
     func scheduleOnMainAfter(_ delay: TimeInterval, _ work: @escaping @MainActor () -> Void) {
@@ -120,9 +140,15 @@ final class ChatLifecycleCoordinator {
 
         markPrivateMessagesAsRead(from: peerID)
 
+        // Group chats have no wire read receipts; local unread was cleared above.
+        guard !peerID.isGroup else { return }
+
         let context = self.context
         context.scheduleOnMainAfter(TransportConfig.uiAnimationMediumSeconds) { [weak context] in
-            context?.markPrivateMessagesAsRead(from: peerID)
+            guard let context,
+                  context.isAppActive,
+                  context.selectedPrivateChatPeer == peerID else { return }
+            context.markPrivateMessagesAsRead(from: peerID)
         }
     }
 
@@ -164,10 +190,28 @@ final class ChatLifecycleCoordinator {
         // receipt matching can't silently start leaking receipts into groups.
         guard !peerID.isGroup else { return }
 
-        if peerID.isGeoDM,
-           let recipientHex = context.nostrKeyMapping[peerID],
-           case .location(let channel) = context.activeChannel,
-           let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) {
+        if peerID.isGeoDM {
+            // GeoDMs are always handled exclusively on the Nostr path — never
+            // fall through into BLE/favorite routing even when the active
+            // channel is `.mesh` or read receipts are disabled.
+            guard context.isAppActive,
+                  context.sendReadReceiptsEnabled,
+                  context.canSendGeohashReadReceipt,
+                  let recipientHex = context.nostrKeyMapping[peerID],
+                  NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true else {
+                return
+            }
+            let geohash: String? = context.geohashForGeoDM(peerID) ?? {
+                if case .location(let channel) = context.activeChannel {
+                    return channel.geohash
+                }
+                return nil
+            }()
+            guard let geohash,
+                  let identity = try? context.deriveNostrIdentity(forGeohash: geohash) else {
+                return
+            }
+
             let messages = context.privateMessages(for: peerID)
             for message in messages where message.senderPeerID == peerID && !message.isRelay {
                 guard !context.sentReadReceipts.contains(message.id) else { continue }
@@ -188,21 +232,30 @@ final class ChatLifecycleCoordinator {
 
         var noiseKeyHex: PeerID?
 
-        if let noiseKey = Data(hexString: peerID.id),
-           context.favoriteRelationship(forNoiseKey: noiseKey) != nil {
+        if peerID.noiseKey != nil {
             noiseKeyHex = peerID
-        } else if let peer = context.unifiedPeer(for: peerID) {
-            noiseKeyHex = PeerID(hexData: peer.noisePublicKey)
+            let shortAlias = peerID.toShort()
+            if shortAlias != peerID, context.unreadPrivateMessages.contains(shortAlias) {
+                context.markPrivateChatRead(shortAlias)
+            }
+        } else if let peer = context.unifiedPeer(for: peerID),
+                  peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            let derivedNoiseKeyHex = PeerID(hexData: peer.noisePublicKey)
+            noiseKeyHex = derivedNoiseKeyHex
 
-            if let noiseKeyHex, context.unreadPrivateMessages.contains(noiseKeyHex) {
-                context.markPrivateChatRead(noiseKeyHex)
+            if context.unreadPrivateMessages.contains(derivedNoiseKeyHex) {
+                context.markPrivateChatRead(derivedNoiseKeyHex)
             }
         }
 
+        // Unread state is already cleared above; only emit wire read receipts
+        // when the app is active in the foreground and the user's privacy
+        // posture permits read receipts.
+        guard context.isAppActive, context.sendReadReceiptsEnabled else { return }
+
         // No Nostr-key gate here: the router picks whatever transport can
         // reach the peer (mesh included), so read receipts must flow for
-        // non-favorite mesh peers too. `sentReadReceipts` dedups against the
-        // PrivateChatManager path; the router drops receipts it can't route.
+        // non-favorite mesh peers too. The router drops receipts it can't route.
 
         // A full-key conversation can contain mesh rows whose sender IDs stay short.
         let shortPeerID = peerID.toShort()
@@ -238,7 +291,13 @@ final class ChatLifecycleCoordinator {
 
         combined.append(contentsOf: context.privateMessages(for: peerID))
 
-        if let peer = context.unifiedPeer(for: peerID) {
+        if peerID.noiseKey != nil {
+            let shortPeerID = peerID.toShort()
+            if shortPeerID != peerID {
+                combined.append(contentsOf: context.privateMessages(for: shortPeerID))
+            }
+        } else if let peer = context.unifiedPeer(for: peerID),
+                  peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
             let noiseKeyHex = PeerID(hexData: peer.noisePublicKey)
             if noiseKeyHex != peerID {
                 combined.append(contentsOf: context.privateMessages(for: noiseKeyHex))
