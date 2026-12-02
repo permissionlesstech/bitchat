@@ -265,7 +265,7 @@ extension NostrRelayManager {
         // Send initial ping to verify connection
         let connectGeneration = connectionGeneration
         task.sendPing { [weak self] error in
-            DispatchQueue.main.async {
+            Task { @MainActor [weak self] in
                 guard let self, self.connections[urlString] === task else { return }
                 if error == nil {
                     SecureLogger.debug("✅ Connected to Nostr relay: \(urlString)", category: .nostr)
@@ -572,12 +572,12 @@ extension NostrRelayManager {
         encodedMessage: String,
         connection: NostrRelayConnectionProtocol,
         relayUrl: String,
-        completion: ((Bool) -> Void)? = nil
+        completion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) {
         SecureLogger.debug("📤 Send kind=\(event.kind) id=\(event.id.prefix(16))… relay=\(relayUrl)", category: .nostr)
 
         connection.send(.string(encodedMessage)) { [weak self] error in
-            DispatchQueue.main.async {
+            Task { @MainActor [weak self] in
                 if let error = error {
                     SecureLogger.error("❌ Failed to send event to \(relayUrl): \(error)", category: .nostr)
                     completion?(false)

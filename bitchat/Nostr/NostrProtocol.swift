@@ -852,7 +852,7 @@ struct NostrProtocol {
     /// Bounded, panic-wipeable cache of static-static private-envelope symmetric
     /// keys and winning Y-parity, eliminating repeated secp256k1 ECDH + HKDF
     /// across DMs in active conversations and history syncs.
-    private final class SharedKeyCache {
+    private final class SharedKeyCache: @unchecked Sendable {
         struct PairKey: Hashable {
             // periphery:ignore - read only via the synthesized Hashable
             let localPubkeyHex: String

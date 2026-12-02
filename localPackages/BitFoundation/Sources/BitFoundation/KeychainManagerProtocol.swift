@@ -10,7 +10,7 @@ import struct Foundation.Data
 import class CoreFoundation.CFString
 import typealias Darwin.OSStatus
 
-public protocol KeychainManagerProtocol {
+public protocol KeychainManagerProtocol: Sendable {
     func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool
     func getIdentityKey(forKey key: String) -> Data?
     func deleteIdentityKey(forKey key: String) -> Bool

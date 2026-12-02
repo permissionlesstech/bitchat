@@ -135,7 +135,7 @@ final class MessageRouter {
     /// that had no live BLE or Nostr route when toggled; flushed automatically
     /// on BLE reconnect or DM relay reconnect.
     private var pendingFavoriteNotifications: [PeerID: Bool] = [:]
-    private var favoritesObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var favoritesObserver: NSObjectProtocol?
 
     private var outbox: [PeerID: [QueuedMessage]] = [:]
     /// Peer/message pairs whose latest router-owned transmission used an

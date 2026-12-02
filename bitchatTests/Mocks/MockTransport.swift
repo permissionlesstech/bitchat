@@ -236,7 +236,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
 
     func resolvePrivateMediaSendPolicy(
         to peerID: PeerID,
-        completion: @escaping @MainActor (PrivateMediaSendPolicy) -> Void
+        completion: @escaping @MainActor @Sendable (PrivateMediaSendPolicy) -> Void
     ) {
         let policy = privateMediaPolicies[peerID] ?? .encrypted
         Task { @MainActor in completion(policy) }
@@ -312,7 +312,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     var meshPaths: [PeerID: [PeerID]] = [:]
     var meshTopologySnapshot: MeshTopologySnapshot?
 
-    func sendMeshPing(to peerID: PeerID, completion: @escaping @MainActor (MeshPingResult?) -> Void) {
+    func sendMeshPing(to peerID: PeerID, completion: @escaping @MainActor @Sendable (MeshPingResult?) -> Void) {
         sentMeshPings.append(peerID)
         let result = meshPingResult
         Task { @MainActor in completion(result) }
@@ -335,7 +335,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
 
     var archivedPublicMessages: [ArchivedPublicMessage] = []
     private(set) var purgedAllArchived = false
-    func collectArchivedPublicMessages(completion: @escaping @MainActor ([ArchivedPublicMessage]) -> Void) {
+    func collectArchivedPublicMessages(completion: @escaping @MainActor @Sendable ([ArchivedPublicMessage]) -> Void) {
         let archived = archivedPublicMessages
         Task { @MainActor in completion(archived) }
     }
