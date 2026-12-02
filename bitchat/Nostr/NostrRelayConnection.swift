@@ -110,6 +110,12 @@ struct NostrRelayManagerDependencies {
     /// Evicts a cached session when a dynamic isolation context (e.g. a departed
     /// `.nostrGeo` channel) tears down all its sockets.
     var evictSessionForContext: ((TorURLSession.IsolationContext) -> Void)? = nil
+    /// Marks a dynamic isolation context (e.g. `.nostrGeo`) as actively holding
+    /// live sockets so the `TorURLSession` LRU cap never invalidates an in-use session.
+    var markSessionContextActive: (@Sendable (TorURLSession.IsolationContext) -> Void)? = nil
+    /// Releases the active hold when a dynamic isolation context no longer owns
+    /// any live sockets.
+    var markSessionContextIdle: (@Sendable (TorURLSession.IsolationContext) -> Void)? = nil
 }
 
 extension NostrRelayManagerDependencies {
@@ -149,6 +155,12 @@ extension NostrRelayManagerDependencies {
             },
             evictSessionForContext: { context in
                 TorURLSession.shared.evictSession(for: context)
+            },
+            markSessionContextActive: { context in
+                TorURLSession.shared.markContextActive(context)
+            },
+            markSessionContextIdle: { context in
+                TorURLSession.shared.markContextIdle(context)
             }
         )
     }

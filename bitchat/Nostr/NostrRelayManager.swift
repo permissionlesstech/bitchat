@@ -208,7 +208,6 @@ final class NostrRelayManager: ObservableObject {
         let token: UUID
         let event: NostrEvent
         let encodedMessage: String
-        let isolationContext: TorURLSession.IsolationContext
         var awaitingPools: Set<RelayPoolKey>
         var awaitingConnectPools: Set<RelayPoolKey>
         var deferredPools: Set<RelayPoolKey>
@@ -237,6 +236,8 @@ final class NostrRelayManager: ObservableObject {
     var connectPingTimeoutSeconds: TimeInterval = NostrRelayManager.defaultConnectPingTimeoutSeconds
 
     let inboundRouter = InboundFrameRouter()
+    private let activeGeoContextsLock = OSAllocatedUnfairLock(initialState: Set<TorURLSession.IsolationContext>())
+    private let markSessionContextIdleOnDeinit: (@Sendable (TorURLSession.IsolationContext) -> Void)?
 
     convenience init() {
         self.init(dependencies: .live())
@@ -244,6 +245,7 @@ final class NostrRelayManager: ObservableObject {
 
     internal init(dependencies: NostrRelayManagerDependencies) {
         self.dependencies = dependencies
+        self.markSessionContextIdleOnDeinit = dependencies.markSessionContextIdle
         hasMutualFavorites = dependencies.hasMutualFavorites()
         hasLocationPermission = dependencies.hasLocationPermission()
         hasNostrGroups = dependencies.hasNostrGroups()
@@ -323,6 +325,39 @@ final class NostrRelayManager: ObservableObject {
 
     deinit {
         inboundRouter.finishAll()
+        let leftover = activeGeoContextsLock.withLock { contexts -> Set<TorURLSession.IsolationContext> in
+            let snapshot = contexts
+            contexts.removeAll()
+            return snapshot
+        }
+        for context in leftover {
+            markSessionContextIdleOnDeinit?(context)
+        }
+    }
+
+    /// Synchronizes active `.nostrGeo` contexts with `TorURLSession` so live
+    /// WebSocket pools are never evicted by the idle LRU cap while subscribed.
+    func syncActiveGeohashContexts(including extraContext: TorURLSession.IsolationContext? = nil) {
+        var nextActive = Set<TorURLSession.IsolationContext>()
+        if let extraContext, extraContext.isDynamicGeohash {
+            nextActive.insert(extraContext)
+        }
+        for key in connections.keys where key.context.isDynamicGeohash {
+            nextActive.insert(key.context)
+        }
+        let desiredActive = nextActive
+        let (newlyActive, newlyIdle) = activeGeoContextsLock.withLock { current -> (Set<TorURLSession.IsolationContext>, Set<TorURLSession.IsolationContext>) in
+            let added = desiredActive.subtracting(current)
+            let removed = current.subtracting(desiredActive)
+            current = desiredActive
+            return (added, removed)
+        }
+        for context in newlyActive {
+            dependencies.markSessionContextActive?(context)
+        }
+        for context in newlyIdle {
+            dependencies.markSessionContextIdle?(context)
+        }
     }
 
     // MARK: - Stream Isolation Context Resolution
@@ -550,6 +585,7 @@ final class NostrRelayManager: ObservableObject {
         pendingTorConnectionKeys.removeAll()
         awaitingTorForConnections = false
         torReadyWaitAttempts = 0
+        syncActiveGeohashContexts()
         for context in activeContexts where context.isDynamicGeohash {
             dependencies.evictSessionForContext?(context)
         }
@@ -621,6 +657,7 @@ final class NostrRelayManager: ObservableObject {
         messageQueue.removeAll()
         pendingSendDropCount = 0
 
+        syncActiveGeohashContexts()
         for context in allContexts where context != .nostrDM {
             dependencies.evictSessionForContext?(context)
         }
@@ -773,7 +810,6 @@ final class NostrRelayManager: ObservableObject {
                 token: token,
                 event: event,
                 encodedMessage: encodedMessage,
-                isolationContext: context,
                 awaitingPools: [],
                 awaitingConnectPools: eligiblePoolSet,
                 deferredPools: [],
@@ -805,7 +841,6 @@ final class NostrRelayManager: ObservableObject {
             token: token,
             event: event,
             encodedMessage: encodedMessage,
-            isolationContext: context,
             awaitingPools: connectedPoolSet,
             awaitingConnectPools: [],
             deferredPools: deferredPools,
@@ -1242,6 +1277,7 @@ final class NostrRelayManager: ObservableObject {
         }
         pendingTorConnectionKeys.subtract(poolKeys)
         removeRelayPools(in: poolKeys)
+        syncActiveGeohashContexts()
         updateConnectionStatus()
     }
 

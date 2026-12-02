@@ -21,6 +21,7 @@ public final class TorURLSession: @unchecked Sendable {
         case push
 
         /// Static non-parameterized contexts.
+        // periphery:ignore - public API on Tor package exercised by TorTests
         public static let allCases: [IsolationContext] = [
             .defaultContext,
             .nostr,
@@ -57,6 +58,7 @@ public final class TorURLSession: @unchecked Sendable {
             }
         }
 
+        // periphery:ignore - public API on Tor package exercised by TorTests
         public var socksUsername: String { rawValue }
 
         public var isDynamicGeohash: Bool {
@@ -120,6 +122,10 @@ public final class TorURLSession: @unchecked Sendable {
     // geohashes cannot accumulate ephemeral URLSession instances unboundedly.
     private var geoTorSessions: [IsolationContext: URLSession] = [:]
     private var geoLRUOrder: [IsolationContext] = []
+    // Reference counts of dynamic `.nostrGeo` contexts with active live
+    // WebSocket pools so the LRU cap evicts only idle sessions and never tears
+    // down live subscriptions when >`maxCachedGeoSessions` geohashes are open.
+    private var activeGeoContextCounts: [IsolationContext: Int] = [:]
     private var isolationEpochNonce: String = UUID().uuidString
     private var useTorProxy: Bool = true
 
@@ -136,10 +142,52 @@ public final class TorURLSession: @unchecked Sendable {
     }
 
     /// Number of dynamic `.nostrGeo` Tor sessions currently cached.
+    // periphery:ignore - public API on Tor package exercised by TorTests
     public var cachedGeohashSessionCount: Int {
         lock.lock()
         defer { lock.unlock() }
         return geoTorSessions.count
+    }
+
+    /// Number of distinct dynamic `.nostrGeo` contexts currently marked active.
+    // periphery:ignore - public API on Tor package exercised by TorTests
+    public var activeGeohashContextCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeGeoContextCounts.count
+    }
+
+    /// Marks a dynamic `.nostrGeo` isolation context as actively holding live
+    /// connections (refcounted) so LRU eviction never invalidates its `URLSession`
+    /// while subscriptions or WebSockets remain open.
+    public func markContextActive(_ context: IsolationContext) {
+        guard context.isDynamicGeohash else { return }
+        lock.lock()
+        activeGeoContextCounts[context, default: 0] += 1
+        lock.unlock()
+    }
+
+    /// Releases one active-use hold on a dynamic `.nostrGeo` isolation context.
+    /// If the cache exceeds `maxCachedGeoSessions`, oldest idle `.nostrGeo`
+    /// sessions are evicted and invalidated immediately.
+    public func markContextIdle(_ context: IsolationContext) {
+        guard context.isDynamicGeohash else { return }
+        var evictedSessions: [URLSession] = []
+        defer {
+            for evicted in evictedSessions {
+                evicted.invalidateAndCancel()
+            }
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        if let count = activeGeoContextCounts[context] {
+            if count <= 1 {
+                activeGeoContextCounts.removeValue(forKey: context)
+            } else {
+                activeGeoContextCounts[context] = count - 1
+            }
+        }
+        evictIdleGeoSessionsLocked(preserving: nil, into: &evictedSessions)
     }
 
     public func session(for context: IsolationContext) -> URLSession {
@@ -167,12 +215,7 @@ public final class TorURLSession: @unchecked Sendable {
                 )
                 geoTorSessions[context] = created
                 geoLRUOrder.append(context)
-                while geoLRUOrder.count > maxCachedGeoSessions {
-                    let oldest = geoLRUOrder.removeFirst()
-                    if let evicted = geoTorSessions.removeValue(forKey: oldest) {
-                        evictedSessions.append(evicted)
-                    }
-                }
+                evictIdleGeoSessionsLocked(preserving: context, into: &evictedSessions)
                 return created
             }
 
@@ -209,6 +252,7 @@ public final class TorURLSession: @unchecked Sendable {
     }
 
     /// Evicts all cached `.nostrGeo` sessions except those in `retainedGeohashes`.
+    // periphery:ignore - public API on Tor package exercised by TorTests
     public func evictGeohashSessions(keeping retainedGeohashes: Set<String> = []) {
         let retainedContexts = Set(retainedGeohashes.map { IsolationContext.nostrGeo($0) })
         let evicted: [URLSession] = {
@@ -265,6 +309,24 @@ public final class TorURLSession: @unchecked Sendable {
             geoLRUOrder.remove(at: idx)
         }
         geoLRUOrder.append(context)
+    }
+
+    private func evictIdleGeoSessionsLocked(
+        preserving protectedContext: IsolationContext?,
+        into evictedSessions: inout [URLSession]
+    ) {
+        var scanIndex = 0
+        while geoLRUOrder.count > maxCachedGeoSessions && scanIndex < geoLRUOrder.count {
+            let candidate = geoLRUOrder[scanIndex]
+            if candidate == protectedContext || (activeGeoContextCounts[candidate] ?? 0) > 0 {
+                scanIndex += 1
+                continue
+            }
+            geoLRUOrder.remove(at: scanIndex)
+            if let evicted = geoTorSessions.removeValue(forKey: candidate) {
+                evictedSessions.append(evicted)
+            }
+        }
     }
 
     private static func makeTorSession(

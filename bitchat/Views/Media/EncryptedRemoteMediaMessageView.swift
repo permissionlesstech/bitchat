@@ -14,6 +14,7 @@
 
 import AVFoundation
 import BitFoundation
+import BitLogger
 import Combine
 import SwiftUI
 
@@ -390,17 +391,30 @@ struct EncryptedRemoteMediaMessageView: View {
 }
 
 @MainActor
-private final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
+final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate, ExclusivePlayback {
     @Published private(set) var isPlaying = false
     @Published private(set) var duration: TimeInterval = 0
     @Published private(set) var progress: Double = 0
 
+    /// Internal lifecycle visibility for deterministic session-acquisition tests.
+    var isPlaybackStartPending: Bool { sessionAcquireInFlight }
+
     private nonisolated(unsafe) var player: AVAudioPlayer?
     private nonisolated(unsafe) var timer: Timer?
+    private nonisolated(unsafe) var sessionToken: AudioSessionCoordinator.Token?
+    private let sessionCoordinatorOverride: AudioSessionCoordinator?
+    private let exclusivity: VoiceNotePlaybackCoordinator
+    private var sessionAcquireInFlight = false
     private let data: Data
 
-    init(data: Data) {
+    init(
+        data: Data,
+        sessionCoordinator: AudioSessionCoordinator? = nil,
+        exclusivity: VoiceNotePlaybackCoordinator? = nil
+    ) {
         self.data = data
+        self.sessionCoordinatorOverride = sessionCoordinator
+        self.exclusivity = exclusivity ?? .shared
         super.init()
         if let p = try? AVAudioPlayer(data: data) {
             p.delegate = self
@@ -412,6 +426,10 @@ private final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudi
     deinit {
         timer?.invalidate()
         player?.stop()
+        if let token = sessionToken {
+            (sessionCoordinatorOverride ?? .shared).release(token)
+            sessionToken = nil
+        }
     }
 
     var formattedLabel: String {
@@ -427,21 +445,25 @@ private final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudi
 
     func play() {
         if player == nil {
-            player = try? AVAudioPlayer(data: data)
-            player?.delegate = self
-        }
-        guard let player else { return }
-        duration = player.duration.isFinite ? max(0, player.duration) : 0
-        guard player.play() else { return }
-        isPlaying = true
-        timer?.invalidate()
-        let nextTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, let p = self.player else { return }
-                self.progress = p.duration > 0 ? min(1, max(0, p.currentTime / p.duration)) : 0
+            do {
+                let decoded = try AVAudioPlayer(data: data)
+                decoded.delegate = self
+                player = decoded
+            } catch {
+                SecureLogger.error("Failed to decode ephemeral voice note: \(error)", category: .voice)
+                stop()
+                return
             }
         }
-        timer = nextTimer
+        guard let player else {
+            stop()
+            return
+        }
+        duration = player.duration.isFinite ? max(0, player.duration) : 0
+        exclusivity.activate(self)
+        isPlaying = true
+        startTimer()
+        startPlayerAfterAcquiringSession()
     }
 
     func stop() {
@@ -451,12 +473,101 @@ private final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudi
         player?.currentTime = 0
         progress = 0
         isPlaying = false
+        releaseSession()
+        exclusivity.deactivate(self)
+    }
+
+    func pauseForExclusivity() {
+        stop()
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully _: Bool) {
+        let finishedPlayerID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            self?.stop()
+            guard let self,
+                  let currentPlayer = self.player,
+                  ObjectIdentifier(currentPlayer) == finishedPlayerID else { return }
+            self.stop()
         }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        let failedPlayerID = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            guard let self,
+                  let currentPlayer = self.player,
+                  ObjectIdentifier(currentPlayer) == failedPlayerID else { return }
+            if let error {
+                SecureLogger.error("Ephemeral voice note decode error: \(error)", category: .voice)
+            }
+            self.stop()
+        }
+    }
+
+    /// Acquires a `.playback` session token off the main thread before starting
+    /// `AVAudioPlayer`, mirroring `VoiceNotePlaybackController.startPlayerAfterAcquiringSession()`.
+    private func startPlayerAfterAcquiringSession() {
+        if sessionToken != nil {
+            startPreparedPlayer()
+            return
+        }
+        guard !sessionAcquireInFlight else { return }
+        sessionAcquireInFlight = true
+        let coordinator = sessionCoordinatorOverride ?? AudioSessionCoordinator.shared
+        Task { @MainActor [weak self] in
+            var token: AudioSessionCoordinator.Token?
+            do {
+                token = try await coordinator.acquire(.playback) { [weak self] in
+                    self?.stop()
+                }
+            } catch {
+                SecureLogger.error("Failed to activate audio session for ephemeral voice note: \(error)", category: .voice)
+            }
+            guard let self else {
+                token.map(coordinator.release)
+                return
+            }
+            self.sessionAcquireInFlight = false
+            guard self.isPlaying else {
+                token.map(coordinator.release)
+                return
+            }
+            guard let token else {
+                self.stop()
+                return
+            }
+            self.sessionToken = token
+            self.startPreparedPlayer()
+        }
+    }
+
+    private func startPreparedPlayer() {
+        guard let player,
+              player.prepareToPlay(),
+              player.play()
+        else {
+            SecureLogger.error("Ephemeral voice note player refused to start", category: .voice)
+            stop()
+            return
+        }
+    }
+
+    private func releaseSession() {
+        sessionToken.map((sessionCoordinatorOverride ?? .shared).release)
+        sessionToken = nil
+    }
+
+    private func startTimer() {
+        if timer != nil { return }
+        let nextTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let p = self.player else { return }
+                self.progress = p.duration > 0 ? min(1, max(0, p.currentTime / p.duration)) : 0
+            }
+        }
+        nextTimer.tolerance = 0.015
+        timer = nextTimer
+        RunLoop.main.add(nextTimer, forMode: .common)
     }
 }
 

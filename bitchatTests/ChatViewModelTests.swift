@@ -793,8 +793,8 @@ struct ChatViewModelFormattingTests {
             )
             let url = try #require(URL(string: expected))
 
-            #expect(viewModel.formatMessageAsText(message, colorScheme: .dark).runs.first?.link == url)
-            #expect(viewModel.formatMessageHeader(message, colorScheme: .dark).runs.first?.link == url)
+            #expect(viewModel.formatMessageAsText(message, colorScheme: .dark).runs.first?.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] == url)
+            #expect(viewModel.formatMessageHeader(message, colorScheme: .dark).runs.first?.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] == url)
         }
     }
 }

@@ -115,7 +115,7 @@ struct GroupChatList: View {
     /// the app language, as text from a localization table is.
     private func hashtagText(for group: GroupChatRow) -> Text {
         var hashtag = AttributedString("#\u{2068}\(group.name)\u{2069}")
-        hashtag.languageIdentifier = Bundle.main.preferredLocalizations.first ?? "en"
+        hashtag[AttributeScopes.FoundationAttributes.LanguageIdentifierAttribute.self] = Bundle.main.preferredLocalizations.first ?? "en"
         return Text(hashtag)
     }
 

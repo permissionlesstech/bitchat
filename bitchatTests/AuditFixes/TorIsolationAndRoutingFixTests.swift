@@ -897,6 +897,116 @@ struct TorIsolationAndRoutingFixTests {
             )
         )
     }
+
+    @Test("NostrRelayManager protects >8 active .nostrGeo TorURLSession instances from LRU eviction while bounding idle sessions")
+    @MainActor
+    func nostrRelayManagerProtectsActiveGeohashSessionsBeyondLRUCap() async throws {
+        let torSession = TorURLSession(
+            socksHost: "127.0.0.1",
+            socksPort: 39050,
+            maxCachedGeoSessions: TorURLSession.defaultMaxCachedGeoSessions
+        )
+        torSession.setProxyMode(useTor: true)
+
+        let sessionRegistry = ContextSessionRegistry()
+        let capturedSessions = OSAllocatedUnfairLock(initialState: [TorURLSession.IsolationContext: URLSession]())
+        let manager = NostrRelayManager(
+            dependencies: NostrRelayManagerDependencies(
+                activationAllowed: { true },
+                userTorEnabled: { true },
+                hasMutualFavorites: { true },
+                hasLocationPermission: { true },
+                mutualFavoritesPublisher: Just(Set([Data([0x01])])).eraseToAnyPublisher(),
+                locationPermissionPublisher: Just(.authorized).eraseToAnyPublisher(),
+                torEnforced: { true },
+                torIsReady: { true },
+                torIsForeground: { true },
+                awaitTorReady: { $0(true) },
+                makeSession: { sessionRegistry.session(for: .nostrDM) },
+                scheduleAfter: { delay, action in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+                },
+                now: { Date() },
+                jitterUnit: { 0.5 },
+                notificationCenter: NotificationCenter(),
+                customRelays: { [] },
+                makeSessionForContext: { context in
+                    let underlying = torSession.session(for: context)
+                    capturedSessions.withLock { $0[context] = underlying }
+                    return sessionRegistry.session(for: context)
+                },
+                evictSessionForContext: { context in
+                    torSession.evictSession(for: context)
+                },
+                markSessionContextActive: { context in
+                    torSession.markContextActive(context)
+                },
+                markSessionContextIdle: { context in
+                    torSession.markContextIdle(context)
+                }
+            )
+        )
+
+        let relayURL = "wss://relay.primal.net"
+        let geohashes = (0..<10).map { "9q8y\($0)" }
+        for geohash in geohashes {
+            manager.subscribe(
+                filter: NostrFilter.geohashEphemeral(geohash, since: nil, limit: 10),
+                id: "geo-sample-\(geohash)",
+                relayUrls: [relayURL],
+                isolationContext: .nostrGeo(geohash),
+                handler: { _ in }
+            )
+        }
+
+        let allConnected = await TestHelpers.waitUntil(
+            {
+                geohashes.allSatisfy { geohash in
+                    sessionRegistry.connection(context: .nostrGeo(geohash), url: relayURL) != nil
+                }
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(allConnected)
+
+        // All 10 active geohash subscriptions exceed `defaultMaxCachedGeoSessions` (8)
+        // yet every single URLSession remains cached & live without LRU invalidation.
+        #expect(torSession.activeGeohashContextCount == 10)
+        #expect(torSession.cachedGeohashSessionCount == 10)
+        for geohash in geohashes {
+            let context = TorURLSession.IsolationContext.nostrGeo(geohash)
+            let original = try #require(capturedSessions.withLock { $0[context] })
+            #expect(torSession.session(for: context) === original)
+        }
+
+        // Transient idle geohash lookups still evict one another without disturbing active pools.
+        let idleFirst = torSession.session(for: .nostrGeo("u4pr0"))
+        let idleSecond = torSession.session(for: .nostrGeo("u4pr1"))
+        #expect(torSession.session(for: .nostrGeo("u4pr0")) !== idleFirst)
+        #expect(torSession.session(for: .nostrGeo("u4pr1")) !== idleSecond)
+        for geohash in geohashes {
+            let context = TorURLSession.IsolationContext.nostrGeo(geohash)
+            let original = try #require(capturedSessions.withLock { $0[context] })
+            #expect(torSession.session(for: context) === original)
+        }
+
+        // Disconnecting 7 of the 10 geohash pools drops their active holds and evicts
+        // their sessions + excess idle entries, leaving the 3 remaining active pools intact.
+        for geohash in geohashes.prefix(7) {
+            manager.disconnectIsolationContext(.nostrGeo(geohash))
+        }
+        #expect(torSession.activeGeohashContextCount == 3)
+        #expect(torSession.cachedGeohashSessionCount <= TorURLSession.defaultMaxCachedGeoSessions)
+        for geohash in geohashes.suffix(3) {
+            let context = TorURLSession.IsolationContext.nostrGeo(geohash)
+            let original = try #require(capturedSessions.withLock { $0[context] })
+            #expect(torSession.session(for: context) === original)
+        }
+
+        manager.disconnect()
+        #expect(torSession.activeGeohashContextCount == 0)
+        #expect(torSession.cachedGeohashSessionCount == 0)
+    }
 }
 
 // MARK: - Test Doubles & Harnesses
@@ -960,7 +1070,7 @@ private final class ContextSessionRegistry: @unchecked Sendable {
     func session(for context: TorURLSession.IsolationContext) -> IsolatedMockSession {
         lock.withLock {
             if let existing = sessions[context] { return existing }
-            let created = IsolatedMockSession(context: context)
+            let created = IsolatedMockSession()
             sessions[context] = created
             return created
         }
@@ -974,17 +1084,12 @@ private final class ContextSessionRegistry: @unchecked Sendable {
 }
 
 private final class IsolatedMockSession: NostrRelaySessionProtocol, @unchecked Sendable {
-    let context: TorURLSession.IsolationContext
     private let lock = NSLock()
     private var connectionsByURL: [String: [IsolatedMockConnection]] = [:]
 
-    init(context: TorURLSession.IsolationContext) {
-        self.context = context
-    }
-
     func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
         lock.withLock {
-            let conn = IsolatedMockConnection(context: context, url: url.absoluteString)
+            let conn = IsolatedMockConnection()
             connectionsByURL[url.absoluteString, default: []].append(conn)
             return conn
         }
@@ -996,8 +1101,6 @@ private final class IsolatedMockSession: NostrRelaySessionProtocol, @unchecked S
 }
 
 private final class IsolatedMockConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
-    let context: TorURLSession.IsolationContext
-    let url: String
     private let lock = NSLock()
     private var _cancelCount = 0
     private var sentStrings: [String] = []
@@ -1005,11 +1108,6 @@ private final class IsolatedMockConnection: NostrRelayConnectionProtocol, @unche
     private var queuedInbound: [Result<URLSessionWebSocketTask.Message, Error>] = []
 
     var cancelCount: Int { lock.withLock { _cancelCount } }
-
-    init(context: TorURLSession.IsolationContext, url: String) {
-        self.context = context
-        self.url = url
-    }
 
     func resume() {}
 
@@ -1144,7 +1242,6 @@ private final class MinimalGeohashContext: ChatNostrContext {
     func hasProcessedNostrEvent(_ eventID: String) -> Bool { false }
     var isNostrEventPreloadSettled: Bool { true }
     func waitForNostrEventPreload() async {}
-    func markPreloadedNostrEventID(_ eventID: String) {}
     func recordProcessedNostrEvent(_ eventID: String) {}
     func recordProcessedEphemeralNostrEvent(_ eventID: String) {}
     func clearProcessedNostrEvents() {}

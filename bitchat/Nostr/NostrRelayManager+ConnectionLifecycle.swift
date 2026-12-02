@@ -226,6 +226,7 @@ extension NostrRelayManager {
             return
         }
 
+        syncActiveGeohashContexts(including: poolKey.context)
         let session = dependencies.makeSessionForContext?(poolKey.context) ?? dependencies.makeSession()
         let task = session.webSocketTask(with: url)
 
@@ -678,6 +679,7 @@ extension NostrRelayManager {
     ) {
         if let connection, connections[poolKey] !== connection { return }
         connections.removeValue(forKey: poolKey)
+        syncActiveGeohashContexts()
         idleTeardownTokens.removeValue(forKey: poolKey)
         cancelConnectTimeoutTask(for: poolKey)
         cancelKeepaliveTask(for: poolKey)
@@ -791,6 +793,7 @@ extension NostrRelayManager {
         for poolKey in matchingKeys {
             connectToRelayPool(poolKey)
         }
+        syncActiveGeohashContexts()
     }
 
     /// Get detailed status for all relays
@@ -823,14 +826,6 @@ extension NostrRelayManager {
         let normalized = NostrRelayURL.normalized(relayUrl) ?? relayUrl
         guard let map = pendingSubscriptions[RelayPoolKey(url: normalized, context: isolationContext)] else { return [] }
         return Set(map.keys)
-    }
-
-    func debugConnection(
-        for relayUrl: String,
-        isolationContext: TorURLSession.IsolationContext = .nostrDM
-    ) -> NostrRelayConnectionProtocol? {
-        let normalized = NostrRelayURL.normalized(relayUrl) ?? relayUrl
-        return connections[RelayPoolKey(url: normalized, context: isolationContext)]
     }
 
     func debugActivePoolContexts(for relayUrl: String) -> Set<TorURLSession.IsolationContext> {

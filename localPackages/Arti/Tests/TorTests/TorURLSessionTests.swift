@@ -78,6 +78,63 @@ struct TorURLSessionTests {
         #expect(manager.session(for: .nostrGeo("xn774")) === g4)
     }
 
+    @Test func activeGeohashContextsArePreservedBeyondLRUCapWhileIdleSessionsAreBounded() {
+        let manager = TorURLSession(
+            socksHost: "127.0.0.1",
+            socksPort: 39050,
+            maxCachedGeoSessions: 3
+        )
+        manager.setProxyMode(useTor: true)
+
+        let activeGeohashes = ["9q8y0", "9q8y1", "9q8y2", "9q8y3", "9q8y4"]
+        var activeSessions: [String: URLSession] = [:]
+        for geohash in activeGeohashes {
+            let context = TorURLSession.IsolationContext.nostrGeo(geohash)
+            manager.markContextActive(context)
+            activeSessions[geohash] = manager.session(for: context)
+        }
+
+        // All 5 active geohash sessions stay alive even though 5 > maxCachedGeoSessions (3).
+        #expect(manager.activeGeohashContextCount == 5)
+        #expect(manager.cachedGeohashSessionCount == 5)
+        for geohash in activeGeohashes {
+            #expect(manager.session(for: .nostrGeo(geohash)) === activeSessions[geohash])
+        }
+
+        // Idle sessions still evict one another while active sessions remain untouched.
+        let idle1 = manager.session(for: .nostrGeo("u4pr0"))
+        #expect(manager.cachedGeohashSessionCount == 6)
+        let idle2 = manager.session(for: .nostrGeo("u4pr1"))
+        #expect(manager.cachedGeohashSessionCount == 6)
+        for geohash in activeGeohashes {
+            #expect(manager.session(for: .nostrGeo(geohash)) === activeSessions[geohash])
+        }
+        // `idle1` was evicted when `idle2` arrived, so requesting it again creates a new session.
+        let idle1Recreated = manager.session(for: .nostrGeo("u4pr0"))
+        #expect(idle1Recreated !== idle1)
+        #expect(manager.session(for: .nostrGeo("u4pr1")) !== idle2)
+
+        // Refcounting: a second markContextActive requires a matching markContextIdle.
+        manager.markContextActive(.nostrGeo("9q8y0"))
+        manager.markContextIdle(.nostrGeo("9q8y0"))
+        #expect(manager.activeGeohashContextCount == 5)
+        #expect(manager.session(for: .nostrGeo("9q8y0")) === activeSessions["9q8y0"])
+
+        // Releasing active holds immediately trims excess idle sessions back to the LRU cap.
+        manager.markContextIdle(.nostrGeo("9q8y0"))
+        manager.markContextIdle(.nostrGeo("9q8y1"))
+        manager.markContextIdle(.nostrGeo("9q8y2"))
+        #expect(manager.activeGeohashContextCount == 2)
+        #expect(manager.cachedGeohashSessionCount == 3)
+        #expect(manager.session(for: .nostrGeo("9q8y3")) === activeSessions["9q8y3"])
+        #expect(manager.session(for: .nostrGeo("9q8y4")) === activeSessions["9q8y4"])
+
+        manager.markContextIdle(.nostrGeo("9q8y3"))
+        manager.markContextIdle(.nostrGeo("9q8y4"))
+        #expect(manager.activeGeohashContextCount == 0)
+        #expect(manager.cachedGeohashSessionCount == 3)
+    }
+
     @Test func rebuildRotatesEpochNonceAndInvalidatesCachedSessions() {
         let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: 39050)
         manager.setProxyMode(useTor: true)
