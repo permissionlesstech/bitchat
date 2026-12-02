@@ -149,7 +149,7 @@ struct ImageUtilsTests {
         let outputDirectory = makeTemporaryDirectoryURL("image-budget-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: outputDirectory) }
 
-        let outputURL = try ImageUtils.processImage(image, outputDirectory: outputDirectory)
+        let outputURL = try ImageUtils.processImage(image, byteBudget: FileTransferLimits.maxImageBytes, outputDirectory: outputDirectory)
         let data = try Data(contentsOf: outputURL)
         let pixelSize = jpegPixelSize(data)
 

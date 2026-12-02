@@ -19,7 +19,12 @@ enum ImageUtils {
     /// Voice notes already travel at 512 KiB; photos should too. Android
     /// encodes at 512px / q=85 with no 45 KB crush, so matching that budget
     /// is what keeps a photo readable on the same radio.
-    private static let targetImageBytes: Int = FileTransferLimits.maxImageBytes
+    /// Peers that have not negotiated a higher fragment ceiling reject a
+    /// directed transfer above 256 chunks. At the default chunk size that is
+    /// about 120 KB including framing, so the ordinary encode stays under it.
+    /// Callers that already know the peer can take the full image budget pass
+    /// that larger limit in.
+    private static let legacyFragmentSafeImageBytes: Int = 120 * 1024
     private static let maxSourceImageBytes: Int = 10 * 1024 * 1024
     /// Generous local-source bounds for outgoing photos before ImageIO
     /// downsamples them to `maxDimension` (448 px). Supports 12–48 MP iPhone
@@ -83,7 +88,7 @@ enum ImageUtils {
     }
 
     #if os(iOS)
-    static func processImage(_ image: UIImage, maxDimension: CGFloat = 512, outputDirectory: URL? = nil) throws -> URL {
+    static func processImage(_ image: UIImage, maxDimension: CGFloat = 512, byteBudget: Int = legacyFragmentSafeImageBytes, outputDirectory: URL? = nil) throws -> URL {
         return try autoreleasepool {
             // Scale the image first
             let scaled = scaledImage(image, maxDimension: maxDimension)
@@ -93,7 +98,7 @@ enum ImageUtils {
                 throw ImageUtilsError.encodingFailed
             }
 
-            return try encodeAndWriteJPEG(from: cgImage, outputDirectory: outputDirectory)
+            return try encodeAndWriteJPEG(from: cgImage, byteBudget: byteBudget, outputDirectory: outputDirectory)
         }
     }
 
@@ -123,14 +128,17 @@ enum ImageUtils {
         }
     }
     #else
-    static func processImage(_ image: NSImage, maxDimension: CGFloat = 512, outputDirectory: URL? = nil) throws -> URL {
+    static func processImage(_ image: NSImage, maxDimension: CGFloat = 512, byteBudget: Int = legacyFragmentSafeImageBytes, outputDirectory: URL? = nil) throws -> URL {
         return try autoreleasepool {
-            let scaled = scaledImage(image, maxDimension: maxDimension)
-            guard let inputCG = scaled.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            guard let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
                 throw ImageUtilsError.encodingFailed
             }
-            let width = inputCG.width
-            let height = inputCG.height
+            let maxPixel = max(1, Int(maxDimension.rounded(.up)))
+            let maxSide = max(source.width, source.height)
+            let scale = maxSide > maxPixel ? Double(maxPixel) / Double(maxSide) : 1
+            let width = max(1, Int((Double(source.width) * scale).rounded()))
+            let height = max(1, Int((Double(source.height) * scale).rounded()))
+            let inputCG = source
             let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
             guard let context = CGContext(
                 data: nil,
@@ -147,36 +155,20 @@ enum ImageUtils {
             guard let cgImage = context.makeImage() else {
                 throw ImageUtilsError.encodingFailed
             }
-            return try encodeAndWriteJPEG(from: cgImage, outputDirectory: outputDirectory)
+            return try encodeAndWriteJPEG(from: cgImage, byteBudget: byteBudget, outputDirectory: outputDirectory)
         }
-    }
-
-    private static func scaledImage(_ image: NSImage, maxDimension: CGFloat) -> NSImage {
-        let size = image.size
-        let maxSide = max(size.width, size.height)
-        let scale = maxSide > maxDimension ? maxDimension / maxSide : 1
-        let newSize = NSSize(width: size.width * scale, height: size.height * scale)
-        let scaledImage = NSImage(size: newSize)
-        scaledImage.lockFocus()
-        image.draw(
-            in: NSRect(origin: .zero, size: newSize),
-            from: NSRect(origin: .zero, size: size),
-            operation: .copy,
-            fraction: 1.0
-        )
-        scaledImage.unlockFocus()
-        return scaledImage
     }
     #endif
 
-    private static func encodeAndWriteJPEG(from cgImage: CGImage, outputDirectory: URL?) throws -> URL {
+    private static func encodeAndWriteJPEG(from cgImage: CGImage, byteBudget: Int = legacyFragmentSafeImageBytes, outputDirectory: URL?) throws -> URL {
+        let budget = min(max(byteBudget, 1), FileTransferLimits.maxImageBytes)
         var quality = compressionQuality
         guard var jpegData = encodeJPEG(from: cgImage, quality: quality) else {
             throw ImageUtilsError.encodingFailed
         }
 
         // Compress to target size
-        while jpegData.count > targetImageBytes && quality > 0.3 {
+        while jpegData.count > budget && quality > 0.3 {
             quality -= 0.1
             autoreleasepool {
                 if let next = encodeJPEG(from: cgImage, quality: quality) {
