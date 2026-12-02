@@ -680,6 +680,8 @@ struct HistoryUnreadAndCommandFixTests {
             var sentReadReceipts: Set<String> = []
             var selectedPrivateChatPeer: PeerID?
             var isAppActive = true
+            var sendReadReceiptsEnabled = true
+            var isNostrRelayConnected = true
             var nostrKeyMapping: [PeerID: String] = [:]
             private(set) var confirmedMediaMessageIDs: [String] = []
 
@@ -719,9 +721,14 @@ struct HistoryUnreadAndCommandFixTests {
             func isNostrBlocked(pubkeyHexLowercased _: String) -> Bool { false }
             func displayNameForNostrPubkey(_: String) -> String { "Alice" }
             func deriveNostrIdentity(forGeohash _: String) throws -> NostrIdentity { try NostrIdentity.generate() }
+            func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
+                peerIDs.contains { peerID in
+                    privateChats[peerID]?.contains { $0.id == messageID && $0.senderPeerID == myPeerID } ?? false
+                }
+            }
             func routePrivateMessage(_: String, to _: PeerID, recipientNickname _: String, messageID _: String) {}
             func markMessageDelivered(_: String, for _: [PeerID]) -> Bool { true }
-            func sendMeshReadReceipt(_: ReadReceipt, to _: PeerID) {}
+            func routeReadReceipt(_: ReadReceipt, to _: PeerID) -> Bool { true }
             func sendGeohashPrivateMessage(_: String, toRecipientHex _: String, from _: NostrIdentity, messageID _: String) {}
             func sendGeohashDeliveryAck(for _: String, toRecipientHex _: String, from _: NostrIdentity) {}
             func sendGeohashReadReceipt(_: String, toRecipientHex _: String, from _: NostrIdentity) {}
