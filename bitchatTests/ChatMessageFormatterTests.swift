@@ -145,9 +145,111 @@ struct ChatMessageFormatterTests {
         #expect(unknownColor == Color(peerSeed: "totallyunknownpeer", isDark: false))
     }
 
+    @Test func classicAndModernFormattersShareRichTokenAndMentionSemantics() throws {
+        let transport = MockTransport()
+        transport.myPeerID = PeerID(str: "a1b2c3d4e5f60708")
+        let viewModel = makeViewModel(transport: transport)
+        viewModel.nickname = "jack"
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let mySuffix = String(viewModel.meshService.myPeerID.id.prefix(4))
+        let wrongSuffix = "0000"
+        let peerID = PeerID(str: "0123456789abcdef")
+
+        let cashu = "cashuA" + String(repeating: "a", count: 44)
+        let bolt11 = "lnbc1" + String(repeating: "q", count: 55)
+        let lnurl = "lnurl1" + String(repeating: "p", count: 24)
+        let content = "hi @jack#\(mySuffix) and @jack#\(wrongSuffix) @alice#1234 #u4pru #updates https://bitchat.free/pay \(cashu) \(bolt11) \(lnurl)"
+        let message = BitchatMessage(
+            id: "fmt-parity-1",
+            sender: "alice#1234",
+            content: content,
+            timestamp: Date(timeIntervalSince1970: 1_700_010_000),
+            isRelay: false,
+            senderPeerID: peerID,
+            mentions: ["jack"]
+        )
+
+        let classic = formatter.formatMessageAsText(message, colorScheme: .dark, theme: .matrix)
+        let modern = formatter.formatMessageBody(message, colorScheme: .dark, theme: .liquidGlass)
+
+        // Payment tokens collapse to a single spacer in both modes.
+        #expect(!String(classic.characters).contains("cashuA"))
+        #expect(!String(classic.characters).contains("lnbc1"))
+        #expect(!String(classic.characters).contains("lnurl1"))
+        #expect(!String(modern.characters).contains("cashuA"))
+        #expect(!String(modern.characters).contains("lnbc1"))
+        #expect(!String(modern.characters).contains("lnurl1"))
+
+        let geohashURL = try #require(URL(string: "bitchat://geohash/u4pru"))
+        let webURL = try #require(URL(string: "https://bitchat.free/pay"))
+        let expectedSelfColor = PeerColorContrast.selfColor(isDark: true)
+
+        func links(in text: AttributedString) -> [URL] {
+            text.runs.compactMap(\.link)
+        }
+        func runColor(_ substring: String, in text: AttributedString) -> Color? {
+            for run in text.runs where String(text[run.range].characters) == substring {
+                return run.foregroundColor
+            }
+            return nil
+        }
+
+        // Geohash hashtag & URL are linkified; @alice#1234 and #updates are not.
+        #expect(links(in: modern) == [geohashURL, webURL])
+        #expect(links(in: classic).contains(geohashURL))
+        #expect(links(in: classic).contains(webURL))
+        #expect(!links(in: modern).contains(where: { $0.absoluteString.contains("1234") }))
+
+        // Only the suffix matching our own ID gets self-mention highlight color.
+        #expect(runColor("@jack", in: classic) == expectedSelfColor)
+        #expect(runColor("#\(mySuffix)", in: classic) == expectedSelfColor.opacity(0.6))
+        #expect(runColor("#\(wrongSuffix)", in: classic) != expectedSelfColor.opacity(0.6))
+
+        #expect(runColor("@jack", in: modern) == expectedSelfColor)
+        #expect(runColor("#\(mySuffix)", in: modern) == expectedSelfColor.opacity(0.65))
+        #expect(runColor("#\(wrongSuffix)", in: modern) != expectedSelfColor.opacity(0.65))
+    }
+
+    @Test func senderLabelsEmitVerifiedSealOnlyForNonPrivateMessages() {
+        let transport = MockTransport()
+        let viewModel = makeViewModel(transport: transport)
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let peerID = PeerID(str: "0011223344556677")
+        let fingerprint = "verified-test-fingerprint"
+        transport.peerFingerprints[peerID] = fingerprint
+        viewModel.peerIdentityStore.setVerified(fingerprint, verified: true)
+
+        let publicMsg = BitchatMessage(
+            id: "fmt-verified-pub",
+            sender: "alice#1234",
+            content: "hello",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: false,
+            senderPeerID: peerID
+        )
+        let privateMsg = BitchatMessage(
+            id: "fmt-verified-dm",
+            sender: "alice#1234",
+            content: "secret",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: peerID
+        )
+
+        #expect(String(formatter.formatMessageAsText(publicMsg, colorScheme: .dark).characters).contains("✓"))
+        #expect(String(formatter.formatMessageHeader(publicMsg, colorScheme: .dark).characters).contains("✓"))
+        #expect(String(formatter.formatModernSenderName(publicMsg, colorScheme: .dark).characters).contains("✓"))
+
+        #expect(!String(formatter.formatMessageAsText(privateMsg, colorScheme: .dark).characters).contains("✓"))
+        #expect(!String(formatter.formatMessageHeader(privateMsg, colorScheme: .dark).characters).contains("✓"))
+        #expect(!String(formatter.formatModernSenderName(privateMsg, colorScheme: .dark).characters).contains("✓"))
+    }
+
     // MARK: - Helpers
 
-    private func makeViewModel() -> ChatViewModel {
+    private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {
         let keychain = MockKeychain()
         // A private location manager: the shared one is switched by other
         // suites running in parallel, and a switch resets the roster.
@@ -158,7 +260,7 @@ struct ChatMessageFormatterTests {
             keychain: keychain,
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: MockIdentityManager(keychain),
-            transport: MockTransport(),
+            transport: transport,
             locationManager: LocationChannelManager(storage: locationStorage)
         )
     }
