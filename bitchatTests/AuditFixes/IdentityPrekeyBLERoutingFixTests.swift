@@ -385,116 +385,118 @@ struct IdentityPrekeyBLERoutingFixTests {
     @Test("BLEService.reloadIdentityFromKeychain clears linkAuth, ingressLinks, privateMediaSessions, prekey throttle, force-announces, and refreshes BridgeCourierService")
     @MainActor
     func reloadIdentityFromKeychainResetsTransportStateAnnouncesAndRefreshesBridge() async throws {
-        let keychain = PreviewKeychainManager()
-        let bridge = NostrIdentityBridge(keychain: keychain)
-        let ble = makeBLEService(keychain: keychain, idBridge: bridge)
-        let tap = PacketTap()
-        ble._test_onOutboundPacket = tap.record
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = PreviewKeychainManager()
+            let bridge = NostrIdentityBridge(keychain: keychain)
+            let ble = makeBLEService(keychain: keychain, idBridge: bridge)
+            let tap = PacketTap()
+            ble._test_onOutboundPacket = tap.record
 
-        let oldPeerID = ble.myPeerID
-        let oldNoisePub = ble.noiseStaticPublicKeyData()
+            let oldPeerID = ble.myPeerID
+            let oldNoisePub = ble.noiseStaticPublicKeyData()
 
-        // Seed pre-reload transport state: prekey throttle, linkAuth, ingressLinks, privateMediaSessions.
-        ble.sendPrekeyBundle()
-        let firstBundleSent = await TestHelpers.waitUntil(
-            { tap.first(ofType: .prekeyBundle) != nil },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(firstBundleSent)
+            // Seed pre-reload transport state: prekey throttle, linkAuth, ingressLinks, privateMediaSessions.
+            ble.sendPrekeyBundle()
+            let firstBundleSent = await TestHelpers.waitUntil(
+                { tap.first(ofType: .prekeyBundle) != nil },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(firstBundleSent)
 
-        let dummyPeer = PeerID(str: "1122334455667788")
-        ble._test_markNoiseAuthenticatedCentral("central-1", to: dummyPeer)
-        let dummyPacket = BitchatPacket(
-            type: MessageType.message.rawValue,
-            senderID: dummyPeer.routingData ?? Data(),
-            recipientID: nil,
-            timestamp: 123_456,
-            payload: Data([0x01]),
-            signature: nil,
-            ttl: 3
-        )
-        #expect(ble._test_recordIngressIfNew(packet: dummyPacket, linkID: "central-1"))
-        _ = ble.privateMediaSessions.beginAuthenticatedGeneration(
-            for: dummyPeer,
-            fingerprint: String(repeating: "a", count: 64),
-            generation: UUID()
-        )
-        #expect(ble.privateMediaSessions.currentGeneration(for: dummyPeer) != nil)
+            let dummyPeer = PeerID(str: "1122334455667788")
+            ble._test_markNoiseAuthenticatedCentral("central-1", to: dummyPeer)
+            let dummyPacket = BitchatPacket(
+                type: MessageType.message.rawValue,
+                senderID: dummyPeer.routingData ?? Data(),
+                recipientID: nil,
+                timestamp: 123_456,
+                payload: Data([0x01]),
+                signature: nil,
+                ttl: 3
+            )
+            #expect(ble._test_recordIngressIfNew(packet: dummyPacket, linkID: "central-1"))
+            _ = ble.privateMediaSessions.beginAuthenticatedGeneration(
+                for: dummyPeer,
+                fingerprint: String(repeating: "a", count: 64),
+                generation: UUID()
+            )
+            #expect(ble.privateMediaSessions.currentGeneration(for: dummyPeer) != nil)
 
-        // Wire BridgeCourierService.shared temporarily to observe refresh().
-        let bridgeCourier = BridgeCourierService.shared
-        let savedBridgeEnabled = bridgeCourier.bridgeEnabled
-        let savedRelaysConnected = bridgeCourier.relaysConnected
-        let savedMyNoiseKey = bridgeCourier.myNoiseKey
-        let savedLocalPeers = bridgeCourier.localVerifiedPeers
-        let savedOpenSub = bridgeCourier.openSubscription
-        let savedCloseSub = bridgeCourier.closeSubscription
-        let savedScheduleTimer = bridgeCourier.scheduleTimer
-        defer {
-            bridgeCourier.bridgeEnabled = savedBridgeEnabled
-            bridgeCourier.relaysConnected = savedRelaysConnected
-            bridgeCourier.myNoiseKey = savedMyNoiseKey
-            bridgeCourier.localVerifiedPeers = savedLocalPeers
-            bridgeCourier.openSubscription = savedOpenSub
-            bridgeCourier.closeSubscription = savedCloseSub
-            bridgeCourier.scheduleTimer = savedScheduleTimer
-            bridgeCourier.wipe()
+            // Wire BridgeCourierService.shared temporarily to observe refresh().
+            let bridgeCourier = BridgeCourierService.shared
+            let savedBridgeEnabled = bridgeCourier.bridgeEnabled
+            let savedRelaysConnected = bridgeCourier.relaysConnected
+            let savedMyNoiseKey = bridgeCourier.myNoiseKey
+            let savedLocalPeers = bridgeCourier.localVerifiedPeers
+            let savedOpenSub = bridgeCourier.openSubscription
+            let savedCloseSub = bridgeCourier.closeSubscription
+            let savedScheduleTimer = bridgeCourier.scheduleTimer
+            defer {
+                bridgeCourier.bridgeEnabled = savedBridgeEnabled
+                bridgeCourier.relaysConnected = savedRelaysConnected
+                bridgeCourier.myNoiseKey = savedMyNoiseKey
+                bridgeCourier.localVerifiedPeers = savedLocalPeers
+                bridgeCourier.openSubscription = savedOpenSub
+                bridgeCourier.closeSubscription = savedCloseSub
+                bridgeCourier.scheduleTimer = savedScheduleTimer
+                bridgeCourier.wipe()
+            }
+
+            bridgeCourier.bridgeEnabled = { true }
+            bridgeCourier.relaysConnected = { true }
+            bridgeCourier.myNoiseKey = { ble.noiseStaticPublicKeyData() }
+            bridgeCourier.localVerifiedPeers = { [] }
+            bridgeCourier.openSubscription = { _ in }
+            bridgeCourier.closeSubscription = {}
+            bridgeCourier.scheduleTimer = { _, _ in }
+            bridgeCourier.refresh()
+            let oldTags = bridgeCourier.myTagsHex
+            #expect(!oldTags.isEmpty)
+
+            // Write a brand-new identity into `keychain` and reload live.
+            let newNoise = Curve25519.KeyAgreement.PrivateKey()
+            let newSigning = Curve25519.Signing.PrivateKey()
+            let newNostr = try NostrIdentity.generate()
+            _ = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "reloaded",
+                    noiseStaticPrivateKey: newNoise.rawRepresentation,
+                    ed25519SigningPrivateKey: newSigning.rawRepresentation,
+                    nostrPrivateKey: newNostr.privateKey
+                ),
+                keychain: keychain,
+                idBridge: bridge,
+                favorites: FavoritesPersistenceService(keychain: keychain),
+                groupStore: GroupStore(keychain: keychain, persistsToDisk: false)
+            )
+
+            tap.clear()
+            ble.reloadIdentityFromKeychain()
+
+            let announcedAndBundled = await TestHelpers.waitUntil(
+                { tap.first(ofType: .announce) != nil && tap.first(ofType: .prekeyBundle) != nil },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(announcedAndBundled)
+            #expect(ble.myPeerID != oldPeerID)
+            #expect(ble.noiseStaticPublicKeyData() == newNoise.publicKey.rawRepresentation)
+            #expect(ble.noiseStaticPublicKeyData() != oldNoisePub)
+
+            // Verify linkAuth, ingressLinks, and privateMediaSessions were cleared.
+            #expect(ble.privateMediaSessions.currentGeneration(for: dummyPeer) == nil)
+            let authCleared = ble.onEngine {
+                ble.linkAuth.links(ownedBy: dummyPeer).isEmpty && ble.ingressLinks.link(for: dummyPacket) == nil
+            }
+            #expect(authCleared)
+
+            // Verify BridgeCourierService.shared.refresh() updated myTagsHex to the new Noise key.
+            let expectedNewTags = Set(
+                CourierEnvelope.candidateTags(noiseStaticKey: newNoise.publicKey.rawRepresentation, around: Date())
+                    .map { $0.hexEncodedString() }
+            )
+            #expect(bridgeCourier.myTagsHex == expectedNewTags)
+            #expect(bridgeCourier.myTagsHex != oldTags)
         }
-
-        bridgeCourier.bridgeEnabled = { true }
-        bridgeCourier.relaysConnected = { true }
-        bridgeCourier.myNoiseKey = { ble.noiseStaticPublicKeyData() }
-        bridgeCourier.localVerifiedPeers = { [] }
-        bridgeCourier.openSubscription = { _ in }
-        bridgeCourier.closeSubscription = {}
-        bridgeCourier.scheduleTimer = { _, _ in }
-        bridgeCourier.refresh()
-        let oldTags = bridgeCourier.myTagsHex
-        #expect(!oldTags.isEmpty)
-
-        // Write a brand-new identity into `keychain` and reload live.
-        let newNoise = Curve25519.KeyAgreement.PrivateKey()
-        let newSigning = Curve25519.Signing.PrivateKey()
-        let newNostr = try NostrIdentity.generate()
-        _ = try IdentityRecoveryKit.restore(
-            payload: IdentityBackupPayload(
-                nickname: "reloaded",
-                noiseStaticPrivateKey: newNoise.rawRepresentation,
-                ed25519SigningPrivateKey: newSigning.rawRepresentation,
-                nostrPrivateKey: newNostr.privateKey
-            ),
-            keychain: keychain,
-            idBridge: bridge,
-            favorites: FavoritesPersistenceService(keychain: keychain),
-            groupStore: GroupStore(keychain: keychain, persistsToDisk: false)
-        )
-
-        tap.clear()
-        ble.reloadIdentityFromKeychain()
-
-        let announcedAndBundled = await TestHelpers.waitUntil(
-            { tap.first(ofType: .announce) != nil && tap.first(ofType: .prekeyBundle) != nil },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(announcedAndBundled)
-        #expect(ble.myPeerID != oldPeerID)
-        #expect(ble.noiseStaticPublicKeyData() == newNoise.publicKey.rawRepresentation)
-        #expect(ble.noiseStaticPublicKeyData() != oldNoisePub)
-
-        // Verify linkAuth, ingressLinks, and privateMediaSessions were cleared.
-        #expect(ble.privateMediaSessions.currentGeneration(for: dummyPeer) == nil)
-        let authCleared = ble.onEngine {
-            ble.linkAuth.links(ownedBy: dummyPeer).isEmpty && ble.ingressLinks.link(for: dummyPacket) == nil
-        }
-        #expect(authCleared)
-
-        // Verify BridgeCourierService.shared.refresh() updated myTagsHex to the new Noise key.
-        let expectedNewTags = Set(
-            CourierEnvelope.candidateTags(noiseStaticKey: newNoise.publicKey.rawRepresentation, around: Date())
-                .map { $0.hexEncodedString() }
-        )
-        #expect(bridgeCourier.myTagsHex == expectedNewTags)
-        #expect(bridgeCourier.myTagsHex != oldTags)
     }
 
     // MARK: - 3. [M2 — #14-M2] Refresh cachedGeohashIdentity & geoDmSubscriptionID

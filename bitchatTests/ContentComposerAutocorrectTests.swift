@@ -6,6 +6,7 @@
 import Testing
 @testable import bitchat
 
+@MainActor
 struct ContentComposerAutocorrectTests {
     @Test func autocorrectionEnabledForNormalMessages() {
         #expect(!ContentComposerView.shouldDisableAutocorrection(for: "hello world", isAutocompleting: false))

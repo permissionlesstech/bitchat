@@ -184,6 +184,7 @@ final class OnboardingAndUIFixTests: XCTestCase {
         )
     }
 
+    @MainActor
     func test_inlinePrivateChatDoesNotAttachDuplicateWalkieTalkieSheet() {
         XCTAssertFalse(ContentPrivateChatSheetView.shouldAttachWalkieTalkieSheet(isInline: true))
         XCTAssertTrue(ContentPrivateChatSheetView.shouldAttachWalkieTalkieSheet(isInline: false))
@@ -191,6 +192,7 @@ final class OnboardingAndUIFixTests: XCTestCase {
 
     // MARK: - H3: Destructive Confirmation Policies
 
+    @MainActor
     func test_appInfoRequiresConfirmationBeforeClearingPersistedHistory() {
         XCTAssertTrue(
             AppInfoView.requiresHistoryClearConfirmation(
@@ -227,6 +229,7 @@ final class OnboardingAndUIFixTests: XCTestCase {
         )
     }
 
+    @MainActor
     func test_crewRadarCheckInConfirmsOnlyEmergencyStatuses() {
         XCTAssertTrue(CrewRadarSheetView.requiresConfirmation(for: .sos))
         XCTAssertTrue(CrewRadarSheetView.requiresConfirmation(for: .needHelp))
@@ -254,6 +257,7 @@ final class OnboardingAndUIFixTests: XCTestCase {
 
     // MARK: - M3: CompressedLocalizations Push Registered Formatting
 
+    @MainActor
     func test_pushRegisteredStatusFormatsHost() {
         let host = "bitchat-push.fly.dev"
         let status = AppInfoView.pushRegisteredStatus(host: host)

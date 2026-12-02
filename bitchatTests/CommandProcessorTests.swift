@@ -361,22 +361,22 @@ struct CommandProcessorTests {
 
         context.nicknameToPeerID["oneSided"] = peerID
         transport.peerFingerprints[peerID] = fingerprint
-        defer {
-            FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
-        }
 
-        // The store is process-wide, and a panic test in another suite clears
-        // it. withSelectedChannel can yield, so add the favorite next to
-        // /block, with no await between them.
+        // withSelectedChannel acquires SharedStateTestGate.shared.withExclusiveAccess,
+        // keeping the favorite mutation and /block atomic with respect to parallel suites.
         _ = await withSelectedChannel(.mesh, context: context) {
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
             FavoritesPersistenceService.shared.addFavorite(
                 peerNoisePublicKey: noiseKey,
                 peerNostrPublicKey: nostrIdentity.npub,
                 peerNickname: "oneSided"
             )
-            return processor.process("/block oneSided")
+            let result = processor.process("/block oneSided")
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+            return result
         }
-        #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
         #expect(identityManager.isBlocked(fingerprint: fingerprint))
         #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
 

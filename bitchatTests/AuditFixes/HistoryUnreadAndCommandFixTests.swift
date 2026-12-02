@@ -520,148 +520,152 @@ struct HistoryUnreadAndCommandFixTests {
 
     @Test("M13: /block and /unblock work for offline 64-hex contacts and run nostrPeerRouteStore cleanup, syncDirectNostrRoutes, and refreshPeers")
     func blockAndUnblockOfflineContactCleansRoutesAndRefreshesPeers() async throws {
-        let (vm, _, _, _, historyURL, defaults, suiteName) = makeIsolatedEnvironment()
-        defer {
-            try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
-            defaults.removePersistentDomain(forName: suiteName)
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (vm, _, _, _, historyURL, defaults, suiteName) = makeIsolatedEnvironment()
+            defer {
+                try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            // Unique 32-byte Noise key so parallel tests touching FavoritesPersistenceService.shared never collide.
+            var noiseKey = Data(count: 32)
+            for idx in 0..<32 { noiseKey[idx] = UInt8.random(in: 1...254) }
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let peerNostr = try NostrIdentity.generate()
+            let uniqueNickname = "offlinePeer_\(UUID().uuidString.prefix(6))"
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: peerNostr.npub,
+                peerNickname: uniqueNickname
+            )
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
+
+            vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: noiseKey,
+                nostrPubkey: peerNostr.npub,
+                nickname: uniqueNickname
+            )
+            vm.syncDirectNostrRoutes()
+            vm.unifiedPeerService.refreshPeers()
+
+            let stablePeerID = PeerID(hexData: noiseKey)
+            #expect(vm.meshService.getFingerprint(for: stablePeerID) == nil)
+            #expect(vm.nostrPeerRouteStore.routes[noiseKey] != nil)
+            #expect(vm.hasDirectNostrRoute(for: stablePeerID))
+            #expect(vm.messageRouter.nostrTransport?.isPeerReachable(stablePeerID) == true)
+            #expect(vm.unifiedPeerService.peers.contains(where: { $0.peerID == stablePeerID }))
+
+            // Execute `/block @<offlineContact>` with zero BLE session.
+            let blockResult = vm.commandProcessor.process("/block @\(uniqueNickname)")
+            if case .success(let msg) = blockResult {
+                #expect(msg?.contains(uniqueNickname) == true)
+            } else {
+                Issue.record("Expected /block to succeed for offline 64-hex contact, got \(blockResult)")
+            }
+
+            #expect(vm.identityManager.isBlocked(fingerprint: fingerprint))
+            #expect(vm.identityManager.isNostrBlocked(pubkeyHexLowercased: peerNostr.publicKeyHex.lowercased()))
+            #expect(vm.nostrPeerRouteStore.routes[noiseKey] == nil)
+            #expect(!vm.hasDirectNostrRoute(for: stablePeerID))
+            #expect(vm.messageRouter.nostrTransport?.isPeerReachable(stablePeerID) != true)
+            #expect(!vm.unifiedPeerService.peers.contains(where: { $0.peerID == stablePeerID }))
+
+            // Execute `/unblock @<offlineContact>` while still offline (and removed from favorites & route store).
+            let unblockResult = vm.commandProcessor.process("/unblock @\(uniqueNickname)")
+            if case .success(let msg) = unblockResult {
+                #expect(msg == "unblocked \(uniqueNickname)")
+            } else {
+                Issue.record("Expected /unblock to succeed for offline blocked contact, got \(unblockResult)")
+            }
+
+            #expect(!vm.identityManager.isBlocked(fingerprint: fingerprint))
+            #expect(!vm.identityManager.isNostrBlocked(pubkeyHexLowercased: peerNostr.publicKeyHex.lowercased()))
         }
-
-        // Unique 32-byte Noise key so parallel tests touching FavoritesPersistenceService.shared never collide.
-        var noiseKey = Data(count: 32)
-        for idx in 0..<32 { noiseKey[idx] = UInt8.random(in: 1...254) }
-        let fingerprint = noiseKey.sha256Fingerprint()
-        let peerNostr = try NostrIdentity.generate()
-        let uniqueNickname = "offlinePeer_\(UUID().uuidString.prefix(6))"
-
-        FavoritesPersistenceService.shared.establishMutualFavorite(
-            peerNoisePublicKey: noiseKey,
-            peerNostrPublicKey: peerNostr.npub,
-            peerNickname: uniqueNickname
-        )
-        defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
-
-        vm.nostrPeerRouteStore.upsert(
-            noisePublicKey: noiseKey,
-            nostrPubkey: peerNostr.npub,
-            nickname: uniqueNickname
-        )
-        vm.syncDirectNostrRoutes()
-        vm.unifiedPeerService.refreshPeers()
-
-        let stablePeerID = PeerID(hexData: noiseKey)
-        #expect(vm.meshService.getFingerprint(for: stablePeerID) == nil)
-        #expect(vm.nostrPeerRouteStore.routes[noiseKey] != nil)
-        #expect(vm.hasDirectNostrRoute(for: stablePeerID))
-        #expect(vm.messageRouter.nostrTransport?.isPeerReachable(stablePeerID) == true)
-        #expect(vm.unifiedPeerService.peers.contains(where: { $0.peerID == stablePeerID }))
-
-        // Execute `/block @<offlineContact>` with zero BLE session.
-        let blockResult = vm.commandProcessor.process("/block @\(uniqueNickname)")
-        if case .success(let msg) = blockResult {
-            #expect(msg?.contains(uniqueNickname) == true)
-        } else {
-            Issue.record("Expected /block to succeed for offline 64-hex contact, got \(blockResult)")
-        }
-
-        #expect(vm.identityManager.isBlocked(fingerprint: fingerprint))
-        #expect(vm.identityManager.isNostrBlocked(pubkeyHexLowercased: peerNostr.publicKeyHex.lowercased()))
-        #expect(vm.nostrPeerRouteStore.routes[noiseKey] == nil)
-        #expect(!vm.hasDirectNostrRoute(for: stablePeerID))
-        #expect(vm.messageRouter.nostrTransport?.isPeerReachable(stablePeerID) != true)
-        #expect(!vm.unifiedPeerService.peers.contains(where: { $0.peerID == stablePeerID }))
-
-        // Execute `/unblock @<offlineContact>` while still offline (and removed from favorites & route store).
-        let unblockResult = vm.commandProcessor.process("/unblock @\(uniqueNickname)")
-        if case .success(let msg) = unblockResult {
-            #expect(msg == "unblocked \(uniqueNickname)")
-        } else {
-            Issue.record("Expected /unblock to succeed for offline blocked contact, got \(unblockResult)")
-        }
-
-        #expect(!vm.identityManager.isBlocked(fingerprint: fingerprint))
-        #expect(!vm.identityManager.isNostrBlocked(pubkeyHexLowercased: peerNostr.publicKeyHex.lowercased()))
     }
 
     // MARK: - [M14 / #11-M5] `/hug` & `/slap` Across All Private Chat Types
 
     @Test("M14: /hug and /slap work in offline 64-hex DMs, GeoDMs, and Groups, and never misroute to a third peer")
     func hugAndSlapInPrivateChatsRouteViaSelectedConversation() async throws {
-        let (vm, transport, _, _, historyURL, defaults, suiteName) = makeIsolatedEnvironment()
-        defer {
-            try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
-            defaults.removePersistentDomain(forName: suiteName)
-        }
-        vm.nickname = "me"
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (vm, transport, _, _, historyURL, defaults, suiteName) = makeIsolatedEnvironment()
+            defer {
+                try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+            vm.nickname = "me"
 
-        // 1. Offline 64-hex favorite (meshService.peerNickname == nil): routes via MessageRouter & adds local confirmation.
-        var offlineKey = Data(count: 32)
-        for idx in 0..<32 { offlineKey[idx] = UInt8.random(in: 1...254) }
-        let offlinePeerID = PeerID(hexData: offlineKey)
-        let offlineNick = "diana_\(UUID().uuidString.prefix(5))"
-        FavoritesPersistenceService.shared.addFavorite(
-            peerNoisePublicKey: offlineKey,
-            peerNostrPublicKey: nil,
-            peerNickname: offlineNick
-        )
-        defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: offlineKey) }
-        vm.unifiedPeerService.refreshPeers()
-
-        #expect(transport.peerNickname(peerID: offlinePeerID) == nil)
-        vm.selectedPrivateChatPeer = offlinePeerID
-        let hugOffline = vm.commandProcessor.process("/hug @\(offlineNick)")
-        if case .handled = hugOffline {} else {
-            Issue.record("Expected .handled for /hug in offline 64-hex DM")
-        }
-        #expect(vm.privateChats[offlinePeerID]?.contains(where: { $0.content == "🫂 you hugged \(offlineNick)" }) == true)
-
-        // 2. Typing `/hug @otherPeer` while inside offlinePeerID's DM must stay in offlinePeerID, NEVER leak a PM to otherPeer!
-        let thirdPeerID = PeerID(str: "9988776655443322")
-        transport.connectedPeers.insert(thirdPeerID)
-        transport.peerNicknames[thirdPeerID] = "mallory"
-        transport.updatePeerSnapshots([
-            TransportPeerSnapshot(
-                peerID: thirdPeerID,
-                nickname: "mallory",
-                isConnected: true,
-                noisePublicKey: Data(repeating: 0x77, count: 32),
-                lastSeen: Date()
+            // 1. Offline 64-hex favorite (meshService.peerNickname == nil): routes via MessageRouter & adds local confirmation.
+            var offlineKey = Data(count: 32)
+            for idx in 0..<32 { offlineKey[idx] = UInt8.random(in: 1...254) }
+            let offlinePeerID = PeerID(hexData: offlineKey)
+            let offlineNick = "diana_\(UUID().uuidString.prefix(5))"
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: offlineKey,
+                peerNostrPublicKey: nil,
+                peerNickname: offlineNick
             )
-        ])
-        #expect(await TestHelpers.waitUntil(
-            { vm.unifiedPeerService.getPeer(by: thirdPeerID) != nil },
-            timeout: TestConstants.settleTimeout
-        ))
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: offlineKey) }
+            vm.unifiedPeerService.refreshPeers()
 
-        _ = vm.commandProcessor.process("/slap @mallory")
-        #expect(transport.sentPrivateMessages.filter { $0.peerID == thirdPeerID }.isEmpty)
-        #expect(vm.privateChats[offlinePeerID]?.contains(where: { $0.content.contains("you slapped mallory") }) == true)
+            #expect(transport.peerNickname(peerID: offlinePeerID) == nil)
+            vm.selectedPrivateChatPeer = offlinePeerID
+            let hugOffline = vm.commandProcessor.process("/hug @\(offlineNick)")
+            if case .handled = hugOffline {} else {
+                Issue.record("Expected .handled for /hug in offline 64-hex DM")
+            }
+            #expect(vm.privateChats[offlinePeerID]?.contains(where: { $0.content == "🫂 you hugged \(offlineNick)" }) == true)
 
-        // 3. GeoDM (`nostr_...`): queues GeoDM emote and adds local confirmation even when meshService has no entry.
-        let geoSender = try NostrIdentity.generate()
-        let geoPeerID = PeerID(nostr_: geoSender.publicKeyHex)
-        vm.registerGeoDMGeohash("u4pruydq", for: geoPeerID)
-        vm.registerNostrKeyMapping(geoSender.publicKeyHex, for: geoPeerID)
-        vm.geoNicknames[geoSender.publicKeyHex.lowercased()] = "geofriend"
-        vm.selectedPrivateChatPeer = geoPeerID
+            // 2. Typing `/hug @otherPeer` while inside offlinePeerID's DM must stay in offlinePeerID, NEVER leak a PM to otherPeer!
+            let thirdPeerID = PeerID(str: "9988776655443322")
+            transport.connectedPeers.insert(thirdPeerID)
+            transport.peerNicknames[thirdPeerID] = "mallory"
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: thirdPeerID,
+                    nickname: "mallory",
+                    isConnected: true,
+                    noisePublicKey: Data(repeating: 0x77, count: 32),
+                    lastSeen: Date()
+                )
+            ])
+            #expect(await TestHelpers.waitUntil(
+                { vm.unifiedPeerService.getPeer(by: thirdPeerID) != nil },
+                timeout: TestConstants.settleTimeout
+            ))
 
-        let hugGeo = vm.commandProcessor.process("/hug @geofriend")
-        if case .handled = hugGeo {} else {
-            Issue.record("Expected .handled for /hug in GeoDM")
+            _ = vm.commandProcessor.process("/slap @mallory")
+            #expect(transport.sentPrivateMessages.filter { $0.peerID == thirdPeerID }.isEmpty)
+            #expect(vm.privateChats[offlinePeerID]?.contains(where: { $0.content.contains("you slapped mallory") }) == true)
+
+            // 3. GeoDM (`nostr_...`): queues GeoDM emote and adds local confirmation even when meshService has no entry.
+            let geoSender = try NostrIdentity.generate()
+            let geoPeerID = PeerID(nostr_: geoSender.publicKeyHex)
+            vm.registerGeoDMGeohash("u4pruydq", for: geoPeerID)
+            vm.registerNostrKeyMapping(geoSender.publicKeyHex, for: geoPeerID)
+            vm.geoNicknames[geoSender.publicKeyHex.lowercased()] = "geofriend"
+            vm.selectedPrivateChatPeer = geoPeerID
+
+            let hugGeo = vm.commandProcessor.process("/hug @geofriend")
+            if case .handled = hugGeo {} else {
+                Issue.record("Expected .handled for /hug in GeoDM")
+            }
+            #expect(vm.privateChats[geoPeerID]?.contains(where: { $0.content == "🫂 you hugged geofriend" }) == true)
+
+            // 4. Private Group (`group_...`): seals and sends group emote to the group conversation.
+            let createRes = vm.groupCoordinator.createGroup(named: "Crew")
+            if case .error(let err) = createRes {
+                Issue.record("Failed to create test group: \(err)")
+            }
+            let groupPeerID = try #require(vm.selectedPrivateChatPeer)
+            #expect(groupPeerID.isGroup)
+            let slapGroup = vm.commandProcessor.process("/slap @me")
+            if case .handled = slapGroup {} else {
+                Issue.record("Expected .handled for /slap in group chat")
+            }
+            #expect(vm.privateChats[groupPeerID]?.contains(where: { $0.content == "* 🐟 me slaps me around a bit with a large trout *" }) == true)
         }
-        #expect(vm.privateChats[geoPeerID]?.contains(where: { $0.content == "🫂 you hugged geofriend" }) == true)
-
-        // 4. Private Group (`group_...`): seals and sends group emote to the group conversation.
-        let createRes = vm.groupCoordinator.createGroup(named: "Crew")
-        if case .error(let err) = createRes {
-            Issue.record("Failed to create test group: \(err)")
-        }
-        let groupPeerID = try #require(vm.selectedPrivateChatPeer)
-        #expect(groupPeerID.isGroup)
-        let slapGroup = vm.commandProcessor.process("/slap @me")
-        if case .handled = slapGroup {} else {
-            Issue.record("Expected .handled for /slap in group chat")
-        }
-        #expect(vm.privateChats[groupPeerID]?.contains(where: { $0.content == "* 🐟 me slaps me around a bit with a large trout *" }) == true)
     }
 
     // MARK: - [M15 / #11-M6] Nostr Delivery & Read Receipts Release BLE Media Reconnect-Retry Buffer
