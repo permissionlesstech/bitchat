@@ -135,6 +135,9 @@ final class ChatComposerCoordinator {
         // Fast reject: almost no message contains an `@`, so skip NSString
         // bridging, regex matching, and mesh peer dictionary copy on hot paths.
         guard content.utf8.contains(UInt8(ascii: "@")) else { return [] }
+        // NFC before matching so a typed combining accent and a stored
+        // precomposed nickname share one codepoint sequence.
+        let content = content.precomposedStringWithCanonicalMapping
         let regex = ChatViewModel.Patterns.mention
         let nsContent = content as NSString
         let matches = regex.matches(
