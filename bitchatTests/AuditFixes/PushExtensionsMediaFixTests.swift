@@ -25,10 +25,10 @@ import UIKit
 @Suite("Audit Fixes — Push, Extensions, SharedContent & Media", .serialized)
 struct PushExtensionsMediaFixTests {
 
-    // MARK: - H6: NSE Filtering Entitlement, Empty Suppression Content & `gw_oversized` Quiet Fallback
+    // MARK: - H6: NSE Entitlements, Empty Suppression Content & `gw_oversized` Quiet Fallback
 
-    @Test("H6: NSE entitlements include com.apple.developer.usernotifications.filtering")
-    func nseEntitlementsIncludeNotificationFiltering() throws {
+    @Test("H6: NSE entitlements plist parses cleanly with App Group and Keychain Access Group")
+    func nseEntitlementsIncludeSharedGroups() throws {
         let sourceFile = URL(fileURLWithPath: #filePath)
         let repoRoot = sourceFile
             .deletingLastPathComponent() // AuditFixes
@@ -41,7 +41,11 @@ struct PushExtensionsMediaFixTests {
         let plist = try #require(
             PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         )
-        #expect(plist["com.apple.developer.usernotifications.filtering"] as? Bool == true)
+        #expect(plist["com.apple.security.application-groups"] as? [String] == ["$(APP_GROUP_ID)"])
+        #expect(plist["keychain-access-groups"] as? [String] == ["$(AppIdentifierPrefix)$(PUSH_KEYCHAIN_GROUP)"])
+        // Restricted `com.apple.developer.usernotifications.filtering` stays omitted
+        // until Apple approves the capability for `chat.bitchat.NotificationServiceExtension`.
+        #expect(plist["com.apple.developer.usernotifications.filtering"] == nil)
     }
 
     @Test("H6: NotificationServiceProcessor.deliveryContent returns genuinely empty UNNotificationContent when suppressed and quiet passive fallback on gw_oversized")
