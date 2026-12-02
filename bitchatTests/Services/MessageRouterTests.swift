@@ -1693,6 +1693,56 @@ struct MessageRouterTests {
     }
 
     @Test @MainActor
+    func flushOverNostr_cancelsEarlierMeshFailoverTimer() async throws {
+        let peerID = PeerID(hexData: Data(repeating: 0xAB, count: 32))
+        let peerIdentity = try NostrIdentity.generate()
+        let senderIdentity = try NostrIdentity.generate()
+        let relaySubject = CurrentValueSubject<Bool, Never>(false)
+
+        var sendAttempts = 0
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { senderIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    sendAttempts += 1
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        nostr.updateAdditionalNostrRoutes([peerID: peerIdentity.publicKeyHex])
+        let ble = MockTransport()
+        ble.reachablePeers.insert(peerID)
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0
+        )
+
+        // Relays down: mesh first, and the failover timer is armed.
+        router.sendPrivate("hey there", to: peerID, recipientNickname: "Bob", messageID: "mesh-then-nostr-1")
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["mesh-then-nostr-1"])
+
+        // The BLE entry expires and a relay connects before the timer fires:
+        // the flush sends over Nostr, so the old timer must not send again.
+        ble.reachablePeers.remove(peerID)
+        relaySubject.send(true)
+        router.flushOutbox(for: peerID)
+
+        #expect(await TestHelpers.waitUntil({ sendAttempts >= 1 }, timeout: TestConstants.settleTimeout))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(sendAttempts == 1)
+    }
+
+    @Test @MainActor
     func nostrRetry_doesNotResendWhileRetryAwaitsRelayOK() async throws {
         let peerID = PeerID(hexData: Data(repeating: 0xAA, count: 32))
         let peerIdentity = try NostrIdentity.generate()

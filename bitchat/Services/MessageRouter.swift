@@ -1102,12 +1102,14 @@ final class MessageRouter {
         for peerID: PeerID,
         excluding transport: Transport
     ) {
+        // A newer send replaces an older timer, even a Nostr send that arms
+        // none; otherwise a stale mesh timer sends the same DM to Nostr again.
+        let key = PeerMessageKey(peerID: peerID, messageID: messageID)
+        connectedFailoverTasks.removeValue(forKey: key)?.cancel()
         guard !(transport is NostrTransport),
               transports.contains(where: { $0 !== transport }) else {
             return
         }
-        let key = PeerMessageKey(peerID: peerID, messageID: messageID)
-        connectedFailoverTasks.removeValue(forKey: key)?.cancel()
         let delayNs = UInt64(connectedTransportFailoverDelaySeconds * 1_000_000_000)
         connectedFailoverTasks[key] = Task { @MainActor [weak self, weak transport] in
             if delayNs > 0 {
