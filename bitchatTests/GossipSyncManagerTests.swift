@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 import BitFoundation
@@ -1293,6 +1294,119 @@ struct GossipSyncManagerTests {
         let routingPeerID = PeerID(hexData: expectedRoutingData)
         #expect(delegate.lastTarget == routingPeerID)
         #expect(requestSyncManager.isValidResponse(from: routingPeerID, isRSR: true))
+    }
+
+    @Test func packetStoreAndArchiveChargeRetainedCompressedBytesAndPreserveForeignSignatures() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bitchat-wire-archive-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archiveURL = dir.appendingPathComponent("archive.bin")
+
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let senderData = Data([0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80])
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+
+        func makeForeignSignedCompressedMessage(text: String, timestamp: UInt64) throws -> (BitchatPacket, Data) {
+            let payload = Data(text.utf8)
+            var stored = Data([0x01])
+            let len = UInt16(payload.count)
+            let nlen = ~len
+            stored.append(contentsOf: [UInt8(len & 0xFF), UInt8(len >> 8), UInt8(nlen & 0xFF), UInt8(nlen >> 8)])
+            stored.append(payload)
+
+            func buildFrame(ttl: UInt8, signature: Data?) -> Data {
+                var frame = Data([1, MessageType.message.rawValue, ttl])
+                var tsBE = timestamp.bigEndian
+                withUnsafeBytes(of: &tsBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+                var flags = BinaryProtocol.Flags.isCompressed
+                if signature != nil { flags |= BinaryProtocol.Flags.hasSignature }
+                frame.append(flags)
+                var lenBE = UInt16(2 + stored.count).bigEndian
+                withUnsafeBytes(of: &lenBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+                frame.append(senderData)
+                var origBE = UInt16(payload.count).bigEndian
+                withUnsafeBytes(of: &origBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+                frame.append(stored)
+                if let signature { frame.append(signature) }
+                return frame
+            }
+
+            let unsigned = buildFrame(ttl: 0, signature: nil)
+            // Pad using the 1.x signing rule to match a foreign client.
+            let targetBlock = [256, 512, 1024, 2048].first { unsigned.count + 16 <= $0 } ?? unsigned.count
+            var preimage = unsigned
+            let padLen = targetBlock - unsigned.count
+            if padLen > 0 && padLen <= 255 {
+                preimage.append(contentsOf: repeatElement(UInt8(padLen), count: padLen))
+            }
+            let signature = try signingKey.signature(for: preimage)
+            let wire = buildFrame(ttl: 5, signature: signature)
+            let packet = try #require(BinaryProtocol.decode(wire))
+            return (packet, signature)
+        }
+
+        let text1 = String(repeating: "alpha mesh message from android encoder ", count: 5) // 200B payload, 205B stored -> 405B retained
+        let text2 = String(repeating: "bravo mesh message from android encoder ", count: 5) // 200B payload, 205B stored -> 405B retained
+        let (pkt1, sig1) = try makeForeignSignedCompressedMessage(text: text1, timestamp: nowMs - 2_000)
+        let (pkt2, sig2) = try makeForeignSignedCompressedMessage(text: text2, timestamp: nowMs - 1_000)
+        #expect(pkt1.payload.count == 200)
+        #expect(pkt1.retainedPayloadBytes == 405)
+
+        // Budget of 500 bytes holds both decoded payloads (400B) if wire bytes
+        // were ignored, but only one packet when retained compressed bytes (405B) are charged.
+        var config = GossipSyncManager.Config()
+        config.seenCapacity = 10
+        config.messageByteBudget = 500
+        config.messageSyncIntervalSeconds = 0
+        config.fragmentSyncIntervalSeconds = 0
+        config.fileTransferSyncIntervalSeconds = 0
+        config.prekeyBundleSyncIntervalSeconds = 0
+        config.boardSyncIntervalSeconds = 0
+
+        let manager = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: config,
+            requestSyncManager: RequestSyncManager(),
+            archive: GossipMessageArchive(fileURL: archiveURL)
+        )
+        manager.onPublicPacketSeen(pkt1)
+        manager.onPublicPacketSeen(pkt2)
+        manager._performMaintenanceSynchronously(now: Date())
+
+        let livePackets = await withCheckedContinuation { continuation in
+            manager.collectPublicMessagePackets { continuation.resume(returning: $0) }
+        }
+        #expect(livePackets.count == 1)
+        #expect(livePackets[0].payload == pkt2.payload)
+
+        // Reload from disk archive: wire bytes must survive persistence so the
+        // foreign signature still verifies after restart, and restore enforces
+        // the same retained-byte budget when both frames are present on disk.
+        let archive = GossipMessageArchive(fileURL: archiveURL)
+        archive.save([
+            try #require(pkt1.toBinaryData(padding: false)),
+            try #require(pkt2.toBinaryData(padding: false))
+        ])
+
+        let restored = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: config,
+            requestSyncManager: RequestSyncManager(),
+            archive: GossipMessageArchive(fileURL: archiveURL)
+        )
+        let restoredPackets = await withCheckedContinuation { continuation in
+            restored.collectPublicMessagePackets { continuation.resume(returning: $0) }
+        }
+        #expect(restoredPackets.count == 1)
+        #expect(restoredPackets[0].payload == pkt2.payload)
+        #expect(restoredPackets[0].retainedPayloadBytes == 405)
+        #expect(restoredPackets[0].signingPreimagesForVerification().contains {
+            signingKey.publicKey.isValidSignature(sig2, for: $0)
+        })
+        #expect(!restoredPackets[0].signingPreimagesForVerification().contains {
+            signingKey.publicKey.isValidSignature(sig1, for: $0)
+        })
     }
 
 }

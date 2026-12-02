@@ -101,9 +101,9 @@ enum ImageContainerValidator {
     static let maxTotalPixels = ImageUtils.defaultMaxTotalPixels
     static let maxFrameCount = ImageUtils.defaultMaxFrameCount
 
-    private static let metadataOptions: CFDictionary = [
-        kCGImageSourceShouldCache: false
-    ] as CFDictionary
+    private static var metadataOptions: CFDictionary {
+        [kCGImageSourceShouldCache: false] as CFDictionary
+    }
 
     static func validate(data: Data, mime: MimeType) -> String? {
         guard let expectedUTI = expectedTypeIdentifier(for: mime) else {

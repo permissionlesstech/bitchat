@@ -87,17 +87,55 @@ final class SystemPTTChannelManager: ObservableObject {
     }
 
     private let channelNameCache = ChannelNameCache()
+    private let isRuntimeAvailable: () -> Bool
+
+    /// Returns `true` when Apple's iOS `PushToTalk` runtime classes are present.
+    /// When the iOS binary runs on Apple Silicon macOS, macOS ships an empty
+    /// stub `PushToTalk.framework` with no `PT*` classes; weak-linking prevents
+    /// a launch-time `dyld` abort, and this check prevents touching weak-imported
+    /// `PT*` symbols at runtime.
+    nonisolated static func defaultRuntimeAvailability() -> Bool {
+        #if canImport(PushToTalk)
+        return !ProcessInfo.processInfo.isiOSAppOnMac
+            && NSClassFromString("PTChannelManager") != nil
+            && NSClassFromString("PTChannelDescriptor") != nil
+            && NSClassFromString("PTParticipant") != nil
+        #else
+        return false
+        #endif
+    }
+
+    private static var iosOnlyUnavailableReason: String {
+        String(
+            localized: "walkie.system_ptt.ios_only",
+            defaultValue: "Lock-Screen PTT is available on iPhone.",
+            comment: "Status shown on platforms without iOS PushToTalk framework"
+        )
+    }
     #endif
 
     #if os(iOS) && canImport(PushToTalk)
-    private var channelManager: PTChannelManager?
-    private var delegateProxy: SystemPTTDelegateProxy?
+    // Type-erased storage keeps SystemPTTChannelManager's Swift class metadata
+    // free of direct references to weak-linked PushToTalk Objective-C classes.
+    private var channelManagerStorage: AnyObject?
+    private var delegateProxyStorage: AnyObject?
     private var pendingSystemTransmit = false
     private var isAudioSessionExternallyActive = false
     private var hasStartedSystemCapture = false
+
+    private var channelManager: PTChannelManager? {
+        guard isRuntimeAvailable() else { return nil }
+        return channelManagerStorage as? PTChannelManager
+    }
     #endif
 
+    #if os(iOS)
+    init(isRuntimeAvailable: @escaping () -> Bool = SystemPTTChannelManager.defaultRuntimeAvailability) {
+        self.isRuntimeAvailable = isRuntimeAvailable
+    }
+    #else
     private init() {}
+    #endif
 
     #if os(iOS)
     var isActive: Bool {
@@ -110,7 +148,9 @@ final class SystemPTTChannelManager: ObservableObject {
     /// background/restore transitions.
     func warmUpIfNeeded() {
         #if canImport(PushToTalk) && !targetEnvironment(simulator)
-        guard !TestEnvironment.isRunningTests, channelManager == nil else { return }
+        guard !TestEnvironment.isRunningTests,
+              isRuntimeAvailable(),
+              channelManagerStorage == nil else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -125,6 +165,12 @@ final class SystemPTTChannelManager: ObservableObject {
     /// Joins or switches the iOS system Push-to-Talk channel (Lock Screen /
     /// Dynamic Island Talk button).
     func joinChannel(_ info: SystemPTTChannelInfo) {
+        guard isRuntimeAvailable() else {
+            activeChannel = nil
+            status = .unavailable(reason: Self.iosOnlyUnavailableReason)
+            return
+        }
+
         guard !TestEnvironment.isRunningTests else {
             activeChannel = info
             status = .active(channelName: info.displayName)
@@ -164,13 +210,7 @@ final class SystemPTTChannelManager: ObservableObject {
             }
         }
         #else
-        status = .unavailable(
-            reason: String(
-                localized: "walkie.system_ptt.ios_only",
-                defaultValue: "Lock-Screen PTT is available on iPhone.",
-                comment: "Status shown on platforms without iOS PushToTalk framework"
-            )
-        )
+        status = .unavailable(reason: Self.iosOnlyUnavailableReason)
         #endif
     }
     #endif
@@ -202,6 +242,7 @@ final class SystemPTTChannelManager: ObservableObject {
     func reportRemoteSpeaker(_ nickname: String?) {
         #if os(iOS) && canImport(PushToTalk)
         guard !TestEnvironment.isRunningTests,
+              isRuntimeAvailable(),
               let manager = channelManager,
               let uuid = activeChannel?.channelUUID else { return }
         let participant: PTParticipant? = nickname.map {
@@ -239,8 +280,8 @@ final class SystemPTTChannelManager: ObservableObject {
             delegate: proxy,
             restorationDelegate: proxy
         )
-        self.delegateProxy = proxy
-        self.channelManager = manager
+        self.delegateProxyStorage = proxy
+        self.channelManagerStorage = manager
         return manager
     }
 

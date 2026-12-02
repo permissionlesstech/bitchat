@@ -8,6 +8,7 @@
 
 import CoreBluetooth
 import SwiftUI
+import Tor
 
 /// The degraded state a banner should surface, in priority order. Bluetooth
 /// outranks tor: without the radio the app's core promise (mesh) is dead,
@@ -35,10 +36,27 @@ enum ConnectivityIssue: Equatable {
     }
 }
 
+/// Tap behavior associated with a `ConnectivityIssue`.
+enum ConnectivityBannerAction: Equatable {
+    case openSettings(SystemSettings)
+    case retryTor
+    case none
+
+    static func resolve(for issue: ConnectivityIssue) -> ConnectivityBannerAction {
+        switch issue {
+        case .bluetoothOff: return .openSettings(.bluetoothPower)
+        case .bluetoothDenied: return .openSettings(.bluetooth)
+        case .torBlocked: return .retryTor
+        case .panicWipeBlocked, .bluetoothUnsupported: return .none
+        }
+    }
+}
+
 /// Persistent one-line banner under the header while connectivity is
 /// degraded or a panic wipe did not fully commit.
 struct ConnectivityStatusBanner: View {
     let issue: ConnectivityIssue
+    var onRetryTor: () -> Void = { TorManager.shared.retryBootstrap() }
     @ThemedPalette private var palette
 
     private var iconName: String {
@@ -89,24 +107,25 @@ struct ConnectivityStatusBanner: View {
 
     /// Bluetooth problems deep-link to where the fix actually lives —
     /// powered-off goes to the radio controls, denied to the privacy
-    /// permission pane. The tor stall and incomplete wipe have no settings
-    /// remedy, so those banners are inert.
-    private var settingsDestination: SystemSettings? {
-        switch issue {
-        case .bluetoothOff: return .bluetoothPower
-        case .bluetoothDenied: return .bluetooth
-        case .panicWipeBlocked, .bluetoothUnsupported, .torBlocked: return nil
-        }
+    /// permission pane. A Tor stall lets the user retry bootstrap in place.
+    private var bannerAction: ConnectivityBannerAction {
+        ConnectivityBannerAction.resolve(for: issue)
     }
 
     var body: some View {
         Group {
-            if let destination = settingsDestination {
+            switch bannerAction {
+            case .openSettings(let destination):
                 Button(action: { destination.open() }) {
                     label
                 }
                 .buttonStyle(.plain)
-            } else {
+            case .retryTor:
+                Button(action: onRetryTor) {
+                    label
+                }
+                .buttonStyle(.plain)
+            case .none:
                 label
             }
         }
@@ -119,6 +138,22 @@ struct ConnectivityStatusBanner: View {
             Text(message)
                 .bitchatFont(size: 11)
                 .fixedSize(horizontal: false, vertical: true)
+            if bannerAction == .retryTor {
+                Spacer(minLength: 6)
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.clockwise")
+                        .bitchatFont(size: 10, weight: .semibold)
+                    Text(
+                        String(
+                            localized: "location_notes.action.retry",
+                            defaultValue: "Retry",
+                            comment: "Button label to retry connecting"
+                        )
+                    )
+                    .bitchatFont(size: 11, weight: .semibold)
+                }
+                .fixedSize()
+            }
         }
         .foregroundColor(palette.alertRed)
         .frame(maxWidth: .infinity, alignment: .leading)

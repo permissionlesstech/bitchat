@@ -76,7 +76,7 @@ struct FriendInvite: Equatable, Sendable {
     ) -> FriendInvite? {
         guard noisePublicKey.count == 32,
               signingPublicKey.count == 32,
-              let normalizedNpub = normalizeNostrNpub(nostrIdentity.npub),
+              let normalizedNpub = FavoritesPersistenceService.normalizeNostrNpub(nostrIdentity.npub),
               let schnorrKey = try? nostrIdentity.schnorrSigningKey() else {
             return nil
         }
@@ -161,10 +161,11 @@ struct FriendInvite: Equatable, Sendable {
         )
     }
 
-    /// Encodes a backwards-compatible `[FAVORITED]` Nostr notification carrying
-    /// this user's cryptographically bound Noise + Ed25519 + Nostr identity so
-    /// a remote friend who has never met us over BLE can verify and record our
-    /// full identity. Legacy 1.x clients split on `:` and read only `parts[1]`.
+    /// Encodes a backwards-compatible `[FAVORITED]` notification carrying this
+    /// user's cryptographically bound Noise + Ed25519 + Nostr identity. It is
+    /// sent as a Nostr invite acceptance, as the mesh `[FAVORITED]`, and inside
+    /// the `nostrRouteExchange` Noise payload. iOS 1.x clients split on `:` and
+    /// read only `parts[1]`.
     func favoriteAcceptancePayload() -> String {
         let k = Base64URLCoding.encode(noisePublicKey)
         let s = Base64URLCoding.encode(signingPublicKey)
@@ -173,7 +174,7 @@ struct FriendInvite: Equatable, Sendable {
     }
 
     /// Parses and verifies the optional signed identity bundle appended to a
-    /// `[FAVORITED]` Nostr notification. When `expectedSenderPubkeyHex` is
+    /// `[FAVORITED]` notification (Nostr or mesh). When `expectedSenderPubkeyHex` is
     /// provided (the NIP-17 authenticated sender), the embedded `npub` must
     /// match it exactly so a sender cannot claim another person's `npub`.
     static func parseFavoriteAcceptancePayload(
@@ -184,7 +185,7 @@ struct FriendInvite: Equatable, Sendable {
         guard content.hasPrefix("[FAVORITED]:") else { return nil }
         let parts = content.split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count >= 5,
-              let normalizedNpub = normalizeNostrNpub(String(parts[1])),
+              let normalizedNpub = FavoritesPersistenceService.normalizeNostrNpub(String(parts[1])),
               let noiseKey = Base64URLCoding.decode(String(parts[2])),
               noiseKey.count == 32,
               let signingKey = Base64URLCoding.decode(String(parts[3])),
@@ -273,7 +274,7 @@ struct FriendInvite: Equatable, Sendable {
               let signingKey = Base64URLCoding.decode(signingEncoded),
               signingKey.count == 32,
               let rawNostr = params["p"],
-              let normalizedNpub = normalizeNostrNpub(rawNostr),
+              let normalizedNpub = FavoritesPersistenceService.normalizeNostrNpub(rawNostr),
               let bindingEncoded = params["b"],
               let bindingSig = Base64URLCoding.decode(bindingEncoded),
               bindingSig.count == 64,
@@ -298,7 +299,7 @@ struct FriendInvite: Equatable, Sendable {
     private func buildURL(scheme: String, host: String, path: String) -> URL? {
         guard noisePublicKey.count == 32,
               signingPublicKey.count == 32,
-              Self.normalizeNostrNpub(nostrNpub) != nil,
+              FavoritesPersistenceService.normalizeNostrNpub(nostrNpub) != nil,
               bindingSignature.count == 64,
               Self.verifyBinding(
                   noisePublicKey: noisePublicKey,
@@ -328,21 +329,5 @@ struct FriendInvite: Equatable, Sendable {
     private static func sanitizedNickname(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "friend" : String(trimmed.prefix(Self.maxNicknameLength))
-    }
-
-    private static func normalizeNostrNpub(_ raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased().hasPrefix("npub1") {
-            guard let (hrp, data) = try? Bech32.decode(trimmed.lowercased()),
-                  hrp == "npub",
-                  data.count == 32 else {
-                return nil
-            }
-            return trimmed.lowercased()
-        }
-        if trimmed.count == 64, let hexData = Data(hexString: trimmed), hexData.count == 32 {
-            return try? Bech32.encode(hrp: "npub", data: hexData)
-        }
-        return nil
     }
 }

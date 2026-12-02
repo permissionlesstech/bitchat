@@ -20,7 +20,7 @@ import Foundation
 /// until-first-unlock file protection is the right at-rest posture — the
 /// file must also load during a locked-background restoration relaunch.
 /// Wiped on panic via the dedup service's clear paths.
-final class NostrProcessedEventStore {
+final class NostrProcessedEventStore: @unchecked Sendable {
     private enum LoadResult {
         case loaded([String])
         case transientError
@@ -54,20 +54,33 @@ final class NostrProcessedEventStore {
         self.readData = readData
     }
 
+    struct AsyncLoadResult: Sendable {
+        let eventIDs: [String]
+        let didFailTransiently: Bool
+    }
+
     #if DEBUG
     /// Processed event IDs, oldest first (insertion order).
     func load() -> [String] {
         ioQueue.sync {
-            loadAndFlushDeferredLocked()
+            loadAndFlushOutcomeLocked().eventIDs
         }
     }
     #endif
 
+    /// Loads processed event IDs asynchronously on the utility I/O queue,
+    /// also reporting whether a transient read error occurred.
+    func loadAsyncOutcome(completion: @escaping @Sendable (AsyncLoadResult) -> Void) {
+        ioQueue.async { [self] in
+            completion(loadAndFlushOutcomeLocked())
+        }
+    }
+
     /// Loads processed event IDs asynchronously on the utility I/O queue so
     /// cold launch does not block the main actor on disk I/O + JSON decoding.
     func loadAsync(completion: @escaping @Sendable ([String]) -> Void) {
-        ioQueue.async { [self] in
-            completion(loadAndFlushDeferredLocked())
+        loadAsyncOutcome { outcome in
+            completion(outcome.eventIDs)
         }
     }
 
@@ -113,13 +126,18 @@ final class NostrProcessedEventStore {
         ids.removeFirst(overflow)
     }
 
-    private func loadAndFlushDeferredLocked() -> [String] {
+    private func loadAndFlushOutcomeLocked() -> AsyncLoadResult {
         switch loadBaseLocked() {
         case .loaded(let ids):
-            guard !deferredIDs.isEmpty else { return ids }
-            return mergeAndSaveLocked(base: ids, additionalIDs: [], cap: deferredCap)
+            guard !deferredIDs.isEmpty else {
+                return AsyncLoadResult(eventIDs: ids, didFailTransiently: false)
+            }
+            return AsyncLoadResult(
+                eventIDs: mergeAndSaveLocked(base: ids, additionalIDs: [], cap: deferredCap),
+                didFailTransiently: false
+            )
         case .transientError:
-            return []
+            return AsyncLoadResult(eventIDs: [], didFailTransiently: true)
         }
     }
 

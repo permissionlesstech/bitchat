@@ -504,4 +504,45 @@ struct ChatTransportEventCoordinatorContextTests {
         #expect(context.handledPrivateMessages.count == 1)
         #expect(context.meshDeliveryAcks.count == 1)
     }
+
+    @Test @MainActor
+    func didConnectAndDisconnect_ignoresEmptyNoiseKeyAndFallsBackToUnifiedPeerKey() {
+        let context = MockChatTransportEventContext()
+        let coordinator = ChatTransportEventCoordinator(context: context)
+        let peerID = PeerID(str: "1122334455667788")
+        let validNoiseKey = Data(repeating: 0xEF, count: 32)
+        let stablePeerID = PeerID(hexData: validNoiseKey)
+
+        // Connect before the peer's Noise key is known (empty Data): must not
+        // poison the stable-ID cache with an empty PeerID.
+        context.peersByID[peerID] = BitchatPeer(peerID: peerID, noisePublicKey: Data(), nickname: "lulu")
+        coordinator.didConnectToPeerSynchronously(peerID)
+        #expect(context.stablePeerIDCache[peerID] == nil)
+
+        // Later the unified peer learns the valid 32-byte Noise key, and then
+        // BLE disconnects after the Noise session was already cleared.
+        context.peersByID[peerID] = BitchatPeer(peerID: peerID, noisePublicKey: validNoiseKey, nickname: "lulu")
+        context.selectedPrivateChatPeer = peerID
+        context.privateChats[peerID] = [
+            BitchatMessage(
+                id: "bridged-1",
+                sender: "lulu",
+                content: "still here",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "me",
+                senderPeerID: peerID,
+                isBridged: true
+            )
+        ]
+
+        coordinator.didDisconnectFromPeerSynchronously(peerID)
+
+        #expect(context.selectedPrivateChatPeer == stablePeerID)
+        #expect(context.privateChats[peerID] == nil)
+        #expect(context.privateChats[stablePeerID]?.map(\.id) == ["bridged-1"])
+        #expect(context.privateChats[stablePeerID]?.first?.isBridged == true)
+        #expect(context.failedOverOutboxAliases == [[peerID, stablePeerID]])
+    }
 }

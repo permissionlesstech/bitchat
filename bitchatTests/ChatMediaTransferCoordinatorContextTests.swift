@@ -238,7 +238,7 @@ private final class MockChatMediaTransferContext: ChatMediaTransferContext {
 
     func persistDeletedPrivateMedia(
         messageIDs: [String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         persistedDeletionBatches.append(messageIDs)
         if deferDeletedMediaPersistence {
@@ -256,6 +256,22 @@ private final class MockChatMediaTransferContext: ChatMediaTransferContext {
         guard !pendingDeletionCompletions.isEmpty else { return }
         let completion = pendingDeletionCompletions.removeFirst()
         completion(result ?? deletedMediaPersistenceResult)
+    }
+
+    var bleMediaReachableOverride: Bool?
+    var nostrIdentityForMedia: NostrIdentity?
+    private(set) var sentRemoteEncryptedMediaMarkers: [(marker: String, peerID: PeerID)] = []
+
+    func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool {
+        bleMediaReachableOverride ?? !peerID.isGroup
+    }
+
+    func currentNostrIdentityForMedia() -> NostrIdentity? {
+        nostrIdentityForMedia
+    }
+
+    func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID) {
+        sentRemoteEncryptedMediaMarkers.append((marker, peerID))
     }
 }
 
@@ -1894,6 +1910,146 @@ struct ChatMediaTransferCoordinatorContextTests {
         try imageBytes.write(to: outputURL, options: .atomic)
         try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: outputURL.path)
         #expect(cache.cachedImage(for: outputURL, maxPixelSize: 64) == nil)
+    }
+
+    @Test @MainActor
+    func offlineGroupMediaSendAndTransferProgressEventsUpdateDeliveryStatus() async throws {
+        let context = MockChatMediaTransferContext()
+        let coordinator = ChatMediaTransferCoordinator(context: context)
+        let groupPeer = PeerID(str: "group_" + String(repeating: "a", count: 32))
+        context.selectedPrivateChatPeer = groupPeer
+
+        // 1. Offline group classic voice note (not live-streamed ptt_) fails honestly.
+        let classicURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice_classic_\(UUID().uuidString).m4a")
+        try (Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypM4A voice".utf8)).write(to: classicURL)
+        defer { try? FileManager.default.removeItem(at: classicURL) }
+        coordinator.sendVoiceNote(at: classicURL)
+        #expect(await TestHelpers.waitUntil(
+            {
+                context.deliveryStatusUpdates.contains {
+                    if case .failed = $0.status { return true }
+                    return false
+                }
+            },
+            timeout: TestConstants.longTimeout
+        ))
+
+        // 2. Offline group live-streamed PTT voice burst (`voice_<16hex>...`) marks `.sent`.
+        let burstFileName = "voice_0123456789abcdef_live.m4a"
+        let liveURL = FileManager.default.temporaryDirectory.appendingPathComponent(burstFileName)
+        try (Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypM4A live".utf8)).write(to: liveURL)
+        defer { try? FileManager.default.removeItem(at: liveURL) }
+        coordinator.sendVoiceNote(at: liveURL)
+        #expect(await TestHelpers.waitUntil(
+            { context.deliveryStatusUpdates.contains { $0.status == .sent } },
+            timeout: TestConstants.longTimeout
+        ))
+
+        // 3. handleTransferEvent(.started, .updated, .completed) drives progress -> .sent on a tracked transfer.
+        let meshPeer = PeerID(str: "aabbccddeeff0011")
+        context.selectedPrivateChatPeer = meshPeer
+        let meshURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice_progress_\(UUID().uuidString).m4a")
+        try (Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypM4A mesh".utf8)).write(to: meshURL)
+        defer { try? FileManager.default.removeItem(at: meshURL) }
+
+        coordinator.sendVoiceNote(at: meshURL)
+        #expect(await TestHelpers.waitUntil({ context.privateFileSends.count == 1 }, timeout: TestConstants.longTimeout))
+        let transferID = try #require(context.privateFileSends.first?.transferId)
+        let messageID = try #require(coordinator.transferIdToMessageIDs[transferID]?.first)
+
+        coordinator.handleTransferEvent(.started(id: transferID, totalFragments: 4))
+        coordinator.handleTransferEvent(.updated(id: transferID, sentFragments: 2, totalFragments: 4))
+        coordinator.handleTransferEvent(.completed(id: transferID, totalFragments: 4))
+
+        let updates = context.deliveryStatusUpdates.filter { $0.messageID == messageID }.map(\.status)
+        #expect(updates.contains(.partiallyDelivered(reached: 0, total: 4)))
+        #expect(updates.contains(.partiallyDelivered(reached: 2, total: 4)))
+        #expect(updates.contains(.sent))
+        #expect(coordinator.transferIdToMessageIDs[transferID] == nil)
+    }
+
+    @Test @MainActor
+    func sendEncryptedRemoteMedia_uploadsViaInjectedBlossomServiceAndHandlesFailure() async throws {
+        let senderIdentity = try NostrIdentity.generate()
+        let remotePeer = PeerID(nostr_: senderIdentity.publicKeyHex)
+        let suiteName = "blossom-coordinator-di-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let statusBox = LockBox<Int>(200)
+        let uploadCount = LockBox<Int>(0)
+        let blossom = BlossomMediaService(
+            defaults: defaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: { true },
+                isNetworkActivationAllowed: { true },
+                performRequest: { _, _ in
+                    uploadCount.set(uploadCount.get() + 1)
+                    let status = statusBox.get()
+                    guard (200...299).contains(status) else {
+                        return (Data(), status)
+                    }
+                    let json = "{\"url\":\"https://blossom.primal.net/encrypted-blob-1.bin\"}"
+                    return (Data(json.utf8), status)
+                },
+                now: Date.init
+            )
+        )
+
+        let context = MockChatMediaTransferContext()
+        context.selectedPrivateChatPeer = remotePeer
+        context.bleMediaReachableOverride = false
+        context.nostrIdentityForMedia = senderIdentity
+
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            prepareVoiceNotePacket: { url in
+                let bytes = Data("encrypted-remote-voice-note".utf8)
+                return BitchatFilePacket(
+                    fileName: url.lastPathComponent,
+                    fileSize: UInt64(bytes.count),
+                    mimeType: "audio/mp4",
+                    content: bytes
+                )
+            },
+            blossomMediaService: blossom
+        )
+
+        // 1. Success path: uploads via injected Blossom service, removes placeholder, and sends marker.
+        let okURL = try makeCoordinatorVoiceURL(fileName: "remote_ok.m4a")
+        defer { try? FileManager.default.removeItem(at: okURL.deletingLastPathComponent()) }
+        coordinator.sendVoiceNote(at: okURL)
+
+        #expect(await TestHelpers.waitUntil(
+            { !context.sentRemoteEncryptedMediaMarkers.isEmpty },
+            timeout: TestConstants.longTimeout
+        ))
+        #expect(uploadCount.get() == 1)
+        let sent = try #require(context.sentRemoteEncryptedMediaMarkers.first)
+        #expect(sent.peerID == remotePeer)
+        let decoded = try #require(EncryptedRemoteMedia.parseMarker(from: sent.marker))
+        #expect(decoded.u == "https://blossom.primal.net/encrypted-blob-1.bin")
+        #expect(decoded.m == "audio/mp4")
+        #expect(context.outgoingMediaRemovals.count == 1)
+
+        // 2. Failure path: HTTP 500 surfaces `.failed` delivery status on the placeholder.
+        statusBox.set(500)
+        let failURL = try makeCoordinatorVoiceURL(fileName: "remote_fail.m4a")
+        defer { try? FileManager.default.removeItem(at: failURL.deletingLastPathComponent()) }
+        coordinator.sendVoiceNote(at: failURL)
+
+        #expect(await TestHelpers.waitUntil(
+            {
+                context.deliveryStatusUpdates.contains {
+                    if case .failed = $0.status { return true }
+                    return false
+                }
+            },
+            timeout: TestConstants.longTimeout
+        ))
+        #expect(uploadCount.get() == 2)
     }
 }
 

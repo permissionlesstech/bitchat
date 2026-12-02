@@ -8,7 +8,7 @@
 
 import BitFoundation
 import Foundation
-import UserNotifications
+@preconcurrency import UserNotifications
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -44,9 +44,9 @@ final class NotificationPostGeneration: @unchecked Sendable {
     }
 }
 
-final class NotificationService {
-    struct Dependencies {
-        var requestAuthorization: (UNAuthorizationOptions, @escaping (Bool, Error?) -> Void) -> Void
+final class NotificationService: @unchecked Sendable {
+    struct Dependencies: @unchecked Sendable {
+        var requestAuthorization: (UNAuthorizationOptions, @escaping @Sendable (Bool, Error?) -> Void) -> Void
         var deliver: (UNNotificationRequest) -> Void
         var setCategories: (Set<UNNotificationCategory>) -> Void
         var removeAllDelivered: () -> Void

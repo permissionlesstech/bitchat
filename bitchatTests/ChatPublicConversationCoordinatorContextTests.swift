@@ -817,4 +817,39 @@ struct ChatPublicConversationCoordinatorContextTests {
         }
         #expect(context.enqueuedMessageIDs.count == 10)
     }
+
+    @Test @MainActor
+    func clearCurrentPublicTimeline_meshPurgesArchiveButLocationPreservesMeshArchive() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+
+        // 1. Clearing a location channel clears only that location timeline and never purges mesh archives.
+        let channel = GeohashChannel(level: .city, geohash: "u4pru")
+        let geoConv = ConversationID(channelID: .location(channel))
+        context.activeChannel = .location(channel)
+        context.conversations[geoConv] = [makePublicMessage(id: "geo-1", content: "in city")]
+        context.conversations[.mesh] = [makePublicMessage(id: "mesh-1", content: "on mesh")]
+
+        coordinator.addGeohashOnlySystemMessage("live geo notice")
+        #expect(context.publicMessages(in: geoConv).last?.content == "live geo notice")
+
+        coordinator.clearCurrentPublicTimeline()
+        #expect(context.publicMessages(in: geoConv).isEmpty)
+        #expect(context.publicMessages(in: .mesh).count == 1)
+        #expect(context.archivePurgeCount == 0)
+
+        // 2. Clearing mesh clears .mesh timeline and purges archived public messages.
+        context.activeChannel = .mesh
+        coordinator.addMeshOnlySystemMessage("mesh notice")
+        #expect(context.publicMessages(in: .mesh).count == 2)
+
+        coordinator.clearCurrentPublicTimeline()
+        #expect(context.publicMessages(in: .mesh).isEmpty)
+        #expect(context.archivePurgeCount == 1)
+
+        // 3. sendPublicRaw targeting a location channel does not route over mesh transport.
+        coordinator.sendPublicRaw("hello geo", to: .location(channel))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        #expect(context.sentMeshMessages.isEmpty)
+    }
 }

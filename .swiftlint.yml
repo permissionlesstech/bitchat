@@ -2,6 +2,7 @@
 # (CI checkouts are fresh, so this only matters in a working tree).
 excluded:
   - .build
+  - .build-perf
   - .claude
   - .device-lab
   - .swiftpm
@@ -9,6 +10,7 @@ excluded:
   - DerivedData
   - build
   - localPackages/*/.build
+  - push-gateway/.build
 
 disabled_rules:
   - line_length
@@ -16,7 +18,6 @@ disabled_rules:
   - identifier_name
   - statement_position
   - implicit_optional_initialization
-  - force_try
   - vertical_whitespace
   - for_where
   - control_statement

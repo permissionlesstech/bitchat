@@ -108,7 +108,7 @@ protocol PrivateMediaDeletionPersisting: AnyObject {
     func persistDeletedPrivateMedia(
         messageIDs: [String],
         payloadRelativePaths: [String: String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
 
     /// Unlinks a legacy (non-stable-ID) incoming payload whose bubble was

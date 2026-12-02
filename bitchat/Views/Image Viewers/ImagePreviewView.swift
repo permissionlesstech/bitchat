@@ -32,13 +32,14 @@ struct PresentedImagePreview: Identifiable, Equatable {
 /// modal boundary (root view, DM/people sheet, or contact detail sheet), so
 /// opening an image always presents directly on top of the active surface
 /// instead of deadlocking behind an open parent sheet.
-struct OpenImagePreviewAction {
-    private let handler: (URL) -> Void
+struct OpenImagePreviewAction: Sendable {
+    private let handler: @MainActor @Sendable (URL) -> Void
 
-    init(_ handler: @escaping (URL) -> Void = { _ in }) {
+    init(_ handler: @escaping @MainActor @Sendable (URL) -> Void = { _ in }) {
         self.handler = handler
     }
 
+    @MainActor
     func callAsFunction(_ url: URL) {
         handler(url)
     }
@@ -74,6 +75,11 @@ private struct ImagePreviewHostModifier: ViewModifier {
             })
             .onChange(of: presentedImage != nil) { _, newValue in
                 isPresented?.wrappedValue = newValue
+            }
+            .onChange(of: isPresented?.wrappedValue ?? false) { _, newValue in
+                if !newValue && presentedImage != nil {
+                    presentedImage = nil
+                }
             }
             .onDisappear {
                 if isPresented?.wrappedValue == true {
@@ -205,12 +211,16 @@ struct ImagePreviewView: View {
     #endif
     @State private var loadFailed = false
     @State private var isChromeVisible = true
-    @State private var zoomScale: CGFloat = ImagePreviewZoomPolicy.minScale
     @State private var lastZoomScale: CGFloat = ImagePreviewZoomPolicy.minScale
-    @State private var panOffset: CGSize = .zero
     @State private var lastPanOffset: CGSize = .zero
-    @State private var dismissDragOffset: CGSize = .zero
-    @State private var isDraggingToDismiss = false
+    // Gesture-driven transient state uses `@GestureState` so system gesture
+    // cancellation (Control Center, Notification Center, incoming call) always
+    // resets cleanly instead of trapping the overlay hidden or stuck mid-drag.
+    @GestureState private var activeMagnification: CGFloat = 1.0
+    @GestureState private var isPinchActive = false
+    @GestureState private var activePanDelta: CGSize = .zero
+    @GestureState private var activeDismissTranslation: CGSize = .zero
+    @GestureState private var isDismissDragActive = false
 
     init(url: URL) {
         self.url = url
@@ -226,22 +236,56 @@ struct ImagePreviewView: View {
         _platformImage = State(initialValue: seeded)
     }
 
+    private var effectiveZoomScale: CGFloat {
+        guard isPinchActive else { return lastZoomScale }
+        let raw = lastZoomScale * activeMagnification
+        return min(
+            max(raw, ImagePreviewZoomPolicy.rubberBandMinScale),
+            ImagePreviewZoomPolicy.maxScale
+        )
+    }
+
     private var isZoomed: Bool {
-        zoomScale > ImagePreviewZoomPolicy.zoomedThreshold
+        effectiveZoomScale > ImagePreviewZoomPolicy.zoomedThreshold
+    }
+
+    private var effectiveDismissOffset: CGSize {
+        guard isDismissDragActive, !isPinchActive else { return .zero }
+        return CGSize(
+            width: activeDismissTranslation.width * 0.35,
+            height: max(0, activeDismissTranslation.height)
+        )
     }
 
     private var backdropOpacity: Double {
-        ImagePreviewZoomPolicy.dismissBackdropOpacity(for: dismissDragOffset.height)
+        ImagePreviewZoomPolicy.dismissBackdropOpacity(for: effectiveDismissOffset.height)
     }
 
     private var activeImageSize: CGSize {
         platformImage?.size ?? .zero
     }
 
+    private func effectivePanOffset(in containerSize: CGSize) -> CGSize {
+        guard isZoomed || isPinchActive else { return .zero }
+        let proposed = CGSize(
+            width: lastPanOffset.width + activePanDelta.width,
+            height: lastPanOffset.height + activePanDelta.height
+        )
+        return ImagePreviewZoomPolicy.clampedOffset(
+            proposed,
+            scale: effectiveZoomScale,
+            imageSize: activeImageSize,
+            containerSize: containerSize
+        )
+    }
+
     var body: some View {
         GeometryReader { proxy in
             let containerSize = proxy.size
-            let dragScale = ImagePreviewZoomPolicy.dismissScale(for: dismissDragOffset.height)
+            let dismissOffset = effectiveDismissOffset
+            let panOffset = effectivePanOffset(in: containerSize)
+            let dragScale = ImagePreviewZoomPolicy.dismissScale(for: dismissOffset.height)
+            let hidingChromeForDrag = isDismissDragActive && !isPinchActive
 
             ZStack {
                 Color.black
@@ -254,6 +298,8 @@ struct ImagePreviewView: View {
                             .resizable()
                             .aspectRatio(contentMode: .fit)
                             .frame(maxWidth: containerSize.width, maxHeight: containerSize.height)
+                            .accessibilityLabel(String(localized: "media.image.accessibility.preview", defaultValue: "Full-screen photo", comment: "Accessibility label for the full-screen image preview"))
+                            .accessibilityAddTraits(.isImage)
                     } else if loadFailed {
                         VStack(spacing: 10) {
                             Image(systemName: "photo")
@@ -275,10 +321,10 @@ struct ImagePreviewView: View {
                             .tint(.white)
                     }
                 }
-                .scaleEffect(zoomScale * dragScale)
+                .scaleEffect(effectiveZoomScale * dragScale)
                 .offset(
-                    x: panOffset.width + dismissDragOffset.width,
-                    y: panOffset.height + dismissDragOffset.height
+                    x: panOffset.width + dismissOffset.width,
+                    y: panOffset.height + dismissOffset.height
                 )
                 .frame(width: containerSize.width, height: containerSize.height)
                 .contentShape(Rectangle())
@@ -297,37 +343,34 @@ struct ImagePreviewView: View {
                 )
                 .simultaneousGesture(
                     MagnifyGesture()
-                        .onChanged { value in
-                            guard platformImage != nil, !isDraggingToDismiss else { return }
+                        .updating($isPinchActive) { _, state, _ in
+                            guard platformImage != nil, !isDismissDragActive else { return }
+                            state = true
+                        }
+                        .updating($activeMagnification) { value, state, _ in
+                            guard platformImage != nil, !isDismissDragActive else { return }
+                            state = value.magnification
+                        }
+                        .onEnded { value in
+                            guard platformImage != nil, !isDismissDragActive else { return }
                             let raw = lastZoomScale * value.magnification
                             let nextScale = min(
                                 max(raw, ImagePreviewZoomPolicy.rubberBandMinScale),
                                 ImagePreviewZoomPolicy.maxScale
                             )
-                            zoomScale = nextScale
-                            panOffset = ImagePreviewZoomPolicy.clampedOffset(
-                                lastPanOffset,
-                                scale: nextScale,
-                                imageSize: activeImageSize,
-                                containerSize: containerSize
-                            )
-                        }
-                        .onEnded { _ in
-                            guard platformImage != nil else { return }
-                            if zoomScale <= ImagePreviewZoomPolicy.zoomedThreshold {
+                            if nextScale <= ImagePreviewZoomPolicy.zoomedThreshold {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                                     resetZoom()
                                 }
                             } else {
-                                lastZoomScale = zoomScale
                                 let clamped = ImagePreviewZoomPolicy.clampedOffset(
-                                    panOffset,
-                                    scale: zoomScale,
+                                    lastPanOffset,
+                                    scale: nextScale,
                                     imageSize: activeImageSize,
                                     containerSize: containerSize
                                 )
                                 withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
-                                    panOffset = clamped
+                                    lastZoomScale = nextScale
                                     lastPanOffset = clamped
                                 }
                             }
@@ -335,49 +378,48 @@ struct ImagePreviewView: View {
                 )
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 8)
-                        .onChanged { value in
-                            if isZoomed {
+                        .updating($activePanDelta) { value, state, _ in
+                            guard lastZoomScale > ImagePreviewZoomPolicy.zoomedThreshold || isPinchActive else { return }
+                            state = value.translation
+                        }
+                        .updating($isDismissDragActive) { value, state, _ in
+                            #if os(iOS)
+                            guard !isPinchActive, lastZoomScale <= ImagePreviewZoomPolicy.zoomedThreshold else { return }
+                            if state || (value.translation.height > 0 && abs(value.translation.height) >= abs(value.translation.width) * 0.8) {
+                                state = true
+                            }
+                            #endif
+                        }
+                        .updating($activeDismissTranslation) { value, state, _ in
+                            #if os(iOS)
+                            guard !isPinchActive, lastZoomScale <= ImagePreviewZoomPolicy.zoomedThreshold else { return }
+                            if value.translation.height > 0 && abs(value.translation.height) >= abs(value.translation.width) * 0.8 || state != .zero {
+                                state = value.translation
+                            }
+                            #endif
+                        }
+                        .onEnded { value in
+                            guard !isPinchActive else { return }
+                            if lastZoomScale > ImagePreviewZoomPolicy.zoomedThreshold {
                                 let proposed = CGSize(
                                     width: lastPanOffset.width + value.translation.width,
                                     height: lastPanOffset.height + value.translation.height
                                 )
-                                panOffset = ImagePreviewZoomPolicy.clampedOffset(
+                                lastPanOffset = ImagePreviewZoomPolicy.clampedOffset(
                                     proposed,
-                                    scale: zoomScale,
+                                    scale: lastZoomScale,
                                     imageSize: activeImageSize,
                                     containerSize: containerSize
                                 )
                             } else {
                                 #if os(iOS)
-                                if !isDraggingToDismiss {
-                                    guard value.translation.height > 0,
-                                          abs(value.translation.height) >= abs(value.translation.width) * 0.8 else {
-                                        return
-                                    }
-                                    isDraggingToDismiss = true
-                                }
-                                dismissDragOffset = CGSize(
-                                    width: value.translation.width * 0.35,
-                                    height: max(0, value.translation.height)
-                                )
-                                #endif
-                            }
-                        }
-                        .onEnded { value in
-                            if isZoomed {
-                                lastPanOffset = panOffset
-                            } else if isDraggingToDismiss {
-                                #if os(iOS)
-                                if ImagePreviewZoomPolicy.shouldDismiss(
-                                    translation: value.translation,
-                                    predictedEndTranslation: value.predictedEndTranslation
-                                ) {
+                                if value.translation.height > 0,
+                                   abs(value.translation.height) >= abs(value.translation.width) * 0.8,
+                                   ImagePreviewZoomPolicy.shouldDismiss(
+                                       translation: value.translation,
+                                       predictedEndTranslation: value.predictedEndTranslation
+                                   ) {
                                     dismiss()
-                                } else {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                        dismissDragOffset = .zero
-                                        isDraggingToDismiss = false
-                                    }
                                 }
                                 #endif
                             }
@@ -385,19 +427,17 @@ struct ImagePreviewView: View {
                 )
 
                 chromeOverlay(containerSize: containerSize)
-                    .opacity(isChromeVisible && !isDraggingToDismiss ? 1 : 0)
-                    .allowsHitTesting(isChromeVisible && !isDraggingToDismiss)
+                    .opacity(isChromeVisible && !hidingChromeForDrag ? 1 : 0)
+                    .allowsHitTesting(isChromeVisible && !hidingChromeForDrag)
             }
             .onChange(of: containerSize) { _, newSize in
-                guard isZoomed else { return }
-                let clamped = ImagePreviewZoomPolicy.clampedOffset(
-                    panOffset,
-                    scale: zoomScale,
+                guard lastZoomScale > ImagePreviewZoomPolicy.zoomedThreshold else { return }
+                lastPanOffset = ImagePreviewZoomPolicy.clampedOffset(
+                    lastPanOffset,
+                    scale: lastZoomScale,
                     imageSize: activeImageSize,
                     containerSize: newSize
                 )
-                panOffset = clamped
-                lastPanOffset = clamped
             }
         }
         .preferredColorScheme(.dark)
@@ -422,7 +462,7 @@ struct ImagePreviewView: View {
                             resetZoom()
                         }
                     } label: {
-                        Text(verbatim: "\(Int((zoomScale * 100).rounded()))%")
+                        Text(verbatim: "\(Int((effectiveZoomScale * 100).rounded()))%")
                             .bitchatFont(size: 12, weight: .semibold)
                             .foregroundColor(.white)
                             .padding(.horizontal, 12)
@@ -433,6 +473,8 @@ struct ImagePreviewView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .keyboardShortcut("0", modifiers: .command)
+                    .accessibilityLabel(String(localized: "media.image.accessibility.reset_zoom", defaultValue: "Reset zoom", comment: "Accessibility label to reset full-screen photo zoom to 1x"))
                 }
 
                 Spacer()
@@ -446,6 +488,7 @@ struct ImagePreviewView: View {
                         .overlay(
                             Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
                         )
+                        .contentShape(Circle().inset(by: -4))
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.cancelAction)
@@ -458,6 +501,8 @@ struct ImagePreviewView: View {
 
             HStack(spacing: 12) {
                 #if os(macOS)
+                let canZoomOut = effectiveZoomScale > ImagePreviewZoomPolicy.minScale
+                let canZoomIn = effectiveZoomScale < ImagePreviewZoomPolicy.maxScale
                 HStack(spacing: 4) {
                     Button {
                         stepZoom(by: -0.5, containerSize: containerSize)
@@ -468,7 +513,10 @@ struct ImagePreviewView: View {
                             .frame(width: 32, height: 32)
                     }
                     .buttonStyle(.plain)
-                    .disabled(zoomScale <= ImagePreviewZoomPolicy.minScale)
+                    .disabled(!canZoomOut)
+                    .opacity(canZoomOut ? 1 : 0.45)
+                    .keyboardShortcut("-", modifiers: .command)
+                    .accessibilityLabel(String(localized: "media.image.accessibility.zoom_out", defaultValue: "Zoom out", comment: "Accessibility label to zoom out of full-screen photo"))
 
                     Button {
                         stepZoom(by: 0.5, containerSize: containerSize)
@@ -479,7 +527,10 @@ struct ImagePreviewView: View {
                             .frame(width: 32, height: 32)
                     }
                     .buttonStyle(.plain)
-                    .disabled(zoomScale >= ImagePreviewZoomPolicy.maxScale)
+                    .disabled(!canZoomIn)
+                    .opacity(canZoomIn ? 1 : 0.45)
+                    .keyboardShortcut("=", modifiers: .command)
+                    .accessibilityLabel(String(localized: "media.image.accessibility.zoom_in", defaultValue: "Zoom in", comment: "Accessibility label to zoom in on full-screen photo"))
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -488,6 +539,8 @@ struct ImagePreviewView: View {
                     Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
                 )
                 #endif
+
+                let canExport = platformImage != nil && !loadFailed
 
                 ShareLink(item: url) {
                     Label(
@@ -504,6 +557,8 @@ struct ImagePreviewView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .disabled(!canExport)
+                .opacity(canExport ? 1 : 0.45)
 
                 Button(action: saveCopy) {
                     Label(
@@ -520,6 +575,9 @@ struct ImagePreviewView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(!canExport)
+                .opacity(canExport ? 1 : 0.45)
             }
             .padding(.bottom, 28)
         }
@@ -538,9 +596,7 @@ struct ImagePreviewView: View {
                     targetScale: targetScale,
                     imageSize: activeImageSize
                 )
-                zoomScale = targetScale
                 lastZoomScale = targetScale
-                panOffset = targetOffset
                 lastPanOffset = targetOffset
             }
         }
@@ -550,32 +606,27 @@ struct ImagePreviewView: View {
     private func stepZoom(by delta: CGFloat, containerSize: CGSize) {
         guard platformImage != nil else { return }
         let targetScale = min(
-            max(zoomScale + delta, ImagePreviewZoomPolicy.minScale),
+            max(effectiveZoomScale + delta, ImagePreviewZoomPolicy.minScale),
             ImagePreviewZoomPolicy.maxScale
         )
         withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
             if targetScale <= ImagePreviewZoomPolicy.zoomedThreshold {
                 resetZoom()
             } else {
-                zoomScale = targetScale
                 lastZoomScale = targetScale
-                let clamped = ImagePreviewZoomPolicy.clampedOffset(
-                    panOffset,
+                lastPanOffset = ImagePreviewZoomPolicy.clampedOffset(
+                    lastPanOffset,
                     scale: targetScale,
                     imageSize: activeImageSize,
                     containerSize: containerSize
                 )
-                panOffset = clamped
-                lastPanOffset = clamped
             }
         }
     }
     #endif
 
     private func resetZoom() {
-        zoomScale = ImagePreviewZoomPolicy.minScale
         lastZoomScale = ImagePreviewZoomPolicy.minScale
-        panOffset = .zero
         lastPanOffset = .zero
     }
 
@@ -615,6 +666,9 @@ struct ImagePreviewView: View {
             panel.nameFieldStringValue = url.lastPathComponent
             panel.prompt = String(localized: "save", defaultValue: "Save", comment: "Save button label")
             if panel.runModal() == .OK, let destination = panel.url {
+                guard destination.standardizedFileURL != url.standardizedFileURL else {
+                    return
+                }
                 do {
                     if FileManager.default.fileExists(atPath: destination.path) {
                         try FileManager.default.removeItem(at: destination)

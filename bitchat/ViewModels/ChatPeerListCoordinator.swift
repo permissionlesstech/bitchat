@@ -35,8 +35,6 @@ protocol ChatPeerListContext: AnyObject {
     /// Posts the "bitchatters nearby" local notification.
     func notifyNetworkAvailable(peerCount: Int)
 
-    /// Records peers seen within range for the daily ambient sightings tally.
-    func recordMeshSightings(peerIDs: [PeerID])
 }
 
 extension ChatViewModel: ChatPeerListContext {
@@ -61,10 +59,6 @@ extension ChatViewModel: ChatPeerListContext {
     func notifyNetworkAvailable(peerCount: Int) {
         NotificationService.shared.sendNetworkAvailableNotification(peerCount: peerCount)
     }
-
-    func recordMeshSightings(peerIDs: [PeerID]) {
-        MeshSightingsTracker.shared.recordSightings(peerIDs)
-    }
 }
 
 @MainActor
@@ -77,8 +71,8 @@ final class ChatPeerListCoordinator {
     // a confirmed-empty reset, so brief link flaps stay silent.
     private var meshWasEmpty = true
     private var lastNetworkNotificationTime = Date.distantPast
-    private var networkResetTimer: Timer?
-    private var networkEmptyTimer: Timer?
+    nonisolated(unsafe) private var networkResetTimer: Timer?
+    nonisolated(unsafe) private var networkEmptyTimer: Timer?
     private let networkResetGraceSeconds = TransportConfig.networkResetGraceSeconds
     private let notificationCooldownSeconds: TimeInterval
 
@@ -134,7 +128,6 @@ private extension ChatPeerListCoordinator {
         }
 
         invalidateNetworkEmptyTimer()
-        context.recordMeshSightings(peerIDs: meshPeers)
 
         let newPeers = meshPeerSet.subtracting(recentlySeenPeers)
         // Record every sighted peer even when no notification fires. A peer
@@ -195,7 +188,7 @@ private extension ChatPeerListCoordinator {
     @MainActor
     func scheduleOneShotTimer(
         interval: TimeInterval,
-        handler: @escaping @MainActor (ChatPeerListCoordinator) -> Void
+        handler: @escaping @MainActor @Sendable (ChatPeerListCoordinator) -> Void
     ) -> Timer {
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { [weak self] in

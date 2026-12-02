@@ -5,8 +5,8 @@ import PackageDescription
 let package = Package(
     name: "BitFoundation",
     platforms: [
-        .iOS(.v16),
-        .macOS(.v13)
+        .iOS(.v17),
+        .macOS(.v14)
     ],
     products: [
         .library(
@@ -25,6 +25,7 @@ let package = Package(
             ],
             path: "Sources",
             swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency"),
                 .unsafeFlags(["-Osize"], .when(configuration: .release))
             ]
         ),

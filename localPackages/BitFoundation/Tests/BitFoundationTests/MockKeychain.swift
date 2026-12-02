@@ -10,7 +10,7 @@ import Foundation
 import BitFoundation
 
 // Kept local until the test-helper module is split out.
-final class MockKeychain: KeychainManagerProtocol {
+final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     private var storage: [String: Data] = [:]
     private var serviceStorage: [String: [String: Data]] = [:]
 
@@ -91,7 +91,7 @@ final class MockKeychain: KeychainManagerProtocol {
 typealias MockKeychainHelper = MockKeychain
 
 /// Mock keychain that tracks secureClear calls for testing DH secret clearing
-final class TrackingMockKeychain: KeychainManagerProtocol {
+final class TrackingMockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     private var storage: [String: Data] = [:]
     private var serviceStorage: [String: [String: Data]] = [:]
 

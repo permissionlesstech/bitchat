@@ -82,7 +82,7 @@ struct BLEPeerRegistry {
     }
 
     func info(for peerID: PeerID) -> BLEPeerInfo? {
-        peers[peerID]
+        peers[peerID.toShort()]
     }
 
     mutating func upsert(_ info: BLEPeerInfo) {
@@ -116,13 +116,13 @@ struct BLEPeerRegistry {
     }
 
     func nickname(for peerID: PeerID, connectedOnly: Bool) -> String? {
-        guard let peer = peers[peerID] else { return nil }
+        guard let peer = peers[peerID.toShort()] else { return nil }
         if connectedOnly && !peer.isConnected { return nil }
         return peer.nickname
     }
 
     func fingerprint(for peerID: PeerID) -> String? {
-        peers[peerID]?.noisePublicKey?.sha256Fingerprint()
+        peers[peerID.toShort()]?.noisePublicKey?.sha256Fingerprint()
     }
 
     func capabilities(for peerID: PeerID) -> PeerCapabilities {
