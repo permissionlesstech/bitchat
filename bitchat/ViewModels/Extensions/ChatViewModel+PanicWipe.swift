@@ -167,6 +167,8 @@ extension ChatViewModel {
         NostrProfileStore.shared.resetForPanic()
         BlossomMediaService.shared.resetForPanic()
         WaveformCache.shared.resetForPanic()
+        VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
+        LocalWebOfTrustService.shared.resetForPanic()
         ImageDownsampler.resetForPanic()
         CashuTokenDecoder.resetForPanic()
         CashuWalletStore.shared.wipe()
@@ -253,9 +255,10 @@ extension ChatViewModel {
 
         // Wipe cached geo relay list and Arti Tor state on disk (keep unit
         // tests away from the host user's Application Support tree).
+        var torStateWipeCompleted = true
         if !TestEnvironment.isRunningTests {
             GeoRelayDirectory.shared.resetForPanic()
-            TorManager.shared.wipeStateDirectoryForPanic()
+            torStateWipeCompleted = TorManager.shared.wipeStateDirectoryForPanic()
         }
 
         // Replace the BLE identity while keeping the radio stopped. It may
@@ -275,7 +278,7 @@ extension ChatViewModel {
         let panicCompleted: Bool
         do {
             try panicRecoveryOperations.wipeMedia(recoveryIntent)
-            if keychainWipeCompleted {
+            if keychainWipeCompleted && torStateWipeCompleted {
                 try panicRecoveryOperations.complete()
                 panicCompleted = true
                 SecureLogger.info(

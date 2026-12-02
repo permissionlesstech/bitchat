@@ -97,7 +97,7 @@ public final class APNSClient: @unchecked Sendable {
             self.sendRequest = sendRequest
         } else {
             #if os(Linux)
-            let httpClient = HTTPClient(eventLoopGroupProvider: .singleton)
+            let httpClient = HTTPClient.shared
             self.sendRequest = { request in
                 guard let url = request.url else {
                     throw URLError(.badURL)
@@ -127,6 +127,10 @@ public final class APNSClient: @unchecked Sendable {
             let sessionConfig = URLSessionConfiguration.ephemeral
             sessionConfig.timeoutIntervalForRequest = 15
             sessionConfig.httpMaximumConnectionsPerHost = 4
+            sessionConfig.urlCache = nil
+            sessionConfig.httpCookieAcceptPolicy = .never
+            sessionConfig.httpShouldSetCookies = false
+            sessionConfig.httpCookieStorage = nil
             let session = URLSession(configuration: sessionConfig)
             self.sendRequest = { request in
                 let (data, response) = try await session.data(for: request)
@@ -142,16 +146,25 @@ public final class APNSClient: @unchecked Sendable {
     /// Generates (or returns a cached) ES256 provider authentication JWT for APNs.
     public func providerJWT(now: Date = Date()) throws -> String {
         lock.lock()
-        if let cached = cachedJWT, now.timeIntervalSince(cached.issuedAt) < Self.jwtLifetimeSeconds {
-            lock.unlock()
-            return cached.token
+        if let cached = cachedJWT {
+            let age = now.timeIntervalSince(cached.issuedAt)
+            if age >= 0 && age < Self.jwtLifetimeSeconds {
+                lock.unlock()
+                return cached.token
+            }
         }
         lock.unlock()
 
-        let headerJSON = "{\"alg\":\"ES256\",\"kid\":\"\(config.keyID)\"}"
+        let headerData = try JSONSerialization.data(
+            withJSONObject: ["alg": "ES256", "kid": config.keyID],
+            options: [.sortedKeys]
+        )
         let iat = Int(now.timeIntervalSince1970)
-        let claimsJSON = "{\"iss\":\"\(config.teamID)\",\"iat\":\(iat)}"
-        let signingInput = "\(Self.base64URL(Data(headerJSON.utf8))).\(Self.base64URL(Data(claimsJSON.utf8)))"
+        let claimsData = try JSONSerialization.data(
+            withJSONObject: ["iss": config.teamID, "iat": iat],
+            options: [.sortedKeys]
+        )
+        let signingInput = "\(Self.base64URL(headerData)).\(Self.base64URL(claimsData))"
         let signature = try signingKey.signature(for: Data(signingInput.utf8))
         // ES256 JWT uses raw 64-byte IEEE P1363 (r || s) representation — matches `signature.rawRepresentation`.
         let jwt = "\(signingInput).\(Self.base64URL(signature.rawRepresentation))"
@@ -160,6 +173,12 @@ public final class APNSClient: @unchecked Sendable {
         cachedJWT = (jwt, now)
         lock.unlock()
         return jwt
+    }
+
+    public func invalidateCachedJWT() {
+        lock.lock()
+        cachedJWT = nil
+        lock.unlock()
     }
 
     /// Validates a bundle identifier suitable for the `apns-topic` header (no control/whitespace chars).
@@ -250,7 +269,15 @@ public final class APNSClient: @unchecked Sendable {
                 "c": gwCipher
             ]
         }
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        var encodedBody = try JSONSerialization.data(withJSONObject: payload)
+        // Guard against JSON escaping (e.g. control bytes) expanding the final APNs
+        // payload past Apple's 4,096-byte limit: drop optional inline `gw` so the
+        // wake-up notification still delivers reliably.
+        if encodedBody.count > 4000, payload["gw"] != nil {
+            payload.removeValue(forKey: "gw")
+            encodedBody = try JSONSerialization.data(withJSONObject: payload)
+        }
+        request.httpBody = encodedBody
 
         let (data, response) = try await sendRequest(request)
         if response.statusCode == 200 {
@@ -265,6 +292,9 @@ public final class APNSClient: @unchecked Sendable {
             reason = HTTPURLResponse.localizedString(forStatusCode: response.statusCode)
         }
 
+        if response.statusCode == 403 && reason == "ExpiredProviderToken" {
+            invalidateCachedJWT()
+        }
         if response.statusCode == 410 || reason == "BadDeviceToken" || reason == "Unregistered" || reason == "DeviceTokenNotForTopic" {
             return .invalidToken(reason: reason)
         }

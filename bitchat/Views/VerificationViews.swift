@@ -298,7 +298,7 @@ struct CameraScannerView: NSViewRepresentable {
 }
 #endif
 
-final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate {
+final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
     private var onCode: ((String) -> Void)?
     private var onUnavailable: (() -> Void)?
     private let session = AVCaptureSession()

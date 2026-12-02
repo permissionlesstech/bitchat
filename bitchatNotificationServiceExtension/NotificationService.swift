@@ -13,20 +13,39 @@
 import Foundation
 import os
 import Security
-import UserNotifications
+@preconcurrency import UserNotifications
 
 final class NotificationService: UNNotificationServiceExtension {
+    #if DEBUG
     private static let log = Logger(subsystem: "chat.bitchat.NotificationServiceExtension", category: "PushExt")
-    private var contentHandler: ((UNNotificationContent) -> Void)?
-    private var bestAttemptContent: UNMutableNotificationContent?
+    #endif
+
+    private struct DeliveryState {
+        var contentHandler: ((UNNotificationContent) -> Void)?
+        var fallbackContent: UNMutableNotificationContent?
+        var delivered = false
+    }
+
+    private let deliveryLock = NSLock()
+    private var deliveryState = DeliveryState()
 
     override func didReceive(
         _ request: UNNotificationRequest,
         withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
     ) {
-        self.contentHandler = contentHandler
+        // Prepare a pre-sanitized timeout fallback BEFORE any Keychain or App Group
+        // IPC so `serviceExtensionTimeWillExpire()` can never expose untrusted
+        // gateway alert strings, forged `userInfo`, or forged `threadIdentifier`.
+        let fallback = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
+        NotificationServiceProcessor.sanitizeUntrustedContent(fallback)
+
+        deliveryLock.lock()
+        deliveryState.contentHandler = contentHandler
+        deliveryState.fallbackContent = fallback
+        deliveryState.delivered = false
+        deliveryLock.unlock()
+
         let mutable = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
-        self.bestAttemptContent = mutable
 
         let mainBundleID = NotificationServiceProcessor.resolveMainBundleID(
             extensionBundleID: Bundle.main.bundleIdentifier
@@ -38,15 +57,12 @@ final class NotificationService: UNNotificationServiceExtension {
         let sharedDefaults = UserDefaults(suiteName: appGroupID)
         var recipientPrivateKey = Self.loadNostrPrivateKey(mainBundleID: mainBundleID)
         defer {
-            if var key = recipientPrivateKey {
-                let count = key.count
-                key.withUnsafeMutableBytes { raw in
-                    if let base = raw.baseAddress {
-                        _ = memset_s(base, count, 0, count)
-                    }
+            recipientPrivateKey?.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    _ = memset_s(base, raw.count, 0, raw.count)
                 }
-                recipientPrivateKey = nil
             }
+            recipientPrivateKey = nil
         }
 
         let decrypted = NotificationServiceProcessor.process(
@@ -54,22 +70,49 @@ final class NotificationService: UNNotificationServiceExtension {
             sharedDefaults: sharedDefaults,
             recipientPrivateKey: recipientPrivateKey
         )
+        #if DEBUG
         if let decrypted {
             Self.log.info("Decrypted push DM on-device (silentControl=\(decrypted.isSilentControl))")
         }
+        #else
+        _ = decrypted
+        #endif
 
-        contentHandler(mutable)
+        deliverOnce(mutable)
     }
 
     override func serviceExtensionTimeWillExpire() {
-        if let contentHandler, let bestAttemptContent {
-            // Ensure timeout fallback never exposes untrusted gateway alert text.
-            if bestAttemptContent.title.isEmpty && bestAttemptContent.body.isEmpty {
-                bestAttemptContent.title = NotificationServiceProcessor.fallbackTitle
-                bestAttemptContent.body = NotificationServiceProcessor.fallbackBody
-            }
-            contentHandler(bestAttemptContent)
+        deliveryLock.lock()
+        let pending: (((UNNotificationContent) -> Void), UNMutableNotificationContent)?
+        if !deliveryState.delivered,
+           let handler = deliveryState.contentHandler,
+           let fallback = deliveryState.fallbackContent {
+            deliveryState.delivered = true
+            deliveryState.contentHandler = nil
+            deliveryState.fallbackContent = nil
+            pending = (handler, fallback)
+        } else {
+            pending = nil
         }
+        deliveryLock.unlock()
+        if let (handler, fallback) = pending {
+            handler(fallback)
+        }
+    }
+
+    private func deliverOnce(_ content: UNNotificationContent) {
+        deliveryLock.lock()
+        let handler: ((UNNotificationContent) -> Void)?
+        if !deliveryState.delivered, let current = deliveryState.contentHandler {
+            deliveryState.delivered = true
+            deliveryState.contentHandler = nil
+            deliveryState.fallbackContent = nil
+            handler = current
+        } else {
+            handler = nil
+        }
+        deliveryLock.unlock()
+        handler?(content)
     }
 
     // MARK: - Keychain

@@ -8,9 +8,10 @@
 //
 
 import BitFoundation
-import CFNetwork
 import CryptoKit
 import Foundation
+import Network
+import os
 import Testing
 import Tor
 import UserNotifications
@@ -417,30 +418,217 @@ struct NotificationServiceProcessorTests {
         #expect(buffer.totalBufferedBytes == 1000)
     }
 
-    @Test func torURLSessionIsolatesCircuitsByContextAndRotatesEpochOnRebuild() {
-        let manager = TorURLSession()
+    @Test func torURLSessionIsolatesCircuitsByContextAndRotatesEpochOnRebuild() async throws {
+        // Bind a real loopback SOCKS5 listener that speaks RFC 1929 auth so we
+        // verify `URLSession` actually emits per-context username + epoch password
+        // on the wire (CFNetwork silently strips wrong proxy dictionary keys).
+        let capturedCredentials = OSAllocatedUnfairLock(initialState: [(username: String, password: String)]())
+
+        let listenerParams = NWParameters.tcp
+        listenerParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: listenerParams)
+        let queue = DispatchQueue(label: "test.socks5.loopback")
+        let boundPort = OSAllocatedUnfairLock<UInt16?>(initialState: nil)
+
+        listener.stateUpdateHandler = { state in
+            if case .ready = state, let port = listener.port?.rawValue {
+                boundPort.withLock { $0 = port }
+            }
+        }
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: queue)
+            // Step 1: Read SOCKS5 greeting [VER, NMETHODS, METHODS...]
+            conn.receive(minimumIncompleteLength: 3, maximumLength: 258) { data, _, _, _ in
+                guard let data, data.count >= 3, data[0] == 0x05 else {
+                    conn.cancel()
+                    return
+                }
+                let nmethods = Int(data[1])
+                let methods = Array(data.dropFirst(2).prefix(nmethods))
+                guard methods.contains(0x02) else {
+                    conn.cancel()
+                    return
+                }
+                // Step 2: Select RFC 1929 username/password auth (0x02)
+                conn.send(content: Data([0x05, 0x02]), completion: .contentProcessed { err in
+                    guard err == nil else { conn.cancel(); return }
+                    // Step 3: Read [0x01, ULEN, UNAME, PLEN, PASSWD]
+                    conn.receive(minimumIncompleteLength: 4, maximumLength: 515) { authData, _, _, _ in
+                        defer { conn.cancel() }
+                        guard let authData, authData.count >= 4, authData[0] == 0x01 else { return }
+                        let ulen = Int(authData[1])
+                        guard authData.count >= 2 + ulen + 1 else { return }
+                        let uname = String(data: authData[2..<(2 + ulen)], encoding: .utf8) ?? ""
+                        let plen = Int(authData[2 + ulen])
+                        guard authData.count >= 2 + ulen + 1 + plen else { return }
+                        let passwd = String(data: authData[(3 + ulen)..<(3 + ulen + plen)], encoding: .utf8) ?? ""
+                        capturedCredentials.withLock { $0.append((uname, passwd)) }
+                    }
+                })
+            }
+        }
+        listener.start(queue: queue)
+        defer { listener.cancel() }
+
+        let portReady = await TestHelpers.waitUntil({
+            boundPort.withLock { $0 != nil }
+        }, timeout: TestConstants.settleTimeout)
+        try #require(portReady)
+        let port = try #require(boundPort.withLock { $0 })
+
+        let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: Int(port))
         manager.setProxyMode(useTor: true)
+        let initialEpoch = manager.currentEpochNonce
         let nostrSession = manager.session(for: .nostr)
         let blossomSession = manager.session(for: .blossom)
         let pushSession = manager.session(for: .push)
 
         #expect(nostrSession !== blossomSession)
         #expect(blossomSession !== pushSession)
+        // Tor sessions talk only to local loopback SOCKS5 and must fail fast
+        // rather than parking tasks indefinitely after SOCKS5 status-5 errors.
+        #expect(nostrSession.configuration.waitsForConnectivity == false)
+        #expect(blossomSession.configuration.waitsForConnectivity == false)
 
-        let userKey = kCFProxyUsernameKey as String
-        let passKey = kCFProxyPasswordKey as String
-        let nostrUser = nostrSession.configuration.connectionProxyDictionary?[userKey] as? String
-        let blossomUser = blossomSession.configuration.connectionProxyDictionary?[userKey] as? String
-        let initialPass = nostrSession.configuration.connectionProxyDictionary?[passKey] as? String
-        #expect(nostrUser == "nostr")
-        #expect(blossomUser == "blossom")
-        #expect(initialPass != nil && !initialPass!.isEmpty)
+        func probe(_ session: URLSession, expectedCount: Int) async throws {
+            var req = URLRequest(url: try #require(URL(string: "https://example.invalid/")))
+            req.timeoutInterval = 3
+            let task = session.dataTask(with: req) { _, _, _ in }
+            task.resume()
+            let arrived = await TestHelpers.waitUntil({
+                capturedCredentials.withLock { $0.count >= expectedCount }
+            }, timeout: TestConstants.settleTimeout)
+            task.cancel()
+            try #require(arrived)
+        }
+
+        try await probe(nostrSession, expectedCount: 1)
+        try await probe(blossomSession, expectedCount: 2)
 
         manager.rebuild()
+        let rotatedEpoch = manager.currentEpochNonce
         let rebuiltNostr = manager.session(for: .nostr)
-        let rotatedPass = rebuiltNostr.configuration.connectionProxyDictionary?[passKey] as? String
         #expect(rebuiltNostr !== nostrSession)
-        #expect(rotatedPass != nil && rotatedPass != initialPass)
+        #expect(rotatedEpoch != initialEpoch)
+
+        try await probe(rebuiltNostr, expectedCount: 3)
+
+        let snapshot = capturedCredentials.withLock { $0 }
+        #expect(snapshot.count >= 3)
+        #expect(snapshot[0].username == "nostr")
+        #expect(snapshot[0].password == initialEpoch)
+        #expect(snapshot[1].username == "blossom")
+        #expect(snapshot[1].password == initialEpoch)
+        #expect(snapshot[2].username == "nostr")
+        #expect(snapshot[2].password == rotatedEpoch)
+    }
+
+    @Test func cashuBearerTokenDetectionHandlesMultipleOccurrencesAndSearchParity() {
+        let realV4 = "cashuBo2F0gaJhaUg009a1f293253e41e"
+        let proseThenToken = "Prefer cashuA over cashuB: \(realV4)"
+        #expect(NotificationServiceProcessor.containsCashuBearerToken(proseThenToken))
+        #expect(NotificationServiceProcessor.sanitizePreviewText(proseThenToken) == "Cashu ecash")
+
+        // BitChat wire quoted-reply format (`> @sender: snippet\nbody`) strips header before media check
+        #expect(NotificationServiceProcessor.sanitizePreviewText("> @alice: earlier\n[image] sunset.jpg") == "Photo")
+        #expect(NotificationServiceProcessor.sanitizePreviewText("> @alice: earlier\n\(realV4)") == "Cashu ecash")
+
+        // MessageInteractionCodec.matchesFormattedPreview stays equivalent to formattedPreview for Cashu tokens
+        #expect(MessageInteractionCodec.matchesFormattedPreview(content: realV4, sender: "alice", trimmedQuery: "Cashu ecash"))
+        #expect(!MessageInteractionCodec.matchesFormattedPreview(content: realV4, sender: "alice", trimmedQuery: "009a1f293253e41e"))
+    }
+
+    @Test func processNeutralizesForgedThreadIDWhenPreviewsEnabledAndSilencesOversizedBlockedDM() throws {
+        let suiteName = "NotificationServiceProcessorTests.hardening.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
+
+        // 1. Missing/undecryptable `gw` with hidePreviews == false must still replace forged threadIdentifier
+        let forged = UNMutableNotificationContent()
+        forged.title = "Spoofed"
+        forged.body = "Phishing"
+        forged.threadIdentifier = "private-victim-thread"
+        NotificationServiceProcessor.process(content: forged, sharedDefaults: defaults, recipientPrivateKey: nil)
+        #expect(forged.threadIdentifier == NotificationServiceProcessor.genericPrivateThreadID)
+        #expect(forged.title == NotificationServiceProcessor.fallbackTitle)
+
+        // 2. Valid authenticated >16 KiB DM from a blocked sender must still be silenced (not fall back to audible alert)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        defaults.set([sender.publicKeyHex], forKey: NotificationServiceProcessor.blockedPubkeysKey)
+
+        let oversizedText = String(repeating: "A", count: 20_000)
+        let now = Date()
+        let wrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: oversizedText,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        let content = UNMutableNotificationContent()
+        content.userInfo = [
+            "event_id": wrap.id,
+            "gw": ["p": wrap.pubkey, "c": wrap.content]
+        ]
+        let decrypted = NotificationServiceProcessor.process(
+            content: content,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        )
+        #expect(decrypted != nil)
+        #expect(decrypted?.fullContent == nil)
+        #expect(content.userInfo["bitchat_silent_control"] as? Bool == true)
+        #expect(content.title.isEmpty && content.body.isEmpty)
+    }
+
+    @Test func bleFragmentBufferRejectsZeroByteFragmentsAndOversizedSingleAssembly() {
+        // Zero-byte fragment packet must be rejected on parse
+        var raw = Data(repeating: 0x11, count: 8)
+        raw.append(contentsOf: [0, 0, 0, 2, MessageType.noiseEncrypted.rawValue])
+        let zeroBytePacket = BitchatPacket(
+            type: MessageType.fragment.rawValue,
+            senderID: Data(repeating: 0x22, count: 8),
+            recipientID: nil,
+            timestamp: 1,
+            payload: raw,
+            signature: nil,
+            ttl: 3
+        )
+        #expect(BLEFragmentHeader(packet: zeroBytePacket) == nil)
+
+        // Single assembly exceeding maxTotalBufferedBytes must fail oversized without polluting buffer
+        var buffer = BLEFragmentAssemblyBuffer()
+        let bigHeader = BLEFragmentHeader(
+            key: BLEFragmentKey(sender: 1, id: 1),
+            index: 0,
+            total: 2,
+            originalType: MessageType.noiseEncrypted.rawValue,
+            fragmentData: Data(repeating: 0x77, count: 2000),
+            isBroadcastFragment: false
+        )
+        let result = buffer.append(bigHeader, maxInFlightAssemblies: 10, maxTotalBufferedBytes: 1000, now: Date())
+        if case .oversized = result {
+            // Expected
+        } else {
+            Issue.record("Expected .oversized when assembly exceeds maxTotalBufferedBytes, got \(result)")
+        }
+        #expect(buffer.totalBufferedBytes == 0)
+    }
+
+    @Test func boundedCacheMutateAllValuesZeroizesInPlaceWithoutCoW() {
+        var cache = BoundedCache<String, Data>(capacity: 4)
+        _ = cache.set("k1", value: Data(repeating: 0xAA, count: 32))
+        cache.mutateAllValues { data in
+            data.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+        }
+        let stored = cache.value(for: "k1")
+        #expect(stored == Data(repeating: 0x00, count: 32))
     }
 
     @Test @MainActor func deviceLinkingServiceSupportsLargeSnapshotsAndEnforcesSharedCeiling() throws {
@@ -598,5 +786,118 @@ struct NotificationServiceProcessorTests {
         let short = NotificationServiceProcessor.shortNpub(forHex: sender.publicKeyHex)
         #expect(short.hasPrefix("npub1"))
         #expect(NotificationServiceProcessor.shortNpub(forHex: "not-hex").isEmpty == false)
+    }
+
+    @Test func identityRecoveryKitEnforcesHardenedDefaultAndIterationBounds() throws {
+        #expect(IdentityRecoveryKit.defaultIterations >= 600_000)
+        let dummy = Data(repeating: 0x11, count: 32)
+        let payload = IdentityBackupPayload(
+            createdAt: Date(),
+            nickname: "Alice",
+            noiseStaticPrivateKey: dummy,
+            ed25519SigningPrivateKey: dummy,
+            nostrPrivateKey: dummy,
+            favorites: []
+        )
+        #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
+            _ = try IdentityRecoveryKit.seal(payload: payload, passphrase: "correct horse battery", iterations: 100)
+        }
+        #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
+            _ = try IdentityRecoveryKit.seal(payload: payload, passphrase: "correct horse battery", iterations: 5_000_000)
+        }
+    }
+
+    @Test func sealedAppGroupMetadataProtectsContactsAndBlocklistsWithZeroPlaintextLeakage() throws {
+        let recipient = try NostrIdentity.generate()
+        let wrongKey = try NostrIdentity.generate()
+        let alice = try NostrIdentity.generate()
+        let blocked = try NostrIdentity.generate()
+        let muted = try NostrIdentity.generate()
+        let now = Date()
+
+        let suiteName = "nse-sealed-metadata-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Seed legacy plaintext keys first to verify sync migrates & scrubs them.
+        defaults.set([alice.publicKeyHex.lowercased(): "OldAlice"], forKey: NotificationServiceProcessor.peerNamesKey)
+        defaults.set([blocked.publicKeyHex.lowercased()], forKey: NotificationServiceProcessor.blockedPubkeysKey)
+
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: false,
+            peerNames: [alice.publicKeyHex.lowercased(): "Alice"],
+            peerIDs: [alice.publicKeyHex.lowercased(): "deadbeef01234567"],
+            blockedPubkeys: [blocked.publicKeyHex.lowercased()],
+            mutedPubkeys: [muted.publicKeyHex.lowercased()],
+            in: defaults
+        )
+
+        // All 4 legacy plaintext keys MUST be removed; only sealed ciphertext may exist.
+        #expect(defaults.object(forKey: NotificationServiceProcessor.peerNamesKey) == nil)
+        #expect(defaults.object(forKey: NotificationServiceProcessor.peerIDsKey) == nil)
+        #expect(defaults.object(forKey: NotificationServiceProcessor.blockedPubkeysKey) == nil)
+        #expect(defaults.object(forKey: NotificationServiceProcessor.mutedPubkeysKey) == nil)
+        let sealedBlob = try #require(defaults.data(forKey: NotificationServiceProcessor.sealedMetadataKey))
+        #expect(sealedBlob.range(of: Data("Alice".utf8)) == nil)
+        #expect(sealedBlob.range(of: Data(blocked.publicKeyHex.lowercased().utf8)) == nil)
+        #expect(sealedBlob.range(of: Data("deadbeef01234567".utf8)) == nil)
+
+        // 1. NSE decrypts sealed metadata to show Alice's name and per-peer thread ID.
+        let aliceGW = try NostrProtocol.createNIP17PrivateMessage(
+            content: "Secret ping",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: alice
+        )
+        let aliceContent = UNMutableNotificationContent()
+        aliceContent.userInfo = ["event_id": aliceGW.id, "gw": ["p": aliceGW.pubkey, "c": aliceGW.content]]
+        _ = NotificationServiceProcessor.process(
+            content: aliceContent,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        )
+        #expect(aliceContent.title == "Alice")
+        #expect(aliceContent.body == "Secret ping")
+        #expect(aliceContent.threadIdentifier == "private-deadbeef01234567")
+
+        // 2. Blocked & muted senders are silenced using sealed metadata.
+        for silencedSender in [blocked, muted] {
+            let gw = try NostrProtocol.createNIP17PrivateMessage(
+                content: "Should be silent",
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: silencedSender
+            )
+            let content = UNMutableNotificationContent()
+            content.userInfo = ["event_id": gw.id, "gw": ["p": gw.pubkey, "c": gw.content]]
+            _ = NotificationServiceProcessor.process(
+                content: content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+            #expect(content.title.isEmpty)
+            #expect(content.body.isEmpty)
+            #expect(content.userInfo["bitchat_silent_control"] as? Bool == true)
+        }
+
+        // 3. Wrong key or tampered ciphertext fails safe with empty metadata (no legacy fallback).
+        #expect(NotificationServiceProcessor.openMetadata(sealedBlob, nostrPrivateKey: wrongKey.privateKey) == nil)
+        var tampered = sealedBlob
+        tampered[tampered.count - 1] ^= 0xFF
+        #expect(NotificationServiceProcessor.openMetadata(tampered, nostrPrivateKey: recipient.privateKey) == nil)
+        defaults.set(tampered, forKey: NotificationServiceProcessor.sealedMetadataKey)
+        defaults.set([alice.publicKeyHex.lowercased(): "SpoofedLegacy"], forKey: NotificationServiceProcessor.peerNamesKey)
+        let loadedAfterTamper = NotificationServiceProcessor.loadMetadata(
+            from: defaults,
+            nostrPrivateKey: recipient.privateKey
+        )
+        #expect(loadedAfterTamper == NotificationServiceProcessor.SealedExtensionMetadata())
+
+        // 4. Panic wipe / clearAll wipes sealed metadata completely.
+        PushNotificationExtensionBridge.clearAll(in: defaults)
+        #expect(defaults.object(forKey: NotificationServiceProcessor.sealedMetadataKey) == nil)
+        #expect(defaults.object(forKey: NotificationServiceProcessor.peerNamesKey) == nil)
     }
 }

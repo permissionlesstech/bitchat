@@ -87,7 +87,9 @@ struct ContentPeopleSheetView: View {
                       !hasModalPresentation else {
                     return
                 }
-                appChromeModel.dismissBluetoothAlert()
+                Task { @MainActor in
+                    appChromeModel.dismissBluetoothAlert()
+                }
             }
         )
     }

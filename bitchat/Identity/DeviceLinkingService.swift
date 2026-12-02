@@ -124,7 +124,8 @@ final class DeviceLinkingService: ObservableObject {
             expiresAtEpoch: expiresEpoch,
             payload: payload
         )
-        let plaintext = try JSONEncoder().encode(envelope)
+        var plaintext = try JSONEncoder().encode(envelope)
+        defer { Self.wipe(&plaintext) }
         let normalizedSecret = Self.normalizePairingSecret(pin)
         let key = Self.deriveLinkKey(secret: normalizedSecret, salt: salt, expiresAtEpoch: expiresEpoch)
         let aad = Self.linkAAD(salt: salt, expiresAtEpoch: expiresEpoch)
@@ -166,10 +167,12 @@ final class DeviceLinkingService: ObservableObject {
         _ rawCode: String,
         pin rawPin: String
     ) throws -> (payload: IdentityBackupPayload, sourceDevice: LinkedDeviceRecord) {
+        // Reject oversized QR/URI strings before trimming, URL parsing, or Base64URL allocation.
+        guard rawCode.utf8.count <= Self.maxLinkCodeUTF8Bytes else {
+            throw DeviceLinkError.invalidCode
+        }
         let trimmed = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Reject oversized QR/URI strings before URL or Base64URL allocation.
-        guard trimmed.utf8.count <= Self.maxLinkCodeUTF8Bytes,
-              let url = URL(string: trimmed),
+        guard let url = URL(string: trimmed),
               url.scheme?.lowercased() == Self.linkScheme,
               url.host?.lowercased() == Self.linkHost,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -209,13 +212,14 @@ final class DeviceLinkingService: ObservableObject {
             let payload: IdentityBackupPayload
         }
 
-        let plaintext: Data
+        var plaintext: Data
         do {
             let box = try ChaChaPoly.SealedBox(combined: combined)
             plaintext = try ChaChaPoly.open(box, using: key, authenticating: aad)
         } catch {
             throw DeviceLinkError.wrongPin
         }
+        defer { Self.wipe(&plaintext) }
 
         guard let envelope = try? JSONDecoder().decode(LinkEnvelope.self, from: plaintext),
               envelope.expiresAtEpoch == expiresEpoch else {
@@ -272,8 +276,24 @@ final class DeviceLinkingService: ObservableObject {
     /// 24 Crockford Base32 characters = 120 bits of cryptographic entropy.
     static let pairingSecretCharacterCount = 24
 
+    private static func wipe(_ data: inout Data) {
+        data.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress, raw.count > 0 {
+                _ = memset_s(base, raw.count, 0, raw.count)
+            }
+        }
+        data = Data()
+    }
+
     private static func generatePairingSecret() throws -> String {
         var bytes = [UInt8](repeating: 0, count: pairingSecretCharacterCount)
+        defer {
+            bytes.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+        }
         let status = bytes.withUnsafeMutableBytes { ptr in
             SecRandomCopyBytes(kSecRandomDefault, ptr.count, ptr.baseAddress!)
         }

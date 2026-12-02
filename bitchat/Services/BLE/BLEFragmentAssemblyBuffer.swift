@@ -72,11 +72,18 @@ struct BLEFragmentHeader: Equatable {
             return recipient.count == 8 && recipient.allSatisfy { $0 == 0xFF }
         }()
 
+        let fragmentData = Data(packet.payload[(start + 13)...])
+        // Valid fragments always carry at least 1 byte; rejecting zero-byte fragments
+        // prevents sparse-dictionary DoS that would otherwise bypass `maxTotalBufferedBytes`.
+        guard !fragmentData.isEmpty else {
+            return nil
+        }
+
         self.key = BLEFragmentKey(sender: senderU64, id: fragmentU64)
         self.index = index
         self.total = total
         self.originalType = originalType
-        self.fragmentData = Data(packet.payload[(start + 13)...])
+        self.fragmentData = fragmentData
         self.isBroadcastFragment = isBroadcastFragment
         self.isRSR = packet.isRSR
         self.rsrResponder = packet.isRSR ? rsrResponder : nil
@@ -167,7 +174,7 @@ struct BLEFragmentAssemblyBuffer {
             // Reject a first fragment that can never fit before evicting
             // anyone else. Otherwise one oversized frame deletes the oldest
             // honest assembly and then is discarded itself.
-            let limit = Self.assemblyLimit(for: header.originalType)
+            let limit = min(Self.assemblyLimit(for: header.originalType), maxTotalBufferedBytes)
             if header.fragmentData.count > limit {
                 return .oversized(
                     header: header,
@@ -195,7 +202,7 @@ struct BLEFragmentAssemblyBuffer {
             started = true
         }
 
-        let limit = Self.assemblyLimit(for: assembly.originalType)
+        let limit = min(Self.assemblyLimit(for: assembly.originalType), maxTotalBufferedBytes)
         let existingChunk = assembly.chunks[header.index]
         let replacedSize = existingChunk?.count ?? 0
         let projectedSize = assembly.totalBytes - replacedSize + header.fragmentData.count

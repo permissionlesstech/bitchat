@@ -1291,4 +1291,63 @@ struct ViewSmokeTests {
         _ = mount(ImagePreviewView(url: sampleURL))
         _ = mount(Text("Hosted").imagePreviewHost(isPresented: .constant(false)))
     }
+
+    @Test("PrivateMessageListView advances timelineRevision across in-place delivery status transitions")
+    func privateMessageListView_advancesRevisionOnStatusOnlyTransitions() {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let models = makeSmokeFeatureModels(for: viewModel)
+        let peerID = PeerID(str: "0123456789abcdef")
+
+        viewModel.conversations.setSelectedPrivatePeer(peerID)
+        let message = BitchatMessage(
+            id: "status-refresh-1",
+            sender: viewModel.nickname,
+            content: "hello",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "lulu",
+            senderPeerID: viewModel.meshService.myPeerID,
+            deliveryStatus: .sending
+        )
+        viewModel.conversations.append(message, to: .directPeer(peerID))
+
+        struct Host: View {
+            let peerID: PeerID
+            let models: SmokeFeatureModels
+            @State private var isAtBottom = true
+            @State private var windowCount: [PeerID: Int] = [:]
+            @State private var showSidebar = false
+            @FocusState private var isTextFieldFocused: Bool
+
+            var body: some View {
+                PrivateMessageListView(
+                    privatePeer: peerID,
+                    isAtBottom: $isAtBottom,
+                    windowCountPrivate: $windowCount,
+                    showSidebar: $showSidebar,
+                    isTextFieldFocused: $isTextFieldFocused
+                )
+                .installAppEnvironment(models.environmentModels)
+            }
+        }
+
+        _ = mount(Host(peerID: peerID, models: models))
+
+        let revAfterAppend = models.privateInboxModel.selectedTimelineRevision
+        #expect(viewModel.conversations.setDeliveryStatus(.sent, forMessageID: message.id, in: .directPeer(peerID)))
+        let revAfterSent = models.privateInboxModel.selectedTimelineRevision
+        #expect(revAfterSent == revAfterAppend + 1)
+
+        #expect(viewModel.conversations.setDeliveryStatus(.delivered(to: "lulu", at: Date()), forMessageID: message.id, in: .directPeer(peerID)))
+        let revAfterDelivered = models.privateInboxModel.selectedTimelineRevision
+        #expect(revAfterDelivered == revAfterSent + 1)
+
+        #expect(viewModel.conversations.setDeliveryStatus(.read(by: "lulu", at: Date()), forMessageID: message.id, in: .directPeer(peerID)))
+        let revAfterRead = models.privateInboxModel.selectedTimelineRevision
+        #expect(revAfterRead == revAfterDelivered + 1)
+
+        #expect(models.privateInboxModel.messages(for: peerID).count == 1)
+        _ = mount(Host(peerID: peerID, models: models))
+    }
 }

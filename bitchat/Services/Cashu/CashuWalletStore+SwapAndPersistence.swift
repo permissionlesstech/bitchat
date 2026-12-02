@@ -50,10 +50,15 @@ extension CashuWalletStore {
                     sentTokenID: nil
                 )
             })
-            for i in transactions.indices where transactions[i].mintURL == mintURL && transactions[i].state == .pendingOffline {
-                transactions[i].state = .confirmed
+            reconcileOfflineClaimTransactions(
+                forEntries: entries,
+                mintURL: mintURL,
+                unit: unit,
+                succeeded: true
+            )
+            if !persistToDisk() {
+                SecureLogger.warning("CashuWallet: failed to persist settled pending claim swap", category: .session)
             }
-            persistToDisk()
             return true
         } catch let error as CashuMintError where isDefinitiveRejection(error) {
             guard wipeGeneration == gen else { return true }
@@ -63,7 +68,15 @@ extension CashuWalletStore {
                 for i in proofs.indices where badIDs.contains(proofs[i].id) {
                     proofs[i].status = .spent
                 }
-                persistToDisk()
+                reconcileOfflineClaimTransactions(
+                    forEntries: entries,
+                    mintURL: mintURL,
+                    unit: unit,
+                    succeeded: false
+                )
+                if !persistToDisk() {
+                    SecureLogger.warning("CashuWallet: failed to persist quarantined pending claim", category: .session)
+                }
             }
             return false
         } catch {
@@ -79,6 +92,44 @@ extension CashuWalletStore {
         }
         return intent.inputProofs.contains {
             reservedProofIDs.contains("\(intent.mintURL)|\($0.id)|\($0.secret)")
+        }
+    }
+
+    /// Updates `.pendingOffline` transaction states strictly for the affected offline
+    /// claim transactions (matching `claimTransactionID` when present, or falling back
+    /// to `(mintURL, unit)` for legacy untagged entries only when no `.pendingClaim`
+    /// proofs remain for that mint and unit).
+    func reconcileOfflineClaimTransactions(
+        forEntries entries: [StoredCashuProof],
+        mintURL: String,
+        unit: String,
+        succeeded: Bool
+    ) {
+        let taggedTxIDs = Set(entries.compactMap(\.claimTransactionID))
+        for txID in taggedTxIDs {
+            let hasRemainingPending = proofs.contains {
+                $0.claimTransactionID == txID && $0.status == .pendingClaim
+            }
+            guard !hasRemainingPending,
+                  let idx = transactions.firstIndex(where: { $0.id == txID && $0.state == .pendingOffline }) else {
+                continue
+            }
+            transactions[idx].state = succeeded ? .confirmed : .failed
+        }
+
+        let hasUntaggedEntries = entries.isEmpty || entries.contains { $0.claimTransactionID == nil }
+        guard hasUntaggedEntries else { return }
+        let allTaggedProofTxIDs = Set(proofs.compactMap(\.claimTransactionID))
+        let hasRemainingUntaggedPending = proofs.contains {
+            $0.mintURL == mintURL && $0.unit == unit && $0.status == .pendingClaim && $0.claimTransactionID == nil
+        }
+        guard !hasRemainingUntaggedPending else { return }
+        for i in transactions.indices
+            where transactions[i].mintURL == mintURL
+                && transactions[i].unit == unit
+                && transactions[i].state == .pendingOffline
+                && !allTaggedProofTxIDs.contains(transactions[i].id) {
+            transactions[i].state = succeeded ? .confirmed : .failed
         }
     }
 
@@ -116,6 +167,8 @@ extension CashuWalletStore {
                     var recovered: [CashuProof] = []
                     for draft in intent.drafts {
                         guard let sig = sigByB[draft.blindedMessageB_.lowercased()],
+                              sig.amount == draft.amount,
+                              sig.id == draft.keysetID,
                               let blindingFactor = Data(hexString: draft.blindingFactorHex),
                               let pubHex = keys[sig.amount],
                               let pubData = Data(hexString: pubHex),
@@ -130,18 +183,24 @@ extension CashuWalletStore {
                             let forwardDLEQ = sig.dleq.map {
                                 CashuDLEQ(e: $0.e, s: $0.s, r: draft.blindingFactorHex)
                             }
-                            recovered.append(CashuProof(
+                            let candidate = CashuProof(
                                 id: sig.id,
                                 amount: sig.amount,
                                 secret: draft.secret,
                                 C: cPoint.hexEncodedString(),
                                 dleq: forwardDLEQ
-                            ))
+                            )
+                            if forwardDLEQ != nil, !CashuProtocol.verifyDLEQ(proof: candidate, mintPublicKey: pubData) {
+                                continue
+                            }
+                            recovered.append(candidate)
                         }
                     }
 
                     if recovered.count == intent.drafts.count {
                         let inputIDs = Set(intent.inputProofs.map { "\(intent.mintURL)|\($0.id)|\($0.secret)" })
+                        let matchedInputs = proofs.filter { inputIDs.contains($0.id) }
+                        let reclaimedSentTxIDs = Set(matchedInputs.compactMap(\.sentTokenID))
                         for i in proofs.indices where inputIDs.contains(proofs[i].id) {
                             proofs[i].status = .spent
                         }
@@ -161,11 +220,43 @@ extension CashuWalletStore {
                                 ))
                             }
                         }
-                        for i in transactions.indices where transactions[i].mintURL == intent.mintURL && transactions[i].state == .pendingOffline {
-                            transactions[i].state = .confirmed
+                        if !reclaimedSentTxIDs.isEmpty {
+                            let recoveredAmount = recovered.reduce(0) { $0 + $1.amount }
+                            for txID in reclaimedSentTxIDs {
+                                let hasRemainingPendingSend = proofs.contains {
+                                    $0.sentTokenID == txID && $0.status == .pendingSend
+                                }
+                                if !hasRemainingPendingSend,
+                                   let txIdx = transactions.firstIndex(where: { $0.id == txID }) {
+                                    transactions[txIdx].state = .failed
+                                }
+                            }
+                            recordTransaction(
+                                CashuWalletTransaction(
+                                    id: UUID().uuidString,
+                                    direction: .reclaimed,
+                                    amount: recoveredAmount,
+                                    unit: intent.unit,
+                                    mintURL: intent.mintURL,
+                                    memo: nil,
+                                    peerNickname: nil,
+                                    tokenString: nil,
+                                    timestamp: now(),
+                                    state: .confirmed
+                                )
+                            )
+                        } else {
+                            reconcileOfflineClaimTransactions(
+                                forEntries: matchedInputs,
+                                mintURL: intent.mintURL,
+                                unit: intent.unit,
+                                succeeded: true
+                            )
                         }
                         pendingSwaps.removeAll { $0.id == intent.id }
-                        persistToDisk()
+                        if !persistToDisk() {
+                            SecureLogger.warning("CashuWallet: failed to persist NUT-09 recovered swap", category: .session)
+                        }
                         continue
                     }
                 }
@@ -238,7 +329,14 @@ extension CashuWalletStore {
             }
         }
         // Resolve active keyset for unit, refresh NUT-02 keyset fee schedule, and ensure pubkeys
-        let keysets = try await mintClient.fetchKeysets(mintURL: mintURL)
+        let keysets: [CashuKeysetInfo]
+        do {
+            keysets = try await mintClient.fetchKeysets(mintURL: mintURL)
+        } catch let error as CashuMintError where isDefinitiveRejection(error) {
+            // A 400/422 from /v1/keysets is a mint metadata error, never proof that
+            // our inputs are spent — do not let callers quarantine inputs on it.
+            throw CashuWalletError.mintSwapFailed(error.localizedDescription)
+        }
         guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
         var feeMap = cachedKeysetFees[mintURL] ?? [:]
         for ks in keysets {
@@ -254,14 +352,19 @@ extension CashuWalletStore {
             throw CashuWalletError.mintSwapFailed("Swap outputs do not match inputs minus mint fee.")
         }
 
-        guard let activeKeyset = keysets.first(where: { $0.active && $0.unit == unit }) ?? keysets.first(where: { $0.active }) else {
+        // Never fall back to an active keyset of a different unit (e.g. usd for sat inputs).
+        guard let activeKeyset = keysets.first(where: { $0.active && $0.unit == unit }) else {
             throw CashuMintError.invalidResponse
         }
         let keys: [Int: String]
         if let cached = cachedKeysets[mintURL]?[activeKeyset.id], !cached.isEmpty {
             keys = cached
         } else {
-            keys = try await mintClient.fetchKeys(mintURL: mintURL, keysetID: activeKeyset.id)
+            do {
+                keys = try await mintClient.fetchKeys(mintURL: mintURL, keysetID: activeKeyset.id)
+            } catch let error as CashuMintError where isDefinitiveRejection(error) {
+                throw CashuWalletError.mintSwapFailed(error.localizedDescription)
+            }
             guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
             cachedKeysets[mintURL, default: [:]][activeKeyset.id] = keys
         }
@@ -327,7 +430,9 @@ extension CashuWalletStore {
         var result: [CashuProof] = []
         result.reserveCapacity(signatures.count)
         for (draft, sig) in zip(drafts, signatures) {
-            guard let pubHex = keys[sig.amount],
+            guard sig.amount == draft.message.amount,
+                  sig.id == draft.message.id,
+                  let pubHex = keys[sig.amount],
                   let pubData = Data(hexString: pubHex),
                   let cPrime = Data(hexString: sig.C_) else {
                 throw CashuMintError.invalidResponse
@@ -341,13 +446,17 @@ extension CashuWalletStore {
             let forwardDLEQ = sig.dleq.map {
                 CashuDLEQ(e: $0.e, s: $0.s, r: draft.blindingFactor.hexEncodedString())
             }
-            result.append(CashuProof(
+            let proof = CashuProof(
                 id: sig.id,
                 amount: sig.amount,
                 secret: draft.secret,
                 C: cPoint.hexEncodedString(),
                 dleq: forwardDLEQ
-            ))
+            )
+            if forwardDLEQ != nil, !CashuProtocol.verifyDLEQ(proof: proof, mintPublicKey: pubData) {
+                throw CashuMintError.invalidResponse
+            }
+            result.append(proof)
         }
         pendingSwaps.removeAll { $0.id == intentID }
         return result
@@ -357,7 +466,9 @@ extension CashuWalletStore {
         switch error {
         case .mintRejected, .invalidMintURL:
             return true
-        case .httpError(let code) where (400..<500).contains(code):
+        case .httpError(let code) where code == 400 || code == 422:
+            // Exclude transient proxy/Tor-exit 4xx codes (403 WAF, 404, 408 timeout,
+            // 429 rate-limit, 451 geo-block) so valid pending proofs are never quarantined.
             return true
         default:
             return false
@@ -516,9 +627,22 @@ extension CashuWalletStore {
         }
 
         guard let key = encryptionKey,
-              let fileURL = fileStore.fileURL,
-              let sealedData = try? Data(contentsOf: fileURL),
-              !sealedData.isEmpty else {
+              let fileURL = fileStore.fileURL else {
+            return
+        }
+        let sealedData: Data
+        do {
+            sealedData = try Data(contentsOf: fileURL)
+        } catch {
+            if !AppSupportFileStore.isMissingFileError(error) {
+                // Fail closed so transient read failures (e.g. pre-first-unlock) never
+                // allow subsequent writes to overwrite an unreadable wallet file.
+                loadUnavailable = true
+                SecureLogger.error("CashuWalletStore: failed to read wallet snapshot: \(error)", category: .session)
+            }
+            return
+        }
+        guard !sealedData.isEmpty else {
             return
         }
         do {
@@ -532,6 +656,7 @@ extension CashuWalletStore {
             self.pendingSwaps = snapshot.pendingSwaps
             self.claimedInputProofIDs = snapshot.claimedInputProofIDs
         } catch {
+            loadUnavailable = true
             SecureLogger.error("CashuWalletStore: failed to decrypt wallet snapshot: \(error)", category: .session)
         }
     }

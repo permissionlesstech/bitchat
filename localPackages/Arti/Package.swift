@@ -46,6 +46,11 @@ let package = Package(
         .binaryTarget(
             name: "arti",
             path: "Frameworks/arti.xcframework"
+        ),
+        .testTarget(
+            name: "TorTests",
+            dependencies: ["Tor"],
+            path: "Tests/TorTests"
         )
     ]
 )

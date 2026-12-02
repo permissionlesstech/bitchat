@@ -10,6 +10,12 @@
 // This is free and unencumbered software released into the public domain.
 //
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+import Dispatch
 import Foundation
 
 public struct DeviceRegistration: Codable, Equatable, Sendable {
@@ -79,9 +85,12 @@ public final class RegistrationStore: @unchecked Sendable {
     public static let defaultSeenEventTTL: TimeInterval = 3 * 24 * 60 * 60
     public static let defaultMaxPubkeys = 50_000
     public static let defaultMaxTombstones = 50_000
+    public static let defaultPersistDebounceInterval: TimeInterval = 0.25
 
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "chat.bitchat.push-gateway.store-io")
     private let persistenceURL: URL?
+    private let persistDebounceInterval: TimeInterval
     public let registrationTTL: TimeInterval
     public let seenEventTTL: TimeInterval
     public let maxPubkeys: Int
@@ -90,6 +99,9 @@ public final class RegistrationStore: @unchecked Sendable {
     private var devicesByPubkey: [String: [DeviceRegistration]] = [:]
     private var tombstones: [String: Date] = [:]
     private var seenEventTimestamps: [String: Date] = [:]
+    private var isDirty = false
+    private var scheduledPersistWorkItem: DispatchWorkItem?
+    private var completedDiskWrites = 0
     private static let maxSeenEvents = 8192
     private static let maxDevicesPerPubkey = 8
 
@@ -99,9 +111,11 @@ public final class RegistrationStore: @unchecked Sendable {
         seenEventTTL: TimeInterval = defaultSeenEventTTL,
         maxPubkeys: Int = defaultMaxPubkeys,
         maxTombstones: Int = defaultMaxTombstones,
+        persistDebounceInterval: TimeInterval = defaultPersistDebounceInterval,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.persistenceURL = persistenceURL
+        self.persistDebounceInterval = max(0.01, persistDebounceInterval)
         self.registrationTTL = max(60, registrationTTL)
         self.seenEventTTL = max(60, seenEventTTL)
         self.maxPubkeys = max(1, maxPubkeys)
@@ -110,23 +124,51 @@ public final class RegistrationStore: @unchecked Sendable {
         load()
     }
 
-    public enum RegistrationOutcome: Equatable, Sendable {
-        case registered(isNewPubkey: Bool, storedDevice: DeviceRegistration)
-        case capacityExceeded
+    internal var diskWriteCount: Int {
+        lock.withLock { completedDiskWrites }
     }
 
-    public func registerAtomically(
+    /// Synchronously flushes any pending coalesced registration snapshot to disk outside `lock`
+    /// and waits for any in-flight background write to finish. Call on graceful shutdown and in tests.
+    public func flush() {
+        guard persistenceURL != nil else { return }
+        let pendingItem: DispatchWorkItem? = lock.withLock {
+            let item = scheduledPersistWorkItem
+            scheduledPersistWorkItem = nil
+            return item
+        }
+        pendingItem?.cancel()
+        ioQueue.sync {
+            self.writeSnapshotToDiskIfDirty()
+        }
+    }
+
+    public func canAcceptRegistration(forPubkeyHex pubkeyHex: String, now: Date? = nil) -> Bool {
+        let key = pubkeyHex.lowercased()
+        let current = now ?? clock()
+        return lock.withLock {
+            _ = pruneLocked(at: current, persistIfChanged: false)
+            return devicesByPubkey[key] != nil || devicesByPubkey.count < maxPubkeys
+        }
+    }
+
+    public enum RegisterResult: Equatable, Sendable {
+        case registered(isNewPubkey: Bool, device: DeviceRegistration)
+        case capacityReached
+    }
+
+    public func registerChecked(
         pubkeyHex: String,
         device: DeviceRegistration,
         now: Date? = nil
-    ) -> RegistrationOutcome {
+    ) -> RegisterResult {
         let key = pubkeyHex.lowercased()
         let current = now ?? clock()
         return lock.withLock {
             _ = pruneLocked(at: current, persistIfChanged: false)
             let existed = devicesByPubkey[key]?.isEmpty == false
-            if !existed && devicesByPubkey.count >= maxPubkeys {
-                return .capacityExceeded
+            guard existed || devicesByPubkey.count < maxPubkeys else {
+                return .capacityReached
             }
             let pairKey = Self.tombstoneKey(pubkeyHex: key, token: device.token)
 
@@ -149,16 +191,16 @@ public final class RegistrationStore: @unchecked Sendable {
             )
             upsertDeviceLocked(pubkeyHex: key, device: effectiveDevice)
             persistLocked()
-            return .registered(isNewPubkey: !existed, storedDevice: effectiveDevice)
+            return .registered(isNewPubkey: !existed, device: effectiveDevice)
         }
     }
 
     @discardableResult
     public func register(pubkeyHex: String, device: DeviceRegistration, now: Date? = nil) -> Bool {
-        switch registerAtomically(pubkeyHex: pubkeyHex, device: device, now: now) {
+        switch registerChecked(pubkeyHex: pubkeyHex, device: device, now: now) {
         case .registered(let isNewPubkey, _):
             return isNewPubkey
-        case .capacityExceeded:
+        case .capacityReached:
             return false
         }
     }
@@ -440,6 +482,9 @@ public final class RegistrationStore: @unchecked Sendable {
 
     private func mergeDeviceLocked(pubkeyHex: String, device: DeviceRegistration, at current: Date) -> Bool {
         guard !isExpired(device.updatedAt, at: current) else { return false }
+        guard devicesByPubkey[pubkeyHex] != nil || devicesByPubkey.count < maxPubkeys else {
+            return false
+        }
         let pairKey = Self.tombstoneKey(pubkeyHex: pubkeyHex, token: device.token)
         if let deletedAt = tombstones[pairKey], deletedAt >= device.updatedAt {
             return false
@@ -554,21 +599,77 @@ public final class RegistrationStore: @unchecked Sendable {
     }
 
     private func persistLocked() {
+        guard persistenceURL != nil else { return }
+        isDirty = true
+        guard scheduledPersistWorkItem == nil else { return }
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.writeSnapshotToDiskIfDirty()
+        }
+        scheduledPersistWorkItem = workItem
+        ioQueue.asyncAfter(deadline: .now() + persistDebounceInterval, execute: workItem)
+    }
+
+    private func writeSnapshotToDiskIfDirty() {
         guard let url = persistenceURL else { return }
-        do {
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            let snapshot = RegistrationSnapshot(
+        let snapshotToWrite: RegistrationSnapshot? = lock.withLock {
+            scheduledPersistWorkItem = nil
+            guard isDirty else { return nil }
+            isDirty = false
+            return RegistrationSnapshot(
                 devicesByPubkey: devicesByPubkey,
                 tombstones: tombstones,
                 seenEventIDs: seenEventTimestamps
             )
+        }
+        guard let snapshot = snapshotToWrite else { return }
+        if Self.writeSnapshot(snapshot, to: url) {
+            lock.withLock {
+                completedDiskWrites += 1
+            }
+        }
+    }
+
+    private static func writeSnapshot(_ snapshot: RegistrationSnapshot, to url: URL) -> Bool {
+        do {
+            let dir = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true
+            )
             let data = try JSONEncoder().encode(snapshot)
+            let tmpURL = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+            defer {
+                if FileManager.default.fileExists(atPath: tmpURL.path) {
+                    try? FileManager.default.removeItem(at: tmpURL)
+                }
+            }
+            guard FileManager.default.createFile(
+                atPath: tmpURL.path,
+                contents: data,
+                attributes: [.posixPermissions: NSNumber(value: 0o600)]
+            ) else {
+                return false
+            }
+            #if canImport(Darwin) || canImport(Glibc)
+            _ = tmpURL.path.withCString { chmod($0, mode_t(0o600)) }
+            let renameResult = tmpURL.path.withCString { src in
+                url.path.withCString { dst in
+                    rename(src, dst)
+                }
+            }
+            guard renameResult == 0 else { return false }
+            _ = url.path.withCString { chmod($0, mode_t(0o600)) }
+            #else
             try data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: NSNumber(value: 0o600)],
+                ofItemAtPath: url.path
+            )
+            #endif
+            return true
         } catch {
             // Non-fatal; in-memory registry remains authoritative.
+            return false
         }
     }
 }

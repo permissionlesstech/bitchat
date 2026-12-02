@@ -158,10 +158,10 @@ final class EncryptedHistoryStore: ObservableObject {
         }
     }
 
-    static let maxMessagesPerConversation = 500
-    static let maxDeletedMessageIDs = 512
-    static let deletedTombstoneTTL: TimeInterval = 7 * 24 * 60 * 60
-    private static let encryptionKeyName = "privateHistoryEncryptionKey"
+    nonisolated static let maxMessagesPerConversation = 500
+    nonisolated static let maxDeletedMessageIDs = 512
+    nonisolated static let deletedTombstoneTTL: TimeInterval = 7 * 24 * 60 * 60
+    private nonisolated static let encryptionKeyName = "privateHistoryEncryptionKey"
 
     @Published private(set) var timers: [PeerID: DisappearingTimer] = [:]
     private var deletedMessageIDs: [String] = []
@@ -361,7 +361,7 @@ final class EncryptedHistoryStore: ObservableObject {
 
     /// Reads, decrypts, decodes, and prunes the sealed history file entirely off
     /// the main thread, delivering only the finished snapshot on `@MainActor`.
-    func loadAsync(now: Date = Date(), completion: @escaping @MainActor (Snapshot?) -> Void) {
+    func loadAsync(now: Date = Date(), completion: @escaping @MainActor @Sendable (Snapshot?) -> Void) {
         guard persistenceEnabledProvider(), fileStore.fileURL != nil else {
             completion(nil)
             return
@@ -402,7 +402,8 @@ final class EncryptedHistoryStore: ObservableObject {
                     guard let key = resolvedKey else { return .failed }
                     do {
                         let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
-                        let plaintext = try ChaChaPoly.open(sealedBox, using: key)
+                        var plaintext = try ChaChaPoly.open(sealedBox, using: key)
+                        defer { Self.wipe(&plaintext) }
                         let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
                         let pruned = Self.prunedSnapshot(decoded, now: now)
                         return .loaded(pruned, key)
@@ -456,7 +457,8 @@ final class EncryptedHistoryStore: ObservableObject {
     private func decodeAndPrune(sealedBytes: Data, key: SymmetricKey, now: Date) -> Snapshot? {
         do {
             let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
-            let plaintext = try ChaChaPoly.open(sealedBox, using: key)
+            var plaintext = try ChaChaPoly.open(sealedBox, using: key)
+            defer { Self.wipe(&plaintext) }
             let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
             let pruned = Self.prunedSnapshot(decoded, now: now)
             loadUnavailable = false
@@ -641,7 +643,7 @@ final class EncryptedHistoryStore: ObservableObject {
 
     // MARK: - Expiration Filtering
 
-    static func prunedSnapshot(_ snapshot: Snapshot, now: Date) -> Snapshot {
+    nonisolated static func prunedSnapshot(_ snapshot: Snapshot, now: Date) -> Snapshot {
         var prunedMessages: [String: [BitchatMessage]] = [:]
         var validUnread: [String] = []
         let unreadSet = Set(snapshot.unreadPeerIDs)
@@ -687,7 +689,7 @@ final class EncryptedHistoryStore: ObservableObject {
         )
     }
 
-    static func filterMessages(
+    nonisolated static func filterMessages(
         _ messages: [BitchatMessage],
         timer: DisappearingTimer,
         now: Date
@@ -707,11 +709,14 @@ final class EncryptedHistoryStore: ObservableObject {
     // MARK: - Internals
 
     private func applyLoadedTimers(_ stored: [String: DisappearingTimer]) {
-        var loaded: [PeerID: DisappearingTimer] = [:]
         for (rawPeerID, timer) in stored where timer != .off {
-            loaded[PeerID(str: rawPeerID)] = timer
+            let peerID = PeerID(str: rawPeerID)
+            if let existing = timers[peerID] {
+                timers[peerID] = DisappearingTimer.stricter(existing, timer)
+            } else {
+                timers[peerID] = timer
+            }
         }
-        timers = loaded
     }
 
     private func clearDiskFileOnly() {
@@ -744,7 +749,8 @@ final class EncryptedHistoryStore: ObservableObject {
         AppSupportFileStore.performOffMain {
             guard shouldExecute() else { return }
             do {
-                let plaintext = try JSONEncoder().encode(snapshot)
+                var plaintext = try JSONEncoder().encode(snapshot)
+                defer { Self.wipe(&plaintext) }
                 guard shouldExecute() else { return }
                 let sealed = try ChaChaPoly.seal(plaintext, using: key)
                 guard shouldExecute() else { return }
@@ -787,7 +793,8 @@ final class EncryptedHistoryStore: ObservableObject {
             return key
         case .success, .itemNotFound:
             let newKey = SymmetricKey(size: .bits256)
-            let raw = newKey.withUnsafeBytes { Data($0) }
+            var raw = newKey.withUnsafeBytes { Data($0) }
+            defer { Self.wipe(&raw) }
             guard keychain.saveIdentityKey(raw, forKey: Self.encryptionKeyName) else {
                 SecureLogger.error("Failed to save private history key in keychain", category: .security)
                 return nil
@@ -799,5 +806,14 @@ final class EncryptedHistoryStore: ObservableObject {
             SecureLogger.warning("Private history key unavailable; skipping write", category: .security)
             return nil
         }
+    }
+
+    nonisolated private static func wipe(_ data: inout Data) {
+        data.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress, raw.count > 0 {
+                _ = memset_s(base, raw.count, 0, raw.count)
+            }
+        }
+        data = Data()
     }
 }

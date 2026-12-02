@@ -17,7 +17,7 @@ struct NostrRelayEOSETracker {
     var receivedEOSE: Bool
     /// True once the post-first-EOSE grace timer has been scheduled for stragglers.
     var graceScheduled: Bool
-    let callback: () -> Void
+    var callback: () -> Void
     let epoch: Int
 
     init(

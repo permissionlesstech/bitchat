@@ -179,6 +179,13 @@ final class PrivateConversationModel {
     @ObservationIgnored private let conversations: ConversationStore
     @ObservationIgnored private let locationChannelsModel: LocationChannelsModel
     @ObservationIgnored private let peerIdentityStore: PeerIdentityStore
+    @ObservationIgnored private let favoritesService: FavoritesPersistenceService
+    @ObservationIgnored private let pttPreferences: PTTPreferences
+    @ObservationIgnored private let pushWakeupService: PushWakeupService
+    @ObservationIgnored private let nostrIdentityBridge: NostrIdentityBridge
+    @ObservationIgnored private let nostrRelayManager: NostrRelayManager
+    @ObservationIgnored private let networkActivationService: NetworkActivationService
+    @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     var selectedPeerIDPublisher: AnyPublisher<PeerID?, Never> {
@@ -189,12 +196,26 @@ final class PrivateConversationModel {
         chatViewModel: ChatViewModel,
         conversations: ConversationStore,
         locationChannelsModel: LocationChannelsModel? = nil,
-        peerIdentityStore: PeerIdentityStore? = nil
+        peerIdentityStore: PeerIdentityStore? = nil,
+        favoritesService: FavoritesPersistenceService? = nil,
+        pttPreferences: PTTPreferences? = nil,
+        pushWakeupService: PushWakeupService? = nil,
+        nostrIdentityBridge: NostrIdentityBridge? = nil,
+        nostrRelayManager: NostrRelayManager? = nil,
+        networkActivationService: NetworkActivationService? = nil,
+        hasLinkedDevicesProvider: (@MainActor () -> Bool)? = nil
     ) {
         self.chatViewModel = chatViewModel
         self.conversations = conversations
         self.locationChannelsModel = locationChannelsModel ?? LocationChannelsModel()
         self.peerIdentityStore = peerIdentityStore ?? chatViewModel.peerIdentityStore
+        self.favoritesService = favoritesService ?? .shared
+        self.pttPreferences = pttPreferences ?? .shared
+        self.pushWakeupService = pushWakeupService ?? .shared
+        self.nostrIdentityBridge = nostrIdentityBridge ?? .shared
+        self.nostrRelayManager = nostrRelayManager ?? .shared
+        self.networkActivationService = networkActivationService ?? .shared
+        self.hasLinkedDevicesProvider = hasLinkedDevicesProvider ?? { DeviceLinkingService.shared.hasLinkedDevices }
         let initialPeerID = conversations.selectedPrivatePeerID
         self.selectedPeerID = initialPeerID
         self.selectedHeaderState = initialPeerID.flatMap { peerID in
@@ -282,7 +303,7 @@ final class PrivateConversationModel {
     }
 
     func crewInviteURL(for group: BitchatGroup) -> URL? {
-        guard let nostrID = try? NostrIdentityBridge.shared.getCurrentNostrIdentity() else {
+        guard let nostrID = try? nostrIdentityBridge.getCurrentNostrIdentity() else {
             return nil
         }
         let noisePub = chatViewModel.myNoisePublicKey()
@@ -305,12 +326,14 @@ final class PrivateConversationModel {
             ble.reloadIdentityFromKeychain()
         }
         chatViewModel.nostrCoordinator.subscriptions.replaceNostrMessageHandlingSubscription()
+        let linkedDevicesProvider = hasLinkedDevicesProvider
         chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
-            DeviceLinkingService.shared.hasLinkedDevices
+            linkedDevicesProvider()
         }
-        PushWakeupService.shared.syncExtensionBridgeIfAvailable()
+        pushWakeupService.syncExtensionBridgeIfAvailable()
+        let pushService = pushWakeupService
         Task {
-            await PushWakeupService.shared.handleIdentityReplaced(previousIdentity: previousNostrIdentity)
+            await pushService.handleIdentityReplaced(previousIdentity: previousNostrIdentity)
         }
         refreshSelectedConversation()
     }
@@ -435,6 +458,12 @@ final class PrivateConversationModel {
         )
     }
 
+    private func favoriteStatus(for headerPeerID: PeerID) -> FavoritesPersistenceService.FavoriteRelationship? {
+        headerPeerID.noiseKey.flatMap {
+            favoritesService.getFavoriteStatus(for: $0)
+        } ?? favoritesService.getFavoriteStatus(forPeerID: headerPeerID)
+    }
+
     private func resolveAnnouncedNickname(
         headerPeerID: PeerID,
         fallbackDisplayName: String?
@@ -445,10 +474,7 @@ final class PrivateConversationModel {
         if let fallbackDisplayName, !fallbackDisplayName.isEmpty {
             return fallbackDisplayName
         }
-        let favoriteStatus = headerPeerID.noiseKey.flatMap {
-            FavoritesPersistenceService.shared.getFavoriteStatus(for: $0)
-        } ?? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: headerPeerID)
-        if let favorite = favoriteStatus, !favorite.peerNickname.isEmpty {
+        if let favorite = favoriteStatus(for: headerPeerID), !favorite.peerNickname.isEmpty {
             return favorite.peerNickname
         }
         if let fingerprint = chatViewModel.getFingerprint(for: headerPeerID),
@@ -500,11 +526,11 @@ final class PrivateConversationModel {
 
     func autoListenPolicy(for peerID: PeerID) -> PTTAutoListenPolicy {
         _ = settingsRevision
-        return PTTPreferences.shared.chatAutoListenPolicy(for: autoListenPolicyKey(for: peerID))
+        return pttPreferences.chatAutoListenPolicy(for: autoListenPolicyKey(for: peerID))
     }
 
     func setAutoListenPolicy(_ policy: PTTAutoListenPolicy, for peerID: PeerID) {
-        PTTPreferences.shared.setChatAutoListenPolicy(policy, for: autoListenPolicyKey(for: peerID))
+        pttPreferences.setChatAutoListenPolicy(policy, for: autoListenPolicyKey(for: peerID))
         settingsRevision &+= 1
     }
 
@@ -610,7 +636,7 @@ final class PrivateConversationModel {
             }
             .store(in: &cancellables)
 
-        NostrRelayManager.shared.$isDMRelayConnected
+        nostrRelayManager.$isDMRelayConnected
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -618,7 +644,7 @@ final class PrivateConversationModel {
             }
             .store(in: &cancellables)
 
-        NetworkActivationService.shared.$activationAllowed
+        networkActivationService.$activationAllowed
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -755,10 +781,7 @@ final class PrivateConversationModel {
         if let nickname = chatViewModel.meshService.peerNickname(peerID: headerPeerID) {
             return nickname
         }
-        let favoriteStatus = headerPeerID.noiseKey.flatMap {
-            FavoritesPersistenceService.shared.getFavoriteStatus(for: $0)
-        } ?? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: headerPeerID)
-        if let favorite = favoriteStatus, !favorite.peerNickname.isEmpty {
+        if let favorite = favoriteStatus(for: headerPeerID), !favorite.peerNickname.isEmpty {
             return favorite.peerNickname
         }
         if headerPeerID.id.count == 16 {
@@ -807,10 +830,8 @@ final class PrivateConversationModel {
         if chatViewModel.meshService.isPeerReachable(headerPeerID) {
             return .meshReachable
         }
-        let favoriteStatus = headerPeerID.noiseKey.flatMap {
-            FavoritesPersistenceService.shared.getFavoriteStatus(for: $0)
-        } ?? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: headerPeerID)
-        let hasFavoriteNostr = (favoriteStatus?.isMutual == true && favoriteStatus?.hasValidNostrPublicKey == true)
+        let favorite = favoriteStatus(for: headerPeerID)
+        let hasFavoriteNostr = (favorite?.isMutual == true && favorite?.hasValidNostrPublicKey == true)
         if hasFavoriteNostr || chatViewModel.hasDirectNostrRoute(for: headerPeerID) {
             return nostrRelaysUp ? .nostrAvailable : .nostrQueued
         }

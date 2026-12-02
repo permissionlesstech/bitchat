@@ -69,7 +69,7 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
     func authenticatedPrivateMediaReceiptSessionGeneration(to peerID: PeerID) -> UUID?
     func resolvePrivateMediaSendPolicy(
         to peerID: PeerID,
-        completion: @escaping @MainActor (PrivateMediaSendPolicy) -> Void
+        completion: @escaping @MainActor @Sendable (PrivateMediaSendPolicy) -> Void
     )
     func requestLegacyPrivateMediaConsent(
         for peerID: PeerID,
@@ -143,7 +143,7 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     func resolvePrivateMediaSendPolicy(
         to peerID: PeerID,
-        completion: @escaping @MainActor (PrivateMediaSendPolicy) -> Void
+        completion: @escaping @MainActor @Sendable (PrivateMediaSendPolicy) -> Void
     ) {
         guard let fileTransport else {
             Task { @MainActor in completion(.blockedDowngrade) }

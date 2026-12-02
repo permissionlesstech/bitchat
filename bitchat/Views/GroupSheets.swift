@@ -452,10 +452,9 @@ struct GroupInfoSheet: View {
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)
-        .confirmationDialog(
+        .alert(
             String(localized: "groups.leave.confirm_title", defaultValue: "Leave this group?", comment: "Confirmation dialog title before leaving a group"),
-            isPresented: $showLeaveConfirmation,
-            titleVisibility: .visible
+            isPresented: $showLeaveConfirmation
         ) {
             Button(String(localized: "groups.action.leave", defaultValue: "Leave Group", comment: "Destructive button to leave a group"), role: .destructive) {
                 _ = privateConversationModel.leaveGroup(peerID: groupPeerID)

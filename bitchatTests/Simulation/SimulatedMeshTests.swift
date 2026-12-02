@@ -320,6 +320,12 @@ struct SimulatedMeshTests {
         alice.service.emitLinkEvent(.centralLinkEnded(centralUUID: mesh.linkUUID(from: 1, at: 0)))
         alice.service._test_fenceEngine()
         bob.service._test_resetAnnounceThrottle()
+        // Packet timestamps have 1 ms resolution; ensure the wall clock has
+        // ticked past `replay.timestamp` so parallel CPU runs never emit a
+        // duplicate-timestamp announce.
+        while UInt64(Date().timeIntervalSince1970 * 1000) <= replay.timestamp {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
         mesh.forceAnnounce(from: 1)
         let secondReplay = mesh.emittedPackets(from: 1).last {
             $0.type == MessageType.announce.rawValue && $0.ttl == TransportConfig.messageTTLDefault

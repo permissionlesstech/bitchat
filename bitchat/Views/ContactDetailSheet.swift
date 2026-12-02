@@ -176,10 +176,9 @@ struct ContactDetailSheet: View {
                 .environment(verificationModel)
         }
         .imagePreviewHost()
-        .confirmationDialog(
+        .alert(
             String(localized: "content.clear.confirm_title", defaultValue: "Clear This Chat?", comment: "Confirmation title before clearing DM history"),
-            isPresented: $showClearConfirm,
-            titleVisibility: .visible
+            isPresented: $showClearConfirm
         ) {
             Button(
                 String(localized: "content.clear.confirm_action", defaultValue: "Clear Chat", comment: "Destructive action to clear chat messages"),
@@ -191,14 +190,13 @@ struct ContactDetailSheet: View {
             }
             Button(String(localized: "common.cancel"), role: .cancel) {}
         }
-        .confirmationDialog(
+        .alert(
             String(
                 format: String(localized: "contact.detail.block_confirm_title", defaultValue: "Block %@?", comment: "Confirmation dialog title before blocking a contact"),
                 locale: .current,
                 displayName
             ),
-            isPresented: $showBlockConfirm,
-            titleVisibility: .visible
+            isPresented: $showBlockConfirm
         ) {
             Button(
                 String(localized: "content.actions.block", defaultValue: "Block", comment: "Destructive action to block a peer"),
@@ -433,10 +431,13 @@ struct ContactDetailSheet: View {
 
                     Spacer()
 
-                    Toggle("", isOn: Binding(
-                        get: { isMuted },
-                        set: { _ in privateConversationModel.toggleMute(for: convPeerID) }
-                    ))
+                    Toggle(
+                        String(localized: "contact.detail.mute_notifications", defaultValue: "Mute Notifications", comment: "Toggle label to mute notifications from a contact"),
+                        isOn: Binding(
+                            get: { isMuted },
+                            set: { _ in privateConversationModel.toggleMute(for: convPeerID) }
+                        )
+                    )
                     .labelsHidden()
                 }
                 .padding(.vertical, 4)
@@ -483,6 +484,9 @@ struct ContactDetailSheet: View {
                         .clipShape(Capsule())
                     }
                     .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .accessibilityLabel(String(localized: "chat.timer.label", defaultValue: "Disappearing Messages", comment: "Row label for disappearing messages setting"))
+                    .accessibilityValue(activeTimer.displayName)
                 }
                 .padding(.vertical, 4)
 
@@ -530,6 +534,9 @@ struct ContactDetailSheet: View {
                             .clipShape(Capsule())
                         }
                         .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .accessibilityLabel(String(localized: "contact.detail.walkie_autolisten", defaultValue: "Walkie-Talkie Auto-Play", comment: "Row label for per-chat live voice auto-play setting"))
+                        .accessibilityValue(autoListen.displayName)
                     }
                     .padding(.vertical, 4)
                 }
@@ -696,8 +703,15 @@ struct ContactDetailSheet: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(palette.secondary)
                             .frame(width: 28, height: 28)
+                            .contentShape(Rectangle().inset(by: -8))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(String(localized: "fingerprint.title", defaultValue: "Security Verification", comment: "Title for security verification section"))
+                    .accessibilityValue(
+                        showFingerprints
+                            ? String(localized: "common.expanded", defaultValue: "Expanded", comment: "Accessibility state for an expanded disclosure section")
+                            : String(localized: "common.collapsed", defaultValue: "Collapsed", comment: "Accessibility state for a collapsed disclosure section")
+                    )
                 }
 
                 if fpState.isVouched && !fpState.isVerified {
@@ -779,7 +793,7 @@ struct ContactDetailSheet: View {
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 9)
-                                .background(fpState.isVerified ? Color.red.opacity(0.85) : Color.green)
+                                .background(fpState.isVerified ? Color(red: 0.75, green: 0.12, blue: 0.12) : Color(red: 0.08, green: 0.50, blue: 0.22))
                                 .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
                         }
                         .buttonStyle(.plain)
@@ -974,18 +988,18 @@ private struct ContactMediaThumbnail: View {
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
-        .onAppear {
-            guard image == nil else { return }
-            let targetURL = url
-            if let cached = ImageDownsampler.cachedImage(for: targetURL, maxPixelSize: 200) {
+        .accessibilityLabel(String(localized: "media.image.accessibility.preview", defaultValue: "Shared photo", comment: "Accessibility label for a shared photo thumbnail"))
+        .task(id: url) {
+            if let cached = ImageDownsampler.cachedImage(for: url, maxPixelSize: 200) {
                 image = cached
                 return
             }
-            DispatchQueue.global(qos: .userInitiated).async {
-                guard let loaded = ImageDownsampler.loadDownsampledImage(from: targetURL, maxPixelSize: 200) else { return }
-                DispatchQueue.main.async {
-                    image = loaded
-                }
+            let targetURL = url
+            let loaded = await Task.detached(priority: .userInitiated) {
+                ImageDownsampler.loadDownsampledImage(from: targetURL, maxPixelSize: 200)
+            }.value
+            if !Task.isCancelled, let loaded {
+                image = loaded
             }
         }
     }

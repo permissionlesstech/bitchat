@@ -228,8 +228,8 @@ final class PTTPreferences {
     private(set) var isAutoListenMuted: Bool
     private(set) var policyRevision: UInt64 = 0
 
-    @ObservationIgnored private var observer: NSObjectProtocol?
-    @ObservationIgnored private var privacyModeObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var observer: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
 
     private init() {
         self.liveVoiceEnabled = PTTSettings.liveVoiceEnabled

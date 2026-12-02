@@ -400,6 +400,7 @@ struct PlaceFeedPostCard: View {
 
 // MARK: - Timestamp Helpers
 
+@MainActor
 enum PlaceFeedTimestamp {
     static let relativeFormatter: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()

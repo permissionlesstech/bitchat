@@ -122,6 +122,7 @@ struct SectionNavMenu<Tab: Hashable>: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(item.title)
+                .accessibilityValue(item.showsAlertDot && !isSelected ? String(localized: "content.accessibility.unread", defaultValue: "Unread", comment: "Accessibility value announcing unread activity on a navigation tab") : "")
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
@@ -180,6 +181,7 @@ struct SectionNavMenu<Tab: Hashable>: View {
         .menuIndicator(.hidden)
         .buttonStyle(.plain)
         .accessibilityLabel(currentTitle)
+        .accessibilityValue(hasUnreadElsewhere ? String(localized: "content.accessibility.unread", defaultValue: "Unread", comment: "Accessibility value announcing unread activity on another tab") : "")
     }
 }
 
@@ -308,7 +310,7 @@ struct TopBarIconButton: View {
                     .font(.system(size: ChromeMetrics.iconSize, weight: .medium))
                     .foregroundColor(color ?? palette.primary)
                     .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle().inset(by: -4))
 
                 if badgeCount > 0 {
                     Circle()
@@ -320,6 +322,7 @@ struct TopBarIconButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityLabel)
+        .accessibilityValue(badgeCount > 0 ? "\(badgeCount)" : "")
     }
 }
 
@@ -353,6 +356,7 @@ struct ThemedSheetHeader<Trailing: View>: View {
                     .bitchatFont(size: 18, weight: .semibold)
                     .foregroundColor(palette.primary)
                     .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .bitchatFont(size: 12)
@@ -416,5 +420,6 @@ struct ThemedSectionLabel: View {
             .bitchatFont(size: 11, weight: .semibold)
             .foregroundColor(palette.secondary)
             .tracking(0.4)
+            .accessibilityAddTraits(.isHeader)
     }
 }

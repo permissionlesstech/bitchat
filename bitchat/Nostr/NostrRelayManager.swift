@@ -197,6 +197,13 @@ final class NostrRelayManager: ObservableObject {
     var keepaliveTasks: [String: Task<Void, Never>] = [:]
     /// Per-relay tokens invalidating in-flight keepalive ping callbacks when cancelled.
     var keepaliveTokens: [String: UUID] = [:]
+    /// Per-relay initial connect timeout tasks so wedged SOCKS5/WebSocket
+    /// handshakes cannot leave `connections[url]` occupied forever.
+    var connectTimeoutTasks: [String: Task<Void, Never>] = [:]
+    /// Initial handshake + ping deadline before treating a connect attempt as
+    /// timed out. Mutable internally so unit tests can exercise timeout paths
+    /// without real 20s waits.
+    var connectPingTimeoutSeconds: TimeInterval = NostrRelayManager.defaultConnectPingTimeoutSeconds
 
     // Per-relay off-main inbound pipeline: raw socket frames are parsed and
     // Schnorr-verified in arrival order OFF the main actor (this is the single
@@ -491,6 +498,7 @@ final class NostrRelayManager: ObservableObject {
     func disconnect() {
         connectionGeneration &+= 1
         idleTeardownTokens.removeAll()
+        cancelAllConnectTimeoutTasks()
         cancelAllKeepaliveTasks()
         for (_, task) in connections {
             task.cancel(with: .goingAway, reason: nil)
@@ -527,6 +535,7 @@ final class NostrRelayManager: ObservableObject {
     func resetForPanicWipe() {
         connectionGeneration &+= 1
         idleTeardownTokens.removeAll()
+        cancelAllConnectTimeoutTasks()
         cancelAllKeepaliveTasks()
         for (_, task) in connections {
             task.cancel(with: .goingAway, reason: nil)
@@ -684,7 +693,7 @@ final class NostrRelayManager: ObservableObject {
         }
 
         let connectedRelaySet = Set(connectedTargets.map(\.0))
-        let deferredRelays = Set(targetRelays).subtracting(connectedRelaySet)
+        let deferredRelays = Set(targetRelays.filter { !isPermanentlyFailed($0) }).subtracting(connectedRelaySet)
 
         let token = UUID()
         let eventID = event.id
@@ -760,7 +769,7 @@ final class NostrRelayManager: ObservableObject {
     /// being stranded on whichever single relay happened to connect first.
     private func fanOutConfirmedEventToDeferredRelays(_ state: ConfirmedSendState) {
         guard !state.deferredRelays.isEmpty else { return }
-        let allowed = Set(allowedRelayList(from: Array(state.deferredRelays)))
+        let allowed = Set(allowedRelayList(from: Array(state.deferredRelays)).filter { !isPermanentlyFailed($0) })
         guard !allowed.isEmpty else { return }
 
         var stillPending = Set<String>()
@@ -924,17 +933,7 @@ final class NostrRelayManager: ObservableObject {
             onEOSE?()
             return
         }
-        // Coalesce rapid duplicate subscribe requests even while Tor readiness is pending.
         let now = dependencies.now()
-        if let last = subscribeCoalesce[id], now.timeIntervalSince(last) < subscribeCoalesceInterval {
-            if eoseTrackers[id] == nil && pendingEOSECallbacks[id] == nil {
-                onEOSE?()
-            }
-            return
-        }
-        subscribeCoalesce[id] = now
-        messageHandlers[id] = handler
-        
         let req = NostrRequest.subscribe(id: id, filters: [filter])
         
         do {
@@ -955,12 +954,21 @@ final class NostrRelayManager: ObservableObject {
                 relayURLs: targetSet,
                 usesDefaultRelays: usesDefaultRelays
             )
-            if subscriptionRequestState[id] == requestState, subscriptionStateExists(id: id, requestState: requestState) {
+
+            // Only coalesce rapid duplicate subscribe requests when the requested
+            // filter and relay set are identical — never drop a genuine filter or
+            // relay-set update.
+            let isIdenticalRequest = subscriptionRequestState[id] == requestState
+            let withinCoalesceWindow = subscribeCoalesce[id].map { now.timeIntervalSince($0) < subscribeCoalesceInterval } ?? false
+            if isIdenticalRequest && (withinCoalesceWindow || subscriptionStateExists(id: id, requestState: requestState)) {
+                messageHandlers[id] = handler
                 if eoseTrackers[id] == nil && pendingEOSECallbacks[id] == nil {
                     onEOSE?()
                 }
                 return
             }
+            subscribeCoalesce[id] = now
+            messageHandlers[id] = handler
 
             // If updating an existing subscription ID with a changed filter or
             // relay set, send CLOSE to removed relays and clear active flags on
@@ -1052,6 +1060,7 @@ final class NostrRelayManager: ObservableObject {
         guard !urls.isEmpty else { return }
         for url in urls {
             idleTeardownTokens.removeValue(forKey: url)
+            cancelConnectTimeoutTask(for: url)
             cancelKeepaliveTask(for: url)
             if let connection = connections[url] {
                 connection.cancel(with: .goingAway, reason: nil)
@@ -1180,7 +1189,9 @@ final class NostrRelayManager: ObservableObject {
     func isRelayIdle(_ relayUrl: String) -> Bool {
         let hasActiveSubs = !(subscriptions[relayUrl]?.isEmpty ?? true)
         let hasPendingSubs = !(pendingSubscriptions[relayUrl]?.isEmpty ?? true)
-        let hasConfirmedSends = confirmedSends.values.contains { $0.awaitingRelays.contains(relayUrl) }
+        let hasConfirmedSends = confirmedSends.values.contains {
+            $0.awaitingRelays.contains(relayUrl) || $0.deferredRelays.contains(relayUrl)
+        }
         return !hasActiveSubs && !hasPendingSubs && !hasConfirmedSends && !hasPendingMessages(for: relayUrl)
     }
 
