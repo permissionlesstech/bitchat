@@ -692,11 +692,11 @@ struct SimulatedMeshTests {
     @Test
     func prePlantedUnboundChunkZeroCannotBorrowBoundRSRFromHonestChunkOne() async throws {
         // Carol holds a sync request only to Bob, not Alice. Whether an
-        // attacker on an unbound link pre-plants chunk 0 (carrying Alice's
-        // stale signed message with a fresh outer timestamp, isRSR = false)
-        // before Bob replays honest RSR chunk 0 + chunk 1, or delivers chunk 0
-        // after Bob's RSR chunk 1 arrives first out of order, chunk 1 must not
-        // promote the unbound chunk 0 to Bob's RSR.
+        // attacker on an unbound link pre-plants chunk 0 (carrying the first
+        // half of Alice's stale signed message with a fresh outer timestamp,
+        // isRSR = false) before Bob replays honest RSR chunk 0 + chunk 1, or
+        // delivers chunk 0 after Bob's RSR chunk 1 arrives first out of order,
+        // chunk 1 must not promote the unbound chunk 0 to Bob's RSR.
         for reverseOrder in [false, true] {
             let mesh = SimulatedMesh()
             let alice = mesh.addNode(nickname: "alice")
@@ -725,6 +725,12 @@ struct SimulatedMeshTests {
             )
             let staleSigned = alice.service.signPacketForBroadcast(staleOriginal)
             let staleBytes = try #require(staleSigned.toBinaryData(padding: false))
+            let splitIndex = staleBytes.count / 2
+            let staleChunk0 = Data(staleBytes.prefix(splitIndex))
+            let staleChunk1 = Data(staleBytes.dropFirst(splitIndex))
+            #expect(!staleChunk0.isEmpty && !staleChunk1.isEmpty)
+            #expect(staleChunk0.count + staleChunk1.count == staleBytes.count)
+            #expect(staleChunk0 + staleChunk1 == staleBytes)
 
             let streamSenderID = Data([0xDD, 0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, reverseOrder ? 0x02 : 0x01])
             let fragmentID = Data([0x42, 0x42, 0x42, 0x42, 0x00, 0x00, 0x00, reverseOrder ? 0x02 : 0x01])
@@ -747,9 +753,9 @@ struct SimulatedMeshTests {
 
             let silentLink = "SIM-UNBOUND-EVE-LINK"
             #expect(carol.service._test_centralBinding(silentLink) == nil)
-            let forgedChunk0 = makeStreamFragment(index: 0, chunk: staleBytes, timestamp: nowMs - 1_000, isRSR: false)
+            let forgedChunk0 = makeStreamFragment(index: 0, chunk: staleChunk0, timestamp: nowMs - 1_000, isRSR: false)
             let honestChunk0 = makeStreamFragment(index: 0, chunk: Data(repeating: 0xAA, count: 32), timestamp: nowMs - 30 * 60 * 1000, isRSR: true)
-            let honestChunk1 = makeStreamFragment(index: 1, chunk: Data(repeating: 0xBB, count: 32), timestamp: nowMs - 30 * 60 * 1000, isRSR: true)
+            let honestChunk1 = makeStreamFragment(index: 1, chunk: staleChunk1, timestamp: nowMs - 30 * 60 * 1000, isRSR: true)
 
             if reverseOrder {
                 carol.service._test_ingestFrame(honestChunk1, link: .central(bobLink))
@@ -766,8 +772,8 @@ struct SimulatedMeshTests {
             let delivered = await capture.drainedPublicMessageCount(content: staleContent)
             #expect(delivered == 0)
 
-            // Positive control: the exact same staleBytes + trailing chunk
-            // delivers when both chunks arrive bound-RSR over Bob's link.
+            // Positive control: the exact same split staleBytes chunks
+            // deliver when both chunks arrive bound-RSR over Bob's link.
             let controlFragmentID = Data([0x43, 0x43, 0x43, 0x43, 0x00, 0x00, 0x00, reverseOrder ? 0x02 : 0x01])
             func makeControlFragment(index: UInt16, chunk: Data) -> BitchatPacket {
                 var payload = Data()
@@ -785,8 +791,8 @@ struct SimulatedMeshTests {
                     isRSR: true
                 )
             }
-            let controlChunk0 = makeControlFragment(index: 0, chunk: staleBytes)
-            let controlChunk1 = makeControlFragment(index: 1, chunk: Data(repeating: 0xBB, count: 32))
+            let controlChunk0 = makeControlFragment(index: 0, chunk: staleChunk0)
+            let controlChunk1 = makeControlFragment(index: 1, chunk: staleChunk1)
             if reverseOrder {
                 carol.service._test_ingestFrame(controlChunk1, link: .central(bobLink))
                 carol.service._test_ingestFrame(controlChunk0, link: .central(bobLink))
