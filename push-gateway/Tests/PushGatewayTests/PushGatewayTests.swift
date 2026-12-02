@@ -2373,8 +2373,10 @@ struct PushGatewayTests {
 
         let strictWireSender: ClusterCoordinator.PeerRequestSender = { request in
             let reqBody = request.httpBody ?? Data()
-            if reqBody.count > maxObservedReqBytes.value {
-                maxObservedReqBytes.value = reqBody.count
+            maxObservedReqBytes.withLock { current in
+                if reqBody.count > current {
+                    current = reqBody.count
+                }
             }
             // Enforce the exact 4 MiB POSIXHTTPServer request limit and NIO response collect limit!
             if reqBody.count > 4 * 1024 * 1024 {
@@ -2389,7 +2391,7 @@ struct PushGatewayTests {
             for (k, v) in request.allHTTPHeaderFields ?? [:] {
                 headers[k.lowercased()] = v
             }
-            syncCallCount.value += 1
+            syncCallCount.withLock { $0 += 1 }
             let resp = await target.handle(
                 HTTPRequest(
                     method: request.httpMethod ?? "POST",
@@ -2400,8 +2402,10 @@ struct PushGatewayTests {
                 ),
                 now: now
             )
-            if resp.body.count > maxObservedRespBytes.value {
-                maxObservedRespBytes.value = resp.body.count
+            maxObservedRespBytes.withLock { current in
+                if resp.body.count > current {
+                    current = resp.body.count
+                }
             }
             if resp.body.count > 4 * 1024 * 1024 {
                 throw URLError(.dataLengthExceedsMaximum)
@@ -2484,8 +2488,11 @@ struct PushGatewayTests {
                 privateKeyPEM: p256.pemRepresentation
             ),
             sendRequest: { req in
-                let current = attemptCount.value
-                attemptCount.value = current + 1
+                let current = attemptCount.withLock { count -> Int in
+                    let prior = count
+                    count += 1
+                    return prior
+                }
                 let url = req.url ?? URL(string: "https://api.push.apple.com")!
                 if current == 0 {
                     let body = Data(#"{"reason":"ExpiredProviderToken"}"#.utf8)
@@ -2539,21 +2546,23 @@ struct PushGatewayTests {
         // delivers responses even while all read-pool slots are blocked by Slowloris sockets.
         let testQueue = DispatchQueue(label: "test.bounded.dispatcher", attributes: .concurrent)
         let dispatcher = POSIXHTTPServer.BoundedWorkDispatcher(queue: testQueue, maxConcurrency: 3)
-        let activeInsideWork = LockedValue(0)
-        let peakInsideWork = LockedValue(0)
-        let finishedWork = LockedValue(0)
+        let workStats = LockedValue((active: 0, peak: 0, finished: 0))
         for _ in 0..<12 {
             dispatcher.submit {
-                let cur = activeInsideWork.value + 1
-                activeInsideWork.value = cur
-                if cur > peakInsideWork.value { peakInsideWork.value = cur }
+                workStats.withLock { stats in
+                    stats.active += 1
+                    if stats.active > stats.peak { stats.peak = stats.active }
+                }
                 usleep(10_000)
-                activeInsideWork.value -= 1
-                finishedWork.value += 1
+                workStats.withLock { stats in
+                    stats.active -= 1
+                    stats.finished += 1
+                }
             }
         }
-        try await waitUntil { finishedWork.value == 12 }
-        #expect(peakInsideWork.value <= 3)
+        try await waitUntil { workStats.value.finished == 12 }
+        #expect(workStats.value.peak <= 3)
+        #expect(workStats.value.active == 0)
     }
 
     @Test("M21: GET /health enforces pre-auth rate limiting without starving /v1/register and caches owned pubkey counts")
@@ -2677,6 +2686,10 @@ private final class LockedValue<T: Sendable>: @unchecked Sendable {
     var value: T {
         get { lock.withLock { storage } }
         set { lock.withLock { storage = newValue } }
+    }
+    @discardableResult
+    func withLock<R>(_ body: (inout T) -> R) -> R {
+        lock.withLock { body(&storage) }
     }
 }
 

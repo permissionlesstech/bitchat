@@ -391,6 +391,7 @@ jobs:
               LocationStateManagerTests \
               NotificationServiceTests \
               NotificationServiceProcessorTests \
+              PushExtensionsMediaFixTests \
               SharedContentHandoffTests \
               BLEServiceCoreTests; do
               test_filters+=("-only-testing:bitchatTests_iOS/$suite")

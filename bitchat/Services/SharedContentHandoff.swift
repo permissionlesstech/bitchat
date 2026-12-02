@@ -204,9 +204,21 @@ enum SharedContentShareExtractor {
             raw = SharedContentPayload.standaloneWebURL(from: string)
         } else if let nsString = item as? NSString {
             raw = SharedContentPayload.standaloneWebURL(from: nsString as String)
-        } else if let data = item as? Data,
-                  let string = String(data: data, encoding: .utf8) {
-            raw = SharedContentPayload.standaloneWebURL(from: string)
+        } else if let data = item as? Data {
+            if let string = String(data: data, encoding: .utf8),
+               let parsed = SharedContentPayload.standaloneWebURL(from: string) {
+                raw = parsed
+            } else if let nsurl = try? NSURL.object(
+                withItemProviderData: data,
+                typeIdentifier: UTType.url.identifier
+            ) {
+                raw = nsurl as URL
+            } else if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String],
+                      let first = plist.first {
+                raw = SharedContentPayload.standaloneWebURL(from: first)
+            } else {
+                raw = nil
+            }
         } else {
             raw = nil
         }
@@ -238,16 +250,25 @@ enum SharedContentShareExtractor {
     static func loadFirstWebURL(from providers: [NSItemProvider]) async -> URL? {
         let identifiers = [UTType.url.identifier, "public.url"]
         for provider in providers {
-            guard let identifier = identifiers.first(where: { provider.hasItemConformingToTypeIdentifier($0) }) else {
-                continue
-            }
-            let loaded: URL? = await withCheckedContinuation { continuation in
-                provider.loadItem(forTypeIdentifier: identifier, options: nil) { item, _ in
-                    continuation.resume(returning: extractWebURL(fromLoadedItem: item))
+            if let identifier = identifiers.first(where: { provider.hasItemConformingToTypeIdentifier($0) }) {
+                let loaded: URL? = await withCheckedContinuation { continuation in
+                    provider.loadItem(forTypeIdentifier: identifier, options: nil) { item, _ in
+                        continuation.resume(returning: extractWebURL(fromLoadedItem: item))
+                    }
+                }
+                if let loaded {
+                    return loaded
                 }
             }
-            if let loaded {
-                return loaded
+            if provider.canLoadObject(ofClass: NSURL.self) {
+                let loaded: URL? = await withCheckedContinuation { continuation in
+                    _ = provider.loadObject(ofClass: NSURL.self) { object, _ in
+                        continuation.resume(returning: extractWebURL(fromLoadedItem: object as? NSURL))
+                    }
+                }
+                if let loaded {
+                    return loaded
+                }
             }
         }
         return nil

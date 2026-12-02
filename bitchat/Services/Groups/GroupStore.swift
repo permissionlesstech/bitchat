@@ -45,6 +45,7 @@ final class GroupStore: ObservableObject {
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
     private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
+    private var lastPersistenceEnabled: Bool
     private var cachedEncryptionKey: SymmetricKey?
     private var keyCache: [Data: Data] = [:]
     private var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:]
@@ -86,6 +87,7 @@ final class GroupStore: ObservableObject {
         self.keychain = keychain
         self.defaults = defaults
         self.notificationCenter = notificationCenter
+        self.lastPersistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
         self.fileStore = AppSupportFileStore(
             persistsToDisk: persistsToDisk,
             fileURL: fileURL,
@@ -518,7 +520,10 @@ final class GroupStore: ObservableObject {
     }
 
     private func handlePrivacyModeChanged() {
-        if !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
+        let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        guard persistenceEnabled != lastPersistenceEnabled else { return }
+        lastPersistenceEnabled = persistenceEnabled
+        if !persistenceEnabled {
             // Transitioning into Stealth / RAM-only mode: keep live groups in RAM
             // for the active session, but scrub durable disk and Keychain artifacts.
             isInitialLoadPending = false

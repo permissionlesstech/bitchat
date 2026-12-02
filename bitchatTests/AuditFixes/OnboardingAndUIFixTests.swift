@@ -169,6 +169,7 @@ final class OnboardingAndUIFixTests: XCTestCase {
 
     // MARK: - H2: macOS & Split-Layout Regressions
 
+    @MainActor
     func test_embeddedViewsDoNotApplyMacOSModalMinimumFrames() {
         XCTAssertNil(GeohashPickerView.macOSModalMinimumSize(isEmbedded: true))
         XCTAssertEqual(

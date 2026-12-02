@@ -131,8 +131,14 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             guard peerID != meshService.myPeerID else { continue }  // Never add self
 
             // Memoized SHA-256 fingerprint per Noise key so frequent mesh
-            // snapshots don't re-hash unchanged 32-byte keys.
-            let fingerprint = peerInfo.noisePublicKey.map { cachedFingerprint(forNoiseKey: $0) }
+            // snapshots don't re-hash unchanged 32-byte keys. Ignore short/non-32B
+            // placeholder keys (matching `getFingerprint(for:)`) so they never poison
+            // `fingerprintCache` ahead of `meshService.getFingerprint(for:)`.
+            let validNoiseKey = peerInfo.noisePublicKey.flatMap {
+                $0.count == FavoritesPersistenceService.expectedNoiseKeyLength ? $0 : nil
+            }
+            let fingerprint = validNoiseKey.map { cachedFingerprint(forNoiseKey: $0) }
+                ?? meshService.getFingerprint(for: peerID)
             let peer = buildPeerFromMesh(
                 peerInfo: peerInfo,
                 fingerprint: fingerprint,
@@ -146,8 +152,8 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             if peer.isConnected { connected.insert(peerID) }
             addedPeerIDs.insert(peerID)
 
-            // Update fingerprint cache
-            if let publicKey = peerInfo.noisePublicKey, let fingerprint {
+            // Update fingerprint cache only for verified 32-byte Noise keys.
+            if let publicKey = validNoiseKey, let fingerprint {
                 addedNoiseKeys.insert(publicKey)
                 fingerprintCache[peerID] = fingerprint
             }

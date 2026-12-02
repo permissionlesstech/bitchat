@@ -82,8 +82,15 @@ struct HistoryUnreadAndCommandFixTests {
             s: plaintext.count
         )
         let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
+        let suite = "audit-history-media-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
         let cachedURL = try #require(
-            BlossomMediaService.precacheDecryptedFile(plaintext: plaintext, descriptor: descriptor)
+            BlossomMediaService.precacheDecryptedFile(
+                plaintext: plaintext,
+                descriptor: descriptor,
+                defaults: defaults
+            )
         )
         let message = BitchatMessage(
             id: id,

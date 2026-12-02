@@ -329,10 +329,19 @@ struct ProductPolishTests {
             n: "clear-test.jpg",
             s: plaintext.count
         )
-        defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
+        let suite = "ProductPolishTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+        }
 
         let cachedURL = try #require(
-            BlossomMediaService.precacheDecryptedFile(plaintext: plaintext, descriptor: descriptor)
+            BlossomMediaService.precacheDecryptedFile(
+                plaintext: plaintext,
+                descriptor: descriptor,
+                defaults: defaults
+            )
         )
         #expect(FileManager.default.fileExists(atPath: cachedURL.path))
         #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) != nil)
