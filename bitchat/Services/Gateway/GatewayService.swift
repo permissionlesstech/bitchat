@@ -76,6 +76,9 @@ final class GatewayService: ObservableObject {
         static let maxEventAgeSeconds: TimeInterval = 15 * 60
         /// Bounded loop-prevention ID caches (oldest evicted).
         static let maxTrackedEventIDs = 512
+        /// Own feed events held for a relay publish after a mesh uplink
+        /// (oldest evicted).
+        static let maxHeldOwnUplinks = 20
     }
 
     static let shared = GatewayService()
@@ -97,6 +100,9 @@ final class GatewayService: ObservableObject {
     var availableGatewayPeers: (@MainActor () -> [PeerID])?
     /// Whether any Nostr relay connection is currently working.
     var relaysConnected: (@MainActor () -> Bool)?
+    /// Whether the global network gate currently allows relay sends. While
+    /// it is closed, `NostrRelayManager.sendEvent` drops events unqueued.
+    var networkActivationAllowed: (@MainActor () -> Bool)?
     /// The geohash channel the local user is viewing, if any.
     var currentGeohash: (@MainActor () -> String?)?
     /// Injects a verified carried ephemeral chat event into the same inbound
@@ -121,6 +127,10 @@ final class GatewayService: ObservableObject {
     var queuedUplinks: [CarrierRelayEngine.QueuedUplink] {
         relayEngine.queuedUplinks
     }
+
+    /// This device's own feed events that only a mesh gateway took, held
+    /// until the network gate opens (see `uplinkViaMesh`). Memory only.
+    private(set) var heldOwnUplinks: [(event: NostrEvent, geohash: String)] = []
 
     init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init) {
         self.defaults = defaults
@@ -158,6 +168,7 @@ final class GatewayService: ObservableObject {
         isEnabled = false
         defaults.removeObject(forKey: Self.enabledKey)
         relayEngine.resetForPanic()
+        heldOwnUplinks.removeAll()
         onEnabledChanged?(false)
     }
 
@@ -248,6 +259,18 @@ final class GatewayService: ObservableObject {
         }
     }
 
+    /// Hands this device's held feed events to the relay layer. Called when
+    /// the network gate opens: `NostrRelayManager` then queues them in order,
+    /// ahead of any later deletion, and sends them when relays connect.
+    func publishHeldOwnUplinks() {
+        guard networkActivationAllowed?() ?? false else { return }
+        let held = heldOwnUplinks
+        heldOwnUplinks.removeAll()
+        for item in held {
+            publishToRelays?(item.event, item.geohash)
+        }
+    }
+
     private func publish(_ event: NostrEvent, geohash: String) {
         relayEngine.publishedEventIDs.insert(event.id)
         publishToRelays?(event, geohash)
@@ -333,9 +356,13 @@ final class GatewayService: ObservableObject {
     /// Hands a locally signed event to a mesh gateway peer when we have no
     /// working relay connection. Returns true when the event was sent.
     ///
-    /// v1 is deliberately fire-and-forget: no gateway ack. The event also
-    /// stays in `NostrRelayManager`'s own pending queue, so if our internet
-    /// comes back the relays dedup the duplicate publish by event ID.
+    /// v1 is deliberately fire-and-forget: no gateway ack. A gateway can
+    /// still drop the event (a v1.8.x gateway carries only kind 20000). When
+    /// the network gate is open and geo relays are known, the caller also
+    /// queued the event in `NostrRelayManager`. When the gate is closed,
+    /// nothing is queued there, so a kind-1 or kind-7 event is held here
+    /// until the gate opens (`publishHeldOwnUplinks`). Relays dedup the
+    /// duplicate publish by event ID.
     ///
     /// Loop rule 3: call sites only pass freshly composed events (see
     /// `GeohashSubscriptionManager.sendGeohash`); received carrier events
@@ -355,6 +382,12 @@ final class GatewayService: ObservableObject {
         }
         guard sendToGatewayPeer?(payload, gateway) ?? false else { return false }
         SecureLogger.info("🌐 Gateway: uplinked event \(event.id.prefix(8))… for #\(geohash) via mesh gateway \(gateway.id.prefix(8))…", category: .courier)
+        if Self.relayHeldKinds.contains(event.kind), networkActivationAllowed?() != true {
+            heldOwnUplinks.append((event, geohash))
+            if heldOwnUplinks.count > Limits.maxHeldOwnUplinks {
+                heldOwnUplinks.removeFirst(heldOwnUplinks.count - Limits.maxHeldOwnUplinks)
+            }
+        }
         return true
     }
 
@@ -366,6 +399,14 @@ final class GatewayService: ObservableObject {
     /// courier drops) are rejected.
     static let supportedCarriedKinds: Set<Int> = [
         NostrProtocol.EventKind.ephemeralEvent.rawValue,
+        NostrProtocol.EventKind.textNote.rawValue,
+        NostrProtocol.EventKind.reaction.rawValue
+    ]
+
+    /// Own uplinked kinds held for a relay publish (see `uplinkViaMesh`).
+    /// Kind 20000 is not held: relays do not store ephemeral events, so a
+    /// late copy is of no use.
+    static let relayHeldKinds: Set<Int> = [
         NostrProtocol.EventKind.textNote.rawValue,
         NostrProtocol.EventKind.reaction.rawValue
     ]

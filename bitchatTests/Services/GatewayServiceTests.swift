@@ -25,6 +25,7 @@ struct GatewayServiceTests {
         }
 
         var relaysConnected = true
+        var networkActivationAllowed = true
         var currentGeohash: String? = GatewayServiceTests.geohash
         var gatewayPeers: [PeerID] = []
         var sendToGatewaySucceeds = true
@@ -58,6 +59,7 @@ struct GatewayServiceTests {
             }
             service.availableGatewayPeers = { [weak self] in self?.gatewayPeers ?? [] }
             service.relaysConnected = { [weak self] in self?.relaysConnected ?? false }
+            service.networkActivationAllowed = { [weak self] in self?.networkActivationAllowed ?? false }
             service.currentGeohash = { [weak self] in self?.currentGeohash }
             service.injectInbound = { [weak self] event in self?.injected.append(event) }
             service.onEnabledChanged = { [weak self] enabled in self?.enabledChanges.append(enabled) }
@@ -97,6 +99,34 @@ struct GatewayServiceTests {
             senderIdentity: identity,
             nickname: "tester"
         )
+    }
+
+    private func makeFeedPost() throws -> NostrEvent {
+        try NostrProtocol.createGeohashTextNote(
+            content: "post \(UUID().uuidString.prefix(8))",
+            geohash: Self.geohash,
+            senderIdentity: try NostrIdentity.generate()
+        )
+    }
+
+    private func makeReaction(to target: NostrEvent) throws -> NostrEvent {
+        try NostrProtocol.createGeohashReactionEvent(
+            emoji: "👍",
+            targetEventID: target.id,
+            targetAuthorPubkey: target.pubkey,
+            geohash: Self.geohash,
+            senderIdentity: try NostrIdentity.generate()
+        )
+    }
+
+    /// A mesh-only sender (gateway toggle off) with relays down, the network
+    /// gate closed, and one gateway peer in range.
+    private func offlineSender() -> Fixture {
+        let fixture = Fixture(enabled: false)
+        fixture.relaysConnected = false
+        fixture.networkActivationAllowed = false
+        fixture.gatewayPeers = [PeerID(str: "8877665544332211")]
+        return fixture
     }
 
     /// A copy of `event` with tampered content but the original ID and
@@ -530,6 +560,86 @@ struct GatewayServiceTests {
         fixture.gatewayPeers = [PeerID(str: "8877665544332211")]
         #expect(!fixture.service.uplinkViaMesh(event: event, geohash: Self.geohash))
         #expect(fixture.uplinkSends.isEmpty)
+    }
+
+    // MARK: - Own feed uplinks held for relays
+
+    @Test("holds an uplinked post and reaction while the network gate is closed and publishes them when it opens")
+    func ownFeedUplinksPublishedWhenGateOpens() throws {
+        let fixture = offlineSender()
+        let post = try makeFeedPost()
+        let reaction = try makeReaction(to: post)
+
+        #expect(fixture.service.uplinkViaMesh(event: post, geohash: Self.geohash))
+        #expect(fixture.service.uplinkViaMesh(event: reaction, geohash: Self.geohash))
+        #expect(fixture.service.heldOwnUplinks.map(\.event.id) == [post.id, reaction.id])
+
+        // Gate still closed: nothing is published, nothing is lost.
+        fixture.service.publishHeldOwnUplinks()
+        #expect(fixture.published.isEmpty)
+        #expect(fixture.service.heldOwnUplinks.count == 2)
+
+        // Gate opens: both go to the geo relays once, in order, with no
+        // gateway toggle. The relay layer queues them until relays connect.
+        fixture.networkActivationAllowed = true
+        fixture.service.publishHeldOwnUplinks()
+        #expect(fixture.published.map(\.event.id) == [post.id, reaction.id])
+        #expect(fixture.published.allSatisfy { $0.geohash == Self.geohash })
+        #expect(fixture.service.heldOwnUplinks.isEmpty)
+
+        fixture.service.publishHeldOwnUplinks()
+        #expect(fixture.published.count == 2)
+    }
+
+    @Test("does not hold live chat, a failed hand-off, or an event sent while the network gate is open")
+    func ownUplinkHoldConditions() throws {
+        let fixture = offlineSender()
+
+        // Kind 20000 is ephemeral: relays do not store a late copy.
+        #expect(fixture.service.uplinkViaMesh(event: try makeEvent(), geohash: Self.geohash))
+        #expect(fixture.service.heldOwnUplinks.isEmpty)
+
+        // The gateway hand-off failed: the caller reports the send as failed.
+        fixture.sendToGatewaySucceeds = false
+        #expect(!fixture.service.uplinkViaMesh(event: try makeFeedPost(), geohash: Self.geohash))
+        #expect(fixture.service.heldOwnUplinks.isEmpty)
+
+        // Gate open, relays down: the caller already queued the event in
+        // NostrRelayManager, so a second copy is not held.
+        fixture.sendToGatewaySucceeds = true
+        fixture.networkActivationAllowed = true
+        #expect(fixture.service.uplinkViaMesh(event: try makeFeedPost(), geohash: Self.geohash))
+        #expect(fixture.service.heldOwnUplinks.isEmpty)
+    }
+
+    @Test("bounds held own uplinks, evicting the oldest")
+    func ownUplinkHoldBounded() throws {
+        let fixture = offlineSender()
+        var posts: [NostrEvent] = []
+        for _ in 0...GatewayService.Limits.maxHeldOwnUplinks {
+            let post = try makeFeedPost()
+            posts.append(post)
+            #expect(fixture.service.uplinkViaMesh(event: post, geohash: Self.geohash))
+        }
+
+        #expect(fixture.service.heldOwnUplinks.map(\.event.id) == posts.dropFirst().map(\.id))
+    }
+
+    @Test("panic wipe drops held own uplinks; turning the gateway toggle off keeps them")
+    func ownUplinkHoldLifecycle() throws {
+        let fixture = offlineSender()
+        #expect(fixture.service.uplinkViaMesh(event: try makeFeedPost(), geohash: Self.geohash))
+
+        // The sender role does not depend on the gateway toggle.
+        fixture.service.setEnabled(true)
+        fixture.service.setEnabled(false)
+        #expect(fixture.service.heldOwnUplinks.count == 1)
+
+        fixture.service.resetForPanic()
+        #expect(fixture.service.heldOwnUplinks.isEmpty)
+        fixture.networkActivationAllowed = true
+        fixture.service.publishHeldOwnUplinks()
+        #expect(fixture.published.isEmpty)
     }
 
     // MARK: - Toggle
