@@ -93,15 +93,15 @@ struct ThemePalette {
 
     static func matrix(_ colorScheme: ColorScheme) -> ThemePalette {
         let isDark = colorScheme == .dark
-        let green = isDark ? Color.green : Color(red: 0, green: 0.5, blue: 0)
+        let green = isDark ? Color.green : Color(red: 0, green: 0.45, blue: 0)
         return ThemePalette(
             background: isDark ? Color.black : Color.white,
             primary: green,
-            secondary: green.opacity(0.8),
+            secondary: isDark ? green.opacity(0.8) : Color(red: 0, green: 0.42, blue: 0),
             accent: green,
             accentForeground: isDark ? Color.black : Color.white,
             locationAccent: green,
-            accentBlue: Color(red: 0.0, green: 0.478, blue: 1.0),
+            accentBlue: Color(red: 0.0, green: 0.42, blue: 0.86),
             alertRed: Color(red: 0.75, green: 0.1, blue: 0.1),
             divider: isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08),
             cardBackground: green.opacity(isDark ? 0.10 : 0.07),
@@ -117,10 +117,10 @@ struct ThemePalette {
             background: isDark ? Color(red: 0.04, green: 0.04, blue: 0.05) : Color(red: 0.96, green: 0.965, blue: 0.975),
             primary: .primary,
             secondary: .secondary,
-            accent: .blue,
+            accent: isDark ? Color(red: 0.04, green: 0.44, blue: 0.88) : Color(red: 0.0, green: 0.42, blue: 0.86),
             accentForeground: .white,
-            locationAccent: .green,
-            accentBlue: .blue,
+            locationAccent: isDark ? Color(red: 0.20, green: 0.84, blue: 0.42) : Color(red: 0.08, green: 0.52, blue: 0.22),
+            accentBlue: isDark ? Color(red: 0.04, green: 0.44, blue: 0.88) : Color(red: 0.0, green: 0.42, blue: 0.86),
             alertRed: .red,
             divider: isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.08),
             cardBackground: isDark ? Color.white.opacity(0.07) : Color.white,

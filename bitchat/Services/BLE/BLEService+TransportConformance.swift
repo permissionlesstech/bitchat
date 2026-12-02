@@ -415,7 +415,7 @@ extension BLEService {
 
     func resolvePrivateMediaSendPolicy(
         to peerID: PeerID,
-        completion: @escaping @MainActor (PrivateMediaSendPolicy) -> Void
+        completion: @escaping @MainActor @Sendable (PrivateMediaSendPolicy) -> Void
     ) {
         let normalizedPeerID = peerID.toShort()
         messageQueue.async { [weak self] in
@@ -464,7 +464,7 @@ extension BLEService {
     }
 
     func completePrivateMediaPolicyResolution(
-        _ completions: [@MainActor (PrivateMediaSendPolicy) -> Void],
+        _ completions: [@MainActor @Sendable (PrivateMediaSendPolicy) -> Void],
         with policy: PrivateMediaSendPolicy
     ) {
         guard !completions.isEmpty else { return }

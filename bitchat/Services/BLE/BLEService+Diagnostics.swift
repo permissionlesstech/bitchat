@@ -8,7 +8,7 @@ extension BLEService {
     /// Sends a directed unencrypted ping probe (8-byte nonce + origin TTL).
     /// The completion fires exactly once on the main actor: with RTT/hops
     /// when the matching pong returns, or nil after the timeout window.
-    func sendMeshPing(to peerID: PeerID, completion: @escaping @MainActor (MeshPingResult?) -> Void) {
+    func sendMeshPing(to peerID: PeerID, completion: @escaping @MainActor @Sendable (MeshPingResult?) -> Void) {
         guard let generation = capturePanicLifecycleGeneration() else {
             return
         }

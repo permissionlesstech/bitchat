@@ -32,13 +32,14 @@ struct PresentedImagePreview: Identifiable, Equatable {
 /// modal boundary (root view, DM/people sheet, or contact detail sheet), so
 /// opening an image always presents directly on top of the active surface
 /// instead of deadlocking behind an open parent sheet.
-struct OpenImagePreviewAction {
-    private let handler: (URL) -> Void
+struct OpenImagePreviewAction: Sendable {
+    private let handler: @MainActor @Sendable (URL) -> Void
 
-    init(_ handler: @escaping (URL) -> Void = { _ in }) {
+    init(_ handler: @escaping @MainActor @Sendable (URL) -> Void = { _ in }) {
         self.handler = handler
     }
 
+    @MainActor
     func callAsFunction(_ url: URL) {
         handler(url)
     }
@@ -297,6 +298,8 @@ struct ImagePreviewView: View {
                             .resizable()
                             .aspectRatio(contentMode: .fit)
                             .frame(maxWidth: containerSize.width, maxHeight: containerSize.height)
+                            .accessibilityLabel(String(localized: "media.image.accessibility.preview", defaultValue: "Full-screen photo", comment: "Accessibility label for the full-screen image preview"))
+                            .accessibilityAddTraits(.isImage)
                     } else if loadFailed {
                         VStack(spacing: 10) {
                             Image(systemName: "photo")
@@ -470,7 +473,8 @@ struct ImagePreviewView: View {
                             )
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(Text(verbatim: "Reset zoom"))
+                    .keyboardShortcut("0", modifiers: .command)
+                    .accessibilityLabel(String(localized: "media.image.accessibility.reset_zoom", defaultValue: "Reset zoom", comment: "Accessibility label to reset full-screen photo zoom to 1x"))
                 }
 
                 Spacer()
@@ -484,6 +488,7 @@ struct ImagePreviewView: View {
                         .overlay(
                             Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
                         )
+                        .contentShape(Circle().inset(by: -4))
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.cancelAction)
@@ -496,6 +501,8 @@ struct ImagePreviewView: View {
 
             HStack(spacing: 12) {
                 #if os(macOS)
+                let canZoomOut = effectiveZoomScale > ImagePreviewZoomPolicy.minScale
+                let canZoomIn = effectiveZoomScale < ImagePreviewZoomPolicy.maxScale
                 HStack(spacing: 4) {
                     Button {
                         stepZoom(by: -0.5, containerSize: containerSize)
@@ -506,8 +513,10 @@ struct ImagePreviewView: View {
                             .frame(width: 32, height: 32)
                     }
                     .buttonStyle(.plain)
-                    .disabled(effectiveZoomScale <= ImagePreviewZoomPolicy.minScale)
-                    .accessibilityLabel(Text(verbatim: "Zoom out"))
+                    .disabled(!canZoomOut)
+                    .opacity(canZoomOut ? 1 : 0.45)
+                    .keyboardShortcut("-", modifiers: .command)
+                    .accessibilityLabel(String(localized: "media.image.accessibility.zoom_out", defaultValue: "Zoom out", comment: "Accessibility label to zoom out of full-screen photo"))
 
                     Button {
                         stepZoom(by: 0.5, containerSize: containerSize)
@@ -518,8 +527,10 @@ struct ImagePreviewView: View {
                             .frame(width: 32, height: 32)
                     }
                     .buttonStyle(.plain)
-                    .disabled(effectiveZoomScale >= ImagePreviewZoomPolicy.maxScale)
-                    .accessibilityLabel(Text(verbatim: "Zoom in"))
+                    .disabled(!canZoomIn)
+                    .opacity(canZoomIn ? 1 : 0.45)
+                    .keyboardShortcut("=", modifiers: .command)
+                    .accessibilityLabel(String(localized: "media.image.accessibility.zoom_in", defaultValue: "Zoom in", comment: "Accessibility label to zoom in on full-screen photo"))
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -564,6 +575,7 @@ struct ImagePreviewView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut("s", modifiers: .command)
                 .disabled(!canExport)
                 .opacity(canExport ? 1 : 0.45)
             }

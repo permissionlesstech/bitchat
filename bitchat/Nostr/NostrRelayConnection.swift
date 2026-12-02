@@ -3,19 +3,19 @@ import Foundation
 import os
 import Tor
 
-protocol NostrRelayConnectionProtocol: AnyObject {
+protocol NostrRelayConnectionProtocol: AnyObject, Sendable {
     func resume()
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
-    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void)
-    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
-    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void)
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void)
+    func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void)
 }
 
 protocol NostrRelaySessionProtocol {
     func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol
 }
 
-private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol {
+private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unchecked Sendable {
     private let base: URLSessionWebSocketTask
 
     init(base: URLSessionWebSocketTask) {
@@ -30,15 +30,15 @@ private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol
         base.cancel(with: closeCode, reason: reason)
     }
 
-    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void) {
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void) {
         base.send(message, completionHandler: completionHandler)
     }
 
-    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
+    func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
         base.receive(completionHandler: completionHandler)
     }
 
-    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
         // Guard against URLSessionWebSocketTask invoking pongReceiveHandler more
         // than once (e.g. concurrent pong and socket teardown/cancellation).
         let completed = OSAllocatedUnfairLock(initialState: false)
@@ -79,7 +79,7 @@ struct NostrRelayManagerDependencies {
     var torEnforced: () -> Bool
     var torIsReady: () -> Bool
     var torIsForeground: () -> Bool
-    var awaitTorReady: (@escaping (Bool) -> Void) -> Void
+    var awaitTorReady: (@escaping @MainActor @Sendable (Bool) -> Void) -> Void
     var makeSession: () -> NostrRelaySessionProtocol
     var scheduleAfter: @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void
     var now: () -> Date
@@ -119,11 +119,9 @@ extension NostrRelayManagerDependencies {
             torIsReady: { TorManager.shared.isReady },
             torIsForeground: { TorManager.shared.isForeground() },
             awaitTorReady: { completion in
-                Task.detached {
+                Task { @MainActor in
                     let ready = await TorManager.shared.awaitReady()
-                    await MainActor.run {
-                        completion(ready)
-                    }
+                    completion(ready)
                 }
             },
             makeSession: { URLSessionAdapter(base: TorURLSession.shared.session(for: .nostr)) },

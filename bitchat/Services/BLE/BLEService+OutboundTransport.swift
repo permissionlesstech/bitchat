@@ -1,6 +1,6 @@
 import BitFoundation
 import BitLogger
-import CoreBluetooth
+@preconcurrency import CoreBluetooth
 import Foundation
 
 extension BLEService {

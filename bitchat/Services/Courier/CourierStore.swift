@@ -30,7 +30,7 @@ enum CourierDepositTier: String, Codable {
 /// public mailbag: bounded count, bounded per-depositor count by trust tier,
 /// bounded size, and a 24-hour lifetime aligned with the outbox retention
 /// policy. Carried mail is included in the panic wipe.
-final class CourierStore {
+final class CourierStore: @unchecked Sendable {
     struct StoredEnvelope: Codable, Equatable {
         let recipientTag: Data
         let expiry: UInt64

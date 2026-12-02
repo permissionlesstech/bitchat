@@ -538,7 +538,7 @@ extension BLEService {
         gossipSyncManager?.removeAllPublicMessages()
     }
 
-    func collectArchivedPublicMessages(completion: @escaping @MainActor ([ArchivedPublicMessage]) -> Void) {
+    func collectArchivedPublicMessages(completion: @escaping @MainActor @Sendable ([ArchivedPublicMessage]) -> Void) {
         guard let generation = capturePanicLifecycleGeneration() else {
             return
         }
@@ -895,7 +895,7 @@ extension BLEService {
     func broadcastGroupMessage(_ envelope: Data) {
         guard !envelope.isEmpty else { return }
         messageQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPanicSuspended else { return }
             let packet = BitchatPacket(
                 type: MessageType.groupMessage.rawValue,
                 senderID: self.myPeerIDData,
@@ -934,7 +934,7 @@ extension BLEService {
     /// only useful now, so without an established session frames are dropped.
     func sendVoiceFrame(_ burstContent: Data, to peerID: PeerID) {
         messageQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPanicSuspended else { return }
             guard self.noiseService.hasEstablishedSession(with: peerID) else {
                 SecureLogger.debug("PTT: dropping voice frame — no established session with \(peerID.id.prefix(8))…", category: .ble)
                 return
@@ -954,7 +954,7 @@ extension BLEService {
     func sendVoiceFrameBroadcast(_ burstContent: Data) {
         guard !burstContent.isEmpty else { return }
         messageQueue.async { [weak self] in
-            guard let self,
+            guard let self, !self.isPanicSuspended,
                   let signedPacket = self.buildSignedBroadcastPacket(
                     type: .voiceFrame,
                     payload: burstContent,

@@ -268,7 +268,7 @@ final class GlobeTouchSurface: NSView {
 #endif
 
 extension GlobeTouchLayer: Equatable {
-    static func == (lhs: GlobeTouchLayer, rhs: GlobeTouchLayer) -> Bool {
+    nonisolated static func == (lhs: GlobeTouchLayer, rhs: GlobeTouchLayer) -> Bool {
         lhs.state === rhs.state
     }
 }

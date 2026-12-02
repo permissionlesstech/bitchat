@@ -86,6 +86,32 @@ public enum RendezvousHash {
 public enum ClusterAuth {
     public static let headerName = "x-cluster-auth"
 
+    public enum ClusterSecretResolution: Equatable, Sendable {
+        case explicit(String)
+        case derivedFallback(String, warning: String)
+        case missingRequired
+    }
+
+    /// Resolves the cluster shared secret from `CLUSTER_SECRET` or falls back to `.p8` PEM
+    /// derivation with a loud warning (or fails closed when `requireExplicit` is true).
+    public static func resolveClusterSecret(
+        explicitSecret: String?,
+        privateKeyPEM: String,
+        requireExplicit: Bool
+    ) -> ClusterSecretResolution {
+        if let explicit = explicitSecret?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return .explicit(explicit)
+        }
+        if requireExplicit {
+            return .missingRequired
+        }
+        return .derivedFallback(
+            deriveToken(fromPrivateKeyPEM: privateKeyPEM),
+            warning: "CLUSTER_SECRET is unset; falling back to key derivation from the APNs .p8 PEM. Configure an explicit CLUSTER_SECRET and set REQUIRE_EXPLICIT_CLUSTER_SECRET=1 in production."
+        )
+    }
+
     /// Deterministically derives a 64-char hex cluster secret from the shared APNs `.p8` PEM
     /// so all machines in the same Fly app authenticate automatically with zero extra secrets.
     public static func deriveToken(fromPrivateKeyPEM pem: String) -> String {
@@ -262,14 +288,53 @@ public struct ClusterConfiguration: Sendable {
         )
     }
 
+    /// Validates transport security for static `CLUSTER_PEERS` / `CLUSTER_SELF_URL` entries:
+    /// - `https://` is always allowed for any non-empty host.
+    /// - Plain `http://` is ONLY permitted for encrypted Fly 6PN targets (`.internal` or
+    ///   `fdaa::/16` ULA addresses) and loopback hosts (`localhost`, `127.0.0.0/8`, `::1`).
+    public static func isAllowedStaticPeerURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              let rawHost = url.host?.lowercased(),
+              !rawHost.isEmpty else {
+            return false
+        }
+        if scheme == "https" {
+            return true
+        }
+        guard scheme == "http" else {
+            return false
+        }
+        var host = rawHost
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if host == "localhost" || host.hasSuffix(".internal") {
+            return true
+        }
+        if let canonicalV6 = ClusterDNS.canonicalizeIPv6(host) {
+            return canonicalV6 == "::1" || canonicalV6.hasPrefix("fdaa:")
+        }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 {
+            let hostOrder = UInt32(bigEndian: addr4.s_addr)
+            return (hostOrder >> 24) == 127
+        }
+        return false
+    }
+
     /// Builds a static peer-list configuration (useful for local multi-node testing or custom meshes).
+    /// Rejects plain `http://` URLs targeting non-6PN, non-loopback hosts.
     public static func staticPeers(
         selfURL: URL,
         peerURLs: [URL],
         authToken: String,
         syncIntervalSeconds: TimeInterval = 15
     ) -> ClusterConfiguration? {
-        guard let selfPeer = ClusterPeer.fromURL(selfURL) else { return nil }
+        guard isAllowedStaticPeerURL(selfURL),
+              peerURLs.allSatisfy({ isAllowedStaticPeerURL($0) }),
+              let selfPeer = ClusterPeer.fromURL(selfURL) else {
+            return nil
+        }
         var peers = peerURLs.compactMap { ClusterPeer.fromURL($0) }
         if !peers.contains(selfPeer) {
             peers.append(selfPeer)

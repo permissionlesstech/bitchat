@@ -1,5 +1,5 @@
 //
-// BitchatMessage+PublicAction.swift
+// BitchatMessage+Action.swift
 // bitchat
 //
 // This is free and unencumbered software released into the public domain.
@@ -12,8 +12,18 @@ extension BitchatMessage {
     /// Display an action under the original peer header. Routing and storage
     /// keep the original message, including its sender ID and wire text.
     var publicActionBody: String? {
-        guard !isPrivate, sender != "system", senderPeerID != nil,
-              content.hasPrefix("* "), content.hasSuffix(" *") else { return nil }
+        guard !isPrivate, sender != "system", senderPeerID != nil else { return nil }
+        return parsedAction?.body
+    }
+
+    /// Private notices render the actor as part of the full action text.
+    var privateActionContent: String? {
+        guard isPrivate, let action = parsedAction else { return nil }
+        return String(action.content)
+    }
+
+    private var parsedAction: (content: Substring, body: String)? {
+        guard content.hasPrefix("* "), content.hasSuffix(" *") else { return nil }
 
         // Geohash display names carry a disambiguator that the emitter omits.
         let actor = sender.splitSuffix().0
@@ -21,25 +31,26 @@ extension BitchatMessage {
 
         let inner = content.dropFirst(2).dropLast(2)
         if let target = Self.actionTarget(in: inner, prefix: "🫂 \(actor) hugs ", suffix: "") {
-            return "🫂 hugs \(target)"
+            return (inner, "🫂 hugs \(target)")
         }
         if let target = Self.actionTarget(
             in: inner, prefix: "🐟 \(actor) slaps ", suffix: " around a bit with a large trout"
         ) {
-            return "🐟 slaps \(target) around a bit with a large trout"
+            return (inner, "🐟 slaps \(target) around a bit with a large trout")
+        }
+        if inner == "\(actor) took a screenshot" {
+            return (inner, "took a screenshot")
         }
 
-        // Android uses a different hug verb and places the emoji last.
+        // The extra Android forms are part of public action rendering.
+        guard !isPrivate else { return nil }
         if let target = Self.actionTarget(in: inner, prefix: "\(actor) gives ", suffix: " a warm hug 🫂") {
-            return "gives \(target) a warm hug 🫂"
+            return (inner, "gives \(target) a warm hug 🫂")
         }
         if let target = Self.actionTarget(
             in: inner, prefix: "\(actor) slaps ", suffix: " around a bit with a large trout 🐟"
         ) {
-            return "slaps \(target) around a bit with a large trout 🐟"
-        }
-        if inner == "\(actor) took a screenshot" {
-            return "took a screenshot"
+            return (inner, "slaps \(target) around a bit with a large trout 🐟")
         }
         return nil
     }

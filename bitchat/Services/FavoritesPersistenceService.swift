@@ -55,7 +55,7 @@ final class FavoritesPersistenceService: ObservableObject {
     /// baseline without clobbering untouched fields (e.g. `isFavorite`).
     private var deferredMutations: [DeferredMutation] = []
     #if os(iOS)
-    private var protectedDataObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
     #endif
     
     @Published private(set) var favorites: [Data: FavoriteRelationship] = [:] { // Noise pubkey -> relationship

@@ -17,6 +17,7 @@ struct ChatSearchBar: View {
     let matchCount: Int
     /// 0-based index into the chronological match list (`nil` when no matches).
     let activeMatchIndex: Int?
+    var showNavigationControls: Bool = true
     let onPrevious: () -> Void
     let onNext: () -> Void
     let onClose: () -> Void
@@ -48,7 +49,7 @@ struct ChatSearchBar: View {
                 }
             }
 
-            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if showNavigationControls, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if matchCount > 0, let active = activeMatchIndex {
                     Text(verbatim: "\(active + 1)/\(matchCount)")
                         .bitchatFont(size: 12, weight: .medium)
@@ -66,7 +67,7 @@ struct ChatSearchBar: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(matchCount > 0 ? palette.primary : palette.secondary.opacity(0.4))
                             .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
+                            .contentShape(Rectangle().inset(by: -8))
                     }
                     .buttonStyle(.plain)
                     .disabled(matchCount == 0)
@@ -77,7 +78,7 @@ struct ChatSearchBar: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(matchCount > 0 ? palette.primary : palette.secondary.opacity(0.4))
                             .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
+                            .contentShape(Rectangle().inset(by: -8))
                     }
                     .buttonStyle(.plain)
                     .disabled(matchCount == 0)
@@ -93,9 +94,10 @@ struct ChatSearchBar: View {
                     .font(.system(size: 16))
                     .foregroundColor(palette.secondary)
                     .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle().inset(by: -8))
             }
             .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
             .accessibilityLabel(String(localized: "common.close", defaultValue: "Close", comment: "Dismisses the in-chat search bar"))
         }
         .padding(.horizontal, 12)

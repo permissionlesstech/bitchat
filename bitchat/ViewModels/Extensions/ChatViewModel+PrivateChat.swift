@@ -229,7 +229,7 @@ extension ChatViewModel {
     #endif
 
     @MainActor
-    func sendImage(from sourceURL: URL, cleanup: (() -> Void)? = nil) {
+    func sendImage(from sourceURL: URL, cleanup: (@Sendable () -> Void)? = nil) {
         mediaTransferCoordinator.sendImage(from: sourceURL, cleanup: cleanup)
     }
 

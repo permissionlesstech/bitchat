@@ -44,8 +44,9 @@ final class MessageDeduplicator {
 
     /// Check if ID exists without adding
     func contains(_ id: String) -> Bool {
-        cacheLock.withLock { cache in
-            cache.contains(id)
+        let now = CFAbsoluteTimeGetCurrent()
+        return cacheLock.withLock { cache in
+            cache.contains(id, nowSeconds: now)
         }
     }
 

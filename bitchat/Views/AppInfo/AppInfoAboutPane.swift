@@ -159,6 +159,7 @@ struct SectionHeader: View {
             .bitchatFont(size: 16, weight: .bold)
             .foregroundColor(textColor)
             .padding(.top, 8)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 

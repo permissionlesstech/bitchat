@@ -3,7 +3,7 @@ import Combine
 
 /// Centralized progress bus for Bluetooth file transfers.
 /// Emits Combine events consumed by ChatViewModel to update UI progress indicators.
-final class TransferProgressManager {
+final class TransferProgressManager: @unchecked Sendable {
     static let shared = TransferProgressManager()
 
     enum Event {

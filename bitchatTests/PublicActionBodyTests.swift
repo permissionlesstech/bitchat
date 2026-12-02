@@ -174,6 +174,20 @@ struct PublicActionBodyTests {
         #expect(actionBody("* 🫂 bob hugs a\u{2800}b *") == nil)
     }
 
+    @Test
+    func androidPublicTemplateStaysPlainInDirectMessages() {
+        let message = BitchatMessage(
+            sender: "bob",
+            content: "* bob gives alice a warm hug 🫂 *",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: PeerID(str: "0123456789abcdef")
+        )
+        #expect(message.publicActionBody == nil)
+        #expect(message.privateActionContent == nil)
+    }
+
     private func actionBody(_ content: String, sender: String = "bob") -> String? {
         BitchatMessage(
             sender: sender,
