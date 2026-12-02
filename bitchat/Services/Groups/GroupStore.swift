@@ -644,7 +644,7 @@ final class GroupStore: ObservableObject {
             return key
         case .itemNotFound, .success:
             guard let bytes = Self.randomBytes(32),
-                  keychain.saveIdentityKey(bytes, forKey: Self.encryptionKeychainKey) else {
+                  case .success = keychain.saveIdentityKeyWithResult(bytes, forKey: Self.encryptionKeychainKey) else {
                 return nil
             }
             let key = SymmetricKey(data: bytes)
@@ -1010,9 +1010,6 @@ final class GroupStore: ObservableObject {
                         self.groups = loaded + self.groups
                     }
                     if migratedFromPlaintext {
-                        if let fileURL = self.fileStore.fileURL {
-                            Self.secureDeleteFile(at: fileURL)
-                        }
                         shouldFlush = true
                     }
                 case .orphanedKeychainWiped:
@@ -1100,12 +1097,7 @@ final class GroupStore: ObservableObject {
             groups = loaded + groups
         }
         if migratedFromPlaintext {
-            if let fileURL = fileStore.fileURL {
-                Self.secureDeleteFile(at: fileURL)
-            }
-            if !groups.isEmpty {
-                persist()
-            }
+            persist()
         }
     }
 }

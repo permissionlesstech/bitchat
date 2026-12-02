@@ -488,6 +488,114 @@ struct GroupNoiseBlossomFixTests {
         #expect(restartedStealth.groups.isEmpty)
     }
 
+    @Test("Codex P1: Legacy plaintext group migration preserves legacy file when encryption key creation fails (sync and async)")
+    @MainActor
+    func legacyPlaintextGroupMigrationPreservesLegacyFileOnKeyCreationFailure() async throws {
+        let suiteName = "group-store-migration-recovery-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(PrivacyMode.everyday.rawValue, forKey: PrivacyModeSettings.modeKey)
+        defaults.set(true, forKey: PrivacyModeSettings.persistHistoryKey)
+
+        let notificationCenter = NotificationCenter()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("group-migration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let creator = GroupMember(
+            fingerprint: String(repeating: "aa", count: 32),
+            signingKey: Data(repeating: 0x22, count: 32),
+            nickname: "Founder",
+            nostrPubkeyHex: String(repeating: "bb", count: 32)
+        )
+        let legacyGroup = BitchatGroup(
+            groupID: Data(repeating: 0x66, count: 16),
+            name: "DurableLegacyGroup",
+            epoch: 3,
+            members: [creator],
+            creatorFingerprint: creator.fingerprint
+        )
+        let encodedLegacy = try JSONEncoder().encode([legacyGroup])
+
+        for loadSynchronously in [true, false] {
+            let modeDir = tempDir.appendingPathComponent(loadSynchronously ? "sync" : "async", isDirectory: true)
+            try FileManager.default.createDirectory(at: modeDir, withIntermediateDirectories: true)
+            let legacyURL = modeDir.appendingPathComponent("groups.json")
+            try encodedLegacy.write(to: legacyURL)
+
+            let keychain = MockKeychain()
+            #expect(keychain.saveIdentityKey(
+                Data(repeating: 0x88, count: 32),
+                forKey: "groupKey-\(legacyGroup.groupID.hexEncodedString())"
+            ))
+            // Simulate keychain save failure when creating the sealed store encryption key.
+            keychain.simulatedSaveError = .otherError(-25308)
+
+            let firstAttempt = GroupStore(
+                keychain: keychain,
+                fileURL: legacyURL,
+                defaults: defaults,
+                notificationCenter: notificationCenter,
+                loadSynchronously: loadSynchronously
+            )
+            let loadedFirst = await TestHelpers.waitUntil(
+                { firstAttempt.groups == [legacyGroup] },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(loadedFirst)
+            AppSupportFileStore.drainPendingWrites()
+
+            // Legacy plaintext file MUST remain intact on disk since sealed replacement was not committed.
+            #expect(FileManager.default.fileExists(atPath: legacyURL.path))
+            let preservedBytes = try Data(contentsOf: legacyURL)
+            #expect(preservedBytes == encodedLegacy)
+
+            // Also simulate a disk write failure (read-only directory) after keychain recovers:
+            // atomic replacement fails, and the legacy plaintext file MUST remain intact.
+            keychain.simulatedSaveError = nil
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: modeDir.path)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: modeDir.path)
+            }
+            let failedWriteAttempt = GroupStore(
+                keychain: keychain,
+                fileURL: legacyURL,
+                defaults: defaults,
+                notificationCenter: notificationCenter,
+                loadSynchronously: loadSynchronously
+            )
+            let loadedWriteFail = await TestHelpers.waitUntil(
+                { failedWriteAttempt.groups == [legacyGroup] },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(loadedWriteFail)
+            AppSupportFileStore.drainPendingWrites()
+            #expect(FileManager.default.fileExists(atPath: legacyURL.path))
+            #expect(try Data(contentsOf: legacyURL) == encodedLegacy)
+
+            // Once the directory is writable again, a fresh launch restores the legacy group
+            // and atomically commits the sealed replacement.
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: modeDir.path)
+            let recovered = GroupStore(
+                keychain: keychain,
+                fileURL: legacyURL,
+                defaults: defaults,
+                notificationCenter: notificationCenter,
+                loadSynchronously: loadSynchronously
+            )
+            let loadedRecovered = await TestHelpers.waitUntil(
+                { recovered.groups == [legacyGroup] },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(loadedRecovered)
+            AppSupportFileStore.drainPendingWrites()
+
+            let sealedBytes = try Data(contentsOf: legacyURL)
+            #expect(sealedBytes.starts(with: Data("BCGS1\0".utf8)))
+            #expect(sealedBytes.range(of: Data("DurableLegacyGroup".utf8)) == nil)
+        }
+    }
+
     // MARK: - M5 (#27-C-M2): NoiseSessionManager >32B Handshake Drop Guard
 
     @Test("M5: Established Noise session drops >32-byte unauthenticated handshake frames without quarantining or freezing outbound sends")
