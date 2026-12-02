@@ -125,13 +125,6 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
     // Nostr & geohash
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity { Self.dummyIdentity }
 
-    // Favorites
-    var favoriteRelationshipsByNoiseKey: [Data: FavoritesPersistenceService.FavoriteRelationship] = [:]
-
-    func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship? {
-        favoriteRelationshipsByNoiseKey[noiseKey]
-    }
-
     // Identity persistence
     private(set) var forceSaveIdentityCount = 0
     private(set) var verifyIdentityKeyExistsCount = 0
@@ -153,24 +146,6 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
 }
 
 // MARK: - Helpers
-
-private func makeFavoriteRelationship(
-    noiseKey: Data,
-    nostrPublicKey: String? = nil,
-    nickname: String = "alice",
-    isFavorite: Bool = false,
-    theyFavoritedUs: Bool = false
-) -> FavoritesPersistenceService.FavoriteRelationship {
-    FavoritesPersistenceService.FavoriteRelationship(
-        peerNoisePublicKey: noiseKey,
-        peerNostrPublicKey: nostrPublicKey,
-        peerNickname: nickname,
-        isFavorite: isFavorite,
-        theyFavoritedUs: theyFavoritedUs,
-        favoritedAt: Date(timeIntervalSince1970: 0),
-        lastUpdated: Date(timeIntervalSince1970: 0)
-    )
-}
 
 @MainActor
 private func makePrivateMessage(
@@ -322,17 +297,14 @@ struct ChatLifecycleCoordinatorContextTests {
         #expect(context.scheduledDelays == [TransportConfig.uiAnimationMediumSeconds])
         #expect(context.ownerLevelReadPasses == [peerID])
     }
-    @Test(arguments: [false, true], [false, true]) @MainActor
-    func markPrivateMessagesAsRead_keyAliasesRetryAndDeduplicate(useShortConversation: Bool, isFavorite: Bool) {
+    @Test(arguments: [false, true]) @MainActor
+    func markPrivateMessagesAsRead_keyAliasesRetryAndDeduplicate(useShortConversation: Bool) {
         let context = MockChatLifecycleContext()
         let coordinator = ChatLifecycleCoordinator(context: context)
         let key = Data(repeating: 0xCC, count: 32)
         let fullID = PeerID(hexData: key)
         let shortID = fullID.toShort()
         let otherID = PeerID(hexData: Data(repeating: 0xDD, count: 32)).toShort()
-        if isFavorite {
-            context.favoriteRelationshipsByNoiseKey[key] = makeFavoriteRelationship(noiseKey: key)
-        }
         let conversationID = useShortConversation ? shortID : fullID
         if useShortConversation {
             context.peersByID[shortID] = BitchatPeer(peerID: shortID, noisePublicKey: key, nickname: "bob")
@@ -360,15 +332,11 @@ struct ChatLifecycleCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func markPrivateMessagesAsRead_routesReceiptsForFavoritesAndNonFavorites() {
+    func markPrivateMessagesAsRead_routesReceiptsForStableNoiseKeyPeers() {
         let context = MockChatLifecycleContext()
         let coordinator = ChatLifecycleCoordinator(context: context)
         let noiseKey = Data(repeating: 0xAB, count: 32)
         let peerID = PeerID(hexData: noiseKey)
-        context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
-            noiseKey: noiseKey,
-            nostrPublicKey: "npub1alice"
-        )
         context.privateChats[peerID] = [
             makePrivateMessage(id: "in-1", senderPeerID: peerID),
             makePrivateMessage(id: "in-relay", senderPeerID: peerID, isRelay: true)
@@ -376,16 +344,12 @@ struct ChatLifecycleCoordinatorContextTests {
 
         coordinator.markPrivateMessagesAsRead(from: peerID)
 
-        // Favorite with a Nostr key: READ receipts routed for non-relay
-        // inbound messages and recorded as sent.
+        // READ receipts route for non-relay inbound messages and record as sent.
         #expect(context.managerReadMarks == [peerID])
         #expect(context.routedReadReceipts.map(\.messageID) == ["in-1"])
         #expect(context.routedReadReceipts.map(\.peerID) == [peerID])
         #expect(context.sentReadReceipts.contains("in-1"))
 
-        // No favorite relationship: receipts still route — the router picks
-        // whatever transport can reach the peer (mesh included). Gating on a
-        // stored Nostr key silently starved mesh-connected non-favorites.
         let otherKey = Data(repeating: 0xCD, count: 32)
         let otherPeer = PeerID(hexData: otherKey)
         context.privateChats[otherPeer] = [makePrivateMessage(id: "in-2", senderPeerID: otherPeer)]

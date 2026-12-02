@@ -3,6 +3,7 @@ import AVFoundation
 import BitLogger
 
 /// Controls playback for a single voice note and coordinates exclusive playback across the app.
+@MainActor
 final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var currentTime: TimeInterval = 0
@@ -25,8 +26,8 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
         return min(roundedDuration, Int(ceil(min(remaining, Double(Int.max / 2)))))
     }
 
-    private var player: AVAudioPlayer?
-    private var timer: Timer?
+    private nonisolated(unsafe) var player: AVAudioPlayer?
+    private nonisolated(unsafe) var timer: Timer?
     private var url: URL
     /// Test seam; `AudioSessionCoordinator.shared` when nil.
     private let sessionCoordinatorOverride: AudioSessionCoordinator?
@@ -71,8 +72,10 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
                 let sampleRate = audioFile.processingFormat.sampleRate
                 let loadedDuration = sampleRate > 0 ? Double(audioFile.length) / sampleRate : 0
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.url == targetURL, self.duration == 0, loadedDuration > 0 else { return }
-                    self.duration = loadedDuration
+                    MainActor.assumeIsolated {
+                        guard let self, self.url == targetURL, self.duration == 0, loadedDuration > 0 else { return }
+                        self.duration = loadedDuration
+                    }
                 }
             } catch {
                 SecureLogger.error("Failed to load audio duration: \(error)", category: .voice)
@@ -146,15 +149,20 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
 
     // MARK: - AVAudioPlayerDelegate
 
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         // Delegate callback may be on background thread - ensure main thread for UI updates
+        let finishedPlayerID = ObjectIdentifier(player)
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.stopTimer()
-            self.updateProgress()
-            self.isPlaying = false
-            self.releaseSession()
-            self.exclusivity.deactivate(self)
+            MainActor.assumeIsolated {
+                guard let self,
+                      let currentPlayer = self.player,
+                      ObjectIdentifier(currentPlayer) == finishedPlayerID else { return }
+                self.stopTimer()
+                self.updateProgress()
+                self.isPlaying = false
+                self.releaseSession()
+                self.exclusivity.deactivate(self)
+            }
         }
     }
 
@@ -262,7 +270,9 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
     private func startTimer() {
         if timer != nil { return }
         let newTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.updateProgress()
+            MainActor.assumeIsolated {
+                self?.updateProgress()
+            }
         }
         newTimer.tolerance = 0.015
         timer = newTimer
@@ -298,6 +308,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
 
 /// Something that can hold the app's single audio-playback slot and yield it
 /// when another playback starts (voice notes pause; live bursts stop).
+@MainActor
 protocol ExclusivePlayback: AnyObject {
     func pauseForExclusivity()
 }
@@ -309,6 +320,7 @@ extension VoiceNotePlaybackController: ExclusivePlayback {
 }
 
 /// Ensures only one voice playback (note or live burst) runs at a time.
+@MainActor
 final class VoiceNotePlaybackCoordinator {
     static let shared = VoiceNotePlaybackCoordinator()
 
@@ -331,6 +343,20 @@ final class VoiceNotePlaybackCoordinator {
         latestReservation = Reservation(generation: latestReservation.generation &+ 1)
         latestReservedController = controller
         return latestReservation
+    }
+
+    /// Stops any active or reserved voice playback during panic wipe so unlinked
+    /// audio files cannot continue playing in memory.
+    func stopAllForPanic() {
+        latestReservation = Reservation(generation: latestReservation.generation &+ 1)
+        let active = activeController
+        let reserved = latestReservedController
+        activeController = nil
+        latestReservedController = nil
+        active?.pauseForExclusivity()
+        if let reserved, reserved !== active {
+            reserved.pauseForExclusivity()
+        }
     }
 
     /// Immediate activation for synchronous/user-initiated playback.

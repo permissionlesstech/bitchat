@@ -79,7 +79,7 @@ private enum KeychainAccessDecision {
     case reconcile
 }
 
-final class KeychainManager: KeychainManagerProtocol {
+final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
     /// Default keychain for components that construct their own rather than
     /// having one injected. Under test this is an in-memory keychain: the
     /// xctest runner's code signature changes every build, so any read of a
@@ -101,10 +101,8 @@ final class KeychainManager: KeychainManagerProtocol {
 
     #if DEBUG
     /// One store per process, mirroring the real keychain: separate
-    /// default-constructed components (e.g. two NostrIdentityBridge
-    /// instances in BoardManager's publish and delete paths) must see each
-    /// other's writes, or they would derive different Nostr identities
-    /// under test.
+    /// default-constructed components under test must see each other's writes,
+    /// or they would derive different Nostr identities during a test run.
     private static let sharedTestKeychain = PreviewKeychainManager()
     #endif
 
@@ -170,7 +168,9 @@ final class KeychainManager: KeychainManagerProtocol {
     // restoration must be able to read the noise keys before the user
     // unlocks. ThisDeviceOnly prevents private identities and group keys from
     // migrating through device backups onto a second device.
-    private static let itemAccessibility = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    private static var itemAccessibility: CFString {
+        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    }
 
     init() {
         #if os(iOS)

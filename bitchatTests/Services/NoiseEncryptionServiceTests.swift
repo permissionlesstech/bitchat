@@ -77,6 +77,55 @@ struct NoiseEncryptionServiceTests {
         }
     }
 
+    @Test("Foreign DEFLATE compressed packet signature verifies through NoiseEncryptionService")
+    func foreignCompressedPacketSignatureVerifiesThroughNoiseService() throws {
+        let service = makeNoiseService()
+        let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 0x42, count: 32))
+        let payload = Data(String(repeating: "foreign encoder public message across mesh hops. ", count: 5).utf8)
+
+        // Raw DEFLATE stored block stands in for a non-Apple DEFLATE encoder.
+        var stored = Data([0x01])
+        let len = UInt16(payload.count)
+        let nlen = ~len
+        stored.append(contentsOf: [UInt8(len & 0xFF), UInt8(len >> 8), UInt8(nlen & 0xFF), UInt8(nlen >> 8)])
+        stored.append(payload)
+
+        func buildFrame(ttl: UInt8, signature: Data?) -> Data {
+            var frame = Data([1, MessageType.message.rawValue, ttl])
+            var tsBE = UInt64(1_764_460_800_000).bigEndian
+            withUnsafeBytes(of: &tsBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+            var flags = BinaryProtocol.Flags.isCompressed
+            if signature != nil { flags |= BinaryProtocol.Flags.hasSignature }
+            frame.append(flags)
+            var lenBE = UInt16(2 + stored.count).bigEndian
+            withUnsafeBytes(of: &lenBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+            frame.append(Data(repeating: 0xAB, count: BinaryProtocol.senderIDSize))
+            var origBE = UInt16(payload.count).bigEndian
+            withUnsafeBytes(of: &origBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+            frame.append(stored)
+            if let signature { frame.append(signature) }
+            return frame
+        }
+
+        let unsigned = buildFrame(ttl: 0, signature: nil)
+        let targetBlock = [256, 512, 1024, 2048].first { unsigned.count + 16 <= $0 } ?? unsigned.count
+        var preimage = unsigned
+        let padLen = targetBlock - unsigned.count
+        if padLen > 0 && padLen <= 255 {
+            preimage.append(contentsOf: repeatElement(UInt8(padLen), count: padLen))
+        }
+        let signature = try signingKey.signature(for: preimage)
+
+        let decoded = try #require(BinaryProtocol.decode(buildFrame(ttl: 7, signature: signature)))
+        #expect(service.verifyPacketSignature(decoded, publicKey: signingKey.publicKey.rawRepresentation))
+
+        var relayed = decoded
+        relayed.ttl = 6
+        let relayedWire = try #require(relayed.toBinaryData(padding: true))
+        let relayedDecoded = try #require(BinaryProtocol.decode(relayedWire))
+        #expect(service.verifyPacketSignature(relayedDecoded, publicKey: signingKey.publicKey.rawRepresentation))
+    }
+
     @Test("Service-level handshake, encryption, and fingerprint lifecycle work")
     func handshakeEncryptionAndFingerprintLifecycle() async throws {
         let alice = makeNoiseService()

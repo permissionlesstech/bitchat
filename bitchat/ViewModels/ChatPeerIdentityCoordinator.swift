@@ -3,18 +3,6 @@ import BitLogger
 import CoreBluetooth
 import Foundation
 
-enum ShortPeerNoiseKeyResolution: Equatable {
-    case resolved(Data)
-    case notFound
-    case ambiguous
-}
-
-enum FavoriteToggleOutcome: Equatable {
-    case toggled
-    case notFound
-    case ambiguous
-}
-
 /// The narrow surface `ChatPeerIdentityCoordinator` needs from its owner.
 ///
 /// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
@@ -60,15 +48,8 @@ protocol ChatPeerIdentityContext: AnyObject {
     /// The peer's current entry in the unified peer service, if known.
     func unifiedPeer(for peerID: PeerID) -> BitchatPeer?
     func unifiedIsBlocked(_ peerID: PeerID) -> Bool
-    @discardableResult
-    func unifiedToggleFavorite(_ peerID: PeerID) -> Bool
     func unifiedFingerprint(for peerID: PeerID) -> String?
     func unifiedPeerID(forNickname nickname: String) -> PeerID?
-    /// Resolves the ephemeral (short) peer ID for a known Noise public key, if connected.
-    func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID?
-    /// Resolves a persisted 32-byte Noise key for an offline 16-hex short peer ID,
-    /// distinguishing missing identities from prefix collisions.
-    func resolveKnownNoiseKey(forShortPeerID peerID: PeerID) -> ShortPeerNoiseKeyResolution
 
     // MARK: Mesh & Noise sessions
     func peerNickname(for peerID: PeerID) -> String?
@@ -94,18 +75,12 @@ protocol ChatPeerIdentityContext: AnyObject {
     func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship?
     /// The persisted favorite relationship for a short (ephemeral) peer ID, if any.
     func favoriteRelationship(forPeerID peerID: PeerID) -> FavoritesPersistenceService.FavoriteRelationship?
-    /// Adds (or updates) a favorite in the favorites store.
-    func addFavorite(noiseKey: Data, nostrPublicKey: String?, nickname: String)
-    /// Removes a favorite from the favorites store.
-    func removeFavorite(noiseKey: Data)
 
     // MARK: Geohash & Nostr
     var geoNicknames: [String: String] { get }
     func visibleGeohashPeople() -> [GeoPerson]
     /// Records the Nostr pubkey behind a (possibly virtual) peer ID.
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID)
-    func bridgedNostrPublicKey(for noiseKey: Data) -> String?
-    func sendFavoriteNotificationViaNostr(noisePublicKey: Data, isFavorite: Bool)
 }
 
 extension ChatViewModel: ChatPeerIdentityContext {
@@ -113,9 +88,8 @@ extension ChatViewModel: ChatPeerIdentityContext {
     // `selectedPrivateChatFingerprint`, `myPeerID`,
     // `activeChannel`, `connectedPeers`, `geoNicknames`, `notifyUIChanged()`,
     // `addSystemMessage(_:)`, `peerNickname(for:)`, `meshPeerNicknames()`,
-    // `ephemeralPeerID(forNoiseKey:)`, `unifiedPeer(for:)`,
-    // `registerNostrKeyMapping(_:for:)`, `visibleGeohashPeople()`,
-    // `markPrivateMessagesAsRead(from:)`, `sendFavoriteNotificationViaNostr`,
+    // `unifiedPeer(for:)`, `registerNostrKeyMapping(_:for:)`,
+    // `visibleGeohashPeople()`, `markPrivateMessagesAsRead(from:)`,
     // and the conversation-store sync methods are shared requirements with
     // the other contexts or satisfied by existing `ChatViewModel` members.
     // The single-writer intent op `syncReadReceiptsForSentMessages(for:)`
@@ -138,23 +112,14 @@ extension ChatViewModel: ChatPeerIdentityContext {
         unifiedPeerService.isBlocked(peerID)
     }
 
-    @discardableResult
-    func unifiedToggleFavorite(_ peerID: PeerID) -> Bool {
-        unifiedPeerService.toggleFavorite(peerID)
-    }
-
-    func resolveKnownNoiseKey(forShortPeerID peerID: PeerID) -> ShortPeerNoiseKeyResolution {
-        guard peerID.isShort else { return .notFound }
+    /// Resolves a persisted 32-byte Noise key for an offline 16-hex short
+    /// peer ID. Returns `nil` when no identity, or more than one, matches.
+    /// Not a context requirement: `resolveStablePeerID` in the bootstrapper uses it.
+    func resolveKnownNoiseKey(forShortPeerID peerID: PeerID) -> Data? {
+        guard peerID.isShort else { return nil }
         let matches = identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID)
             .filter { $0.publicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength }
-        switch matches.count {
-        case 0:
-            return .notFound
-        case 1:
-            return .resolved(matches[0].publicKey)
-        default:
-            return .ambiguous
-        }
+        return matches.count == 1 ? matches[0].publicKey : nil
     }
 
     func unifiedFingerprint(for peerID: PeerID) -> String? {
@@ -217,10 +182,6 @@ extension ChatViewModel: ChatPeerIdentityContext {
         identityManager.getSocialIdentity(for: fingerprint)
     }
 
-    func bridgedNostrPublicKey(for noiseKey: Data) -> String? {
-        nil
-    }
-
     // `favoriteRelationship(forNoiseKey:)` is shared with
     // `ChatPrivateConversationContext`; its witness lives in
     // `ChatPrivateConversationCoordinator.swift`.
@@ -228,20 +189,9 @@ extension ChatViewModel: ChatPeerIdentityContext {
     func favoriteRelationship(forPeerID peerID: PeerID) -> FavoritesPersistenceService.FavoriteRelationship? {
         FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID)
     }
-
-    func addFavorite(noiseKey: Data, nostrPublicKey: String?, nickname: String) {
-        FavoritesPersistenceService.shared.addFavorite(
-            peerNoisePublicKey: noiseKey,
-            peerNostrPublicKey: nostrPublicKey,
-            peerNickname: nickname
-        )
-    }
-
-    func removeFavorite(noiseKey: Data) {
-        FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
-    }
 }
 
+@MainActor
 final class ChatPeerIdentityCoordinator {
     private unowned let context: any ChatPeerIdentityContext
 
@@ -297,47 +247,6 @@ final class ChatPeerIdentityCoordinator {
             for: unreadContext,
             unreadPrivateMessages: unreadSet
         )
-    }
-
-    @MainActor
-    @discardableResult
-    func toggleFavorite(peerID: PeerID) -> FavoriteToggleOutcome {
-        if let noisePublicKey = peerID.noiseKey {
-            return toggleFavoriteForNoiseKey(noisePublicKey, peerID: peerID) ? .toggled : .notFound
-        }
-
-        if context.unifiedPeer(for: peerID) != nil {
-            return context.unifiedToggleFavorite(peerID) ? .toggled : .notFound
-        }
-
-        // Offline 16-hex mesh conversation: resolve the underlying 32-byte
-        // Noise key from the favorites store or persisted crypto identities
-        // so one-sided favorites and offline passersby can still be toggled.
-        if let relationship = context.favoriteRelationship(forPeerID: peerID) {
-            return toggleFavoriteForNoiseKey(relationship.peerNoisePublicKey, peerID: peerID) ? .toggled : .notFound
-        }
-
-        switch context.resolveKnownNoiseKey(forShortPeerID: peerID) {
-        case .resolved(let noisePublicKey):
-            return toggleFavoriteForNoiseKey(noisePublicKey, peerID: peerID) ? .toggled : .notFound
-        case .ambiguous:
-            return .ambiguous
-        case .notFound:
-            return .notFound
-        }
-    }
-
-    @MainActor
-    func isFavorite(peerID: PeerID) -> Bool {
-        if let noisePublicKey = peerID.noiseKey {
-            return context.favoriteRelationship(forNoiseKey: noisePublicKey)?.isFavorite ?? false
-        }
-
-        if let peer = context.unifiedPeer(for: peerID) {
-            return peer.isFavorite
-        }
-
-        return context.favoriteRelationship(forPeerID: peerID)?.isFavorite ?? false
     }
 
     @MainActor
@@ -620,56 +529,6 @@ private extension ChatPeerIdentityCoordinator {
         }
         return .noiseSecured
     }
-
-    @MainActor
-    @discardableResult
-    func toggleFavoriteForNoiseKey(_ noisePublicKey: Data, peerID: PeerID) -> Bool {
-        guard noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
-            return false
-        }
-
-        if let ephemeralID = context.ephemeralPeerID(forNoiseKey: noisePublicKey) {
-            return context.unifiedToggleFavorite(ephemeralID)
-        }
-
-        let currentStatus = context.favoriteRelationship(forNoiseKey: noisePublicKey)
-        let fallbackNickname = context.privateMessages(for: peerID).first { $0.senderPeerID == peerID }?.sender
-            ?? context.peerNickname(for: peerID)
-        let plan = ChatFavoriteTogglePolicy.plan(
-            currentStatus: currentStatus.map(ChatFavoriteStatusSnapshot.init),
-            fallbackNickname: fallbackNickname,
-            bridgedNostrKey: context.bridgedNostrPublicKey(for: noisePublicKey)
-        )
-
-        switch plan.persistenceAction {
-        case .add(let nickname, let nostrKey):
-            context.addFavorite(
-                noiseKey: noisePublicKey,
-                nostrPublicKey: nostrKey,
-                nickname: nickname
-            )
-            if case .send(let isFavorite) = plan.notification {
-                context.sendFavoriteNotificationViaNostr(
-                    noisePublicKey: noisePublicKey,
-                    isFavorite: isFavorite
-                )
-            }
-
-        case .remove:
-            // Notify BEFORE removing so NostrTransport / ChatNostrCoordinator
-            // can still resolve the peer's npub (including for one-sided
-            // favorites whose record will be deleted completely).
-            if case .send(let isFavorite) = plan.notification {
-                context.sendFavoriteNotificationViaNostr(
-                    noisePublicKey: noisePublicKey,
-                    isFavorite: isFavorite
-                )
-            }
-            context.removeFavorite(noiseKey: noisePublicKey)
-        }
-
-        return true
-    }
 }
 
 /// Default for conforming test contexts that model chats as a dictionary;
@@ -677,9 +536,5 @@ private extension ChatPeerIdentityCoordinator {
 extension ChatPeerIdentityContext {
     func privateMessages(for peerID: PeerID) -> [BitchatMessage] {
         privateChats[peerID] ?? []
-    }
-
-    func resolveKnownNoiseKey(forShortPeerID peerID: PeerID) -> ShortPeerNoiseKeyResolution {
-        .notFound
     }
 }

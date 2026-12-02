@@ -35,6 +35,7 @@ struct DeviceLinkOffer: Equatable, Sendable {
 
 enum DeviceLinkError: Error, Equatable, LocalizedError {
     case invalidCode
+    case payloadTooLarge
     case expired
     case wrongPin
     case identityUnavailable
@@ -43,6 +44,8 @@ enum DeviceLinkError: Error, Equatable, LocalizedError {
         switch self {
         case .invalidCode:
             return "That doesn't look like a valid bitchat device link code."
+        case .payloadTooLarge:
+            return "This identity backup exceeds the maximum size supported by device link codes."
         case .expired:
             return "This link code has expired. Generate a fresh code on your other device."
         case .wrongPin:
@@ -60,6 +63,10 @@ final class DeviceLinkingService: ObservableObject {
     static let linkScheme = "bitchat"
     static let linkHost = "link"
     static let offerLifetimeSeconds: TimeInterval = 5 * 60
+    /// Shared upper bound enforced on both offer generation and link decoding so
+    /// established identities with many contacts/groups round-trip reliably while
+    /// untrusted paste/QR inputs remain bounded before URL/Base64URL decoding.
+    static let maxLinkCodeUTF8Bytes = 512 * 1024
     private static let linkedDevicesKey = "linkedDevicesV1"
 
     @Published private(set) var linkedDevices: [LinkedDeviceRecord] = []
@@ -117,7 +124,8 @@ final class DeviceLinkingService: ObservableObject {
             expiresAtEpoch: expiresEpoch,
             payload: payload
         )
-        let plaintext = try JSONEncoder().encode(envelope)
+        var plaintext = try JSONEncoder().encode(envelope)
+        defer { Self.wipe(&plaintext) }
         let normalizedSecret = Self.normalizePairingSecret(pin)
         let key = Self.deriveLinkKey(secret: normalizedSecret, salt: salt, expiresAtEpoch: expiresEpoch)
         let aad = Self.linkAAD(salt: salt, expiresAtEpoch: expiresEpoch)
@@ -134,6 +142,9 @@ final class DeviceLinkingService: ObservableObject {
         ]
         guard let url = components.url else {
             throw DeviceLinkError.identityUnavailable
+        }
+        guard url.absoluteString.utf8.count <= Self.maxLinkCodeUTF8Bytes else {
+            throw DeviceLinkError.payloadTooLarge
         }
 
         // Record that this primary device has linked another device (so NIP-17 self-copies activate).
@@ -156,6 +167,10 @@ final class DeviceLinkingService: ObservableObject {
         _ rawCode: String,
         pin rawPin: String
     ) throws -> (payload: IdentityBackupPayload, sourceDevice: LinkedDeviceRecord) {
+        // Reject oversized QR/URI strings before trimming, URL parsing, or Base64URL allocation.
+        guard rawCode.utf8.count <= Self.maxLinkCodeUTF8Bytes else {
+            throw DeviceLinkError.invalidCode
+        }
         let trimmed = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               url.scheme?.lowercased() == Self.linkScheme,
@@ -197,13 +212,14 @@ final class DeviceLinkingService: ObservableObject {
             let payload: IdentityBackupPayload
         }
 
-        let plaintext: Data
+        var plaintext: Data
         do {
             let box = try ChaChaPoly.SealedBox(combined: combined)
             plaintext = try ChaChaPoly.open(box, using: key, authenticating: aad)
         } catch {
             throw DeviceLinkError.wrongPin
         }
+        defer { Self.wipe(&plaintext) }
 
         guard let envelope = try? JSONDecoder().decode(LinkEnvelope.self, from: plaintext),
               envelope.expiresAtEpoch == expiresEpoch else {
@@ -260,8 +276,24 @@ final class DeviceLinkingService: ObservableObject {
     /// 24 Crockford Base32 characters = 120 bits of cryptographic entropy.
     static let pairingSecretCharacterCount = 24
 
+    private static func wipe(_ data: inout Data) {
+        data.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress, raw.count > 0 {
+                _ = memset_s(base, raw.count, 0, raw.count)
+            }
+        }
+        data = Data()
+    }
+
     private static func generatePairingSecret() throws -> String {
         var bytes = [UInt8](repeating: 0, count: pairingSecretCharacterCount)
+        defer {
+            bytes.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+        }
         let status = bytes.withUnsafeMutableBytes { ptr in
             SecRandomCopyBytes(kSecRandomDefault, ptr.count, ptr.baseAddress!)
         }

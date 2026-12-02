@@ -54,13 +54,14 @@ struct BLEFragmentHeader: Equatable {
             senderU64 = (senderU64 << 8) | UInt64(byte)
         }
 
+        let start = packet.payload.startIndex
         var fragmentU64: UInt64 = 0
         for byte in packet.payload.prefix(8) {
             fragmentU64 = (fragmentU64 << 8) | UInt64(byte)
         }
 
-        let index = Int((UInt16(packet.payload[8]) << 8) | UInt16(packet.payload[9]))
-        let total = Int((UInt16(packet.payload[10]) << 8) | UInt16(packet.payload[11]))
+        let index = Int((UInt16(packet.payload[start + 8]) << 8) | UInt16(packet.payload[start + 9]))
+        let total = Int((UInt16(packet.payload[start + 10]) << 8) | UInt16(packet.payload[start + 11]))
 
         guard total > 0 && total <= 10_000 && index >= 0 && index < total else {
             return nil
@@ -71,11 +72,18 @@ struct BLEFragmentHeader: Equatable {
             return recipient.count == 8 && recipient.allSatisfy { $0 == 0xFF }
         }()
 
+        let fragmentData = Data(packet.payload[(start + 13)...])
+        // Valid fragments always carry at least 1 byte; rejecting zero-byte fragments
+        // prevents sparse-dictionary DoS that would otherwise bypass `maxTotalBufferedBytes`.
+        guard !fragmentData.isEmpty else {
+            return nil
+        }
+
         self.key = BLEFragmentKey(sender: senderU64, id: fragmentU64)
         self.index = index
         self.total = total
         self.originalType = originalType
-        self.fragmentData = Data(packet.payload.suffix(from: 13))
+        self.fragmentData = fragmentData
         self.isBroadcastFragment = isBroadcastFragment
         self.isRSR = packet.isRSR
         self.rsrResponder = packet.isRSR ? rsrResponder : nil
@@ -90,6 +98,10 @@ struct BLEFragmentAssemblyBuffer {
         case mismatched(header: BLEFragmentHeader, expectedTotal: Int, expectedOriginalType: UInt8)
     }
 
+    /// Global memory cap across all concurrent in-flight fragment assemblies
+    /// so many simultaneous media assemblies cannot exhaust iOS background jetsam limits.
+    static let defaultMaxTotalBufferedBytes = 16 * 1024 * 1024
+
     private struct Assembly {
         let total: Int
         let originalType: UInt8
@@ -100,11 +112,14 @@ struct BLEFragmentAssemblyBuffer {
         var totalBytes: Int = 0
         var hasRSRFragment: Bool = false
         var rsrResponder: PeerID? = nil
-        var chunks: [Data?]
+        /// Sparse chunk storage prevents a single forged fragment with `total = 10_000`
+        /// from pre-allocating a 160 KiB array on arrival.
+        var chunks: [Int: Data]
         var receivedCount: Int = 0
     }
 
     private var assembliesByKey: [BLEFragmentKey: Assembly] = [:]
+    private(set) var totalBufferedBytes: Int = 0
 
     var isEmpty: Bool {
         assembliesByKey.isEmpty
@@ -112,30 +127,42 @@ struct BLEFragmentAssemblyBuffer {
 
     mutating func removeAll() {
         assembliesByKey.removeAll()
+        totalBufferedBytes = 0
     }
 
     @discardableResult
     mutating func removeExpired(before cutoff: Date) -> Int {
         guard !assembliesByKey.isEmpty else { return 0 }
         let beforeCount = assembliesByKey.count
-        assembliesByKey = assembliesByKey.filter { $0.value.timestamp >= cutoff }
+        var expiredBytes = 0
+        assembliesByKey = assembliesByKey.filter { entry in
+            if entry.value.timestamp >= cutoff {
+                return true
+            }
+            expiredBytes += entry.value.totalBytes
+            return false
+        }
+        totalBufferedBytes = max(0, totalBufferedBytes - expiredBytes)
         return beforeCount - assembliesByKey.count
     }
 
     mutating func append(
         _ header: BLEFragmentHeader,
         maxInFlightAssemblies: Int,
+        maxTotalBufferedBytes: Int = defaultMaxTotalBufferedBytes,
         now: Date = Date()
     ) -> AppendResult {
         var started = false
         var assembly: Assembly
         if let existing = assembliesByKey.removeValue(forKey: header.key) {
+            totalBufferedBytes = max(0, totalBufferedBytes - existing.totalBytes)
             guard header.total == existing.total,
                   header.originalType == existing.originalType,
                   header.isBroadcastFragment == existing.isBroadcast,
                   header.index >= 0,
                   header.index < existing.total else {
                 assembliesByKey[header.key] = existing
+                totalBufferedBytes += existing.totalBytes
                 return .mismatched(
                     header: header,
                     expectedTotal: existing.total,
@@ -144,9 +171,22 @@ struct BLEFragmentAssemblyBuffer {
             }
             assembly = existing
         } else {
+            // Reject a first fragment that can never fit before evicting
+            // anyone else. Otherwise one oversized frame deletes the oldest
+            // honest assembly and then is discarded itself.
+            let limit = min(Self.assemblyLimit(for: header.originalType), maxTotalBufferedBytes)
+            if header.fragmentData.count > limit {
+                return .oversized(
+                    header: header,
+                    projectedSize: header.fragmentData.count,
+                    limit: limit,
+                    started: false
+                )
+            }
             if assembliesByKey.count >= maxInFlightAssemblies,
-               let oldest = assembliesByKey.min(by: { $0.value.timestamp < $1.value.timestamp })?.key {
-                assembliesByKey.removeValue(forKey: oldest)
+               let oldest = assembliesByKey.min(by: { $0.value.timestamp < $1.value.timestamp })?.key,
+               let evicted = assembliesByKey.removeValue(forKey: oldest) {
+                totalBufferedBytes = max(0, totalBufferedBytes - evicted.totalBytes)
             }
             assembly = Assembly(
                 total: header.total,
@@ -156,13 +196,13 @@ struct BLEFragmentAssemblyBuffer {
                 lastFragmentAt: now,
                 hasRSRFragment: header.isRSR,
                 rsrResponder: header.rsrResponder,
-                chunks: [Data?](repeating: nil, count: header.total),
+                chunks: [:],
                 receivedCount: 0
             )
             started = true
         }
 
-        let limit = Self.assemblyLimit(for: assembly.originalType)
+        let limit = min(Self.assemblyLimit(for: assembly.originalType), maxTotalBufferedBytes)
         let existingChunk = assembly.chunks[header.index]
         let replacedSize = existingChunk?.count ?? 0
         let projectedSize = assembly.totalBytes - replacedSize + header.fragmentData.count
@@ -185,7 +225,14 @@ struct BLEFragmentAssemblyBuffer {
         }
 
         guard assembly.receivedCount == assembly.total else {
+            // Enforce global byte cap by evicting oldest assemblies before storing.
+            while totalBufferedBytes + assembly.totalBytes > maxTotalBufferedBytes,
+                  let oldest = assembliesByKey.min(by: { $0.value.timestamp < $1.value.timestamp })?.key,
+                  let evicted = assembliesByKey.removeValue(forKey: oldest) {
+                totalBufferedBytes = max(0, totalBufferedBytes - evicted.totalBytes)
+            }
             assembliesByKey[header.key] = assembly
+            totalBufferedBytes += assembly.totalBytes
             return .stored(header: header, started: started)
         }
 
@@ -194,6 +241,7 @@ struct BLEFragmentAssemblyBuffer {
         for index in 0..<assembly.total {
             guard let fragment = assembly.chunks[index] else {
                 assembliesByKey[header.key] = assembly
+                totalBufferedBytes += assembly.totalBytes
                 return .stored(header: header, started: started)
             }
             reassembled.append(fragment)

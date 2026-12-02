@@ -5,7 +5,7 @@ import Combine
 
 // Minimal Nostr transport conforming to Transport for offline sending
 final class NostrTransport: Transport, @unchecked Sendable {
-    struct Dependencies {
+    struct Dependencies: @unchecked Sendable {
         let notificationCenter: NotificationCenter
         let loadFavorites: @MainActor () -> [Data: FavoritesPersistenceService.FavoriteRelationship]
         let favoriteStatusForNoiseKey: @MainActor (Data) -> FavoritesPersistenceService.FavoriteRelationship?
@@ -25,6 +25,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// Paces outbound acks. Defaults to an isolated pacer so tests don't
         /// serialize behind each other; `live` passes the process-wide one.
         let ackPacer: AckPacer
+        let peerInteropStore: NostrPeerInteropStore
 
         init(
             notificationCenter: NotificationCenter,
@@ -33,11 +34,12 @@ final class NostrTransport: Transport, @unchecked Sendable {
             favoriteStatusForPeerID: @escaping @MainActor (PeerID) -> FavoritesPersistenceService.FavoriteRelationship?,
             currentIdentity: @escaping @MainActor () throws -> NostrIdentity?,
             registerPendingGiftWrap: @escaping @MainActor (String) -> Void,
-            sendEvent: @escaping @MainActor (NostrEvent) -> Void,
+            sendEvent: @escaping @MainActor @Sendable (NostrEvent) -> Void,
             sendEventImmediately: (@MainActor (NostrEvent, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
             scheduleAfter: @escaping @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void,
             relayConnectivity: @escaping @MainActor () -> AnyPublisher<Bool, Never>,
-            ackPacer: AckPacer? = nil
+            ackPacer: AckPacer? = nil,
+            peerInteropStore: NostrPeerInteropStore = .shared
         ) {
             self.notificationCenter = notificationCenter
             self.loadFavorites = loadFavorites
@@ -55,6 +57,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             // scheduler, so tests that step scheduleAfter manually keep
             // control of the ack cadence.
             self.ackPacer = ackPacer ?? AckPacer(scheduleAfter: scheduleAfter)
+            self.peerInteropStore = peerInteropStore
         }
 
         @MainActor
@@ -84,17 +87,51 @@ final class NostrTransport: Transport, @unchecked Sendable {
     // When `senderPeerIDProvider` is wired (production bootstrap), this reads
     // the live mesh peer ID at send time so a panic-wipe identity rotation
     // never embeds the pre-wipe peer ID in subsequent Nostr envelopes.
+    private let stateLock = NSLock()
     private var storedSenderPeerID = PeerID(str: "")
     /// Preserves the original kind-14 rumor `created_at` per outgoing NIP-17
     /// `messageID` across retries so recipients deduplicate retries as the same rumor ID.
     private var nip17RumorCreatedAtByKey: [String: Date] = [:]
     private var nip17RumorCacheGeneration: UInt64 = 0
-    var senderPeerIDProvider: (() -> PeerID)?
+    private var _senderPeerIDProvider: (@Sendable () -> PeerID)?
+    var senderPeerIDProvider: (@Sendable () -> PeerID)? {
+        get { stateLock.withLock { _senderPeerIDProvider } }
+        set { stateLock.withLock { _senderPeerIDProvider = newValue } }
+    }
     var senderPeerID: PeerID {
-        get { senderPeerIDProvider?() ?? storedSenderPeerID }
+        get {
+            let (provider, stored) = stateLock.withLock { (_senderPeerIDProvider, storedSenderPeerID) }
+            return provider?() ?? stored
+        }
         set {
-            senderPeerIDProvider = nil
-            storedSenderPeerID = newValue
+            stateLock.withLock {
+                _senderPeerIDProvider = nil
+                storedSenderPeerID = newValue
+            }
+        }
+    }
+
+    private func resolveNIP17RumorCreatedAt(for rumorKey: String, expectedGeneration: UInt64) -> Date {
+        stateLock.withLock {
+            if nip17RumorCacheGeneration != expectedGeneration {
+                nip17RumorCreatedAtByKey.removeAll(keepingCapacity: false)
+                nip17RumorCacheGeneration = expectedGeneration
+            }
+            if let cached = nip17RumorCreatedAtByKey[rumorKey] {
+                return cached
+            }
+            let now = Date()
+            if nip17RumorCreatedAtByKey.count >= 256 {
+                nip17RumorCreatedAtByKey.removeAll(keepingCapacity: true)
+            }
+            nip17RumorCreatedAtByKey[rumorKey] = now
+            return now
+        }
+    }
+
+    private func clearNIP17RumorCreatedAt(for rumorKey: String) {
+        stateLock.withLock {
+            _ = nip17RumorCreatedAtByKey.removeValue(forKey: rumorKey)
         }
     }
 
@@ -136,7 +173,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             self.scheduleAfter = scheduleAfter
         }
 
-        func enqueue(_ send: @escaping () -> Void) {
+        func enqueue(_ send: @escaping @Sendable () -> Void) {
             queue.async {
                 if self.pending.count - self.pendingHead >= Self.maxPendingAcks {
                     self.pendingHead += 1
@@ -407,7 +444,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 return
             }
             SecureLogger.debug("NostrTransport: preparing PM to \(recipientNpub.prefix(16))… id=\(messageID.prefix(8))…", category: .nostr)
-            let wireMode = NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)
+            let wireMode = dependencies.peerInteropStore.mode(forPubkeyHex: recipientHex)
             if wireMode == .standardNIP17Plaintext {
                 sendNIP17PlaintextConfirmed(
                     content: content,
@@ -557,11 +594,14 @@ final class NostrTransport: Transport, @unchecked Sendable {
     func sendGroupMessageConfirmed(
         _ payload: Data,
         toPubkeyHex recipientHex: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let generation = dependencies.ackPacer.currentGeneration()
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self else {
+                completion(false)
+                return
+            }
             guard dependencies.ackPacer.currentGeneration() == generation else {
                 completion(false)
                 return
@@ -708,7 +748,7 @@ extension NostrTransport {
         toRecipientHex recipientHex: String,
         from identity: NostrIdentity,
         messageID: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let generation = dependencies.ackPacer.currentGeneration()
         Task { @MainActor [weak self] in
@@ -759,7 +799,7 @@ extension NostrTransport {
         senderIdentity: NostrIdentity,
         registerPending: Bool = false,
         expectedGeneration: UInt64? = nil,
-        confirmedCompletion: (@MainActor (Bool) -> Void)? = nil
+        confirmedCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) {
         let generation = expectedGeneration ?? dependencies.ackPacer.currentGeneration()
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
@@ -804,24 +844,10 @@ extension NostrTransport {
         recipientHex: String,
         senderIdentity: NostrIdentity,
         expectedGeneration: UInt64,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        if nip17RumorCacheGeneration != expectedGeneration {
-            nip17RumorCreatedAtByKey.removeAll(keepingCapacity: false)
-            nip17RumorCacheGeneration = expectedGeneration
-        }
         let rumorKey = "\(senderIdentity.publicKeyHex):\(recipientHex.lowercased()):\(messageID)"
-        let rumorCreatedAt: Date
-        if let cached = nip17RumorCreatedAtByKey[rumorKey] {
-            rumorCreatedAt = cached
-        } else {
-            let now = Date()
-            if nip17RumorCreatedAtByKey.count >= 256 {
-                nip17RumorCreatedAtByKey.removeAll(keepingCapacity: true)
-            }
-            nip17RumorCreatedAtByKey[rumorKey] = now
-            rumorCreatedAt = now
-        }
+        let rumorCreatedAt = resolveNIP17RumorCreatedAt(for: rumorKey, expectedGeneration: expectedGeneration)
 
         let dependencies = self.dependencies
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
@@ -844,7 +870,7 @@ extension NostrTransport {
                 dependencies.registerPendingGiftWrap(event.id)
                 dependencies.sendEventImmediately(event) { [weak self] accepted in
                     if accepted {
-                        self?.nip17RumorCreatedAtByKey.removeValue(forKey: rumorKey)
+                        self?.clearNIP17RumorCreatedAt(for: rumorKey)
                     }
                     completion(accepted)
                     if accepted {
@@ -898,7 +924,7 @@ extension NostrTransport {
         senderIdentity: NostrIdentity,
         registerPending: Bool = false,
         expectedGeneration: UInt64,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         sendWrappedMessage(
             content: content,
@@ -921,7 +947,7 @@ extension NostrTransport {
             case .readDirect(let receipt, let peerID):
                 guard let recipientNpub = resolveRecipientNpub(for: peerID),
                       let recipientHex = npubToHex(recipientNpub),
-                      NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
+                      dependencies.peerInteropStore.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
                       let senderIdentity = try? dependencies.currentIdentity() else { return }
                 SecureLogger.debug("NostrTransport: preparing READ ack id=\(receipt.originalMessageID.prefix(8))…", category: .nostr)
                 guard let ack = NostrEmbeddedBitChat.encodeAckForNostr(type: .readReceipt, messageID: receipt.originalMessageID, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
@@ -933,7 +959,7 @@ extension NostrTransport {
             case .deliveredDirect(let messageID, let peerID):
                 guard let recipientNpub = resolveRecipientNpub(for: peerID),
                       let recipientHex = npubToHex(recipientNpub),
-                      NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
+                      dependencies.peerInteropStore.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
                       let senderIdentity = try? dependencies.currentIdentity() else { return }
                 SecureLogger.debug("NostrTransport: preparing DELIVERED ack id=\(messageID.prefix(8))…", category: .nostr)
                 guard let ack = NostrEmbeddedBitChat.encodeAckForNostr(type: .delivered, messageID: messageID, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
@@ -957,14 +983,14 @@ extension NostrTransport {
 
     @MainActor
     private func resolveRecipientNpub(for peerID: PeerID) -> String? {
-        if let noiseKey = Data(hexString: peerID.id),
+        if let noiseKey = peerID.noiseKey,
            let fav = dependencies.favoriteStatusForNoiseKey(noiseKey),
-           let npub = fav.peerNostrPublicKey {
+           let npub = FavoritesPersistenceService.normalizeNostrNpub(fav.peerNostrPublicKey) {
             return npub
         }
         if peerID.id.count == 16,
            let fav = dependencies.favoriteStatusForPeerID(peerID),
-           let npub = fav.peerNostrPublicKey {
+           let npub = FavoritesPersistenceService.normalizeNostrNpub(fav.peerNostrPublicKey) {
             return npub
         }
         let short = peerID.toShort()

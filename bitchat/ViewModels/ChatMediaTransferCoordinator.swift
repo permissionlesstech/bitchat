@@ -87,6 +87,7 @@ final class ChatMediaTransferCoordinator {
     private let imagePreparationBarrier = ImagePreparationBarrier()
     private let prepareVoiceNotePacket: @Sendable (URL) throws -> BitchatFilePacket
     private let purgeImageCache: @Sendable (URL) -> Void
+    private let blossomMediaService: BlossomMediaService
     let reconnectRetryLimits: PrivateMediaReconnectRetryLimits
     let now: () -> Date
     let transferIDFactory: (String) -> String
@@ -133,6 +134,7 @@ final class ChatMediaTransferCoordinator {
         purgeImageCache: @escaping @Sendable (URL) -> Void = {
             ImageDownsampler.purge(url: $0)
         },
+        blossomMediaService: BlossomMediaService? = nil,
         reconnectRetryLimits: PrivateMediaReconnectRetryLimits =
             PrivateMediaReconnectRetryLimits(),
         now: @escaping () -> Date = Date.init,
@@ -144,6 +146,7 @@ final class ChatMediaTransferCoordinator {
         self.prepareImagePacket = prepareImagePacket
         self.prepareVoiceNotePacket = prepareVoiceNotePacket
         self.purgeImageCache = purgeImageCache
+        self.blossomMediaService = blossomMediaService ?? .shared
         self.reconnectRetryLimits = reconnectRetryLimits
         self.now = now
         self.transferIDFactory = transferIDFactory
@@ -257,7 +260,7 @@ final class ChatMediaTransferCoordinator {
     }
     #endif
 
-    func sendImage(from sourceURL: URL, destination: MediaDestination? = nil, cleanup: (() -> Void)? = nil) {
+    func sendImage(from sourceURL: URL, destination: MediaDestination? = nil, cleanup: (@Sendable () -> Void)? = nil) {
         let prepareImagePacket = self.prepareImagePacket
         prepareAndSendImage(logContext: "Image send preparation", destination: destination, cleanup: cleanup) {
             try prepareImagePacket(sourceURL)
@@ -267,7 +270,7 @@ final class ChatMediaTransferCoordinator {
     private func prepareAndSendImage(
         logContext: String,
         destination: MediaDestination? = nil,
-        cleanup: (() -> Void)? = nil,
+        cleanup: (@Sendable () -> Void)? = nil,
         work: @escaping @Sendable () throws -> ChatPreparedImage
     ) {
         let targetPeer: PeerID?
@@ -475,7 +478,7 @@ final class ChatMediaTransferCoordinator {
                 return
             }
             do {
-                let descriptor = try await BlossomMediaService.shared.uploadEncryptedBlob(
+                let descriptor = try await self.blossomMediaService.uploadEncryptedBlob(
                     plaintext: plaintext,
                     mimeType: mimeType,
                     fileName: fileName,
@@ -798,7 +801,7 @@ final class ChatMediaTransferCoordinator {
         searchAllCategories: Bool
     ) {
         if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content) {
-            BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+            blossomMediaService.invalidateEncryptedMediaCache(for: descriptor)
             return
         }
         let categories: [MimeType.Category] = [.audio, .image, .file]

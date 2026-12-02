@@ -124,7 +124,7 @@ extension BLEService: PrivateMediaDeletionPersisting {
     func persistDeletedPrivateMedia(
         messageIDs: [String],
         payloadRelativePaths: [String: String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let fileStore = incomingFileStore
         messageQueue.async {

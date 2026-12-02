@@ -177,10 +177,11 @@ final class MessageDeduplicationService {
     private var persistTask: Task<Void, Never>?
     private var pendingPersistIDs: [String] = []
     private var clearAllGeneration: UInt64 = 0
-    #if os(iOS)
-    private var initialPersistedLoadFinished = false
-    private var persistedLoadWaiters: [CheckedContinuation<Void, Never>] = []
-    #endif
+    private var preloadTask: Task<Void, Never>?
+    private var isNostrPreloadSettled = false
+    private var needsNostrPreloadRetry = false
+    private var lastNostrPreloadRetryAt: Date?
+    private var prePreloadSessionEventIDs: [String] = []
 
     /// Creates a new deduplication service with specified capacities.
     /// - Parameters:
@@ -203,45 +204,92 @@ final class MessageDeduplicationService {
         self.nostrEventCapacity = nostrEventCapacity
         self.persistDebounceNanoseconds = persistDebounceNanoseconds
         if let nostrEventStore {
-            let generation = clearAllGeneration
-            nostrEventStore.loadAsync { [weak self] eventIDs in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if self.clearAllGeneration == generation, !eventIDs.isEmpty {
-                        for eventID in eventIDs where !self.nostrEventCache.contains(eventID) {
-                            self.nostrEventCache.record(eventID, value: true)
-                        }
-                    }
-                    #if os(iOS)
-                    self.markInitialPersistedLoadFinished()
-                    #endif
+            self.preloadTask = startNostrPreloadTask(from: nostrEventStore)
+        } else {
+            self.isNostrPreloadSettled = true
+        }
+    }
+
+    /// True once initial disk preload has finished without a pending transient-read retry.
+    var isNostrEventPreloadSettled: Bool {
+        isNostrPreloadSettled && !needsNostrPreloadRetry && preloadTask == nil
+    }
+
+    /// Waits for any in-flight initial preload (or a retry after a transient
+    /// locked-device read error) to settle before inbound Nostr checks run.
+    func waitForNostrEventPreload() async {
+        if needsNostrPreloadRetry, preloadTask == nil, let nostrEventStore {
+            let now = Date()
+            if lastNostrPreloadRetryAt.map({ now.timeIntervalSince($0) >= 1.0 }) ?? true {
+                lastNostrPreloadRetryAt = now
+                needsNostrPreloadRetry = false
+                preloadTask = startNostrPreloadTask(from: nostrEventStore)
+            }
+        }
+        await preloadTask?.value
+    }
+
+    private func startNostrPreloadTask(from store: NostrProcessedEventStore) -> Task<Void, Never> {
+        let expectedClearGeneration = clearAllGeneration
+        return Task { @MainActor [weak self] in
+            let outcome = await withCheckedContinuation { continuation in
+                store.loadAsyncOutcome { outcome in
+                    continuation.resume(returning: outcome)
                 }
             }
-        } else {
-            #if os(iOS)
-            self.initialPersistedLoadFinished = true
-            #endif
+            guard let self else { return }
+            self.completeNostrPreload(
+                outcome: outcome,
+                expectedClearGeneration: expectedClearGeneration
+            )
+        }
+    }
+
+    private func completeNostrPreload(
+        outcome: NostrProcessedEventStore.AsyncLoadResult,
+        expectedClearGeneration: UInt64
+    ) {
+        guard expectedClearGeneration == clearAllGeneration else { return }
+        preloadTask = nil
+
+        if outcome.didFailTransiently {
+            isNostrPreloadSettled = false
+            needsNostrPreloadRetry = true
+            return
+        }
+
+        needsNostrPreloadRetry = false
+        isNostrPreloadSettled = true
+
+        let sessionIDs = prePreloadSessionEventIDs
+        prePreloadSessionEventIDs.removeAll()
+        guard !outcome.eventIDs.isEmpty else { return }
+
+        if sessionIDs.isEmpty {
+            for eventID in outcome.eventIDs where !nostrEventCache.contains(eventID) {
+                nostrEventCache.record(eventID, value: true)
+            }
+            return
+        }
+
+        // Seed persisted disk IDs ahead of live session IDs so loading a full
+        // historical cache never pushes newly processed events to eviction head.
+        let sessionSet = Set(sessionIDs)
+        nostrEventCache.clear()
+        for eventID in outcome.eventIDs where !sessionSet.contains(eventID) {
+            nostrEventCache.record(eventID, value: true)
+        }
+        for eventID in sessionIDs {
+            nostrEventCache.record(eventID, value: true)
         }
     }
 
     #if os(iOS)
-    private func markInitialPersistedLoadFinished() {
-        initialPersistedLoadFinished = true
-        let waiters = persistedLoadWaiters
-        persistedLoadWaiters.removeAll()
-        for continuation in waiters {
-            continuation.resume()
-        }
-    }
-
     /// Awaits completion of the initial asynchronous `NostrProcessedEventStore`
     /// preload before a background silent-push wake connects to relays, preventing
     /// cold-start replays of already processed kind-1059 DMs.
     func waitForPersistedNostrEventsLoaded() async {
-        guard !initialPersistedLoadFinished else { return }
-        await withCheckedContinuation { continuation in
-            persistedLoadWaiters.append(continuation)
-        }
+        await waitForNostrEventPreload()
     }
     #endif
 
@@ -310,6 +358,13 @@ final class MessageDeduplicationService {
     ///     chat/presence kinds 20000/20001).
     func recordNostrEvent(_ eventId: String, persist: Bool = true) {
         if persist {
+            if !isNostrPreloadSettled, !nostrEventCache.contains(eventId) {
+                prePreloadSessionEventIDs.append(eventId)
+                let maxKeep = max(0, nostrEventCapacity)
+                if prePreloadSessionEventIDs.count > maxKeep {
+                    prePreloadSessionEventIDs.removeFirst(prePreloadSessionEventIDs.count - maxKeep)
+                }
+            }
             nostrEventCache.record(eventId, value: true)
             if nostrEventStore != nil {
                 pendingPersistIDs.append(eventId)
@@ -352,6 +407,12 @@ final class MessageDeduplicationService {
     /// private-envelope record goes with everything else.
     func clearAll() {
         clearAllGeneration &+= 1
+        preloadTask?.cancel()
+        preloadTask = nil
+        isNostrPreloadSettled = true
+        needsNostrPreloadRetry = false
+        lastNostrPreloadRetryAt = nil
+        prePreloadSessionEventIDs.removeAll()
         persistTask?.cancel()
         persistTask = nil
         persistScheduled = false
@@ -364,7 +425,8 @@ final class MessageDeduplicationService {
 
     /// Clears only the ephemeral geohash Nostr event cache. Runs on every
     /// geohash channel switch so re-entering a channel reloads public messages
-    /// while preserving private kind-1059 DM dedup both in memory and on disk.
+    /// while preserving private kind-1059 DM dedup both in memory and on disk
+    /// (and leaving any in-flight initial preload or retry untouched).
     func clearNostrCaches() {
         ephemeralNostrEventCache.clear()
     }

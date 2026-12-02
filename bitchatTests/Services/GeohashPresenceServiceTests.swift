@@ -370,7 +370,7 @@ private final class MockGeohashPresenceScheduler {
     private(set) var intervals: [TimeInterval] = []
     private(set) var timers: [MockGeohashPresenceTimer] = []
 
-    func schedule(interval: TimeInterval, handler: @escaping () -> Void) -> GeohashPresenceTimerProtocol {
+    func schedule(interval: TimeInterval, handler: @escaping @Sendable () -> Void) -> GeohashPresenceTimerProtocol {
         intervals.append(interval)
         let timer = MockGeohashPresenceTimer(handler: handler)
         timers.append(timer)

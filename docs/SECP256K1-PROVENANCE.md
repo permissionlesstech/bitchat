@@ -30,7 +30,13 @@ Only the `ecdh`, `extrakeys` and `schnorrsig` modules are vendored and enabled. 
 
 ## How to check
 
-From the repo root, list the vendored blob hashes:
+CI automatically verifies every vendored file under `localPackages/BitSecp256k1/Sources/CLibSecp256k1` against the committed SHA-256 manifest `scripts/secp256k1.sha256` via:
+
+```sh
+bash scripts/verify-secp256k1-provenance.sh
+```
+
+From the repo root, you can also list the vendored blob hashes directly:
 
 ```sh
 git ls-tree -r HEAD -- localPackages/BitSecp256k1/Sources/CLibSecp256k1

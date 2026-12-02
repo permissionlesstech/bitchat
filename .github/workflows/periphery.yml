@@ -9,12 +9,8 @@ on:
       - "docs/**"
       - "plans/**"
       - "LICENSE"
-  pull_request:
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "plans/**"
-      - "LICENSE"
+  pull_request: {}
+  merge_group: {}
 
 permissions:
   contents: read

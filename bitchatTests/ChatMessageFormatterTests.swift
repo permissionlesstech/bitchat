@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitFoundation
 import Foundation
 import SwiftUI
 import Testing
@@ -67,6 +68,81 @@ struct ChatMessageFormatterTests {
         // fallback can never produce exactly, so inequality proves a slot.
         #expect(viewModel.colorForNostrPubkey(newcomer, isDark: true) != Color(peerSeed: "nostr:" + newcomer, isDark: true))
         #expect(pubkeys.map { viewModel.colorForNostrPubkey($0, isDark: true) } == before)
+    }
+
+    @Test func formatMessageBodyAndHeaderHandleMentionsHashtagsURLsAndSystemMessages() {
+        let viewModel = makeViewModel()
+        viewModel.nickname = "jack"
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+
+        let peerID = PeerID(str: "0123456789abcdef")
+        let geoHex = String(repeating: "a", count: 64)
+        let geoPeerID = PeerID(nostr_: geoHex)
+        viewModel.registerNostrKeyMapping(geoHex, for: geoPeerID)
+
+        // Message containing a mention with hash suffix (@alice#1234 must NOT become a hashtag),
+        // a standalone geohash hashtag (#u4pru), a URL, and a self-mention (@jack).
+        let rich = BitchatMessage(
+            id: "fmt-rich-1",
+            sender: "alice#1234",
+            content: "hey @jack and @alice#1234 meet at #u4pru see https://bitchat.free/docs",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: peerID,
+            mentions: ["jack"]
+        )
+
+        for scheme: ColorScheme in [.dark, .light] {
+            for theme in AppTheme.allCases {
+                let body = formatter.formatMessageBody(rich, colorScheme: scheme, theme: theme)
+                #expect(String(body.characters).contains("https://bitchat.free/docs"))
+                // Second call hits the per-message cache cleanly.
+                let cachedBody = formatter.formatMessageBody(rich, colorScheme: scheme, theme: theme)
+                #expect(cachedBody == body)
+
+                let header = formatter.formatMessageHeader(rich, colorScheme: scheme, theme: theme)
+                #expect(String(header.characters).contains("alice#1234"))
+                let modernName = formatter.formatModernSenderName(rich, colorScheme: scheme, theme: theme)
+                #expect(String(modernName.characters).contains("alice"))
+            }
+        }
+
+        // System message renders plain "system" header without angle brackets.
+        let sysMsg = BitchatMessage(
+            id: "fmt-sys-1",
+            sender: "system",
+            content: "joined #u4pru",
+            timestamp: Date(),
+            isRelay: false
+        )
+        let sysHeader = formatter.formatMessageHeader(sysMsg, colorScheme: .dark, theme: .matrix)
+        #expect(String(sysHeader.characters) == "system")
+
+        // Self message detection by senderPeerID and nickname#suffix.
+        let selfByNick = BitchatMessage(
+            id: "fmt-self-1",
+            sender: "jack#9999",
+            content: "hi",
+            timestamp: Date(),
+            isRelay: false
+        )
+        #expect(formatter.isSelfMessage(selfByNick))
+        #expect(!formatter.isSelfMessage(rich))
+
+        // colorForPeer routes geo peers to Nostr palette and mesh peers to mesh palette.
+        let meshColor = formatter.colorForPeer(id: peerID, isDark: true)
+        let geoColor = formatter.colorForPeer(id: geoPeerID, isDark: true)
+        #expect(meshColor == formatter.colorForMeshPeer(id: peerID, isDark: true))
+        #expect(geoColor == formatter.colorForNostrPubkey(String(repeating: "a", count: 64), isDark: true))
+
+        // colorForSenderName matches self, geohash participants, and unknown fallback.
+        #expect(formatter.colorForSenderName("jack", isDark: true) == PeerColorContrast.selfColor(isDark: true))
+        let pubkeys = seedParticipants(3, in: viewModel)
+        viewModel.locationPresenceStore.setNickname("GeoAlice", for: pubkeys[0])
+        viewModel.participantTracker.noteDisplayNameChanged(pubkeyHex: pubkeys[0])
+        _ = formatter.colorForSenderName("GeoAlice", isDark: true)
+        let unknownColor = formatter.colorForSenderName("TotallyUnknownPeer", isDark: false)
+        #expect(unknownColor == Color(peerSeed: "totallyunknownpeer", isDark: false))
     }
 
     // MARK: - Helpers

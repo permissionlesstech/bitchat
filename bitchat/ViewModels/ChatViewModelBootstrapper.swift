@@ -26,9 +26,13 @@ struct ChatViewModelServiceBundle {
             meshService: meshService,
             identityManager: identityManager
         )
+        struct WeakTransportBox: @unchecked Sendable {
+            weak var value: Transport?
+        }
+        let meshBox = WeakTransportBox(value: meshService)
         let nostrTransport = NostrTransport(keychain: keychain, idBridge: idBridge)
-        nostrTransport.senderPeerIDProvider = { [weak meshService] in
-            meshService?.myPeerID ?? PeerID(str: "")
+        nostrTransport.senderPeerIDProvider = {
+            meshBox.value?.myPeerID ?? PeerID(str: "")
         }
         let messageRouter = MessageRouter(
             transports: [meshService, nostrTransport],
@@ -76,6 +80,19 @@ final class ChatViewModelBootstrapper {
         return Set(receipts)
     }
 
+    /// Earlier builds saved a salt and salted peer hashes under these keys.
+    /// Nothing reads them now, so launch and panic wipe delete them.
+    static func deleteRetiredMeshSightingsData(from userDefaults: UserDefaults) {
+        for key in [
+            "meshSightings.dayKey",
+            "meshSightings.salt",
+            "meshSightings.hashes",
+            "meshSightings.lastSeenAt"
+        ] {
+            userDefaults.removeObject(forKey: key)
+        }
+    }
+
     func configure() {
         wireServiceGraph()
         bindFeatureObjectChanges()
@@ -103,6 +120,31 @@ private extension ChatViewModelBootstrapper {
         NostrFollowsStore.shared.configureContactRoutesStore(viewModel.nostrPeerRouteStore)
         viewModel.privateChatManager.conversationStore = viewModel.conversations
         viewModel.privateChatManager.unifiedPeerService = viewModel.unifiedPeerService
+        viewModel.privateChatManager.resolveStablePeerID = { [weak viewModel] shortPeerID in
+            guard let viewModel, shortPeerID.isShort else { return nil }
+            if let cached = viewModel.cachedStablePeerID(for: shortPeerID), cached.isNoiseKeyHex {
+                return cached
+            }
+            if let fav = FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: shortPeerID),
+               fav.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                return PeerID(hexData: fav.peerNoisePublicKey)
+            }
+            if let route = viewModel.nostrPeerRouteStore.routes.values.first(where: {
+                PeerID(publicKey: $0.peerNoisePublicKey) == shortPeerID
+            }) {
+                return PeerID(hexData: route.peerNoisePublicKey)
+            }
+            if let noiseKey = viewModel.resolveKnownNoiseKey(forShortPeerID: shortPeerID) {
+                return PeerID(hexData: noiseKey)
+            }
+            return nil
+        }
+        viewModel.privateChatManager.migrateDisappearingTimer = { [weak viewModel] sourcePeerID, targetPeerID in
+            guard let viewModel else { return }
+            viewModel.encryptedHistoryStore.migrateTimer(from: sourcePeerID, to: targetPeerID)
+            viewModel.pruneExpiredPrivateMessages(for: targetPeerID)
+            viewModel.scheduleNextExpirationSweep()
+        }
         viewModel.unifiedPeerService.messageRouter = viewModel.messageRouter
         viewModel.unifiedPeerService.configureNostrPeerRouteStore(viewModel.nostrPeerRouteStore)
         // Surface silent outbox drops (attempt cap, TTL expiry, overflow
@@ -228,6 +270,7 @@ private extension ChatViewModelBootstrapper {
     }
 
     func loadPersistedViewState() {
+        Self.deleteRetiredMeshSightingsData(from: viewModel.userDefaults)
         viewModel.loadNickname()
         viewModel.loadVerifiedFingerprints()
     }
@@ -235,9 +278,12 @@ private extension ChatViewModelBootstrapper {
     func configureTransport() {
         viewModel.meshService.eventDelegate = viewModel
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + TransportConfig.uiStartupInitialDelaySeconds) { [weak viewModel] in
-            guard let viewModel else { return }
-            _ = viewModel.getMyFingerprint()
+        let initialDelay = TransportConfig.uiStartupInitialDelaySeconds
+        Task { @MainActor [weak viewModel] in
+            if initialDelay > 0 {
+                try? await Task.sleep(for: .seconds(initialDelay))
+            }
+            _ = viewModel?.getMyFingerprint()
         }
 
         viewModel.meshService.setNickname(viewModel.nickname)

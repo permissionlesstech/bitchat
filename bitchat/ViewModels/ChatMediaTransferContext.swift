@@ -69,13 +69,13 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
     func authenticatedPrivateMediaReceiptSessionGeneration(to peerID: PeerID) -> UUID?
     func resolvePrivateMediaSendPolicy(
         to peerID: PeerID,
-        completion: @escaping @MainActor (PrivateMediaSendPolicy) -> Void
+        completion: @escaping @MainActor @Sendable (PrivateMediaSendPolicy) -> Void
     )
     func requestLegacyPrivateMediaConsent(
         for peerID: PeerID,
         transferId: String,
         messageID: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
     func cancelLegacyPrivateMediaConsent(transferId: String, messageID: String)
     func sendFilePrivate(
@@ -95,7 +95,7 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
     /// completion only after the entire batch is durably tombstoned.
     func persistDeletedPrivateMedia(
         messageIDs: [String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
     /// Whether any current private-chat copy of this stable ID came from a
     /// remote peer and therefore requires a receiver tombstone.
@@ -143,7 +143,7 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     func resolvePrivateMediaSendPolicy(
         to peerID: PeerID,
-        completion: @escaping @MainActor (PrivateMediaSendPolicy) -> Void
+        completion: @escaping @MainActor @Sendable (PrivateMediaSendPolicy) -> Void
     ) {
         guard let fileTransport else {
             Task { @MainActor in completion(.blockedDowngrade) }
@@ -156,7 +156,7 @@ extension ChatViewModel: ChatMediaTransferContext {
         for peerID: PeerID,
         transferId: String,
         messageID: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         enqueueLegacyPrivateMediaConsent(
             for: peerID,
@@ -296,7 +296,7 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     func persistDeletedPrivateMedia(
         messageIDs: [String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         guard !messageIDs.isEmpty else {
             completion(true)

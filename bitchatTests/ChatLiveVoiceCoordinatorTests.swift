@@ -616,7 +616,9 @@ struct ChatLiveVoiceCoordinatorTests {
         try setModificationDate(Date(timeIntervalSinceNow: -60), at: newURL)
 
         let context = MockChatLiveVoiceContext()
-        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store)
+        // Use a generous idle timeout: writing the 105 MiB test file below can
+        // exceed the 5s production default under parallel simulator I/O load.
+        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, idleTimeoutSeconds: 60)
         coordinator.liveVoiceEnabled = { true }
         let burstID = makeBurstID(0x76)
         send(try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
@@ -639,7 +641,9 @@ struct ChatLiveVoiceCoordinatorTests {
         defer { cleanup() }
 
         let context = MockChatLiveVoiceContext()
-        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store)
+        // Use a generous idle timeout: writing the 105 MiB test file below can
+        // exceed the 5s production default under parallel simulator I/O load.
+        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, idleTimeoutSeconds: 60)
         coordinator.liveVoiceEnabled = { true }
         let burstID = makeBurstID(0x77)
         send(try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
@@ -847,7 +851,9 @@ struct ChatLiveVoiceCoordinatorTests {
         // A burst finishes without its finalized note (live-only burst or
         // sender out of range): the capture is the row's only audio.
         let context = MockChatLiveVoiceContext()
-        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store)
+        // Use a generous idle timeout: writing the 105 MiB test file below can
+        // exceed the 5s production default under parallel simulator I/O load.
+        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, idleTimeoutSeconds: 60)
         coordinator.liveVoiceEnabled = { true }
         let burstID = makeBurstID(0x79)
         let frame = Data(repeating: 0x0B, count: 60)
@@ -872,7 +878,9 @@ struct ChatLiveVoiceCoordinatorTests {
         defer { cleanup() }
 
         let context = MockChatLiveVoiceContext()
-        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store)
+        // Use a generous idle timeout: writing the 105 MiB test file below can
+        // exceed the 5s production default under parallel simulator I/O load.
+        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, idleTimeoutSeconds: 60)
         coordinator.liveVoiceEnabled = { true }
         let burstID = makeBurstID(0x7A)
         send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 0x0C, count: 60)]))), to: coordinator, from: peer)

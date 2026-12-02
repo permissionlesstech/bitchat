@@ -45,7 +45,7 @@ enum NoiseSessionRestoreReason: Equatable, Sendable {
     case pendingConvergence
 }
 
-final class NoiseSessionManager {
+final class NoiseSessionManager: @unchecked Sendable {
     private struct QuarantinedTransport {
         let session: NoiseSession
         let generation: UUID
@@ -153,7 +153,7 @@ final class NoiseSessionManager {
     var onSessionEstablished: ((PeerID, Curve25519.KeyAgreement.PublicKey, UUID) -> Void)?
     var onSessionRestored: ((PeerID, UUID, NoiseSessionRestoreReason) -> Void)?
     var onSessionFailed: ((PeerID, Error) -> Void)?
-    var onHandshakeRecoveryRequired: ((NoiseHandshakeRecoveryRequest) -> Void)?
+    var onHandshakeRecoveryRequired: (@Sendable (NoiseHandshakeRecoveryRequest) -> Void)?
 
     init(
         localStaticKey: Curve25519.KeyAgreement.PrivateKey,

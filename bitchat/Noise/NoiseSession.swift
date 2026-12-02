@@ -32,7 +32,7 @@ struct NoiseManagedHandshakeFailure: Error {
     let underlying: Error
 }
 
-class NoiseSession {
+class NoiseSession: @unchecked Sendable {
     let peerID: PeerID
     let role: NoiseRole
     private let keychain: KeychainManagerProtocol

@@ -3,7 +3,7 @@ import BitLogger
 import BitFoundation
 
 // Gossip-based sync manager using on-demand GCS filters
-final class GossipSyncManager {
+final class GossipSyncManager: @unchecked Sendable {
     protocol Delegate: AnyObject {
         func sendPacket(_ packet: BitchatPacket)
         func sendPacket(to peerID: PeerID, packet: BitchatPacket)
@@ -685,23 +685,24 @@ final class GossipSyncManager {
                 droppedAny = true
                 continue
             }
+            let packetBytes = packet.retainedPayloadBytes
             if packet.type == MessageType.message.rawValue {
                 guard keptPublic.count < publicCapacity,
-                      keptPublicBytes + packet.payload.count <= config.messageByteBudget else {
+                      keptPublicBytes + packetBytes <= config.messageByteBudget else {
                     droppedAny = true
                     continue
                 }
-                keptPublicBytes += packet.payload.count
+                keptPublicBytes += packetBytes
                 let (idHex, entry) = Self.makeEntry(packet)
                 keptPublic.append((idHex, entry.hash64, packet))
             } else if packet.type == MessageType.groupMessage.rawValue {
                 guard config.groupMessageCapacity > 0,
                       keptGroup.count < groupCapacity,
-                      keptGroupBytes + packet.payload.count <= config.groupMessageByteBudget else {
+                      keptGroupBytes + packetBytes <= config.groupMessageByteBudget else {
                     droppedAny = true
                     continue
                 }
-                keptGroupBytes += packet.payload.count
+                keptGroupBytes += packetBytes
                 let (idHex, entry) = Self.makeEntry(packet)
                 keptGroup.append((idHex, entry.hash64, packet))
             } else {
@@ -743,7 +744,7 @@ final class GossipSyncManager {
     /// Snapshot of the carried public-message packets (fresh window only),
     /// for the "heard here earlier" timeline echoes. Completion runs on the
     /// sync queue.
-    func collectPublicMessagePackets(completion: @escaping ([BitchatPacket]) -> Void) {
+    func collectPublicMessagePackets(completion: @escaping @Sendable ([BitchatPacket]) -> Void) {
         queue.async { [weak self] in
             guard let self else {
                 completion([])

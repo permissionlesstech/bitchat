@@ -62,7 +62,7 @@ final class GeohashPresenceService: ObservableObject {
     private let relayLookup: (String, Int) -> [String]
     private let relaySender: (NostrEvent, [String]) -> Void
     private let sleeper: (UInt64) async -> Void
-    private let scheduleTimer: (TimeInterval, @escaping () -> Void) -> GeohashPresenceTimerProtocol
+    private let scheduleTimer: (TimeInterval, @escaping @Sendable () -> Void) -> GeohashPresenceTimerProtocol
     
     // MARK: - Constants
 
@@ -148,7 +148,7 @@ final class GeohashPresenceService: ObservableObject {
         relayLookup: @escaping (String, Int) -> [String],
         relaySender: @escaping (NostrEvent, [String]) -> Void,
         sleeper: @escaping (UInt64) async -> Void = { nanoseconds in try? await Task.sleep(nanoseconds: nanoseconds) },
-        scheduleTimer: @escaping (TimeInterval, @escaping () -> Void) -> GeohashPresenceTimerProtocol = { interval, action in
+        scheduleTimer: @escaping (TimeInterval, @escaping @Sendable () -> Void) -> GeohashPresenceTimerProtocol = { interval, action in
             GeohashPresenceTimerAdapter(
                 base: Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { _ in
                     action()

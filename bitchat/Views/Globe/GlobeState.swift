@@ -549,20 +549,19 @@ enum GlobeEasing {
 final class GlobeFrameClock {
     private let onFrame: (CFTimeInterval) -> Void
     #if os(iOS)
-    private var displayLink: CADisplayLink?
+    private nonisolated(unsafe) var displayLink: CADisplayLink?
     private var proxy: Proxy?
 
+    @MainActor
     private final class Proxy: NSObject {
         weak var clock: GlobeFrameClock?
 
         @objc func step(_ link: CADisplayLink) {
-            MainActor.assumeIsolated {
-                clock?.onFrame(link.timestamp)
-            }
+            clock?.onFrame(link.timestamp)
         }
     }
     #else
-    private var timer: Timer?
+    private nonisolated(unsafe) var timer: Timer?
     #endif
 
     init(onFrame: @escaping (CFTimeInterval) -> Void) {

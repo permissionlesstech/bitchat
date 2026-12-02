@@ -7,6 +7,7 @@ import SwiftUI
 /// or invoke methods inside action closures read `@Environment(\.appEnvironmentModels)`
 /// instead of declaring unused `@EnvironmentObject` subscriptions that would
 /// invalidate their `body` on unrelated model publishes.
+@MainActor
 struct AppEnvironmentModels: Equatable {
     let publicChatModel: PublicChatModel
     let privateInboxModel: PrivateInboxModel
@@ -19,8 +20,9 @@ struct AppEnvironmentModels: Equatable {
     let appChromeModel: AppChromeModel
     let boardAlertsModel: BoardAlertsModel
     let sharedContentImportModel: SharedContentImportModel
+    var nearbyNotesCounter: NearbyNotesCounter = .shared
 
-    static func == (lhs: AppEnvironmentModels, rhs: AppEnvironmentModels) -> Bool {
+    nonisolated static func == (lhs: AppEnvironmentModels, rhs: AppEnvironmentModels) -> Bool {
         lhs.publicChatModel === rhs.publicChatModel
             && lhs.privateInboxModel === rhs.privateInboxModel
             && lhs.privateConversationModel === rhs.privateConversationModel
@@ -32,6 +34,7 @@ struct AppEnvironmentModels: Equatable {
             && lhs.appChromeModel === rhs.appChromeModel
             && lhs.boardAlertsModel === rhs.boardAlertsModel
             && lhs.sharedContentImportModel === rhs.sharedContentImportModel
+            && lhs.nearbyNotesCounter === rhs.nearbyNotesCounter
     }
 }
 
@@ -94,5 +97,6 @@ extension View {
             .environment(models.appChromeModel)
             .environment(models.boardAlertsModel)
             .environment(models.sharedContentImportModel)
+            .environment(models.nearbyNotesCounter)
     }
 }

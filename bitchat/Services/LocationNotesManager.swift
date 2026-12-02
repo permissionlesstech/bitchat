@@ -3,118 +3,6 @@ import Combine
 import Foundation
 
 /// Dependencies for location notes, allowing tests to stub relay/identity behavior.
-struct LocationNotesDependencies {
-    typealias RelayLookup = @MainActor (_ geohash: String, _ count: Int) -> [String]
-    typealias Subscribe = @MainActor (_ filter: NostrFilter, _ id: String, _ relays: [String], _ handler: @escaping (NostrEvent) -> Void, _ onEOSE: (() -> Void)?) -> Void
-    typealias Unsubscribe = @MainActor (_ id: String) -> Void
-    typealias SendEvent = @MainActor (_ event: NostrEvent, _ relayUrls: [String]) -> Void
-
-    var relayLookup: RelayLookup
-    var subscribe: Subscribe
-    var unsubscribe: Unsubscribe
-    var sendEvent: SendEvent
-    var deriveIdentity: (_ geohash: String) throws -> NostrIdentity
-    var now: () -> Date
-    // Fires when the geo relay directory refreshes; used to retry after "no relays".
-    var relayDirectoryUpdates: AnyPublisher<Void, Never> = Empty(completeImmediately: false).eraseToAnyPublisher()
-    /// Fires when Nostr relay connectivity comes back online so notes opened
-    /// while offline (`.connecting`) refresh immediately without waiting for
-    /// geo relays that were never added while activation was disallowed.
-    var networkBecameAvailable: @MainActor () -> AnyPublisher<Void, Never> = {
-        Empty(completeImmediately: false).eraseToAnyPublisher()
-    }
-    /// Whether any of the target relays has a live connection — distinguishes
-    /// "loaded, empty" from "still connecting (Tor warming up)" when EOSE
-    /// fires without data. Defaults to true so tests keep legacy behavior.
-    var anyRelayConnected: @MainActor (_ relayUrls: [String]) -> Bool = { _ in true }
-    /// Whether outbound Nostr network activation is currently permitted.
-    /// Defaults to true so existing unit tests keep legacy behavior.
-    var activationAllowed: @MainActor () -> Bool = { true }
-    /// Persistent primary Nostr identity used only when the user opts into
-    /// posting with their public handle (`.publicHandle`).
-    var publicIdentity: () throws -> NostrIdentity? = { nil }
-    /// Publishes an event to the default relay set so followers also receive
-    /// place posts signed with `.publicHandle`.
-    var sendToDefaultRelays: @MainActor (_ event: NostrEvent) -> Void = { _ in }
-    /// Hands a locally signed kind-1/kind-7 event to a nearby BLE gateway peer
-    /// when internet relays are unreachable.
-    var uplinkViaMesh: @MainActor (_ event: NostrEvent, _ geohash: String) -> Bool = { _, _ in false }
-    /// Rebroadcasts an inbound relay kind-1/kind-7 event onto the local BLE mesh
-    /// when this device has Gateway Mode enabled.
-    var rebroadcastToMesh: @MainActor (_ event: NostrEvent, _ geohash: String) -> Void = { _, _ in }
-
-    private static let idBridge = NostrIdentityBridge.shared
-
-    /// Panic-wipe hook: drop cached per-geohash secp256k1 keys held by the
-    /// live dependencies bridge so post-panic notes/drops cannot sign with
-    /// pre-panic identities.
-    static func clearCachedIdentitiesForPanic() {
-        idBridge.clearInMemoryCaches()
-    }
-
-    static let live = LocationNotesDependencies(
-        relayLookup: { geohash, count in
-            GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: count)
-        },
-        subscribe: { filter, id, relays, handler, onEOSE in
-            NostrRelayManager.shared.subscribe(
-                filter: filter,
-                id: id,
-                relayUrls: relays,
-                handler: handler,
-                onEOSE: onEOSE
-            )
-        },
-        unsubscribe: { id in
-            NostrRelayManager.shared.unsubscribe(id: id)
-        },
-        sendEvent: { event, relays in
-            NostrRelayManager.shared.sendEvent(event, to: relays)
-        },
-        deriveIdentity: { geohash in
-            try idBridge.deriveIdentity(forGeohash: geohash)
-        },
-        now: { Date() },
-        relayDirectoryUpdates: NotificationCenter.default
-            .publisher(for: .geoRelayDirectoryDidRefresh)
-            .map { _ in () }
-            .eraseToAnyPublisher(),
-        networkBecameAvailable: {
-            Publishers.Merge(
-                NostrRelayManager.shared.$isConnected
-                    .removeDuplicates()
-                    .filter { $0 }
-                    .map { _ in () },
-                NetworkActivationService.shared.$activationAllowed
-                    .removeDuplicates()
-                    .filter { $0 }
-                    .map { _ in () }
-            ).eraseToAnyPublisher()
-        },
-        anyRelayConnected: { relayUrls in
-            NostrRelayManager.shared.isAnyRelayConnected(among: relayUrls)
-        },
-        activationAllowed: {
-            NetworkActivationService.shared.activationAllowed
-        },
-        publicIdentity: {
-            try idBridge.getCurrentNostrIdentity()
-        },
-        sendToDefaultRelays: { event in
-            NostrRelayManager.shared.sendEvent(event)
-        },
-        uplinkViaMesh: { event, geohash in
-            GatewayService.shared.uplinkViaMesh(event: event, geohash: geohash)
-        },
-        rebroadcastToMesh: { event, geohash in
-            GatewayService.shared.rebroadcastRelayEvent(
-                event,
-                geohash: geohash,
-                signatureAlreadyVerified: true
-            )
-        }
-    )
-}
 
 /// Persistent location notes and Place Feed (Nostr kind 1 posts/NIP-10 replies
 /// + kind 7 NIP-25 reactions) scoped to a geohash and its 8 immediate neighbors.
@@ -199,56 +87,56 @@ final class LocationNotesManager: ObservableObject {
         }
     }
 
-    private static func reactionTargetKey(targetID: String, emoji: String) -> String {
+    static func reactionTargetKey(targetID: String, emoji: String) -> String {
         "\(targetID)\u{0}\(emoji)"
     }
 
     /// Top-level posts, newest first.
-    @Published private(set) var notes: [Note] = []
+    @Published var notes: [Note] = []
     /// NIP-10 replies grouped by `rootEventID`, sorted chronologically (oldest -> newest).
-    @Published private(set) var repliesByRootID: [String: [Note]] = [:]
+    @Published var repliesByRootID: [String: [Note]] = [:]
     /// Aggregated NIP-25 reactions keyed by target event ID.
-    @Published private(set) var reactionsByNoteID: [String: [AggregatedReaction]] = [:]
+    @Published var reactionsByNoteID: [String: [AggregatedReaction]] = [:]
     @Published private(set) var geohash: String
     @Published private(set) var initialLoadComplete: Bool = false
-    @Published private(set) var state: State = .loading
-    @Published private(set) var errorMessage: String?
+    @Published var state: State = .loading
+    @Published var errorMessage: String?
     /// True while an outgoing NIP-13 PoW mining task is running.
-    @Published private(set) var isSending: Bool = false
+    @Published var isSending: Bool = false
 
     /// Public key of our per-geohash Nostr identity; identifies our own notes and reactions.
-    private var ownPubkey: String?
+    var ownPubkey: String?
     /// Public key of our persistent primary Nostr identity (when available), so
     /// notes posted under `.publicHandle` are also recognized as ours for delete/highlight.
-    private var ownPublicPubkey: String?
+    var ownPublicPubkey: String?
     private var subscriptionID: String?
-    private var noteIDs = Set<String>() // O(1) duplicate detection for kind-1 notes & replies
-    private var reactionEventIDs = Set<String>() // O(1) dedup for kind-7 reactions
+    var noteIDs = Set<String>() // O(1) duplicate detection for kind-1 notes & replies
+    var reactionEventIDs = Set<String>() // O(1) dedup for kind-7 reactions
     /// targetEventID -> emoji -> Set<authorPubkey>
-    private var reactionActorsByTarget: [String: [String: Set<String>]] = [:]
+    var reactionActorsByTarget: [String: [String: Set<String>]] = [:]
     /// targetEventID -> insertion order of emojis for stable UI pills
-    private var reactionEmojiOrderByTarget: [String: [String]] = [:]
+    var reactionEmojiOrderByTarget: [String: [String]] = [:]
     /// Latest own kind-7 reaction event ID per (target, emoji) key so toggling off can emit NIP-09 delete.
-    private var ownReactionEventIDs: [String: String] = [:]
+    var ownReactionEventIDs: [String: String] = [:]
     /// Maps kind-7 reaction event ID -> (targetID, emoji, actorPubkey) so inbound NIP-09 deletions can retract reactions.
-    private var reactionMetaByEventID: [String: (targetID: String, emoji: String, actorPubkey: String)] = [:]
+    var reactionMetaByEventID: [String: (targetID: String, emoji: String, actorPubkey: String)] = [:]
     /// Event IDs retracted by verified NIP-09 kind-5 deletions or local deletes
     /// (prevents out-of-order replay or refresh resurrection).
-    private var deletedEventIDs = BoundedCache<String, Void>(capacity: maxTrackedDeletions)
+    var deletedEventIDs = BoundedCache<String, Void>(capacity: maxTrackedDeletions)
     /// NIP-09 kind-5 deletions that arrived before their target kind-1/kind-7
     /// event (normal for descending `created_at` relay backfill): targetID -> deleter pubkeys.
     private var pendingDeletionsByTargetID = BoundedCache<String, Set<String>>(capacity: maxTrackedDeletions)
 
     private var directoryUpdateCancellable: AnyCancellable?
     private var networkAvailableCancellable: AnyCancellable?
-    private var expiryPruneTimer: Timer?
-    private var connectivityRetryTimer: Timer?
+    nonisolated(unsafe) private var expiryPruneTimer: Timer?
+    nonisolated(unsafe) private var connectivityRetryTimer: Timer?
 
-    private let dependencies: LocationNotesDependencies
+    let dependencies: LocationNotesDependencies
     /// Center geohash + 8 immediate neighbors precomputed once at init.
     private let allGeohashes: [String]
     private let validGeohashes: Set<String>
-    private let maxNotesInMemory = 500 // Defensive cap (relay limit is 200)
+    let maxNotesInMemory = 500 // Defensive cap (relay limit is 200)
     private let maxRepliesPerThread = 200
     private let maxTrackedReactionEvents = 2_000
     private static let maxTrackedDeletions = 2_000
@@ -258,7 +146,7 @@ final class LocationNotesManager: ObservableObject {
         ownPubkey.map { String($0.suffix(4)) }
     }
 
-    private enum Strings {
+    enum Strings {
         static let noRelays = String(localized: "location_notes.error.no_relays", comment: "Shown when no geo relays are available near the selected location")
 
         static func failedToSend(_ detail: String) -> String {
@@ -312,7 +200,7 @@ final class LocationNotesManager: ObservableObject {
         return false
     }
 
-    private func armExpiryPruneTimerIfNeeded() {
+    func armExpiryPruneTimerIfNeeded() {
         guard expiryPruneTimer == nil else { return }
         // NIP-40 notes can expire while displayed (a 24h dead drop crossing
         // its boundary); ingest-time filtering alone would keep it visible
@@ -736,7 +624,7 @@ final class LocationNotesManager: ObservableObject {
         }
     }
 
-    private func removeReaction(targetID: String, emoji: String, actorPubkey: String) {
+    func removeReaction(targetID: String, emoji: String, actorPubkey: String) {
         let normalizedTarget = targetID.lowercased()
         guard var byEmoji = reactionActorsByTarget[normalizedTarget],
               var actors = byEmoji[emoji] else {
@@ -756,7 +644,7 @@ final class LocationNotesManager: ObservableObject {
         rebuildAggregatedReactions(forTargetID: normalizedTarget)
     }
 
-    private func isOwnPubkey(_ pubkeyHex: String) -> Bool {
+    func isOwnPubkey(_ pubkeyHex: String) -> Bool {
         let lower = pubkeyHex.lowercased()
         if let ownPubkey, lower == ownPubkey.lowercased() { return true }
         if let ownPublicPubkey, lower == ownPublicPubkey.lowercased() { return true }
@@ -766,7 +654,7 @@ final class LocationNotesManager: ObservableObject {
     private static let maxTrackedReplyThreads = 500
     private static let maxTrackedReactionTargets = 1_000
 
-    private func applyReaction(targetID: String, emoji: String, actorPubkey: String, eventID: String) {
+    func applyReaction(targetID: String, emoji: String, actorPubkey: String, eventID: String) {
         let normalizedTarget = targetID.lowercased()
         // Cap orphan reaction maps so a relay flooding reactions to random
         // unknown event IDs cannot grow reaction dictionaries unboundedly.
@@ -823,7 +711,7 @@ final class LocationNotesManager: ObservableObject {
     }
 
     /// Inserts a top-level note in descending `createdAt` order via binary search.
-    private func insertNoteSorted(_ note: Note) {
+    func insertNoteSorted(_ note: Note) {
         var low = 0
         var high = notes.count
         while low < high {
@@ -838,7 +726,7 @@ final class LocationNotesManager: ObservableObject {
     }
 
     /// Inserts a NIP-10 reply in ascending `createdAt` order (oldest -> newest).
-    private func insertReplySorted(_ reply: Note, forRootID rootID: String) {
+    func insertReplySorted(_ reply: Note, forRootID rootID: String) {
         // Cap total reply threads so replies targeting non-existent root IDs
         // cannot grow `repliesByRootID` without bound.
         if repliesByRootID[rootID] == nil,
@@ -867,7 +755,7 @@ final class LocationNotesManager: ObservableObject {
         repliesByRootID[rootID] = thread
     }
 
-    private func recordNoteID(_ id: String) {
+    func recordNoteID(_ id: String) {
         noteIDs.insert(id)
         if noteIDs.count > maxNotesInMemory * 4 {
             // Keep all currently visible note & reply IDs so active items never duplicate.
@@ -879,7 +767,7 @@ final class LocationNotesManager: ObservableObject {
         }
     }
 
-    private func recordReactionEventID(_ id: String) {
+    func recordReactionEventID(_ id: String) {
         reactionEventIDs.insert(id)
         if reactionEventIDs.count > maxTrackedReactionEvents {
             let ownIDs = Set(ownReactionEventIDs.values)
@@ -888,7 +776,7 @@ final class LocationNotesManager: ObservableObject {
         }
     }
 
-    private func recordDeletedEventID(_ id: String) {
+    func recordDeletedEventID(_ id: String) {
         deletedEventIDs.set(id, value: (), refreshOrder: false)
     }
 
@@ -927,400 +815,6 @@ final class LocationNotesManager: ObservableObject {
         connectivityRetryTimer = nil
         SecureLogger.debug("LocationNotesManager: relay came up, retrying notes fetch for \(geohash)", category: .nostr)
         refresh()
-    }
-
-    // MARK: - Publishing (Posts, NIP-10 Replies, NIP-25 Reactions)
-
-    /// Send a location note synchronously for the current geohash using the
-    /// per-geohash identity (preserved for NoticesView and existing tests).
-    func send(
-        content: String,
-        nickname: String,
-        expiresAt: Date? = nil,
-        urgent: Bool = false,
-        teleported: Bool = false,
-        replyTo: NostrProtocol.ThreadReference? = nil
-    ) {
-        guard let trimmed = content.trimmedOrNilIfEmpty else { return }
-        let relays = dependencies.relayLookup(geohash, TransportConfig.nostrGeoRelayCount)
-        guard dependencies.activationAllowed(), !relays.isEmpty else {
-            state = relays.isEmpty ? .noRelays : .connecting
-            errorMessage = Strings.noRelays
-            SecureLogger.warning("LocationNotesManager: send blocked, relays unavailable for geohash=\(geohash)", category: .nostr)
-            return
-        }
-        do {
-            let id = try dependencies.deriveIdentity(geohash)
-            ownPubkey = id.publicKeyHex.lowercased()
-            let event = try NostrProtocol.createGeohashTextNote(
-                content: trimmed,
-                geohash: geohash,
-                senderIdentity: id,
-                nickname: nickname,
-                expiresAt: expiresAt,
-                urgent: urgent,
-                replyTo: replyTo,
-                teleported: teleported,
-                createdAt: dependencies.now()
-            )
-            publishAndEcho(
-                event: event,
-                relays: relays,
-                content: trimmed,
-                nickname: nickname,
-                expiresAt: expiresAt,
-                urgent: urgent,
-                teleported: teleported,
-                replyTo: replyTo
-            )
-        } catch {
-            SecureLogger.error("LocationNotesManager: failed to send note: \(error)", category: .nostr)
-            errorMessage = Strings.failedToSend(error.localizedDescription)
-        }
-    }
-
-    /// Signs synchronously and publishes a kind-1 Place Feed post or NIP-10
-    /// reply. Supports dual-posture identity: `.placePersona` (unlinkable
-    /// per-geohash key, default) or `.publicHandle` (persistent primary key,
-    /// published to both geo relays and default relays), with automatic BLE
-    /// gateway uplink when internet relays are unreachable.
-    @discardableResult
-    func sendFeedPost(
-        content: String,
-        nickname: String,
-        expiresAt: Date? = nil,
-        urgent: Bool = false,
-        teleported: Bool = false,
-        replyTo: NostrProtocol.ThreadReference? = nil,
-        identityMode: PostingIdentityMode = .placePersona,
-        attachments: [NostrProtocol.MediaAttachment] = []
-    ) -> Bool {
-        guard let trimmed = content.trimmedOrNilIfEmpty else { return false }
-        let relays = dependencies.relayLookup(geohash, TransportConfig.nostrGeoRelayCount)
-
-        let identity: NostrIdentity
-        do {
-            switch identityMode {
-            case .placePersona:
-                identity = try dependencies.deriveIdentity(geohash)
-                ownPubkey = identity.publicKeyHex.lowercased()
-            case .publicHandle:
-                guard let persistent = try dependencies.publicIdentity() else {
-                    throw NostrError.cryptographicFailure
-                }
-                identity = persistent
-                ownPublicPubkey = persistent.publicKeyHex.lowercased()
-            }
-        } catch {
-            SecureLogger.error("LocationNotesManager: failed to derive identity: \(error)", category: .nostr)
-            errorMessage = Strings.failedToSend(error.localizedDescription)
-            return false
-        }
-
-        let mirrorToDefaultRelays = (identityMode == .publicHandle)
-
-        do {
-            let event = try NostrProtocol.createGeohashTextNote(
-                content: trimmed,
-                geohash: geohash,
-                senderIdentity: identity,
-                nickname: nickname,
-                expiresAt: expiresAt,
-                urgent: urgent,
-                replyTo: replyTo,
-                teleported: teleported,
-                attachments: attachments,
-                createdAt: dependencies.now()
-            )
-            let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
-            let hasConnectedRelays = canSendToRelays && dependencies.anyRelayConnected(relays)
-            let uplinked = !hasConnectedRelays
-                && dependencies.uplinkViaMesh(event, geohash)
-            guard canSendToRelays || uplinked else {
-                state = relays.isEmpty ? .noRelays : .connecting
-                errorMessage = Strings.noRelays
-                return false
-            }
-            if canSendToRelays && mirrorToDefaultRelays {
-                dependencies.sendToDefaultRelays(event)
-            }
-            publishAndEcho(
-                event: event,
-                relays: canSendToRelays ? relays : [],
-                content: trimmed,
-                nickname: nickname,
-                expiresAt: expiresAt,
-                urgent: urgent,
-                teleported: teleported,
-                replyTo: replyTo,
-                attachments: attachments
-            )
-            return true
-        } catch {
-            SecureLogger.error("LocationNotesManager: failed to send feed note: \(error)", category: .nostr)
-            errorMessage = Strings.failedToSend(error.localizedDescription)
-            return false
-        }
-    }
-
-    private func publishAndEcho(
-        event: NostrEvent,
-        relays: [String],
-        content: String,
-        nickname: String,
-        expiresAt: Date?,
-        urgent: Bool,
-        teleported: Bool,
-        replyTo: NostrProtocol.ThreadReference?,
-        attachments: [NostrProtocol.MediaAttachment] = []
-    ) {
-        if !relays.isEmpty {
-            dependencies.sendEvent(event, relays)
-        }
-        let normalizedID = event.id.lowercased()
-        let powDifficulty = NostrProtocol.validatedPoWDifficulty(idHex: event.id, tags: event.tags)
-        let echo = Note(
-            id: normalizedID,
-            pubkey: event.pubkey.lowercased(),
-            content: content,
-            createdAt: Date(timeIntervalSince1970: TimeInterval(event.created_at)),
-            nickname: nickname,
-            geohash: geohash,
-            expiresAt: expiresAt,
-            isUrgent: urgent,
-            rootEventID: replyTo?.rootEventID,
-            replyToEventID: replyTo?.replyEventID,
-            powDifficulty: powDifficulty,
-            isTeleported: teleported,
-            attachments: attachments
-        )
-        recordNoteID(normalizedID)
-        if let rootID = echo.rootEventID {
-            insertReplySorted(echo, forRootID: rootID)
-        } else {
-            insertNoteSorted(echo)
-            enforceMemoryCap()
-        }
-        if echo.expiresAt != nil {
-            armExpiryPruneTimerIfNeeded()
-        }
-        state = .ready
-        errorMessage = nil
-    }
-
-    /// Toggles a NIP-25 emoji reaction on a note. Adding publishes a kind-7
-    /// reaction (with automatic BLE gateway uplink when relays are offline);
-    /// removing sends a geohash-tagged NIP-09 deletion of our own kind-7 event.
-    @discardableResult
-    func toggleReaction(emoji: String, on note: Note) -> Bool {
-        guard let normalizedEmoji = NostrProtocol.normalizeReactionContent(emoji) else {
-            return false
-        }
-        let relays = dependencies.relayLookup(geohash, TransportConfig.nostrGeoRelayCount)
-        do {
-            let identity = try dependencies.deriveIdentity(geohash)
-            let ownHex = identity.publicKeyHex.lowercased()
-            ownPubkey = ownHex
-            let targetID = note.id.lowercased()
-            let key = Self.reactionTargetKey(targetID: targetID, emoji: normalizedEmoji)
-
-            let byEmoji = reactionActorsByTarget[targetID, default: [:]]
-            let actors = byEmoji[normalizedEmoji, default: []]
-
-            // Match either per-place identity or public handle so toggling off
-            // a reaction originally created under `.publicHandle` deletes it
-            // cleanly instead of publishing a duplicate under `ownHex`.
-            let existingOwnActor: (hex: String, signer: NostrIdentity)? = {
-                if actors.contains(ownHex) {
-                    return (ownHex, identity)
-                }
-                if let publicIdentity = try? dependencies.publicIdentity(),
-                   actors.contains(publicIdentity.publicKeyHex.lowercased()) {
-                    return (publicIdentity.publicKeyHex.lowercased(), publicIdentity)
-                }
-                return nil
-            }()
-
-            if let existing = existingOwnActor {
-                guard dependencies.activationAllowed(), !relays.isEmpty else {
-                    state = relays.isEmpty ? .noRelays : .connecting
-                    errorMessage = Strings.noRelays
-                    return false
-                }
-                // Toggle off: remove locally and emit geohash-tagged NIP-09 deletion.
-                removeReaction(targetID: targetID, emoji: normalizedEmoji, actorPubkey: existing.hex)
-
-                if let reactionEventID = ownReactionEventIDs.removeValue(forKey: key) {
-                    reactionMetaByEventID.removeValue(forKey: reactionEventID)
-                    recordDeletedEventID(reactionEventID)
-                    let deletion = try NostrProtocol.createDeleteEvent(
-                        ofEventID: reactionEventID,
-                        senderIdentity: existing.signer,
-                        geohash: geohash
-                    )
-                    dependencies.sendEvent(deletion, relays)
-                }
-                return true
-            } else {
-                let reactionEvent = try NostrProtocol.createGeohashReactionEvent(
-                    emoji: normalizedEmoji,
-                    targetEventID: targetID,
-                    targetAuthorPubkey: note.pubkey,
-                    geohash: geohash,
-                    senderIdentity: identity,
-                    createdAt: dependencies.now()
-                )
-                let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
-                let hasConnectedRelays = canSendToRelays && dependencies.anyRelayConnected(relays)
-                let uplinked = !hasConnectedRelays && dependencies.uplinkViaMesh(reactionEvent, geohash)
-                guard canSendToRelays || uplinked else {
-                    state = relays.isEmpty ? .noRelays : .connecting
-                    errorMessage = Strings.noRelays
-                    return false
-                }
-                if canSendToRelays {
-                    dependencies.sendEvent(reactionEvent, relays)
-                }
-                let reactionID = reactionEvent.id.lowercased()
-                recordReactionEventID(reactionID)
-                applyReaction(
-                    targetID: targetID,
-                    emoji: normalizedEmoji,
-                    actorPubkey: ownHex,
-                    eventID: reactionID
-                )
-                return true
-            }
-        } catch {
-            SecureLogger.error("LocationNotesManager: failed to toggle reaction: \(error)", category: .nostr)
-            errorMessage = Strings.failedToSend(error.localizedDescription)
-            return false
-        }
-    }
-
-    /// Whether the note was published by either this device's per-geohash
-    /// identity or its persistent public handle (and can be deleted with NIP-09).
-    func isOwnNote(_ note: Note) -> Bool {
-        isOwnPubkey(note.pubkey)
-    }
-
-    /// Requests NIP-09 deletion of one of our own notes (top-level or reply) and removes it locally.
-    @discardableResult
-    func delete(note: Note) -> Bool {
-        guard isOwnNote(note) else { return false }
-        let relays = dependencies.relayLookup(geohash, TransportConfig.nostrGeoRelayCount)
-        guard dependencies.activationAllowed(), !relays.isEmpty else {
-            state = relays.isEmpty ? .noRelays : .connecting
-            errorMessage = Strings.noRelays
-            return false
-        }
-        do {
-            let usedPublicHandle = ownPublicPubkey.map { note.pubkey.lowercased() == $0.lowercased() } ?? false
-            let identity: NostrIdentity
-            if usedPublicHandle, let persistent = try dependencies.publicIdentity() {
-                identity = persistent
-            } else {
-                identity = try dependencies.deriveIdentity(geohash)
-            }
-            let targetGeohash = note.geohash.isEmpty ? geohash : note.geohash
-            let deletion = try NostrProtocol.createDeleteEvent(
-                ofEventID: note.id,
-                senderIdentity: identity,
-                geohash: targetGeohash
-            )
-            dependencies.sendEvent(deletion, relays)
-            if usedPublicHandle {
-                dependencies.sendToDefaultRelays(deletion)
-            }
-            // Record in deletedEventIDs so neither relay replays nor pull-to-refresh
-            // can resurrect the note before relays finish honoring NIP-09.
-            recordDeletedEventID(note.id.lowercased())
-            if let rootID = note.rootEventID {
-                var thread = repliesByRootID[rootID] ?? []
-                thread.removeAll { $0.id == note.id }
-                if thread.isEmpty {
-                    repliesByRootID.removeValue(forKey: rootID)
-                } else {
-                    repliesByRootID[rootID] = thread
-                }
-            } else {
-                notes.removeAll { $0.id == note.id }
-            }
-            return true
-        } catch {
-            SecureLogger.error("LocationNotesManager: failed to delete note: \(error)", category: .nostr)
-            return false
-        }
-    }
-
-    /// Enforces defensive memory cap on notes array (keeps newest) and prunes
-    /// reaction/reply tracking for evicted notes so memory stays bounded.
-    private func enforceMemoryCap() {
-        if notes.count > maxNotesInMemory {
-            let removed = notes.count - maxNotesInMemory
-            var evictedTargetIDs: Set<String> = []
-            for evictedNote in notes.suffix(removed) {
-                let id = evictedNote.id.lowercased()
-                evictedTargetIDs.insert(id)
-                if let thread = repliesByRootID.removeValue(forKey: id) {
-                    for reply in thread {
-                        evictedTargetIDs.insert(reply.id.lowercased())
-                    }
-                }
-            }
-            notes = Array(notes.prefix(maxNotesInMemory))
-            pruneReactionState(forEvictedTargetIDs: evictedTargetIDs)
-            SecureLogger.debug("LocationNotesManager: trimmed \(removed) old notes (cap: \(maxNotesInMemory))", category: .nostr)
-        }
-    }
-
-    private func pruneReactionState(forEvictedTargetIDs evictedTargetIDs: Set<String>) {
-        guard !evictedTargetIDs.isEmpty else { return }
-        for targetID in evictedTargetIDs {
-            reactionActorsByTarget.removeValue(forKey: targetID)
-            reactionEmojiOrderByTarget.removeValue(forKey: targetID)
-            reactionsByNoteID.removeValue(forKey: targetID)
-        }
-        reactionMetaByEventID = reactionMetaByEventID.filter { !evictedTargetIDs.contains($0.value.targetID) }
-        ownReactionEventIDs = ownReactionEventIDs.filter { key, _ in
-            guard let sep = key.firstIndex(of: "\u{0}") else { return true }
-            return !evictedTargetIDs.contains(String(key[..<sep]))
-        }
-    }
-
-    /// One-shot dead-drop publish without holding a subscription: pins a
-    /// note to `geohash` that expires via NIP-40. Returns false when no geo
-    /// relays are known or signing fails.
-    @MainActor
-    static func postDrop(
-        content: String,
-        nickname: String,
-        geohash: String,
-        expiry: TimeInterval = TransportConfig.locationDropExpirySeconds,
-        dependencies: LocationNotesDependencies = .live
-    ) -> Bool {
-        guard let trimmed = content.trimmedOrNilIfEmpty else { return false }
-        let normalizedGeohash = geohash.lowercased()
-        let relays = dependencies.relayLookup(normalizedGeohash, TransportConfig.nostrGeoRelayCount)
-        guard dependencies.activationAllowed(), !relays.isEmpty else {
-            SecureLogger.warning("LocationNotesManager: drop blocked, relays unavailable for geohash=\(normalizedGeohash)", category: .nostr)
-            return false
-        }
-        do {
-            let identity = try dependencies.deriveIdentity(normalizedGeohash)
-            let event = try NostrProtocol.createGeohashTextNote(
-                content: trimmed,
-                geohash: normalizedGeohash,
-                senderIdentity: identity,
-                nickname: nickname,
-                expiresAt: dependencies.now().addingTimeInterval(expiry)
-            )
-            dependencies.sendEvent(event, relays)
-            return true
-        } catch {
-            SecureLogger.error("LocationNotesManager: failed to post drop: \(error)", category: .nostr)
-            return false
-        }
     }
 
     /// Explicitly cancel the subscription. The prune timer stays alive (it

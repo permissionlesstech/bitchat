@@ -272,6 +272,7 @@ struct NoticesView: View {
         static let retry = String(localized: "location_notes.action.retry")
         static let dismissError = String(localized: "location_notes.action.dismiss")
 
+        @MainActor
         static func fades(_ expiresAt: Date) -> String {
             String(
                 format: String(localized: "notices.fades", defaultValue: "fades %@", comment: "Shown on notices with an expiry; placeholder is a localized relative time like 'in 23h'"),

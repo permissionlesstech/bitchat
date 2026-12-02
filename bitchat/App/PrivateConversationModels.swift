@@ -107,12 +107,48 @@ enum PrivateConversationAvailability: Equatable {
     case offline
 }
 
+enum ContactAvailability: Equatable {
+    case bluetoothConnected
+    case meshReachable
+    case nostrAvailable
+    case nostrQueued
+    case bridged
+    case offline
+}
+
+struct ContactProfileSummary: Equatable {
+    let conversationPeerID: PeerID?
+    let displayName: String
+    /// Public/announced handle suitable for `@mention`, `/hug`, and `/slap`
+    /// (never the user's private local alias).
+    let mentionName: String
+    let availability: ContactAvailability
+    let isGeoPeer: Bool
+    let isBridgedPeer: Bool
+    let nostrPubkeyHex: String?
+    let canDirectMessage: Bool
+    let canBlock: Bool
+    let hasDirectConversation: Bool
+
+    var npub: String? {
+        guard let nostrPubkeyHex,
+              let keyData = Data(hexString: nostrPubkeyHex),
+              keyData.count == 32 else {
+            return nil
+        }
+        return try? Bech32.encode(hrp: "npub", data: keyData)
+    }
+}
+
 struct PrivateConversationHeaderState: Equatable {
     let conversationPeerID: PeerID
     let headerPeerID: PeerID
     let displayName: String
     let availability: PrivateConversationAvailability
     let encryptionStatus: EncryptionStatus?
+    /// True when the peer's Noise identity fingerprint is verified, even while
+    /// currently talking over Nostr or offline (no live BLE Noise session).
+    var isVerified: Bool = false
     var groupMeshReachableCount: Int = 0
     var groupNostrReachableCount: Int = 0
     var groupNostrQueuedCount: Int = 0
@@ -135,11 +171,21 @@ final class PrivateConversationModel {
     /// `GroupInfoSheet` and `ContactDetailSheet` views invalidate under
     /// `@Observable` whenever `groupStore.groups` updates.
     private var groupRevision: UInt64 = 0
+    /// Tracked revision read by `contactProfileSummary(for:...)` so an open
+    /// `ContactDetailSheet` refreshes live even when no DM is currently selected.
+    private var contactStatusRevision: UInt64 = 0
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let conversations: ConversationStore
     @ObservationIgnored private let locationChannelsModel: LocationChannelsModel
     @ObservationIgnored private let peerIdentityStore: PeerIdentityStore
+    @ObservationIgnored private let favoritesService: FavoritesPersistenceService
+    @ObservationIgnored private let pttPreferences: PTTPreferences
+    @ObservationIgnored private let pushWakeupService: PushWakeupService
+    @ObservationIgnored private let nostrIdentityBridge: NostrIdentityBridge
+    @ObservationIgnored private let nostrRelayManager: NostrRelayManager
+    @ObservationIgnored private let networkActivationService: NetworkActivationService
+    @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     var selectedPeerIDPublisher: AnyPublisher<PeerID?, Never> {
@@ -150,12 +196,26 @@ final class PrivateConversationModel {
         chatViewModel: ChatViewModel,
         conversations: ConversationStore,
         locationChannelsModel: LocationChannelsModel? = nil,
-        peerIdentityStore: PeerIdentityStore? = nil
+        peerIdentityStore: PeerIdentityStore? = nil,
+        favoritesService: FavoritesPersistenceService? = nil,
+        pttPreferences: PTTPreferences? = nil,
+        pushWakeupService: PushWakeupService? = nil,
+        nostrIdentityBridge: NostrIdentityBridge? = nil,
+        nostrRelayManager: NostrRelayManager? = nil,
+        networkActivationService: NetworkActivationService? = nil,
+        hasLinkedDevicesProvider: (@MainActor () -> Bool)? = nil
     ) {
         self.chatViewModel = chatViewModel
         self.conversations = conversations
         self.locationChannelsModel = locationChannelsModel ?? LocationChannelsModel()
         self.peerIdentityStore = peerIdentityStore ?? chatViewModel.peerIdentityStore
+        self.favoritesService = favoritesService ?? .shared
+        self.pttPreferences = pttPreferences ?? .shared
+        self.pushWakeupService = pushWakeupService ?? .shared
+        self.nostrIdentityBridge = nostrIdentityBridge ?? .shared
+        self.nostrRelayManager = nostrRelayManager ?? .shared
+        self.networkActivationService = networkActivationService ?? .shared
+        self.hasLinkedDevicesProvider = hasLinkedDevicesProvider ?? { DeviceLinkingService.shared.hasLinkedDevices }
         let initialPeerID = conversations.selectedPrivatePeerID
         self.selectedPeerID = initialPeerID
         self.selectedHeaderState = initialPeerID.flatMap { peerID in
@@ -243,7 +303,7 @@ final class PrivateConversationModel {
     }
 
     func crewInviteURL(for group: BitchatGroup) -> URL? {
-        guard let nostrID = try? NostrIdentityBridge.shared.getCurrentNostrIdentity() else {
+        guard let nostrID = try? nostrIdentityBridge.getCurrentNostrIdentity() else {
             return nil
         }
         let noisePub = chatViewModel.myNoisePublicKey()
@@ -266,12 +326,14 @@ final class PrivateConversationModel {
             ble.reloadIdentityFromKeychain()
         }
         chatViewModel.nostrCoordinator.subscriptions.replaceNostrMessageHandlingSubscription()
+        let linkedDevicesProvider = hasLinkedDevicesProvider
         chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
-            DeviceLinkingService.shared.hasLinkedDevices
+            linkedDevicesProvider()
         }
-        PushWakeupService.shared.syncExtensionBridgeIfAvailable()
+        pushWakeupService.syncExtensionBridgeIfAvailable()
+        let pushService = pushWakeupService
         Task {
-            await PushWakeupService.shared.handleIdentityReplaced(previousIdentity: previousNostrIdentity)
+            await pushService.handleIdentityReplaced(previousIdentity: previousNostrIdentity)
         }
         refreshSelectedConversation()
     }
@@ -283,6 +345,159 @@ final class PrivateConversationModel {
     }
 
     // MARK: - Contact Detail Helpers
+
+    func contactProfileSummary(
+        for peerID: PeerID,
+        conversationPeerID explicitConversationPeerID: PeerID? = nil,
+        fallbackDisplayName: String? = nil
+    ) -> ContactProfileSummary {
+        _ = contactStatusRevision
+        _ = settingsRevision
+
+        let trimmedFallback = fallbackDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyFallback = (trimmedFallback?.isEmpty == false) ? trimmedFallback : nil
+
+        if peerID.isBridge {
+            let bridgedName = nonEmptyFallback ?? peerID.bare
+            return ContactProfileSummary(
+                conversationPeerID: nil,
+                displayName: bridgedName,
+                mentionName: bridgedName,
+                availability: .bridged,
+                isGeoPeer: false,
+                isBridgedPeer: true,
+                nostrPubkeyHex: nil,
+                canDirectMessage: false,
+                canBlock: false,
+                hasDirectConversation: false
+            )
+        }
+
+        let isGeoPeer = peerID.isGeoDM || peerID.isGeoChat
+        if isGeoPeer {
+            let fullHex = chatViewModel.fullNostrHex(forSenderPeerID: peerID)
+            let convPeerID: PeerID? = {
+                if let explicitConversationPeerID, !explicitConversationPeerID.isGroup, explicitConversationPeerID.isGeoDM {
+                    return explicitConversationPeerID
+                }
+                if peerID.isGeoDM { return peerID }
+                return fullHex.map { PeerID(nostr_: $0) }
+            }()
+            let resolvedGeoName = chatViewModel.geohashDisplayName(for: peerID)
+            let displayName: String
+            if !resolvedGeoName.isEmpty && resolvedGeoName != peerID.bare {
+                displayName = resolvedGeoName
+            } else if let nonEmptyFallback {
+                displayName = nonEmptyFallback
+            } else if !resolvedGeoName.isEmpty {
+                displayName = resolvedGeoName
+            } else {
+                displayName = String(localized: "common.unknown", comment: "Fallback label for unknown peer")
+            }
+            let availability: ContactAvailability = chatViewModel.isNostrDMRelayConnected() ? .nostrAvailable : .nostrQueued
+            let hasDirect = convPeerID.map { !(conversations.conversationsByID[.directPeer($0)]?.messages.isEmpty ?? true) } ?? false
+            return ContactProfileSummary(
+                conversationPeerID: convPeerID,
+                displayName: displayName,
+                mentionName: displayName,
+                availability: availability,
+                isGeoPeer: true,
+                isBridgedPeer: false,
+                nostrPubkeyHex: fullHex,
+                canDirectMessage: peerID.isGeoDM || fullHex != nil,
+                canBlock: fullHex != nil,
+                hasDirectConversation: hasDirect
+            )
+        }
+
+        let headerPeerID = chatViewModel.getShortIDForNoiseKey(peerID)
+        let convPeerID: PeerID = {
+            if let explicitConversationPeerID, !explicitConversationPeerID.isGroup {
+                return explicitConversationPeerID
+            }
+            if conversations.conversationsByID[.directPeer(peerID)] != nil {
+                return peerID
+            }
+            if conversations.conversationsByID[.directPeer(headerPeerID)] != nil {
+                return headerPeerID
+            }
+            return peerID
+        }()
+        let peer = chatViewModel.getPeer(byID: headerPeerID)
+        let unknownFallback = String(localized: "common.unknown", comment: "Fallback label for unknown peer")
+        let resolvedName = resolveDisplayName(for: convPeerID, headerPeerID: headerPeerID, peer: peer)
+        let displayName = (resolvedName == unknownFallback ? nil : resolvedName) ?? nonEmptyFallback ?? resolvedName
+        let mentionName = resolveAnnouncedNickname(
+            headerPeerID: headerPeerID,
+            fallbackDisplayName: nonEmptyFallback
+        ) ?? displayName
+        let availability: ContactAvailability = {
+            switch resolveAvailability(for: headerPeerID, peer: peer) {
+            case .bluetoothConnected: return .bluetoothConnected
+            case .meshReachable: return .meshReachable
+            case .nostrAvailable: return .nostrAvailable
+            case .nostrQueued: return .nostrQueued
+            case .offline: return .offline
+            }
+        }()
+        let hasFingerprint = chatViewModel.getFingerprint(for: headerPeerID) != nil
+            || chatViewModel.getFingerprint(for: peerID) != nil
+        let hasDirect = !(conversations.conversationsByID[.directPeer(convPeerID)]?.messages.isEmpty ?? true)
+
+        return ContactProfileSummary(
+            conversationPeerID: convPeerID,
+            displayName: displayName,
+            mentionName: mentionName,
+            availability: availability,
+            isGeoPeer: false,
+            isBridgedPeer: false,
+            nostrPubkeyHex: nil,
+            canDirectMessage: true,
+            canBlock: hasFingerprint,
+            hasDirectConversation: hasDirect
+        )
+    }
+
+    private func favoriteStatus(for headerPeerID: PeerID) -> FavoritesPersistenceService.FavoriteRelationship? {
+        headerPeerID.noiseKey.flatMap {
+            favoritesService.getFavoriteStatus(for: $0)
+        } ?? favoritesService.getFavoriteStatus(forPeerID: headerPeerID)
+    }
+
+    private func resolveAnnouncedNickname(
+        headerPeerID: PeerID,
+        fallbackDisplayName: String?
+    ) -> String? {
+        if let announced = chatViewModel.meshService.peerNickname(peerID: headerPeerID), !announced.isEmpty {
+            return announced
+        }
+        if let fallbackDisplayName, !fallbackDisplayName.isEmpty {
+            return fallbackDisplayName
+        }
+        if let favorite = favoriteStatus(for: headerPeerID), !favorite.peerNickname.isEmpty {
+            return favorite.peerNickname
+        }
+        if let fingerprint = chatViewModel.getFingerprint(for: headerPeerID),
+           let social = chatViewModel.identityManager.getSocialIdentity(for: fingerprint),
+           !social.claimedNickname.isEmpty {
+            return social.claimedNickname
+        }
+        if headerPeerID.id.count == 16 {
+            let candidates = chatViewModel.identityManager.getCryptoIdentitiesByPeerIDPrefix(headerPeerID)
+            if let identity = candidates.first,
+               let social = chatViewModel.identityManager.getSocialIdentity(for: identity.fingerprint),
+               !social.claimedNickname.isEmpty {
+                return social.claimedNickname
+            }
+        } else if let noiseKey = headerPeerID.noiseKey {
+            let fingerprint = noiseKey.sha256Fingerprint()
+            if let social = chatViewModel.identityManager.getSocialIdentity(for: fingerprint),
+               !social.claimedNickname.isEmpty {
+                return social.claimedNickname
+            }
+        }
+        return nil
+    }
 
     func sharedGroups(for peerID: PeerID) -> [BitchatGroup] {
         _ = groupRevision
@@ -311,11 +526,11 @@ final class PrivateConversationModel {
 
     func autoListenPolicy(for peerID: PeerID) -> PTTAutoListenPolicy {
         _ = settingsRevision
-        return PTTPreferences.shared.chatAutoListenPolicy(for: autoListenPolicyKey(for: peerID))
+        return pttPreferences.chatAutoListenPolicy(for: autoListenPolicyKey(for: peerID))
     }
 
     func setAutoListenPolicy(_ policy: PTTAutoListenPolicy, for peerID: PeerID) {
-        PTTPreferences.shared.setChatAutoListenPolicy(policy, for: autoListenPolicyKey(for: peerID))
+        pttPreferences.setChatAutoListenPolicy(policy, for: autoListenPolicyKey(for: peerID))
         settingsRevision &+= 1
     }
 
@@ -328,18 +543,18 @@ final class PrivateConversationModel {
         return chatViewModel.isPeerBlocked(peerID)
     }
 
-    func toggleBlock(for peerID: PeerID, displayName: String) {
+    func toggleBlock(for peerID: PeerID, displayName: String, target: ConversationTarget? = nil) {
         if isBlocked(peerID: peerID) {
             if peerID.isGeoDM || peerID.isGeoChat,
                let hex = chatViewModel.fullNostrHex(forSenderPeerID: peerID) {
-                chatViewModel.unblockGeohashUser(pubkeyHexLowercased: hex, displayName: displayName)
+                chatViewModel.unblockGeohashUser(pubkeyHexLowercased: hex, displayName: displayName, target: target)
             } else {
                 chatViewModel.unblockMeshPeer(peerID: peerID, displayName: displayName)
             }
         } else {
             if peerID.isGeoDM || peerID.isGeoChat,
                let hex = chatViewModel.fullNostrHex(forSenderPeerID: peerID) {
-                chatViewModel.blockGeohashUser(pubkeyHexLowercased: hex, displayName: displayName)
+                chatViewModel.blockGeohashUser(pubkeyHexLowercased: hex, displayName: displayName, target: target)
             } else {
                 chatViewModel.blockMeshPeer(peerID: peerID, displayName: displayName)
             }
@@ -370,6 +585,13 @@ final class PrivateConversationModel {
             .store(in: &cancellables)
 
         peerIdentityStore.$encryptionStatuses
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshSelectedConversation()
+            }
+            .store(in: &cancellables)
+
+        peerIdentityStore.$verifiedFingerprints
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshSelectedConversation()
@@ -414,7 +636,7 @@ final class PrivateConversationModel {
             }
             .store(in: &cancellables)
 
-        NostrRelayManager.shared.$isDMRelayConnected
+        nostrRelayManager.$isDMRelayConnected
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -422,7 +644,7 @@ final class PrivateConversationModel {
             }
             .store(in: &cancellables)
 
-        NetworkActivationService.shared.$activationAllowed
+        networkActivationService.$activationAllowed
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -432,6 +654,7 @@ final class PrivateConversationModel {
     }
 
     private func refreshSelectedConversation() {
+        contactStatusRevision &+= 1
         let nextPeerID = conversations.selectedPrivatePeerID
         let nextHeaderState = nextPeerID.flatMap { peerID in
             makeHeaderState(for: peerID)
@@ -506,13 +729,21 @@ final class PrivateConversationModel {
         let encryptionStatus: EncryptionStatus? = conversationPeerID.isGeoDM
             ? nil
             : chatViewModel.getEncryptionStatus(for: headerPeerID)
+        let isVerified: Bool = {
+            guard !conversationPeerID.isGeoDM else { return false }
+            let fingerprint = chatViewModel.getFingerprint(for: headerPeerID)
+                ?? chatViewModel.getFingerprint(for: conversationPeerID)
+                ?? conversationPeerID.noiseKey?.sha256Fingerprint()
+            return fingerprint.map { peerIdentityStore.isVerified($0) } ?? false
+        }()
 
         return PrivateConversationHeaderState(
             conversationPeerID: conversationPeerID,
             headerPeerID: headerPeerID,
             displayName: displayName,
             availability: availability,
-            encryptionStatus: encryptionStatus
+            encryptionStatus: encryptionStatus,
+            isVerified: isVerified
         )
     }
 
@@ -525,6 +756,11 @@ final class PrivateConversationModel {
             return "#\(channel.geohash)/@\(chatViewModel.geohashDisplayName(for: conversationPeerID))"
         }
         // Local alias wins over a live peer row's announced nickname.
+        if let fingerprint = chatViewModel.getFingerprint(for: headerPeerID),
+           let social = chatViewModel.identityManager.getSocialIdentity(for: fingerprint),
+           let pet = social.localPetname, !pet.isEmpty {
+            return pet
+        }
         if headerPeerID.id.count == 16 {
             let candidates = chatViewModel.identityManager.getCryptoIdentitiesByPeerIDPrefix(headerPeerID)
             if let identity = candidates.first,
@@ -545,10 +781,7 @@ final class PrivateConversationModel {
         if let nickname = chatViewModel.meshService.peerNickname(peerID: headerPeerID) {
             return nickname
         }
-        let favoriteStatus = headerPeerID.noiseKey.flatMap {
-            FavoritesPersistenceService.shared.getFavoriteStatus(for: $0)
-        } ?? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: headerPeerID)
-        if let favorite = favoriteStatus, !favorite.peerNickname.isEmpty {
+        if let favorite = favoriteStatus(for: headerPeerID), !favorite.peerNickname.isEmpty {
             return favorite.peerNickname
         }
         if headerPeerID.id.count == 16 {
@@ -597,10 +830,8 @@ final class PrivateConversationModel {
         if chatViewModel.meshService.isPeerReachable(headerPeerID) {
             return .meshReachable
         }
-        let favoriteStatus = headerPeerID.noiseKey.flatMap {
-            FavoritesPersistenceService.shared.getFavoriteStatus(for: $0)
-        } ?? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: headerPeerID)
-        let hasFavoriteNostr = (favoriteStatus?.isMutual == true && favoriteStatus?.hasValidNostrPublicKey == true)
+        let favorite = favoriteStatus(for: headerPeerID)
+        let hasFavoriteNostr = (favorite?.isMutual == true && favorite?.hasValidNostrPublicKey == true)
         if hasFavoriteNostr || chatViewModel.hasDirectNostrRoute(for: headerPeerID) {
             return nostrRelaysUp ? .nostrAvailable : .nostrQueued
         }

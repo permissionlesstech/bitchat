@@ -124,6 +124,8 @@ final class InboundFrameRouter: @unchecked Sendable {
     private var recentInboundEventKeyHead = 0
     private var recentInboundEventKeysBySubscription: [String: Set<InboundEventKey>] = [:]
     private var subscriptionGenerations: [String: UInt64] = [:]
+    private var subscriptionGenerationOrder: [String] = []
+    private var subscriptionGenerationHead = 0
     /// Monotonic epoch bumped on every full reset (e.g. panic wipe) so
     /// in-flight verifications for active subscriptions that were never
     /// unsubscribed (and therefore absent from `subscriptionGenerations`)
@@ -306,11 +308,26 @@ final class InboundFrameRouter: @unchecked Sendable {
     func removeRecentInboundEvents(forSubscriptionID subscriptionID: String) {
         lock.lock()
         defer { lock.unlock() }
+        if subscriptionGenerations[subscriptionID] == nil {
+            subscriptionGenerationOrder.append(subscriptionID)
+        }
         subscriptionGenerations[subscriptionID, default: 0] &+= 1
-        // Cap unbounded growth from ephemeral subscription IDs (e.g. profiles-*).
+        // Cap unbounded growth from ephemeral subscription IDs (e.g. profiles-*)
+        // by evicting the oldest inactive generation entries instead of bumping
+        // the global `resetEpoch` (which would drop concurrent in-flight DMs on
+        // unrelated active subscriptions).
         if subscriptionGenerations.count > 2048 {
-            resetEpoch &+= 1
-            subscriptionGenerations.removeAll(keepingCapacity: false)
+            while subscriptionGenerations.count > 1024 && subscriptionGenerationHead < subscriptionGenerationOrder.count {
+                let candidate = subscriptionGenerationOrder[subscriptionGenerationHead]
+                subscriptionGenerationHead += 1
+                if candidate != subscriptionID && recentInboundEventKeysBySubscription[candidate] == nil {
+                    subscriptionGenerations.removeValue(forKey: candidate)
+                }
+            }
+            if subscriptionGenerationHead > 512 && subscriptionGenerationHead * 2 >= subscriptionGenerationOrder.count {
+                subscriptionGenerationOrder = Array(subscriptionGenerationOrder[subscriptionGenerationHead...])
+                subscriptionGenerationHead = 0
+            }
         }
         duplicateInboundEventDropCountBySubscription.removeValue(forKey: subscriptionID)
         guard let removedKeys = recentInboundEventKeysBySubscription.removeValue(forKey: subscriptionID) else {
@@ -330,6 +347,8 @@ final class InboundFrameRouter: @unchecked Sendable {
         recentInboundEventKeyHead = 0
         recentInboundEventKeysBySubscription.removeAll()
         subscriptionGenerations.removeAll(keepingCapacity: false)
+        subscriptionGenerationOrder.removeAll(keepingCapacity: false)
+        subscriptionGenerationHead = 0
         duplicateInboundEventDropCount = 0
         duplicateInboundEventDropCountBySubscription.removeAll()
         if clearReceivedCounts {

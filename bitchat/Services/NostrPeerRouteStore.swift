@@ -27,7 +27,7 @@ final class NostrPeerRouteStore: ObservableObject {
         let updatedAt: Date
     }
 
-    private static let encryptionKeychainKey = "nostrPeerRoutesEncryptionKey"
+    private nonisolated static let encryptionKeychainKey = "nostrPeerRoutesEncryptionKey"
     private static let maxRoutes = 256
 
     @Published private(set) var routes: [Data: Route] = [:] {

@@ -70,6 +70,10 @@ final class LocalWebOfTrustService {
         }
     }
 
+    func resetForPanic() {
+        fingerprintByNoiseKey.removeAll(keepingCapacity: false)
+    }
+
     private func resolveNoiseKey(forNostrPubkey nostrPubkeyHex: String) -> Data? {
         if let customNoiseKeyLookup {
             return customNoiseKeyLookup(nostrPubkeyHex)

@@ -1,5 +1,8 @@
 import BitFoundation
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 struct ContentPrivateChatSheetView: View {
     @Environment(PrivateConversationModel.self) private var privateConversationModel
@@ -12,9 +15,6 @@ struct ContentPrivateChatSheetView: View {
 
     @Binding var showSidebar: Bool
     let draftModel: ComposerDraftModel
-    @Binding var selectedMessageSender: String?
-    @Binding var selectedMessageSenderID: PeerID?
-    @Binding var imagePreviewURL: URL?
     @Binding var windowCountPrivate: [PeerID: Int]
     @Binding var isAtBottomPrivate: Bool
     var isTextFieldFocused: FocusState<Bool>.Binding
@@ -155,10 +155,33 @@ struct ContentPrivateChatSheetView: View {
             }
         }
         .onChange(of: privateConversationModel.selectedPeerID) {
+            searchTask?.cancel()
+            searchTask = nil
+            privateSearchMatches = []
             isSearchPresented = false
             searchQuery = ""
             searchMatchIndex = nil
         }
+        .onDisappear {
+            searchTask?.cancel()
+            searchTask = nil
+        }
+        #if os(macOS)
+        .onExitCommand {
+            if isSearchPresented {
+                searchTask?.cancel()
+                searchTask = nil
+                isSearchPresented = false
+                searchQuery = ""
+                privateSearchMatches = []
+                searchMatchIndex = nil
+            } else {
+                withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                    privateConversationModel.endConversation()
+                }
+            }
+        }
+        #endif
     }
 
     @ViewBuilder
@@ -174,7 +197,7 @@ struct ContentPrivateChatSheetView: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: ChromeMetrics.backChevronSize, weight: .semibold))
                             .foregroundColor(palette.primary)
-                            .frame(width: 28, height: ChromeMetrics.iconTapSize)
+                            .frame(minWidth: 36, minHeight: ChromeMetrics.iconTapSize)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -259,9 +282,11 @@ struct ContentPrivateChatSheetView: View {
                         .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .accessibilityLabel(
                     String(localized: "chat.timer.label", defaultValue: "Disappearing messages", comment: "Accessibility label for disappearing messages menu")
                 )
+                .accessibilityValue(activeTimer.displayName)
             }
         }
     }
@@ -318,9 +343,6 @@ struct ContentPrivateChatSheetView: View {
         let list = PrivateMessageListView(
             privatePeer: privateConversationModel.selectedPeerID,
             isAtBottom: $isAtBottomPrivate,
-            selectedMessageSender: $selectedMessageSender,
-            selectedMessageSenderID: $selectedMessageSenderID,
-            imagePreviewURL: $imagePreviewURL,
             windowCountPrivate: $windowCountPrivate,
             showSidebar: $showSidebar,
             isTextFieldFocused: isTextFieldFocused,
@@ -333,11 +355,21 @@ struct ContentPrivateChatSheetView: View {
         if isInline {
             list
         } else {
-            // Swipe-right-to-leave lives on the message list only. On the
-            // whole sheet it preempted the composer's press-and-hold mic
-            // gesture. Disabled inline so dragging across the hinge pane never
-            // dismisses the selected chat unexpectedly.
-            list.highPriorityGesture(swipeToLeaveGesture)
+            // Leading-edge-only swipe-right-to-leave: unlike a SwiftUI
+            // highPriorityGesture(DragGesture), this UIKit recognizer rejects
+            // non-edge and vertical drags in `gestureRecognizerShouldBegin`, so
+            // it never cancels `ScrollView`'s pan gesture or blocks scrolling.
+            #if os(iOS)
+            list.background(
+                LeadingEdgeSwipeToLeaveBridge {
+                    withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                        privateConversationModel.endConversation()
+                    }
+                }
+            )
+            #else
+            list
+            #endif
         }
     }
 
@@ -349,18 +381,6 @@ struct ContentPrivateChatSheetView: View {
             onSendMessage: onSendMessage,
             mediaPickerMode: $mediaPickerMode
         )
-    }
-
-    private var swipeToLeaveGesture: some Gesture {
-        DragGesture(minimumDistance: 25, coordinateSpace: .local)
-            .onEnded { value in
-                let horizontal = value.translation.width
-                let vertical = abs(value.translation.height)
-                guard horizontal > 80, vertical < 60 else { return }
-                withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                    privateConversationModel.endConversation()
-                }
-            }
     }
 
     /// Persistent one-line indicator above the private composer showing both
@@ -376,8 +396,9 @@ struct ContentPrivateChatSheetView: View {
             Text(verbatim: info.text)
                 .bitchatFont(size: 11, weight: .medium)
                 .foregroundColor(palette.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 12)
@@ -569,6 +590,17 @@ private struct ContentPrivateHeaderInfoButton: View {
                                 encryptionStatus.accessibilityDescription
                             )
                         )
+                } else if !headerState.isGroupConversation && headerState.isVerified {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(palette.secondary)
+                        .accessibilityLabel(
+                            String(
+                                format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
+                                locale: .current,
+                                EncryptionStatus.noiseVerified.accessibilityDescription
+                            )
+                        )
                 } else if headerState.isGroupConversation {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 13, weight: .medium))
@@ -586,18 +618,175 @@ private struct ContentPrivateHeaderInfoButton: View {
             }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(
-            String(
-                format: String(localized: "content.accessibility.private_chat_header", comment: "Accessibility label describing the private chat header"),
-                locale: .current,
-                headerState.displayName
-            )
-        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(headerAccessibilityLabel)
         .accessibilityHint(
             headerState.isGroupConversation
-            ? ""
+            ? String(localized: "content.accessibility.group_info_hint", defaultValue: "Double-tap to view group info and members", comment: "Accessibility hint for opening group info sheet")
             : String(localized: "content.accessibility.view_fingerprint_hint", comment: "Accessibility hint for viewing encryption fingerprint")
         )
         .frame(minHeight: headerHeight)
     }
+
+    private var headerAccessibilityLabel: String {
+        var parts: [String] = []
+        if headerState.isGroupConversation {
+            parts.append(String(localized: "content.accessibility.group_chat", comment: "Accessibility label for the group chat indicator"))
+            parts.append(headerState.displayName)
+            parts.append(String(
+                format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
+                locale: .current,
+                EncryptionStatus.noiseSecured.accessibilityDescription
+            ))
+        } else {
+            parts.append(String(
+                format: String(localized: "content.accessibility.private_chat_header", comment: "Accessibility label describing the private chat header"),
+                locale: .current,
+                headerState.displayName
+            ))
+            switch headerState.availability {
+            case .bluetoothConnected:
+                parts.append(String(localized: "content.accessibility.connected_mesh", comment: "Accessibility label for mesh-connected peer indicator"))
+            case .meshReachable:
+                parts.append(String(localized: "content.accessibility.reachable_mesh", comment: "Accessibility label for mesh-reachable peer indicator"))
+            case .nostrAvailable:
+                parts.append(String(localized: "content.accessibility.available_nostr", comment: "Accessibility label for Nostr-available peer indicator"))
+            case .nostrQueued:
+                parts.append(String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects"))
+            case .offline:
+                parts.append(String(localized: "mesh_peers.state.offline", comment: "State label for a peer that is not currently reachable"))
+            }
+            if let encryptionStatus = headerState.encryptionStatus {
+                parts.append(String(
+                    format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
+                    locale: .current,
+                    encryptionStatus.accessibilityDescription
+                ))
+            } else if headerState.isVerified {
+                parts.append(String(
+                    format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
+                    locale: .current,
+                    EncryptionStatus.noiseVerified.accessibilityDescription
+                ))
+            }
+        }
+        return parts.joined(separator: ", ")
+    }
 }
+
+#if os(iOS)
+/// Attaches a leading-edge horizontal `UIPanGestureRecognizer` to the enclosing
+/// container view without interfering with vertical `ScrollView` scrolling or
+/// child taps. `gestureRecognizerShouldBegin` rejects any touch outside the
+/// timeline's leading 32pt edge or moving predominantly vertically before the
+/// recognizer can enter `.began`, so `UIScrollView.panGestureRecognizer` is
+/// never cancelled during normal scrolling.
+private struct LeadingEdgeSwipeToLeaveBridge: UIViewRepresentable {
+    let onLeave: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onLeave: onLeave)
+    }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.onMoveToSuperview = { [weak coordinator = context.coordinator] anchor in
+            coordinator?.attachIfNeeded(from: anchor)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        context.coordinator.onLeave = onLeave
+        context.coordinator.attachIfNeeded(from: uiView)
+    }
+
+    static func dismantleUIView(_ uiView: AnchorView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class AnchorView: UIView {
+        var onMoveToSuperview: ((UIView) -> Void)?
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            onMoveToSuperview?(self)
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onMoveToSuperview?(self)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onLeave: () -> Void
+        private weak var anchorView: UIView?
+        private weak var attachedView: UIView?
+        private var panRecognizer: UIPanGestureRecognizer?
+
+        init(onLeave: @escaping () -> Void) {
+            self.onLeave = onLeave
+        }
+
+        func attachIfNeeded(from anchor: UIView) {
+            anchorView = anchor
+            guard let host = anchor.superview else { return }
+            guard host !== attachedView else { return }
+            detach()
+
+            let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            recognizer.cancelsTouchesInView = false
+            recognizer.delegate = self
+            host.addGestureRecognizer(recognizer)
+            attachedView = host
+            panRecognizer = recognizer
+        }
+
+        func detach() {
+            if let recognizer = panRecognizer, let view = attachedView {
+                view.removeGestureRecognizer(recognizer)
+            }
+            panRecognizer = nil
+            attachedView = nil
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let anchor = anchorView else {
+                return false
+            }
+            let location = pan.location(in: anchor)
+            guard anchor.bounds.contains(location) else { return false }
+            let velocity = pan.velocity(in: anchor)
+            let isRTL = anchor.effectiveUserInterfaceLayoutDirection == .rightToLeft
+            let edgeDistance = isRTL ? (anchor.bounds.width - location.x) : location.x
+            let leadingVelocity = isRTL ? -velocity.x : velocity.x
+            return edgeDistance <= 32
+                && leadingVelocity > 0
+                && leadingVelocity > abs(velocity.y) * 1.5
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
+
+        @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+            guard pan.state == .ended, let anchor = anchorView else { return }
+            let translation = pan.translation(in: anchor)
+            let isRTL = anchor.effectiveUserInterfaceLayoutDirection == .rightToLeft
+            let horizontal = isRTL ? -translation.x : translation.x
+            let vertical = abs(translation.y)
+            guard horizontal > 80, vertical < 60 else { return }
+            onLeave()
+        }
+    }
+}
+#endif
