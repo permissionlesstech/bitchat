@@ -84,22 +84,25 @@ final class MessageRouter {
         _ completion: @escaping @MainActor (Bool) -> Void
     ) -> Void)?
 
-    /// Re-attempts bridge drops for retained messages whose recipient no
-    /// transport can promptly reach anymore. Covers sends that raced the BLE
-    /// reachability retention window: a peer stays "reachable" for a minute
-    /// after its radio disappears, so the original send trusted the mesh and
-    /// skipped the deposit — and nothing else ever retried (field-found).
-    /// Safe to call often: the drop layer dedups by message ID.
+    /// Re-attempts courier deposits (both internet bridge drops and already-connected
+    /// physical BLE couriers) for retained messages whose recipient no transport can
+    /// promptly reach anymore. Covers sends that raced the BLE reachability
+    /// retention window: a peer stays "reachable" for a minute after its radio
+    /// disappears, so the original send trusted the mesh and skipped courier
+    /// deposits — and an already-connected courier never fires a new connect event.
+    /// Safe to call often: both bridge drops and `depositedCourierKeys` dedup.
     func retryBridgeCourierDeposits() {
-        guard bridgeCourierDeposit != nil else { return }
+        let hasCourierTransports = transports.contains { $0 is MeshCourierTransporting }
+        guard bridgeCourierDeposit != nil || hasCourierTransports else { return }
+        let currentDate = now()
         for (peerID, queue) in outbox {
-            guard let recipientKey = courierDirectory.noiseKey(peerID) else { continue }
+            guard courierDirectory.noiseKey(peerID) != nil else { continue }
             let promptlyDeliverable = transports.contains {
                 $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID)
             }
             guard !promptlyDeliverable else { continue }
-            for message in queue where now().timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds {
-                requestBridgeCourierDeposit(message, for: peerID, recipientKey: recipientKey)
+            for message in queue where currentDate.timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds {
+                attemptCourierDeposit(messageID: message.messageID, for: peerID)
             }
         }
     }
@@ -888,6 +891,10 @@ final class MessageRouter {
                 recipientNickname: message.nickname,
                 messageID: message.messageID
             )
+            onMessageSent?(message.messageID, peerID)
+            if queuedMessage(message.messageID, for: peerID) != nil {
+                scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
+            }
             outboxChanged = incrementSendAttemptsIfQueued(message.messageID, for: peerID) || outboxChanged
         }
 

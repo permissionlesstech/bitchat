@@ -2,6 +2,7 @@ import BitLogger
 import BitFoundation
 import Foundation
 import Combine
+import Tor
 
 // Minimal Nostr transport conforming to Transport for offline sending
 final class NostrTransport: Transport, @unchecked Sendable {
@@ -17,6 +18,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// Used by durable outboxes (e.g. hybrid group Nostr deliveries) so sends
         /// stay queued until a relay actually accepts the event.
         let sendEventImmediately: @MainActor (NostrEvent, @escaping @MainActor (Bool) -> Void) -> Void
+        private let customSendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)?
+        private let customSendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)?
+        let geohashForIdentity: @MainActor (NostrIdentity) -> String?
         /// Emits whether a relay that carries private messages is up
         /// (fail-closed behind Tor). A connected geohash/custom relay alone
         /// doesn't count: DM sends target the default relay set and would
@@ -39,7 +43,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
             scheduleAfter: @escaping @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void,
             relayConnectivity: @escaping @MainActor () -> AnyPublisher<Bool, Never>,
             ackPacer: AckPacer? = nil,
-            peerInteropStore: NostrPeerInteropStore = .shared
+            peerInteropStore: NostrPeerInteropStore = .shared,
+            sendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)? = nil,
+            sendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
+            geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil
         ) {
             self.notificationCenter = notificationCenter
             self.loadFavorites = loadFavorites
@@ -52,12 +59,37 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 sendEvent(event)
                 completion(true)
             }
+            self.customSendEventIsolated = sendEventIsolated
+            self.customSendEventImmediatelyIsolated = sendEventImmediatelyIsolated
+            self.geohashForIdentity = geohashForIdentity ?? { _ in nil }
             self.relayConnectivity = relayConnectivity
             // Default pacer drives its throttle through the same injected
             // scheduler, so tests that step scheduleAfter manually keep
             // control of the ack cadence.
             self.ackPacer = ackPacer ?? AckPacer(scheduleAfter: scheduleAfter)
             self.peerInteropStore = peerInteropStore
+        }
+
+        @MainActor
+        func dispatchEvent(_ event: NostrEvent, isolationContext: TorURLSession.IsolationContext) {
+            if let customSendEventIsolated {
+                customSendEventIsolated(event, isolationContext)
+            } else {
+                sendEvent(event)
+            }
+        }
+
+        @MainActor
+        func dispatchEventImmediately(
+            _ event: NostrEvent,
+            isolationContext: TorURLSession.IsolationContext,
+            completion: @escaping @MainActor (Bool) -> Void
+        ) {
+            if let customSendEventImmediatelyIsolated {
+                customSendEventImmediatelyIsolated(event, isolationContext, completion)
+            } else {
+                sendEventImmediately(event, completion)
+            }
         }
 
         @MainActor
@@ -69,15 +101,39 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 favoriteStatusForPeerID: { FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: $0) },
                 currentIdentity: { try idBridge.getCurrentNostrIdentity() },
                 registerPendingGiftWrap: { NostrRelayManager.registerPendingGiftWrap(id: $0) },
-                sendEvent: { NostrRelayManager.shared.sendEvent($0) },
+                sendEvent: { NostrRelayManager.shared.sendEvent($0, isolationContext: .nostrDM) },
                 sendEventImmediately: { event, completion in
-                    NostrRelayManager.shared.sendEventImmediately(event, completion: completion)
+                    NostrRelayManager.shared.sendEventImmediately(event, isolationContext: .nostrDM, completion: completion)
                 },
                 scheduleAfter: { delay, action in
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
                 },
                 relayConnectivity: { NostrRelayManager.shared.$isDMRelayConnected.eraseToAnyPublisher() },
-                ackPacer: NostrTransport.sharedAckPacer
+                ackPacer: NostrTransport.sharedAckPacer,
+                sendEventIsolated: { event, context in
+                    NostrRelayManager.shared.sendEvent(event, isolationContext: context)
+                },
+                sendEventImmediatelyIsolated: { event, context, completion in
+                    NostrRelayManager.shared.sendEventImmediately(event, isolationContext: context, completion: completion)
+                },
+                geohashForIdentity: { identity in
+                    let pubHex = identity.publicKeyHex.lowercased()
+                    if let cached = NostrRelayManager.shared.geohash(forDerivedPubkeyHex: pubHex) {
+                        return cached
+                    }
+                    if case .location(let ch) = LocationChannelManager.shared.selectedChannel,
+                       (try? idBridge.deriveIdentity(forGeohash: ch.geohash))?.publicKeyHex.lowercased() == pubHex {
+                        NostrRelayManager.shared.recordDerivedGeohashIdentity(pubkeyHex: pubHex, geohash: ch.geohash)
+                        return ch.geohash.lowercased()
+                    }
+                    for channel in LocationChannelManager.shared.availableChannels {
+                        if (try? idBridge.deriveIdentity(forGeohash: channel.geohash))?.publicKeyHex.lowercased() == pubHex {
+                            NostrRelayManager.shared.recordDerivedGeohashIdentity(pubkeyHex: pubHex, geohash: channel.geohash)
+                            return channel.geohash.lowercased()
+                        }
+                    }
+                    return nil
+                }
             )
         }
     }
@@ -726,6 +782,14 @@ extension NostrTransport {
     }
 
     // MARK: Geohash DMs (per-geohash identity)
+    @MainActor
+    private func geohashIsolationContext(for identity: NostrIdentity) -> TorURLSession.IsolationContext {
+        if let geohash = dependencies.geohashForIdentity(identity), !geohash.isEmpty {
+            return .nostrGeo(geohash)
+        }
+        return .nostrGeo("dm-\(identity.publicKeyHex.lowercased().prefix(12))")
+    }
+
     func sendPrivateMessageGeohash(content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
         let generation = dependencies.ackPacer.currentGeneration()
         Task { @MainActor [weak self] in
@@ -737,7 +801,15 @@ extension NostrTransport {
                 SecureLogger.error("NostrTransport: failed to embed geohash PM packet", category: .nostr)
                 return
             }
-            sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, expectedGeneration: generation)
+            let context = geohashIsolationContext(for: identity)
+            sendWrappedMessage(
+                content: embedded,
+                recipientHex: recipientHex,
+                senderIdentity: identity,
+                registerPending: true,
+                isolationContext: context,
+                expectedGeneration: generation
+            )
         }
     }
 
@@ -764,11 +836,13 @@ extension NostrTransport {
                 completion(false)
                 return
             }
+            let context = self.geohashIsolationContext(for: identity)
             self.sendWrappedMessageConfirmed(
                 content: embedded,
                 recipientHex: recipientHex,
                 senderIdentity: identity,
                 registerPending: true,
+                isolationContext: context,
                 expectedGeneration: generation,
                 completion: completion
             )
@@ -798,6 +872,7 @@ extension NostrTransport {
         recipientHex: String,
         senderIdentity: NostrIdentity,
         registerPending: Bool = false,
+        isolationContext: TorURLSession.IsolationContext = .nostrDM,
         expectedGeneration: UInt64? = nil,
         confirmedCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) {
@@ -826,9 +901,9 @@ extension NostrTransport {
                     dependencies.registerPendingGiftWrap(event.id)
                 }
                 if let confirmedCompletion {
-                    dependencies.sendEventImmediately(event, confirmedCompletion)
+                    dependencies.dispatchEventImmediately(event, isolationContext: isolationContext, completion: confirmedCompletion)
                 } else {
-                    dependencies.sendEvent(event)
+                    dependencies.dispatchEvent(event, isolationContext: isolationContext)
                 }
             }
         }
@@ -868,7 +943,7 @@ extension NostrTransport {
                     return
                 }
                 dependencies.registerPendingGiftWrap(event.id)
-                dependencies.sendEventImmediately(event) { [weak self] accepted in
+                dependencies.dispatchEventImmediately(event, isolationContext: .nostrDM) { [weak self] accepted in
                     if accepted {
                         self?.clearNIP17RumorCreatedAt(for: rumorKey)
                     }
@@ -912,7 +987,7 @@ extension NostrTransport {
             await MainActor.run {
                 guard dependencies.ackPacer.currentGeneration() == expectedGeneration else { return }
                 dependencies.registerPendingGiftWrap(selfCopy.id)
-                dependencies.sendEvent(selfCopy)
+                dependencies.dispatchEvent(selfCopy, isolationContext: .nostrDM)
             }
         }
     }
@@ -923,6 +998,7 @@ extension NostrTransport {
         recipientHex: String,
         senderIdentity: NostrIdentity,
         registerPending: Bool = false,
+        isolationContext: TorURLSession.IsolationContext = .nostrDM,
         expectedGeneration: UInt64,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
@@ -931,6 +1007,7 @@ extension NostrTransport {
             recipientHex: recipientHex,
             senderIdentity: senderIdentity,
             registerPending: registerPending,
+            isolationContext: isolationContext,
             expectedGeneration: expectedGeneration,
             confirmedCompletion: completion
         )
@@ -954,7 +1031,7 @@ extension NostrTransport {
                     SecureLogger.error("NostrTransport: failed to embed READ ack", category: .nostr)
                     return
                 }
-                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, expectedGeneration: generation)
+                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, isolationContext: .nostrDM, expectedGeneration: generation)
 
             case .deliveredDirect(let messageID, let peerID):
                 guard let recipientNpub = resolveRecipientNpub(for: peerID),
@@ -966,17 +1043,19 @@ extension NostrTransport {
                     SecureLogger.error("NostrTransport: failed to embed DELIVERED ack", category: .nostr)
                     return
                 }
-                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, expectedGeneration: generation)
+                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, isolationContext: .nostrDM, expectedGeneration: generation)
 
             case .deliveredGeohash(let messageID, let recipientHex, let identity):
                 SecureLogger.debug("GeoDM: send DELIVERED mid=\(messageID.prefix(8))…", category: .nostr)
                 guard let embedded = NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .delivered, messageID: messageID) else { return }
-                sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, expectedGeneration: generation)
+                let context = geohashIsolationContext(for: identity)
+                sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, isolationContext: context, expectedGeneration: generation)
 
             case .readGeohash(let messageID, let recipientHex, let identity):
                 SecureLogger.debug("GeoDM: send READ mid=\(messageID.prefix(8))…", category: .nostr)
                 guard let embedded = NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .readReceipt, messageID: messageID) else { return }
-                sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, expectedGeneration: generation)
+                let context = geohashIsolationContext(for: identity)
+                sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, isolationContext: context, expectedGeneration: generation)
             }
         }
     }

@@ -1,5 +1,6 @@
 import BitFoundation
 import BitLogger
+import CryptoKit
 import Foundation
 
 /// The narrow surface `ChatVouchCoordinator` needs from its owner.
@@ -16,6 +17,12 @@ protocol ChatVouchContext: AnyObject {
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool
     /// The peer's announce-bound Ed25519 signing key, if known this session.
     func signingKey(forFingerprint fingerprint: String) -> Data?
+    /// Ed25519 signing key cryptographically bound to `fingerprint` via an
+    /// authenticated Noise session or an accepted verified-voucher attestation.
+    func authenticatedSigningKey(forFingerprint fingerprint: String) -> Data?
+    /// Pins a verified voucher's attested Ed25519 signing key for `fingerprint`
+    /// so an unauthenticated TOFU announce cannot spoof the vouched peer's key.
+    func bindVouchedSigningKey(_ signingKey: Data, forFingerprint fingerprint: String)
     /// Verified fingerprints ordered most recently verified first.
     func recentlyVerifiedFingerprints(limit: Int, excluding fingerprint: String) -> [String]
     /// Stores an accepted vouch (identity manager enforces the storage gates).
@@ -42,6 +49,14 @@ protocol ChatVouchContext: AnyObject {
     func notifyPeerTrustChanged()
 }
 
+extension ChatVouchContext {
+    func authenticatedSigningKey(forFingerprint fingerprint: String) -> Data? {
+        signingKey(forFingerprint: fingerprint)
+    }
+
+    func bindVouchedSigningKey(_ signingKey: Data, forFingerprint fingerprint: String) {}
+}
+
 extension ChatViewModel: ChatVouchContext {
     // `getFingerprint(for:)` and `isVerifiedFingerprint(_:)` are shared
     // requirements with the verification context and satisfied by existing
@@ -50,6 +65,14 @@ extension ChatViewModel: ChatVouchContext {
 
     func signingKey(forFingerprint fingerprint: String) -> Data? {
         identityManager.signingPublicKey(forFingerprint: fingerprint)
+    }
+
+    func authenticatedSigningKey(forFingerprint fingerprint: String) -> Data? {
+        identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint)
+    }
+
+    func bindVouchedSigningKey(_ signingKey: Data, forFingerprint fingerprint: String) {
+        identityManager.bindAuthenticatedSigningPublicKey(signingKey, fingerprint: fingerprint)
     }
 
     func recentlyVerifiedFingerprints(limit: Int, excluding fingerprint: String) -> [String] {
@@ -202,7 +225,8 @@ final class ChatVouchCoordinator {
             // be anchored to a concrete identity; skip the rest.
             guard let fingerprintData = Data(hexString: candidate),
                   fingerprintData.count == VouchAttestation.fingerprintSize,
-                  let signingKey = context.signingKey(forFingerprint: candidate),
+                  let signingKey = context.authenticatedSigningKey(forFingerprint: candidate)
+                      ?? context.signingKey(forFingerprint: candidate),
                   signingKey.count == VouchAttestation.signingKeySize,
                   let attestation = VouchAttestation.build(
                       voucheeFingerprint: fingerprintData,
@@ -240,7 +264,9 @@ final class ChatVouchCoordinator {
             )
             return
         }
-        guard let senderSigningKey = context.signingKey(forFingerprint: senderFingerprint) else {
+        let senderSigningKey = context.authenticatedSigningKey(forFingerprint: senderFingerprint)
+            ?? context.signingKey(forFingerprint: senderFingerprint)
+        guard let senderSigningKey else {
             SecureLogger.debug(
                 "🪪 No signing key for vouching peer \(peerID.id.prefix(8))…; dropping batch",
                 category: .security
@@ -251,13 +277,34 @@ final class ChatVouchCoordinator {
         var acceptedCount = 0
         for attestation in VouchAttestation.decodeList(from: payload) {
             guard attestation.verifySignature(voucherSigningKey: senderSigningKey),
-                  !attestation.isExpired(now: now) else { continue }
+                  !attestation.isExpired(now: now),
+                  attestation.voucheeSigningKey.count == VouchAttestation.signingKeySize,
+                  (try? Curve25519.Signing.PublicKey(rawRepresentation: attestation.voucheeSigningKey)) != nil else {
+                continue
+            }
+            let voucheeFingerprint = attestation.voucheeFingerprintHex.lowercased()
+            if let existingAuthKey = context.authenticatedSigningKey(forFingerprint: voucheeFingerprint),
+               existingAuthKey != attestation.voucheeSigningKey {
+                SecureLogger.warning(
+                    "🪪 Rejecting vouch for \(voucheeFingerprint.prefix(8))… from \(senderFingerprint.prefix(8))…: attested signing key conflicts with authenticated key",
+                    category: .security
+                )
+                continue
+            }
             let stored = context.recordVouch(
-                voucheeFingerprint: attestation.voucheeFingerprintHex,
+                voucheeFingerprint: voucheeFingerprint,
                 voucherFingerprint: senderFingerprint,
                 timestamp: attestation.timestamp
             )
-            if stored { acceptedCount += 1 }
+            if stored {
+                if context.authenticatedSigningKey(forFingerprint: voucheeFingerprint) == nil {
+                    context.bindVouchedSigningKey(
+                        attestation.voucheeSigningKey,
+                        forFingerprint: voucheeFingerprint
+                    )
+                }
+                acceptedCount += 1
+            }
         }
 
         if acceptedCount > 0 {

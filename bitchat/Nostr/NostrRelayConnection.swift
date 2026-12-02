@@ -103,6 +103,13 @@ struct NostrRelayManagerDependencies {
     /// the user has no 1:1 mutual favorites and no location permission.
     var hasNostrGroups: () -> Bool = { false }
     var hasNostrGroupsPublisher: AnyPublisher<Bool, Never> = Empty().eraseToAnyPublisher()
+    /// Per-context session factory isolating `.nostrDM`, `.nostrGeo(geohash)`,
+    /// and `.nostrCourier` onto separate SOCKS5 circuits and WebSocket pools.
+    /// Falls back to `makeSession()` when nil (existing unit-test harnesses).
+    var makeSessionForContext: ((TorURLSession.IsolationContext) -> NostrRelaySessionProtocol)? = nil
+    /// Evicts a cached session when a dynamic isolation context (e.g. a departed
+    /// `.nostrGeo` channel) tears down all its sockets.
+    var evictSessionForContext: ((TorURLSession.IsolationContext) -> Void)? = nil
 }
 
 extension NostrRelayManagerDependencies {
@@ -124,7 +131,7 @@ extension NostrRelayManagerDependencies {
                     completion(ready)
                 }
             },
-            makeSession: { URLSessionAdapter(base: TorURLSession.shared.session(for: .nostr)) },
+            makeSession: { URLSessionAdapter(base: TorURLSession.shared.session(for: .nostrDM)) },
             scheduleAfter: { delay, action in
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
             },
@@ -136,7 +143,13 @@ extension NostrRelayManagerDependencies {
             },
             selectedChannelPublisher: LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher(),
             hasNostrGroups: { NetworkActivationService.shared.hasNostrGroups },
-            hasNostrGroupsPublisher: NetworkActivationService.shared.$hasNostrGroups.eraseToAnyPublisher()
+            hasNostrGroupsPublisher: NetworkActivationService.shared.$hasNostrGroups.eraseToAnyPublisher(),
+            makeSessionForContext: { context in
+                URLSessionAdapter(base: TorURLSession.shared.session(for: context))
+            },
+            evictSessionForContext: { context in
+                TorURLSession.shared.evictSession(for: context)
+            }
         )
     }
 }
