@@ -172,16 +172,22 @@ extension CashuWalletStore {
                 }
 
                 // 1. Try NUT-09 /v1/restore to recover signatures if the mint already executed the swap.
+                // Distinguish `restoreConfirmedEmpty` (`true` ONLY when `/v1/restore` returned HTTP 200
+                // with an empty `signatures` list, meaning a NUT-09 mint authoritatively confirmed it
+                // never signed our blinded outputs) from `restoreUnavailable` (HTTP 404, 501, or any
+                // transient error where discarding `PendingSwapIntent` on `.spent` inputs would destroy
+                // the blinded output secrets needed to recover funds once `/v1/restore` is healthy).
                 let outputs = intent.drafts.map(\.blindedMessage)
                 let restoredPairs: [(CashuBlindedMessage, CashuBlindSignature)]
+                let restoreConfirmedEmpty: Bool
+                var restoreFailure: Error?
                 do {
                     restoredPairs = try await mintClient.restore(mintURL: canonicalMint, outputs: outputs)
-                } catch let error as CashuMintError {
-                    if case .httpError(let code) = error, code == 404 || code == 501 {
-                        restoredPairs = []
-                    } else {
-                        throw error
-                    }
+                    restoreConfirmedEmpty = restoredPairs.isEmpty
+                } catch {
+                    restoredPairs = []
+                    restoreConfirmedEmpty = false
+                    restoreFailure = error
                 }
                 guard wipeGeneration == gen else { return }
                 guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
@@ -294,7 +300,8 @@ extension CashuWalletStore {
                     continue
                 }
 
-                // 2. `/v1/restore` returned `[]`: inspect input proof states via NUT-07 `/v1/checkstate`.
+                // 2. `/v1/restore` returned `[]` (confirmed empty) or failed (`restoreConfirmedEmpty == false`):
+                // inspect input proof states via NUT-07 `/v1/checkstate`.
                 var yBySecret: [String: String] = [:]
                 var ys: [String] = []
                 for input in intent.inputProofs {
@@ -304,7 +311,12 @@ extension CashuWalletStore {
                     yBySecret[input.secret] = yHex
                     ys.append(yHex)
                 }
-                guard yBySecret.count == intent.inputProofs.count, !ys.isEmpty else { continue }
+                guard yBySecret.count == intent.inputProofs.count, !ys.isEmpty else {
+                    if let restoreFailure {
+                        lastSyncError = restoreFailure.localizedDescription
+                    }
+                    continue
+                }
                 let rawStates = try await mintClient.checkStates(mintURL: canonicalMint, ys: ys)
                 guard wipeGeneration == gen else { return }
                 guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
@@ -324,6 +336,9 @@ extension CashuWalletStore {
                     return state == .pending
                 }
                 if hasPendingOrMissing {
+                    if let restoreFailure {
+                        lastSyncError = restoreFailure.localizedDescription
+                    }
                     continue
                 }
 
@@ -337,11 +352,26 @@ extension CashuWalletStore {
                 }
 
                 if spentInputs.isEmpty {
-                    // Mint definitely never executed this swap; restore untracked inputs as pendingClaim.
-                    var existingIDs = Set(proofs.map(\.id))
+                    // Every input is `.unspent` (and none `.pending`): the mint definitely never
+                    // executed this swap (safe even when `/v1/restore` was unavailable). Unlock
+                    // inputs, restore any untracked inputs as `.pendingClaim`, and remove intent.
+                    var indexByID = Dictionary(
+                        uniqueKeysWithValues: proofs.enumerated().map { ($0.element.id, $0.offset) }
+                    )
                     for p in intent.inputProofs {
                         let pid = StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: p.id, secret: p.secret)
-                        if existingIDs.insert(pid).inserted {
+                        if let idx = indexByID[pid] {
+                            if proofs[idx].status == .spent {
+                                if proofs[idx].sentTokenID != nil {
+                                    proofs[idx].status = .pendingSend
+                                } else if proofs[idx].claimTransactionID != nil {
+                                    proofs[idx].status = .pendingClaim
+                                } else {
+                                    proofs[idx].status = .unspent
+                                }
+                            }
+                        } else {
+                            indexByID[pid] = proofs.count
                             proofs.append(StoredCashuProof(
                                 mintURL: canonicalMint,
                                 unit: intent.unit,
@@ -355,9 +385,64 @@ extension CashuWalletStore {
                     }
                     pendingSwaps.removeAll { $0.id == intent.id }
                     persistToDisk()
+                } else if !restoreConfirmedEmpty {
+                    // `/v1/restore` was unavailable (e.g. HTTP 404, 501, 5xx, or transient error)
+                    // while at least one input is `.spent`! Do NOT discard `PendingSwapIntent`'s
+                    // recovery outputs (`drafts`, `mintURL`, `keysetID`, `spentInputs`) so a later
+                    // healthy `/v1/restore` recovers the user's funds.
+                    // If co-batched genuinely `.unspent` inputs were present alongside `.spent` inputs,
+                    // unlock ONLY those `.unspent` inputs while retaining `spentInputs` and ALL `drafts`.
+                    if let restoreFailure {
+                        lastSyncError = restoreFailure.localizedDescription
+                    }
+                    if !unspentInputs.isEmpty,
+                       let intentIdx = pendingSwaps.firstIndex(where: { $0.id == intent.id }) {
+                        var indexByID = Dictionary(
+                            uniqueKeysWithValues: proofs.enumerated().map { ($0.element.id, $0.offset) }
+                        )
+                        for p in unspentInputs {
+                            let pid = StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: p.id, secret: p.secret)
+                            if let idx = indexByID[pid] {
+                                if proofs[idx].status == .spent {
+                                    if proofs[idx].sentTokenID != nil {
+                                        proofs[idx].status = .pendingSend
+                                    } else if proofs[idx].claimTransactionID != nil {
+                                        proofs[idx].status = .pendingClaim
+                                    } else {
+                                        proofs[idx].status = .unspent
+                                    }
+                                }
+                            } else {
+                                let restoredUnspent = StoredCashuProof(
+                                    mintURL: canonicalMint,
+                                    unit: intent.unit,
+                                    proof: p,
+                                    status: .pendingClaim,
+                                    dleqVerifiedOffline: false,
+                                    addedAt: now(),
+                                    sentTokenID: nil
+                                )
+                                indexByID[pid] = proofs.count
+                                proofs.append(restoredUnspent)
+                            }
+                        }
+                        pendingSwaps[intentIdx] = PendingSwapIntent(
+                            id: intent.id,
+                            mintURL: canonicalMint,
+                            unit: intent.unit,
+                            keysetID: intent.keysetID,
+                            inputProofs: spentInputs,
+                            drafts: intent.drafts,
+                            createdAt: intent.createdAt
+                        )
+                        if !persistToDisk() {
+                            SecureLogger.warning("CashuWallet: failed to persist narrowed pending swap intent", category: .session)
+                        }
+                    }
                 } else {
-                    // `/v1/restore` returned `[]` and at least one input is `.spent` (none `.pending`):
-                    // our atomic swap did not execute at the mint because `spentInputs` were spent elsewhere.
+                    // `restoreConfirmedEmpty == true` (`/v1/restore` returned HTTP 200 `[]`) and at least
+                    // one input is `.spent` (none `.pending`): our atomic swap did not execute at the mint
+                    // because `spentInputs` were spent elsewhere.
                     // First restore/unlock any co-batched genuinely `.unspent` inputs so transaction
                     // reconciliation sees remaining unspent/pending proofs accurately.
                     var indexByID = Dictionary(

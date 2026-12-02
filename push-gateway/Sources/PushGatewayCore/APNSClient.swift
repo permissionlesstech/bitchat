@@ -57,9 +57,30 @@ public enum APNSDeliveryResult: Equatable, Sendable {
     case delivered
     case invalidToken(reason: String)
     case failed(statusCode: Int, reason: String)
+
+    /// Returns `true` when the failure is transient (`5xx`, `429`, `408`, `400 IdleTimeout`,
+    /// or `403 ExpiredProviderToken`) and safe to retry on subsequent relay arrivals or
+    /// short asynchronous backoff.
+    public var isTransientFailure: Bool {
+        switch self {
+        case .delivered, .invalidToken:
+            return false
+        case .failed(let statusCode, let reason):
+            if statusCode == 429 || statusCode == 408 || (500...599).contains(statusCode) {
+                return true
+            }
+            if statusCode == 400 && reason == "IdleTimeout" {
+                return true
+            }
+            if statusCode == 403 && reason == "ExpiredProviderToken" {
+                return true
+            }
+            return false
+        }
+    }
 }
 
-public enum APNSError: Error, LocalizedError {
+public enum APNSError: Error, Equatable, Sendable, LocalizedError {
     case invalidPEMKey
     case invalidDeviceToken
 

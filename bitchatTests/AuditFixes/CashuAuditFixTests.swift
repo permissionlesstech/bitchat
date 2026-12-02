@@ -36,9 +36,22 @@ private final class AuditTestMint: CashuMintClientProtocol, @unchecked Sendable 
     private var issuedSignaturesByB: [String: (CashuBlindedMessage, CashuBlindSignature)] = [:]
     private var omittedKeyAmounts: Set<Int> = []
     private var _swapCallCount = 0
+    private var _isOffline = false
+    private var _dropNextSwapResponse = false
+    private var _restoreError: CashuMintError?
 
-    var isOffline: Bool = false
-    var dropNextSwapResponse: Bool = false
+    var isOffline: Bool {
+        get { lock.withLock { _isOffline } }
+        set { lock.withLock { _isOffline = newValue } }
+    }
+    var dropNextSwapResponse: Bool {
+        get { lock.withLock { _dropNextSwapResponse } }
+        set { lock.withLock { _dropNextSwapResponse = newValue } }
+    }
+    var restoreError: CashuMintError? {
+        get { lock.withLock { _restoreError } }
+        set { lock.withLock { _restoreError = newValue } }
+    }
     var swapCallCount: Int { lock.withLock { _swapCallCount } }
 
     init(amounts: [Int] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]) throws {
@@ -171,8 +184,8 @@ private final class AuditTestMint: CashuMintClientProtocol, @unchecked Sendable 
             return sig
         }
         let shouldDrop = lock.withLock { () -> Bool in
-            let drop = dropNextSwapResponse
-            dropNextSwapResponse = false
+            let drop = _dropNextSwapResponse
+            _dropNextSwapResponse = false
             return drop
         }
         if shouldDrop {
@@ -215,6 +228,9 @@ private final class AuditTestMint: CashuMintClientProtocol, @unchecked Sendable 
         outputs: [CashuBlindedMessage]
     ) async throws -> [(CashuBlindedMessage, CashuBlindSignature)] {
         if isOffline { throw CashuMintError.torUnavailable }
+        if let err = restoreError {
+            throw err
+        }
         return lock.withLock {
             outputs.compactMap { issuedSignaturesByB[$0.B_.lowercased()] }
         }
@@ -909,5 +925,230 @@ struct CashuAuditFixTests {
 
         let migratedSend = try await migratedStore.prepareSendToken(amount: 12, unit: "sat", allowOnlineSplit: false)
         #expect(try CashuProtocol.decodeTokens(from: migratedSend).first?.totalAmount == 12)
+    }
+
+    // MARK: - 8. [CODEX #1 — RELEASE BLOCKER] PendingSwapIntent Retention on /v1/restore HTTP 404/501
+
+    @Test("CODEX #1: recoverPendingSwaps retains recovery outputs across /v1/restore 404 & 501 + disk restart when inputs are .spent, then recovers full 8-unit balance")
+    @MainActor
+    func recoverPendingSwapsRetainsIntentOnRestore404And501UntilHealthyRestoreRecoversFunds() async throws {
+        let mintURL = "https://mint.example.com"
+
+        // Exercise both HTTP 404 and HTTP 501 across full 8-unit split swaps AND inbound claim swaps.
+        for transientCode in [404, 501] {
+            let mint = try AuditTestMint()
+            let keychain = LockableKeychainMock()
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-codex1-split-\(transientCode)-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let fileStore = makeFileStore(in: tempDir)
+            let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+
+            // 1. Fund wallet with an 8-sat `.unspent` proof.
+            _ = try await store.claimToken(
+                try CashuProtocol.encodeV4Token(CashuToken(
+                    mintURL: mintURL,
+                    unit: "sat",
+                    memo: nil,
+                    proofs: [try mint.mintProof(amount: 8)]
+                )),
+                attemptOnlineSwap: true
+            )
+            #expect(store.spendableBalance(unit: "sat") == 8)
+
+            // 2. Mint completes an 8-unit online split swap (8 -> 3 + 5 = [1, 2, 1, 4]) and drops the reply.
+            mint.dropNextSwapResponse = true
+            await #expect(throws: CashuWalletError.self) {
+                _ = try await store.prepareSendToken(amount: 3, unit: "sat", allowOnlineSplit: true)
+            }
+            #expect(store.pendingSwaps.count == 1)
+            let expectedDraftCount = try #require(store.pendingSwaps.first?.drafts.count)
+            #expect(expectedDraftCount == 4)
+
+            // 3. `/v1/restore` temporarily returns HTTP 404 / 501 while `/v1/checkstate` reports inputs `.spent`.
+            //    `syncPendingWithMints()` MUST retain `PendingSwapIntent` and its blinded output secrets!
+            mint.restoreError = .httpError(transientCode)
+            await store.syncPendingWithMints()
+            #expect(store.pendingSwaps.count == 1)
+            #expect(store.pendingSwaps.first?.drafts.count == expectedDraftCount)
+
+            // 4. Restart wallet from disk while `/v1/restore` still fails -> intent survives on disk!
+            let restartedWhileBroken = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+            #expect(restartedWhileBroken.pendingSwaps.count == 1)
+            await restartedWhileBroken.syncPendingWithMints()
+            #expect(restartedWhileBroken.pendingSwaps.count == 1)
+
+            // 5. Restart wallet from disk again, restore healthy `/v1/restore`, and call `syncPendingWithMints()`.
+            //    Full 8-unit balance MUST be recovered, and the intent is removed ONLY after recovery!
+            mint.restoreError = nil
+            let recoveredStore = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+            #expect(recoveredStore.pendingSwaps.count == 1)
+            await recoveredStore.syncPendingWithMints()
+
+            #expect(recoveredStore.spendableBalance(unit: "sat") == 8)
+            #expect(recoveredStore.pendingSwaps.isEmpty)
+
+            // Persisted recovered state survives subsequent cold restarts cleanly.
+            let verifiedReload = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+            #expect(verifiedReload.spendableBalance(unit: "sat") == 8)
+            #expect(verifiedReload.pendingSwaps.isEmpty)
+        }
+
+        // Also verify inbound 8-unit `claimToken` swap with dropped reply + 404 -> 501 -> disk restart -> healthy restore:
+        do {
+            let mint = try AuditTestMint()
+            let keychain = LockableKeychainMock()
+            let claimDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-codex1-claim-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: claimDir) }
+            let fileStore = makeFileStore(in: claimDir)
+            let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+
+            let inboundToken = try CashuProtocol.encodeV4Token(CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: "codex1-inbound-8",
+                proofs: [try mint.mintProof(amount: 8)]
+            ))
+            mint.dropNextSwapResponse = true
+            let claimOutcome = try await store.claimToken(inboundToken, attemptOnlineSwap: true)
+            if case .savedOfflinePendingSwap(let amount, _, _, _) = claimOutcome {
+                #expect(amount == 8)
+            } else {
+                Issue.record("Expected savedOfflinePendingSwap when swap response dropped")
+            }
+            #expect(store.pendingSwaps.count == 1)
+
+            mint.restoreError = .httpError(404)
+            await store.syncPendingWithMints()
+            #expect(store.pendingSwaps.count == 1)
+
+            let restarted501 = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+            mint.restoreError = .httpError(501)
+            await restarted501.syncPendingWithMints()
+            #expect(restarted501.pendingSwaps.count == 1)
+
+            mint.restoreError = nil
+            let restartedHealthy = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+            await restartedHealthy.syncPendingWithMints()
+            #expect(restartedHealthy.spendableBalance(unit: "sat") == 8)
+            #expect(restartedHealthy.pendingSwaps.isEmpty)
+            let rxTx = try #require(restartedHealthy.transactions.first(where: { $0.memo == "codex1-inbound-8" }))
+            #expect(rxTx.state == .confirmed)
+        }
+    }
+
+    @Test("CODEX #1: co-batched .unspent proofs unlock under /v1/restore 404/501 without discarding outputs, allUnspent unlocks, and HTTP 200 [] cleans up double-spent inputs")
+    @MainActor
+    func recoverPendingSwapsCoBatchedUnlockAllUnspentAndConfirmedEmptyBehavior() async throws {
+        let mintURL = "https://mint.example.com"
+        let mint = try AuditTestMint()
+        let keychain = LockableKeychainMock()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-codex1-mixed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileStore = makeFileStore(in: tempDir)
+        let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+
+        // Seed 32-sat `.unspent` proof in wallet.
+        _ = try await store.claimToken(
+            try CashuProtocol.encodeV4Token(CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: nil,
+                proofs: [try mint.mintProof(amount: 32)]
+            )),
+            attemptOnlineSwap: true
+        )
+        let unspent32 = try #require(store.proofs.first(where: { $0.status == .unspent && $0.proof.amount == 32 }))
+
+        // 1. `allUnspent` while `/v1/restore` returns 404: swap definitely never executed -> safe to unlock & remove intent!
+        let neverSwappedDraft = try CashuProtocol.blindMessage(amount: 32, keysetID: mint.keysetID)
+        store.pendingSwaps = [
+            CashuWalletStore.PendingSwapIntent(
+                id: "intent-all-unspent-404",
+                mintURL: mintURL,
+                unit: "sat",
+                keysetID: mint.keysetID,
+                inputProofs: [unspent32.proof],
+                drafts: [
+                    .init(
+                        amount: 32,
+                        keysetID: mint.keysetID,
+                        secret: neverSwappedDraft.secret,
+                        blindingFactorHex: neverSwappedDraft.blindingFactor.hexEncodedString(),
+                        blindedMessageB_: neverSwappedDraft.message.B_
+                    )
+                ],
+                createdAt: Date()
+            )
+        ]
+        #expect(store.spendableBalance(unit: "sat") == 0)
+        mint.restoreError = .httpError(404)
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.spendableBalance(unit: "sat") == 32)
+
+        // 2. Co-batched `.spent` (8 sat) + genuinely `.unspent` (32 sat) while `/v1/restore` returns 501:
+        //    - 32-sat co-batched `.unspent` proof unlocks immediately (`spendableBalance == 32`)
+        //    - `PendingSwapIntent` retains the `.spent` 8-sat input AND ALL output `drafts`!
+        let spent8 = try mint.mintProof(amount: 8)
+        _ = try await store.claimToken(
+            try CashuProtocol.encodeV4Token(CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: "double-spent-8",
+                proofs: [spent8]
+            )),
+            attemptOnlineSwap: false
+        )
+        mint.markSpent(secret: spent8.secret)
+        let outDraft32 = try CashuProtocol.blindMessage(amount: 32, keysetID: mint.keysetID)
+        let outDraft8 = try CashuProtocol.blindMessage(amount: 8, keysetID: mint.keysetID)
+        store.pendingSwaps = [
+            CashuWalletStore.PendingSwapIntent(
+                id: "intent-cobatched-501",
+                mintURL: mintURL,
+                unit: "sat",
+                keysetID: mint.keysetID,
+                inputProofs: [spent8, unspent32.proof],
+                drafts: [
+                    .init(
+                        amount: 32,
+                        keysetID: mint.keysetID,
+                        secret: outDraft32.secret,
+                        blindingFactorHex: outDraft32.blindingFactor.hexEncodedString(),
+                        blindedMessageB_: outDraft32.message.B_
+                    ),
+                    .init(
+                        amount: 8,
+                        keysetID: mint.keysetID,
+                        secret: outDraft8.secret,
+                        blindingFactorHex: outDraft8.blindingFactor.hexEncodedString(),
+                        blindedMessageB_: outDraft8.message.B_
+                    )
+                ],
+                createdAt: Date()
+            )
+        ]
+        #expect(store.spendableBalance(unit: "sat") == 0)
+
+        mint.restoreError = .httpError(501)
+        await store.syncPendingWithMints()
+
+        // Co-batched 32-sat `.unspent` proof is unlocked, while `spent8` and ALL 2 output drafts stay retained!
+        #expect(store.spendableBalance(unit: "sat") == 32)
+        #expect(store.pendingSwaps.count == 1)
+        let narrowed = try #require(store.pendingSwaps.first)
+        #expect(narrowed.inputProofs.map(\.secret) == [spent8.secret])
+        #expect(narrowed.drafts.count == 2)
+
+        // 3. Once `/v1/restore` returns HTTP 200 `[]` (`restoreConfirmedEmpty == true`),
+        //    the truly double-spent 8-sat input is marked `.spent`, its offline claim tx `.failed`,
+        //    and the intent is cleanly removed!
+        mint.restoreError = nil
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.spendableBalance(unit: "sat") == 32)
+        #expect(store.proofs.contains { $0.proof.secret == spent8.secret && $0.status == .spent })
+        let failedTx = try #require(store.transactions.first(where: { $0.memo == "double-spent-8" }))
+        #expect(failedTx.state == .failed)
     }
 }

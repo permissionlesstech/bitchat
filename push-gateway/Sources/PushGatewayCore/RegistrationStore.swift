@@ -199,6 +199,9 @@ public final class RegistrationStore: @unchecked Sendable {
     private var devicesByPubkey: [String: [DeviceRegistration]] = [:]
     private var tombstones: [String: Date] = [:]
     private var seenEventTimestamps: [String: Date] = [:]
+    private var seenKeysByEventID: [String: Set<String>] = [:]
+    private var inFlightDeliveries: [String: Date] = [:]
+    private var inFlightKeysByEventID: [String: Set<String>] = [:]
     private var pubkeySetGeneration: UInt64 = 1
     private var lastPruneAt: Date?
     private var isDirty = false
@@ -206,6 +209,7 @@ public final class RegistrationStore: @unchecked Sendable {
     private var completedDiskWrites = 0
     private static let maxSeenEvents = 8192
     private static let maxDevicesPerPubkey = 8
+    private static let inFlightDeliveryTTL: TimeInterval = 60
 
     public init(
         persistenceURL: URL? = nil,
@@ -442,11 +446,11 @@ public final class RegistrationStore: @unchecked Sendable {
                 guard !eventID.isEmpty, !isSeenEventExpired(seenAt, at: current) else { continue }
                 if let existing = seenEventTimestamps[eventID] {
                     if seenAt > existing {
-                        seenEventTimestamps[eventID] = seenAt
+                        insertSeenKeyLocked(eventID, at: seenAt)
                         mutated = true
                     }
                 } else {
-                    seenEventTimestamps[eventID] = seenAt
+                    insertSeenKeyLocked(eventID, at: seenAt)
                     mutated = true
                 }
             }
@@ -704,6 +708,167 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
+    /// Canonical per-device delivery dedup key (`"<eventID>:<deviceToken>"`).
+    public static func deliveryKey(eventID: String, deviceToken: String) -> String {
+        "\(eventID.lowercased()):\(deviceToken.lowercased())"
+    }
+
+    private static func baseEventID(fromSeenKey key: String) -> String {
+        if let colon = key.lastIndex(of: ":") {
+            return String(key[..<colon]).lowercased()
+        }
+        return key.lowercased()
+    }
+
+    private func insertSeenKeyLocked(_ key: String, at timestamp: Date) {
+        seenEventTimestamps[key] = timestamp
+        seenKeysByEventID[Self.baseEventID(fromSeenKey: key), default: []].insert(key)
+    }
+
+    private func removeSeenKeyLocked(_ key: String) {
+        seenEventTimestamps.removeValue(forKey: key)
+        let base = Self.baseEventID(fromSeenKey: key)
+        if var set = seenKeysByEventID[base] {
+            set.remove(key)
+            if set.isEmpty {
+                seenKeysByEventID.removeValue(forKey: base)
+            } else {
+                seenKeysByEventID[base] = set
+            }
+        }
+    }
+
+    private func rebuildSeenIndexLocked() {
+        var rebuilt: [String: Set<String>] = [:]
+        rebuilt.reserveCapacity(seenEventTimestamps.count)
+        for key in seenEventTimestamps.keys {
+            rebuilt[Self.baseEventID(fromSeenKey: key), default: []].insert(key)
+        }
+        seenKeysByEventID = rebuilt
+    }
+
+    private func insertInFlightKeyLocked(_ key: String, at timestamp: Date) {
+        inFlightDeliveries[key] = timestamp
+        inFlightKeysByEventID[Self.baseEventID(fromSeenKey: key), default: []].insert(key)
+    }
+
+    private func removeInFlightKeyLocked(_ key: String) {
+        inFlightDeliveries.removeValue(forKey: key)
+        let base = Self.baseEventID(fromSeenKey: key)
+        if var set = inFlightKeysByEventID[base] {
+            set.remove(key)
+            if set.isEmpty {
+                inFlightKeysByEventID.removeValue(forKey: base)
+            } else {
+                inFlightKeysByEventID[base] = set
+            }
+        }
+    }
+
+    private func isInFlightExpired(_ startedAt: Date, at date: Date) -> Bool {
+        date.timeIntervalSince(startedAt) >= Self.inFlightDeliveryTTL
+    }
+
+    private func pruneInFlightLocked(at date: Date) {
+        for (pairKey, startedAt) in Array(inFlightDeliveries) where isInFlightExpired(startedAt, at: date) {
+            removeInFlightKeyLocked(pairKey)
+        }
+        if inFlightDeliveries.count > Self.maxSeenEvents {
+            let overflow = inFlightDeliveries.count - Self.maxSeenEvents
+            let oldest = inFlightDeliveries
+                .sorted { $0.value < $1.value }
+                .prefix(overflow)
+            for (pairKey, _) in oldest {
+                removeInFlightKeyLocked(pairKey)
+            }
+        }
+    }
+
+    private func hasUnexpiredDeliveredLocked(eventID cleanEvent: String, deviceToken cleanToken: String, at current: Date) -> Bool {
+        let pairKey = Self.deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
+        if let deliveredAt = seenEventTimestamps[pairKey] {
+            if !isSeenEventExpired(deliveredAt, at: current) {
+                return true
+            }
+            removeSeenKeyLocked(pairKey)
+        }
+        // Honor legacy/global event markers written via `markEventSeenIfNew`.
+        for globalCandidate in [cleanEvent, cleanEvent.lowercased()] {
+            if let globalSeenAt = seenEventTimestamps[globalCandidate] {
+                if !isSeenEventExpired(globalSeenAt, at: current) {
+                    return true
+                }
+                removeSeenKeyLocked(globalCandidate)
+            }
+        }
+        return false
+    }
+
+    /// Atomically claims in-flight delivery for `(eventID, deviceToken)` when the pair
+    /// has neither been permanently delivered within `seenEventTTL` nor has an active
+    /// in-flight attempt. Returns `false` if already delivered or currently in flight.
+    public func tryBeginDelivery(eventID: String, deviceToken: String, now: Date? = nil) -> Bool {
+        let cleanEvent = eventID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEvent.isEmpty, !cleanToken.isEmpty else { return false }
+        let current = now ?? clock()
+        let pairKey = Self.deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
+        return lock.withLock {
+            pruneInFlightLocked(at: current)
+            guard !hasUnexpiredDeliveredLocked(eventID: cleanEvent, deviceToken: cleanToken, at: current) else {
+                return false
+            }
+            if let startedAt = inFlightDeliveries[pairKey], !isInFlightExpired(startedAt, at: current) {
+                return false
+            }
+            insertInFlightKeyLocked(pairKey, at: current)
+            return true
+        }
+    }
+
+    /// Permanently marks `(eventID, deviceToken)` as delivered (bounded by `seenEventTTL`
+    /// and `maxSeenEvents`, persisted across restarts, and replicated via cluster snapshots),
+    /// clearing any in-flight marker for that pair.
+    public func markDelivered(eventID: String, deviceToken: String, now: Date? = nil) {
+        let cleanEvent = eventID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEvent.isEmpty, !cleanToken.isEmpty else { return }
+        let current = now ?? clock()
+        let pairKey = Self.deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
+        lock.withLock {
+            removeInFlightKeyLocked(pairKey)
+            _ = pruneSeenEventsLocked(at: current)
+            insertSeenKeyLocked(pairKey, at: current)
+            _ = trimSeenEventsLocked()
+            persistLocked()
+        }
+    }
+
+    /// Clears the in-flight marker for `(eventID, deviceToken)` after a transient APNs
+    /// failure (`5xx`, `429`, timeout) so subsequent relay deliveries or backoff retries
+    /// re-attempt ONLY the failed device without double-pushing already-delivered devices.
+    public func clearInFlight(eventID: String, deviceToken: String) {
+        let cleanEvent = eventID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEvent.isEmpty, !cleanToken.isEmpty else { return }
+        let pairKey = Self.deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
+        lock.withLock {
+            removeInFlightKeyLocked(pairKey)
+        }
+    }
+
+    /// Returns `true` if `(eventID, deviceToken)` has been permanently marked delivered
+    /// within `seenEventTTL`.
+    public func hasDelivered(eventID: String, deviceToken: String, now: Date? = nil) -> Bool {
+        let cleanEvent = eventID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEvent.isEmpty, !cleanToken.isEmpty else { return false }
+        let current = now ?? clock()
+        return lock.withLock {
+            hasUnexpiredDeliveredLocked(eventID: cleanEvent, deviceToken: cleanToken, at: current)
+        }
+    }
+
     /// Returns `true` the first time `eventID` is seen within `seenEventTTL`,
     /// persisting it so restarts and failovers never re-push already seen events.
     public func markEventSeenIfNew(_ eventID: String, now: Date? = nil) -> Bool {
@@ -711,7 +876,7 @@ public final class RegistrationStore: @unchecked Sendable {
         return lock.withLock {
             _ = pruneSeenEventsLocked(at: current)
             guard seenEventTimestamps[eventID] == nil else { return false }
-            seenEventTimestamps[eventID] = current
+            insertSeenKeyLocked(eventID, at: current)
             _ = trimSeenEventsLocked()
             persistLocked()
             return true
@@ -726,9 +891,26 @@ public final class RegistrationStore: @unchecked Sendable {
 
     public func hasSeenEvent(_ eventID: String, now: Date? = nil) -> Bool {
         let current = now ?? clock()
+        let lower = eventID.lowercased()
         return lock.withLock {
-            guard let seenAt = seenEventTimestamps[eventID] else { return false }
-            return !isSeenEventExpired(seenAt, at: current)
+            if let seenAt = seenEventTimestamps[eventID], !isSeenEventExpired(seenAt, at: current) {
+                return true
+            }
+            if let keys = seenKeysByEventID[lower] {
+                for key in keys {
+                    if let seenAt = seenEventTimestamps[key], !isSeenEventExpired(seenAt, at: current) {
+                        return true
+                    }
+                }
+            }
+            if let inFlightKeys = inFlightKeysByEventID[lower] {
+                for key in inFlightKeys {
+                    if let startedAt = inFlightDeliveries[key], !isInFlightExpired(startedAt, at: current) {
+                        return true
+                    }
+                }
+            }
+            return false
         }
     }
 
@@ -755,8 +937,8 @@ public final class RegistrationStore: @unchecked Sendable {
     @discardableResult
     private func pruneSeenEventsLocked(at date: Date) -> Int {
         var removed = 0
-        for (eventID, seenAt) in seenEventTimestamps where isSeenEventExpired(seenAt, at: date) {
-            seenEventTimestamps.removeValue(forKey: eventID)
+        for (key, seenAt) in Array(seenEventTimestamps) where isSeenEventExpired(seenAt, at: date) {
+            removeSeenKeyLocked(key)
             removed += 1
         }
         return removed
@@ -769,8 +951,8 @@ public final class RegistrationStore: @unchecked Sendable {
         let oldest = seenEventTimestamps
             .sorted { $0.value < $1.value }
             .prefix(overflow)
-        for (eventID, _) in oldest {
-            seenEventTimestamps.removeValue(forKey: eventID)
+        for (key, _) in oldest {
+            removeSeenKeyLocked(key)
         }
         return true
     }
@@ -900,6 +1082,7 @@ public final class RegistrationStore: @unchecked Sendable {
         }
 
         let removedSeenEvents = pruneSeenEventsLocked(at: date)
+        pruneInFlightLocked(at: date)
 
         if (removedDevices > 0 || removedTombstones > 0 || removedSeenEvents > 0) && persistIfChanged {
             persistLocked()
@@ -918,6 +1101,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 devicesByPubkey = decodedSnapshot.devicesByPubkey
                 tombstones = decodedSnapshot.tombstones
                 seenEventTimestamps = decodedSnapshot.seenEventIDs
+                rebuildSeenIndexLocked()
                 pubkeySetGeneration &+= 1
                 _ = trimSeenEventsLocked()
                 _ = trimTombstonesLocked()
@@ -929,6 +1113,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 devicesByPubkey = legacy
                 tombstones = [:]
                 seenEventTimestamps = [:]
+                seenKeysByEventID = [:]
                 pubkeySetGeneration &+= 1
                 _ = pruneLocked(at: current, persistIfChanged: true)
             }

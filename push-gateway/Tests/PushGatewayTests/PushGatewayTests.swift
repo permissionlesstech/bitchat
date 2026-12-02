@@ -2677,6 +2677,280 @@ struct PushGatewayTests {
         )
         #expect(regProbe.statusCode == 401)
     }
+
+    @Test("CODEX #4: 2-device pubkey retries transient 503 device on Relay 2 (and across disk restart) with 0 duplicates to healthy device")
+    func perDeviceDedupRetriesFailed503DeviceOnSecondRelayWithZeroDuplicates() async throws {
+        let baseNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-codex4-\(UUID().uuidString)", isDirectory: true)
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let tokenA = String(repeating: "a", count: 64)
+        let tokenB = String(repeating: "b", count: 64)
+        let recipient = String(repeating: "c", count: 64)
+
+        let deviceBFailing = LockedValue(true)
+        let attemptsByToken = LockedValue<[String: [String]]>([:])
+        let deliveredByToken = LockedValue<[String: [String]]>([:])
+
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let url = req.url ?? URL(string: "https://api.push.apple.com")!
+                let pathToken = url.lastPathComponent.lowercased()
+                let eventID: String
+                if let body = req.httpBody,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let eid = json["event_id"] as? String {
+                    eventID = eid
+                } else {
+                    eventID = "unknown"
+                }
+                attemptsByToken.withLock { map in
+                    map[pathToken, default: []].append(eventID)
+                }
+
+                if pathToken == tokenB && deviceBFailing.value {
+                    let errBody = Data(#"{"reason":"ServiceUnavailable"}"#.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/2", headerFields: nil)!
+                    return (errBody, resp)
+                }
+
+                deliveredByToken.withLock { map in
+                    map[pathToken, default: []].append(eventID)
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/2", headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+
+        let store = RegistrationStore(persistenceURL: persistURL, now: { baseNow })
+        store.register(
+            pubkeyHex: recipient,
+            device: DeviceRegistration(
+                token: tokenA,
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseNow
+            ),
+            now: baseNow
+        )
+        store.register(
+            pubkeyHex: recipient,
+            device: DeviceRegistration(
+                token: tokenB,
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseNow
+            ),
+            now: baseNow
+        )
+
+        // Use fast bounded retries (10ms, 20ms) so all Relay 1 attempts on still-down Device B
+        // exhaust deterministically before Relay 2 arrives after recovery.
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: store,
+            apns: apns,
+            transientRetryDelays: [0.01, 0.02],
+            now: { baseNow }
+        )
+        let relay1 = "wss://relay1.example"
+        let relay2 = "wss://relay2.example"
+        let sub1 = try #require(watcher.attachSimulatedRelay(key: relay1) { _ in })
+        let sub2 = try #require(watcher.attachSimulatedRelay(key: relay2) { _ in })
+        watcher.handleRelayMessage(#"["EOSE","\#(sub1)"]"#, fromRelay: relay1)
+        watcher.handleRelayMessage(#"["EOSE","\#(sub2)"]"#, fromRelay: relay2)
+
+        let freshTS = Int(baseNow.timeIntervalSince1970) - 30
+        let (frame1Relay1, eventID1) = try makeSignedGiftWrapFrame(
+            subID: sub1,
+            recipientPubkeys: [recipient],
+            createdAt: freshTS,
+            content: "codex4-dm-1"
+        )
+        let parsed1 = try #require(JSONSerialization.jsonObject(with: Data(frame1Relay1.utf8)) as? [Any])
+
+        // 1. Relay 1 delivers `eventID1`: Device A succeeds (200), Device B fails (503 x 3 attempts).
+        watcher.handleRelayMessage(frame1Relay1, fromRelay: relay1)
+        try await waitUntil {
+            store.hasDelivered(eventID: eventID1, deviceToken: tokenA, now: baseNow)
+                && (attemptsByToken.value[tokenB]?.count ?? 0) == 3
+        }
+        // Give final attempt's defer/clearInFlight a turn to settle.
+        await Task.yield()
+
+        #expect(deliveredByToken.value[tokenA] == [eventID1])
+        #expect(attemptsByToken.value[tokenA] == [eventID1])
+        #expect(deliveredByToken.value[tokenB] == nil)
+        #expect(!store.hasDelivered(eventID: eventID1, deviceToken: tokenB, now: baseNow))
+
+        // Verify per-device delivery marker persists across disk restart before Relay 2 arrives!
+        store.flush()
+        let reloadedStore = RegistrationStore(persistenceURL: persistURL, now: { baseNow })
+        #expect(reloadedStore.hasDelivered(eventID: eventID1, deviceToken: tokenA, now: baseNow))
+        #expect(!reloadedStore.hasDelivered(eventID: eventID1, deviceToken: tokenB, now: baseNow))
+
+        // 2. Recover Device B (200) and have Relay 2 deliver the SAME `eventID1` on the reloaded store!
+        let restartedWatcher = RelayWatcher(
+            relayURLs: [],
+            store: reloadedStore,
+            apns: apns,
+            transientRetryDelays: [0.01, 0.02],
+            now: { baseNow }
+        )
+        let restartedSub2 = try #require(restartedWatcher.attachSimulatedRelay(key: relay2) { _ in })
+        restartedWatcher.handleRelayMessage(#"["EOSE","\#(restartedSub2)"]"#, fromRelay: relay2)
+        let restartedRelay2Data = try JSONSerialization.data(
+            withJSONObject: ["EVENT", restartedSub2, parsed1[2]],
+            options: [.withoutEscapingSlashes]
+        )
+        let restartedRelay2Frame = try #require(String(bytes: restartedRelay2Data, encoding: .utf8))
+
+        deviceBFailing.value = false
+        restartedWatcher.handleRelayMessage(restartedRelay2Frame, fromRelay: relay2)
+
+        try await waitUntil {
+            reloadedStore.hasDelivered(eventID: eventID1, deviceToken: tokenB, now: baseNow)
+        }
+
+        // Device B received the recovered alert, and Device A received ZERO duplicates!
+        #expect(deliveredByToken.value[tokenB] == [eventID1])
+        #expect(deliveredByToken.value[tokenA] == [eventID1])
+        #expect(attemptsByToken.value[tokenA] == [eventID1])
+
+        // Re-delivering `eventID1` again after both devices succeeded produces ZERO further APNs calls.
+        let attemptsSnapshotAfterRecovery = attemptsByToken.value
+        restartedWatcher.handleRelayMessage(restartedRelay2Frame, fromRelay: relay2)
+        await Task.yield()
+        #expect(attemptsByToken.value == attemptsSnapshotAfterRecovery)
+
+        // 3. A fresh event (`eventID2`) reaches BOTH Device A and Device B cleanly!
+        let (freshFrame, eventID2) = try makeSignedGiftWrapFrame(
+            subID: restartedSub2,
+            recipientPubkeys: [recipient],
+            createdAt: freshTS + 1,
+            content: "codex4-dm-2"
+        )
+        restartedWatcher.handleRelayMessage(freshFrame, fromRelay: relay2)
+        try await waitUntil {
+            reloadedStore.hasDelivered(eventID: eventID2, deviceToken: tokenA, now: baseNow)
+                && reloadedStore.hasDelivered(eventID: eventID2, deviceToken: tokenB, now: baseNow)
+        }
+        #expect(deliveredByToken.value[tokenA] == [eventID1, eventID2])
+        #expect(deliveredByToken.value[tokenB] == [eventID1, eventID2])
+        #expect(attemptsByToken.value[tokenA] == [eventID1, eventID2])
+    }
+
+    @Test("CODEX #4: bounded non-blocking backoff recovers transient 503/429/timeout without second relay while pruning 410 immediately")
+    func relayWatcherBoundedAsyncRetryRecoversSingleRelayTransientFailuresAndSkips410() async throws {
+        let baseNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let tokenHealthy = String(repeating: "1", count: 64)
+        let tokenTransient = String(repeating: "2", count: 64)
+        let tokenDead = String(repeating: "3", count: 64)
+        let recipient = String(repeating: "9", count: 64)
+
+        let transientAttempt = LockedValue(0)
+        let deadAttempts = LockedValue(0)
+        let healthyDeliveries = LockedList<String>()
+        let transientDeliveries = LockedList<String>()
+
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let url = req.url ?? URL(string: "https://api.push.apple.com")!
+                let pathToken = url.lastPathComponent.lowercased()
+                let eventID = (req.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?["event_id"] as? String ?? ""
+
+                if pathToken == tokenHealthy {
+                    healthyDeliveries.append(eventID)
+                    return (Data(), HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/2", headerFields: nil)!)
+                }
+                if pathToken == tokenDead {
+                    deadAttempts.withLock { $0 += 1 }
+                    let body = Data(#"{"reason":"Unregistered"}"#.utf8)
+                    return (body, HTTPURLResponse(url: url, statusCode: 410, httpVersion: "HTTP/2", headerFields: nil)!)
+                }
+                let step = transientAttempt.withLock { count -> Int in
+                    let current = count
+                    count += 1
+                    return current
+                }
+                if step == 0 {
+                    // Attempt 1: HTTP 429 TooManyRequests
+                    let body = Data(#"{"reason":"TooManyRequests"}"#.utf8)
+                    return (body, HTTPURLResponse(url: url, statusCode: 429, httpVersion: "HTTP/2", headerFields: nil)!)
+                }
+                if step == 1 {
+                    // Attempt 2: transient network timeout
+                    throw URLError(.timedOut)
+                }
+                // Attempt 3: succeeds!
+                transientDeliveries.append(eventID)
+                return (Data(), HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/2", headerFields: nil)!)
+            }
+        )
+
+        let store = RegistrationStore(now: { baseNow })
+        for tok in [tokenHealthy, tokenTransient, tokenDead] {
+            store.register(
+                pubkeyHex: recipient,
+                device: DeviceRegistration(
+                    token: tok,
+                    platform: "ios",
+                    bundleID: "chat.bitchat",
+                    sandbox: false,
+                    silentOnly: false,
+                    updatedAt: baseNow
+                ),
+                now: baseNow
+            )
+        }
+
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: store,
+            apns: apns,
+            transientRetryDelays: [0.015, 0.025],
+            now: { baseNow }
+        )
+        let (frame, eventID) = try makeSignedGiftWrapFrame(
+            subID: "sub",
+            recipientPubkeys: [recipient],
+            createdAt: Int(baseNow.timeIntervalSince1970) - 10,
+            content: "single-relay-retry"
+        )
+        watcher.handleRelayMessage(frame)
+
+        try await waitUntil {
+            store.hasDelivered(eventID: eventID, deviceToken: tokenHealthy, now: baseNow)
+                && store.hasDelivered(eventID: eventID, deviceToken: tokenTransient, now: baseNow)
+                && !store.devices(forPubkeyHex: recipient, now: baseNow).contains(where: { $0.token == tokenDead })
+        }
+
+        #expect(healthyDeliveries.snapshot == [eventID])
+        #expect(transientDeliveries.snapshot == [eventID])
+        #expect(transientAttempt.value == 3)
+        // Terminal 410 Unregistered pruned tokenDead immediately with 0 retries!
+        #expect(deadAttempts.value == 1)
+    }
 }
 
 private final class LockedValue<T: Sendable>: @unchecked Sendable {
