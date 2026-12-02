@@ -1181,19 +1181,26 @@ final class NostrRelayManagerTests: XCTestCase {
         }
         XCTAssertTrue(subscriptionsSent)
 
+        let barrierEvent = try makeSignedEvent(content: "invalid-barrier")
         try context.sessionFactory.latestConnection(for: firstRelayURL)?.emitEventMessage(subscriptionID: "events", event: invalidEvent)
+        try context.sessionFactory.latestConnection(for: firstRelayURL)?.emitEventMessage(subscriptionID: "events", event: barrierEvent)
+
+        // Wait until the per-relay serial verifier finishes `invalidEvent` and delivers
+        // `barrierEvent` so `secondRelayURL` cannot race ahead and populate the dedup cache first.
+        let invalidProcessed = await waitUntil {
+            receivedIDs == [barrierEvent.id]
+        }
+        XCTAssertTrue(invalidProcessed)
+
         try context.sessionFactory.latestConnection(for: secondRelayURL)?.emitEventMessage(subscriptionID: "events", event: event)
 
-        // Wait on the DELIVERY-side state (second main hop, after off-main
-        // verification), not just messagesReceived (first main hop) — the
-        // handler only fires after verify + a second hop.
         let genuineDelivered = await waitUntil {
-            context.manager.relays.first(where: { $0.url == firstRelayURL })?.messagesReceived == 1 &&
+            context.manager.relays.first(where: { $0.url == firstRelayURL })?.messagesReceived == 2 &&
             context.manager.relays.first(where: { $0.url == secondRelayURL })?.messagesReceived == 1 &&
-            receivedIDs == [event.id]
+            receivedIDs == [barrierEvent.id, event.id]
         }
         XCTAssertTrue(genuineDelivered)
-        XCTAssertEqual(receivedIDs, [event.id])
+        XCTAssertEqual(receivedIDs, [barrierEvent.id, event.id])
         XCTAssertEqual(context.manager.debugDuplicateInboundEventDropCount, 0)
         XCTAssertEqual(context.manager.debugDuplicateInboundEventDropCount(forSubscriptionID: "events"), 0)
     }
@@ -1229,23 +1236,26 @@ final class NostrRelayManagerTests: XCTestCase {
         }
         XCTAssertTrue(subscriptionsSent)
 
+        let barrierGiftWrap = try NostrProtocol.createPrivateMessage(
+            content: "barrier",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
         try context.sessionFactory.latestConnection(for: firstRelayURL)?.emitEventMessage(subscriptionID: "gift-wraps", event: tampered)
-        let tamperedObserved = await waitUntil {
-            context.manager.relays.first(where: { $0.url == firstRelayURL })?.messagesReceived == 1
+        try context.sessionFactory.latestConnection(for: firstRelayURL)?.emitEventMessage(subscriptionID: "gift-wraps", event: barrierGiftWrap)
+        let tamperedProcessed = await waitUntil {
+            receivedIDs == [barrierGiftWrap.id]
         }
-        XCTAssertTrue(tamperedObserved)
+        XCTAssertTrue(tamperedProcessed)
         try context.sessionFactory.latestConnection(for: secondRelayURL)?.emitEventMessage(subscriptionID: "gift-wraps", event: giftWrap)
 
-        // Wait on the DELIVERY-side state (second main hop, after off-main
-        // verification), not just messagesReceived (first main hop) — the
-        // handler only fires after verify + a second hop.
         let genuineDelivered = await waitUntil {
-            context.manager.relays.first(where: { $0.url == firstRelayURL })?.messagesReceived == 1 &&
+            context.manager.relays.first(where: { $0.url == firstRelayURL })?.messagesReceived == 2 &&
             context.manager.relays.first(where: { $0.url == secondRelayURL })?.messagesReceived == 1 &&
-            receivedIDs == [giftWrap.id]
+            receivedIDs == [barrierGiftWrap.id, giftWrap.id]
         }
         XCTAssertTrue(genuineDelivered)
-        XCTAssertEqual(receivedIDs, [giftWrap.id])
+        XCTAssertEqual(receivedIDs, [barrierGiftWrap.id, giftWrap.id])
         XCTAssertEqual(context.manager.debugDuplicateInboundEventDropCount, 0)
     }
 

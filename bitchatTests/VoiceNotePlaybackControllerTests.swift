@@ -109,7 +109,7 @@ struct VoiceNotePlaybackControllerTests {
     @Test func deinitReleasesSessionAndStopsPlayback() async throws {
         let session = RecordingAudioSession()
         let coordinator = AudioSessionCoordinator(session: session)
-        let url = try makeTempVoiceNote()
+        let url = try makeTempVoiceNote(seconds: 30)
         defer { try? FileManager.default.removeItem(at: url) }
 
         // Fresh exclusivity slot: a parallel test's play() must not pause
@@ -159,7 +159,7 @@ struct VoiceNotePlaybackControllerTests {
     @Test func ephemeralDataAudioPlayerAcquiresAndReleasesSessionAcrossStopInterruptionAndDeinit() async throws {
         let session = RecordingAudioSession()
         let coordinator = AudioSessionCoordinator(session: session)
-        let url = try makeTempVoiceNote(seconds: 2.0)
+        let url = try makeTempVoiceNote(seconds: 30)
         defer { try? FileManager.default.removeItem(at: url) }
         let data = try Data(contentsOf: url)
 
@@ -207,7 +207,7 @@ struct VoiceNotePlaybackControllerTests {
         let failingSession = RecordingAudioSession()
         failingSession.categoryError = PlaybackSessionError()
         let failingCoordinator = AudioSessionCoordinator(session: failingSession)
-        let url = try makeTempVoiceNote(seconds: 1.0)
+        let url = try makeTempVoiceNote(seconds: 30)
         defer { try? FileManager.default.removeItem(at: url) }
         let validData = try Data(contentsOf: url)
 
