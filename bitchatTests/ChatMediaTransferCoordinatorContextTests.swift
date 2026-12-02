@@ -1738,6 +1738,40 @@ struct ChatMediaTransferCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func sendVoiceNoteWithPublicMeshTargetStaysOnMeshInLocationChannel() async throws {
+        let context = MockChatMediaTransferContext()
+        // A location channel is active, but the file goes out as a BLE mesh broadcast.
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+        context.canSendMediaInCurrentContext = false
+
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            prepareVoiceNotePacket: { url in
+                BitchatFilePacket(
+                    fileName: url.lastPathComponent,
+                    fileSize: 5,
+                    mimeType: "audio/mp4",
+                    content: Data("voice".utf8)
+                )
+            }
+        )
+        let url = try makeCoordinatorVoiceURL(fileName: "mesh-note.m4a")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        coordinator.sendVoiceNote(at: url, target: .publicMesh)
+
+        #expect(await TestHelpers.waitUntil(
+            { context.broadcastFileSends.count == 1 },
+            timeout: TestConstants.longTimeout
+        ))
+        #expect(context.appendedPublicMessages.count == 1)
+        let appended = try #require(context.appendedPublicMessages.first)
+        #expect(appended.conversationID == .mesh)
+        #expect(appended.message.sender == context.nickname)
+        #expect(appended.message.senderPeerID == context.myPeerID)
+    }
+
+    @Test @MainActor
     func cleanupLocalFile_andCleanupOutgoingLocalFile_purgeImageDownsamplerCache() throws {
         let context = MockChatMediaTransferContext()
         let cache = ImageDownsampler.DownsampledCache()
