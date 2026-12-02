@@ -142,7 +142,6 @@ public final class TorURLSession: @unchecked Sendable {
     }
 
     /// Number of dynamic `.nostrGeo` Tor sessions currently cached.
-    // periphery:ignore - public API on Tor package exercised by TorTests
     public var cachedGeohashSessionCount: Int {
         lock.lock()
         defer { lock.unlock() }
@@ -150,7 +149,6 @@ public final class TorURLSession: @unchecked Sendable {
     }
 
     /// Number of distinct dynamic `.nostrGeo` contexts currently marked active.
-    // periphery:ignore - public API on Tor package exercised by TorTests
     public var activeGeohashContextCount: Int {
         lock.lock()
         defer { lock.unlock() }
