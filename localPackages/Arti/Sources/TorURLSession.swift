@@ -20,7 +20,7 @@ public final class TorURLSession: @unchecked Sendable {
         case cashu
         case push
 
-        /// Static non-parameterized contexts.
+        // Static non-parameterized contexts.
         // periphery:ignore - public API on Tor package exercised by TorTests
         public static let allCases: [IsolationContext] = [
             .defaultContext,
@@ -249,7 +249,7 @@ public final class TorURLSession: @unchecked Sendable {
         evicted?.invalidateAndCancel()
     }
 
-    /// Evicts all cached `.nostrGeo` sessions except those in `retainedGeohashes`.
+    // Evicts all cached `.nostrGeo` sessions except those in `retainedGeohashes`.
     // periphery:ignore - public API on Tor package exercised by TorTests
     public func evictGeohashSessions(keeping retainedGeohashes: Set<String> = []) {
         let retainedContexts = Set(retainedGeohashes.map { IsolationContext.nostrGeo($0) })
