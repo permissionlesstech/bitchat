@@ -34,6 +34,19 @@ enum CommandInfo: String, Identifiable {
 
     var alias: String { "/" + rawValue }
 
+    /// Spellings CommandProcessor accepts, including shortcuts that are not
+    /// shown as their own suggestion row.
+    var executableSpellings: [String] {
+        switch self {
+        case .message:
+            return ["/m", "/msg"]
+        case .who:
+            return ["/w", "/who"]
+        default:
+            return [alias]
+        }
+    }
+
     var placeholder: String? {
         switch self {
         case .block, .hug, .message, .slap, .unblock, .favorite, .unfavorite, .ping, .trace:

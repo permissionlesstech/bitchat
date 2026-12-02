@@ -108,7 +108,7 @@ struct ContentComposerView: View {
                 #endif
                 .submitLabel(.send)
                 .modifier(AutocompleteKeyboardNavigationModifier(
-                    isActive: { mentionsActive || commandPanel != nil },
+                    isActive: { isTextFieldFocused.wrappedValue && (mentionsActive || commandPanel != nil) },
                     onMove: { delta in
                         if mentionsActive {
                             autocompleteModel.moveAutocompleteSelection(by: delta, ownerID: draftModel.id)
@@ -201,17 +201,23 @@ struct ContentComposerView: View {
     }
 
     private var mentionsActive: Bool {
-        autocompleteModel.showAutocomplete && !autocompleteModel.autocompleteSuggestions.isEmpty
+        autocompleteModel.isShowingAutocomplete(for: draftModel.id)
     }
 
     private var commandPanel: CommandSuggestionNavigation.Panel? {
         guard !commandKeyboard.dismissed else { return nil }
         let isGeoPublic = locationChannelsModel.selectedChannel.isLocation
         let isGeoDM = privateConversationModel.selectedPeerID?.isGeoDM == true
-        let commands = CommandInfo.all(isGeoPublic: isGeoPublic, isGeoDM: isGeoDM).map {
+        let infos = CommandInfo.all(isGeoPublic: isGeoPublic, isGeoDM: isGeoDM)
+        let commands = infos.map {
             CommandSuggestionNavigation.Command(alias: $0.alias, hasPlaceholder: $0.placeholder != nil)
         }
-        return CommandSuggestionNavigation.panel(typedText: draftModel.messageText, commands: commands)
+        let executable = infos.flatMap(\.executableSpellings)
+        return CommandSuggestionNavigation.panel(
+            typedText: draftModel.messageText,
+            commands: commands,
+            executableAliases: executable
+        )
     }
 
     @discardableResult

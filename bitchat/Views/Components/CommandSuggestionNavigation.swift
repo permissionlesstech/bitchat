@@ -24,7 +24,7 @@ enum CommandSuggestionNavigation {
         var typedIsCompleteCommand: Bool
     }
 
-    static func panel(typedText: String, commands: [Command]) -> Panel? {
+    static func panel(typedText: String, commands: [Command], executableAliases: [String] = []) -> Panel? {
         guard typedText.hasPrefix("/") else { return nil }
         let lower = typedText.lowercased()
         if let space = lower.firstIndex(of: " ") {
@@ -41,7 +41,8 @@ enum CommandSuggestionNavigation {
         }
         let matches = commands.filter { $0.alias.lowercased().hasPrefix(lower) }
         guard !matches.isEmpty else { return nil }
-        let complete = commands.contains { $0.alias.lowercased() == lower }
+        let executable = Set(executableAliases.map { $0.lowercased() })
+        let complete = executable.contains(lower) || commands.contains { $0.alias.lowercased() == lower }
         return Panel(
             aliases: matches.map(\.alias),
             isUsageReminder: false,
