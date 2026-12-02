@@ -165,20 +165,6 @@ final class BlossomMediaService {
         self.dependencies = dependencies
     }
 
-    var serverURLString: String {
-        get {
-            defaults.string(forKey: Self.serverURLKey)?.trimmedOrNilIfEmpty ?? Self.defaultServerURLString
-        }
-        set {
-            let trimmed = newValue.trimmed
-            if trimmed.isEmpty {
-                defaults.removeObject(forKey: Self.serverURLKey)
-            } else {
-                defaults.set(trimmed, forKey: Self.serverURLKey)
-            }
-        }
-    }
-
     func cachedImage(for sha256Hex: String) -> ImageDownsampler.PlatformImage? {
         cache.lookup(sha256Hex.lowercased()).image
     }
