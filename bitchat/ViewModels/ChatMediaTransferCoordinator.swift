@@ -260,7 +260,7 @@ final class ChatMediaTransferCoordinator {
     }
     #endif
 
-    func sendImage(from sourceURL: URL, destination: MediaDestination? = nil, cleanup: (() -> Void)? = nil) {
+    func sendImage(from sourceURL: URL, destination: MediaDestination? = nil, cleanup: (@Sendable () -> Void)? = nil) {
         let prepareImagePacket = self.prepareImagePacket
         prepareAndSendImage(logContext: "Image send preparation", destination: destination, cleanup: cleanup) {
             try prepareImagePacket(sourceURL)
@@ -270,7 +270,7 @@ final class ChatMediaTransferCoordinator {
     private func prepareAndSendImage(
         logContext: String,
         destination: MediaDestination? = nil,
-        cleanup: (() -> Void)? = nil,
+        cleanup: (@Sendable () -> Void)? = nil,
         work: @escaping @Sendable () throws -> ChatPreparedImage
     ) {
         let targetPeer: PeerID?

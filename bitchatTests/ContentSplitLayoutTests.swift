@@ -132,4 +132,25 @@ final class ContentSplitLayoutTests: XCTestCase {
             division: CGRect(x: 0, y: 160, width: 669, height: 40)
         ))
     }
+
+    func test_desktopSplitCollapsesForCompactWindowWidth() {
+        XCTAssertNil(ContentSplitLayout.resolveDesktop(width: 600, height: 500))
+        XCTAssertNil(ContentSplitLayout.resolveDesktop(width: 691, height: 680))
+        XCTAssertNil(ContentSplitLayout.resolveDesktop(width: 960, height: 0))
+    }
+
+    func test_desktopSplitResolvesBalancedColumnsForDefaultDesktopWindow() throws {
+        let layout = try XCTUnwrap(ContentSplitLayout.resolveDesktop(width: 960, height: 680))
+        XCTAssertEqual(layout.gapWidth, ContentSplitLayout.desktopGapWidth, accuracy: 0.01)
+        XCTAssertEqual(layout.leadingWidth, 384, accuracy: 0.01)
+        XCTAssertEqual(layout.trailingWidth, 564, accuracy: 0.01)
+        XCTAssertEqual(layout.leadingWidth + layout.gapWidth + layout.trailingWidth, 960, accuracy: 0.01)
+    }
+
+    func test_desktopSplitCapsLeadingColumnOnUltrawideWindow() throws {
+        let layout = try XCTUnwrap(ContentSplitLayout.resolveDesktop(width: 1600, height: 900))
+        XCTAssertEqual(layout.leadingWidth, ContentSplitLayout.maximumDesktopLeadingWidth, accuracy: 0.01)
+        XCTAssertEqual(layout.trailingWidth, 1600 - ContentSplitLayout.maximumDesktopLeadingWidth - ContentSplitLayout.desktopGapWidth, accuracy: 0.01)
+        XCTAssertEqual(layout.leadingWidth + layout.gapWidth + layout.trailingWidth, 1600, accuracy: 0.01)
+    }
 }

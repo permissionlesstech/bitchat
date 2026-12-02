@@ -368,7 +368,14 @@ public struct BinaryProtocol {
                 offset = 14
             }
 
-            guard payloadLength >= 0, payloadLength <= FileTransferLimits.maxFramedFileBytes else { return nil }
+            guard payloadLength >= 0 else { return nil }
+            guard payloadLength <= FileTransferLimits.maxFramedFileBytes else {
+                SecureLogger.warning(
+                    "🚫 Framed payload length \(payloadLength) exceeds cap \(FileTransferLimits.maxFramedFileBytes)",
+                    category: .security
+                )
+                return nil
+            }
 
             guard offset &+ senderIDSize <= validCount else { return nil }
             let senderID = Data(bytes: base.advanced(by: offset), count: senderIDSize)
@@ -464,7 +471,7 @@ public struct BinaryProtocol {
                 offset &+= signatureSize
             }
 
-            guard offset <= validCount else { return nil }
+            guard offset == validCount else { return nil }
 
             return BitchatPacket(
                 type: type,

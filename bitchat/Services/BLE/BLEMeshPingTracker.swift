@@ -1,11 +1,11 @@
 import BitFoundation
 import Foundation
 
-struct BLEMeshPingProbe {
+struct BLEMeshPingProbe: @unchecked Sendable {
     let peerID: PeerID
     let sentAt: Date
     let lifecycleGeneration: UInt64
-    let completion: @MainActor (MeshPingResult?) -> Void
+    let completion: @MainActor @Sendable (MeshPingResult?) -> Void
     let timeout: DispatchWorkItem
 }
 

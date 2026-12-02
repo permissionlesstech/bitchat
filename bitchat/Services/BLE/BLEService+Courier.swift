@@ -341,7 +341,7 @@ extension BLEService {
     /// mirroring the deposit policy they would apply to us.
     func sprayCourierMail(to peerID: PeerID, noiseKey: Data, isVerifiedPeer: Bool) {
         let store = courierStore
-        let sendSpray: () -> Void = { [weak self] in
+        let sendSpray: @Sendable () -> Void = { [weak self] in
             guard let self else { return }
             let accepted = store.transferSprayCopies(to: noiseKey) { envelope in
                 guard let payload = envelope.encode(),

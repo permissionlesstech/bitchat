@@ -26,9 +26,9 @@ enum ImageUtils {
     static let defaultMaxTotalPixels: Int = 16_777_216 // 4096 x 4096 (~64 MiB RGBA max)
     static let defaultMaxFrameCount: Int = 120
 
-    private static let metadataOptions: CFDictionary = [
-        kCGImageSourceShouldCache: false
-    ] as CFDictionary
+    private static var metadataOptions: CFDictionary {
+        [kCGImageSourceShouldCache: false] as CFDictionary
+    }
 
     static func processImage(at url: URL, maxDimension: CGFloat = 448, outputDirectory: URL? = nil) throws -> URL {
         return try autoreleasepool {

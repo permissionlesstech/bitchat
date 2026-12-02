@@ -65,6 +65,7 @@ struct PublicMessageListView: View {
         MessageListContentView(
             privatePeer: nil,
             messages: publicChatModel.messages,
+            timelineRevision: publicChatModel.timelineRevision,
             contextKey: publicChatModel.activeChannel.contextKey,
             selectedPublicChannel: locationChannelsModel.selectedChannel,
             topContentInset: topContentInset,
@@ -124,6 +125,7 @@ struct PrivateMessageListView: View {
         MessageListContentView(
             privatePeer: privatePeer,
             messages: privateInboxModel.messages(for: privatePeer),
+            timelineRevision: privateInboxModel.selectedTimelineRevision,
             contextKey: Self.contextKey(for: privatePeer),
             selectedPublicChannel: nil,
             topContentInset: 0,
@@ -167,6 +169,12 @@ private struct MessageListContentView: View {
 
     let privatePeer: PeerID?
     let messages: [BitchatMessage]
+    /// Monotonic revision token from the owning timeline model. `BitchatMessage`
+    /// is a reference type whose `deliveryStatus` is mutated in place by
+    /// `ConversationStore`, so status-only changes (sending → sent → delivered
+    /// → read) leave `messages` element-by-element pointer-equal; carrying the
+    /// revision here prevents SwiftUI from skipping `body` until the next append.
+    let timelineRevision: UInt64
     let contextKey: String
     let selectedPublicChannel: ChannelID?
     let topContentInset: CGFloat
@@ -222,6 +230,7 @@ private struct MessageListContentView: View {
     @ThemedPalette private var palette
 
     var body: some View {
+        let _ = timelineRevision
         let currentWindowCount = liveWindowCount(privatePeer)
         let reactionSummary = reactionCache.summary(
             contextKey: contextKey,
@@ -406,10 +415,9 @@ private struct MessageListContentView: View {
                     showClearConfirmation = true
                 }
             }
-            .confirmationDialog(
+            .alert(
                 String(localized: "content.clear.confirm_title"),
-                isPresented: $showClearConfirmation,
-                titleVisibility: .visible
+                isPresented: $showClearConfirmation
             ) {
                 Button(String(localized: "content.clear.confirm_action"), role: .destructive) {
                     conversationUIModel.clearCurrentConversation()
@@ -906,15 +914,16 @@ private extension MessageListContentView {
         }
         // Schedule a delayed scroll
         let scheduledContextKey = liveContextKey(privatePeer)
+        nonisolated(unsafe) let scrollProxy = proxy
         scrollThrottleTimer?.invalidate()
         scrollThrottleTimer = Timer.scheduledTimer(withTimeInterval: TransportConfig.uiScrollThrottleSeconds, repeats: false) { _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard MessageListScrollPolicy.shouldRunDeferredFollowScroll(
                     isAtBottom: isAtBottom,
                     scheduledContextKey: scheduledContextKey,
                     currentContextKey: liveContextKey(privatePeer)
                 ) else { return }
-                scrollToNewestRow(privatePeer: privatePeer, proxy: proxy, at: Date())
+                scrollToNewestRow(privatePeer: privatePeer, proxy: scrollProxy, at: Date())
             }
         }
     }

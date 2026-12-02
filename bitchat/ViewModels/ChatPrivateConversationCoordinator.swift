@@ -467,16 +467,18 @@ final class ChatPrivateConversationCoordinator {
         }
 
         let senderName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
-        let message = BitchatMessage(
-            id: messageID,
-            sender: senderName,
-            content: content,
-            timestamp: messageTimestamp,
-            isRelay: false,
-            isPrivate: true,
-            recipientNickname: context.nickname,
-            senderPeerID: conversationPeerID,
-            deliveryStatus: .delivered(to: context.nickname, at: Date())
+        let message = processActionMessage(
+            BitchatMessage(
+                id: messageID,
+                sender: senderName,
+                content: content,
+                timestamp: messageTimestamp,
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: context.nickname,
+                senderPeerID: conversationPeerID,
+                deliveryStatus: .delivered(to: context.nickname, at: Date())
+            )
         )
 
         context.appendPrivateMessage(message, to: conversationPeerID)
@@ -495,7 +497,7 @@ final class ChatPrivateConversationCoordinator {
                 let isCatchUp = Date().timeIntervalSince(messageTimestamp) > TransportConfig.notificationCatchUpThresholdSeconds
                 context.notifyPrivateMessage(
                     from: senderName,
-                    message: content,
+                    message: message.content,
                     peerID: conversationPeerID,
                     isCatchUp: isCatchUp
                 )
@@ -565,16 +567,18 @@ final class ChatPrivateConversationCoordinator {
             return
         }
 
-        let message = BitchatMessage(
-            id: messageId,
-            sender: senderName,
-            content: pm.content,
-            timestamp: messageTimestamp,
-            isRelay: false,
-            isPrivate: true,
-            recipientNickname: context.nickname,
-            senderPeerID: conversationPeerID,
-            deliveryStatus: .delivered(to: context.nickname, at: Date())
+        let message = processActionMessage(
+            BitchatMessage(
+                id: messageId,
+                sender: senderName,
+                content: pm.content,
+                timestamp: messageTimestamp,
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: context.nickname,
+                senderPeerID: conversationPeerID,
+                deliveryStatus: .delivered(to: context.nickname, at: Date())
+            )
         )
 
         context.appendPrivateMessage(message, to: conversationPeerID)
@@ -602,7 +606,7 @@ final class ChatPrivateConversationCoordinator {
                 let isCatchUp = Date().timeIntervalSince(messageTimestamp) > TransportConfig.notificationCatchUpThresholdSeconds
                 context.notifyPrivateMessage(
                     from: senderName,
-                    message: pm.content,
+                    message: message.content,
                     peerID: conversationPeerID,
                     isCatchUp: isCatchUp
                 )
@@ -724,22 +728,25 @@ final class ChatPrivateConversationCoordinator {
             return
         }
 
-        addMessageToPrivateChatsIfNeeded(message, targetPeerID: peerID)
-        PushNotificationExtensionBridge.recordSeenEventIDs([message.id])
+        let originalSender = message.sender
+        let processedMessage = processActionMessage(message)
+
+        addMessageToPrivateChatsIfNeeded(processedMessage, targetPeerID: peerID)
+        PushNotificationExtensionBridge.recordSeenEventIDs([processedMessage.id])
         let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
-        mirrorToEphemeralIfNeeded(message, targetPeerID: peerID, key: noiseKey)
+        mirrorToEphemeralIfNeeded(processedMessage, targetPeerID: peerID, key: noiseKey)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == peerID
         if isViewing {
             if context.sendReadReceiptsEnabled,
-               !context.sentReadReceipts.contains(message.id) {
+               !context.sentReadReceipts.contains(processedMessage.id) {
                 let receipt = ReadReceipt(
-                    originalMessageID: message.id,
+                    originalMessageID: processedMessage.id,
                     readerID: context.myPeerID,
                     readerNickname: context.nickname
                 )
                 if context.routeReadReceipt(receipt, to: peerID) {
-                    context.markReadReceiptSent(message.id)
+                    context.markReadReceiptSent(processedMessage.id)
                 }
             }
         } else {
@@ -750,10 +757,10 @@ final class ChatPrivateConversationCoordinator {
                 in: context.privateMessages(for: peerID)
             )
             if !isReactionOff {
-                let isCatchUp = Date().timeIntervalSince(message.timestamp) > TransportConfig.notificationCatchUpThresholdSeconds
+                let isCatchUp = Date().timeIntervalSince(processedMessage.timestamp) > TransportConfig.notificationCatchUpThresholdSeconds
                 context.notifyPrivateMessage(
-                    from: message.sender,
-                    message: message.content,
+                    from: originalSender,
+                    message: processedMessage.content,
                     peerID: peerID,
                     isCatchUp: isCatchUp
                 )
@@ -1097,7 +1104,8 @@ final class ChatPrivateConversationCoordinator {
             recipientNickname: message.recipientNickname,
             senderPeerID: message.senderPeerID,
             mentions: message.mentions,
-            deliveryStatus: message.deliveryStatus
+            deliveryStatus: message.deliveryStatus,
+            isBridged: message.isBridged
         )
     }
 

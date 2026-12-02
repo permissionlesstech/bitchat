@@ -124,10 +124,9 @@ struct BlockRevealImageView: View {
                 imageActions
             }
         }
-        .confirmationDialog(
+        .alert(
             Strings.deleteConfirmTitle,
-            isPresented: $showDeleteConfirmation,
-            titleVisibility: .visible
+            isPresented: $showDeleteConfirmation
         ) {
             Button(Strings.delete, role: .destructive) {
                 onDelete?()
@@ -328,9 +327,14 @@ struct BlockRevealImageView: View {
 }
 
 private struct BlockRevealMask: Shape {
-    let fraction: Double
+    var fraction: Double
     let columns: Int
     let rows: Int
+
+    var animatableData: Double {
+        get { fraction }
+        set { fraction = newValue }
+    }
 
     func path(in rect: CGRect) -> Path {
         var path = Path()

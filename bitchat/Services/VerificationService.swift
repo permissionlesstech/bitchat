@@ -1,7 +1,7 @@
 import Foundation
 
 /// QR verification scaffolding: schema, signing, and basic challenge/response helpers.
-final class VerificationService {
+final class VerificationService: @unchecked Sendable {
     static let shared = VerificationService()
 
     // Injected running transport (do NOT create new BLEService). Noise

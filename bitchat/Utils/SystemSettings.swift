@@ -34,6 +34,7 @@ enum SystemSettings {
     }
     #endif
 
+    @MainActor
     func open() {
         #if os(iOS)
         if let url = URL(string: UIApplication.openSettingsURLString) {

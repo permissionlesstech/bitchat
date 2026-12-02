@@ -27,6 +27,7 @@ jobs:
   verify-hashes:
     name: Verify xcframework hashes against provenance doc
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout code

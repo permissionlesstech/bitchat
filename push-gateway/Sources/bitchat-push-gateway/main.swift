@@ -16,6 +16,7 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
+import Dispatch
 import Foundation
 import PushGatewayCore
 
@@ -62,6 +63,17 @@ if let explicitKeyID = env["APNS_KEY_ID"]?.trimmingCharacters(in: .whitespacesAn
 let teamID = env["APNS_TEAM_ID"] ?? "L3N5LHJD5Y"
 let bundleID = env["APNS_BUNDLE_ID"] ?? "chat.bitchat"
 let port = UInt16(env["PORT"] ?? "8787") ?? 8787
+let internalPort: UInt16? = {
+    guard let raw = env["INTERNAL_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty else {
+        return nil
+    }
+    guard let parsed = UInt16(raw), parsed > 0 else {
+        fail("Invalid INTERNAL_PORT '\(raw)': must be a valid TCP port (1-65535).")
+    }
+    return parsed == port ? nil : parsed
+}()
+let internalBindHost = env["INTERNAL_BIND_HOST"]?.trimmingCharacters(in: .whitespacesAndNewlines)
 let dataPath = env["PUSH_DATA_PATH"] ?? "./data/registrations.json"
 let ttlDays = max(1, Int(env["PUSH_TTL_DAYS"] ?? "30") ?? 30)
 let registrationTTL = TimeInterval(ttlDays) * 24 * 60 * 60
@@ -107,33 +119,71 @@ let store = RegistrationStore(
 // Optional Fly.io 6PN (or static peer) multi-region clustering
 let clusterEnabled = env["CLUSTER_ENABLED"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "false"
 let clusterSyncInterval = TimeInterval(max(2, Int(env["CLUSTER_SYNC_INTERVAL_SECONDS"] ?? "15") ?? 15))
-let clusterAuthToken: String = {
-    if let explicit = env["CLUSTER_SECRET"]?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
-        return explicit
+let rawClusterPeers = env["CLUSTER_PEERS"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+let rawFlyApp = env["FLY_APP_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+let clusterConfigured = clusterEnabled && ((rawClusterPeers?.isEmpty == false) || (rawFlyApp?.isEmpty == false))
+let requireExplicitClusterSecret: Bool = {
+    let raw = env["REQUIRE_EXPLICIT_CLUSTER_SECRET"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return raw == "1" || raw == "true" || raw == "yes"
+}()
+
+let clusterAuthToken: String? = {
+    guard clusterConfigured else { return nil }
+    switch ClusterAuth.resolveClusterSecret(
+        explicitSecret: env["CLUSTER_SECRET"],
+        privateKeyPEM: pem,
+        requireExplicit: requireExplicitClusterSecret
+    ) {
+    case .explicit(let token):
+        return token
+    case .derivedFallback(let token, let warning):
+        fputs("WARNING: \(warning)\n", stderr)
+        return token
+    case .missingRequired:
+        fail("CLUSTER_SECRET must be set when REQUIRE_EXPLICIT_CLUSTER_SECRET=1 and clustering is enabled.")
     }
-    return ClusterAuth.deriveToken(fromPrivateKeyPEM: pem)
 }()
 
 let clusterConfig: ClusterConfiguration? = {
-    guard clusterEnabled else { return nil }
-    if let rawSelf = env["CLUSTER_SELF_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-       let selfURL = URL(string: rawSelf),
-       let rawPeers = env["CLUSTER_PEERS"] {
-        let peerURLs = rawPeers
+    guard clusterConfigured, let authToken = clusterAuthToken else { return nil }
+    if let rawPeers = rawClusterPeers, !rawPeers.isEmpty {
+        guard let rawSelf = env["CLUSTER_SELF_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawSelf.isEmpty,
+              let selfURL = URL(string: rawSelf) else {
+            fail("CLUSTER_SELF_URL must be set to a valid URL when CLUSTER_PEERS is configured.")
+        }
+        guard ClusterConfiguration.isAllowedStaticPeerURL(selfURL) else {
+            fail("Insecure CLUSTER_SELF_URL '\(rawSelf)': non-6PN / non-loopback cluster URLs must use https://.")
+        }
+        let peerTokens = rawPeers
             .split(separator: ",")
-            .compactMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        return ClusterConfiguration.staticPeers(
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var peerURLs: [URL] = []
+        for token in peerTokens {
+            guard let url = URL(string: token) else {
+                fail("Invalid URL in CLUSTER_PEERS: '\(token)'.")
+            }
+            guard ClusterConfiguration.isAllowedStaticPeerURL(url) else {
+                fail("Insecure CLUSTER_PEERS URL '\(token)': non-6PN / non-loopback static peers must use https://.")
+            }
+            peerURLs.append(url)
+        }
+        guard let cfg = ClusterConfiguration.staticPeers(
             selfURL: selfURL,
             peerURLs: peerURLs,
-            authToken: clusterAuthToken,
+            authToken: authToken,
             syncIntervalSeconds: clusterSyncInterval
-        )
+        ) else {
+            fail("Failed to initialize static cluster configuration.")
+        }
+        return cfg
     }
-    if let flyApp = env["FLY_APP_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !flyApp.isEmpty {
+    if let flyApp = rawFlyApp, !flyApp.isEmpty {
         return ClusterConfiguration.fly6PN(
             appName: flyApp,
-            port: port,
-            authToken: clusterAuthToken,
+            port: internalPort ?? port,
+            authToken: authToken,
             privateIPOverride: env["FLY_PRIVATE_IP"],
             syncIntervalSeconds: clusterSyncInterval
         )
@@ -193,23 +243,76 @@ let watcher = RelayWatcher(
 )
 watcherBox.watcher = watcher
 
-let router = PushGatewayRouter(
+let activeClusterToken: String? = cluster != nil ? clusterAuthToken : nil
+let publicRouter = PushGatewayRouter(
     store: store,
     apns: apns,
     allowedOrigins: configuredOrigins,
     relayCountProvider: { watcher.relayCount },
     onSubscriptionsChanged: { watcher.refreshSubscriptionsIfNeeded() },
-    clusterAuthToken: cluster != nil ? clusterAuthToken : nil,
+    clusterAuthToken: internalPort == nil ? activeClusterToken : nil,
     clusterPeerCountProvider: { cluster?.peerCount ?? 1 },
     ownedPubkeyCountProvider: ownedPubkeyCountProvider,
     region: region,
+    routeScope: internalPort == nil ? .all : .publicOnly,
     onRegisterReplicated: onRegisterReplicated,
     onUnregisterReplicated: onUnregisterReplicated
 )
 
+let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
+    let internalRouter = PushGatewayRouter(
+        store: store,
+        apns: apns,
+        allowedOrigins: configuredOrigins,
+        relayCountProvider: { watcher.relayCount },
+        onSubscriptionsChanged: { watcher.refreshSubscriptionsIfNeeded() },
+        clusterAuthToken: activeClusterToken,
+        clusterPeerCountProvider: { cluster?.peerCount ?? 1 },
+        ownedPubkeyCountProvider: ownedPubkeyCountProvider,
+        region: region,
+        routeScope: .internalOnly,
+        onRegisterReplicated: onRegisterReplicated,
+        onUnregisterReplicated: onUnregisterReplicated
+    )
+    return POSIXHTTPServer(port: iPort, router: internalRouter, bindHost: internalBindHost)
+}
+
+let server = POSIXHTTPServer(port: port, router: publicRouter)
+
+// Install SIGINT/SIGTERM handlers to flush debounced RegistrationStore writes cleanly on shutdown.
+signal(SIGINT, SIG_IGN)
+signal(SIGTERM, SIG_IGN)
+let shutdownQueue = DispatchQueue(label: "chat.bitchat.push-gateway.shutdown")
+let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: shutdownQueue)
+let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: shutdownQueue)
+let performGracefulShutdown: @Sendable () -> Void = {
+    watcher.stop()
+    cluster?.stop()
+    internalServer?.stop()
+    server.stop()
+    store.flush()
+    exit(0)
+}
+sigIntSource.setEventHandler(handler: performGracefulShutdown)
+sigTermSource.setEventHandler(handler: performGracefulShutdown)
+sigIntSource.resume()
+sigTermSource.resume()
+
+if let internalServer, let internalPort {
+    do {
+        try internalServer.startInBackground()
+    } catch {
+        fail("Internal HTTP server failed on :\(internalPort): \(error.localizedDescription)")
+    }
+}
+
 cluster?.start()
 watcher.start()
 print("bitchat-push-gateway listening on :\(port)")
+if let internalPort {
+    let hostLabel = (internalBindHost?.isEmpty == false ? internalBindHost! : "*")
+    print("  Internal    : \(hostLabel):\(internalPort)")
+}
 print("  APNs Key ID : \(resolvedKeyID)")
 print("  Team ID     : \(teamID)")
 print("  Bundle ID   : \(bundleID)")
@@ -223,9 +326,9 @@ if let cluster {
     print("  Cluster     : enabled (node=\(cluster.selfNodeID), sync=\(Int(clusterSyncInterval))s)")
 }
 
-let server = POSIXHTTPServer(port: port, router: router)
 do {
     try server.startBlocking()
 } catch {
+    store.flush()
     fail("HTTP server failed: \(error.localizedDescription)")
 }
