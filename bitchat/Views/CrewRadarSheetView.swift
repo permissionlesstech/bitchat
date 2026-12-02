@@ -31,6 +31,12 @@ struct CrewRadarSheetView: View {
     @State private var showInviteCopied = false
     @State private var statusBanner: String?
     @State private var pendingPinBroadcast = false
+    @State private var showSOSConfirmation = false
+    @State private var pendingSOSLabel = ""
+
+    static func requiresConfirmation(for status: CrewCheckInStatus) -> Bool {
+        status == .sos || status == .needHelp
+    }
 
     private var isStealthMode: Bool {
         PrivacyModeSettings.mode == .stealth
@@ -106,9 +112,30 @@ struct CrewRadarSheetView: View {
                 radarStore.pruneExpired()
             }
         }
+        .alert(
+            sosAlertTitle,
+            isPresented: $showSOSConfirmation
+        ) {
+            Button(
+                String(localized: "crew.checkin.sos", defaultValue: "Need Help / SOS", comment: "Crew check-in button for SOS emergency status"),
+                role: .destructive
+            ) {
+                let label = pendingSOSLabel.isEmpty
+                    ? String(localized: "crew.checkin.sos", defaultValue: "Need Help / SOS", comment: "Crew check-in button for SOS emergency status")
+                    : pendingSOSLabel
+                sendCheckIn(.sos, label: label)
+            }
+            Button(String(localized: "common.cancel"), role: .cancel) {}
+        } message: {
+            Text(verbatim: "This immediately broadcasts an emergency SOS alert to everyone in #\(group.name), including your GPS pin if location sharing is enabled.")
+        }
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 560)
         #endif
+    }
+
+    private var sosAlertTitle: String {
+        "Send Emergency SOS Alert?"
     }
 
     private var radarCanvasCard: some View {
@@ -234,8 +261,8 @@ struct CrewRadarSheetView: View {
                     .disabled(isStealthMode)
 
                     Button {
-                        dismiss()
                         onOpenWalkieTalkie()
+                        dismiss()
                     } label: {
                         Label(
                             String(localized: "crew.radar.walkie_talkie", defaultValue: "Walkie-Talkie", comment: "Button to jump from Crew Radar straight into group push-to-talk"),
@@ -294,9 +321,12 @@ struct CrewRadarSheetView: View {
 
     private func checkInButton(_ status: CrewCheckInStatus, label: String, tint: Color) -> some View {
         Button {
-            let beacon = currentBeaconIfSharing()
-            onSendCheckIn(status, beacon)
-            statusBanner = "\(status.emoji) \(label)"
+            if Self.requiresConfirmation(for: status) {
+                pendingSOSLabel = label
+                showSOSConfirmation = true
+            } else {
+                sendCheckIn(status, label: label)
+            }
         } label: {
             Text(verbatim: "\(status.emoji) \(label)")
                 .bitchatFont(size: 12, weight: .semibold)
@@ -307,6 +337,12 @@ struct CrewRadarSheetView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
+    }
+
+    private func sendCheckIn(_ status: CrewCheckInStatus, label: String) {
+        let beacon = currentBeaconIfSharing()
+        onSendCheckIn(status, beacon)
+        statusBanner = "\(status.emoji) \(label)"
     }
 
     private var crewMembersCard: some View {

@@ -17,6 +17,63 @@ import SwiftUI
 import UIKit
 #endif
 
+struct WalkiePadGestureTracker: Equatable, Sendable {
+    enum CancellationAction: Equatable, Sendable {
+        case none
+        case cancelActiveHold
+    }
+
+    private(set) var pressStartedHold = false
+    private(set) var pressFinishedNormally = false
+    private(set) var lockedDuringCurrentPress = false
+
+    mutating func beginHold() {
+        pressStartedHold = true
+        pressFinishedNormally = false
+        lockedDuringCurrentPress = false
+    }
+
+    mutating func markLockedDuringHold() {
+        lockedDuringCurrentPress = true
+        pressStartedHold = false
+    }
+
+    /// Marks normal touch-up (`DragGesture.onEnded`). Returns `true` when this
+    /// release concludes the same drag that just locked recording so the caller
+    /// keeps the locked recording active instead of immediately stopping it.
+    mutating func endNormally() -> Bool {
+        pressFinishedNormally = true
+        pressStartedHold = false
+        if lockedDuringCurrentPress {
+            lockedDuringCurrentPress = false
+            return true
+        }
+        return false
+    }
+
+    mutating func handleGestureStateChanged(
+        isPressed: Bool,
+        isLockedRecording: Bool
+    ) -> CancellationAction {
+        guard !isPressed else { return .none }
+        defer {
+            pressFinishedNormally = false
+            lockedDuringCurrentPress = false
+        }
+        if !pressFinishedNormally && pressStartedHold && !isLockedRecording {
+            pressStartedHold = false
+            return .cancelActiveHold
+        }
+        return .none
+    }
+
+    mutating func reset() {
+        pressStartedHold = false
+        pressFinishedNormally = false
+        lockedDuringCurrentPress = false
+    }
+}
+
 struct WalkieTalkieSheetView: View {
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel
@@ -34,6 +91,8 @@ struct WalkieTalkieSheetView: View {
     @State private var isApproachingLock = false
     @State private var padDragOffset: CGSize = .zero
     @State private var walkieOwnerID = UUID()
+    @State private var padGestureTracker = WalkiePadGestureTracker()
+    @GestureState private var isPadPressed = false
 
     /// Whether the user can switch channels from inside the Walkie-Talkie deck.
     /// Switching from a DM to Nearby dismisses the DM sheet cleanly; switching
@@ -42,6 +101,12 @@ struct WalkieTalkieSheetView: View {
     /// True when embedded inside the Nearby Live Mesh Cockpit on iPhone Duo
     /// (hides modal close chrome and defers alerts to the root container).
     var isEmbedded: Bool = false
+
+    /// Modal sheet minimum frame on macOS; embedded split-layout panes must
+    /// yield to the split column width/height instead of overflowing.
+    static func macOSModalMinimumSize(isEmbedded: Bool) -> CGSize? {
+        isEmbedded ? nil : CGSize(width: 380, height: 500)
+    }
 
     private var currentTarget: VoiceNoteTarget {
         if let peerID = privateConversationModel.selectedPeerID {
@@ -244,9 +309,6 @@ struct WalkieTalkieSheetView: View {
         }
         .modifier(WalkieBackgroundModifier(isEmbedded: isEmbedded))
         .foregroundColor(palette.primary)
-        #if os(macOS)
-        .frame(minWidth: 380, minHeight: 500)
-        #endif
         .onAppear {
             #if os(iOS)
             if !isEmbedded {
@@ -260,6 +322,10 @@ struct WalkieTalkieSheetView: View {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
             #endif
+            padGestureTracker.reset()
+            isSlideCanceling = false
+            isApproachingLock = false
+            padDragOffset = .zero
             if voiceRecordingVM.state.isActive && !voiceRecordingVM.isLockedRecording {
                 voiceRecordingVM.controlRemoved(owner: walkieOwnerID)
             }
@@ -446,7 +512,11 @@ struct WalkieTalkieSheetView: View {
                 Spacer(minLength: 8)
 
                 Toggle(
-                    "",
+                    String(
+                        localized: "walkie.toggle.title",
+                        defaultValue: "Live Walkie-Talkie",
+                        comment: "Toggle title in the walkie-talkie deck to arm real-time voice streaming"
+                    ),
                     isOn: Binding(
                         get: { pttPreferences.liveVoiceEnabled },
                         set: { pttPreferences.setLiveVoiceEnabled($0) }
@@ -581,6 +651,13 @@ struct WalkieTalkieSheetView: View {
         return isLiveReady ? palette.accent : palette.secondary.opacity(0.85)
     }
 
+    private var padForegroundColor: Color {
+        if isSlideCanceling || voiceRecordingVM.state.isActive || activeTalker != nil || !isLiveReady {
+            return .white
+        }
+        return palette.accentForeground
+    }
+
     private var pttCenterPad: some View {
         let canTalk = conversationUIModel.canSendVoiceInCurrentContext && availability != .unsupported
         return VStack(spacing: 14) {
@@ -614,7 +691,7 @@ struct WalkieTalkieSheetView: View {
                 VStack(spacing: 8) {
                     Image(systemName: padCenterIcon)
                         .font(.system(size: 40, weight: .semibold))
-                        .foregroundColor(.white)
+                        .foregroundColor(padForegroundColor)
 
                     if voiceRecordingVM.state.isActive {
                         if isSlideCanceling {
@@ -626,12 +703,12 @@ struct WalkieTalkieSheetView: View {
                                 )
                             )
                             .bitchatFont(size: 12, weight: .bold)
-                            .foregroundColor(.white)
+                            .foregroundColor(padForegroundColor)
                         } else {
                             TimelineView(.periodic(from: .now, by: 0.05)) { context in
                                 Text(voiceRecordingVM.formattedDuration(for: context.date))
                                     .bitchatFont(size: 16, weight: .bold)
-                                    .foregroundColor(.white)
+                                    .foregroundColor(padForegroundColor)
                                     .monospacedDigit()
                             }
                             Text(
@@ -642,7 +719,7 @@ struct WalkieTalkieSheetView: View {
                                     : String(localized: "walkie.pad.recording", defaultValue: "RECORDING", comment: "Status shown on the walkie-talkie pad while recording a voice note"))
                             )
                             .bitchatFont(size: 11, weight: .bold)
-                            .foregroundColor(.white.opacity(0.92))
+                            .foregroundColor(padForegroundColor.opacity(0.92))
                         }
                     } else {
                         Text(
@@ -651,7 +728,7 @@ struct WalkieTalkieSheetView: View {
                             : String(localized: "walkie.pad.hold_record", defaultValue: "Hold to Record", comment: "Idle label on the walkie-talkie button when voice-note fallback is active")
                         )
                         .bitchatFont(size: 14, weight: .bold)
-                        .foregroundColor(.white)
+                        .foregroundColor(padForegroundColor)
                     }
                 }
             }
@@ -663,12 +740,16 @@ struct WalkieTalkieSheetView: View {
             .contentShape(Circle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($isPadPressed) { _, pressed, _ in
+                        pressed = true
+                    }
                     .onChanged { value in
                         guard canTalk else { return }
                         if voiceRecordingVM.isLockedRecording {
                             return
                         }
-                        if voiceRecordingVM.state == .idle {
+                        if !padGestureTracker.pressStartedHold && voiceRecordingVM.state == .idle {
+                            padGestureTracker.beginHold()
                             voiceRecordingVM.start(
                                 shouldShow: true,
                                 target: currentTarget,
@@ -686,6 +767,7 @@ struct WalkieTalkieSheetView: View {
                             if lockHit != isApproachingLock {
                                 isApproachingLock = lockHit
                                 if lockHit {
+                                    padGestureTracker.markLockedDuringHold()
                                     voiceRecordingVM.lockRecording()
                                     padDragOffset = .zero
                                     isApproachingLock = false
@@ -696,6 +778,9 @@ struct WalkieTalkieSheetView: View {
                     }
                     .onEnded { _ in
                         guard canTalk else { return }
+                        if padGestureTracker.endNormally() {
+                            return
+                        }
                         if voiceRecordingVM.isLockedRecording {
                             // Tapping the locked pad stops and sends.
                             voiceRecordingVM.stopLockedRecording(
@@ -718,6 +803,21 @@ struct WalkieTalkieSheetView: View {
                         }
                     }
             )
+            .onChange(of: isPadPressed) { _, pressed in
+                // System touch cancellation (incoming call, alert, mic permission
+                // prompt, or sheet dismissal) resets `@GestureState` without
+                // firing `DragGesture.onEnded`. Cancel unlocked holds cleanly.
+                let action = padGestureTracker.handleGestureStateChanged(
+                    isPressed: pressed,
+                    isLockedRecording: voiceRecordingVM.isLockedRecording
+                )
+                if action == .cancelActiveHold {
+                    isSlideCanceling = false
+                    isApproachingLock = false
+                    padDragOffset = .zero
+                    voiceRecordingVM.cancel(owner: walkieOwnerID)
+                }
+            }
             .accessibilityLabel(
                 isLiveReady
                 ? String(localized: "walkie.pad.hold_live", defaultValue: "Hold to Talk", comment: "Accessibility label for the push-to-talk pad")
@@ -955,7 +1055,17 @@ private struct WalkieBackgroundModifier: ViewModifier {
         if isEmbedded {
             content
         } else {
+            #if os(macOS)
+            if let minimum = WalkieTalkieSheetView.macOSModalMinimumSize(isEmbedded: false) {
+                content
+                    .themedSheetBackground()
+                    .frame(minWidth: minimum.width, minHeight: minimum.height)
+            } else {
+                content.themedSheetBackground()
+            }
+            #else
             content.themedSheetBackground()
+            #endif
         }
     }
 }

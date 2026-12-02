@@ -33,6 +33,7 @@ struct ChatsInboxView: View {
     @State private var searchQuery = ""
     @State private var debouncedSearchQuery = ""
     @State private var searchDebounceTask: Task<Void, Never>?
+    @State private var pendingDeleteRow: InboxChatRow?
 
     private static let relativeFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
@@ -69,6 +70,42 @@ struct ChatsInboxView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ThemedRootBackground())
+        .alert(
+            pendingDeleteRow?.isGroup == true
+                ? String(localized: "groups.leave.confirm_title", defaultValue: "Leave this group?", comment: "Confirmation dialog title before leaving a group")
+                : String(localized: "content.clear.confirm_title", defaultValue: "Clear This Chat?", comment: "Confirmation dialog title before clearing chat"),
+            isPresented: Binding(
+                get: { pendingDeleteRow != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        pendingDeleteRow = nil
+                    }
+                }
+            ),
+            presenting: pendingDeleteRow
+        ) { row in
+            Button(role: .destructive) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    peerListModel.deleteInboxChat(row)
+                }
+                pendingDeleteRow = nil
+            } label: {
+                Text(
+                    row.isGroup
+                        ? String(localized: "groups.action.leave", defaultValue: "Leave Group", comment: "Destructive button to leave a group")
+                        : String(localized: "board.action.delete", defaultValue: "Delete", comment: "Swipe action to delete a chat")
+                )
+            }
+            Button(String(localized: "common.cancel"), role: .cancel) {
+                pendingDeleteRow = nil
+            }
+        } message: { row in
+            if row.isGroup {
+                Text(verbatim: "Leave #\(row.displayName) and permanently erase its local chat history on this device?")
+            } else {
+                Text(verbatim: "Permanently delete local chat history with \(row.displayName) on this device?")
+            }
+        }
     }
 
     @ViewBuilder
@@ -171,6 +208,7 @@ struct ChatsInboxView: View {
 
                 Image(systemName: "chevron.right")
                     .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                    .flipsForRightToLeftLayoutDirection(true)
                     .foregroundColor(palette.secondary)
             }
             .padding(.horizontal, 14)
@@ -340,14 +378,14 @@ struct ChatsInboxView: View {
                     }
                     .tint(palette.accentBlue)
                 }
-                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button(role: .destructive) {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            peerListModel.deleteInboxChat(row)
-                        }
+                        pendingDeleteRow = row
                     } label: {
                         Label(
-                            String(localized: "board.action.delete", defaultValue: "Delete", comment: "Swipe action to delete a chat"),
+                            row.isGroup
+                                ? String(localized: "groups.action.leave", defaultValue: "Leave Group", comment: "Swipe action to leave a group")
+                                : String(localized: "board.action.delete", defaultValue: "Delete", comment: "Swipe action to delete a chat"),
                             systemImage: "trash.fill"
                         )
                     }
@@ -403,10 +441,12 @@ struct ChatsInboxView: View {
                     Divider()
 
                     Button(role: .destructive) {
-                        peerListModel.deleteInboxChat(row)
+                        pendingDeleteRow = row
                     } label: {
                         Label(
-                            String(localized: "board.action.delete", defaultValue: "Delete", comment: "Context menu action to delete a chat"),
+                            row.isGroup
+                                ? String(localized: "groups.action.leave", defaultValue: "Leave Group", comment: "Context menu action to leave a group")
+                                : String(localized: "board.action.delete", defaultValue: "Delete", comment: "Context menu action to delete a chat"),
                             systemImage: "trash"
                         )
                     }

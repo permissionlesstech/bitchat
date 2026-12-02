@@ -19,6 +19,7 @@ import BitFoundation
 private struct NotificationRoutingObserversModifier: ViewModifier {
     let appChromeModel: AppChromeModel
     @Binding var selectedTab: AppRootTab
+    let onSelectRootTab: (AppRootTab) -> Void
     @Binding var showWalkieTalkieSheet: Bool
     let activePlaceChannel: GeohashChannel?
     let activePlaceMode: PlaceRoomMode
@@ -45,7 +46,7 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
             .onReceive(NotificationCenter.default.publisher(for: .bitchatSelectRootTab)) { note in
                 guard let raw = note.object as? String,
                       let tab = AppRootTab(rawValue: raw) else { return }
-                selectedTab = tab
+                onSelectRootTab(tab)
             }
             #endif
     }
@@ -375,6 +376,7 @@ struct ContentView: View {
         .modifier(NotificationRoutingObserversModifier(
             appChromeModel: appChromeModel,
             selectedTab: $selectedTab,
+            onSelectRootTab: selectRootTab,
             showWalkieTalkieSheet: $showWalkieTalkieSheet,
             activePlaceChannel: activePlaceChannel,
             activePlaceMode: activePlaceMode,
@@ -1096,13 +1098,17 @@ struct ContentView: View {
                         showWalkieTalkieSheet = true
                     }
                 },
-                onPeopleTap: isBookSplit && selectedTab == .nearby
-                    ? {
-                        if selectedPrivatePeerID != nil {
-                            privateConversationModel.endConversation()
+                onPeopleTap: isBookSplit
+                    ? (selectedTab == .nearby
+                        ? {
+                            if selectedPrivatePeerID != nil {
+                                privateConversationModel.endConversation()
+                            }
+                            nearbyCockpitMode = .peers
                         }
-                        nearbyCockpitMode = .peers
-                    }
+                        : (selectedTab == .places
+                            ? { showPlacePeopleSheet = true }
+                            : nil))
                     : nil
             )
 

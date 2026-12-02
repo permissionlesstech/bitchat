@@ -32,6 +32,15 @@ struct IdentitySyncSheetView: View {
     @State private var incomingLinkPin = ""
     @State private var statusBanner: String?
     @State private var errorBanner: String?
+    @State private var isWorking = false
+    @State private var cryptoTask: Task<Void, Never>?
+    @State private var pendingConfirmation: PendingDestructiveAction?
+
+    private enum PendingDestructiveAction: Equatable {
+        case adoptLinkedIdentity
+        case restoreBackup
+        case unlinkDevice(LinkedDeviceRecord)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -63,9 +72,81 @@ struct IdentitySyncSheetView: View {
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)
+        .onDisappear {
+            cryptoTask?.cancel()
+            cryptoTask = nil
+            isWorking = false
+        }
+        .alert(
+            confirmationTitle(for: pendingConfirmation),
+            isPresented: Binding(
+                get: { pendingConfirmation != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        pendingConfirmation = nil
+                    }
+                }
+            ),
+            presenting: pendingConfirmation
+        ) { action in
+            Button(role: .destructive) {
+                pendingConfirmation = nil
+                switch action {
+                case .adoptLinkedIdentity:
+                    adoptLinkedIdentity()
+                case .restoreBackup:
+                    restoreEncryptedBackup()
+                case .unlinkDevice(let device):
+                    linkingService.removeLinkedDevice(id: device.id)
+                }
+            } label: {
+                confirmationActionLabel(for: action)
+            }
+            Button(String(localized: "common.cancel"), role: .cancel) {
+                pendingConfirmation = nil
+            }
+        } message: { action in
+            Text(verbatim: confirmationMessage(for: action))
+        }
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 580)
         #endif
+    }
+
+    private func confirmationTitle(for action: PendingDestructiveAction?) -> String {
+        switch action {
+        case .adoptLinkedIdentity:
+            return "Replace Local Identity?"
+        case .restoreBackup:
+            return "Overwrite Local Identity?"
+        case .unlinkDevice(let device):
+            return "Unlink \(device.name)?"
+        case .none:
+            return ""
+        }
+    }
+
+    @ViewBuilder
+    private func confirmationActionLabel(for action: PendingDestructiveAction) -> some View {
+        switch action {
+        case .adoptLinkedIdentity:
+            Text(String(localized: "identity.link.adopt", defaultValue: "Link This Device", comment: "Button to adopt the linked identity on this secondary device"))
+        case .restoreBackup:
+            Text(String(localized: "identity.backup.restore_button", defaultValue: "Restore Identity", comment: "Button to decrypt and restore an identity backup"))
+        case .unlinkDevice:
+            Text(String(localized: "groups.action.remove", defaultValue: "Remove", comment: "Remove linked device"))
+        }
+    }
+
+    private func confirmationMessage(for action: PendingDestructiveAction) -> String {
+        switch action {
+        case .adoptLinkedIdentity:
+            return "Linking this device will overwrite your current local identity keys, contacts, and groups with the primary device's identity. This cannot be undone."
+        case .restoreBackup:
+            return "Restoring from backup will overwrite your current local identity keys, contacts, and groups on this device. This cannot be undone."
+        case .unlinkDevice(let device):
+            return "Remove \(device.name) (\(device.platform)) from your linked devices list? Multi-device sync copies will stop if no other linked devices remain."
+        }
     }
 
     private var deviceLinkingCard: some View {
@@ -85,10 +166,11 @@ struct IdentitySyncSheetView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                         .background(palette.accent)
-                        .foregroundColor(.white)
+                        .foregroundColor(palette.accentForeground)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
+                .disabled(isWorking)
 
                 if let offer = activeOffer {
                     VStack(alignment: .leading, spacing: 6) {
@@ -131,7 +213,7 @@ struct IdentitySyncSheetView: View {
                 .textFieldStyle(.roundedBorder)
 
                 Button {
-                    adoptLinkedIdentity()
+                    pendingConfirmation = .adoptLinkedIdentity
                 } label: {
                     Text(String(localized: "identity.link.adopt", defaultValue: "Link This Device", comment: "Button to adopt the linked identity on this secondary device"))
                         .bitchatFont(size: 12, weight: .semibold)
@@ -143,7 +225,8 @@ struct IdentitySyncSheetView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(
-                    incomingLinkCode.isEmpty
+                    isWorking
+                        || incomingLinkCode.isEmpty
                         || DeviceLinkingService.normalizePairingSecret(incomingLinkPin).count < DeviceLinkingService.pairingSecretCharacterCount
                 )
             }
@@ -169,12 +252,14 @@ struct IdentitySyncSheetView: View {
                         }
                         Spacer()
                         Button {
-                            linkingService.removeLinkedDevice(id: device.id)
+                            pendingConfirmation = .unlinkDevice(device)
                         } label: {
                             Image(systemName: "trash")
                                 .foregroundColor(.red)
                         }
                         .buttonStyle(.plain)
+                        .disabled(isWorking)
+                        .accessibilityLabel(String(localized: "groups.action.remove", defaultValue: "Remove", comment: "Remove linked device"))
                     }
                 }
             }
@@ -196,16 +281,23 @@ struct IdentitySyncSheetView: View {
                 Button {
                     exportEncryptedBackup()
                 } label: {
-                    Text(String(localized: "identity.backup.export_button", defaultValue: "Create & Copy Backup", comment: "Button to generate and copy an encrypted identity backup"))
-                        .bitchatFont(size: 12, weight: .semibold)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(palette.accent)
-                        .foregroundColor(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    HStack(spacing: 8) {
+                        if isWorking {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(palette.accentForeground)
+                        }
+                        Text(String(localized: "identity.backup.export_button", defaultValue: "Create & Copy Backup", comment: "Button to generate and copy an encrypted identity backup"))
+                            .bitchatFont(size: 12, weight: .semibold)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(palette.accent)
+                    .foregroundColor(palette.accentForeground)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
-                .disabled(backupPassphrase.count < IdentityRecoveryKit.minPassphraseLength)
+                .disabled(isWorking || backupPassphrase.count < IdentityRecoveryKit.minPassphraseLength)
 
                 if let generatedBackup {
                     Text(verbatim: String(generatedBackup.prefix(36)) + "…")
@@ -235,18 +327,25 @@ struct IdentitySyncSheetView: View {
                 .textFieldStyle(.roundedBorder)
 
                 Button {
-                    restoreEncryptedBackup()
+                    pendingConfirmation = .restoreBackup
                 } label: {
-                    Text(String(localized: "identity.backup.restore_button", defaultValue: "Restore Identity", comment: "Button to decrypt and restore an identity backup"))
-                        .bitchatFont(size: 12, weight: .semibold)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(palette.accentBlue)
-                        .foregroundColor(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    HStack(spacing: 8) {
+                        if isWorking {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        }
+                        Text(String(localized: "identity.backup.restore_button", defaultValue: "Restore Identity", comment: "Button to decrypt and restore an identity backup"))
+                            .bitchatFont(size: 12, weight: .semibold)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(palette.accentBlue)
+                    .foregroundColor(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
-                .disabled(restoreBackupInput.isEmpty || restorePassphrase.isEmpty)
+                .disabled(isWorking || restoreBackupInput.isEmpty || restorePassphrase.isEmpty)
             }
         }
     }
@@ -302,39 +401,75 @@ struct IdentitySyncSheetView: View {
     }
 
     private func exportEncryptedBackup() {
+        guard !isWorking else { return }
         errorBanner = nil
         statusBanner = nil
+        let passphrase = backupPassphrase
+        let snapshot: IdentityBackupPayload
         do {
-            let snapshot = try IdentityRecoveryKit.snapshotCurrentIdentity(
+            snapshot = try IdentityRecoveryKit.snapshotCurrentIdentity(
                 nickname: currentNickname,
                 groupStore: groupStore
             )
-            let sealed = try IdentityRecoveryKit.seal(payload: snapshot, passphrase: backupPassphrase)
-            generatedBackup = sealed
-            backupPassphrase = ""
-            ClipboardHelper.copy(sealed)
-            statusBanner = String(localized: "identity.backup.copied", defaultValue: "Encrypted backup copied — store it somewhere safe", comment: "Confirmation after exporting and copying an encrypted backup")
         } catch {
             errorBanner = error.localizedDescription
+            return
+        }
+
+        isWorking = true
+        cryptoTask?.cancel()
+        cryptoTask = Task { @MainActor in
+            defer {
+                isWorking = false
+                cryptoTask = nil
+            }
+            do {
+                let sealed = try await Task.detached(priority: .userInitiated) {
+                    try IdentityRecoveryKit.seal(payload: snapshot, passphrase: passphrase)
+                }.value
+                guard !Task.isCancelled else { return }
+                generatedBackup = sealed
+                backupPassphrase = ""
+                ClipboardHelper.copy(sealed)
+                statusBanner = String(localized: "identity.backup.copied", defaultValue: "Encrypted backup copied — store it somewhere safe", comment: "Confirmation after exporting and copying an encrypted backup")
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorBanner = error.localizedDescription
+            }
         }
     }
 
     private func restoreEncryptedBackup() {
+        guard !isWorking else { return }
         errorBanner = nil
         statusBanner = nil
-        do {
-            let payload = try IdentityRecoveryKit.open(encoded: restoreBackupInput, passphrase: restorePassphrase)
-            let previousNostrIdentity = try IdentityRecoveryKit.restore(
-                payload: payload,
-                groupStore: groupStore,
-                onNicknameRestored: onNicknameRestored
-            )
-            onIdentityReloaded(previousNostrIdentity)
-            restoreBackupInput = ""
-            restorePassphrase = ""
-            statusBanner = String(localized: "identity.backup.restored", defaultValue: "Identity, contacts, and groups restored!", comment: "Confirmation after restoring an encrypted identity backup")
-        } catch {
-            errorBanner = error.localizedDescription
+        let encoded = restoreBackupInput
+        let passphrase = restorePassphrase
+        isWorking = true
+        cryptoTask?.cancel()
+        cryptoTask = Task { @MainActor in
+            defer {
+                isWorking = false
+                cryptoTask = nil
+            }
+            do {
+                let payload = try await Task.detached(priority: .userInitiated) {
+                    try IdentityRecoveryKit.open(encoded: encoded, passphrase: passphrase)
+                }.value
+                guard !Task.isCancelled else { return }
+                let previousNostrIdentity = try IdentityRecoveryKit.restore(
+                    payload: payload,
+                    groupStore: groupStore,
+                    onNicknameRestored: onNicknameRestored
+                )
+                onIdentityReloaded(previousNostrIdentity)
+                restoreBackupInput = ""
+                restorePassphrase = ""
+                statusBanner = String(localized: "identity.backup.restored", defaultValue: "Identity, contacts, and groups restored!", comment: "Confirmation after restoring an encrypted identity backup")
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorBanner = error.localizedDescription
+            }
         }
     }
 }
