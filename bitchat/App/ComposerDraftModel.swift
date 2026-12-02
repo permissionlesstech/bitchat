@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import Observation
+import SwiftUI
 
 /// Owns the composer's live text draft and autocomplete debounce task outside
 /// `ContentView`, `MessageListView`, and the people/DM sheet shells.
@@ -13,6 +14,19 @@ import Observation
 final class ComposerDraftModel {
     var messageText = ""
     var replyTarget: MessageReplyTarget?
+
+    // TextSelection is newer than the app's minimum deployment targets.
+    private var selectionStorage: Any?
+
+    @available(iOS 18.0, macOS 15.0, *)
+    var textSelection: TextSelection? {
+        get { selectionStorage as? TextSelection }
+        set {
+            if newValue != textSelection {
+                selectionStorage = newValue
+            }
+        }
+    }
 
     let id: UUID
     @ObservationIgnored private(set) var activeDraftKey: ComposerDraftStore.Key = .mesh
@@ -45,45 +59,37 @@ final class ComposerDraftModel {
     }
 
     func loadInitialDraft(for key: ComposerDraftStore.Key) {
-        cancelAutocompleteDebounce()
         activeDraftKey = key
-        let loaded = ComposerDraftStore.load(key, scope: id)
-        if messageText != loaded {
-            messageText = loaded
-        }
+        replaceText(ComposerDraftStore.load(key, scope: id))
     }
 
     func switchDraft(to newKey: ComposerDraftStore.Key) {
         guard newKey != activeDraftKey else { return }
-        cancelAutocompleteDebounce()
         ComposerDraftStore.save(messageText, for: activeDraftKey, scope: id)
         activeDraftKey = newKey
         clearReplyTarget()
-        let loaded = ComposerDraftStore.load(newKey, scope: id)
-        if messageText != loaded {
-            messageText = loaded
-        }
+        replaceText(ComposerDraftStore.load(newKey, scope: id))
     }
 
     func saveCurrentDraft() {
         ComposerDraftStore.save(messageText, for: activeDraftKey, scope: id)
     }
 
-    func replaceText(_ text: String) {
+    func replaceText(_ text: String, caretOffset: Int? = nil) {
         cancelAutocompleteDebounce()
         messageText = text
+        if #available(iOS 18.0, macOS 15.0, *) {
+            let insertionPoint = caretOffset.flatMap {
+                text.index(text.startIndex, offsetBy: max(0, $0), limitedBy: text.endIndex)
+            } ?? text.endIndex
+            textSelection = text.isEmpty ? nil : TextSelection(insertionPoint: insertionPoint)
+        }
     }
 
     /// Appends an @mention to the composer draft without overwriting existing text.
     func insertMention(_ sender: String) {
-        let mention = "@\(sender) "
-        if messageText.isEmpty {
-            messageText = mention
-        } else if messageText.hasSuffix(" ") {
-            messageText += mention
-        } else {
-            messageText += " " + mention
-        }
+        let separator = messageText.isEmpty || messageText.hasSuffix(" ") ? "" : " "
+        replaceText(messageText + separator + "@\(sender) ")
     }
 
     /// Returns the trimmed message (with quoted reply prefix if replying) when
@@ -91,8 +97,7 @@ final class ComposerDraftModel {
     func takeMessageToSend() -> String? {
         guard let trimmed = messageText.trimmedOrNilIfEmpty else { return nil }
         let activeReply = replyTarget
-        cancelAutocompleteDebounce()
-        messageText = ""
+        replaceText("")
         replyTarget = nil
         ComposerDraftStore.save("", for: activeDraftKey, scope: id)
         if let activeReply, !trimmed.hasPrefix("/") {
@@ -102,12 +107,9 @@ final class ComposerDraftModel {
     }
 
     func resetForPanic() {
-        cancelAutocompleteDebounce()
         clearReplyTarget()
         ComposerDraftStore.clear(scope: id)
-        if !messageText.isEmpty {
-            messageText = ""
-        }
+        replaceText("")
         activeDraftKey = .mesh
     }
 
@@ -197,25 +199,22 @@ final class ComposerAutocompleteModel {
         }
     }
 
-    func completeNickname(_ nickname: String, in text: inout String, ownerID: UUID? = nil) -> Int {
-        guard ownsAutocomplete(ownerID: ownerID) else { return text.count }
+    func completeNickname(_ nickname: String, in draft: ComposerDraftModel) {
+        guard ownsAutocomplete(ownerID: draft.id) else { return }
+        var text = draft.messageText
         let cursor = chatViewModel.completeNickname(nickname, in: &text)
+        draft.replaceText(text, caretOffset: cursor)
         if activeOwnerID != nil {
             activeOwnerID = nil
         }
-        return cursor
     }
 
     /// Accept the currently highlighted mention suggestion, if any.
-    func completeSelectedSuggestion(in text: inout String, ownerID: UUID? = nil) -> Bool {
-        guard isShowingAutocomplete(for: ownerID),
+    func completeSelectedSuggestion(in draft: ComposerDraftModel) -> Bool {
+        guard isShowingAutocomplete(for: draft.id),
               autocompleteSuggestions.indices.contains(selectedAutocompleteIndex)
         else { return false }
-        _ = completeNickname(
-            autocompleteSuggestions[selectedAutocompleteIndex],
-            in: &text,
-            ownerID: ownerID
-        )
+        completeNickname(autocompleteSuggestions[selectedAutocompleteIndex], in: draft)
         return true
     }
 

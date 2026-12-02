@@ -89,11 +89,7 @@ struct ContentComposerView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(autocompleteModel.autocompleteSuggestions.prefix(4).enumerated()), id: \.element) { index, suggestion in
                         Button(action: {
-                            _ = autocompleteModel.completeNickname(
-                                suggestion,
-                                in: &draftModel.messageText,
-                                ownerID: draftModel.id
-                            )
+                            autocompleteModel.completeNickname(suggestion, in: draftModel)
                         }) {
                             HStack {
                                 Text(suggestion)
@@ -119,7 +115,10 @@ struct ContentComposerView: View {
             }
 
             if draftModel.messageText.hasPrefix("/") {
-                CommandSuggestionsView(messageText: $draftModel.messageText)
+                CommandSuggestionsView(messageText: Binding(
+                    get: { draftModel.messageText },
+                    set: { draftModel.replaceText($0) }
+                ))
             }
 
             if let talker = activeTalkerInCurrentContext {
@@ -137,22 +136,10 @@ struct ContentComposerView: View {
             }
 
             HStack(alignment: .center, spacing: 4) {
-                TextField(
-                    "",
-                    text: $draftModel.messageText,
-                    prompt: Text(placeholderText)
-                        .foregroundColor(palette.secondary.opacity(0.6))
-                )
+                messageTextField
                 .textFieldStyle(.plain)
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
-                .focused(isTextFieldFocused)
-                .autocorrectionDisabled(
-                    Self.shouldDisableAutocorrection(
-                        for: draftModel.messageText,
-                        isAutocompleting: autocompleteModel.isShowingAutocomplete(for: draftModel.id)
-                    )
-                )
                 #if os(iOS)
                 .textInputAutocapitalization(.sentences)
                 #endif
@@ -163,10 +150,7 @@ struct ContentComposerView: View {
                         autocompleteModel.moveAutocompleteSelection(by: delta, ownerID: draftModel.id)
                     },
                     onAccept: {
-                        autocompleteModel.completeSelectedSuggestion(
-                            in: &draftModel.messageText,
-                            ownerID: draftModel.id
-                        )
+                        autocompleteModel.completeSelectedSuggestion(in: draftModel)
                     },
                     onDismiss: {
                         autocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
@@ -176,10 +160,7 @@ struct ContentComposerView: View {
                 // highlight instead of sending — matches command suggestions
                 // (#1504) and keeps Tab/Return/Escape on one convention.
                 .onSubmit {
-                    if autocompleteModel.completeSelectedSuggestion(
-                        in: &draftModel.messageText,
-                        ownerID: draftModel.id
-                    ) {
+                    if autocompleteModel.completeSelectedSuggestion(in: draftModel) {
                         return
                     }
                     onSendMessage()
@@ -222,12 +203,67 @@ struct ContentComposerView: View {
 }
 
 extension ContentComposerView {
-    static func shouldDisableAutocorrection(for text: String, isAutocompleting: Bool) -> Bool {
-        isAutocompleting || text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+    static func shouldDisableAutocorrection(for text: String, at insertionPoint: String.Index? = nil) -> Bool {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
+            return true
+        }
+
+        let prefix = text[..<(insertionPoint ?? text.endIndex)]
+        let reversedToken = prefix.reversed().prefix { !$0.isWhitespace }
+        let token = String(reversedToken.reversed())
+
+        if AutocompleteService.mentionPrefix(in: token, cursorPosition: token.count) != nil {
+            return true
+        }
+
+        guard let hashIndex = token.lastIndex(of: "#") else { return false }
+        let suffix = token[token.index(after: hashIndex)...]
+        if hashIndex == token.startIndex {
+            return suffix.isEmpty || Geohash.isValidGeohash(String(suffix))
+        }
+
+        // A nickname can end with a four-digit hexadecimal discriminator.
+        guard suffix.count <= 4, suffix.allSatisfy(\.isHexDigit) else { return false }
+        let nicknameEnd = token.distance(from: token.startIndex, to: hashIndex)
+        return AutocompleteService.mentionPrefix(in: token, cursorPosition: nicknameEnd)?.isEmpty == false
+    }
+}
+
+@available(iOS 18.0, macOS 15.0, *)
+private struct ComposerTextField: View {
+    @Bindable var draftModel: ComposerDraftModel
+    let prompt: Text
+    var focus: FocusState<Bool>.Binding
+
+    var body: some View {
+        let text = draftModel.messageText
+        TextField("", text: $draftModel.messageText, selection: $draftModel.textSelection, prompt: prompt)
+            .focused(focus)
+            .autocorrectionDisabled(ContentComposerView.shouldDisableAutocorrection(for: text, at: insertionPoint(in: text)))
+    }
+
+    private func insertionPoint(in text: String) -> String.Index? {
+        guard let selection = draftModel.textSelection, case let .selection(range) = selection.indices else { return nil }
+        let index = range.lowerBound
+        guard index >= text.startIndex, index <= text.endIndex else { return nil }
+        return index.samePosition(in: text)
     }
 }
 
 private extension ContentComposerView {
+    @ViewBuilder
+    var messageTextField: some View {
+        let prompt = Text(placeholderText).foregroundColor(palette.secondary.opacity(0.6))
+        if #available(iOS 18.0, macOS 15.0, *) {
+            ComposerTextField(draftModel: draftModel, prompt: prompt, focus: isTextFieldFocused)
+        } else {
+            // Older SwiftUI text fields expose the draft text without the selection.
+            TextField("", text: $draftModel.messageText, prompt: prompt)
+                .focused(isTextFieldFocused)
+                .autocorrectionDisabled(Self.shouldDisableAutocorrection(for: draftModel.messageText))
+        }
+    }
+
     /// Static localized strings hoisted out of `body` so each keystroke in the
     /// composer doesn't perform repeated bundle lookups.
     enum Strings {
