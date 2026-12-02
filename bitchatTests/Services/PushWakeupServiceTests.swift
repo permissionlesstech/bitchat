@@ -1054,8 +1054,20 @@ struct PushWakeupServiceTests {
         )
         #expect(defaults.bool(forKey: PushNotificationExtensionBridge.hidePreviewsKey) == true)
         #expect(defaults.bool(forKey: PushNotificationExtensionBridge.persistHistoryKey) == false)
-        #expect(defaults.dictionary(forKey: PushNotificationExtensionBridge.peerNamesKey)?["aa"] as? String == "Alice")
-        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.mutedPubkeysKey) == ["cc"])
+        // Contact names, peer IDs, blocklists, and mutes must be AEAD-sealed — never stored in plaintext.
+        #expect(defaults.dictionary(forKey: PushNotificationExtensionBridge.peerNamesKey) == nil)
+        #expect(defaults.dictionary(forKey: PushNotificationExtensionBridge.peerIDsKey) == nil)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.blockedPubkeysKey) == nil)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.mutedPubkeysKey) == nil)
+        let sealedMetadata = defaults.data(forKey: PushNotificationExtensionBridge.sealedMetadataKey)
+        #expect(sealedMetadata != nil)
+        let openedMetadata = sealedMetadata.flatMap {
+            NotificationServiceProcessor.openMetadata($0, nostrPrivateKey: privKey)
+        }
+        #expect(openedMetadata?.peerNames["aa"] == "Alice")
+        #expect(openedMetadata?.peerIDs["aa"] == "0123456789abcdef")
+        #expect(openedMetadata?.blockedPubkeys == ["bb"])
+        #expect(openedMetadata?.mutedPubkeys == ["cc"])
 
         // Disabling persistPrivateHistory must prune content-bearing handoffs while keeping metadata-only handoffs.
         let pruned = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
@@ -1074,6 +1086,7 @@ struct PushWakeupServiceTests {
         #expect(kept?.id == "metadata-only")
 
         PushNotificationExtensionBridge.clearAll(in: defaults)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.sealedMetadataKey) == nil)
         #expect(defaults.dictionary(forKey: PushNotificationExtensionBridge.peerNamesKey) == nil)
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.blockedPubkeysKey) == nil)
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.mutedPubkeysKey) == nil)

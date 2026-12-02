@@ -20,6 +20,7 @@ struct StoredCashuProof: Codable, Equatable, Identifiable, Sendable {
     var dleqVerifiedOffline: Bool
     let addedAt: Date
     var sentTokenID: String?
+    var claimTransactionID: String? = nil
 }
 
 struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
@@ -87,3 +88,4 @@ enum CashuWalletError: Error, Equatable, LocalizedError {
         }
     }
 }
+

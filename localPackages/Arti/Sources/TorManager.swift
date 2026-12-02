@@ -673,7 +673,8 @@ public final class TorManager: ObservableObject {
     /// `Application Support/bitchat/arti` (guard nodes, state, consensus cache)
     /// before returning so panic completion never reports success while Tor
     /// state files are still on disk.
-    public func wipeStateDirectoryForPanic() {
+    @discardableResult
+    public func wipeStateDirectoryForPanic() -> Bool {
         bootstrapGeneration += 1
         startPendingAfterShutdown = false
         isDormant = false
@@ -705,12 +706,20 @@ public final class TorManager: ObservableObject {
                 polls += 1
             }
         }
-        removeDataDirectoryOnDisk()
+        return removeDataDirectoryOnDisk()
     }
 
-    private func removeDataDirectoryOnDisk() {
-        guard let dir = dataDirectoryURL() else { return }
-        try? FileManager.default.removeItem(at: dir)
+    @discardableResult
+    private func removeDataDirectoryOnDisk() -> Bool {
+        guard let dir = dataDirectoryURL() else { return true }
+        guard FileManager.default.fileExists(atPath: dir.path) else { return true }
+        do {
+            try FileManager.default.removeItem(at: dir)
+            return true
+        } catch {
+            SecureLogger.error("TorManager: failed to remove Arti state directory during panic wipe: \(error)", category: .tor)
+            return false
+        }
     }
 
     nonisolated private func restartArti(clearState: Bool = false) async {

@@ -27,6 +27,14 @@ extension ChatViewModel {
         flushPersistedPrivateHistorySynchronously()
     }
 
+    private func invalidateEncryptedRemoteMedia(in messages: [BitchatMessage]) {
+        for msg in messages {
+            if let descriptor = EncryptedRemoteMedia.parseMarker(from: msg.content) {
+                BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+            }
+        }
+    }
+
     func pruneAllExpiredPrivateMessages(now: Date = Date()) {
         var didRemove = false
         for (id, _) in conversations.conversationsByID {
@@ -35,10 +43,11 @@ extension ChatViewModel {
             let timer = encryptedHistoryStore.timer(for: peerID)
             guard let duration = timer.duration, duration > 0 else { continue }
             let cutoff = now.addingTimeInterval(-duration)
-            let beforeCount = conversations.conversationsByID[id]?.messages.count ?? 0
-            conversations.removeMessages(from: id) { $0.timestamp < cutoff }
-            let afterCount = conversations.conversationsByID[id]?.messages.count ?? 0
-            if afterCount < beforeCount {
+            let existing = conversations.conversationsByID[id]?.messages ?? []
+            let expired = existing.filter { $0.timestamp < cutoff }
+            if !expired.isEmpty {
+                invalidateEncryptedRemoteMedia(in: expired)
+                conversations.removeMessages(from: id) { $0.timestamp < cutoff }
                 didRemove = true
             }
         }
@@ -66,6 +75,7 @@ extension ChatViewModel {
         historyPersistTask?.cancel()
         historyPersistTask = nil
         encryptedHistoryStore.clearPersistedHistory()
+        BlossomMediaService.clearEncryptedRemoteMediaCache()
         PushNotificationExtensionBridge.syncPersistPrivateHistory(false)
         if readReceiptsDefaults.object(forKey: "sentReadReceipts") != nil {
             readReceiptsDefaults.removeObject(forKey: "sentReadReceipts")
@@ -155,6 +165,8 @@ extension ChatViewModel {
         InboxMutedChats.unmute(pinKey)
 
         if isGroup {
+            let groupMessages = conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
+            invalidateEncryptedRemoteMedia(in: groupMessages)
             _ = groupCoordinator.leaveGroup(peerID: peerID)
             encryptedHistoryStore.setTimer(.off, for: peerID)
             flushPersistedPrivateHistorySynchronously()
@@ -182,6 +194,7 @@ extension ChatViewModel {
         var latestTimestamp = Date()
         for id in peerIDsToRemove {
             let existingMessages = conversations.conversationsByID[.directPeer(id)]?.messages ?? []
+            invalidateEncryptedRemoteMedia(in: existingMessages)
             for msg in existingMessages {
                 deletedIDs.append(msg.id)
                 if msg.timestamp > latestTimestamp {
@@ -249,6 +262,10 @@ extension ChatViewModel {
         let timer = encryptedHistoryStore.timer(for: peerID)
         guard let duration = timer.duration, duration > 0 else { return }
         let cutoff = now.addingTimeInterval(-duration)
+        let existing = conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
+        let expired = existing.filter { $0.timestamp < cutoff }
+        guard !expired.isEmpty else { return }
+        invalidateEncryptedRemoteMedia(in: expired)
         conversations.removeMessages(from: .directPeer(peerID)) { $0.timestamp < cutoff }
     }
 

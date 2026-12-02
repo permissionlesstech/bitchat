@@ -17,8 +17,14 @@ import UserNotifications
 enum NotificationServiceProcessor {
     static let defaultBundleID = "chat.bitchat"
     static let fallbackTitle = "bitchat"
-    static let fallbackBody = "New private message"
+    static var fallbackBody: String {
+        localized("push.fallback.new_private_message", fallback: "New private message")
+    }
     static let genericPrivateThreadID = "bitchat-private"
+
+    static func localized(_ key: String, fallback: String, bundle: Bundle = .main) -> String {
+        NSLocalizedString(key, tableName: nil, bundle: bundle, value: fallback, comment: "")
+    }
 
     static let hidePreviewsKey = "pushExt.hideMessagePreviews"
     static let persistHistoryKey = "pushExt.persistPrivateHistory"
@@ -29,6 +35,26 @@ enum NotificationServiceProcessor {
     static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
     static let seenEventIDsKey = "pushExt.seenEventIDs"
     static let pendingHandoffsKey = "pushExt.pendingHandoffs"
+    static let sealedMetadataKey = "pushExt.sealedMetadata"
+
+    struct SealedExtensionMetadata: Codable, Equatable, Sendable {
+        var peerNames: [String: String]
+        var peerIDs: [String: String]
+        var blockedPubkeys: [String]
+        var mutedPubkeys: [String]
+
+        init(
+            peerNames: [String: String] = [:],
+            peerIDs: [String: String] = [:],
+            blockedPubkeys: [String] = [],
+            mutedPubkeys: [String] = []
+        ) {
+            self.peerNames = peerNames
+            self.peerIDs = peerIDs
+            self.blockedPubkeys = blockedPubkeys
+            self.mutedPubkeys = mutedPubkeys
+        }
+    }
 
     static let maxDeliveredEventIDs = 256
     static let maxPendingHandoffs = 16
@@ -154,12 +180,9 @@ enum NotificationServiceProcessor {
         }
 
         let senderHex = decrypted.senderPubkeyHex.lowercased()
-        let blockedPubkeys = Set(
-            (sharedDefaults?.stringArray(forKey: blockedPubkeysKey) ?? []).map { $0.lowercased() }
-        )
-        let mutedPubkeys = Set(
-            (sharedDefaults?.stringArray(forKey: mutedPubkeysKey) ?? []).map { $0.lowercased() }
-        )
+        let metadata = loadMetadata(from: sharedDefaults, nostrPrivateKey: recipientPrivateKey)
+        let blockedPubkeys = Set(metadata.blockedPubkeys.map { $0.lowercased() })
+        let mutedPubkeys = Set(metadata.mutedPubkeys.map { $0.lowercased() })
         let isBlockedSender = blockedPubkeys.contains(senderHex)
         let isMutedSender = mutedPubkeys.contains(senderHex)
         let deliveredSet = Set(sharedDefaults?.stringArray(forKey: deliveredEventIDsKey) ?? [])
@@ -183,8 +206,8 @@ enum NotificationServiceProcessor {
             return decrypted
         }
 
-        let peerNames = sharedDefaults?.dictionary(forKey: peerNamesKey) as? [String: String] ?? [:]
-        let peerIDs = sharedDefaults?.dictionary(forKey: peerIDsKey) as? [String: String] ?? [:]
+        let peerNames = metadata.peerNames
+        let peerIDs = metadata.peerIDs
         let mappedPeerID = peerIDs[senderHex].flatMap { $0.isEmpty ? nil : $0 }
 
         // Only attach per-sender thread grouping when previews are enabled;
@@ -278,19 +301,19 @@ enum NotificationServiceProcessor {
         }
 
         if text.contains("[bitchat-media:") {
-            return "Encrypted media"
+            return localized("push.preview.encrypted_media", fallback: "Encrypted media")
         }
         if text.hasPrefix("[voice]") {
-            return "Voice message"
+            return localized("push.preview.voice_message", fallback: "Voice message")
         }
         if text.hasPrefix("[image]") {
-            return "Photo"
+            return localized("push.preview.photo", fallback: "Photo")
         }
         if text.hasPrefix("[file]") {
-            return "File"
+            return localized("push.preview.file", fallback: "File")
         }
         if containsCashuBearerToken(text) {
-            return "Cashu ecash"
+            return localized("push.preview.cashu_ecash", fallback: "Cashu ecash")
         }
 
         let collapsed = text
@@ -555,6 +578,67 @@ enum NotificationServiceProcessor {
         )
     }
 
+    static func metadataSealingKey(nostrPrivateKey: Data) -> SymmetricKey {
+        HKDF<CryptoKit.SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: nostrPrivateKey),
+            salt: Data("bitchat-push-metadata-v1".utf8),
+            info: Data("contact-blocklist-metadata".utf8),
+            outputByteCount: 32
+        )
+    }
+
+    static func sealMetadata(
+        _ metadata: SealedExtensionMetadata,
+        nostrPrivateKey: Data
+    ) -> Data? {
+        guard nostrPrivateKey.count == 32,
+              var encoded = try? JSONEncoder().encode(metadata) else {
+            return nil
+        }
+        defer { zeroize(&encoded) }
+        guard let sealed = try? ChaChaPoly.seal(
+            encoded,
+            using: metadataSealingKey(nostrPrivateKey: nostrPrivateKey)
+        ) else {
+            return nil
+        }
+        return sealed.combined
+    }
+
+    static func openMetadata(
+        _ combined: Data,
+        nostrPrivateKey: Data
+    ) -> SealedExtensionMetadata? {
+        guard nostrPrivateKey.count == 32,
+              let box = try? ChaChaPoly.SealedBox(combined: combined),
+              var plaintext = try? ChaChaPoly.open(
+                  box,
+                  using: metadataSealingKey(nostrPrivateKey: nostrPrivateKey)
+              ) else {
+            return nil
+        }
+        defer { zeroize(&plaintext) }
+        return try? JSONDecoder().decode(SealedExtensionMetadata.self, from: plaintext)
+    }
+
+    static func loadMetadata(
+        from sharedDefaults: UserDefaults?,
+        nostrPrivateKey: Data
+    ) -> SealedExtensionMetadata {
+        guard let sharedDefaults else { return SealedExtensionMetadata() }
+        if let raw = sharedDefaults.data(forKey: sealedMetadataKey) {
+            return openMetadata(raw, nostrPrivateKey: nostrPrivateKey) ?? SealedExtensionMetadata()
+        }
+        // Backwards-compatible fallback for pre-migration installs before the first
+        // main-app sync seals and removes the legacy plaintext keys.
+        return SealedExtensionMetadata(
+            peerNames: sharedDefaults.dictionary(forKey: peerNamesKey) as? [String: String] ?? [:],
+            peerIDs: sharedDefaults.dictionary(forKey: peerIDsKey) as? [String: String] ?? [:],
+            blockedPubkeys: sharedDefaults.stringArray(forKey: blockedPubkeysKey) ?? [],
+            mutedPubkeys: sharedDefaults.stringArray(forKey: mutedPubkeysKey) ?? []
+        )
+    }
+
     private static func storeAuthenticatedHandoff(
         _ handoff: PendingAuthenticatedHandoff,
         in sharedDefaults: UserDefaults,
@@ -567,9 +651,11 @@ enum NotificationServiceProcessor {
         var handoffs: [PendingAuthenticatedHandoff] = []
         if let raw = sharedDefaults.data(forKey: pendingHandoffsKey),
            let box = try? ChaChaPoly.SealedBox(combined: raw),
-           let plaintext = try? ChaChaPoly.open(box, using: sealingKey),
-           let decoded = try? JSONDecoder().decode([PendingAuthenticatedHandoff].self, from: plaintext) {
-            handoffs = decoded
+           var plaintext = try? ChaChaPoly.open(box, using: sealingKey) {
+            defer { zeroize(&plaintext) }
+            if let decoded = try? JSONDecoder().decode([PendingAuthenticatedHandoff].self, from: plaintext) {
+                handoffs = decoded
+            }
         }
         let nowSeconds = handoff.storedAt
         handoffs.removeAll { entry in
@@ -580,8 +666,11 @@ enum NotificationServiceProcessor {
         if handoffs.count > maxPendingHandoffs {
             handoffs.removeFirst(handoffs.count - maxPendingHandoffs)
         }
-        guard let encoded = try? JSONEncoder().encode(handoffs),
-              let sealed = try? ChaChaPoly.seal(encoded, using: sealingKey) else {
+        guard var encoded = try? JSONEncoder().encode(handoffs) else {
+            return false
+        }
+        defer { zeroize(&encoded) }
+        guard let sealed = try? ChaChaPoly.seal(encoded, using: sealingKey) else {
             return false
         }
         sharedDefaults.set(sealed.combined, forKey: pendingHandoffsKey)
@@ -612,6 +701,7 @@ enum NotificationServiceProcessor {
         let flags = packet[packet.startIndex + 11]
         let hasRecipient = (flags & 0x01) != 0
         let isCompressed = (flags & 0x04) != 0
+        let hasRoute = version == 2 && (flags & 0x08) != 0
 
         let payloadLength: Int
         if version == 1 {
@@ -623,17 +713,22 @@ enum NotificationServiceProcessor {
                 | Int(packet[packet.startIndex + 15])
         }
 
-        let payloadStart = headerSize + 8 + (hasRecipient ? 8 : 0)
-        guard payloadLength > 0, payloadStart + payloadLength <= packet.count else {
+        var payloadOffset = headerSize + 8 + (hasRecipient ? 8 : 0)
+        if hasRoute {
+            guard payloadOffset < packet.count else { return (nil, nil, true) }
+            let hopCount = Int(packet[packet.startIndex + payloadOffset])
+            payloadOffset += 1 + hopCount * 8
+        }
+        guard payloadLength > 0, payloadOffset + payloadLength <= packet.count else {
             return (nil, nil, true)
         }
-        let payload = packet[payloadStart..<(payloadStart + payloadLength)]
+        let payload = packet[(packet.startIndex + payloadOffset)..<(packet.startIndex + payloadOffset + payloadLength)]
 
         if msgType == 0x25 {
             if !isCompressed, isSilentGroupTelemetryEnvelope(payload) {
                 return (nil, nil, true)
             }
-            return ("New group message", nil, false)
+            return (localized("push.preview.new_group_message", fallback: "New group message"), nil, false)
         }
 
         guard msgType == 0x11 else {
@@ -659,9 +754,9 @@ enum NotificationServiceProcessor {
             }
             return (nil, decoded.messageID, false)
         case 0x06:
-            return ("Group invitation", nil, false)
+            return (localized("push.preview.group_invitation", fallback: "Group invitation"), nil, false)
         case 0x20:
-            return ("New media message", nil, false)
+            return (localized("push.preview.new_media_message", fallback: "New media message"), nil, false)
         default:
             return (nil, nil, true)
         }
