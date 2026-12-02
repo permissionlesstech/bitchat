@@ -387,16 +387,20 @@ struct BlossomEncryptedMediaServiceTests {
             )
         )
         panicServiceRef = panicService
-        do {
-            _ = try await panicService.uploadEncryptedBlob(
-                plaintext: plaintext,
-                mimeType: "audio/mp4",
-                fileName: "voice.m4a",
-                senderIdentity: sender
-            )
-            Issue.record("Expected CancellationError after resetForPanic during failover")
-        } catch is CancellationError {
-            // Expected
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            do {
+                _ = try await panicService.uploadEncryptedBlob(
+                    plaintext: plaintext,
+                    mimeType: "audio/mp4",
+                    fileName: "voice.m4a",
+                    senderIdentity: sender
+                )
+                Issue.record("Expected CancellationError after resetForPanic during failover")
+            } catch is CancellationError {
+                // Expected
+            } catch {
+                Issue.record("Unexpected error: \(error)")
+            }
         }
         #expect(panicAttempts.withLock { $0 } == 1)
     }

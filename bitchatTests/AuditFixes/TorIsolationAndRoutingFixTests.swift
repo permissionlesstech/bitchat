@@ -936,9 +936,9 @@ private final class ContextAwareRelayHarness {
                 awaitTorReady: { $0(true) },
                 makeSession: { registry.session(for: .nostrDM) },
                 scheduleAfter: { delay, action in
-                    DispatchQueue.main.asyncAfter(deadline: .now() + min(delay, 0.05), execute: action)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
                 },
-                now: Date.init,
+                now: { Date() },
                 jitterUnit: { 0.5 },
                 notificationCenter: NotificationCenter(),
                 customRelays: { customRelays },
