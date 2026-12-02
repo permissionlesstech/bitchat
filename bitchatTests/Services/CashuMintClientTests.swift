@@ -1,0 +1,245 @@
+//
+// CashuMintClientTests.swift
+// bitchatTests
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import Foundation
+import Testing
+@testable import bitchat
+
+@Suite("CashuMintClient Tests")
+struct CashuMintClientTests {
+
+    private func makeHTTPResponse(url: URL, statusCode: Int) -> HTTPURLResponse {
+        HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: nil)!
+    }
+
+    private func makeClient(
+        networkAllowed: Bool = true,
+        torEnabled: Bool = true,
+        torReady: Bool = true,
+        handler: @escaping @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+    ) -> CashuMintClient {
+        CashuMintClient(
+            dependencies: CashuMintClient.Dependencies(
+                isNetworkActivationAllowed: { networkAllowed },
+                isTorEnabled: { torEnabled },
+                awaitTorReady: { torReady },
+                performRequest: handler
+            )
+        )
+    }
+
+    @Test("Mint URL validation enforces HTTPS for clearnet and gates .onion on Tor")
+    func validatedMintBaseURLRules() {
+        #expect(CashuMintClient.validatedMintBaseURL("https://mint.example.com", allowOnion: false) != nil)
+        #expect(CashuMintClient.validatedMintBaseURL("http://mint.example.com", allowOnion: true) == nil)
+        #expect(CashuMintClient.validatedMintBaseURL("https://127.0.0.1", allowOnion: true) == nil)
+        #expect(CashuMintClient.validatedMintBaseURL("http://example1234567.onion", allowOnion: false) == nil)
+        #expect(CashuMintClient.validatedMintBaseURL("http://example1234567.onion", allowOnion: true) != nil)
+        #expect(CashuMintClient.validatedMintBaseURL("https://example1234567.onion", allowOnion: true) != nil)
+        #expect(CashuMintClient.validatedMintBaseURL("ftp://example1234567.onion", allowOnion: true) == nil)
+        #expect(CashuMintClient.validatedMintBaseURL("not a url", allowOnion: true) == nil)
+    }
+
+    @Test("Fail-closed network and Tor gates abort before issuing HTTP requests")
+    func failClosedNetworkAndTorGates() async {
+        let called = CallCounter()
+        let disabledClient = makeClient(networkAllowed: false, handler: { req in
+            called.increment()
+            return (Data(), makeHTTPResponse(url: req.url!, statusCode: 200))
+        })
+        await #expect(throws: CashuMintError.networkDisabled) {
+            _ = try await disabledClient.fetchKeysets(mintURL: "https://mint.example.com")
+        }
+
+        let torDownClient = makeClient(networkAllowed: true, torEnabled: true, torReady: false, handler: { req in
+            called.increment()
+            return (Data(), makeHTTPResponse(url: req.url!, statusCode: 200))
+        })
+        await #expect(throws: CashuMintError.torUnavailable) {
+            _ = try await torDownClient.fetchKeysets(mintURL: "https://mint.example.com")
+        }
+
+        let onionNoTorClient = makeClient(networkAllowed: true, torEnabled: false, handler: { req in
+            called.increment()
+            return (Data(), makeHTTPResponse(url: req.url!, statusCode: 200))
+        })
+        await #expect(throws: CashuMintError.invalidMintURL) {
+            _ = try await onionNoTorClient.fetchKeysets(mintURL: "http://abc123.onion")
+        }
+        #expect(called.value == 0)
+    }
+
+    @Test("NUT-02 fetchKeysets decodes keysets, clamps negative fees, and rejects invalid JSON")
+    func fetchKeysetsDecodesAndValidates() async throws {
+        let client = makeClient { req in
+            #expect(req.httpMethod == "GET")
+            #expect(req.url?.path == "/v1/keysets")
+            let body = """
+            {"keysets":[
+                {"id":"00ad268c4d1f5826","unit":"sat","active":true,"input_fee_ppk":100},
+                {"id":"00bd268c4d1f5827","unit":"sat","active":false,"input_fee_ppk":-50}
+            ]}
+            """
+            return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+
+        let keysets = try await client.fetchKeysets(mintURL: "https://mint.example.com/")
+        #expect(keysets.count == 2)
+        #expect(keysets[0] == CashuKeysetInfo(id: "00ad268c4d1f5826", unit: "sat", active: true, inputFeePPK: 100))
+        #expect(keysets[1].inputFeePPK == 0)
+
+        let badClient = makeClient { req in
+            (Data("not-json".utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+        await #expect(throws: CashuMintError.invalidResponse) {
+            _ = try await badClient.fetchKeysets(mintURL: "https://mint.example.com")
+        }
+    }
+
+    @Test("NUT-01 fetchKeys sanitizes keyset ID, filters invalid pubkeys, and rejects empty responses")
+    func fetchKeysSanitizesAndFilters() async throws {
+        let validPub = "02" + String(repeating: "a", count: 64)
+        let client = makeClient { req in
+            #expect(req.url?.path == "/v1/keys/00ad268c")
+            let body = """
+            {"keysets":[{"id":"00ad268c","keys":{
+                "1":"\(validPub.uppercased())",
+                "0":"\(validPub)",
+                "-4":"\(validPub)",
+                "8":"deadbeef"
+            }}]}
+            """
+            return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+
+        let keys = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: "../00ad268c!@#")
+        #expect(keys == [1: validPub])
+
+        await #expect(throws: CashuMintError.invalidResponse) {
+            _ = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: "zzz!!!")
+        }
+
+        let emptyClient = makeClient { req in
+            (Data(#"{"keysets":[]}"#.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+        await #expect(throws: CashuMintError.invalidResponse) {
+            _ = try await emptyClient.fetchKeys(mintURL: "https://mint.example.com", keysetID: "00ad268c")
+        }
+    }
+
+    @Test("NUT-03 swap strips DLEQ blinding factors and rejects signature count mismatch")
+    func swapStripsDLEQAndValidatesSignatureCount() async throws {
+        let proof = CashuProof(
+            id: "00ad268c4d1f5826",
+            amount: 4,
+            secret: "secret-1",
+            C: "02" + String(repeating: "1", count: 64),
+            dleq: CashuDLEQ(e: "aa", s: "bb", r: "secret-blinding-factor")
+        )
+        let output = CashuBlindedMessage(
+            amount: 4,
+            id: "00ad268c4d1f5826",
+            B_: "02" + String(repeating: "2", count: 64)
+        )
+        let sig = CashuBlindSignature(
+            amount: 4,
+            id: "00ad268c4d1f5826",
+            C_: "02" + String(repeating: "3", count: 64),
+            dleq: nil
+        )
+
+        let okClient = makeClient { req in
+            #expect(req.httpMethod == "POST")
+            #expect(req.url?.path == "/v1/swap")
+            let sentJSON = String(data: req.httpBody ?? Data(), encoding: .utf8) ?? ""
+            #expect(!sentJSON.contains("secret-blinding-factor"))
+            #expect(!sentJSON.contains("dleq"))
+            struct Resp: Encodable { let signatures: [CashuBlindSignature] }
+            let resp = try JSONEncoder().encode(Resp(signatures: [sig]))
+            return (resp, self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+        let sigs = try await okClient.swap(mintURL: "https://mint.example.com", inputs: [proof], outputs: [output])
+        #expect(sigs == [sig])
+
+        // Signature count mismatch must throw .invalidResponse.
+        let mismatchClient = makeClient { req in
+            (Data(#"{"signatures":[]}"#.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+        await #expect(throws: CashuMintError.invalidResponse) {
+            _ = try await mismatchClient.swap(mintURL: "https://mint.example.com", inputs: [proof], outputs: [output])
+        }
+    }
+
+    @Test("NUT-07 checkStates and NUT-09 restore decode valid payloads and reject malformed responses")
+    func checkStatesAndRestore() async throws {
+        let yHex = "02" + String(repeating: "c", count: 64)
+        let stateClient = makeClient { req in
+            #expect(req.url?.path == "/v1/checkstate")
+            let body = #"{"states":[{"Y":"\#(yHex.uppercased())","state":"SPENT"}]}"#
+            return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+        let states = try await stateClient.checkStates(mintURL: "https://mint.example.com", ys: [yHex])
+        #expect(states == [yHex: .spent])
+
+        let out = CashuBlindedMessage(amount: 2, id: "00ad268c4d1f5826", B_: "02" + String(repeating: "4", count: 64))
+        let sig = CashuBlindSignature(amount: 2, id: "00ad268c4d1f5826", C_: "02" + String(repeating: "5", count: 64), dleq: nil)
+        let restoreClient = makeClient { req in
+            #expect(req.url?.path == "/v1/restore")
+            struct Resp: Encodable { let outputs: [CashuBlindedMessage]; let signatures: [CashuBlindSignature] }
+            let data = try JSONEncoder().encode(Resp(outputs: [out], signatures: [sig]))
+            return (data, self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+        let restored = try await restoreClient.restore(mintURL: "https://mint.example.com", outputs: [out])
+        #expect(restored.count == 1)
+        #expect(restored[0].0 == out)
+        #expect(restored[0].1 == sig)
+
+        // Mismatched restore array lengths must throw .invalidResponse.
+        let badRestore = makeClient { req in
+            struct Resp: Encodable { let outputs: [CashuBlindedMessage]; let signatures: [CashuBlindSignature] }
+            let data = try JSONEncoder().encode(Resp(outputs: [out], signatures: []))
+            return (data, self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+        await #expect(throws: CashuMintError.invalidResponse) {
+            _ = try await badRestore.restore(mintURL: "https://mint.example.com", outputs: [out])
+        }
+    }
+
+    @Test("HTTP error classification distinguishes 4xx mint rejections from ambiguous 5xx server failures")
+    func httpErrorClassificationPreserves5xxForRecovery() async {
+        let client400Detail = makeClient { req in
+            (Data(#"{"detail":"Token already spent"}"#.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 400))
+        }
+        await #expect(throws: CashuMintError.mintRejected("Token already spent")) {
+            _ = try await client400Detail.fetchKeysets(mintURL: "https://mint.example.com")
+        }
+
+        let client404Plain = makeClient { req in
+            (Data("not found".utf8), self.makeHTTPResponse(url: req.url!, statusCode: 404))
+        }
+        await #expect(throws: CashuMintError.httpError(404)) {
+            _ = try await client404Plain.fetchKeysets(mintURL: "https://mint.example.com")
+        }
+
+        // Critical invariant: 5xx with a `detail` JSON field MUST NOT become `.mintRejected`
+        // so pending NUT-09 recovery intents are preserved.
+        let client500Detail = makeClient { req in
+            (Data(#"{"detail":"internal error"}"#.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 500))
+        }
+        await #expect(throws: CashuMintError.httpError(500)) {
+            _ = try await client500Detail.fetchKeysets(mintURL: "https://mint.example.com")
+        }
+    }
+}
+
+private final class CallCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+    var value: Int { lock.withLock { storage } }
+    func increment() { lock.withLock { storage += 1 } }
+}

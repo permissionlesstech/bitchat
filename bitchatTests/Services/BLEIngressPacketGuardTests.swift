@@ -278,6 +278,70 @@ struct BLEIngressPacketGuardTests {
         #expect(broadcastContext.receivedFromPeerID == sender)
     }
 
+    @Test("fragmented request-sync enforces foreign recipient and direct sender binding at ingress")
+    func foreignAndMismatchedFragmentedRequestSyncAreRejected() throws {
+        let local = PeerID(str: "0011223344556677")
+        let sender = PeerID(str: "1122334455667788")
+        let bound = PeerID(str: "2233445566778899")
+        let other = PeerID(str: "8899aabbccddeeff")
+
+        var fragmentPayload = Data([0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77])
+        fragmentPayload.append(contentsOf: [0x00, 0x00, 0x00, 0x02])
+        fragmentPayload.append(MessageType.requestSync.rawValue)
+        fragmentPayload.append(contentsOf: [0xAA, 0xBB])
+
+        let foreignFragment = BitchatPacket(
+            type: MessageType.fragment.rawValue,
+            senderID: sender.routingData ?? Data(),
+            recipientID: other.routingData,
+            timestamp: 1_000,
+            payload: fragmentPayload,
+            signature: nil,
+            ttl: 0
+        )
+        let mismatchedFragment = BitchatPacket(
+            type: MessageType.fragment.rawValue,
+            senderID: sender.routingData ?? Data(),
+            recipientID: local.routingData,
+            timestamp: 1_000,
+            payload: fragmentPayload,
+            signature: nil,
+            ttl: 0
+        )
+
+        let foreignResult = BLEIngressPacketGuard.evaluate(
+            packet: foreignFragment,
+            claimedSenderID: sender,
+            boundPeerID: sender,
+            localPeerID: local,
+            directAnnounceTTL: 7,
+            nowMs: 1_000,
+            isValidSyncResponse: { _ in false }
+        )
+        let mismatchResult = BLEIngressPacketGuard.evaluate(
+            packet: mismatchedFragment,
+            claimedSenderID: sender,
+            boundPeerID: bound,
+            localPeerID: local,
+            directAnnounceTTL: 7,
+            nowMs: 1_000,
+            isValidSyncResponse: { _ in false }
+        )
+        let localContext = try #require(success(BLEIngressPacketGuard.evaluate(
+            packet: mismatchedFragment,
+            claimedSenderID: sender,
+            boundPeerID: sender,
+            localPeerID: local,
+            directAnnounceTTL: 7,
+            nowMs: 1_000,
+            isValidSyncResponse: { _ in false }
+        )))
+
+        #expect(foreignResult == .failure(.foreignRequestSync(recipientID: other)))
+        #expect(mismatchResult == .failure(.directSenderMismatch(boundPeerID: bound, claimedSenderID: sender)))
+        #expect(localContext.receivedFromPeerID == sender)
+    }
+
     private func makePacket(
         type: MessageType = .message,
         sender: PeerID,
@@ -288,7 +352,7 @@ struct BLEIngressPacketGuardTests {
         BitchatPacket(
             type: type.rawValue,
             senderID: Data(hexString: sender.id) ?? Data(),
-            recipientID: recipient.flatMap { Data(hexString: $0.id) },
+            recipientID: recipient?.routingData,
             timestamp: timestamp,
             payload: Data([0x01, 0x02, 0x03]),
             signature: nil,

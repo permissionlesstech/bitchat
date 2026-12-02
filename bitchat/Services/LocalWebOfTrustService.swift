@@ -38,33 +38,67 @@ final class LocalWebOfTrustService {
     static let shared = LocalWebOfTrustService()
 
     private var identityManager: SecureIdentityStateManagerProtocol?
-    private let noiseKeyLookup: @MainActor (_ nostrPubkeyHex: String) -> Data?
+    private weak var nostrPeerRouteStore: NostrPeerRouteStore?
+    private let customNoiseKeyLookup: (@MainActor (_ nostrPubkeyHex: String) -> Data?)?
     private let isVerifiedFingerprintOverride: ((_ fingerprint: String) -> Bool)?
     private let validVoucherCountOverride: ((_ fingerprint: String) -> Int)?
+    /// Memoized SHA-256 hex fingerprints for Noise keys so rendering feed cards
+    /// does not re-hash the same 32-byte keys on every pass.
+    private var fingerprintByNoiseKey: [Data: String] = [:]
 
     init(
         identityManager: SecureIdentityStateManagerProtocol? = nil,
+        nostrPeerRouteStore: NostrPeerRouteStore? = nil,
         noiseKeyLookup: (@MainActor (_ nostrPubkeyHex: String) -> Data?)? = nil,
         isVerifiedFingerprint: ((_ fingerprint: String) -> Bool)? = nil,
         validVoucherCount: ((_ fingerprint: String) -> Int)? = nil
     ) {
         self.identityManager = identityManager
-        self.noiseKeyLookup = noiseKeyLookup ?? { pubkey in
-            FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: pubkey)
-        }
+        self.nostrPeerRouteStore = nostrPeerRouteStore
+        self.customNoiseKeyLookup = noiseKeyLookup
         self.isVerifiedFingerprintOverride = isVerifiedFingerprint
         self.validVoucherCountOverride = validVoucherCount
     }
 
-    func configure(identityManager: SecureIdentityStateManagerProtocol) {
+    func configure(
+        identityManager: SecureIdentityStateManagerProtocol,
+        nostrPeerRouteStore: NostrPeerRouteStore? = nil
+    ) {
         self.identityManager = identityManager
+        if let nostrPeerRouteStore {
+            self.nostrPeerRouteStore = nostrPeerRouteStore
+        }
+    }
+
+    func resetForPanic() {
+        fingerprintByNoiseKey.removeAll(keepingCapacity: false)
+    }
+
+    private func resolveNoiseKey(forNostrPubkey nostrPubkeyHex: String) -> Data? {
+        if let customNoiseKeyLookup {
+            return customNoiseKeyLookup(nostrPubkeyHex)
+        }
+        return FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: nostrPubkeyHex)
+            ?? nostrPeerRouteStore?.noisePublicKey(forNostrPubkey: nostrPubkeyHex)
+    }
+
+    private func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
+        if let cached = fingerprintByNoiseKey[noiseKey] {
+            return cached
+        }
+        let fp = noiseKey.sha256Fingerprint()
+        if fingerprintByNoiseKey.count >= 512 {
+            fingerprintByNoiseKey.removeAll(keepingCapacity: true)
+        }
+        fingerprintByNoiseKey[noiseKey] = fp
+        return fp
     }
 
     func trust(forNostrPubkey nostrPubkeyHex: String) -> FeedAuthorTrust {
-        guard let noiseKey = noiseKeyLookup(nostrPubkeyHex.lowercased()) else {
+        guard let noiseKey = resolveNoiseKey(forNostrPubkey: nostrPubkeyHex.lowercased()) else {
             return .none
         }
-        let fingerprint = noiseKey.sha256Fingerprint()
+        let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
         let verified = isVerifiedFingerprintOverride?(fingerprint)
             ?? identityManager?.isVerified(fingerprint: fingerprint)
             ?? false

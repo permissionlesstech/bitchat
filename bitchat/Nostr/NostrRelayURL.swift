@@ -3,7 +3,7 @@ import Foundation
 enum NostrRelayURL {
     static func normalized(_ rawValue: String, defaultScheme: String? = nil) -> String? {
         var value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return nil }
+        guard !value.isEmpty, value.count <= 1024 else { return nil }
 
         if !value.contains("://"), let defaultScheme {
             value = "\(defaultScheme)://\(value)"
@@ -12,10 +12,15 @@ enum NostrRelayURL {
         guard var components = URLComponents(string: value),
               let rawScheme = components.scheme?.lowercased(),
               let rawHost = components.host?.lowercased(),
-              !rawHost.isEmpty else {
+              !rawHost.isEmpty,
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              !NostrProtocol.isDisallowedRemoteHost(rawHost) else {
             return nil
         }
 
+        let isOnion = rawHost.hasSuffix(".onion")
         switch rawScheme {
         case "wss", "https":
             components.scheme = "wss"
@@ -23,6 +28,10 @@ enum NostrRelayURL {
                 components.port = nil
             }
         case "ws", "http":
+            // Cleartext WebSockets are disallowed on the public internet (exit
+            // nodes and local networks would see all Nostr metadata/content).
+            // Only Tor `.onion` services carry end-to-end encryption without TLS.
+            guard isOnion else { return nil }
             components.scheme = "ws"
             if components.port == 80 {
                 components.port = nil

@@ -19,6 +19,15 @@ import Network
 ///   path evaluation arrives.
 ///
 /// BLE mesh must never consult this monitor — the mesh works fully offline.
+/// Classifies an in-place network path transition while `isReachable` stays `true`.
+enum NetworkPathChangeEvent: Equatable, Sendable {
+    /// Active network interface changed (e.g. Wi-Fi ↔ Cellular): existing TCP
+    /// sockets (including Tor guards) on the previous interface may be blackholed.
+    case interfaceChanged
+    /// Brief (<debounce) offline blip recovered on the same interface.
+    case shortBlipRecovery
+}
+
 @MainActor
 protocol NetworkReachabilityMonitoring: AnyObject {
     /// Current debounced coarse reachability.
@@ -30,6 +39,8 @@ protocol NetworkReachabilityMonitoring: AnyObject {
     /// `true`. Lets relay managers clear transient DNS/backoff failures
     /// without disrupting already-healthy sockets.
     var pathDidChangePublisher: AnyPublisher<Void, Never> { get }
+    /// Typed variant distinguishing interface switches from short blips.
+    var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> { get }
     /// Begin monitoring. Idempotent.
     func start()
     /// Stop monitoring and discard pending debounce work. Idempotent.
@@ -39,6 +50,10 @@ protocol NetworkReachabilityMonitoring: AnyObject {
 extension NetworkReachabilityMonitoring {
     var pathDidChangePublisher: AnyPublisher<Void, Never> {
         Empty().eraseToAnyPublisher()
+    }
+
+    var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> {
+        pathDidChangePublisher.map { _ in NetworkPathChangeEvent.shortBlipRecovery }.eraseToAnyPublisher()
     }
 }
 
@@ -139,8 +154,9 @@ struct ReachabilityDebounce {
 @MainActor
 final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
     private let subject: CurrentValueSubject<Bool, Never>
-    private let pathChangeSubject = PassthroughSubject<Void, Never>()
+    private let pathChangeSubject = PassthroughSubject<NetworkPathChangeEvent, Never>()
     private var debounce: ReachabilityDebounce
+    private let initialReachable: Bool
     private var flushWorkItem: DispatchWorkItem?
     private var lastSatisfiedInterfaceSignature: NetworkInterfaceSignature?
     private var started = false
@@ -153,6 +169,7 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
 
     init(debounceInterval: TimeInterval = 2.5, now: @escaping () -> Date = Date.init) {
         self.now = now
+        self.initialReachable = true
         self.debounce = ReachabilityDebounce(interval: debounceInterval, initial: true)
         self.subject = CurrentValueSubject(true)
     }
@@ -164,6 +181,10 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
     }
 
     var pathDidChangePublisher: AnyPublisher<Void, Never> {
+        pathChangeSubject.map { _ in () }.eraseToAnyPublisher()
+    }
+
+    var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> {
         pathChangeSubject.eraseToAnyPublisher()
     }
 
@@ -193,6 +214,13 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
         flushWorkItem?.cancel()
         flushWorkItem = nil
         lastSatisfiedInterfaceSignature = nil
+        // Reset debounce state so stale `pending.since` timestamps from before
+        // `stop()` (e.g. panic wipe) cannot immediately commit or fire a
+        // spurious path-change event after restart.
+        debounce = ReachabilityDebounce(interval: debounce.interval, initial: initialReachable)
+        if subject.value != initialReachable {
+            subject.send(initialReachable)
+        }
         #if canImport(Network)
         monitor?.pathUpdateHandler = nil
         monitor?.cancel()
@@ -232,7 +260,7 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
                     "NWPathReachabilityMonitor: path recovered/switched (pendingDrop=\(hadPendingDrop), interfaceChanged=\(interfaceChanged))",
                     category: .session
                 )
-                pathChangeSubject.send(())
+                pathChangeSubject.send(interfaceChanged ? .interfaceChanged : .shortBlipRecovery)
             }
         }
     }

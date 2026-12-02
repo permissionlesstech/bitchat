@@ -67,7 +67,9 @@ struct StringSanitizationTests {
         "password = secret123",
         "password: 'secret123'",
         "password:\"secret123\"",
-        "password='secret123'"
+        "password='secret123'",
+        "PASSWORD=secret123",
+        "Password: 'secret123'"
     ])
     func passwordRedactionKeyValue(password: String) async throws {
         #expect(password.sanitized() == "password: <redacted>")

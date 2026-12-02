@@ -17,12 +17,14 @@ enum AppLanguageSettings {
             .sorted { endonym(for: $0).localizedCaseInsensitiveCompare(endonym(for: $1)) == .orderedAscending }
     }
 
-    /// The language's name in that language ("فارسی", "한국어") so every user
-    /// can find their own entry regardless of the current UI language.
+    /// The language's name in that language ("English", "Français", "فارسی",
+    /// "한국어") with its leading character capitalized for standalone menu rows
+    /// so every user can find their own entry regardless of the current UI language.
     static func endonym(for code: String) -> String {
         let locale = Locale(identifier: code)
         let name = locale.localizedString(forIdentifier: code) ?? code
-        return name.lowercased(with: locale)
+        guard let first = name.first else { return name }
+        return String(first).uppercased(with: locale) + name.dropFirst()
     }
 
     /// Persists the override (nil clears it). AppleLanguages drives the

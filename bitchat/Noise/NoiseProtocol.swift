@@ -133,7 +133,6 @@ final class NoiseCipherState {
     // Constants for replay protection
     private static let NONCE_SIZE_BYTES = 4
     private static let REPLAY_WINDOW_SIZE = 1024
-    private static let REPLAY_WINDOW_BYTES = REPLAY_WINDOW_SIZE / 8 // 128 bytes
     private static let HIGH_NONCE_WARNING_THRESHOLD: UInt64 = 1_000_000_000
     
     private var key: SymmetricKey?
@@ -141,38 +140,41 @@ final class NoiseCipherState {
     private var useExtractedNonce: Bool = false
     
     // Sliding window replay protection (only used when useExtractedNonce = true)
+    // RFC 6479 / WireGuard-style 32-word (2048-bit) circular bitmap for a 1024-bit
+    // sliding window: guarantees zero slot collision across any 17-word span while
+    // updating in-order packets in O(1) (~3 instructions vs 128-byte shift loop).
+    private static let replayRingWords = 32
+    private static let replayRingMask: UInt64 = 31
     private var highestReceivedNonce: UInt64 = 0
-    private var replayWindow: [UInt8] = Array(repeating: 0, count: REPLAY_WINDOW_BYTES)
-    
+    private var replayRing: [UInt64] = Array(repeating: 0, count: 32)
+
     init() {}
-    
+
     init(key: SymmetricKey, useExtractedNonce: Bool = false) {
         self.key = key
         self.useExtractedNonce = useExtractedNonce
     }
-    
+
     deinit {
         clearSensitiveData()
     }
-    
+
     func initializeKey(_ key: SymmetricKey) {
         self.key = key
         self.nonce = 0
     }
-    
+
     func hasKey() -> Bool {
         return key != nil
     }
-    
+
     // MARK: - Sliding Window Replay Protection
-    
+
     /// Check if nonce is valid for replay protection
     /// BCH-01-010: Use safe arithmetic to prevent integer overflow
     private func isValidNonce(_ receivedNonce: UInt64) -> Bool {
-        // Safe overflow check: instead of (receivedNonce + WINDOW_SIZE <= highest)
-        // use (highest >= WINDOW_SIZE && receivedNonce <= highest - WINDOW_SIZE)
         let windowSize = UInt64(Self.REPLAY_WINDOW_SIZE)
-        if highestReceivedNonce >= windowSize && receivedNonce <= highestReceivedNonce - windowSize {
+        if highestReceivedNonce >= windowSize && receivedNonce <= highestReceivedNonce &- windowSize {
             return false  // Too old, outside window
         }
 
@@ -180,64 +182,38 @@ final class NoiseCipherState {
             return true  // Always accept newer nonces
         }
 
-        let offset = Int(highestReceivedNonce - receivedNonce)
-        let byteIndex = offset / 8
-        let bitIndex = offset % 8
-
-        return (replayWindow[byteIndex] & (1 << bitIndex)) == 0  // Not yet seen
+        let wordIndex = Int((receivedNonce &>> 6) & Self.replayRingMask)
+        let bitMask = UInt64(1) &<< (receivedNonce & 63)
+        return (replayRing[wordIndex] & bitMask) == 0  // Not yet seen
     }
-    
-    /// Mark nonce as seen in replay window
+
+    /// Mark nonce as seen in replay window — O(1) for in-order packets.
     private func markNonceAsSeen(_ receivedNonce: UInt64) {
         if receivedNonce > highestReceivedNonce {
-            let shift = Int(receivedNonce - highestReceivedNonce)
-            
-            if shift >= Self.REPLAY_WINDOW_SIZE {
-                // Clear entire window in place - avoid heap allocation
-                for i in 0..<Self.REPLAY_WINDOW_BYTES {
-                    replayWindow[i] = 0
+            let oldWord = highestReceivedNonce &>> 6
+            let newWord = receivedNonce &>> 6
+            let wordDelta = newWord &- oldWord
+            if wordDelta >= UInt64(Self.replayRingWords) {
+                for i in 0..<Self.replayRingWords {
+                    replayRing[i] = 0
                 }
-            } else if shift == 1 {
-                // Fast path for in-order packets (~99% of traffic)
-                for i in stride(from: Self.REPLAY_WINDOW_BYTES - 1, through: 1, by: -1) {
-                    replayWindow[i] = (replayWindow[i] << 1) | (replayWindow[i - 1] >> 7)
-                }
-                replayWindow[0] <<= 1
-            } else {
-                // Age every recorded nonce by `shift`. Bit `offset % 8` of byte
-                // `offset / 8` marks the nonce `offset` below the highest one
-                // (see isValidNonce), so a growing offset moves its bit left
-                // within a byte and carries into the low end of the next byte.
-                // Shifting the other way files each nonce under the wrong
-                // offset: recent replays pass and late packets are refused.
-                let byteShift = shift >> 3
-                let bitShift = shift & 7
-                let invBitShift = 8 - bitShift
-                for i in stride(from: Self.REPLAY_WINDOW_BYTES - 1, through: 0, by: -1) {
-                    let sourceByteIndex = i - byteShift
-                    var newByte: UInt8 = 0
-                    
-                    if sourceByteIndex >= 0 {
-                        newByte = replayWindow[sourceByteIndex] << bitShift
-                        if sourceByteIndex > 0 && bitShift != 0 {
-                            newByte |= replayWindow[sourceByteIndex - 1] >> invBitShift
-                        }
-                    }
-                    
-                    replayWindow[i] = newByte
+            } else if wordDelta > 0 {
+                var w = oldWord &+ 1
+                while w <= newWord {
+                    replayRing[Int(w & Self.replayRingMask)] = 0
+                    w &+= 1
                 }
             }
-            
             highestReceivedNonce = receivedNonce
-            replayWindow[0] |= 1  // Mark most recent bit as seen
+            let slot = Int(newWord & Self.replayRingMask)
+            replayRing[slot] |= (UInt64(1) &<< (receivedNonce & 63))
         } else {
-            let offset = Int(highestReceivedNonce - receivedNonce)
-            // isValidNonce refuses anything a full window behind before this
-            // runs; never index past the window if that stops being true.
-            guard offset < Self.REPLAY_WINDOW_SIZE else { return }
-            let byteIndex = offset / 8
-            let bitIndex = offset % 8
-            replayWindow[byteIndex] |= (1 << bitIndex)
+            let windowSize = UInt64(Self.REPLAY_WINDOW_SIZE)
+            guard highestReceivedNonce < windowSize || receivedNonce > highestReceivedNonce &- windowSize else {
+                return
+            }
+            let slot = Int((receivedNonce &>> 6) & Self.replayRingMask)
+            replayRing[slot] |= (UInt64(1) &<< (receivedNonce & 63))
         }
     }
     
@@ -400,8 +376,8 @@ final class NoiseCipherState {
         highestReceivedNonce = 0
         
         // Clear replay window
-        for i in 0..<replayWindow.count {
-            replayWindow[i] = 0
+        for i in 0..<replayRing.count {
+            replayRing[i] = 0
         }
     }
 
@@ -441,9 +417,11 @@ final class NoiseSymmetricState {
     }
     
     func mixKey(_ inputKeyMaterial: Data) {
-        let output = hkdf(chainingKey: chainingKey, inputKeyMaterial: inputKeyMaterial, numOutputs: 2)
+        var output = hkdf(chainingKey: chainingKey, inputKeyMaterial: inputKeyMaterial, numOutputs: 2)
+        Self.zeroize(&chainingKey)
         chainingKey = output[0]
         let tempKey = SymmetricKey(data: output[1])
+        Self.zeroize(&output[1])
         cipherState.initializeKey(tempKey)
     }
     
@@ -455,10 +433,13 @@ final class NoiseSymmetricState {
     }
     
     func mixKeyAndHash(_ inputKeyMaterial: Data) {
-        let output = hkdf(chainingKey: chainingKey, inputKeyMaterial: inputKeyMaterial, numOutputs: 3)
+        var output = hkdf(chainingKey: chainingKey, inputKeyMaterial: inputKeyMaterial, numOutputs: 3)
+        Self.zeroize(&chainingKey)
         chainingKey = output[0]
         mixHash(output[1])
+        Self.zeroize(&output[1])
         let tempKey = SymmetricKey(data: output[2])
+        Self.zeroize(&output[2])
         cipherState.initializeKey(tempKey)
     }
     
@@ -493,7 +474,12 @@ final class NoiseSymmetricState {
     }
     
     func split(useExtractedNonce: Bool) -> (NoiseCipherState, NoiseCipherState) {
-        let output = hkdf(chainingKey: chainingKey, inputKeyMaterial: Data(), numOutputs: 2)
+        var output = hkdf(chainingKey: chainingKey, inputKeyMaterial: Data(), numOutputs: 2)
+        defer {
+            for i in output.indices {
+                Self.zeroize(&output[i])
+            }
+        }
         let tempKey1 = SymmetricKey(data: output[0])
         let tempKey2 = SymmetricKey(data: output[1])
 
@@ -534,17 +520,21 @@ final class NoiseSymmetricState {
     // HKDF implementation
     private func hkdf(chainingKey: Data, inputKeyMaterial: Data, numOutputs: Int) -> [Data] {
         let tempKey = HMAC<SHA256>.authenticationCode(for: inputKeyMaterial, using: SymmetricKey(data: chainingKey))
-        let tempKeyData = Data(tempKey)
+        var tempKeyData = Data(tempKey)
+        defer { Self.zeroize(&tempKeyData) }
         
         var outputs: [Data] = []
-        var currentOutput = Data()
+        outputs.reserveCapacity(numOutputs)
         
         for i in 1...numOutputs {
-            currentOutput = Data(HMAC<SHA256>.authenticationCode(
-                for: currentOutput + Data([UInt8(i)]),
+            var input = outputs.last ?? Data()
+            input.append(UInt8(i))
+            let next = Data(HMAC<SHA256>.authenticationCode(
+                for: input,
                 using: SymmetricKey(data: tempKeyData)
             ))
-            outputs.append(currentOutput)
+            Self.zeroize(&input)
+            outputs.append(next)
         }
         
         return outputs
@@ -876,6 +866,44 @@ private func constantTimeIsZero(_ data: Data) -> Bool {
 // MARK: - Key Validation
 
 extension NoiseHandshakeState {
+    /// Complete RFC 7748 Curve25519 low-order points (including non-canonical u >= p
+    /// and MSB-set variants) rejected as defense-in-depth alongside CryptoKit's all-zero
+    /// shared-secret check.
+    private static let lowOrderPoints: [Data] = [
+        // 0 (order 4)
+        Data(repeating: 0x00, count: 32),
+        // 1 (order 1)
+        Data([0x01] + [UInt8](repeating: 0x00, count: 31)),
+        // 325606250916557431795983626356110631294008115727848805560023387167927233504 (order 8)
+        Data([0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3,
+              0xfa, 0xf1, 0x9f, 0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32,
+              0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00]),
+        // 39382357235489614581723060781553021112529911719440698176882885853963445705823 (order 8)
+        Data([0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1,
+              0x55, 0x9c, 0x83, 0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c,
+              0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57]),
+        // p - 1 (order 2)
+        Data([0xec] + [UInt8](repeating: 0xff, count: 30) + [0x7f]),
+        // p (order 4)
+        Data([0xed] + [UInt8](repeating: 0xff, count: 30) + [0x7f]),
+        // p + 1 (order 1)
+        Data([0xee] + [UInt8](repeating: 0xff, count: 30) + [0x7f]),
+        // MSB-set equivalents (RFC 7748 clears bit 255 during u-coordinate decoding)
+        Data([0x00] + [UInt8](repeating: 0x00, count: 30) + [0x80]),
+        Data([0x01] + [UInt8](repeating: 0x00, count: 30) + [0x80]),
+        Data([0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3,
+              0xfa, 0xf1, 0x9f, 0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32,
+              0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x80]),
+        Data([0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1,
+              0x55, 0x9c, 0x83, 0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c,
+              0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0xd7]),
+        Data([0xec] + [UInt8](repeating: 0xff, count: 31)),
+        Data([0xed] + [UInt8](repeating: 0xff, count: 31)),
+        Data([0xee] + [UInt8](repeating: 0xff, count: 31)),
+        // Degenerate all-ones sentinel (non-canonical u >= p)
+        Data(repeating: 0xff, count: 32)
+    ]
+
     /// Validate a Curve25519 public key
     /// Checks for weak/invalid keys that could compromise security
     /// BCH-01-010: Uses constant-time operations to prevent timing side-channels
@@ -890,31 +918,10 @@ extension NoiseHandshakeState {
             throw NoiseError.invalidPublicKey
         }
 
-        // Check for low-order points that could enable small subgroup attacks
-        // These are the known bad points for Curve25519
-        let lowOrderPoints: [Data] = [
-            Data(repeating: 0x00, count: 32), // Already checked above
-            Data([0x01] + Data(repeating: 0x00, count: 31)), // Point of order 1
-            Data([0x00] + Data(repeating: 0x00, count: 30) + [0x01]), // Another low-order point
-            Data([0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3,
-                  0xfa, 0xf1, 0x9f, 0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32,
-                  0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00]), // Low order point
-            Data([0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1,
-                  0x55, 0x9c, 0x83, 0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c,
-                  0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57]), // Low order point
-            Data(repeating: 0xFF, count: 32), // All ones
-            Data([0xda, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]), // Another bad point
-            Data([0xdb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])  // Another bad point
-        ]
-
         // BCH-01-010: Constant-time check against known bad points
         // We check all points and accumulate matches to avoid early exit timing leaks
         var foundBadPoint = false
-        for badPoint in lowOrderPoints {
+        for badPoint in Self.lowOrderPoints {
             if constantTimeCompare(keyData, badPoint) {
                 foundBadPoint = true
             }

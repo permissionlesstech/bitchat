@@ -245,4 +245,21 @@ struct ChatComposerCoordinatorContextTests {
         )
         #expect(Set(mentions) == ["alice", "me", "me#0011"])
     }
+
+    @Test @MainActor
+    func parseMentions_acceptsGeohashHashSuffixAndCaseInsensitiveMatches() {
+        let context = MockChatComposerContext()
+        let coordinator = ChatComposerCoordinator(context: context)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        let peerPubkey = String(repeating: "ab", count: 32)
+        context.geoNicknames[peerPubkey] = "Bob"
+
+        let mySuffix = String(MockChatComposerContext.dummyIdentity.publicKeyHex.suffix(4))
+        let peerSuffix = String(peerPubkey.suffix(4))
+        let mentions = coordinator.parseMentions(
+            from: "ping @ME#\(mySuffix.uppercased()) and @bob#\(peerSuffix) and @stranger#ffff"
+        )
+
+        #expect(Set(mentions.map { $0.lowercased() }) == ["me#\(mySuffix)", "bob#\(peerSuffix)"])
+    }
 }

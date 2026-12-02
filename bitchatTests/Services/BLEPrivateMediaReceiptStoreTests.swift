@@ -18,8 +18,36 @@ struct BLEPrivateMediaReceiptStoreTests {
         let entries: [String: LegacyJournalEntryFixture]
     }
 
+    /// Edits that make one stored record fail validation on load.
+    enum InvalidRecord: CaseIterable, Sendable {
+        case acceptedPathOutsideIncoming
+        case acceptedWithPendingUnlinks
+        case tombstoneWithPath
+        case tombstoneWithTooManyPendingPaths
+
+        func apply(to record: inout [String: Any]) {
+            switch self {
+            case .acceptedPathOutsideIncoming:
+                record["relativePath"] = "images/outgoing/damaged.jpg"
+            case .acceptedWithPendingUnlinks:
+                record["pendingUnlinkPaths"] = ["images/incoming/damaged.jpg"]
+            case .tombstoneWithPath:
+                record["kind"] = "tombstone"
+            case .tombstoneWithTooManyPendingPaths:
+                record["kind"] = "tombstone"
+                record.removeValue(forKey: "relativePath")
+                record["pendingUnlinkPaths"] = [
+                    "images/incoming/a.jpg",
+                    "images/incoming/b.jpg",
+                    "images/incoming/c.jpg"
+                ]
+            }
+        }
+    }
+
     private let messageID = "media-00112233445566778899aabbccddeeff"
     private let secondMessageID = "media-ffeeddccbbaa99887766554433221100"
+    private let thirdMessageID = "media-0102030405060708090a0b0c0d0e0f10"
 
     @Test
     func acceptedReceiptPersistsAcrossStoreInstances() throws {
@@ -143,6 +171,102 @@ struct BLEPrivateMediaReceiptStoreTests {
         #expect(relaunched.isPayloadOwned(relativePath: "images/incoming/image.jpg") == nil)
         #expect(FileManager.default.fileExists(atPath: payload.path))
         #expect(try Data(contentsOf: ledger) == corruptBytes)
+    }
+
+    @Test(arguments: InvalidRecord.allCases)
+    func invalidRecordQuarantinesOnlyThatID(_ invalid: InvalidRecord) throws {
+        let root = makeRoot("invalid-record-\(invalid)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let damagedPayload = try makePayload(in: root, name: "damaged.jpg")
+        let healthyPayload = try makePayload(in: root, name: "healthy.jpg")
+        let seed = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(seed.commitAccepted(messageID: messageID, storedURL: damagedPayload))
+        #expect(seed.commitAccepted(messageID: secondMessageID, storedURL: healthyPayload))
+        try editLedger(in: root) { ledger in
+            var records = try #require(ledger["records"] as? [String: Any])
+            var record = try #require(records[messageID] as? [String: Any])
+            invalid.apply(to: &record)
+            records[messageID] = record
+            ledger["records"] = records
+        }
+
+        let store = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(store.state(for: messageID) == .unavailable)
+        #expect(store.state(for: secondMessageID) == .accepted(healthyPayload))
+        #expect(!store.commitAccepted(messageID: messageID, storedURL: damagedPayload))
+        let freshPayload = try makePayload(in: root, name: "fresh.jpg")
+        #expect(store.commitAccepted(messageID: thirdMessageID, storedURL: freshPayload))
+        #expect(FileManager.default.fileExists(atPath: damagedPayload.path))
+
+        let relaunched = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(relaunched.state(for: messageID) == .unavailable)
+        #expect(relaunched.state(for: secondMessageID) == .accepted(healthyPayload))
+        #expect(relaunched.state(for: thirdMessageID) == .accepted(freshPayload))
+    }
+
+    @Test
+    func explicitDeletionOfQuarantinedIDCommitsTombstone() throws {
+        let root = makeRoot("delete-quarantined")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let damagedPayload = try makePayload(in: root, name: "damaged.jpg")
+        let seed = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(seed.commitAccepted(messageID: messageID, storedURL: damagedPayload))
+        try editLedger(in: root) { ledger in
+            var records = try #require(ledger["records"] as? [String: Any])
+            var record = try #require(records[messageID] as? [String: Any])
+            InvalidRecord.acceptedPathOutsideIncoming.apply(to: &record)
+            records[messageID] = record
+            ledger["records"] = records
+        }
+
+        let store = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(store.state(for: messageID) == .unavailable)
+        #expect(store.recordDeleted(
+            messageIDs: [messageID],
+            payloadRelativePaths: [messageID: "images/incoming/damaged.jpg"]
+        ))
+        #expect(store.state(for: messageID) == .tombstoned)
+        #expect(!FileManager.default.fileExists(atPath: damagedPayload.path))
+
+        let relaunched = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(relaunched.state(for: messageID) == .tombstoned)
+    }
+
+    @Test
+    func unknownLedgerVersionFailsClosedForEveryID() throws {
+        let root = makeRoot("unknown-version")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = try makePayload(in: root)
+        let seed = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(seed.commitAccepted(messageID: messageID, storedURL: payload))
+        try editLedger(in: root) { ledger in
+            ledger["version"] = 3
+        }
+        let bytes = try Data(contentsOf: ledgerURL(in: root))
+
+        let store = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(store.state(for: messageID) == .unavailable)
+        #expect(store.state(for: secondMessageID) == .unavailable)
+        #expect(try Data(contentsOf: ledgerURL(in: root)) == bytes)
+    }
+
+    @Test
+    func entriesWithoutStableIDsAreDroppedWithoutBlockingOthers() throws {
+        let root = makeRoot("unstable-ids")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = try makePayload(in: root)
+        let seed = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(seed.commitAccepted(messageID: messageID, storedURL: payload))
+        try editLedger(in: root) { ledger in
+            var records = try #require(ledger["records"] as? [String: Any])
+            records["not-a-stable-id"] = ["kind": "tombstone", "recordedAt": 0] as [String: Any]
+            ledger["records"] = records
+            ledger["quarantined"] = ["not-a-stable-id"]
+        }
+
+        let store = BLEPrivateMediaReceiptStore(baseDirectory: root)
+        #expect(store.state(for: messageID) == .accepted(payload))
+        #expect(store.state(for: secondMessageID) == .absent)
     }
 
     @Test
@@ -394,6 +518,17 @@ struct BLEPrivateMediaReceiptStoreTests {
         root
             .appendingPathComponent("files", isDirectory: true)
             .appendingPathComponent(BLEPrivateMediaReceiptStore.ledgerFileName, isDirectory: false)
+    }
+
+    private func editLedger(
+        in root: URL,
+        _ edit: (inout [String: Any]) throws -> Void
+    ) throws {
+        let url = ledgerURL(in: root)
+        let object = try JSONSerialization.jsonObject(with: Data(contentsOf: url))
+        var ledger = try #require(object as? [String: Any])
+        try edit(&ledger)
+        try JSONSerialization.data(withJSONObject: ledger).write(to: url, options: .atomic)
     }
 
     private func legacyReceiptDirectory(in root: URL) -> URL {

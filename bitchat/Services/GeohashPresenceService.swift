@@ -48,6 +48,7 @@ final class GeohashPresenceService: ObservableObject {
 
     private var subscriptions = Set<AnyCancellable>()
     private var heartbeatTimer: GeohashPresenceTimerProtocol?
+    private var pendingLocationUpdateScheduled = false
     private var pendingBroadcastTasks: [UUID: Task<Void, Never>] = [:]
     private var heartbeatGeneration: UInt64 = 0
     private var started = false
@@ -61,7 +62,7 @@ final class GeohashPresenceService: ObservableObject {
     private let relayLookup: (String, Int) -> [String]
     private let relaySender: (NostrEvent, [String]) -> Void
     private let sleeper: (UInt64) async -> Void
-    private let scheduleTimer: (TimeInterval, @escaping () -> Void) -> GeohashPresenceTimerProtocol
+    private let scheduleTimer: (TimeInterval, @escaping @Sendable () -> Void) -> GeohashPresenceTimerProtocol
     
     // MARK: - Constants
 
@@ -107,7 +108,12 @@ final class GeohashPresenceService: ObservableObject {
             GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: count)
         }
         self.relaySender = { event, relays in
-            NostrRelayManager.shared.sendEvent(event, to: relays)
+            NostrRelayManager.shared.sendEvent(
+                event,
+                to: relays,
+                queueIfDisconnected: false,
+                requiresLocationAuthorization: true
+            )
         }
         self.sleeper = { nanoseconds in
             try? await Task.sleep(nanoseconds: nanoseconds)
@@ -142,7 +148,7 @@ final class GeohashPresenceService: ObservableObject {
         relayLookup: @escaping (String, Int) -> [String],
         relaySender: @escaping (NostrEvent, [String]) -> Void,
         sleeper: @escaping (UInt64) async -> Void = { nanoseconds in try? await Task.sleep(nanoseconds: nanoseconds) },
-        scheduleTimer: @escaping (TimeInterval, @escaping () -> Void) -> GeohashPresenceTimerProtocol = { interval, action in
+        scheduleTimer: @escaping (TimeInterval, @escaping @Sendable () -> Void) -> GeohashPresenceTimerProtocol = { interval, action in
             GeohashPresenceTimerAdapter(
                 base: Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { _ in
                     action()
@@ -178,7 +184,7 @@ final class GeohashPresenceService: ObservableObject {
         guard !started else { return }
         started = true
         heartbeatGeneration &+= 1
-        SecureLogger.info("Presence: service starting...", category: .session)
+        SecureLogger.info("Presence: service starting...", category: .nostr)
         scheduleNextHeartbeat()
     }
 
@@ -188,6 +194,7 @@ final class GeohashPresenceService: ObservableObject {
     func stopForPanic() {
         started = false
         heartbeatGeneration &+= 1
+        pendingLocationUpdateScheduled = false
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         pendingBroadcastTasks.values.forEach { $0.cancel() }
@@ -214,10 +221,16 @@ final class GeohashPresenceService: ObservableObject {
 
     func handleLocationChange() {
         guard started else { return }
+        // Coalesce bursty startup/GPS channel updates while a 5-second settle
+        // timer is already armed so we don't churn timers or log 4x in 13ms.
+        if pendingLocationUpdateScheduled, heartbeatTimer?.isValid == true {
+            return
+        }
         // When location changes, we trigger an immediate (but slightly delayed) heartbeat
         // to announce presence in the new zone, then reset the loop.
-        SecureLogger.debug("Presence: location changed, scheduling update", category: .session)
+        SecureLogger.debug("Presence: location changed, scheduling update", category: .nostr)
         heartbeatTimer?.invalidate()
+        pendingLocationUpdateScheduled = true
         
         // Small delay to allow location state to settle
         let generation = heartbeatGeneration
@@ -226,6 +239,7 @@ final class GeohashPresenceService: ObservableObject {
                 guard let self,
                       self.started,
                       self.heartbeatGeneration == generation else { return }
+                self.pendingLocationUpdateScheduled = false
                 self.performHeartbeat()
             }
         }
@@ -233,16 +247,17 @@ final class GeohashPresenceService: ObservableObject {
     
     func handleConnectivityChange() {
         guard started else { return }
-        SecureLogger.debug("Presence: connectivity restored, triggering heartbeat", category: .session)
-        // If we were waiting for network, do it now
-        if heartbeatTimer == nil || !heartbeatTimer!.isValid {
+        SecureLogger.debug("Presence: connectivity changed, ensuring timer is active", category: .nostr)
+        if heartbeatTimer == nil || heartbeatTimer?.isValid == false {
             scheduleNextHeartbeat()
         }
     }
 
     func scheduleNextHeartbeat() {
         guard started else { return }
+        pendingLocationUpdateScheduled = false
         heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
         let interval = TimeInterval.random(in: loopMinInterval...loopMaxInterval)
         let generation = heartbeatGeneration
         heartbeatTimer = scheduleTimer(interval) { [weak self] in
@@ -267,7 +282,7 @@ final class GeohashPresenceService: ObservableObject {
 
         // 1. Check preconditions
         guard torIsReady() else {
-            SecureLogger.debug("Presence: skipping heartbeat (Tor not ready)", category: .session)
+            SecureLogger.debug("Presence: skipping heartbeat (Tor not ready)", category: .nostr)
             return
         }
         
@@ -304,11 +319,15 @@ final class GeohashPresenceService: ObservableObject {
                 await sleeper(nanoseconds)
 
                 guard let self else { return }
-                // Access can be revoked during the decorrelation delay.
+                // Re-verify all preconditions after the decorrelation delay so
+                // backgrounding, Tor teardown, or location revocation mid-sleep
+                // never queues a presence broadcast.
                 guard !Task.isCancelled,
                       self.started,
                       self.heartbeatGeneration == generation,
-                      self.isLocationAuthorized() else {
+                      self.isLocationAuthorized(),
+                      self.torIsReady(),
+                      self.torIsForeground() else {
                     self.pendingBroadcastTasks.removeValue(forKey: taskID)
                     return
                 }
@@ -335,10 +354,10 @@ final class GeohashPresenceService: ObservableObject {
             
             if !targetRelays.isEmpty {
                 relaySender(event, targetRelays)
-                SecureLogger.debug("Presence: sent heartbeat for \(geohash) (pub=\(identity.publicKeyHex.prefix(6))...)", category: .session)
+                SecureLogger.debug("Presence: sent heartbeat for \(geohash) (pub=\(identity.publicKeyHex.prefix(6))...)", category: .nostr)
             }
         } catch {
-            SecureLogger.error("Presence: failed to create event for \(geohash): \(error)", category: .session)
+            SecureLogger.error("Presence: failed to create event for \(geohash): \(error)", category: .nostr)
         }
     }
 }

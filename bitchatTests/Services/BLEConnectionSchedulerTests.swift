@@ -241,6 +241,52 @@ struct BLEConnectionSchedulerTests {
 
         #expect(threshold == TransportConfig.bleRSSIConnectedThreshold)
     }
+
+    @Test
+    func redundantLinkRetirementSuppressesReconnectUntilCooldownOrIsolation() {
+        let scheduler = BLEConnectionScheduler<String>()
+        let now = Date()
+        let candidate = makeCandidate(id: "redundant-uuid", rssi: -55, now: now)
+
+        scheduler.enqueue(candidate)
+        scheduler.recordRedundantLinkRetirement(peripheralID: "redundant-uuid", cooldown: 30, at: now)
+        #expect(scheduler.candidateCount == 0)
+
+        let duringCooldown = scheduler.handleDiscovery(
+            candidate,
+            connectedOrConnectingCount: 1,
+            existingState: nil,
+            peripheralState: .disconnected,
+            now: now.addingTimeInterval(0.2)
+        )
+        #expect(duringCooldown == .ignore)
+
+        // After cooldown elapses, the UUID is connectable again.
+        let afterCooldown = scheduler.handleDiscovery(
+            candidate,
+            connectedOrConnectingCount: 1,
+            existingState: nil,
+            peripheralState: .disconnected,
+            now: now.addingTimeInterval(31)
+        )
+        #expect(afterCooldown == .connectNow)
+
+        // Re-arming cooldown and losing all connected peers lifts suppression immediately.
+        scheduler.recordRedundantLinkRetirement(peripheralID: "redundant-uuid", cooldown: 30, at: now)
+        _ = scheduler.updateRSSIThreshold(
+            connectedCount: 0,
+            connectedOrConnectingLinkCount: 0,
+            now: now.addingTimeInterval(1)
+        )
+        let afterIsolation = scheduler.handleDiscovery(
+            candidate,
+            connectedOrConnectingCount: 0,
+            existingState: nil,
+            peripheralState: .disconnected,
+            now: now.addingTimeInterval(1)
+        )
+        #expect(afterIsolation == .connectNow)
+    }
 }
 
 private func makeCandidate(id: String, rssi: Int, now: Date) -> BLEConnectionCandidate<String> {

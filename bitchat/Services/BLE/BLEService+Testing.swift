@@ -37,7 +37,7 @@ extension BLEService {
     }
 
     /// Simulated-link ingress: the full production attribution path —
-    /// binding lookup, spoof rejection, raw-announce binding, ingress
+    /// binding lookup, spoof rejection, verified-announce binding, ingress
     /// recording — for a frame arriving on a synthetic link. The
     /// SimulatedMesh harness feeds every node through this, so multi-node
     /// tests exercise the same engine code as CoreBluetooth ingress.
@@ -69,8 +69,8 @@ extension BLEService {
 
     func _test_emitTransportEvent(
         _ event: TransportEvent,
-        completion: @escaping () -> Void,
-        finalization: @escaping (TransportEventDeliveryOutcome) -> Void
+        completion: @escaping @Sendable () -> Void,
+        finalization: @escaping @Sendable (TransportEventDeliveryOutcome) -> Void
     ) {
         emitTransportEvent(
             event,
@@ -231,6 +231,14 @@ extension BLEService {
 
     func _test_noiseProcessHandshakeMessage(from peerID: PeerID, message: Data) throws -> Data? {
         try noiseService.processHandshakeMessage(from: peerID, message: message)
+    }
+
+    /// Expires the pending Noise responder handshake (and its rollback
+    /// quarantine) now, so a test can inject a deadline no run can outlive
+    /// instead of racing a short one through its setup handshake. Returns
+    /// whether a timeout was armed.
+    func _test_fireNoiseResponderTimeout(for peerID: PeerID) -> Bool {
+        noiseService._test_fireOrdinaryResponderTimeout(for: peerID)
     }
 
     func _test_enqueuePendingPrivateMessage(

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 import BitFoundation
@@ -1182,6 +1183,232 @@ struct GossipSyncManagerTests {
         #expect(!delegate.packets.isEmpty)
     }
 
+    @Test func groupMessagePacketsPersistInArchiveAndSurvivePublicClear() async throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gossip-group-archive-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let senderID = try #require(Data(hexString: "1122334455667788"))
+        let publicPacket = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: senderID,
+            recipientID: nil,
+            timestamp: nowMs,
+            payload: Data("public hello".utf8),
+            signature: nil,
+            ttl: 1
+        )
+        let groupPacket = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: senderID,
+            recipientID: nil,
+            timestamp: nowMs + 1,
+            payload: Data(repeating: 0x5A, count: 64),
+            signature: nil,
+            ttl: 1
+        )
+
+        let writer = GossipSyncManager(
+            myPeerID: myPeerID,
+            requestSyncManager: RequestSyncManager(),
+            archive: GossipMessageArchive(fileURL: fileURL)
+        )
+        writer.onPublicPacketSeen(publicPacket)
+        writer.onPublicPacketSeen(groupPacket)
+        writer._performMaintenanceSynchronously(now: Date())
+
+        // Clearing public mesh history must NOT drop carried encrypted group packets.
+        writer.removeAllPublicMessages()
+        writer._performMaintenanceSynchronously(now: Date())
+
+        var restoredConfig = GossipSyncManager.Config()
+        restoredConfig.messageSyncIntervalSeconds = 0
+        restoredConfig.fragmentSyncIntervalSeconds = 0
+        restoredConfig.fileTransferSyncIntervalSeconds = 0
+        restoredConfig.prekeyBundleSyncIntervalSeconds = 0
+        let restored = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: restoredConfig,
+            requestSyncManager: RequestSyncManager(),
+            archive: GossipMessageArchive(fileURL: fileURL)
+        )
+        let delegate = RecordingDelegate()
+        restored.delegate = delegate
+        restored._performMaintenanceSynchronously(now: Date())
+
+        let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: [.groupMessage])
+        restored.handleRequestSync(from: PeerID(str: "FFFFFFFFFFFFFFFF"), request: request)
+        restored._performMaintenanceSynchronously(now: Date())
+
+        try await TestHelpers.waitFor({ delegate.packets.contains { $0.type == MessageType.groupMessage.rawValue } }, timeout: TestConstants.settleTimeout)
+        #expect(delegate.packets.contains { PacketIdUtil.computeId($0) == PacketIdUtil.computeId(groupPacket) })
+        let echoes = await withCheckedContinuation { continuation in
+            restored.collectPublicMessagePackets { continuation.resume(returning: $0) }
+        }
+        #expect(echoes.isEmpty)
+    }
+
+    @Test func onPublicPacketSeenIgnoresRequestSyncFragmentsAndTargetsRoutingDataForLongPeerID() async throws {
+        var config = GossipSyncManager.Config()
+        config.messageSyncIntervalSeconds = 0
+        config.fragmentSyncIntervalSeconds = 0
+        config.fileTransferSyncIntervalSeconds = 0
+        config.prekeyBundleSyncIntervalSeconds = 0
+        config.boardSyncIntervalSeconds = 0
+
+        let requestSyncManager = RequestSyncManager()
+        let manager = GossipSyncManager(myPeerID: myPeerID, config: config, requestSyncManager: requestSyncManager)
+        let delegate = RecordingDelegate()
+        manager.delegate = delegate
+
+        var fragmentPayload = Data([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
+        fragmentPayload.append(contentsOf: [0x00, 0x00, 0x00, 0x02])
+        fragmentPayload.append(MessageType.requestSync.rawValue)
+        fragmentPayload.append(contentsOf: [0xAA, 0xBB])
+        let requestSyncFragment = BitchatPacket(
+            type: MessageType.fragment.rawValue,
+            senderID: myPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: fragmentPayload,
+            signature: nil,
+            ttl: 0
+        )
+        manager.onPublicPacketSeen(requestSyncFragment)
+        manager._performMaintenanceSynchronously(now: Date())
+
+        let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: [.fragment])
+        manager.handleRequestSync(from: PeerID(str: "1122334455667788"), request: request)
+        manager._performMaintenanceSynchronously(now: Date())
+        #expect(delegate.packets.isEmpty)
+
+        let noiseKey = Data(repeating: 0xAB, count: 32)
+        let longPeerID = PeerID(str: noiseKey.hexEncodedString())
+        let expectedRoutingData = try #require(longPeerID.routingData)
+        manager.scheduleInitialSyncToPeer(longPeerID, delaySeconds: 0.0)
+        try await TestHelpers.waitFor({ delegate.packets.count == 1 }, timeout: TestConstants.settleTimeout)
+        #expect(delegate.lastPacket?.recipientID == expectedRoutingData)
+        // The send target and the RSR registration use the same 8-byte ID
+        // that ingress reports for the responder.
+        let routingPeerID = PeerID(hexData: expectedRoutingData)
+        #expect(delegate.lastTarget == routingPeerID)
+        #expect(requestSyncManager.isValidResponse(from: routingPeerID, isRSR: true))
+    }
+
+    @Test func packetStoreAndArchiveChargeRetainedCompressedBytesAndPreserveForeignSignatures() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bitchat-wire-archive-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archiveURL = dir.appendingPathComponent("archive.bin")
+
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let senderData = Data([0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80])
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+
+        func makeForeignSignedCompressedMessage(text: String, timestamp: UInt64) throws -> (BitchatPacket, Data) {
+            let payload = Data(text.utf8)
+            var stored = Data([0x01])
+            let len = UInt16(payload.count)
+            let nlen = ~len
+            stored.append(contentsOf: [UInt8(len & 0xFF), UInt8(len >> 8), UInt8(nlen & 0xFF), UInt8(nlen >> 8)])
+            stored.append(payload)
+
+            func buildFrame(ttl: UInt8, signature: Data?) -> Data {
+                var frame = Data([1, MessageType.message.rawValue, ttl])
+                var tsBE = timestamp.bigEndian
+                withUnsafeBytes(of: &tsBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+                var flags = BinaryProtocol.Flags.isCompressed
+                if signature != nil { flags |= BinaryProtocol.Flags.hasSignature }
+                frame.append(flags)
+                var lenBE = UInt16(2 + stored.count).bigEndian
+                withUnsafeBytes(of: &lenBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+                frame.append(senderData)
+                var origBE = UInt16(payload.count).bigEndian
+                withUnsafeBytes(of: &origBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+                frame.append(stored)
+                if let signature { frame.append(signature) }
+                return frame
+            }
+
+            let unsigned = buildFrame(ttl: 0, signature: nil)
+            // Pad using the 1.x signing rule to match a foreign client.
+            let targetBlock = [256, 512, 1024, 2048].first { unsigned.count + 16 <= $0 } ?? unsigned.count
+            var preimage = unsigned
+            let padLen = targetBlock - unsigned.count
+            if padLen > 0 && padLen <= 255 {
+                preimage.append(contentsOf: repeatElement(UInt8(padLen), count: padLen))
+            }
+            let signature = try signingKey.signature(for: preimage)
+            let wire = buildFrame(ttl: 5, signature: signature)
+            let packet = try #require(BinaryProtocol.decode(wire))
+            return (packet, signature)
+        }
+
+        let text1 = String(repeating: "alpha mesh message from android encoder ", count: 5) // 200B payload, 205B stored -> 405B retained
+        let text2 = String(repeating: "bravo mesh message from android encoder ", count: 5) // 200B payload, 205B stored -> 405B retained
+        let (pkt1, sig1) = try makeForeignSignedCompressedMessage(text: text1, timestamp: nowMs - 2_000)
+        let (pkt2, sig2) = try makeForeignSignedCompressedMessage(text: text2, timestamp: nowMs - 1_000)
+        #expect(pkt1.payload.count == 200)
+        #expect(pkt1.retainedPayloadBytes == 405)
+
+        // Budget of 500 bytes holds both decoded payloads (400B) if wire bytes
+        // were ignored, but only one packet when retained compressed bytes (405B) are charged.
+        var config = GossipSyncManager.Config()
+        config.seenCapacity = 10
+        config.messageByteBudget = 500
+        config.messageSyncIntervalSeconds = 0
+        config.fragmentSyncIntervalSeconds = 0
+        config.fileTransferSyncIntervalSeconds = 0
+        config.prekeyBundleSyncIntervalSeconds = 0
+        config.boardSyncIntervalSeconds = 0
+
+        let manager = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: config,
+            requestSyncManager: RequestSyncManager(),
+            archive: GossipMessageArchive(fileURL: archiveURL)
+        )
+        manager.onPublicPacketSeen(pkt1)
+        manager.onPublicPacketSeen(pkt2)
+        manager._performMaintenanceSynchronously(now: Date())
+
+        let livePackets = await withCheckedContinuation { continuation in
+            manager.collectPublicMessagePackets { continuation.resume(returning: $0) }
+        }
+        #expect(livePackets.count == 1)
+        #expect(livePackets[0].payload == pkt2.payload)
+
+        // Reload from disk archive: wire bytes must survive persistence so the
+        // foreign signature still verifies after restart, and restore enforces
+        // the same retained-byte budget when both frames are present on disk.
+        let archive = GossipMessageArchive(fileURL: archiveURL)
+        archive.save([
+            try #require(pkt1.toBinaryData(padding: false)),
+            try #require(pkt2.toBinaryData(padding: false))
+        ])
+
+        let restored = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: config,
+            requestSyncManager: RequestSyncManager(),
+            archive: GossipMessageArchive(fileURL: archiveURL)
+        )
+        let restoredPackets = await withCheckedContinuation { continuation in
+            restored.collectPublicMessagePackets { continuation.resume(returning: $0) }
+        }
+        #expect(restoredPackets.count == 1)
+        #expect(restoredPackets[0].payload == pkt2.payload)
+        #expect(restoredPackets[0].retainedPayloadBytes == 405)
+        #expect(restoredPackets[0].signingPreimagesForVerification().contains {
+            signingKey.publicKey.isValidSignature(sig2, for: $0)
+        })
+        #expect(!restoredPackets[0].signingPreimagesForVerification().contains {
+            signingKey.publicKey.isValidSignature(sig1, for: $0)
+        })
+    }
+
 }
 
 private final class RecordingDelegate: GossipSyncManager.Delegate {
@@ -1189,6 +1416,7 @@ private final class RecordingDelegate: GossipSyncManager.Delegate {
     var connectedPeers: [PeerID] = []
     var syncTargetsAvailable = true
     private(set) var lastPacket: BitchatPacket?
+    private(set) var lastTarget: PeerID?
     private(set) var packets: [BitchatPacket] = []
     private let lock = NSLock()
 
@@ -1205,6 +1433,9 @@ private final class RecordingDelegate: GossipSyncManager.Delegate {
     }
 
     func sendPacket(to peerID: PeerID, packet: BitchatPacket) {
+        lock.lock()
+        lastTarget = peerID
+        lock.unlock()
         sendPacket(packet)
     }
 

@@ -28,19 +28,15 @@ struct NoticesView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @State private var tab: Tab
-    @State private var draft: String = ""
     @State private var urgent = false
-    /// Days until the notice fades; `permanentExpiry` (geo default) means no
-    /// NIP-40 tag — the note stays until its relay drops it.
-    @State private var expiryDays: Int
+    /// Lifetime until the notice fades; defaults to the user's last choice
+    /// (`.permanent` on geo, `.days7` on mesh).
+    @State private var expiry: PostExpiry
     /// Mirrors the app-info kill switch so its notification produces an
     /// immediate presentation update as well as tearing down subscriptions.
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
-
-    /// Sentinel picker tag for the ∞ option (geo tab only).
-    private static let permanentExpiry = 0
 
     /// Injected notes manager for tests; live use derives one per geohash.
     private let notesManager: LocationNotesManager?
@@ -75,7 +71,7 @@ struct NoticesView: View {
         self.prefersDeviceLocation = prefersDeviceLocation
         let resolvedTab = lockedScope ?? initialTab
         _tab = State(initialValue: resolvedTab)
-        _expiryDays = State(initialValue: resolvedTab == .geo ? Self.permanentExpiry : 7)
+        _expiry = State(initialValue: PostExpiry.lastUsed(allowsPermanent: resolvedTab == .geo))
     }
 
     private var activeNotesManager: LocationNotesManager? {
@@ -200,9 +196,9 @@ struct NoticesView: View {
             isAppActive: scenePhase == .active,
             beginLiveRefresh: {
                 locationChannelsModel.enableLocationChannels()
-                locationChannelsModel.beginLiveRefresh()
+                locationChannelsModel.beginLiveRefresh(owner: "notices")
             },
-            endLiveRefresh: { locationChannelsModel.endLiveRefresh() },
+            endLiveRefresh: { locationChannelsModel.endLiveRefresh(owner: "notices") },
             acquire: { geohash in
                 notesManager ?? LocationNotesPool.shared.acquire(geohash)
             },
@@ -263,8 +259,6 @@ struct NoticesView: View {
         static let placeholder = String(localized: "board.compose.placeholder", defaultValue: "post a notice…", comment: "Placeholder for the board composer text field")
         static let send = String(localized: "board.accessibility.post", defaultValue: "Post notice", comment: "Accessibility label for the board post button")
         static let deleteAction = String(localized: "board.action.delete", defaultValue: "delete", comment: "Delete action for own board posts")
-        static let expiryLabel = String(localized: "board.compose.expiry", defaultValue: "expires in", comment: "Label for the board post expiry picker")
-        static let permanentOption = String(localized: "notices.expiry.permanent", defaultValue: "permanent", comment: "Accessibility label for the ∞ (never expires) option in the geo notes expiry picker")
         static let meshSource = String(localized: "notices.source.mesh", defaultValue: "mesh", comment: "Source badge for notices carried by the mesh")
         static let nostrSource = String(localized: "notices.source.nostr", defaultValue: "net", comment: "Source badge for notices seen on internet relays")
         static let locationUnavailable = String(localized: "content.notes.location_unavailable", comment: "Shown when the device location is unavailable for geo notices")
@@ -278,25 +272,12 @@ struct NoticesView: View {
         static let retry = String(localized: "location_notes.action.retry")
         static let dismissError = String(localized: "location_notes.action.dismiss")
 
-        static func expiryDaysOption(_ days: Int) -> String {
-            String(
-                format: String(localized: "board.compose.expiry_days", defaultValue: "%lldd", comment: "Expiry picker option, number of days abbreviated"),
-                locale: .current,
-                days
-            )
-        }
-
-        static let relativeFormatter: RelativeDateTimeFormatter = {
-            let f = RelativeDateTimeFormatter()
-            f.unitsStyle = .abbreviated
-            return f
-        }()
-
+        @MainActor
         static func fades(_ expiresAt: Date) -> String {
             String(
                 format: String(localized: "notices.fades", defaultValue: "fades %@", comment: "Shown on notices with an expiry; placeholder is a localized relative time like 'in 23h'"),
                 locale: .current,
-                relativeFormatter.localizedString(for: expiresAt, relativeTo: Date())
+                PlaceFeedTimestamp.relativeFormatter.localizedString(for: expiresAt, relativeTo: Date())
             )
         }
 
@@ -331,30 +312,30 @@ struct NoticesView: View {
             }
             reconcileGeoSession()
         }
-        .onChange(of: tab) { newTab in
+        .onChange(of: tab) { _, newTab in
             if newTab == .geo {
                 if Self.revealsNearbyNotes(onSwitchingTo: newTab, geoGeohash: geoGeohash) {
                     NearbyNotesCounter.shared.reveal()
                 }
             }
             reconcileGeoSession()
-            // Each tab keeps its natural default: geo notes stay until
-            // deleted (∞), mesh board posts fade within a week.
-            expiryDays = newTab == .geo ? Self.permanentExpiry : 7
+            // Each tab restores its own last-used expiry (defaulting to ∞ on
+            // geo and 7d on mesh).
+            expiry = PostExpiry.lastUsed(allowsPermanent: newTab == .geo)
             urgent = false
         }
         // Catches both grant and revocation. Revocation must balance the live
         // refresh and release a device-derived building REQ immediately.
-        .onChange(of: locationChannelsModel.permissionState) { _ in
+        .onChange(of: locationChannelsModel.permissionState) {
             reconcileGeoSession()
         }
-        .onChange(of: geoGeohash) { _ in
+        .onChange(of: geoGeohash) {
             reconcileGeoSession()
         }
-        .onChange(of: geoTabNeedsDeviceLocation) { _ in
+        .onChange(of: geoTabNeedsDeviceLocation) {
             reconcileGeoSession()
         }
-        .onChange(of: scenePhase) { _ in
+        .onChange(of: scenePhase) {
             reconcileGeoSession()
         }
         .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
@@ -364,7 +345,7 @@ struct NoticesView: View {
         }
         .onDisappear {
             if ownsLiveGeoRefresh {
-                locationChannelsModel.endLiveRefresh()
+                locationChannelsModel.endLiveRefresh(owner: "notices")
                 ownsLiveGeoRefresh = false
             }
             if notesManager == nil {
@@ -405,8 +386,9 @@ struct NoticesView: View {
                     .foregroundColor(palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+            .padding(.top, 2)
+            .padding(.bottom, 10)
             .themedSurface()
         }
     }
@@ -427,6 +409,7 @@ struct NoticesView: View {
             NoticesList(
                 items: UnifiedNotices.merge(posts: board.posts(forGeohash: ""), notes: []),
                 showsSource: false,
+                loadStatus: nil,
                 board: board,
                 notesManager: nil
             )
@@ -505,6 +488,65 @@ struct NoticesView: View {
     }
 
     private var composer: some View {
+        NoticesComposerBar(
+            tab: tab,
+            maxDraftLines: maxDraftLines,
+            urgent: $urgent,
+            expiry: $expiry,
+            onSubmit: { content in send(content) }
+        )
+    }
+
+    private func send(_ content: String) -> Bool {
+        guard let geohash = activeGeohash else { return false }
+
+        // ∞ (geo default): a pure relay note with no NIP-40 tag. It skips
+        // the mesh board deliberately — a board copy must fade within days,
+        // which would contradict the permanence the user just picked.
+        if tab == .geo, expiry.isPermanent {
+            guard let manager = activeNotesManager else { return false }
+            manager.send(content: content, nickname: senderNickname, expiresAt: nil)
+            urgent = false
+            return true
+        }
+
+        // Expiring posts go to the board and are bridged to Nostr by
+        // BoardManager, so mesh and internet see the same notice with the
+        // chosen expiry (expiresAt on mesh, NIP-40 on the bridged note).
+        // Urgency is mesh-only.
+        let lifetime = expiry.duration ?? PostExpiry.defaultMesh.duration!
+        let sent = board.createPost(
+            content: content,
+            geohash: geohash,
+            urgent: tab == .mesh && urgent,
+            lifetime: lifetime,
+            nickname: senderNickname
+        )
+        if sent {
+            urgent = false
+        }
+        return sent
+    }
+}
+
+/// Isolated composer child view so typing in the Notices sheet never
+/// invalidates `NoticesView.body` or re-merges `NoticesList`.
+private struct NoticesComposerBar: View {
+    let tab: NoticesView.Tab
+    let maxDraftLines: Int
+    @Binding var urgent: Bool
+    @Binding var expiry: PostExpiry
+    let onSubmit: (String) -> Bool
+
+    @ThemedPalette private var palette
+    @State private var draft: String = ""
+
+    private var sendEnabled: Bool {
+        let trimmed = draft.trimmed
+        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 if tab == .mesh {
@@ -514,7 +556,7 @@ struct NoticesView: View {
                         HStack(spacing: 4) {
                             Image(systemName: urgent ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
                                 .font(.system(size: 11, weight: .semibold))
-                            Text(Strings.urgentToggle)
+                            Text(NoticesView.Strings.urgentToggle)
                                 .bitchatFont(size: 11, weight: .semibold)
                         }
                         .padding(.horizontal, 9)
@@ -528,61 +570,36 @@ struct NoticesView: View {
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(Strings.urgentToggle)
+                    .accessibilityLabel(NoticesView.Strings.urgentToggle)
                 }
 
                 Spacer()
 
-                HStack(spacing: 4) {
-                    Text(Strings.expiryLabel)
-                        .bitchatFont(size: 11)
-                        .foregroundColor(palette.secondary)
-                        .padding(.trailing, 2)
-
-                    let expiryOptions: [(tag: Int, label: String, a11y: String)] = {
-                        var options: [(Int, String, String)] = []
-                        if tab == .geo {
-                            options.append((Self.permanentExpiry, "∞", Strings.permanentOption))
-                        }
-                        for days in [1, 3, 7] {
-                            let label = Strings.expiryDaysOption(days)
-                            options.append((days, label, label))
-                        }
-                        return options
-                    }()
-
-                    ForEach(expiryOptions, id: \.tag) { option in
-                        let isSelected = expiryDays == option.tag
-                        Button {
-                            expiryDays = option.tag
-                        } label: {
-                            Text(verbatim: option.label)
-                                .bitchatFont(size: 11, weight: isSelected ? .semibold : .medium)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(isSelected ? palette.accent : palette.cardBackground)
-                                .foregroundColor(isSelected ? palette.accentForeground : palette.secondary)
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(option.a11y)
-                    }
-                }
+                PostExpiryMenu(selection: $expiry, allowsPermanent: tab == .geo)
             }
             .padding(.horizontal, 14)
 
             HStack(alignment: .bottom, spacing: 8) {
-                TextField(Strings.placeholder, text: $draft, axis: .vertical)
+                TextField(NoticesView.Strings.placeholder, text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .bitchatFont(size: 15)
                     .foregroundColor(palette.primary)
+                    .autocorrectionDisabled(false)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.sentences)
+                    #endif
                     .lineLimit(1...maxDraftLines)
                     .padding(.vertical, 8)
                     .padding(.horizontal, 8)
                     .themedInputBackground()
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Button(action: send) {
+                Button {
+                    guard let content = draft.trimmedOrNilIfEmpty else { return }
+                    if onSubmit(content) {
+                        draft = ""
+                    }
+                } label: {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 26, weight: .medium))
                         .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
@@ -590,7 +607,7 @@ struct NoticesView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!sendEnabled)
-                .accessibilityLabel(Strings.send)
+                .accessibilityLabel(NoticesView.Strings.send)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
@@ -599,41 +616,22 @@ struct NoticesView: View {
         .padding(.top, 6)
         .padding(.bottom, 4)
     }
+}
 
-    private var sendEnabled: Bool {
-        let trimmed = draft.trimmed
-        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes
-    }
+/// Value snapshot of `LocationNotesManager`'s loading state so `NoticesList`
+/// re-renders when state/initialLoadComplete/errorMessage change even while
+/// `items` is unchanged (e.g. empty geohash finishing EOSE or transitioning to
+/// `.connecting`/`.noRelays`).
+private struct NotesLoadStatus: Equatable {
+    let state: LocationNotesManager.State
+    let initialLoadComplete: Bool
+    let errorMessage: String?
 
-    private func send() {
-        guard let geohash = activeGeohash, let content = draft.trimmedOrNilIfEmpty else { return }
-
-        // ∞ (geo default): a pure relay note with no NIP-40 tag. It skips
-        // the mesh board deliberately — a board copy must fade within days,
-        // which would contradict the permanence the user just picked.
-        if tab == .geo, expiryDays == Self.permanentExpiry {
-            guard let manager = activeNotesManager else { return }
-            manager.send(content: content, nickname: senderNickname, expiresAt: nil)
-            draft = ""
-            urgent = false
-            return
-        }
-
-        // Expiring posts go to the board and are bridged to Nostr by
-        // BoardManager, so mesh and internet see the same notice with the
-        // chosen expiry (expiresAt on mesh, NIP-40 on the bridged note).
-        // Urgency is mesh-only.
-        let sent = board.createPost(
-            content: content,
-            geohash: geohash,
-            urgent: tab == .mesh && urgent,
-            expiryDays: expiryDays,
-            nickname: senderNickname
-        )
-        if sent {
-            draft = ""
-            urgent = false
-        }
+    @MainActor
+    init(_ manager: LocationNotesManager) {
+        self.state = manager.state
+        self.initialLoadComplete = manager.initialLoadComplete
+        self.errorMessage = manager.errorMessage
     }
 }
 
@@ -659,6 +657,7 @@ private struct GeoNoticesList: View {
                 notes: notesManager.notes
             ),
             showsSource: true,
+            loadStatus: NotesLoadStatus(notesManager),
             board: board,
             notesManager: notesManager
         )
@@ -670,6 +669,7 @@ private struct GeoNoticesList: View {
 private struct NoticesList: View {
     let items: [NoticeItem]
     let showsSource: Bool
+    let loadStatus: NotesLoadStatus?
     let board: BoardManager
     let notesManager: LocationNotesManager?
 
@@ -681,6 +681,7 @@ private struct NoticesList: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 statusRows
+                    .padding(.horizontal, max(0, ChromeMetrics.sheetHeaderHorizontalPadding - 16))
 
                 if items.isEmpty {
                     if showEmptyState {
@@ -712,6 +713,9 @@ private struct NoticesList: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
+        .refreshable {
+            notesManager?.refresh()
+        }
         .scrollDismissesKeyboard(.interactively)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -719,16 +723,16 @@ private struct NoticesList: View {
     /// Notes may still be loading or unreachable; only claim "no notices yet"
     /// once the sources settled.
     private var showEmptyState: Bool {
-        guard let notesManager else { return true }
-        return notesManager.initialLoadComplete
-            && notesManager.state != .loading
-            && notesManager.state != .connecting
+        guard let loadStatus else { return true }
+        return loadStatus.initialLoadComplete
+            && loadStatus.state != .loading
+            && loadStatus.state != .connecting
     }
 
     @ViewBuilder
     private var statusRows: some View {
-        if let notesManager {
-            if notesManager.state == .loading && !notesManager.initialLoadComplete {
+        if let loadStatus {
+            if loadStatus.state == .loading && !loadStatus.initialLoadComplete {
                 HStack(spacing: 10) {
                     ProgressView()
                     Text(Strings.loadingNotes)
@@ -737,7 +741,7 @@ private struct NoticesList: View {
                     Spacer()
                 }
                 .padding(.vertical, 8)
-            } else if notesManager.state == .connecting {
+            } else if loadStatus.state == .connecting {
                 HStack(spacing: 10) {
                     ProgressView()
                     Text(Strings.connectingRelays)
@@ -746,19 +750,19 @@ private struct NoticesList: View {
                     Spacer()
                 }
                 .padding(.vertical, 8)
-            } else if notesManager.state == .noRelays {
+            } else if loadStatus.state == .noRelays {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(Strings.noRelaysNearby)
                         .bitchatFont(size: 13, weight: .semibold)
                     Text(Strings.relaysRetryHint)
                         .bitchatFont(size: 12)
                         .foregroundColor(palette.secondary)
-                    Button(Strings.retry) { notesManager.refresh() }
+                    Button(Strings.retry) { notesManager?.refresh() }
                         .bitchatFont(size: 12)
                         .buttonStyle(.plain)
                 }
                 .padding(.bottom, 8)
-            } else if let error = notesManager.errorMessage {
+            } else if let error = loadStatus.errorMessage {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -767,7 +771,7 @@ private struct NoticesList: View {
                             .bitchatFont(size: 12)
                         Spacer()
                     }
-                    Button(Strings.dismissError) { notesManager.clearError() }
+                    Button(Strings.dismissError) { notesManager?.clearError() }
                         .bitchatFont(size: 12)
                         .buttonStyle(.plain)
                 }
@@ -825,7 +829,7 @@ private struct NoticesList: View {
                     .bitchatFont(size: 13, weight: .semibold)
                     .foregroundColor(palette.primary)
                     .lineLimit(1)
-                Text(Self.timestampText(for: item.createdAt))
+                Text(PlaceFeedTimestamp.text(for: item.createdAt))
                     .bitchatFont(size: 11)
                     .foregroundColor(palette.secondary)
                 if let expiresAt = item.expiresAt, expiresAt > Date() {
@@ -888,30 +892,4 @@ private struct NoticesList: View {
         .clipShape(Capsule())
         .accessibilityLabel(item.isBoardPost ? Strings.meshSource : Strings.nostrSource)
     }
-
-    // MARK: - Timestamp Formatting
-
-    private static func timestampText(for date: Date) -> String {
-        let now = Date()
-        if let days = Calendar.current.dateComponents([.day], from: date, to: now).day, days < 7 {
-            // The whole "3 hr ago" phrase must come from the formatter —
-            // gluing an English "ago" onto a localized duration ships the
-            // wrong word order to most locales ("hace 3 h", "vor 3 Std").
-            return NoticesView.Strings.relativeFormatter.localizedString(for: date, relativeTo: now)
-        }
-        let sameYear = Calendar.current.isDate(date, equalTo: now, toGranularity: .year)
-        return (sameYear ? absDateFormatter : absDateYearFormatter).string(from: date)
-    }
-
-    private static let absDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d")
-        return f
-    }()
-
-    private static let absDateYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d, y")
-        return f
-    }()
 }

@@ -126,7 +126,7 @@ struct PrekeyBundleStoreTests {
 
         let noiseKey = Data(repeating: 0xB5, count: 32)
         let first = PrekeyBundleStore(fileURL: fileURL)
-        #expect(first.ingest(makeBundle(noiseKey: noiseKey, ids: [1, 2])))
+        #expect(first.ingest(makeBundle(noiseKey: noiseKey, ids: [1, 2]), signingPublicKey: Data(repeating: 0x11, count: 32)))
         #expect(first.assignPrekey(messageID: "m1", recipientNoiseKey: noiseKey)?.id == 1)
 
         // Consumption state survives a relaunch, so a restart can't reuse a prekey.
@@ -174,6 +174,23 @@ struct PrekeyBundleStoreTests {
         store.invalidate(forNoiseKey: noiseKey, unlessSignedBy: newSigningKey)
         #expect(!store.hasUsableBundle(for: noiseKey))
         #expect(store.assignPrekey(messageID: "m1", recipientNoiseKey: noiseKey) == nil)
+    }
+
+    @Test func legacyBundleWithoutSigningKeyIsDroppedAtLoad() {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prekey-bundle-store-tests-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = dir.appendingPathComponent("bundles.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // An ingest without a signing key writes the same entry as a build
+        // from before signing-key tracking: the field is missing on disk.
+        let noiseKey = Data(repeating: 0xB8, count: 32)
+        let legacy = PrekeyBundleStore(fileURL: fileURL)
+        #expect(legacy.ingest(makeBundle(noiseKey: noiseKey, ids: [1, 2])))
+
+        let relaunched = PrekeyBundleStore(fileURL: fileURL)
+        #expect(!relaunched.hasUsableBundle(for: noiseKey))
+        #expect(relaunched.assignPrekey(messageID: "m1", recipientNoiseKey: noiseKey) == nil)
     }
 }
 

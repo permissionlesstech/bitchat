@@ -7,7 +7,7 @@ import Foundation
 /// All queue hops (collections registry reads/writes, main-actor UI
 /// notification) live inside the closures supplied by `BLEService`, keeping
 /// the handler queue-agnostic and synchronously testable.
-struct BLEFileTransferHandlerEnvironment {
+struct BLEFileTransferHandlerEnvironment: @unchecked Sendable {
     /// Local peer identity at the time the transfer is handled.
     let localPeerID: () -> PeerID
     /// Local nickname used for sender resolution and collision checks.
@@ -54,13 +54,13 @@ struct BLEFileTransferHandlerEnvironment {
     /// Delivers `.messageReceived` as one main-actor hop while
     /// `shouldDeliver` remains true before and after the synchronous sink.
     /// The completion authorizes the stable-media ACK. Finalization runs after
-    /// every delivery attempt, including rejection, so allocator ownership
-    /// cannot leak indefinitely.
+    /// every delivery attempt, including rejection, so the file's protection
+    /// from quota eviction cannot leak indefinitely.
     let deliverMessage: (
         _ message: BitchatMessage,
-        _ shouldDeliver: @escaping () -> Bool,
-        _ completion: @escaping () -> Void,
-        _ finalization: @escaping (TransportEventDeliveryOutcome) -> Void
+        _ shouldDeliver: @escaping @Sendable () -> Bool,
+        _ completion: @escaping @Sendable () -> Void,
+        _ finalization: @escaping @Sendable (TransportEventDeliveryOutcome) -> Void
     ) -> Void
 }
 
@@ -220,7 +220,7 @@ final class BLEFileTransferHandler {
         case .success(let acceptance):
             return acceptance
         case .failure(.malformedPayload):
-            SecureLogger.error("❌ Failed to decode file transfer payload", category: .session)
+            SecureLogger.error("❌ Failed to decode file transfer payload", category: .media)
         case .failure(.payloadTooLarge(let bytes)):
             SecureLogger.warning("🚫 Dropping file transfer exceeding size cap (\(bytes) bytes)", category: .security)
         case .failure(.unsupportedMime(let mimeType, let bytes)):
@@ -277,7 +277,7 @@ final class BLEFileTransferHandler {
                 // remains retryable by the sender.
                 SecureLogger.debug(
                     "📁 Coalesced in-flight private media id=\(messageID.prefix(12))… from \(peerID.id.prefix(8))…",
-                    category: .session
+                    category: .media
                 )
                 return true
             case .accepted(let existingFile):
@@ -297,7 +297,7 @@ final class BLEFileTransferHandler {
                 )
                 SecureLogger.debug(
                     "📁 Restored durable private media duplicate id=\(messageID.prefix(12))… from \(peerID.id.prefix(8))… -> \(existingFile.lastPathComponent)",
-                    category: .session
+                    category: .media
                 )
                 env.beginPendingDelivery(existingFile)
                 deliverStableMessage(
@@ -314,17 +314,17 @@ final class BLEFileTransferHandler {
                 env.acknowledgePrivateMedia(messageID, peerID)
                 SecureLogger.debug(
                     "📁 Dropped explicitly deleted private media id=\(messageID.prefix(12))… from \(peerID.id.prefix(8))…",
-                    category: .session
+                    category: .media
                 )
                 return true
             case .unavailable:
                 // Never turn an unreadable ledger into an empty ledger. A
-                // directory-level failure clears on retry; a quarantined
+                // failed ledger read is retried on the next lookup; a quarantined
                 // record keeps exactly this ID fail-closed while every other
                 // payload still flows.
                 SecureLogger.warning(
                     "📁 Withholding private media id=\(messageID.prefix(12))… while durable receipt state is unavailable",
-                    category: .session
+                    category: .media
                 )
                 return true
             }
@@ -376,7 +376,7 @@ final class BLEFileTransferHandler {
             env: env
         )
 
-        SecureLogger.debug("📁 Stored incoming media from \(peerID.id.prefix(8))… -> \(destination.lastPathComponent)", category: .session)
+        SecureLogger.debug("📁 Stored incoming media from \(peerID.id.prefix(8))… -> \(destination.lastPathComponent)", category: .media)
 
         if let messageID {
             deliverStableMessage(

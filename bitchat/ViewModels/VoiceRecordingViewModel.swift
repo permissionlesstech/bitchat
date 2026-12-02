@@ -9,6 +9,7 @@
 import BitFoundation
 import BitLogger
 import Foundation
+import Observation
 
 /// Destination captured when a voice-note hold begins so leaving or switching
 /// chats while the recording finalizes can never re-route a private voice note
@@ -18,8 +19,9 @@ enum VoiceNoteTarget: Equatable {
     case privateChat(PeerID)
 }
 
+@Observable
 @MainActor
-final class VoiceRecordingViewModel: ObservableObject {
+final class VoiceRecordingViewModel {
     enum State: Equatable {
         case idle
         case requestingPermission
@@ -51,42 +53,63 @@ final class VoiceRecordingViewModel: ObservableObject {
         }
     }
 
+    /// Tracked independently from `state` so `.alert(isPresented: $voiceRecording.showAlert)`
+    /// on root `ContentView` does not invalidate the whole view tree during normal
+    /// `.idle ↔ .requestingPermission ↔ .preparing ↔ .recording` transitions.
+    private(set) var hasAlertError = false
+
     var showAlert: Bool {
-        get {
-            switch state {
-            case .permissionDenied, .error:   true
-            case .idle, .requestingPermission, .preparing, .recording: false
-            }
-        }
+        get { hasAlertError }
         set {
-            guard !newValue, showAlert else { return }
+            guard !newValue, hasAlertError else { return }
             state = .idle
         }
     }
 
-    @Published private(set) var state = State.idle
+    private(set) var state = State.idle {
+        didSet {
+            let isAlert: Bool
+            switch state {
+            case .permissionDenied, .error:
+                isAlert = true
+            case .idle, .requestingPermission, .preparing, .recording:
+                isAlert = false
+            }
+            if hasAlertError != isAlert {
+                hasAlertError = isAlert
+            }
+        }
+    }
     /// True while the active session streams audio live (push-to-talk); the
     /// composer switches its recording HUD to the LIVE treatment.
-    @Published private(set) var isLiveStreaming = false
+    private(set) var isLiveStreaming = false
     /// Live normalized microphone level (`0...1`) while transmitting, used by
     /// the walkie-talkie deck's pulsing halo ring.
-    @Published private(set) var audioLevel: Float = 0
+    private(set) var audioLevel: Float = 0
     /// True when the user slid up in the walkie-talkie deck to latch hands-free.
-    @Published private(set) var isLockedRecording = false
+    private(set) var isLockedRecording = false
     /// Brief non-modal hint shown above the composer on a quick tap (e.g., "Hold to talk").
-    @Published private(set) var briefHint: String? = nil
+    private(set) var briefHint: String? = nil
 
     /// Supplies the capture backend per press. `ChatViewModel` swaps in a
     /// live push-to-talk session when the current DM peer can hear it now.
-    var sessionProvider: () -> VoiceCaptureSession = { VoiceNoteCaptureSession() }
-    private var activeSession: VoiceCaptureSession?
+    @ObservationIgnored var sessionProvider: () -> VoiceCaptureSession = { VoiceNoteCaptureSession() }
+    @ObservationIgnored private var activeSession: VoiceCaptureSession?
     /// Conversation captured at hold-start for the active recording.
-    private var capturedTarget: VoiceNoteTarget?
+    @ObservationIgnored private var capturedTarget: VoiceNoteTarget?
     /// Monotonic press identity. A slow permission/start/finalize task from an
     /// older hold may still deliver its file, but it must never mutate the UI
     /// state of a newer hold.
-    private var holdGeneration: UInt64 = 0
-    private var hintDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var holdGeneration: UInt64 = 0
+    /// Monotonic panic-wipe epoch, separate from `holdGeneration` so starting
+    /// a second press during finalize padding does not discard the just-released
+    /// voice note, while a panic wipe blocks every in-flight delivery.
+    @ObservationIgnored private var panicEpoch: UInt64 = 0
+    /// Control token owning the active hold, so a departing view's `onDisappear`
+    /// (e.g. sheet dismissing during unfold) never cancels a newer hold started
+    /// by another presenter.
+    private(set) var holdOwner: AnyHashable? = nil
+    @ObservationIgnored private var hintDismissTask: Task<Void, Never>?
 
     func formattedDuration(for date: Date) -> String {
         let clamped = max(0, state.duration(for: date))
@@ -97,8 +120,13 @@ final class VoiceRecordingViewModel: ObservableObject {
         return String(format: "%02d:%02d.%02d", minutes, seconds, centiseconds)
     }
 
-    func start(shouldShow: Bool, target: VoiceNoteTarget? = nil) {
+    func start(
+        shouldShow: Bool,
+        target: VoiceNoteTarget? = nil,
+        owner: AnyHashable? = nil
+    ) {
         guard shouldShow, state == .idle else { return }
+        guard holdOwner == nil || holdOwner == owner else { return }
         clearBriefHint()
         holdGeneration &+= 1
         let generation = holdGeneration
@@ -111,9 +139,10 @@ final class VoiceRecordingViewModel: ObservableObject {
                 self.audioLevel = level
             }
         }
-        SecureLogger.info("PTT: mic hold began (backend: \(session.isLive ? "live" : "classic"))", category: .session)
+        SecureLogger.info("PTT: mic hold began (backend: \(session.isLive ? "live" : "classic"))", category: .voice)
         activeSession = session
         capturedTarget = target
+        holdOwner = owner
         isLockedRecording = false
         audioLevel = 0
         state = .requestingPermission
@@ -126,6 +155,7 @@ final class VoiceRecordingViewModel: ObservableObject {
             guard granted else {
                 state = .permissionDenied
                 activeSession = nil
+                holdOwner = nil
                 return
             }
             state = .preparing
@@ -147,16 +177,17 @@ final class VoiceRecordingViewModel: ObservableObject {
                 // its owner-scoped cancel is harmless; return to idle instead
                 // of surfacing a false capture failure while the prior note
                 // finishes and delivers normally.
-                SecureLogger.info("Voice recording start deferred while the previous hold finalizes", category: .session)
+                SecureLogger.info("Voice recording start deferred while the previous hold finalizes", category: .voice)
                 await session.cancel()
                 guard generation == holdGeneration,
                       state == .preparing,
                       activeSession === session
                 else { return }
                 activeSession = nil
+                holdOwner = nil
                 state = .idle
             } catch {
-                SecureLogger.error("Voice recording failed to start: \(error)", category: .session)
+                SecureLogger.error("Voice recording failed to start: \(error)", category: .voice)
                 await session.cancel()
                 guard generation == holdGeneration,
                       state == .preparing,
@@ -178,18 +209,19 @@ final class VoiceRecordingViewModel: ObservableObject {
                             await fallback.cancel()
                             return
                         }
-                        SecureLogger.warning("PTT: live capture failed — fell back to classic voice note", category: .session)
+                        SecureLogger.warning("PTT: live capture failed — fell back to classic voice note", category: .voice)
                         state = .recording(startDate: Date())
                         isLiveStreaming = false
                         WalkieFeedback.micArmed(isLive: false)
                         return
                     } catch {
-                        SecureLogger.error("Voice recording fallback failed to start: \(error)", category: .session)
+                        SecureLogger.error("Voice recording fallback failed to start: \(error)", category: .voice)
                         await fallback.cancel()
                         guard generation == holdGeneration, state == .preparing else { return }
                     }
                 }
                 activeSession = nil
+                holdOwner = nil
                 state = .error(message: String(localized: "voice.error.start_failed", defaultValue: "could not start recording.", comment: "Alert message when the recorder fails to start"))
             }
         }
@@ -201,17 +233,26 @@ final class VoiceRecordingViewModel: ObservableObject {
         WalkieFeedback.detent()
     }
 
-    func stopLockedRecording(completion: ((URL, VoiceNoteTarget?) -> Void)?) {
+    func stopLockedRecording(
+        owner: AnyHashable? = nil,
+        completion: ((URL, VoiceNoteTarget?) -> Void)?
+    ) {
+        if let owner, let holdOwner, holdOwner != owner { return }
         isLockedRecording = false
-        finish(completion: completion)
+        finish(owner: owner, completion: completion)
     }
 
-    func finish(completion: ((URL, VoiceNoteTarget?) -> Void)?) {
+    func finish(
+        owner: AnyHashable? = nil,
+        completion: ((URL, VoiceNoteTarget?) -> Void)?
+    ) {
+        if let owner, let holdOwner, holdOwner != owner { return }
         let previousState = state
         let wasLive = isLiveStreaming
 
         switch previousState {
         case .permissionDenied, .error:
+            holdOwner = nil
             return
         case .idle, .requestingPermission, .preparing, .recording:
             break
@@ -221,16 +262,18 @@ final class VoiceRecordingViewModel: ObservableObject {
         isLiveStreaming = false
         isLockedRecording = false
         audioLevel = 0
+        holdOwner = nil
         let session = activeSession
         let target = capturedTarget
         let generation = holdGeneration
+        let epoch = panicEpoch
         activeSession = nil
         capturedTarget = nil
 
         guard case .recording(let startDate) = previousState, let completion, let session else {
             // A quick press releases before the recorder spins up; show a subtle
             // non-modal hint instead of failing silently so users know to hold.
-            SecureLogger.info("PTT: mic released before recording started (state was \(previousState)) — hold longer to record", category: .session)
+            SecureLogger.info("PTT: mic released before recording started (state was \(previousState)) — hold longer to record", category: .voice)
             if completion != nil, previousState == .requestingPermission || previousState == .preparing {
                 showBriefHint(
                     session?.isLive == true
@@ -249,9 +292,9 @@ final class VoiceRecordingViewModel: ObservableObject {
         Task {
             let finalDuration = Date().timeIntervalSince(startDate)
             if let url = await session.finish() {
-                // Panic and a newer hold both invalidate this completion.
-                // Never route an old recording using a post-panic target.
-                guard generation == holdGeneration else {
+                // Only panic wipes discard a released note; a newer press
+                // started during finalize padding lets the finished note deliver.
+                guard epoch == panicEpoch else {
                     try? FileManager.default.removeItem(at: url)
                     return
                 }
@@ -259,7 +302,7 @@ final class VoiceRecordingViewModel: ObservableObject {
                     at: url,
                     duration: finalDuration
                 ) else {
-                    guard state == .idle else { return }
+                    guard generation == holdGeneration, state == .idle else { return }
                     state = .error(
                         message: finalDuration < VoiceRecorder.minRecordingDuration
                         ? String(localized: "voice.error.too_short", defaultValue: "recording is too short.", comment: "Alert message when a voice note is released too quickly to save")
@@ -279,18 +322,27 @@ final class VoiceRecordingViewModel: ObservableObject {
         }
     }
 
-    func cancel() {
-        finish(completion: nil)
+    func cancel(owner: AnyHashable? = nil) {
+        finish(owner: owner, completion: nil)
+    }
+
+    /// Called when a mic control disappears (sheet dismissal, layout change,
+    /// tab switch). Only cancels a hold owned by `owner`.
+    func controlRemoved(owner: AnyHashable) {
+        guard holdOwner == owner else { return }
+        finish(owner: owner, completion: nil)
     }
 
     /// Invalidates in-flight permission/start/finalize callbacks and tears
     /// down an active microphone before the panic transaction continues.
     func panicWipe() {
+        panicEpoch &+= 1
         holdGeneration &+= 1
         clearBriefHint()
         let session = activeSession
         activeSession = nil
         capturedTarget = nil
+        holdOwner = nil
         state = .idle
         isLiveStreaming = false
         isLockedRecording = false

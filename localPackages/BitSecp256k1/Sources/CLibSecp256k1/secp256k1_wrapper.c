@@ -1,11 +1,11 @@
 /*
  * Local wrapper around upstream libsecp256k1's single-translation-unit entry point.
  *
- * Xcode's project-level GCC_WARN_64_TO_32_BIT_CONVERSION (-Wshorten-64-to-32)
- * propagates to local Swift packages, triggering benign narrowing warnings in
- * upstream libsecp256k1 (which intentionally truncates verified values and
- * builds without -Wshorten-64-to-32). Suppressing the diagnostic here keeps
- * upstream sources verbatim and avoids SwiftPM .unsafeFlags in Package.swift.
+ * Xcode's GCC_WARN_64_TO_32_BIT_CONVERSION setting reaches local Swift packages.
+ * Upstream tracks the resulting narrowing diagnostics at
+ * https://github.com/bitcoin-core/secp256k1/issues/1617.
+ * Keep the exception local to this translation unit so the separately
+ * compiled table sources still report narrowing warnings.
  */
 #if defined(__clang__)
 #pragma clang diagnostic push

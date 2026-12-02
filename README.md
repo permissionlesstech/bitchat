@@ -23,14 +23,22 @@ This project is released into the public domain. See the [LICENSE](LICENSE) file
 ## Features
 
 - **Dual Transport Architecture**: Bluetooth mesh for offline + Nostr protocol for internet-based messaging
+- **Tor Routing (On by Default)**: Optional internet traffic (Nostr relays, Blossom media, Cashu mints, and push gateway registration) routes over an embedded Arti Tor runtime by default in both Everyday Mode and Stealth Mode
 - **Location-Based Channels**: Geographic chat rooms using geohash coordinates over global Nostr relays
-- **Intelligent Message Routing**: Automatically chooses best transport (Bluetooth → Nostr fallback)
+- **Intelligent Message Routing**: Automatically chooses best transport (Bluetooth → Nostr fallback → store-and-forward couriers)
 - **Decentralized Mesh Network**: Automatic peer discovery and multi-hop message relay over Bluetooth LE
-- **Privacy First**: No accounts, no phone numbers, no servers. Note that the mesh does use a persistent per-device identifier derived from your identity key — see [the whitepaper](WHITEPAPER.md) on identity and metadata for what a nearby radio can observe
-- **Private Message End-to-End Encryption**: [Noise Protocol](https://noiseprotocol.org) for mesh, BitChat private envelopes for Nostr fallback
+- **Privacy First**: No accounts, no phone numbers, no messaging servers. Note that the mesh does use a persistent per-device identifier derived from your identity key — see [the whitepaper](WHITEPAPER.md) on identity and metadata for what a nearby radio can observe
+- **Private Message End-to-End Encryption**: [Noise Protocol](https://noiseprotocol.org) for mesh (with one-time prekeys for forward-secret courier mail), and NIP-17 / NIP-44 v2 / NIP-59 (plus legacy `v2:` fallback) over Nostr
+- **Private Groups**: End-to-end encrypted group chats (`GroupProtocol`) with ChaCha20-Poly1305 encryption, Ed25519-signed membership/epoch updates, and dual mesh + Nostr delivery
+- **Offline Crew Mode**: Opt-in per-group encrypted GPS pins (Crew Radar) and check-ins (Safe, Moving, Meetup, SOS), stored in RAM only with automatic TTL expiry and hard-disabled in Stealth Mode
+- **Blossom End-to-End Encrypted Media**: Photos and voice notes in remote DMs and private groups are encrypted locally with per-file AES-256-GCM keys before uploading ciphertext to Blossom servers over Tor
+- **Push-to-Talk / Walkie-Talkie**: Live hold-to-talk audio over Bluetooth mesh
+- **Cashu Ecash Wallet**: Optional Chaumian ecash wallet (NUT-01/02/03/07/09/12) routed over Tor
+- **Backup & Device Linking**: Passphrase-encrypted portable identity backups (`IdentityRecoveryKit`) and short-lived encrypted local QR device linking (`DeviceLinkingService`)
+- **Opt-In Background Push Notifications**: Zero-knowledge APNs wake-ups (Everyday Mode only, off by default) decrypted locally on-device by the Notification Service Extension
 - **IRC-Style Commands**: Familiar `/slap`, `/msg`, `/who` style interface
-- **Universal App**: Native support for iOS and macOS
-- **Emergency Wipe**: Triple-tap to instantly clear all data
+- **Universal App**: Native support for iOS and macOS (including adaptive two-column master-detail split layout and keyboard shortcuts on wide macOS windows)
+- **Emergency Panic Wipe**: Available in Settings; in Stealth Mode (and 1.x upgrades until changed), triple-tapping the top header bar opens a confirmation alert before wiping all local keys, history, media, wallet data, and active state
 - **Performance Optimizations**: LZ4 message compression, adaptive battery modes, and optimized networking
 
 ## [Technical Architecture](https://deepwiki.com/permissionlesstech/bitchat)
@@ -42,7 +50,7 @@ BitChat uses a **hybrid messaging architecture** with two complementary transpor
 - **Local Communication**: Direct peer-to-peer within Bluetooth range
 - **Multi-hop Relay**: Messages route through nearby devices (max 7 hops)
 - **No Internet Required**: Works completely offline in disaster scenarios
-- **Noise Protocol Encryption**: End-to-end encryption, with forward secrecy for live sessions (store-and-forward mail is sealed without it — see the whitepaper)
+- **Noise Protocol Encryption**: End-to-end encryption with forward secrecy for live sessions, and one-time prekey bundles for forward-secret store-and-forward courier mail (falling back to static Noise X when no prekey bundle is cached — see the whitepaper)
 - **Binary Protocol**: Compact packet format optimized for Bluetooth LE constraints
 - **Automatic Discovery**: Peer discovery and connection management
 - **Adaptive Power**: Battery-optimized duty cycling
@@ -51,15 +59,14 @@ BitChat uses a **hybrid messaging architecture** with two complementary transpor
 
 - **Global Reach**: Connect with users worldwide via internet relays
 - **Location Channels**: Geographic chat rooms using geohash coordinates
-- **440+ Relay Network**: Distributed across the globe for reliability
-- **BitChat Private Envelopes**: App-specific encrypted private messages over Nostr relays
+- **340+ Relay Network**: Distributed across the globe for reliability (`relays/online_relays_gps.csv`)
+- **Encrypted Private Envelopes**: Standard NIP-17 / NIP-44 v2 / NIP-59 gift-wrapped private messages over Nostr relays, with backward-compatible support for BitChat's legacy `v2:` XChaCha20-Poly1305 envelopes
 - **Ephemeral Keys**: Fresh cryptographic identity per geohash area
 
-BitChat's private-envelope format is proprietary and is **not** NIP-17,
-NIP-44, or NIP-59 compatible. It uses Nostr as a relay transport but only
-interoperates with BitChat clients: private payloads travel inside kind-1059
-events whose `v2:`-prefixed content is a BitChat-specific XChaCha20-Poly1305
-construction, not NIP-44 encryption.
+BitChat supports **both** standard **NIP-17 / NIP-44 v2 / NIP-59** encrypted
+envelopes (for interoperability with standard Nostr clients and linked-device
+self-copies) and BitChat's legacy `v2:`-prefixed XChaCha20-Poly1305 format
+inside kind-1059 events for backward compatibility with older BitChat clients.
 
 ### Channel Types
 
@@ -70,10 +77,11 @@ construction, not NIP-44 encryption.
 - **Internet**: Not required
 - **Use Case**: Offline communication, protests, disasters, remote areas
 
-#### Location Channels (`block #dr5rsj7`, `neighborhood #dr5rs`, `country #dr`)
+#### Location Channels (`building #dr5rsj7g`, `block #dr5rsj7`, `neighborhood #dr5rsj`, `region #dr`)
 
 - **Transport**: Nostr protocol over internet
 - **Scope**: Geographic areas defined by geohash precision
+  - `building` (8 chars): Building/venue level
   - `block` (7 chars): City block level
   - `neighborhood` (6 chars): District/neighborhood
   - `city` (5 chars): City level
@@ -94,8 +102,8 @@ Private messages use **intelligent transport selection**:
 2. **Nostr Fallback** (when Bluetooth unavailable)
 
    - Uses recipient's Nostr public key
-   - BitChat's app-specific private-envelope encryption
-   - Routes through global relay network
+   - Standard NIP-17 / NIP-44 v2 / NIP-59 gift-wrapped encrypted envelopes (with backward-compatible legacy `v2:` XChaCha20-Poly1305 interoperability)
+   - Routes through global relay network (over Tor by default)
 
 3. **Smart Queuing** (when neither available)
    - Messages queued until transport becomes available
@@ -118,9 +126,7 @@ the example team ID with your Apple Developer Team ID:
 cp Configs/Local.xcconfig.example Configs/Local.xcconfig
 ```
 
-`Local.xcconfig.example` derives unique app and App Group identifiers from that
-team ID. The entitlement files already reference `$(APP_GROUP_ID)`, so tracked
-project or entitlement files do not need to be edited.
+`Local.xcconfig.example` configures `DEVELOPMENT_TEAM`, `PRODUCT_BUNDLE_IDENTIFIER`, `APP_GROUP_ID`, and `PUSH_KEYCHAIN_GROUP` from that team ID. The entitlement files already reference these build settings (`$(APP_GROUP_ID)` and `$(PUSH_KEYCHAIN_GROUP)`), so tracked project or entitlement files do not need to be edited.
 
 Useful command-line checks from the repository root:
 

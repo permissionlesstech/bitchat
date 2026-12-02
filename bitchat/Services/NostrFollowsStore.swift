@@ -14,12 +14,14 @@ import BitFoundation
 import BitLogger
 import Combine
 import Foundation
+import Observation
 #if os(iOS)
 import UIKit
 #endif
 
+@Observable
 @MainActor
-final class NostrFollowsStore: ObservableObject {
+final class NostrFollowsStore {
     struct FollowedAuthor: Codable, Equatable, Identifiable {
         let pubkeyHex: String
         var alias: String?
@@ -39,23 +41,31 @@ final class NostrFollowsStore: ObservableObject {
     private static let keychainService = "chat.bitchat.nostr.follows"
     private static let storageKey = "followed-authors"
 
-    @Published private(set) var explicitFollows: [FollowedAuthor] = []
-    @Published private(set) var favoriteFollowPubkeys: Set<String> = []
-    @Published private(set) var allFollowedPubkeys: [String] = []
+    private(set) var explicitFollows: [FollowedAuthor] = []
+    private(set) var favoriteFollowPubkeys: Set<String> = []
+    private(set) var allFollowedPubkeys: [String] = []
 
-    private let keychain: KeychainManagerProtocol
-    private let favoritesProvider: () -> [FavoritesPersistenceService.FavoriteRelationship]
-    private var favoritesCancellable: AnyCancellable?
+    @ObservationIgnored private let keychain: KeychainManagerProtocol
+    @ObservationIgnored private let favoritesProvider: () -> [FavoritesPersistenceService.FavoriteRelationship]
+    @ObservationIgnored private var contactRoutesProvider: () -> [NostrPeerRouteStore.Route] = { [] }
+    @ObservationIgnored private var favoritesCancellable: AnyCancellable?
+    @ObservationIgnored private var contactRoutesCancellable: AnyCancellable?
     #if os(iOS)
-    private var unlockObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var unlockObserver: NSObjectProtocol?
     #endif
     /// True when the initial keychain read failed due to a transient error
     /// (e.g. locked boot) rather than `.itemNotFound`. While true, writes are
     /// deferred and replayed once the Keychain becomes readable so existing
     /// follows are never clobbered.
-    private var loadUnavailable = false
-    private var pendingFollows: [String: FollowedAuthor] = [:]
-    private var pendingUnfollows: Set<String> = []
+    @ObservationIgnored private var loadUnavailable = false
+    @ObservationIgnored private var pendingFollows: [String: FollowedAuthor] = [:]
+    @ObservationIgnored private var pendingUnfollows: Set<String> = []
+    @ObservationIgnored private var explicitFollowByHex: [String: FollowedAuthor] = [:]
+    @ObservationIgnored private var cachedLocalAliasByHex: [String: String] = [:]
+    /// Observable revision bumped whenever the O(1) lookup caches mutate so
+    /// SwiftUI views reading `isFollowing`/`isExplicitlyFollowing`/`localAlias`
+    /// register observation dependencies without scanning arrays.
+    private var lookupRevision: UInt64 = 0
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
@@ -146,6 +156,9 @@ final class NostrFollowsStore: ObservableObject {
         if let index = explicitFollows.firstIndex(where: { $0.pubkeyHex == hex }) {
             if let cleanAlias, explicitFollows[index].alias != cleanAlias {
                 explicitFollows[index].alias = cleanAlias
+                explicitFollowByHex[hex] = explicitFollows[index]
+                cachedLocalAliasByHex[hex] = cleanAlias
+                lookupRevision &+= 1
                 if loadUnavailable {
                     pendingFollows[hex] = explicitFollows[index]
                     pendingUnfollows.remove(hex)
@@ -200,58 +213,107 @@ final class NostrFollowsStore: ObservableObject {
     }
 
     func isExplicitlyFollowing(_ pubkeyHex: String) -> Bool {
-        let normalized = pubkeyHex.lowercased()
-        return explicitFollows.contains { $0.pubkeyHex == normalized }
+        _ = lookupRevision
+        return explicitFollowByHex[pubkeyHex] != nil || explicitFollowByHex[pubkeyHex.lowercased()] != nil
     }
 
     /// True if followed explicitly OR via a favorited peer's exchanged Nostr pubkey.
     func isFollowing(_ pubkeyHex: String) -> Bool {
+        _ = lookupRevision
+        if explicitFollowByHex[pubkeyHex] != nil || favoriteFollowPubkeys.contains(pubkeyHex) {
+            return true
+        }
         let normalized = pubkeyHex.lowercased()
-        return isExplicitlyFollowing(normalized) || favoriteFollowPubkeys.contains(normalized)
+        return explicitFollowByHex[normalized] != nil || favoriteFollowPubkeys.contains(normalized)
+    }
+
+    func configureContactRoutesStore(_ store: NostrPeerRouteStore) {
+        contactRoutesCancellable?.cancel()
+        contactRoutesProvider = { [weak store] in
+            Array(store?.routes.values ?? [:].values)
+        }
+        contactRoutesCancellable = store.$routes
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshMergedFollows()
+            }
+        refreshMergedFollows()
     }
 
     func localAlias(for pubkeyHex: String) -> String? {
-        let normalized = pubkeyHex.lowercased()
-        if let explicit = explicitFollows.first(where: { $0.pubkeyHex == normalized })?.alias?.trimmedOrNilIfEmpty {
-            return explicit
-        }
-        for rel in favoritesProvider() where rel.isFavorite {
-            if let raw = rel.peerNostrPublicKey,
-               NostrProtocol.normalizePubkeyHex(raw) == normalized,
-               let nick = rel.peerNickname.trimmedOrNilIfEmpty,
-               nick != "Unknown" {
-                return nick
-            }
-        }
-        return nil
+        _ = lookupRevision
+        return cachedLocalAliasByHex[pubkeyHex] ?? cachedLocalAliasByHex[pubkeyHex.lowercased()]
     }
 
     func refreshMergedFollows() {
+        var explicitIndex: [String: FollowedAuthor] = [:]
+        explicitIndex.reserveCapacity(explicitFollows.count)
+        var aliases: [String: String] = [:]
+        aliases.reserveCapacity(explicitFollows.count)
+
+        for entry in explicitFollows {
+            explicitIndex[entry.pubkeyHex] = entry
+            if let alias = entry.alias?.trimmedOrNilIfEmpty {
+                aliases[entry.pubkeyHex] = alias
+            }
+        }
+
         var favSet = Set<String>()
         for rel in favoritesProvider() where rel.isFavorite {
             if let raw = rel.peerNostrPublicKey,
                let hex = NostrProtocol.normalizePubkeyHex(raw) {
                 favSet.insert(hex)
+                if aliases[hex] == nil,
+                   let nick = rel.peerNickname.trimmedOrNilIfEmpty,
+                   nick != "Unknown" {
+                    aliases[hex] = nick
+                }
             }
         }
-        favoriteFollowPubkeys = favSet
-
+        for route in contactRoutesProvider() {
+            if let hex = NostrProtocol.normalizePubkeyHex(route.nostrPubkeyHex) {
+                favSet.insert(hex)
+                if aliases[hex] == nil,
+                   let nick = route.peerNickname.trimmedOrNilIfEmpty,
+                   nick != "Unknown" {
+                    aliases[hex] = nick
+                }
+            }
+        }
         var seen = Set<String>()
         var merged: [String] = []
-        for entry in explicitFollows {
-            if seen.insert(entry.pubkeyHex).inserted {
-                merged.append(entry.pubkeyHex)
-            }
-        }
+        // Prioritize mutual favorites / direct contact routes first so hitting
+        // `maxExplicitFollows` never silently drops friends from Home Feed.
         for fav in favSet.sorted() {
             if seen.insert(fav).inserted {
                 merged.append(fav)
             }
         }
-        if merged.count > Self.maxExplicitFollows {
-            merged = Array(merged.prefix(Self.maxExplicitFollows))
+        for entry in explicitFollows {
+            if seen.insert(entry.pubkeyHex).inserted {
+                merged.append(entry.pubkeyHex)
+            }
         }
-        allFollowedPubkeys = merged
+        let maxMergedFollows = max(Self.maxExplicitFollows, favSet.count)
+        if merged.count > maxMergedFollows {
+            merged = Array(merged.prefix(maxMergedFollows))
+        }
+
+        let aliasesChanged = cachedLocalAliasByHex != aliases
+        let explicitChanged = explicitFollowByHex.keys != explicitIndex.keys
+        let favsChanged = favoriteFollowPubkeys != favSet
+        let mergedChanged = allFollowedPubkeys != merged
+        explicitFollowByHex = explicitIndex
+        cachedLocalAliasByHex = aliases
+        if favsChanged {
+            favoriteFollowPubkeys = favSet
+        }
+        if mergedChanged {
+            allFollowedPubkeys = merged
+        }
+        if aliasesChanged || explicitChanged || favsChanged || mergedChanged {
+            lookupRevision &+= 1
+        }
     }
 
     /// Panic-wipe hook: erase all explicitly followed pubkeys from memory and Keychain.
@@ -260,8 +322,11 @@ final class NostrFollowsStore: ObservableObject {
         pendingFollows.removeAll(keepingCapacity: false)
         pendingUnfollows.removeAll(keepingCapacity: false)
         explicitFollows.removeAll(keepingCapacity: false)
+        explicitFollowByHex.removeAll(keepingCapacity: false)
+        cachedLocalAliasByHex.removeAll(keepingCapacity: false)
         favoriteFollowPubkeys.removeAll(keepingCapacity: false)
         allFollowedPubkeys.removeAll(keepingCapacity: false)
+        lookupRevision &+= 1
         keychain.delete(key: Self.storageKey, service: Self.keychainService)
     }
 
@@ -296,7 +361,7 @@ final class NostrFollowsStore: ObservableObject {
                 )
             }
         } catch {
-            SecureLogger.error("NostrFollowsStore: failed to decode follows: \(error)", category: .session)
+            SecureLogger.error("NostrFollowsStore: failed to decode follows: \(error)", category: .nostr)
         }
     }
 
@@ -314,7 +379,7 @@ final class NostrFollowsStore: ObservableObject {
                 accessible: nil
             )
         } catch {
-            SecureLogger.error("NostrFollowsStore: failed to encode follows: \(error)", category: .session)
+            SecureLogger.error("NostrFollowsStore: failed to encode follows: \(error)", category: .nostr)
         }
     }
 }

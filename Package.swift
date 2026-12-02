@@ -6,8 +6,8 @@ let package = Package(
     name: "bitchat",
     defaultLocalization: "en",
     platforms: [
-        .iOS(.v16),
-        .macOS(.v13)
+        .iOS(.v17),
+        .macOS(.v14)
     ],
     products: [
         .executable(
@@ -49,6 +49,9 @@ let package = Package(
             ],
             resources: [
                 .process("Localizable.xcstrings")
+            ],
+            swiftSettings: [
+                .unsafeFlags(["-strict-concurrency=complete"])
             ]
         ),
         .testTarget(

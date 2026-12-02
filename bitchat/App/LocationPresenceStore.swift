@@ -22,11 +22,10 @@ final class LocationPresenceStore: ObservableObject {
 
     func setCurrentGeohash(_ geohash: String?) {
         let normalized = geohash?.lowercased()
-        if currentGeohash != normalized {
-            // Presence markers are scoped to the active geohash channel.
-            clearTeleportedGeo()
-            clearGeoNicknames()
-        }
+        guard currentGeohash != normalized else { return }
+        // Presence markers are scoped to the active geohash channel.
+        clearTeleportedGeo()
+        clearGeoNicknames()
         currentGeohash = normalized
     }
 
@@ -48,13 +47,19 @@ final class LocationPresenceStore: ObservableObject {
             return true
         }
 
-        while geoNicknameOrder.count >= geoNicknameCapacity, let oldest = geoNicknameOrder.first {
-            geoNicknameOrder.removeFirst()
-            geoNicknames.removeValue(forKey: oldest)
+        if geoNicknameOrder.count >= geoNicknameCapacity {
+            var updated = geoNicknames
+            while geoNicknameOrder.count >= geoNicknameCapacity, let oldest = geoNicknameOrder.first {
+                geoNicknameOrder.removeFirst()
+                updated.removeValue(forKey: oldest)
+            }
+            updated[key] = nickname
+            geoNicknameOrder.append(key)
+            geoNicknames = updated
+        } else {
+            geoNicknames[key] = nickname
+            geoNicknameOrder.append(key)
         }
-
-        geoNicknames[key] = nickname
-        geoNicknameOrder.append(key)
         return true
     }
 
@@ -85,7 +90,9 @@ final class LocationPresenceStore: ObservableObject {
     }
 
     func clearGeoNicknames() {
-        geoNicknames.removeAll()
+        if !geoNicknames.isEmpty {
+            geoNicknames.removeAll()
+        }
         geoNicknameOrder.removeAll()
     }
 
@@ -98,13 +105,19 @@ final class LocationPresenceStore: ObservableObject {
         let key = pubkeyHex.lowercased()
         guard !teleportedGeo.contains(key) else { return }
 
-        while teleportedGeoOrder.count >= teleportedGeoCapacity, let oldest = teleportedGeoOrder.first {
-            teleportedGeoOrder.removeFirst()
-            teleportedGeo.remove(oldest)
+        if teleportedGeoOrder.count >= teleportedGeoCapacity {
+            var updated = teleportedGeo
+            while teleportedGeoOrder.count >= teleportedGeoCapacity, let oldest = teleportedGeoOrder.first {
+                teleportedGeoOrder.removeFirst()
+                updated.remove(oldest)
+            }
+            updated.insert(key)
+            teleportedGeoOrder.append(key)
+            teleportedGeo = updated
+        } else {
+            teleportedGeo.insert(key)
+            teleportedGeoOrder.append(key)
         }
-
-        teleportedGeo.insert(key)
-        teleportedGeoOrder.append(key)
     }
 
     func clearTeleported(_ pubkeyHex: String) {
@@ -143,15 +156,17 @@ final class LocationPresenceStore: ObservableObject {
     }
 
     func clearTeleportedGeo() {
-        teleportedGeo.removeAll()
+        if !teleportedGeo.isEmpty {
+            teleportedGeo.removeAll()
+        }
         teleportedGeoOrder.removeAll()
     }
 
     func reset() {
-        currentGeohash = nil
-        geoNicknames.removeAll()
-        geoNicknameOrder.removeAll()
-        teleportedGeo.removeAll()
-        teleportedGeoOrder.removeAll()
+        if currentGeohash != nil {
+            currentGeohash = nil
+        }
+        clearGeoNicknames()
+        clearTeleportedGeo()
     }
 }

@@ -62,13 +62,34 @@ struct PlaceThreadSheet: View {
                 onClose: { dismiss() }
             )
 
+            let currentReplies = replies
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
+                    if let error = manager.errorMessage {
+                        ThemedCard {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(palette.alertRed)
+                                    .font(.system(size: 12))
+                                Text(error)
+                                    .bitchatFont(size: 12)
+                                    .foregroundColor(palette.primary)
+                                Spacer()
+                            }
+                            Button(String(localized: "location_notes.action.dismiss")) {
+                                manager.clearError()
+                            }
+                            .bitchatFont(size: 12, weight: .semibold)
+                            .foregroundColor(palette.accent)
+                            .buttonStyle(.plain)
+                        }
+                    }
+
                     // Root post card
                     PlaceFeedPostCard(
                         item: NoticeItem(note: rootNote),
                         isOwn: manager.isOwnNote(rootNote),
-                        replyCount: replies.count,
+                        replyCount: currentReplies.count,
                         reactions: manager.reactions(forNoteID: rootNote.id),
                         onBlockAuthor: manager.isOwnNote(rootNote) ? nil : {
                             let hex = rootNote.pubkey
@@ -89,12 +110,12 @@ struct PlaceThreadSheet: View {
                     )
 
                     // Section divider / reply count
-                    if !replies.isEmpty {
+                    if !currentReplies.isEmpty {
                         ThemedSectionLabel(text: replyCountHeader.uppercased())
                             .padding(.horizontal, 4)
                             .padding(.top, 2)
 
-                        ForEach(replies) { reply in
+                        ForEach(currentReplies) { reply in
                             replyRow(reply)
                         }
                     } else {
@@ -132,6 +153,10 @@ struct PlaceThreadSheet: View {
             ? PeerColorContrast.selfColor(isDark: colorScheme == .dark)
             : Color(peerSeed: reply.pubkey, isDark: colorScheme == .dark)
         let reactions = manager.reactions(forNoteID: reply.id)
+        let resolvedAuthorName = NostrProfileStore.shared.displayName(
+            for: reply.pubkey,
+            fallbackNickname: reply.nickname
+        )
         let parentReply = reply.replyToEventID.flatMap { parentID in
             replies.first(where: { $0.id == parentID })
         }
@@ -144,7 +169,7 @@ struct PlaceThreadSheet: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 5) {
-                    Text(verbatim: "@\(reply.shortAuthorName)")
+                    Text(verbatim: "@\(resolvedAuthorName)")
                         .bitchatFont(size: 13, weight: .semibold)
                         .foregroundColor(authorColor)
                         .lineLimit(1)
@@ -224,6 +249,14 @@ struct PlaceThreadSheet: View {
                     .bitchatFont(size: 14)
                     .foregroundColor(palette.primary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if !reply.attachments.isEmpty {
+                    VStack(spacing: 8) {
+                        ForEach(reply.attachments) { attachment in
+                            BlossomMediaAttachmentView(attachment: attachment)
+                        }
+                    }
+                }
 
                 HStack(spacing: 6) {
                     Button {
@@ -337,6 +370,10 @@ struct PlaceThreadSheet: View {
                 .textFieldStyle(.plain)
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
+                .autocorrectionDisabled(false)
+                #if os(iOS)
+                .textInputAutocapitalization(.sentences)
+                #endif
                 .lineLimit(1...maxDraftLines)
                 .padding(.vertical, 8)
                 .padding(.horizontal, 10)

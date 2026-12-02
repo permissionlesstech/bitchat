@@ -25,7 +25,7 @@ enum ComposerDraftStore {
     /// Cap how many conversations keep a draft; oldest entries fall off first.
     static let maxDraftCount = 64
 
-    private static var cache = BoundedCache<String, String>(capacity: maxDraftCount)
+    private nonisolated(unsafe) static var cache = BoundedCache<String, String>(capacity: maxDraftCount)
     private static let lock = NSLock()
 
     enum Key: Hashable, Equatable {
@@ -55,6 +55,12 @@ enum ComposerDraftStore {
             if let peerID {
                 if let fingerprint, !fingerprint.isEmpty {
                     return .privateChat(stableID: fingerprint)
+                }
+                // Derive the Noise fingerprint directly from a 64-hex Noise key
+                // peerID so drafts survive BLE short-ID <-> Noise-key handoffs
+                // even before the session table reports a fingerprint.
+                if let noiseKey = peerID.noiseKey {
+                    return .privateChat(stableID: noiseKey.sha256Fingerprint())
                 }
                 return .privateChat(stableID: peerID.id)
             }

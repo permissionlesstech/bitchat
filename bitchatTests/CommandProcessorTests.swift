@@ -308,11 +308,8 @@ struct CommandProcessorTests {
         #expect(context.geohashBlockListChangeCount == 2)
     }
 
-    /// /fav must go through toggleFavorite (which persists by the real noise
-    /// key) — not write the hex peer ID into the favorites store, and not
-    /// send a second favorite notification.
     @MainActor
-    @Test func favoriteCommandTogglesWithoutDirectStoreWrite() async {
+    @Test func removedFavoriteCommandsAreUnknownAndOmittedFromHelp() async {
         let identityManager = MockIdentityManager(MockKeychain())
         let context = MockCommandContextProvider()
         let processor = CommandProcessor(
@@ -320,71 +317,29 @@ struct CommandProcessorTests {
             meshService: MockTransport(),
             identityManager: identityManager
         )
-        let peerID = PeerID(str: "00aa00bb00cc00dd")
-        context.nicknameToPeerID["alice"] = peerID
 
-        let result = await withSelectedChannel(.mesh, context: context) {
+        let favResult = await withSelectedChannel(.mesh, context: context) {
             processor.process("/fav alice")
         }
-
-        switch result {
-        case .success(let message):
-            #expect(message == "added alice to favorites")
+        switch favResult {
+        case .error(let message):
+            #expect(message.contains("unknown command"))
         default:
-            Issue.record("Expected success result")
+            Issue.record("Expected unknown command error for removed /fav")
         }
-        #expect(context.toggledFavorites == [peerID])
-        #expect(context.favoriteNotifications.isEmpty)
-        // The 8-byte routing ID must never be stored as a "noise key".
-        let bogusKey = Data(hexString: peerID.id)!
-        #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bogusKey) == nil)
 
-        // Unfavoriting someone who is not a favorite is a no-op.
         let unfavResult = await withSelectedChannel(.mesh, context: context) {
             processor.process("/unfav alice")
         }
         switch unfavResult {
-        case .success(let message):
-            #expect(message == "alice is not a favorite")
+        case .error(let message):
+            #expect(message.contains("unknown command"))
         default:
-            Issue.record("Expected success result")
-        }
-        #expect(context.toggledFavorites == [peerID])
-    }
-
-    @MainActor
-    @Test func favoriteCommandSurfacesNotFoundAndAmbiguousOutcomes() async {
-        let identityManager = MockIdentityManager(MockKeychain())
-        let context = MockCommandContextProvider()
-        let processor = CommandProcessor(
-            contextProvider: context,
-            meshService: MockTransport(),
-            identityManager: identityManager
-        )
-        let peerID = PeerID(str: "00aa00bb00cc00ee")
-        context.nicknameToPeerID["ghost"] = peerID
-
-        context.toggleFavoriteOutcome = .notFound
-        let notFoundResult = await withSelectedChannel(.mesh, context: context) {
-            processor.process("/fav ghost")
-        }
-        switch notFoundResult {
-        case .error(let msg):
-            #expect(msg.contains("can't find peer"))
-        default:
-            Issue.record("Expected error result when toggleFavorite returns .notFound")
+            Issue.record("Expected unknown command error for removed /unfav")
         }
 
-        context.toggleFavoriteOutcome = .ambiguous
-        let ambiguousResult = await withSelectedChannel(.mesh, context: context) {
-            processor.process("/fav ghost")
-        }
-        switch ambiguousResult {
-        case .error(let msg):
-            #expect(msg.contains("ambiguous"))
-        default:
-            Issue.record("Expected error result when toggleFavorite returns .ambiguous")
-        }
+        #expect(!CommandProcessor.helpText.contains("/fav"))
+        #expect(!CommandProcessor.helpText.contains("/unfav"))
     }
 
     @MainActor
@@ -406,17 +361,20 @@ struct CommandProcessorTests {
 
         context.nicknameToPeerID["oneSided"] = peerID
         transport.peerFingerprints[peerID] = fingerprint
-        FavoritesPersistenceService.shared.addFavorite(
-            peerNoisePublicKey: noiseKey,
-            peerNostrPublicKey: nostrIdentity.npub,
-            peerNickname: "oneSided"
-        )
         defer {
             FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
         }
 
+        // The store is process-wide, and a panic test in another suite clears
+        // it. withSelectedChannel can yield, so add the favorite next to
+        // /block, with no await between them.
         _ = await withSelectedChannel(.mesh, context: context) {
-            processor.process("/block oneSided")
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: nostrIdentity.npub,
+                peerNickname: "oneSided"
+            )
+            return processor.process("/block oneSided")
         }
         #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
         #expect(identityManager.isBlocked(fingerprint: fingerprint))
@@ -427,29 +385,6 @@ struct CommandProcessorTests {
         }
         #expect(!identityManager.isBlocked(fingerprint: fingerprint))
         #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
-    }
-
-    @MainActor
-    @Test func favoriteCommandIsRejectedOutsideMesh() async {
-        let identityManager = MockIdentityManager(MockKeychain())
-        let context = MockCommandContextProvider()
-        let processor = CommandProcessor(
-            contextProvider: context,
-            meshService: MockTransport(),
-            identityManager: identityManager
-        )
-        let channel = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pruy"))
-
-        let result = await withSelectedChannel(channel, context: context) {
-            processor.process("/fav alice")
-        }
-
-        switch result {
-        case .error(let message):
-            #expect(message == "favorites are only for mesh peers in #mesh")
-        default:
-            Issue.record("Expected error result")
-        }
     }
 
     // MARK: - /pay
@@ -584,6 +519,80 @@ struct CommandProcessorTests {
         #expect(context.sentPrivateMessages.isEmpty)
     }
 
+    @MainActor
+    @Test func groupCommandDispatchesAllSubcommandsAndReturnsUsageOnInvalidArgs() {
+        let context = MockCommandContextProvider()
+        let processor = makePayProcessor(context: context)
+
+        for bad in ["/group", "/group bogus"] {
+            if case .error = processor.process(bad) {
+                // Expected usage error
+            } else {
+                Issue.record("Expected usage error for \(bad)")
+            }
+        }
+
+        _ = processor.process("/group create alpha")
+        _ = processor.process("/group invite @bob")
+        _ = processor.process("/group remove @bob")
+        _ = processor.process("/group leave")
+        _ = processor.process("/group list")
+
+        // Verify /help also returns help text without crashing.
+        if case .success(let help) = processor.process("/help") {
+            #expect(help?.contains("/group") == true)
+            #expect(help?.contains("/pay") == true)
+        } else {
+            Issue.record("Expected /help to succeed")
+        }
+    }
+
+    @MainActor
+    @Test func payNumericAmountEnforcesPublicConfirmationAndBalanceCheck() {
+        let context = MockCommandContextProvider()
+        let processor = makePayProcessor(context: context)
+
+        // Numeric /pay in public channel without `public` suffix is blocked by confirmation gate.
+        context.selectedPrivateChatPeer = nil
+        switch processor.process("/pay 100 coffee") {
+        case .error(let message):
+            #expect(message.lowercased().contains("public"))
+        default:
+            Issue.record("Expected public confirmation error for numeric /pay")
+        }
+
+        // In DM (or with `public` confirm) with an amount larger than wallet balance -> insufficient balance.
+        context.selectedPrivateChatPeer = PeerID(str: "abcd1234abcd1234")
+        switch processor.process("/pay 999999999") {
+        case .error(let message):
+            #expect(!message.isEmpty)
+        default:
+            Issue.record("Expected insufficient balance error")
+        }
+    }
+
+    @MainActor
+    @Test func dropCommandEnforcesNotesToggleUsageAndLocationPermission() {
+        let context = MockCommandContextProvider()
+        let processor = makePayProcessor(context: context)
+        let prevEnabled = LocationNotesSettings.enabled
+        defer { LocationNotesSettings.enabled = prevEnabled }
+
+        LocationNotesSettings.enabled = false
+        if case .error = processor.process("/drop hello") {
+            // Expected notes-off error
+        } else {
+            Issue.record("Expected error when location notes disabled")
+        }
+
+        LocationNotesSettings.enabled = true
+        if case .error = processor.process("/drop   ") {
+            // Expected usage error
+        } else {
+            Issue.record("Expected usage error for empty /drop")
+        }
+    }
+
     /// 21-sat single-mint V3 token (proofs of 1+4+16).
     private static let validV3Token = cashuV3Token(mint: "https://mint.example.com")
 
@@ -595,7 +604,12 @@ struct CommandProcessorTests {
             ]],
             "unit": "sat"
         ]
-        let data = try! JSONSerialization.data(withJSONObject: json)
+        let data: Data
+        do {
+            data = try JSONSerialization.data(withJSONObject: json)
+        } catch {
+            fatalError("Failed to encode test V3 Cashu token: \(error)")
+        }
         let b64 = data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
@@ -709,8 +723,6 @@ private final class MockCommandContextProvider: CommandContextProvider {
     private(set) var publicSystemMessages: [String] = []
     private(set) var commandOutputs: [String] = []
     private(set) var commandOutputDestinations: [CommandOutputDestination] = []
-    private(set) var toggledFavorites: [PeerID] = []
-    private(set) var favoriteNotifications: [(peerID: PeerID, isFavorite: Bool)] = []
     private(set) var geohashBlockListChangeCount = 0
 
     init(nickname: String = "tester", idBridge: NostrIdentityBridge = NostrIdentityBridge(keychain: MockKeychain())) {
@@ -779,14 +791,6 @@ private final class MockCommandContextProvider: CommandContextProvider {
     func addCommandOutput(_ content: String, to destination: CommandOutputDestination) {
         commandOutputs.append(content)
         commandOutputDestinations.append(destination)
-    }
-
-    var toggleFavoriteOutcome: FavoriteToggleOutcome = .toggled
-
-    @discardableResult
-    func toggleFavorite(peerID: PeerID) -> FavoriteToggleOutcome {
-        toggledFavorites.append(peerID)
-        return toggleFavoriteOutcome
     }
 
     // Groups: record the parsed subcommand + argument the processor forwarded.

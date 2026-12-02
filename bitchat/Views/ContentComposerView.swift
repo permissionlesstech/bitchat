@@ -1,25 +1,22 @@
 import SwiftUI
-#if os(iOS)
-import UIKit
-#endif
 #if os(macOS)
 import AppKit
 #endif
 
 struct ContentComposerView: View {
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
-    @EnvironmentObject private var autocompleteModel: ComposerAutocompleteModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(ComposerAutocompleteModel.self) private var autocompleteModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @ObservedObject private var bridgeService = BridgeService.shared
-    @ObservedObject private var pttPreferences = PTTPreferences.shared
+    private let pttPreferences = PTTPreferences.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
-    @ObservedObject var draftModel: ComposerDraftModel
+    @Bindable var draftModel: ComposerDraftModel
     var isTextFieldFocused: FocusState<Bool>.Binding
-    @ObservedObject var voiceRecordingVM: VoiceRecordingViewModel
+    var voiceRecordingVM: VoiceRecordingViewModel
 
     let onSendMessage: () -> Void
     @Binding var mediaPickerMode: MediaPickerMode?
@@ -30,6 +27,10 @@ struct ContentComposerView: View {
     @StateObject private var commandKeyboard = CommandSuggestionKeyboardState()
     @State private var isSlideCanceling = false
     @State private var micDragOffsetX: CGFloat = 0
+    @State private var micOwnerID = UUID()
+    @State private var pressStartedHold = false
+    @State private var pressFinishedNormally = false
+    @GestureState private var isMicPressed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -171,7 +172,7 @@ struct ContentComposerView: View {
                 .themedInputBackground()
                 .modifier(FocusEffectDisabledModifier())
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .onChange(of: draftModel.messageText) { newValue in
+                .onChange(of: draftModel.messageText) { _, newValue in
                     commandKeyboard.selection = 0
                     commandKeyboard.dismissed = false
                     draftModel.scheduleAutocompleteUpdate(for: newValue, in: autocompleteModel)
@@ -191,8 +192,7 @@ struct ContentComposerView: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.top, theme.usesGlassChrome ? 6 : 6)
-        .padding(.bottom, 6)
+        .padding(.vertical, 6)
         .themedChromePanel(edge: .bottom)
         .onDisappear {
             draftModel.cancelAutocompleteDebounce()
@@ -526,7 +526,7 @@ private extension ContentComposerView {
                 .foregroundColor(palette.secondary)
                 .lineLimit(1)
             }
-            Button(action: voiceRecordingVM.cancel) {
+            Button(action: { voiceRecordingVM.cancel() }) {
                 Label(Strings.cancel, systemImage: "xmark.circle")
                     .labelStyle(.iconOnly)
                     .font(.bitchatSystem(size: 18))
@@ -556,7 +556,11 @@ private extension ContentComposerView {
                 mediaPickerMode = .photoLibrary
             }
             .onLongPressGesture(minimumDuration: 0.3) {
-                mediaPickerMode = .camera
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    mediaPickerMode = .camera
+                } else {
+                    mediaPickerMode = .photoLibrary
+                }
             }
             .accessibilityLabel(Strings.attachPhoto)
             .accessibilityHint(Strings.attachPhotoHint)
@@ -564,7 +568,11 @@ private extension ContentComposerView {
             // The long-press → camera path is unreachable for VoiceOver users;
             // mirror it as a named action.
             .accessibilityAction(named: Text(String(localized: "content.accessibility.take_photo", comment: "Accessibility action name for taking a photo with the camera"))) {
-                mediaPickerMode = .camera
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    mediaPickerMode = .camera
+                } else {
+                    mediaPickerMode = .photoLibrary
+                }
             }
         #else
         Button(action: { mediaPickerMode = .photoLibrary }) {
@@ -646,11 +654,17 @@ private extension ContentComposerView {
                 .contentShape(Circle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
+                        .updating($isMicPressed) { _, pressed, _ in
+                            pressed = true
+                        }
                         .onChanged { value in
-                            if !voiceRecordingVM.state.isActive && voiceRecordingVM.state == .idle {
+                            if !pressStartedHold {
+                                pressStartedHold = true
+                                pressFinishedNormally = false
                                 voiceRecordingVM.start(
                                     shouldShow: conversationUIModel.canSendVoiceInCurrentContext,
-                                    target: currentVoiceNoteTarget
+                                    target: currentVoiceNoteTarget,
+                                    owner: micOwnerID
                                 )
                             }
                             if voiceRecordingVM.state.isActive {
@@ -665,16 +679,42 @@ private extension ContentComposerView {
                         }
                         .onEnded { _ in
                             let cancelNow = isSlideCanceling
+                            pressFinishedNormally = true
+                            pressStartedHold = false
                             isSlideCanceling = false
                             micDragOffsetX = 0
                             if cancelNow {
-                                voiceRecordingVM.cancel()
+                                voiceRecordingVM.cancel(owner: micOwnerID)
                             } else {
-                                voiceRecordingVM.finish(completion: conversationUIModel.sendVoiceNote(at:target:))
+                                voiceRecordingVM.finish(
+                                    owner: micOwnerID,
+                                    completion: conversationUIModel.sendVoiceNote(at:target:)
+                                )
                             }
                         }
                 )
         )
+        .onChange(of: isMicPressed) { _, pressed in
+            guard !pressed else { return }
+            // System touch cancellation (fold/unfold, alert, incoming call, or
+            // iOS mic permission prompt) resets `@GestureState` without firing
+            // `DragGesture.onEnded`. Cancel the hold cleanly so recording never
+            // outlives the press.
+            if !pressFinishedNormally && pressStartedHold {
+                pressStartedHold = false
+                isSlideCanceling = false
+                micDragOffsetX = 0
+                voiceRecordingVM.cancel(owner: micOwnerID)
+            }
+            pressFinishedNormally = false
+        }
+        .onDisappear {
+            pressStartedHold = false
+            pressFinishedNormally = false
+            isSlideCanceling = false
+            micDragOffsetX = 0
+            voiceRecordingVM.controlRemoved(owner: micOwnerID)
+        }
         .accessibilityLabel(Strings.recordVoice)
         .accessibilityValue(
             voiceRecordingVM.state.isActive
@@ -689,11 +729,15 @@ private extension ContentComposerView {
         // give it a start/stop toggle as the default action.
         .accessibilityAction {
             if voiceRecordingVM.state.isActive {
-                voiceRecordingVM.finish(completion: conversationUIModel.sendVoiceNote(at:target:))
+                voiceRecordingVM.finish(
+                    owner: micOwnerID,
+                    completion: conversationUIModel.sendVoiceNote(at:target:)
+                )
             } else {
                 voiceRecordingVM.start(
                     shouldShow: conversationUIModel.canSendVoiceInCurrentContext,
-                    target: currentVoiceNoteTarget
+                    target: currentVoiceNoteTarget,
+                    owner: micOwnerID
                 )
             }
         }
@@ -746,30 +790,26 @@ private struct AutocompleteKeyboardNavigationModifier: ViewModifier {
             .onAppear { installKeyMonitor() }
             .onDisappear { removeKeyMonitor() }
         #else
-        if #available(iOS 17.0, *) {
-            content
-                .onKeyPress(.upArrow) {
-                    guard isActive() else { return .ignored }
-                    onMove(-1)
-                    return .handled
-                }
-                .onKeyPress(.downArrow) {
-                    guard isActive() else { return .ignored }
-                    onMove(1)
-                    return .handled
-                }
-                .onKeyPress(.tab) {
-                    guard isActive() else { return .ignored }
-                    return onAccept() ? .handled : .ignored
-                }
-                .onKeyPress(.escape) {
-                    guard isActive() else { return .ignored }
-                    onDismiss()
-                    return .handled
-                }
-        } else {
-            content
-        }
+        content
+            .onKeyPress(.upArrow) {
+                guard isActive() else { return .ignored }
+                onMove(-1)
+                return .handled
+            }
+            .onKeyPress(.downArrow) {
+                guard isActive() else { return .ignored }
+                onMove(1)
+                return .handled
+            }
+            .onKeyPress(.tab) {
+                guard isActive() else { return .ignored }
+                return onAccept() ? .handled : .ignored
+            }
+            .onKeyPress(.escape) {
+                guard isActive() else { return .ignored }
+                onDismiss()
+                return .handled
+            }
         #endif
     }
 

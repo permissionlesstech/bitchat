@@ -1,0 +1,448 @@
+//
+// NostrInboundPipelineTests.swift
+// bitchatTests
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import Foundation
+import Testing
+@testable import bitchat
+
+@Suite("NostrInboundPipeline Tests")
+@MainActor
+struct NostrInboundPipelineTests {
+
+    @Test("Standard NIP-17 plaintext DM resolves favorite/hybrid/fallback convKey and records interop mode")
+    func standardNIP17PlaintextDMDelivery() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let hybridNoiseKey = Data((1...32).map(UInt8.init))
+        let hybridPeerID = PeerID(hexData: hybridNoiseKey)
+
+        let ctx = MockInboundPipelineContext(accountIdentity: recipient)
+        ctx.hybridRoutes[sender.publicKeyHex] = hybridPeerID
+        let interopStore = NostrPeerInteropStore()
+        let pipeline = NostrInboundPipeline(context: ctx, presence: GeoPresenceTracker(context: ctx), peerInteropStore: interopStore)
+
+        let giftWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "hello from damus",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+
+        await pipeline.processNostrMessage(giftWrap)
+
+        #expect(ctx.processedEventIDs.contains(giftWrap.id))
+        #expect(ctx.standardNIP17Messages.count == 1)
+        let delivered = try #require(ctx.standardNIP17Messages.first)
+        #expect(delivered.content == "hello from damus")
+        #expect(delivered.convKey == hybridPeerID)
+        #expect(!delivered.isSelfCopy)
+        #expect(delivered.giftWrapID == giftWrap.id)
+        #expect(delivered.messageID.count == 64)
+        #expect(ctx.keyMappings[hybridPeerID] == sender.publicKeyHex)
+        #expect(interopStore.mode(forPubkeyHex: sender.publicKeyHex) == .standardNIP17Plaintext)
+
+        // Duplicate delivery of the same gift-wrap ID is ignored.
+        await pipeline.processNostrMessage(giftWrap)
+        #expect(ctx.standardNIP17Messages.count == 1)
+    }
+
+    @Test("Standard NIP-17 self-copy restores peer route, originalMessageID, and wire mode hint")
+    func standardNIP17SelfCopyRestoresTargetPeerAndOriginalID() async throws {
+        let me = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        let favNoiseKey = Data((40..<72).map(UInt8.init))
+
+        let ctx = MockInboundPipelineContext(accountIdentity: me)
+        ctx.favoriteNoiseKeys[peer.publicKeyHex] = favNoiseKey
+        let interopStore = NostrPeerInteropStore()
+        let pipeline = NostrInboundPipeline(context: ctx, presence: GeoPresenceTracker(context: ctx), peerInteropStore: interopStore)
+
+        let selfCopy = try NostrProtocol.createNIP17SelfCopy(
+            content: "sent from my ipad",
+            peerRecipientPubkey: peer.publicKeyHex,
+            senderIdentity: me,
+            originalMessageID: "orig-msg-42",
+            peerWireMode: .bitchatNIP44v2
+        )
+
+        await pipeline.processNostrMessage(selfCopy)
+
+        #expect(ctx.standardNIP17Messages.count == 1)
+        let delivered = try #require(ctx.standardNIP17Messages.first)
+        #expect(delivered.isSelfCopy)
+        #expect(delivered.messageID == "orig-msg-42")
+        #expect(delivered.convKey == PeerID(hexData: favNoiseKey))
+        #expect(interopStore.mode(forPubkeyHex: peer.publicKeyHex) == .bitchatNIP44v2)
+    }
+
+    @Test("Account DM drops blank, oversized, verify-prefix, undecryptable, and stale rumor gift wraps")
+    func dropsInvalidAccountGiftWrapsAndMarksProcessed() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let wrongRecipient = try NostrIdentity.generate()
+
+        let ctx = MockInboundPipelineContext(accountIdentity: recipient)
+        let pipeline = NostrInboundPipeline(context: ctx, presence: GeoPresenceTracker(context: ctx))
+
+        let blankWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "   \n\t  ",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        let oversizedWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: String(repeating: "x", count: 16_385),
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        let verifyWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "verify:abc123",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        let staleWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "ancient rumor",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: Date(timeIntervalSince1970: 1_000_000_000)
+        )
+        let wrongKeyWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "not for me",
+            recipientPubkey: wrongRecipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        // Self-copy with no peer p-tag (only our own pubkey) must be dropped.
+        let orphanSelfWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "orphan self",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: recipient
+        )
+
+        for wrap in [blankWrap, oversizedWrap, verifyWrap, staleWrap, wrongKeyWrap, orphanSelfWrap] {
+            await pipeline.processNostrMessage(wrap)
+            #expect(ctx.processedEventIDs.contains(wrap.id))
+        }
+        #expect(ctx.standardNIP17Messages.isEmpty)
+        #expect(ctx.privateMessages.isEmpty)
+    }
+
+    @Test("Hybrid group message, invite, and key update route on account DM and stay blocked on GeoDM")
+    func hybridGroupRoutingAndGeoDMIsolation() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let senderPeerID = PeerID(str: "0123456789abcdef")
+        let recipientPeerID = PeerID(nostr_: recipient.publicKeyHex)
+
+        let ctx = MockInboundPipelineContext(accountIdentity: recipient)
+        let pipeline = NostrInboundPipeline(context: ctx, presence: GeoPresenceTracker(context: ctx))
+
+        let groupMsgBytes = Data("sealed-group-msg".utf8)
+        let groupInviteBytes = Data("sealed-group-invite".utf8)
+        let groupKeyUpdateBytes = Data("sealed-group-key-update".utf8)
+
+        let embeddedMsg = try #require(NostrEmbeddedBitChat.encodeGroupMessageForNostr(
+            payload: groupMsgBytes,
+            recipientPeerID: recipientPeerID,
+            senderPeerID: senderPeerID
+        ))
+        let embeddedInvite = try #require(NostrEmbeddedBitChat.encodeGroupStateForNostr(
+            type: .groupInvite,
+            payload: groupInviteBytes,
+            recipientPeerID: recipientPeerID,
+            senderPeerID: senderPeerID
+        ))
+        let embeddedKeyUpdate = try #require(NostrEmbeddedBitChat.encodeGroupStateForNostr(
+            type: .groupKeyUpdate,
+            payload: groupKeyUpdateBytes,
+            recipientPeerID: recipientPeerID,
+            senderPeerID: senderPeerID
+        ))
+
+        let msgWrap = try NostrProtocol.createPrivateMessage(content: embeddedMsg, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
+        let inviteWrap = try NostrProtocol.createPrivateMessage(content: embeddedInvite, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
+        let keyUpdateWrap = try NostrProtocol.createPrivateMessage(content: embeddedKeyUpdate, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
+
+        await pipeline.processNostrMessage(msgWrap)
+        await pipeline.processNostrMessage(inviteWrap)
+        await pipeline.processNostrMessage(keyUpdateWrap)
+
+        #expect(ctx.groupMessages.map(\.0) == [groupMsgBytes])
+        #expect(ctx.groupInvites.map(\.0) == [groupInviteBytes])
+        #expect(ctx.groupKeyUpdates.map(\.0) == [groupKeyUpdateBytes])
+
+        // Re-sending group invites/keyUpdates via GeoDM (handleGiftWrap) must NOT invoke group handlers.
+        let geoInviteWrap = try NostrProtocol.createPrivateMessage(content: embeddedInvite, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
+        let geoKeyUpdateWrap = try NostrProtocol.createPrivateMessage(content: embeddedKeyUpdate, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
+        pipeline.handleGiftWrap(geoInviteWrap, id: recipient, geohash: "u4pru")
+        pipeline.handleGiftWrap(geoKeyUpdateWrap, id: recipient, geohash: "u4pru")
+        let geoSettled = await TestHelpers.waitUntil(
+            { ctx.processedEventIDs.contains(geoInviteWrap.id) && ctx.processedEventIDs.contains(geoKeyUpdateWrap.id) },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(geoSettled)
+        #expect(ctx.groupInvites.count == 1)
+        #expect(ctx.groupKeyUpdates.count == 1)
+    }
+
+    @Test("handleNostrMessage handles missing identity and panic-wipe generation fence")
+    func handleNostrMessageMissingIdentityAndWipeFence() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let wrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "before wipe",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+
+        // When no account identity is available, event is not marked processed.
+        let noIDCtx = MockInboundPipelineContext(accountIdentity: nil)
+        let noIDPipeline = NostrInboundPipeline(context: noIDCtx, presence: GeoPresenceTracker(context: noIDCtx))
+        noIDPipeline.handleNostrMessage(wrap)
+        #expect(!noIDCtx.processedEventIDs.contains(wrap.id))
+
+        // Invalidating in-flight decrypts immediately after scheduling drops delivery.
+        let wipeCtx = MockInboundPipelineContext(accountIdentity: recipient)
+        let wipePipeline = NostrInboundPipeline(context: wipeCtx, presence: GeoPresenceTracker(context: wipeCtx))
+        wipePipeline.handleNostrMessage(wrap)
+        wipePipeline.invalidateInFlightDecrypts()
+
+        try await Task.sleep(nanoseconds: 80_000_000)
+        #expect(wipeCtx.standardNIP17Messages.isEmpty)
+        #expect(!wipeCtx.processedEventIDs.contains(wrap.id))
+    }
+
+    @Test("GeoDM handleGiftWrap binds geohash and routes private messages, delivered acks, and read receipts")
+    func geoDMGiftWrapRoutesPayloadsAndRegistersGeohash() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let ctx = MockInboundPipelineContext(accountIdentity: recipient)
+        let pipeline = NostrInboundPipeline(context: ctx, presence: GeoPresenceTracker(context: ctx))
+
+        let pmEncoded = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(content: "geo hello", messageID: "geo-1"))
+        let deliveredEncoded = try #require(NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .delivered, messageID: "geo-1"))
+        let readEncoded = try #require(NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .readReceipt, messageID: "geo-1"))
+
+        let pmWrap = try NostrProtocol.createPrivateMessage(content: pmEncoded, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
+        let delWrap = try NostrProtocol.createPrivateMessage(content: deliveredEncoded, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
+        let readWrap = try NostrProtocol.createPrivateMessage(content: readEncoded, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
+
+        pipeline.handleGiftWrap(pmWrap, id: recipient, geohash: "9q8yy")
+        pipeline.handleGiftWrap(delWrap, id: recipient, geohash: "9q8yy")
+        pipeline.handleGiftWrap(readWrap, id: recipient, geohash: "9q8yy")
+
+        let done = await TestHelpers.waitUntil(
+            { ctx.privateMessages.count == 1 && ctx.deliveredAcks.count == 1 && ctx.readReceipts.count == 1 },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(done)
+        let expectedConvKey = PeerID(nostr_: sender.publicKeyHex)
+        #expect(ctx.geoDMGeohashes[expectedConvKey] == "9q8yy")
+        #expect(ctx.privateMessages.first?.isGeohashDM == true)
+    }
+
+    @Test("Geo public event pipeline handles blocking, self-echo, nicknames, teleport history, and mentions")
+    func geoPublicEventPipelineBranches() throws {
+        let me = try NostrIdentity.generate()
+        let alice = try NostrIdentity.generate()
+        let blocked = try NostrIdentity.generate()
+        let ctx = MockInboundPipelineContext(accountIdentity: me)
+        ctx.currentGeohash = "u4pru"
+        ctx.derivedGeoIdentity = me
+        ctx.blockedPubkeys.insert(blocked.publicKeyHex.lowercased())
+        let pipeline = NostrInboundPipeline(context: ctx, presence: GeoPresenceTracker(context: ctx))
+        let now = Date()
+
+        func makeSignedGeoEvent(
+            identity: NostrIdentity,
+            createdAt: Date = now,
+            kind: NostrProtocol.EventKind = .ephemeralEvent,
+            tags: [[String]] = [],
+            content: String
+        ) throws -> NostrEvent {
+            try NostrEvent(
+                pubkey: identity.publicKeyHex,
+                createdAt: createdAt,
+                kind: kind,
+                tags: tags,
+                content: content
+            ).sign(with: identity.schnorrSigningKey())
+        }
+
+        // 1. Blocked sender is dropped.
+        let blockedEvent = try makeSignedGeoEvent(identity: blocked, content: "spam")
+        pipeline.handleNostrEvent(blockedEvent)
+        #expect(ctx.publicMessages.isEmpty)
+
+        // 2. Recent self-echo records presence without duplicating message.
+        let selfEcho = try makeSignedGeoEvent(identity: me, content: "my own msg")
+        pipeline.handleNostrEvent(selfEcho)
+        #expect(ctx.publicMessages.isEmpty)
+        #expect(ctx.recordedGeoParticipants.contains { $0.0 == me.publicKeyHex })
+
+        // 3. Empty-content teleport presence event marks teleported without emitting a chat message.
+        let emptyTeleport = try makeSignedGeoEvent(
+            identity: alice,
+            tags: [["n", "Alice"], ["t", "teleport"]],
+            content: "   "
+        )
+        pipeline.handleNostrEvent(emptyTeleport)
+        #expect(ctx.geoNicknames[alice.publicKeyHex] == "Alice")
+        #expect(ctx.publicMessages.isEmpty)
+
+        // 4. Live message with @mention triggers mention check + haptic; history replay suppresses both.
+        let liveMsg = try makeSignedGeoEvent(
+            identity: alice,
+            tags: [["n", "Alice"]],
+            content: "hi @jack"
+        )
+        pipeline.handleNostrEvent(liveMsg, isHistoryReplay: false)
+        #expect(ctx.publicMessages.count == 1)
+        #expect(ctx.publicMessages[0].mentions == ["jack"])
+        #expect(ctx.checkedMentions.count == 1)
+        #expect(ctx.hapticsSent.count == 1)
+
+        let replayMsg = try makeSignedGeoEvent(
+            identity: alice,
+            createdAt: now.addingTimeInterval(-120),
+            content: "earlier @jack"
+        )
+        pipeline.handleNostrEvent(replayMsg, isHistoryReplay: true)
+        #expect(ctx.publicMessages.count == 2)
+        #expect(ctx.checkedMentions.count == 1)
+        #expect(ctx.hapticsSent.count == 1)
+
+        // 5. Dedicated presence kind never emits a chat message.
+        let presenceEvt = try makeSignedGeoEvent(
+            identity: alice,
+            kind: .geohashPresence,
+            content: ""
+        )
+        pipeline.handleNostrEvent(presenceEvt)
+        #expect(ctx.publicMessages.count == 2)
+    }
+}
+
+@MainActor
+private final class MockInboundPipelineContext: NostrInboundPipelineContext, GeoPresenceContext {
+    var currentGeohash: String?
+    var activeChannel: ChannelID = .mesh
+    var lastGeoNotificationAt: [String: Date] = [:]
+    var geoNicknames: [String: String] = [:]
+    var teleportedGeoCount: Int { teleportedPubkeys.count }
+    var spamFilter = SpamFilter()
+
+    var accountIdentity: NostrIdentity?
+    var derivedGeoIdentity: NostrIdentity?
+    var processedEventIDs: Set<String> = []
+    var blockedPubkeys: Set<String> = []
+    var favoriteNoiseKeys: [String: Data] = [:]
+    var hybridRoutes: [String: PeerID] = [:]
+    var keyMappings: [PeerID: String] = [:]
+    var geoDMGeohashes: [PeerID: String] = [:]
+    var recordedGeoParticipants: [(String, Date)] = []
+    var teleportedPubkeys: Set<String> = []
+    var publicMessages: [BitchatMessage] = []
+    var checkedMentions: [BitchatMessage] = []
+    var hapticsSent: [BitchatMessage] = []
+    var privateMessages: [(payload: NoisePayload, senderPubkey: String, convKey: PeerID, isGeohashDM: Bool, giftWrapID: String?)] = []
+    var deliveredAcks: [(NoisePayload, String, PeerID)] = []
+    var readReceipts: [(NoisePayload, String, PeerID)] = []
+    var groupInvites: [(Data, PeerID)] = []
+    var groupKeyUpdates: [(Data, PeerID)] = []
+    var groupMessages: [(Data, Date)] = []
+    var standardNIP17Messages: [(messageID: String, content: String, senderPubkey: String, convKey: PeerID, isSelfCopy: Bool, giftWrapID: String?)] = []
+
+    init(accountIdentity: NostrIdentity?) {
+        self.accountIdentity = accountIdentity
+    }
+
+    func hasProcessedNostrEvent(_ eventID: String) -> Bool { processedEventIDs.contains(eventID) }
+    func recordProcessedNostrEvent(_ eventID: String) { processedEventIDs.insert(eventID) }
+    func recordProcessedEphemeralNostrEvent(_ eventID: String) { processedEventIDs.insert(eventID) }
+
+    func deriveNostrIdentity(forGeohash _: String) throws -> NostrIdentity {
+        guard let id = derivedGeoIdentity ?? accountIdentity else {
+            throw NSError(domain: "MockInboundPipelineContext", code: 1)
+        }
+        return id
+    }
+
+    func currentNostrIdentity() -> NostrIdentity? { accountIdentity }
+    func isNostrBlocked(pubkeyHexLowercased: String) -> Bool { blockedPubkeys.contains(pubkeyHexLowercased) }
+    func displayNameForNostrPubkey(_ pubkeyHex: String) -> String { geoNicknames[pubkeyHex] ?? "anon#\(pubkeyHex.prefix(4))" }
+
+    func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? { favoriteNoiseKeys[nostrPubkey.lowercased()] }
+    func hybridAccountDMConversationKey(forNostrPubkey nostrPubkey: String) -> PeerID? { hybridRoutes[nostrPubkey.lowercased()] }
+
+    func setGeoNickname(_ nickname: String, forPubkey pubkeyHex: String) { geoNicknames[pubkeyHex] = nickname }
+    func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID) { keyMappings[peerID] = pubkey }
+    func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) { geoDMGeohashes[peerID] = geohash }
+    @discardableResult
+    func recordGeoParticipant(pubkeyHex: String, seenAt: Date) -> Bool {
+        recordedGeoParticipants.append((pubkeyHex, seenAt))
+        return true
+    }
+
+    func recordGeoParticipant(pubkeyHex: String, geohash _: String, seenAt: Date) {
+        recordedGeoParticipants.append((pubkeyHex, seenAt))
+    }
+
+    func geoParticipantCount(for _: String) -> Int { recordedGeoParticipants.count }
+    func markGeoTeleported(_ pubkeyHexLowercased: String) { teleportedPubkeys.insert(pubkeyHexLowercased) }
+    @discardableResult
+    func appendGeohashMessageIfAbsent(_ message: BitchatMessage, toGeohash _: String) -> Bool {
+        publicMessages.append(message)
+        return true
+    }
+    func notifyGeohashActivity(geohash _: String, bodyPreview _: String) {}
+
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool {
+        publicMessages.append(message)
+        return true
+    }
+
+    func checkForMentions(_ message: BitchatMessage) { checkedMentions.append(message) }
+    func sendHapticFeedback(for message: BitchatMessage) { hapticsSent.append(message) }
+    func parseMentions(from content: String) -> [String] {
+        content.split(separator: " ")
+            .filter { $0.hasPrefix("@") }
+            .map { String($0.dropFirst()) }
+    }
+
+    func handlePrivateMessage(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID, id _: NostrIdentity, messageTimestamp _: Date) {
+        privateMessages.append((payload, senderPubkey, convKey, false, nil))
+    }
+
+    func handlePrivateMessage(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID, id _: NostrIdentity, messageTimestamp _: Date, isGeohashDM: Bool, giftWrapID: String?) {
+        privateMessages.append((payload, senderPubkey, convKey, isGeohashDM, giftWrapID))
+    }
+
+    func handleDelivered(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID) {
+        deliveredAcks.append((payload, senderPubkey, convKey))
+    }
+
+    func handleReadReceipt(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID) {
+        readReceipts.append((payload, senderPubkey, convKey))
+    }
+
+    func handleNostrGroupInvite(_ payload: Data, from senderPeerID: PeerID) {
+        groupInvites.append((payload, senderPeerID))
+    }
+
+    func handleNostrGroupKeyUpdate(_ payload: Data, from senderPeerID: PeerID) {
+        groupKeyUpdates.append((payload, senderPeerID))
+    }
+
+    func handleNostrGroupMessage(_ payload: Data, timestamp: Date) {
+        groupMessages.append((payload, timestamp))
+    }
+
+    func handleStandardNIP17Message(messageID: String, content: String, senderPubkey: String, convKey: PeerID, id _: NostrIdentity, messageTimestamp _: Date, isSelfCopy: Bool, giftWrapID: String?) {
+        standardNIP17Messages.append((messageID, content, senderPubkey, convKey, isSelfCopy, giftWrapID))
+    }
+}

@@ -71,6 +71,14 @@ protocol ChatVerificationContext: AnyObject {
     // MARK: Notifications (shared with `ChatNostrContext`)
     /// Posts a generic local user notification.
     func postLocalNotification(title: String, body: String, identifier: String)
+    /// Posts a peer-routable verification notification.
+    func postLocalNotification(title: String, body: String, identifier: String, peerID: PeerID?)
+}
+
+extension ChatVerificationContext {
+    func postLocalNotification(title: String, body: String, identifier: String, peerID: PeerID?) {
+        postLocalNotification(title: title, body: body, identifier: identifier)
+    }
 }
 
 extension ChatViewModel: ChatVerificationContext {
@@ -147,6 +155,15 @@ extension ChatViewModel: ChatVerificationContext {
 
     func postLocalNotification(title: String, body: String, identifier: String) {
         NotificationService.shared.sendVerificationNotification(title: title, body: body, identifier: identifier)
+    }
+
+    func postLocalNotification(title: String, body: String, identifier: String, peerID: PeerID?) {
+        NotificationService.shared.sendVerificationNotification(
+            title: title,
+            body: body,
+            identifier: identifier,
+            peerID: peerID
+        )
     }
 }
 
@@ -345,7 +362,11 @@ final class ChatVerificationCoordinator {
                 maybeSendMutualVerificationNotification(
                     fingerprint: fingerprint,
                     peerID: peerID,
-                    title: "Mutual verification",
+                    title: String(
+                        localized: "notification.verification.mutual.title",
+                        defaultValue: "Mutual verification",
+                        comment: "Notification title when both peers have verified each other"
+                    ),
                     bodyName: context.unifiedPeer(for: peerID)?.nickname
                         ?? context.resolveNickname(for: peerID),
                     notificationPrefix: "verify-mutual"
@@ -387,9 +408,22 @@ final class ChatVerificationCoordinator {
         let peerName = context.unifiedPeer(for: peerID)?.nickname
             ?? context.resolveNickname(for: peerID)
         context.postLocalNotification(
-            title: "Verified",
-            body: "You verified \(peerName)",
-            identifier: "verify-success-\(peerID)-\(UUID().uuidString)"
+            title: String(
+                localized: "notification.verification.verified.title",
+                defaultValue: "Verified",
+                comment: "Notification title when you verify a peer"
+            ),
+            body: String(
+                format: String(
+                    localized: "notification.verification.verified.body",
+                    defaultValue: "You verified %@",
+                    comment: "Notification body when you verify a peer; placeholder is the peer nickname"
+                ),
+                locale: .current,
+                peerName
+            ),
+            identifier: "verify-success-\(peerID)-\(UUID().uuidString)",
+            peerID: peerID
         )
 
         if let challengeTime = lastInboundVerifyChallengeAt[fingerprint],
@@ -397,7 +431,11 @@ final class ChatVerificationCoordinator {
             maybeSendMutualVerificationNotification(
                 fingerprint: fingerprint,
                 peerID: peerID,
-                title: "Mutual verification",
+                title: String(
+                    localized: "notification.verification.mutual.title",
+                    defaultValue: "Mutual verification",
+                    comment: "Notification title when both peers have verified each other"
+                ),
                 bodyName: peerName,
                 notificationPrefix: "verify-mutual"
             )
@@ -424,8 +462,17 @@ private extension ChatVerificationCoordinator {
         lastMutualToastAt[fingerprint] = now
         context.postLocalNotification(
             title: title,
-            body: "You and \(bodyName) verified each other",
-            identifier: "\(notificationPrefix)-\(peerID)-\(UUID().uuidString)"
+            body: String(
+                format: String(
+                    localized: "notification.verification.mutual.body",
+                    defaultValue: "You and %@ verified each other",
+                    comment: "Notification body when both peers verified each other; placeholder is the peer nickname"
+                ),
+                locale: .current,
+                bodyName
+            ),
+            identifier: "\(notificationPrefix)-\(peerID)-\(UUID().uuidString)",
+            peerID: peerID
         )
     }
 }
