@@ -56,6 +56,15 @@ struct VouchAttestationTests {
     }
 
     @Test
+    func decodeRejectsATrailingByte() throws {
+        let attestation = try makeAttestation()
+        let encoded = try #require(attestation.encode())
+        #expect(VouchAttestation.decode(from: encoded) == attestation)
+        // A lone byte after the last TLV is shorter than a TLV header.
+        #expect(VouchAttestation.decode(from: encoded + Data([0x7F])) == nil)
+    }
+
+    @Test
     func buildRejectsWrongKeyAndFingerprintSizes() {
         let sign: (Data) -> Data? = { try? self.voucherKey.signature(for: $0) }
         #expect(VouchAttestation.build(

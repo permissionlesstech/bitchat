@@ -22,16 +22,15 @@ struct HomeFeedView: View {
     /// Optional injected manager for tests and previews.
     @ObservedObject var feedManager: HomeFeedManager
 
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @ObservedObject private var followsStore = NostrFollowsStore.shared
-    @ObservedObject private var profileStore = NostrProfileStore.shared
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    private let followsStore = NostrFollowsStore.shared
+    private let profileStore = NostrProfileStore.shared
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ThemedPalette private var palette
 
     @State private var scope: HomeFeedScope = .all
     @State private var sort: PlaceFeedSort = .latest
     @State private var filter: PlaceFeedFilter = .all
-    @State private var draft = ""
     @State private var selectedThread: ThreadSelection?
     @State private var bottomComposerHeight: CGFloat = 0
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
@@ -78,14 +77,6 @@ struct HomeFeedView: View {
         dynamicTypeSize.isAccessibilitySize ? 5 : 3
     }
 
-    private var sendEnabled: Bool {
-        let trimmed = draft.trimmed
-        return profileStore.isPublicHandleEnabled
-            && !trimmed.isEmpty
-            && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes
-            && !feedManager.isSending
-    }
-
     var body: some View {
         contentLayout
             .onAppear {
@@ -98,13 +89,13 @@ struct HomeFeedView: View {
             .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
                 blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
             }
-            .onChange(of: locationChannelsModel.bookmarks) { bookmarks in
+            .onChange(of: locationChannelsModel.bookmarks) { _, bookmarks in
                 feedManager.updateSources(
                     bookmarks: bookmarks,
                     followedPubkeys: followsStore.allFollowedPubkeys
                 )
             }
-            .onChange(of: followsStore.allFollowedPubkeys) { follows in
+            .onChange(of: followsStore.allFollowedPubkeys) { _, follows in
                 feedManager.updateSources(
                     bookmarks: locationChannelsModel.bookmarks,
                     followedPubkeys: follows
@@ -116,11 +107,12 @@ struct HomeFeedView: View {
                 }
             }
             .sheet(item: $selectedThread) { selection in
+                let isLocalPlace = locationChannelsModel.availableChannels.contains { $0.geohash == selection.geohash }
                 PlaceThreadSheet(
                     rootNote: selection.note,
                     geohash: selection.geohash,
                     senderNickname: senderNickname,
-                    isTeleported: false,
+                    isTeleported: !isLocalPlace,
                     manager: selection.manager
                 )
             }
@@ -129,31 +121,24 @@ struct HomeFeedView: View {
     @ViewBuilder
     private var contentLayout: some View {
         if usesOverlayChrome {
-            if #available(iOS 17.0, macOS 14.0, *) {
-                scrollList
-                    .contentMargins(.top, topContentInset, for: .scrollContent)
-                    .contentMargins(.top, topContentInset, for: .scrollIndicators)
-                    .contentMargins(.bottom, max(bottomComposerHeight, 84), for: .scrollContent)
-                    .contentMargins(.bottom, max(bottomComposerHeight, 84), for: .scrollIndicators)
-                    .overlay(alignment: .bottom) {
-                        composerBar
-                            .background(
-                                GeometryReader { proxy in
-                                    Color.clear.preference(key: HomeComposerHeightKey.self, value: proxy.size.height)
-                                }
-                            )
+            scrollList
+                .contentMargins(.top, topContentInset, for: .scrollContent)
+                .contentMargins(.top, topContentInset, for: .scrollIndicators)
+                .contentMargins(.bottom, max(bottomComposerHeight, 84), for: .scrollContent)
+                .contentMargins(.bottom, max(bottomComposerHeight, 84), for: .scrollIndicators)
+                .overlay(alignment: .bottom) {
+                    composerBar
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: HomeComposerHeightKey.self, value: proxy.size.height)
+                            }
+                        )
+                }
+                .onPreferenceChange(HomeComposerHeightKey.self) { height in
+                    if abs(bottomComposerHeight - height) > 0.5 {
+                        bottomComposerHeight = height
                     }
-                    .onPreferenceChange(HomeComposerHeightKey.self) { height in
-                        if abs(bottomComposerHeight - height) > 0.5 {
-                            bottomComposerHeight = height
-                        }
-                    }
-            } else {
-                scrollList
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        composerBar
-                    }
-            }
+                }
         } else {
             VStack(spacing: 0) {
                 scrollList
@@ -163,11 +148,12 @@ struct HomeFeedView: View {
     }
 
     private var scrollList: some View {
-        ScrollView {
+        let items = visibleItems
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 scopeAndFilterBar
 
-                if feedManager.isLoadingFollowing && visibleItems.isEmpty {
+                if feedManager.isLoadingFollowing && items.isEmpty {
                     HStack(spacing: 10) {
                         ProgressView()
                         Text(String(localized: "location_notes.loading_notes"))
@@ -197,10 +183,10 @@ struct HomeFeedView: View {
                     }
                 }
 
-                if visibleItems.isEmpty {
+                if items.isEmpty {
                     emptyStateCard
                 } else {
-                    ForEach(visibleItems) { item in
+                    ForEach(items) { item in
                         let placeLabel = item.savedPlaceGeohash.map { gh -> String in
                             if let name = locationChannelsModel.bookmarkNames[gh]?.trimmedOrNilIfEmpty {
                                 return "\(name) · #\(gh)"
@@ -209,11 +195,17 @@ struct HomeFeedView: View {
                         }
                         let isOwn = feedManager.isOwn(item)
                         let authorHex = item.note.pubkey
+                        let resolvedAuthor = profileStore.displayName(for: authorHex, fallbackNickname: item.note.nickname)
+                        let resolvedNip05 = profileStore.profile(for: authorHex)?.nip05
+                        let resolvedTrust = LocalWebOfTrustService.shared.trust(forNostrPubkey: authorHex)
                         PlaceFeedPostCard(
                             item: item.noticeItem,
                             isOwn: isOwn,
                             replyCount: feedManager.replyCount(for: item),
                             reactions: feedManager.reactions(for: item),
+                            authorDisplayName: resolvedAuthor,
+                            authorNip05: resolvedNip05,
+                            authorTrust: resolvedTrust,
                             placeBadgeLabel: placeLabel,
                             isFollowingAuthor: followsStore.isFollowing(authorHex),
                             onTapPlace: item.savedPlaceGeohash.map { gh in
@@ -233,19 +225,20 @@ struct HomeFeedView: View {
                                 followsStore.unfollow(authorHex)
                                 blockedPubkeys.insert(authorHex.lowercased())
                             },
-                            onOpenThread: {
-                                if let gh = item.savedPlaceGeohash,
-                                   let manager = feedManager.manager(forGeohash: gh) {
-                                    selectedThread = ThreadSelection(
-                                        note: item.note,
-                                        geohash: gh,
-                                        manager: manager
-                                    )
+                            onOpenThread: item.savedPlaceGeohash.flatMap { gh in
+                                feedManager.manager(forGeohash: gh).map { manager in
+                                    {
+                                        selectedThread = ThreadSelection(
+                                            note: item.note,
+                                            geohash: gh,
+                                            manager: manager
+                                        )
+                                    }
                                 }
                             },
-                            onToggleReaction: { emoji in
+                            onToggleReaction: item.savedPlaceGeohash != nil ? { emoji in
                                 feedManager.toggleReaction(emoji: emoji, on: item)
-                            },
+                            } : nil,
                             onDelete: {
                                 feedManager.delete(item)
                             }
@@ -412,7 +405,54 @@ struct HomeFeedView: View {
 
     @ViewBuilder
     private var composerBar: some View {
-        if profileStore.isPublicHandleEnabled {
+        HomeFeedComposerBar(
+            isPublicHandleEnabled: profileStore.isPublicHandleEnabled,
+            handle: profileStore.ownProfile.displayName.trimmedOrNilIfEmpty ?? senderNickname,
+            isSending: feedManager.isSending,
+            maxDraftLines: maxDraftLines,
+            onOpenProfileSheet: onOpenProfileSheet,
+            onSubmit: { content in
+                let handle = profileStore.ownProfile.displayName.trimmedOrNilIfEmpty ?? senderNickname
+                return feedManager.sendGlobalPost(content: content, nickname: handle)
+            }
+        )
+    }
+
+    private func scopeTitle(_ option: HomeFeedScope) -> String {
+        switch option {
+        case .all:
+            return String(localized: "place_feed.filter.all", defaultValue: "All", comment: "Show all feed items")
+        case .savedPlaces:
+            return String(localized: "home_feed.scope.saved_places", defaultValue: "Saved Places", comment: "Scope pill filtering Home Feed to bookmarked places")
+        case .following:
+            return String(localized: "home_feed.scope.following", defaultValue: "Following", comment: "Scope pill filtering Home Feed to followed accounts")
+        }
+    }
+}
+
+/// Isolated composer child view so typing in the Home Feed text field never
+/// invalidates `HomeFeedView.body` or recomputes `visibleItems`.
+private struct HomeFeedComposerBar: View {
+    let isPublicHandleEnabled: Bool
+    let handle: String
+    let isSending: Bool
+    let maxDraftLines: Int
+    let onOpenProfileSheet: () -> Void
+    let onSubmit: (String) -> Bool
+
+    @ThemedPalette private var palette
+    @State private var draft = ""
+
+    private var sendEnabled: Bool {
+        let trimmed = draft.trimmed
+        return isPublicHandleEnabled
+            && !trimmed.isEmpty
+            && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes
+            && !isSending
+    }
+
+    var body: some View {
+        if isPublicHandleEnabled {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Button(action: onOpenProfileSheet) {
@@ -420,7 +460,6 @@ struct HomeFeedView: View {
                             Image(systemName: "person.crop.circle.fill")
                                 .font(.system(size: 11))
                                 .foregroundColor(palette.accent)
-                            let handle = profileStore.ownProfile.displayName.trimmedOrNilIfEmpty ?? senderNickname
                             Text(
                                 String(
                                     format: String(localized: "place_feed.composer.posting_as", defaultValue: "Posting as %@", comment: "Label showing active posting identity"),
@@ -452,8 +491,13 @@ struct HomeFeedView: View {
                     .themedInputBackground()
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Button(action: submitGlobalPost) {
-                        if feedManager.isSending {
+                    Button {
+                        guard let content = draft.trimmedOrNilIfEmpty else { return }
+                        if onSubmit(content) {
+                            draft = ""
+                        }
+                    } label: {
+                        if isSending {
                             ProgressView()
                                 .frame(width: 32, height: 32)
                         } else {
@@ -491,25 +535,6 @@ struct HomeFeedView: View {
             }
             .buttonStyle(.plain)
             .themedChromePanel(edge: .bottom)
-        }
-    }
-
-    private func submitGlobalPost() {
-        guard let content = draft.trimmedOrNilIfEmpty else { return }
-        let handle = profileStore.ownProfile.displayName.trimmedOrNilIfEmpty ?? senderNickname
-        if feedManager.sendGlobalPost(content: content, nickname: handle) {
-            draft = ""
-        }
-    }
-
-    private func scopeTitle(_ option: HomeFeedScope) -> String {
-        switch option {
-        case .all:
-            return String(localized: "place_feed.filter.all", defaultValue: "All", comment: "Show all feed items")
-        case .savedPlaces:
-            return String(localized: "home_feed.scope.saved_places", defaultValue: "Saved Places", comment: "Scope pill filtering Home Feed to bookmarked places")
-        case .following:
-            return String(localized: "home_feed.scope.following", defaultValue: "Following", comment: "Scope pill filtering Home Feed to followed accounts")
         }
     }
 }

@@ -10,23 +10,27 @@
 // For more information, see <https://unlicense.org>
 //
 
-import CoreLocation
 import SwiftUI
 
-struct PlacesTabView<RoomContent: View>: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @EnvironmentObject private var peerListModel: PeerListModel
+private let placesGeohashCharset = Set("0123456789bcdefghjkmnpqrstuvwxyz")
+
+struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appTheme) private var theme
+    @Environment(\.topCornerClearance) private var cornerClearance
     @ThemedPalette private var palette
 
     let navItems: [SectionNavItem<AppRootTab>]
     let onSelectTab: (AppRootTab) -> Void
     @Binding var activeLocationChannel: GeohashChannel?
     @Binding var activeLocationTitle: String?
+    var splitLayout: ContentSplitLayout? = nil
     @ViewBuilder let roomContent: (GeohashChannel) -> RoomContent
+    @ViewBuilder let townSquareTrailing: (GeohashChannel) -> TrailingContent
 
     @State private var customGeohash = ""
     @State private var customError: String?
@@ -39,49 +43,87 @@ struct PlacesTabView<RoomContent: View>: View {
     @State private var tabMode: PlacesTabMode = .explore
     @State private var showPublicProfileSheet = false
     @State private var holdsNotesCounter = false
-    @ObservedObject private var nearbyNotes = NearbyNotesCounter.shared
-    @ObservedObject private var profileStore = NostrProfileStore.shared
+    @State private var holdsLiveRefresh = false
+    @State private var locationNotesEnabled = LocationNotesSettings.enabled
+    @Environment(NearbyNotesCounter.self) private var nearbyNotes
+    private let profileStore = NostrProfileStore.shared
 
     var body: some View {
         Group {
-            if let activeChannel = activeLocationChannel {
+            if let layout = splitLayout {
+                if let activeChannel = activeLocationChannel {
+                    // Town Square: live Place Chat (leading) | Place Feed or GeoDM (trailing).
+                    HStack(spacing: 0) {
+                        roomContent(activeChannel)
+                            .frame(width: layout.leadingWidth)
+                            .environment(\.topCornerClearance, cornerClearance.forLeadingPane)
+
+                        ContentColumnGap(width: layout.gapWidth)
+
+                        townSquareTrailing(activeChannel)
+                            .frame(width: layout.trailingWidth)
+                            .environment(\.topCornerClearance, cornerClearance.forTrailingPane)
+                    }
+                } else {
+                    // Live Globe Discovery: Places directory / Home Feed (leading) | interactive 3D Globe (trailing).
+                    HStack(spacing: 0) {
+                        placesDirectory
+                            .frame(width: layout.leadingWidth)
+                            .environment(\.topCornerClearance, cornerClearance.forLeadingPane)
+
+                        ContentColumnGap(width: layout.gapWidth)
+
+                        embeddedGlobePicker
+                            .frame(width: layout.trailingWidth)
+                            .environment(\.topCornerClearance, cornerClearance.forTrailingPane)
+                    }
+                }
+            } else if let activeChannel = activeLocationChannel {
                 roomContent(activeChannel)
             } else {
                 placesDirectory
             }
         }
         .onAppear {
-            locationChannelsModel.beginLiveRefresh()
+            locationNotesEnabled = LocationNotesSettings.enabled
+            reconcileLiveRefresh()
             if !holdsNotesCounter {
                 holdsNotesCounter = true
-                NearbyNotesCounter.shared.activate()
+                nearbyNotes.activate()
             }
         }
         .onDisappear {
-            locationChannelsModel.endLiveRefresh()
+            if holdsLiveRefresh {
+                holdsLiveRefresh = false
+                locationChannelsModel.endLiveRefresh(owner: "placesTab")
+            }
             if holdsNotesCounter {
                 holdsNotesCounter = false
-                NearbyNotesCounter.shared.deactivate()
+                nearbyNotes.deactivate()
             }
         }
-        .onChange(of: scenePhase) { newPhase in
-            if newPhase == .active {
-                locationChannelsModel.beginLiveRefresh()
-            } else {
-                locationChannelsModel.endLiveRefresh()
-            }
+        .onChange(of: scenePhase) { _, _ in
+            reconcileLiveRefresh()
         }
-        .onChange(of: locationChannelsModel.permissionState) { newValue in
+        .onChange(of: tabMode) { _, _ in
+            reconcileLiveRefresh()
+        }
+        .onChange(of: activeLocationChannel) { _, _ in
+            reconcileLiveRefresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
+            locationNotesEnabled = LocationNotesSettings.enabled
+        }
+        .onChange(of: locationChannelsModel.permissionState) { _, newValue in
             if newValue == .authorized {
                 locationChannelsModel.refreshChannels()
             }
         }
-        .confirmationDialog(
-            String(localized: "channel.share.precision_warning.title", defaultValue: "share a precise location channel?", comment: "Title of the confirmation before sharing a neighborhood-or-finer geohash invite"),
-            isPresented: $showSharePrecisionWarning,
-            titleVisibility: .visible
+        .alert(
+            String(localized: "channel.share.precision_warning.title", defaultValue: "Share a precise location channel?", comment: "Title of the confirmation before sharing a neighborhood-or-finer geohash invite"),
+            isPresented: $showSharePrecisionWarning
         ) {
-            Button(String(localized: "channel.share.precision_warning.confirm", defaultValue: "share anyway", comment: "Confirms sharing a fine-precision location channel after the OpSec warning")) {
+            Button(String(localized: "channel.share.precision_warning.confirm", defaultValue: "Share Anyway", comment: "Confirms sharing a fine-precision location channel after the OpSec warning")) {
                 if let gh = pendingShareGeohash {
                     activeSharePayload = ChannelSharePayload(text: ChannelShare.payload(forGeohash: gh))
                 }
@@ -91,7 +133,7 @@ struct PlacesTabView<RoomContent: View>: View {
                 pendingShareGeohash = nil
             }
         } message: {
-            Text(String(localized: "channel.share.precision_warning.message", defaultValue: "this channel covers a small area. an invite sent over sms or imessage is visible to the carrier and both handsets — it discloses interest in that place, not only that someone uses bitchat.", comment: "Body of the confirmation before sharing a fine-precision geohash invite"))
+            Text(String(localized: "channel.share.precision_warning.message", defaultValue: "This channel covers a small area. An invite sent over SMS or iMessage is visible to the carrier and both handsets — it discloses interest in that place, not only that someone uses BitChat.", comment: "Body of the confirmation before sharing a fine-precision geohash invite"))
         }
         .sheet(item: $activeSharePayload) { payload in
             ShareActivityView(text: payload.text)
@@ -104,7 +146,7 @@ struct PlacesTabView<RoomContent: View>: View {
                 lockedScope: .geo,
                 prefersDeviceLocation: true
             )
-            .environmentObject(locationChannelsModel)
+            .environment(locationChannelsModel)
         }
         .sheet(isPresented: $showPublicProfileSheet) {
             PublicProfileSheet(defaultNickname: appChromeModel.nickname)
@@ -150,11 +192,9 @@ struct PlacesTabView<RoomContent: View>: View {
                     onSelectPlace: { gh, title in
                         let level = GeohashCoverage.level(forLength: gh.count)
                         let channel = GeohashChannel(level: level, geohash: gh)
-                        let inRegional = locationChannelsModel.availableChannels.contains { $0.geohash == gh }
-                        locationChannelsModel.markTeleported(for: gh, !inRegional && !locationChannelsModel.availableChannels.isEmpty)
                         activeLocationTitle = title
                         activeLocationChannel = channel
-                        locationChannelsModel.select(.location(channel))
+                        locationChannelsModel.selectPlaceChannel(channel)
                     },
                     onExplorePlaces: {
                         withAnimation(.easeInOut(duration: 0.16)) {
@@ -193,21 +233,14 @@ struct PlacesTabView<RoomContent: View>: View {
 
         return Group {
             if theme.usesGlassChrome {
-                if #available(iOS 17.0, macOS 14.0, *) {
-                    if tabMode == .feed {
-                        scrollBody
-                            .overlay(alignment: .top) { topBar }
-                    } else {
-                        scrollBody
-                            .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                            .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
-                            .overlay(alignment: .top) { topBar }
-                    }
+                if tabMode == .feed {
+                    scrollBody
+                        .overlay(alignment: .top) { topBar }
                 } else {
-                    VStack(spacing: 0) {
-                        topBar
-                        scrollBody
-                    }
+                    scrollBody
+                        .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
+                        .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                        .overlay(alignment: .top) { topBar }
                 }
             } else {
                 VStack(spacing: 0) {
@@ -243,6 +276,7 @@ struct PlacesTabView<RoomContent: View>: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
         .padding(2)
@@ -251,6 +285,8 @@ struct PlacesTabView<RoomContent: View>: View {
             Capsule().stroke(palette.cardBorder, lineWidth: 1)
         )
         .clipShape(Capsule())
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(String(localized: "place_feed.accessibility.mode_picker", defaultValue: "Place view mode", comment: "Accessibility label for the Explore / Feed mode switcher"))
     }
 
     @ViewBuilder
@@ -342,10 +378,23 @@ struct PlacesTabView<RoomContent: View>: View {
         }
     }
 
+    private func reconcileLiveRefresh() {
+        let shouldHold = scenePhase == .active
+            && tabMode == .explore
+            && activeLocationChannel == nil
+        if shouldHold && !holdsLiveRefresh {
+            holdsLiveRefresh = true
+            locationChannelsModel.beginLiveRefresh(owner: "placesTab")
+        } else if !shouldHold && holdsLiveRefresh {
+            holdsLiveRefresh = false
+            locationChannelsModel.endLiveRefresh(owner: "placesTab")
+        }
+    }
+
     @ViewBuilder
     private var localPlaceNotesCard: some View {
         if locationChannelsModel.permissionState == .authorized,
-           LocationNotesSettings.enabled {
+           locationNotesEnabled {
             let count = nearbyNotes.noteCount
             let subtitle: String = {
                 if count == 1 {
@@ -400,7 +449,7 @@ struct PlacesTabView<RoomContent: View>: View {
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
-                                .background(Color.orange)
+                                .background(Color(red: 0.72, green: 0.34, blue: 0.0))
                                 .clipShape(Capsule())
                         }
 
@@ -466,11 +515,9 @@ struct PlacesTabView<RoomContent: View>: View {
                         isHighPrecision: gh.count >= 6,
                         geohash: gh
                     ) {
-                        let inRegional = locationChannelsModel.availableChannels.contains { $0.geohash == gh }
-                        locationChannelsModel.markTeleported(for: gh, !inRegional && !locationChannelsModel.availableChannels.isEmpty)
                         activeLocationTitle = resolvedName
                         activeLocationChannel = channel
-                        locationChannelsModel.select(.location(channel))
+                        locationChannelsModel.selectPlaceChannel(channel)
                     }
                     .onAppear { locationChannelsModel.resolveBookmarkNameIfNeeded(for: gh) }
 
@@ -532,36 +579,22 @@ struct PlacesTabView<RoomContent: View>: View {
                         .autocorrectionDisabled(true)
                         .keyboardType(.asciiCapable)
                         #endif
-                        .onChange(of: customGeohash) { newValue in
-                            let allowed = Set("0123456789bcdefghjkmnpqrstuvwxyz")
+                        .onChange(of: customGeohash) { _, newValue in
                             let filtered = newValue
                                 .lowercased()
                                 .replacingOccurrences(of: "#", with: "")
-                                .filter { allowed.contains($0) }
+                                .filter { placesGeohashCharset.contains($0) }
                             if filtered.count > 12 {
                                 customGeohash = String(filtered.prefix(12))
                             } else if filtered != newValue {
                                 customGeohash = filtered
                             }
                         }
+                        .onSubmit {
+                            joinCustomGeohash()
+                        }
 
-                    let normalized = customGeohash.trimmed.lowercased()
-                    Button {
-                        if normalized.isEmpty {
-                            showGlobePicker = true
-                            return
-                        }
-                        guard Geohash.isValidGeohash(normalized) else {
-                            customError = String(localized: "location_channels.error.invalid_geohash", comment: "Error shown when a custom geohash is invalid")
-                            return
-                        }
-                        customError = nil
-                        activeLocationTitle = nil
-                        locationChannelsModel.resolveBookmarkNameIfNeeded(for: normalized)
-                        locationChannelsModel.teleport(to: normalized)
-                        let level = GeohashCoverage.level(forLength: normalized.count)
-                        activeLocationChannel = GeohashChannel(level: level, geohash: normalized)
-                    } label: {
+                    Button(action: joinCustomGeohash) {
                         Text(String(localized: "places.action.join", defaultValue: "Join", comment: "Join custom geohash button"))
                             .bitchatFont(size: 13, weight: .semibold)
                             .padding(.horizontal, 12)
@@ -582,6 +615,24 @@ struct PlacesTabView<RoomContent: View>: View {
         }
     }
 
+    private func joinCustomGeohash() {
+        let normalized = customGeohash.trimmed.lowercased()
+        if normalized.isEmpty {
+            showGlobePicker = true
+            return
+        }
+        guard Geohash.isValidGeohash(normalized) else {
+            customError = String(localized: "location_channels.error.invalid_geohash", comment: "Error shown when a custom geohash is invalid")
+            return
+        }
+        customError = nil
+        activeLocationTitle = nil
+        locationChannelsModel.teleport(to: normalized)
+        locationChannelsModel.resolveBookmarkNameIfNeeded(for: normalized)
+        let level = GeohashCoverage.level(forLength: normalized.count)
+        activeLocationChannel = GeohashChannel(level: level, geohash: normalized)
+    }
+
     private func placeRow(
         title: String,
         subtitle: String,
@@ -590,49 +641,69 @@ struct PlacesTabView<RoomContent: View>: View {
         geohash: String,
         action: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(title)
-                        .bitchatFont(size: 15, weight: count > 0 ? .semibold : .medium)
-                        .foregroundColor(palette.primary)
-                        .lineLimit(1)
+        let isBookmarked = locationChannelsModel.isBookmarked(geohash)
+        return HStack(spacing: 10) {
+            Button(action: action) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(title)
+                                .bitchatFont(size: 15, weight: count > 0 ? .semibold : .medium)
+                                .foregroundColor(palette.primary)
+                                .lineLimit(1)
 
-                    if count > 0 {
-                        Text(verbatim: "\(count)")
-                            .bitchatFont(size: 11, weight: .semibold)
-                            .foregroundColor(palette.locationAccent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(palette.locationAccent.opacity(0.14))
-                            .clipShape(Capsule())
-                    } else if isHighPrecision {
-                        Text(verbatim: "?")
-                            .bitchatFont(size: 11)
+                            if count > 0 {
+                                Text(verbatim: "\(count)")
+                                    .bitchatFont(size: 11, weight: .semibold)
+                                    .foregroundColor(palette.locationAccent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(palette.locationAccent.opacity(0.14))
+                                    .clipShape(Capsule())
+                            } else if isHighPrecision {
+                                Text(verbatim: "?")
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(palette.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        Text(subtitle)
+                            .bitchatFont(size: 12)
                             .foregroundColor(palette.secondary)
+                            .lineLimit(1)
                     }
+                    Spacer()
                 }
-                Text(subtitle)
-                    .bitchatFont(size: 12)
-                    .foregroundColor(palette.secondary)
-                    .lineLimit(1)
+                .contentShape(Rectangle())
             }
-            Spacer()
+            .buttonStyle(.plain)
+            .accessibilityLabel(count > 0 ? "\(title), \(count), \(subtitle)" : "\(title), \(subtitle)")
+
             Button {
                 locationChannelsModel.toggleBookmark(geohash)
             } label: {
-                Image(systemName: locationChannelsModel.isBookmarked(geohash) ? "bookmark.fill" : "bookmark")
+                Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
                     .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(locationChannelsModel.isBookmarked(geohash) ? palette.locationAccent : palette.secondary)
+                    .foregroundColor(isBookmarked ? palette.locationAccent : palette.secondary)
                     .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle().inset(by: -4))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(
+                String(
+                    format: String(localized: "content.accessibility.toggle_bookmark", comment: "Accessibility label for toggling a geohash bookmark"),
+                    locale: .current,
+                    geohash
+                )
+            )
+            .accessibilityValue(
+                isBookmarked
+                    ? String(localized: "places.accessibility.bookmarked", defaultValue: "Saved", comment: "Accessibility state for a bookmarked place")
+                    : String(localized: "places.accessibility.not_bookmarked", defaultValue: "Not saved", comment: "Accessibility state for an unbookmarked place")
+            )
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: action)
         .contextMenu {
             Button {
                 requestShare(forGeohash: geohash)
@@ -669,13 +740,34 @@ struct PlacesTabView<RoomContent: View>: View {
         )
     }
 
+    private var embeddedGlobePicker: some View {
+        let beacons = GlobeActivityBeacon.buildBeacons(
+            chatCounts: GeohashChatActivityTracker.shared.activeGeohashCounts(),
+            noteCounts: LocationNotesPool.shared.activeNoteCounts(),
+            bookmarks: locationChannelsModel.bookmarks
+        )
+        return GeohashPickerView(
+            initialGeohash: customGeohash.trimmed.lowercased(),
+            nearbyGeohashes: locationChannelsModel.availableChannels.map(\.geohash),
+            activityBeacons: beacons,
+            isEmbedded: true,
+            onSelect: { geohash in
+                enterPickedGeohash(geohash)
+            }
+        )
+    }
+
     private func applyPickedGeohash() {
         guard let geohash = pickedGeohash else { return }
         pickedGeohash = nil
+        enterPickedGeohash(geohash)
+    }
+
+    private func enterPickedGeohash(_ geohash: String) {
         guard Geohash.isValidGeohash(geohash) else { return }
         activeLocationTitle = nil
-        locationChannelsModel.resolveBookmarkNameIfNeeded(for: geohash)
         locationChannelsModel.teleport(to: geohash)
+        locationChannelsModel.resolveBookmarkNameIfNeeded(for: geohash)
         let level = GeohashCoverage.level(forLength: geohash.count)
         activeLocationChannel = GeohashChannel(level: level, geohash: geohash)
     }

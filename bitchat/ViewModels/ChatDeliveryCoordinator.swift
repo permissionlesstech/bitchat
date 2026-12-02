@@ -37,6 +37,10 @@ protocol ChatDeliveryContext: AnyObject {
     /// Returns the number of receipts removed. (Single mutation path for the
     /// owner's `sentReadReceipts`; this coordinator never reads the raw set.)
     func pruneSentReadReceipts(keeping validMessageIDs: Set<String>) -> Int
+    /// Drops every recorded read receipt whose message ID no longer belongs to
+    /// any direct conversation, without materializing all direct message IDs
+    /// when the owner supports direct index lookup.
+    func pruneStaleSentReadReceipts() -> Int
     /// Confirms receipt so the message router stops retaining the message for resend.
     func markMessageDelivered(_ messageID: String)
     /// Peer-bound form for authenticated remote receipts. Only the supplied
@@ -101,10 +105,33 @@ extension ChatViewModel: ChatDeliveryContext {
 
     func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
         peerIDs.contains { peerID in
-            privateMessages(for: peerID).contains { message in
-                message.id == messageID && message.senderPeerID == myPeerID
+            conversations.conversationsByID[.directPeer(peerID)]?
+                .message(withID: messageID)?.senderPeerID == myPeerID
+        }
+    }
+
+    func pruneStaleSentReadReceipts() -> Int {
+        guard !sentReadReceipts.isEmpty else { return 0 }
+        var stale: [String] = []
+        for id in sentReadReceipts {
+            let convIDs = conversations.conversationIDs(forMessageID: id)
+            let isInDirect = convIDs.contains {
+                if case .direct = $0 { return true }
+                return false
+            }
+            if !isInDirect {
+                stale.append(id)
             }
         }
+        guard !stale.isEmpty else { return 0 }
+        sentReadReceipts.subtract(stale)
+        return stale.count
+    }
+}
+
+extension ChatDeliveryContext {
+    func pruneStaleSentReadReceipts() -> Int {
+        pruneSentReadReceipts(keeping: privateMessageIDs())
     }
 }
 
@@ -122,9 +149,8 @@ final class ChatDeliveryCoordinator {
     @MainActor
     func cleanupOldReadReceipts() {
         guard !context.isStartupPhase else { return }
-        let validMessageIDs = context.privateMessageIDs()
 
-        let removedCount = context.pruneSentReadReceipts(keeping: validMessageIDs)
+        let removedCount = context.pruneStaleSentReadReceipts()
         if removedCount > 0 {
             SecureLogger.debug("🧹 Cleaned up \(removedCount) old read receipts", category: .session)
         }

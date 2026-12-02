@@ -45,11 +45,12 @@ final class MessageRouter {
 
     private let transports: [Transport]
     var nostrTransport: NostrTransport? {
-        transports.compactMap { $0 as? NostrTransport }.first
+        transports.first(where: { $0 is NostrTransport }) as? NostrTransport
     }
     private let now: () -> Date
     private let courierDirectory: CourierDirectory
     private let outboxStore: MessageOutboxStore?
+    private let connectedTransportFailoverDelaySeconds: TimeInterval
 
     /// Invoked whenever a retained private message is dropped without a
     /// delivery ack (attempt cap, TTL expiry, or per-peer overflow eviction)
@@ -111,18 +112,37 @@ final class MessageRouter {
         bridgeSweepTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                guard !Task.isCancelled else { break }
                 // Expire stale outbox entries in-session too — otherwise a DM
                 // to a peer that never reconnects sits on "sending" until the
                 // next relaunch instead of surfacing as failed.
                 self?.cleanupExpiredMessages()
                 self?.retryBridgeCourierDeposits()
+                self?.retryUnconfirmedNostrMessages()
             }
         }
     }
 
     private var bridgeSweepTask: Task<Void, Never>?
+    private var nostrRetryTask: Task<Void, Never>?
+    /// Per-message failover timers for PMs sent over a connected non-Nostr
+    /// transport (e.g. BLE). If the peer silently went off BLE while the OS
+    /// kept the ACL link alive (macOS↔iOS Control Center Bluetooth toggle),
+    /// no `DELIVERED` ACK arrives; once this timer fires, the router fails the
+    /// same `messageID` over to any live alternate prompt transport (Nostr).
+    private var connectedFailoverTasks: [PeerMessageKey: Task<Void, Never>] = [:]
     private var bridgeDepositsInFlight = Set<PeerMessageKey>()
-    private var favoritesObserver: NSObjectProtocol?
+    /// Retained outbox messages whose latest Nostr send did not receive a
+    /// NIP-01 `OK` from any relay (e.g. half-dead socket or transient relay
+    /// rejection while `isDMRelayConnected` remained true). Only these entries
+    /// (and unsent `sendAttempts == 0` entries) are retried on the Nostr retry
+    /// timer so already-accepted messages never spam relays.
+    private var unconfirmedNostrMessages = Set<PeerMessageKey>()
+    /// Latest desired `[FAVORITED]` / `[UNFAVORITED]` notification for a peer
+    /// that had no live BLE or Nostr route when toggled; flushed automatically
+    /// on BLE reconnect or DM relay reconnect.
+    private var pendingFavoriteNotifications: [PeerID: Bool] = [:]
+    private nonisolated(unsafe) var favoritesObserver: NSObjectProtocol?
 
     private var outbox: [PeerID: [QueuedMessage]] = [:]
     /// Peer/message pairs whose latest router-owned transmission used an
@@ -144,17 +164,20 @@ final class MessageRouter {
     private static let maxSendAttempts = 8
     // Redundant couriers improve delivery odds; receivers dedup by message ID.
     private static let maxCouriersPerMessage = 3
+    static let defaultConnectedTransportFailoverDelaySeconds: TimeInterval = 4.0
 
     init(
         transports: [Transport],
         now: @escaping () -> Date = Date.init,
         courierDirectory: CourierDirectory? = nil,
-        outboxStore: MessageOutboxStore? = nil
+        outboxStore: MessageOutboxStore? = nil,
+        connectedTransportFailoverDelaySeconds: TimeInterval = MessageRouter.defaultConnectedTransportFailoverDelaySeconds
     ) {
         self.transports = transports
         self.now = now
         self.courierDirectory = courierDirectory ?? .favoritesBacked()
         self.outboxStore = outboxStore
+        self.connectedTransportFailoverDelaySeconds = max(0, connectedTransportFailoverDelaySeconds)
         self.outbox = outboxStore?.load() ?? [:]
         outboxStore?.setRecoveryHandler { [weak self] recovered in
             self?.mergeRecoveredOutbox(recovered)
@@ -178,6 +201,10 @@ final class MessageRouter {
 
     deinit {
         bridgeSweepTask?.cancel()
+        nostrRetryTask?.cancel()
+        for task in connectedFailoverTasks.values {
+            task.cancel()
+        }
         if let favoritesObserver {
             NotificationCenter.default.removeObserver(favoritesObserver)
         }
@@ -213,8 +240,9 @@ final class MessageRouter {
             // receivers deduplicate.
             enqueue(message, for: peerID)
             secureTransmissions.insert(PeerMessageKey(peerID: peerID, messageID: messageID))
-            SecureLogger.debug("Routing PM via \(type(of: transport)) (connected) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .session)
+            SecureLogger.info("Routing PM via \(type(of: transport)) (connected) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
             transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
+            scheduleConnectedFailoverIfNeeded(messageID: messageID, for: peerID, excluding: transport)
             return
         }
 
@@ -234,11 +262,12 @@ final class MessageRouter {
             // the envelope is opaque). Accepted for delivery robustness; the
             // deposit is cleared on ack. Don't "optimize" the courier call
             // away.
-            SecureLogger.debug("Routing PM via \(type(of: transport)) (connected, no secure session) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .session)
+            SecureLogger.info("Routing PM via \(type(of: transport)) (connected, no secure session) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
             enqueue(message, for: peerID)
             secureTransmissions.remove(PeerMessageKey(peerID: peerID, messageID: messageID))
             transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
             attemptCourierDeposit(messageID: messageID, for: peerID)
+            scheduleConnectedFailoverIfNeeded(messageID: messageID, for: peerID, excluding: transport)
             return
         }
 
@@ -254,7 +283,7 @@ final class MessageRouter {
             // reaching offline multi-hop mesh peers; receivers dedup by ID.
             enqueue(message, for: peerID)
             for transport in promptTransports {
-                SecureLogger.debug("Routing PM via \(type(of: transport)) (reachable/prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .session)
+                SecureLogger.info("Routing PM via \(type(of: transport)) (reachable/prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
                 transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
             }
             return
@@ -270,14 +299,14 @@ final class MessageRouter {
             var unsent = message
             unsent.sendAttempts = 0
             enqueue(unsent, for: peerID)
-            SecureLogger.debug("Routing PM via \(type(of: transport)) (reachable, not prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .session)
+            SecureLogger.info("Routing PM via \(type(of: transport)) (reachable, not prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
             transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
             attemptCourierDeposit(messageID: messageID, for: peerID)
         } else {
             var unsent = message
             unsent.sendAttempts = 0
             enqueue(unsent, for: peerID)
-            SecureLogger.debug("Queued PM for \(peerID.id.prefix(8))… (no reachable transport) id=\(messageID.prefix(8))… queue=\(outbox[peerID]?.count ?? 0)", category: .session)
+            SecureLogger.info("Queued PM for \(peerID.id.prefix(8))… (no reachable transport) id=\(messageID.prefix(8))… queue=\(outbox[peerID]?.count ?? 0)", category: .routing)
             attemptCourierDeposit(messageID: messageID, for: peerID)
         }
     }
@@ -311,7 +340,7 @@ final class MessageRouter {
             )
             guard !couriers.isEmpty else { continue }
             if courierTransport.sendCourierMessage(entry.content, messageID: messageID, recipientNoiseKey: recipientKey, via: couriers.map(\.peerID)) {
-                SecureLogger.debug("📦 PM \(messageID.prefix(8))… handed to \(couriers.count) courier(s) for \(peerID.id.prefix(8))…", category: .session)
+                SecureLogger.info("📦 PM \(messageID.prefix(8))… handed to \(couriers.count) courier(s) for \(peerID.id.prefix(8))…", category: .routing)
                 recordCourierDeposit(messageID: messageID, for: peerID, courierKeys: couriers.map(\.noiseKey))
                 onMessageCarried?(messageID, peerID)
                 return
@@ -344,7 +373,7 @@ final class MessageRouter {
                           !message.depositedCourierKeys.contains(courierKey),
                           currentDate.timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds else { continue }
                     if courierTransport.sendCourierMessage(message.content, messageID: message.messageID, recipientNoiseKey: recipientKey, via: [peerID]) {
-                        SecureLogger.debug("📦 Deposit retry: PM \(message.messageID.prefix(8))… handed to \(peerID.id.prefix(8))… for \(recipient.id.prefix(8))…", category: .session)
+                        SecureLogger.debug("📦 Deposit retry: PM \(message.messageID.prefix(8))… handed to \(peerID.id.prefix(8))… for \(recipient.id.prefix(8))…", category: .routing)
                         recordCourierDeposit(messageID: message.messageID, for: recipient, courierKeys: [courierKey], persist: false)
                         depositedAny = true
                         onMessageCarried?(message.messageID, recipient)
@@ -457,10 +486,18 @@ final class MessageRouter {
         }
         if let peerIDs {
             for peerID in peerIDs {
-                secureTransmissions.remove(PeerMessageKey(peerID: peerID, messageID: messageID))
+                let key = PeerMessageKey(peerID: peerID, messageID: messageID)
+                secureTransmissions.remove(key)
+                unconfirmedNostrMessages.remove(key)
+                connectedFailoverTasks.removeValue(forKey: key)?.cancel()
             }
         } else {
             secureTransmissions = secureTransmissions.filter { $0.messageID != messageID }
+            unconfirmedNostrMessages = unconfirmedNostrMessages.filter { $0.messageID != messageID }
+            let matchingKeys = connectedFailoverTasks.keys.filter { $0.messageID == messageID }
+            for key in matchingKeys {
+                connectedFailoverTasks.removeValue(forKey: key)?.cancel()
+            }
         }
         // Preserve the ack when protected data hides the durable queue during
         // a cold launch, but skip rewriting disk when nothing changed.
@@ -490,7 +527,7 @@ final class MessageRouter {
         // Enforce per-peer size limit with FIFO eviction
         if queue.count > Self.maxMessagesPerPeer {
             let evicted = queue.removeFirst()
-            SecureLogger.warning("📤 Outbox overflow for \(peerID.id.prefix(8))… - evicted oldest message: \(evicted.messageID.prefix(8))…", category: .session)
+            SecureLogger.warning("📤 Outbox overflow for \(peerID.id.prefix(8))… - evicted oldest message: \(evicted.messageID.prefix(8))…", category: .routing)
             dropMessage(evicted.messageID, for: peerID)
         }
         outbox[peerID] = queue
@@ -540,7 +577,10 @@ final class MessageRouter {
     }
 
     private func dropMessage(_ messageID: String, for peerID: PeerID) {
-        secureTransmissions.remove(PeerMessageKey(peerID: peerID, messageID: messageID))
+        let key = PeerMessageKey(peerID: peerID, messageID: messageID)
+        secureTransmissions.remove(key)
+        unconfirmedNostrMessages.remove(key)
+        connectedFailoverTasks.removeValue(forKey: key)?.cancel()
         onMessageDropped?(messageID, peerID)
     }
 
@@ -571,8 +611,16 @@ final class MessageRouter {
 
     /// Panic wipe: forget queued mail on disk and in memory.
     func wipeOutbox() {
+        nostrRetryTask?.cancel()
+        nostrRetryTask = nil
+        for task in connectedFailoverTasks.values {
+            task.cancel()
+        }
+        connectedFailoverTasks.removeAll()
         outbox.removeAll()
         secureTransmissions.removeAll()
+        unconfirmedNostrMessages.removeAll()
+        pendingFavoriteNotifications.removeAll()
         bridgeDepositsInFlight.removeAll()
         outboxStore?.wipe()
     }
@@ -594,26 +642,140 @@ final class MessageRouter {
             ?? connectedTransport(for: peerID)
             ?? transports.first { $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID) }
         if let transport {
-            SecureLogger.debug("Routing READ ack via \(type(of: transport)) to \(peerID.id.prefix(8))… id=\(receipt.originalMessageID.prefix(8))…", category: .session)
+            SecureLogger.debug("Routing READ ack via \(type(of: transport)) to \(peerID.id.prefix(8))… id=\(receipt.originalMessageID.prefix(8))…", category: .routing)
             transport.sendReadReceipt(receipt, to: peerID)
             return true
         } else if !transports.isEmpty {
-            SecureLogger.debug("No reachable transport for READ ack to \(peerID.id.prefix(8))… — leaving unsent for retry", category: .session)
+            SecureLogger.debug("No reachable transport for READ ack to \(peerID.id.prefix(8))… — leaving unsent for retry", category: .routing)
         }
         return false
     }
 
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
+        if deliverFavoriteNotificationIfLive(to: peerID, isFavorite: isFavorite) {
+            clearPendingFavoriteNotification(for: peerID)
+            return
+        }
+        // No live BLE or Nostr relay path right now: retain the latest toggle
+        // so mutual-favorite sync finishes automatically on reconnect instead
+        // of silently leaving the relationship stuck one-sided.
+        clearPendingFavoriteNotification(for: peerID)
+        pendingFavoriteNotifications[peerID] = isFavorite
+        SecureLogger.debug("Queued FAVORITE(\(isFavorite)) for \(peerID.id.prefix(8))… until reconnect", category: .routing)
+    }
+
+    private func deliverFavoriteNotificationIfLive(to peerID: PeerID, isFavorite: Bool) -> Bool {
         if let transport = connectedTransport(for: peerID) {
             transport.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
-        } else if let transport = transports.first(where: { $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID) }) {
+            return true
+        }
+        if let transport = transports.first(where: { $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID) }) {
             transport.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
-        } else if let transport = reachableTransport(for: peerID) {
-            transport.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
-        } else if let nostr = nostrTransport, nostr.canSendFavoriteNotification(to: peerID) {
+            return true
+        }
+        if let nostr = nostrTransport,
+           nostr.canSendFavoriteNotification(to: peerID),
+           nostr.hasConnectedDMRelay {
             // One-sided relationships aren't Nostr-reachable for normal DMs,
             // but still need [FAVORITED]/[UNFAVORITED] routed over Nostr.
             nostr.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
+            return true
+        }
+        return false
+    }
+
+    private func clearPendingFavoriteNotification(for peerID: PeerID) {
+        let short = peerID.toShort()
+        for key in Array(pendingFavoriteNotifications.keys) where key == peerID || key.toShort() == short {
+            pendingFavoriteNotifications.removeValue(forKey: key)
+        }
+    }
+
+    private func flushPendingFavoriteNotifications(for peerID: PeerID? = nil) {
+        guard !pendingFavoriteNotifications.isEmpty else { return }
+        let targetShort = peerID?.toShort()
+        let candidates = pendingFavoriteNotifications.filter { key, _ in
+            guard let peerID, let targetShort else { return true }
+            return key == peerID || key.toShort() == targetShort
+        }
+        for (storedPeerID, isFavorite) in candidates {
+            let deliveryPeerID = (peerID != nil && deliverFavoriteNotificationIfLive(to: peerID!, isFavorite: isFavorite))
+                ? peerID!
+                : (deliverFavoriteNotificationIfLive(to: storedPeerID, isFavorite: isFavorite) ? storedPeerID : nil)
+            if deliveryPeerID != nil {
+                clearPendingFavoriteNotification(for: storedPeerID)
+                SecureLogger.debug("Flushed queued FAVORITE(\(isFavorite)) for \(storedPeerID.id.prefix(8))…", category: .routing)
+            }
+        }
+    }
+
+    /// Handles NIP-01 `OK` / failure settlement for a 1:1 Nostr DM send.
+    func handleNostrPrivateMessageSendResult(messageID: String, peerID: PeerID, accepted: Bool) {
+        let aliases = outboxAliases(for: peerID)
+        let matchedPeerID = aliases.first(where: { queuedMessage(messageID, for: $0) != nil }) ?? peerID
+        let key = PeerMessageKey(peerID: matchedPeerID, messageID: messageID)
+
+        if accepted {
+            for alias in aliases {
+                unconfirmedNostrMessages.remove(PeerMessageKey(peerID: alias, messageID: messageID))
+            }
+            unconfirmedNostrMessages.remove(key)
+            onMessageSent?(messageID, matchedPeerID)
+            return
+        }
+
+        guard queuedMessage(messageID, for: matchedPeerID) != nil else { return }
+        unconfirmedNostrMessages.insert(key)
+        if nostrTransport?.hasConnectedDMRelay == true {
+            scheduleNostrRetryIfNeeded()
+        }
+    }
+
+    /// Retries only outbox entries whose Nostr send never received a relay `OK`
+    /// (or was never sent yet), without re-sending messages a relay already
+    /// accepted.
+    func retryUnconfirmedNostrMessages() {
+        guard let nostr = nostrTransport, nostr.hasConnectedDMRelay else { return }
+        let currentDate = now()
+        var outboxChanged = false
+        for (peerID, queue) in outbox {
+            guard nostr.isPeerReachable(peerID) && nostr.canDeliverPromptly(to: peerID) else { continue }
+            for message in queue {
+                let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+                guard unconfirmedNostrMessages.contains(key) || message.sendAttempts == 0 else { continue }
+                guard queuedMessage(message.messageID, for: peerID) != nil else { continue }
+                if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: currentDate, enforceAttemptCap: true) {
+                    outboxChanged = true
+                    continue
+                }
+                SecureLogger.debug(
+                    "Retry unconfirmed Nostr PM for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…",
+                    category: .routing
+                )
+                // In flight until its result arrives: a reject puts the key
+                // back, so a sweep meanwhile must not send it a second time.
+                unconfirmedNostrMessages.remove(key)
+                nostr.sendPrivateMessage(
+                    message.content,
+                    to: peerID,
+                    recipientNickname: message.nickname,
+                    messageID: message.messageID
+                )
+                outboxChanged = incrementSendAttemptsIfQueued(message.messageID, for: peerID) || outboxChanged
+            }
+        }
+        if outboxChanged {
+            persistOutbox()
+        }
+    }
+
+    private func scheduleNostrRetryIfNeeded(delaySeconds: TimeInterval = 15) {
+        guard nostrRetryTask == nil, !unconfirmedNostrMessages.isEmpty else { return }
+        nostrRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.nostrRetryTask = nil
+            self.retryUnconfirmedNostrMessages()
         }
     }
 
@@ -625,61 +787,44 @@ final class MessageRouter {
     /// undecryptable remotely. Normal pre-handshake sends are intentionally
     /// absent from `secureTransmissions` because BLE already queues
     /// and drains them when authentication completes.
-    func retrySecurePrivateMessagesAfterAuthentication(for peerIDAliases: [PeerID]) {
-        typealias Candidate = (
-            peerID: PeerID,
-            message: QueuedMessage,
-            aliasOrder: Int,
-            queueOrder: Int
-        )
+    private struct MergedOutboxEntry {
+        let peerID: PeerID
+        let message: QueuedMessage
+        let aliasOrder: Int
+        let queueOrder: Int
+    }
 
-        var visitedPeerIDs = Set<PeerID>()
-        var retriedMessageIDs = Set<String>()
-        var outboxChanged = false
-        let currentDate = now()
-        var candidates: [Candidate] = []
-
-        // Expand caller-supplied aliases with any outbox keys sharing the same
-        // short routing ID (e.g. offline DMs retained under the 64-hex stable
-        // noise key when authentication reports the 16-hex short ID).
-        var expandedAliases: [PeerID] = []
-        var seenAlias = Set<PeerID>()
+    private func expandedOutboxAliases(for peerIDAliases: [PeerID]) -> [PeerID] {
+        var expanded: [PeerID] = []
+        var seen = Set<PeerID>()
         for alias in peerIDAliases {
-            for candidateAlias in outboxAliases(for: alias) where seenAlias.insert(candidateAlias).inserted {
-                expandedAliases.append(candidateAlias)
+            for candidateAlias in outboxAliases(for: alias) where seen.insert(candidateAlias).inserted {
+                expanded.append(candidateAlias)
             }
         }
+        return expanded
+    }
 
-        for (aliasOrder, peerID) in expandedAliases.enumerated() {
-            guard visitedPeerIDs.insert(peerID).inserted else { continue }
-            guard let queued = outbox[peerID], !queued.isEmpty,
-                  let route = secureDeliveryRoute(for: peerID, fallbackAliases: peerIDAliases) else {
-                continue
-            }
-            _ = route
-
-            for (queueOrder, message) in queued.enumerated() {
-                let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
-                // Retry messages sent over a now-replaced secure session, plus
-                // offline-queued messages (sendAttempts == 0) that BLE never
-                // received before authentication. Connected pre-handshake sends
-                // have sendAttempts == 1 and are not in secureTransmissions;
-                // BLE drains those itself.
-                guard secureTransmissions.contains(key) || message.sendAttempts == 0 else { continue }
-                candidates.append((
-                    peerID: peerID,
+    /// Merges queued messages across all `aliases` into a single chronological
+    /// stream so reconnect, failover, and auth-retry never reorder DMs split
+    /// across ephemeral 16-hex and stable 64-hex keys.
+    private func mergedOutboxEntries(
+        for aliases: [PeerID],
+        where predicate: (PeerID, QueuedMessage) -> Bool = { _, _ in true }
+    ) -> [MergedOutboxEntry] {
+        var entries: [MergedOutboxEntry] = []
+        for (aliasOrder, alias) in aliases.enumerated() {
+            guard let queued = outbox[alias], !queued.isEmpty else { continue }
+            for (queueOrder, message) in queued.enumerated() where predicate(alias, message) {
+                entries.append(MergedOutboxEntry(
+                    peerID: alias,
                     message: message,
                     aliasOrder: aliasOrder,
                     queueOrder: queueOrder
                 ))
             }
         }
-
-        // Conversation migration can leave retained messages split across the
-        // ephemeral and stable outbox keys. Merge both queues into one
-        // chronological stream so callback alias order cannot send newer mail
-        // ahead of older mail.
-        candidates.sort { lhs, rhs in
+        entries.sort { lhs, rhs in
             if lhs.message.timestamp != rhs.message.timestamp {
                 return lhs.message.timestamp < rhs.message.timestamp
             }
@@ -690,6 +835,24 @@ final class MessageRouter {
                 return lhs.queueOrder < rhs.queueOrder
             }
             return lhs.message.messageID < rhs.message.messageID
+        }
+        return entries
+    }
+
+    func retrySecurePrivateMessagesAfterAuthentication(for peerIDAliases: [PeerID]) {
+        var retriedMessageIDs = Set<String>()
+        var outboxChanged = false
+        let currentDate = now()
+
+        let expandedAliases = expandedOutboxAliases(for: peerIDAliases)
+        let candidates = mergedOutboxEntries(for: expandedAliases) { peerID, message in
+            let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+            // Retry messages sent over a now-replaced secure session, plus
+            // offline-queued messages (sendAttempts == 0) that BLE never
+            // received before authentication. Connected pre-handshake sends
+            // have sendAttempts == 1 and are not in secureTransmissions;
+            // BLE drains those itself.
+            return secureTransmissions.contains(key) || message.sendAttempts == 0
         }
 
         for candidate in candidates {
@@ -716,7 +879,7 @@ final class MessageRouter {
 
             SecureLogger.debug(
                 "Auth retry -> \(type(of: transport)) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…",
-                category: .session
+                category: .routing
             )
             secureTransmissions.insert(key)
             transport.sendPrivateMessage(
@@ -766,6 +929,7 @@ final class MessageRouter {
     }
 
     func flushOutbox(for peerID: PeerID) {
+        flushPendingFavoriteNotifications(for: peerID)
         let aliases = outboxAliases(for: peerID)
         guard !aliases.isEmpty else { return }
         if aliases.count == 1, let single = aliases.first {
@@ -773,29 +937,7 @@ final class MessageRouter {
             return
         }
 
-        // Messages split across ephemeral 16-hex and stable 64-hex keys must
-        // flush in one chronological stream so reconnect never reorders DMs.
-        typealias Entry = (peerID: PeerID, message: QueuedMessage, aliasOrder: Int, queueOrder: Int)
-        var entries: [Entry] = []
-        for (aliasOrder, alias) in aliases.enumerated() {
-            guard let queued = outbox[alias] else { continue }
-            for (queueOrder, message) in queued.enumerated() {
-                entries.append((alias, message, aliasOrder, queueOrder))
-            }
-        }
-        entries.sort { lhs, rhs in
-            if lhs.message.timestamp != rhs.message.timestamp {
-                return lhs.message.timestamp < rhs.message.timestamp
-            }
-            if lhs.aliasOrder != rhs.aliasOrder {
-                return lhs.aliasOrder < rhs.aliasOrder
-            }
-            if lhs.queueOrder != rhs.queueOrder {
-                return lhs.queueOrder < rhs.queueOrder
-            }
-            return lhs.message.messageID < rhs.message.messageID
-        }
-
+        let entries = mergedOutboxEntries(for: aliases)
         let currentDate = now()
         var outboxChanged = false
         for entry in entries {
@@ -810,7 +952,7 @@ final class MessageRouter {
 
     private func flushOutbox(for peerID: PeerID, fallbackPeerID: PeerID? = nil, persist: Bool) -> Bool {
         guard let queued = outbox[peerID], !queued.isEmpty else { return false }
-        SecureLogger.debug("Flushing outbox for \(peerID.id.prefix(8))… count=\(queued.count)", category: .session)
+        SecureLogger.debug("Flushing outbox for \(peerID.id.prefix(8))… count=\(queued.count)", category: .routing)
 
         let currentDate = now()
         var outboxChanged = false
@@ -849,10 +991,11 @@ final class MessageRouter {
             if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: now, enforceAttemptCap: true) {
                 return true
             }
-            SecureLogger.debug("Outbox -> \(type(of: transport)) (connected) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .session)
+            SecureLogger.debug("Outbox -> \(type(of: transport)) (connected) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
             secureTransmissions.insert(key)
             transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
             onMessageSent?(message.messageID, peerID)
+            scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
             return incrementSendAttemptsIfQueued(message.messageID, for: peerID)
         }
 
@@ -861,10 +1004,11 @@ final class MessageRouter {
             // without burning the attempt cap (bounded by 24h TTL + FIFO cap).
             // Mark an unsent (0-attempt) entry as handed off to BLE so the
             // subsequent authentication callback does not duplicate it.
-            SecureLogger.debug("Outbox -> \(type(of: transport)) (connected, no secure session) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .session)
+            SecureLogger.debug("Outbox -> \(type(of: transport)) (connected, no secure session) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
             secureTransmissions.remove(key)
             transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
             onMessageSent?(message.messageID, peerID)
+            scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
             return markPreHandshakeHandoffIfUnsent(message.messageID, for: peerID)
         }
 
@@ -877,11 +1021,17 @@ final class MessageRouter {
         if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: now, enforceAttemptCap: true) {
             return true
         }
+        let nonNostrDelivered = promptTargets.contains { !($0.0 is NostrTransport) }
         for (transport, sendPeerID) in promptTargets {
-            SecureLogger.debug("Outbox -> \(type(of: transport)) (reachable/prompt) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .session)
+            SecureLogger.debug("Outbox -> \(type(of: transport)) (reachable/prompt) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
             transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
         }
-        onMessageSent?(message.messageID, peerID)
+        // Nostr-only sends advance `.sending` → `.sent` when NIP-01 `OK` arrives
+        // via `handleNostrPrivateMessageSendResult` (or immediately if no result
+        // callback is wired in lightweight tests).
+        if nonNostrDelivered || nostrTransport?.onPrivateMessageSendResult == nil {
+            onMessageSent?(message.messageID, peerID)
+        }
         return incrementSendAttemptsIfQueued(message.messageID, for: peerID)
     }
 
@@ -889,37 +1039,11 @@ final class MessageRouter {
     /// transport just disconnected (e.g. BLE peer walked out of range) to any
     /// alternate transport that can deliver promptly (e.g. live Nostr relays).
     func failOverOutbox(for peerIDAliases: [PeerID], excluding disconnectedTransport: Transport) {
-        typealias Entry = (peerID: PeerID, message: QueuedMessage, aliasOrder: Int, queueOrder: Int)
-        var expandedAliases: [PeerID] = []
-        var seenAlias = Set<PeerID>()
-        for alias in peerIDAliases {
-            for candidateAlias in outboxAliases(for: alias) where seenAlias.insert(candidateAlias).inserted {
-                expandedAliases.append(candidateAlias)
-            }
-        }
+        let expandedAliases = expandedOutboxAliases(for: peerIDAliases)
         guard !expandedAliases.isEmpty else { return }
 
-        var entries: [Entry] = []
-        for (aliasOrder, alias) in expandedAliases.enumerated() {
-            guard let queued = outbox[alias] else { continue }
-            for (queueOrder, message) in queued.enumerated() {
-                entries.append((alias, message, aliasOrder, queueOrder))
-            }
-        }
+        let entries = mergedOutboxEntries(for: expandedAliases)
         guard !entries.isEmpty else { return }
-
-        entries.sort { lhs, rhs in
-            if lhs.message.timestamp != rhs.message.timestamp {
-                return lhs.message.timestamp < rhs.message.timestamp
-            }
-            if lhs.aliasOrder != rhs.aliasOrder {
-                return lhs.aliasOrder < rhs.aliasOrder
-            }
-            if lhs.queueOrder != rhs.queueOrder {
-                return lhs.queueOrder < rhs.queueOrder
-            }
-            return lhs.message.messageID < rhs.message.messageID
-        }
 
         let currentDate = now()
         var sentMessageIDs = Set<String>()
@@ -942,11 +1066,14 @@ final class MessageRouter {
                 outboxChanged = true
                 continue
             }
-            secureTransmissions.remove(PeerMessageKey(peerID: peerID, messageID: message.messageID))
+            let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+            secureTransmissions.remove(key)
+            connectedFailoverTasks.removeValue(forKey: key)?.cancel()
+            let nonNostrDelivered = targets.contains { !($0.0 is NostrTransport) }
             for (transport, sendPeerID) in targets {
                 SecureLogger.debug(
                     "Failover -> \(type(of: transport)) after disconnect for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…",
-                    category: .session
+                    category: .routing
                 )
                 transport.sendPrivateMessage(
                     message.content,
@@ -955,11 +1082,86 @@ final class MessageRouter {
                     messageID: message.messageID
                 )
             }
-            onMessageSent?(message.messageID, peerID)
+            if nonNostrDelivered || nostrTransport?.onPrivateMessageSendResult == nil {
+                onMessageSent?(message.messageID, peerID)
+            }
             outboxChanged = incrementSendAttemptsIfQueued(message.messageID, for: peerID) || outboxChanged
         }
 
         if outboxChanged {
+            persistOutbox()
+        }
+    }
+
+    /// Schedules a bounded failover check after sending a PM over a connected
+    /// non-Nostr transport (e.g. BLE). If no delivery/read ACK clears the
+    /// retained entry before `connectedTransportFailoverDelaySeconds`, the same
+    /// message ID fails over to any live alternate prompt transport (such as
+    /// Nostr relays) instead of stalling on a half-dead BLE link.
+    private func scheduleConnectedFailoverIfNeeded(
+        messageID: String,
+        for peerID: PeerID,
+        excluding transport: Transport
+    ) {
+        guard !(transport is NostrTransport),
+              transports.contains(where: { $0 !== transport }) else {
+            return
+        }
+        let key = PeerMessageKey(peerID: peerID, messageID: messageID)
+        connectedFailoverTasks.removeValue(forKey: key)?.cancel()
+        let delayNs = UInt64(connectedTransportFailoverDelaySeconds * 1_000_000_000)
+        connectedFailoverTasks[key] = Task { @MainActor [weak self, weak transport] in
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard !Task.isCancelled, let self, let transport else { return }
+            self.connectedFailoverTasks.removeValue(forKey: key)
+            self.failOverUnackedMessage(messageID: messageID, for: peerID, excluding: transport)
+        }
+    }
+
+    /// Fails over a single still-unacked retained message from a silent
+    /// connected transport to any live alternate prompt transport. Receivers
+    /// deduplicate by `messageID`, so this is safe even if the original link
+    /// delivers late.
+    func failOverUnackedMessage(
+        messageID: String,
+        for peerID: PeerID,
+        excluding staleTransport: Transport
+    ) {
+        guard let message = queuedMessage(messageID, for: peerID) else { return }
+        let aliases = outboxAliases(for: peerID)
+        let targets = alternatePromptTargets(
+            for: peerID,
+            fallbackAliases: aliases,
+            excluding: staleTransport
+        )
+        guard !targets.isEmpty else { return }
+
+        if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: now(), enforceAttemptCap: true) {
+            persistOutbox()
+            return
+        }
+        let key = PeerMessageKey(peerID: peerID, messageID: messageID)
+        secureTransmissions.remove(key)
+        connectedFailoverTasks.removeValue(forKey: key)?.cancel()
+        let nonNostrDelivered = targets.contains { !($0.0 is NostrTransport) }
+        for (transport, sendPeerID) in targets {
+            SecureLogger.info(
+                "Unacked failover -> \(type(of: transport)) after silent \(type(of: staleTransport)) for \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…",
+                category: .routing
+            )
+            transport.sendPrivateMessage(
+                message.content,
+                to: sendPeerID,
+                recipientNickname: message.nickname,
+                messageID: messageID
+            )
+        }
+        if nonNostrDelivered || nostrTransport?.onPrivateMessageSendResult == nil {
+            onMessageSent?(messageID, peerID)
+        }
+        if incrementSendAttemptsIfQueued(messageID, for: peerID) {
             persistOutbox()
         }
     }
@@ -1039,7 +1241,7 @@ final class MessageRouter {
         attemptLogSuffix: String = "attempts"
     ) -> Bool {
         if now.timeIntervalSince(message.timestamp) > Self.messageTTLSeconds {
-            SecureLogger.debug("⏰ Expired queued message for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))… (age: \(Int(now.timeIntervalSince(message.timestamp)))s)", category: .session)
+            SecureLogger.debug("⏰ Expired queued message for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))… (age: \(Int(now.timeIntervalSince(message.timestamp)))s)", category: .routing)
             if removeQueuedMessage(message.messageID, for: peerID) {
                 dropMessage(message.messageID, for: peerID)
                 return true
@@ -1051,7 +1253,7 @@ final class MessageRouter {
         }
         SecureLogger.warning(
             "📤 Dropping unacked PM for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))… after \(message.sendAttempts) \(attemptLogSuffix)",
-            category: .session
+            category: .routing
         )
         if removeQueuedMessage(message.messageID, for: peerID) {
             dropMessage(message.messageID, for: peerID)
@@ -1061,6 +1263,7 @@ final class MessageRouter {
     }
 
     func flushAllOutbox() {
+        flushPendingFavoriteNotifications()
         var anyChanged = false
         for key in Array(outbox.keys) {
             if flushOutbox(for: key, persist: false) {
@@ -1087,7 +1290,7 @@ final class MessageRouter {
                 outbox.removeValue(forKey: peerID)
             }
             for messageID in expiredMessageIDs {
-                SecureLogger.debug("⏰ Expired queued message for \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .session)
+                SecureLogger.debug("⏰ Expired queued message for \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
                 dropMessage(messageID, for: peerID)
                 droppedAny = true
             }

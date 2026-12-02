@@ -21,14 +21,18 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(requestCallCount, 0)
     }
 
-    func test_requestAuthorization_requestsAlertSoundAndBadgePermissions() {
+    func test_requestAuthorization_requestsAlertAndSoundPermissionsWithoutBadgeAndSecuresWaveAction() {
         var requestCallCount = 0
         var lastOptions: UNAuthorizationOptions?
+        var registeredCategories: Set<UNNotificationCategory> = []
         var deps = NotificationService.Dependencies.noop
         deps.requestAuthorization = { options, completion in
             requestCallCount += 1
             lastOptions = options
             completion(true, nil)
+        }
+        deps.setCategories = { categories in
+            registeredCategories = categories
         }
         let service = NotificationService(
             isRunningTestsProvider: { false },
@@ -38,7 +42,11 @@ final class NotificationServiceTests: XCTestCase {
         service.requestAuthorization()
 
         XCTAssertEqual(requestCallCount, 1)
-        XCTAssertEqual(lastOptions, [.alert, .sound, .badge])
+        XCTAssertEqual(lastOptions, [.alert, .sound])
+        let nearbyCategory = registeredCategories.first { $0.identifier == NotificationService.nearbyCategoryID }
+        let waveAction = nearbyCategory?.actions.first { $0.identifier == NotificationService.waveActionID }
+        XCTAssertNotNil(waveAction)
+        XCTAssertTrue(waveAction?.options.contains(.authenticationRequired) == true)
     }
 
     func test_sendLocalNotification_buildsImmediateRequestWithUserInfo() {
@@ -87,6 +95,8 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(request?.content.body, "hi")
         XCTAssertEqual(request?.content.userInfo["peerID"] as? String, peerID.id)
         XCTAssertEqual(request?.content.userInfo.count, 1)
+        XCTAssertEqual(request?.content.interruptionLevel, .timeSensitive)
+        XCTAssertEqual(request?.content.threadIdentifier, NotificationService.directThreadID(for: peerID.id))
     }
 
     func test_sendPrivateMessageNotification_formatsMediaAndReactions() {
@@ -154,8 +164,12 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(requests.count, 2)
         XCTAssertEqual(requests[0].content.userInfo["deeplink"] as? String, "bitchat://geohash/87yv")
         XCTAssertTrue(requests[0].identifier.hasPrefix("geo-activity-87yv-"))
+        XCTAssertEqual(requests[0].content.threadIdentifier, NotificationService.geohashThreadID(for: "87yv"))
+        XCTAssertEqual(requests[0].content.interruptionLevel, .active)
         XCTAssertEqual(requests[1].identifier, "network-available")
-        XCTAssertEqual(requests[1].content.interruptionLevel, .timeSensitive)
+        XCTAssertEqual(requests[1].content.interruptionLevel, .active)
+        XCTAssertEqual(requests[1].content.userInfo["target"] as? String, NotificationService.nearbyTargetValue)
+        XCTAssertEqual(requests[1].content.threadIdentifier, NotificationService.nearbyThreadID)
         XCTAssertEqual(requests[1].content.body, "2 people around")
     }
 
@@ -267,6 +281,147 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(center.added, ["dm-1"])
         XCTAssertEqual(center.removedDelivered, ["dm-1"])
         XCTAssertEqual(center.removedPending, ["dm-1"])
+    }
+
+    func test_groupAndGroupInviteNotifications_populateGroupCopyRedactionAndThread() {
+        var requests: [UNNotificationRequest] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.deliver = { requests.append($0) }
+        let groupPeerID = PeerID(str: "group_deadbeefdeadbeef")
+
+        let shown = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            hidePreviewsProvider: { false }
+        )
+        shown.sendGroupMessageNotification(
+            from: "Alice",
+            groupName: "Squad",
+            message: "[voice] clip.m4a",
+            groupPeerID: groupPeerID
+        )
+        shown.sendGroupInviteNotification(
+            groupName: "Squad",
+            notice: "You joined Squad",
+            groupPeerID: groupPeerID
+        )
+
+        let hidden = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            hidePreviewsProvider: { true }
+        )
+        hidden.sendGroupMessageNotification(
+            from: "Alice",
+            groupName: "Squad",
+            message: "secret",
+            groupPeerID: groupPeerID
+        )
+
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(requests[0].content.title, "💬 Alice in Squad")
+        XCTAssertEqual(requests[0].content.body, "Voice message")
+        XCTAssertEqual(requests[0].content.interruptionLevel, .timeSensitive)
+        XCTAssertEqual(requests[0].content.threadIdentifier, NotificationService.groupThreadID(for: groupPeerID))
+        XCTAssertEqual(requests[0].content.userInfo["peerID"] as? String, groupPeerID.id)
+
+        XCTAssertEqual(requests[1].content.title, "👥 Added to Squad")
+        XCTAssertEqual(requests[1].content.body, "You joined Squad")
+        XCTAssertEqual(requests[1].content.interruptionLevel, .timeSensitive)
+
+        XCTAssertFalse(requests[2].content.title.contains("Alice"))
+        XCTAssertFalse(requests[2].content.title.contains("Squad"))
+        XCTAssertFalse(requests[2].content.body.contains("secret"))
+    }
+
+    func test_mentionNotifications_attachChannelRoutingAndTimeSensitiveLevel() {
+        var requests: [UNNotificationRequest] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.deliver = { requests.append($0) }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            hidePreviewsProvider: { false }
+        )
+
+        service.sendMentionNotification(from: "Alice", message: "hey @me", channel: .mesh)
+        service.sendMentionNotification(
+            from: "Bob#1234",
+            message: "hey @me#5678",
+            channel: .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        )
+
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests[0].content.userInfo["target"] as? String, NotificationService.nearbyTargetValue)
+        XCTAssertEqual(requests[0].content.threadIdentifier, NotificationService.meshMentionsThreadID)
+        XCTAssertEqual(requests[0].content.interruptionLevel, .timeSensitive)
+
+        XCTAssertEqual(requests[1].content.userInfo["deeplink"] as? String, "bitchat://geohash/u4pru")
+        XCTAssertEqual(requests[1].content.threadIdentifier, NotificationService.geohashThreadID(for: "u4pru"))
+        XCTAssertEqual(requests[1].content.interruptionLevel, .timeSensitive)
+    }
+
+    func test_catchUpAndSoundThrottling_coalescesThreadAndSilencesRapidBursts() {
+        var requests: [UNNotificationRequest] = []
+        var now = Date(timeIntervalSince1970: 1_000)
+        var deps = NotificationService.Dependencies.noop
+        deps.deliver = { requests.append($0) }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            hidePreviewsProvider: { false },
+            nowProvider: { now },
+            soundThrottleSeconds: 3.0
+        )
+        let peerID = PeerID(str: "deadbeefdeadbeef")
+
+        service.sendPrivateMessageNotification(from: "Alice", message: "one", peerID: peerID, threadKey: "fp-alice", isCatchUp: true)
+        now.addTimeInterval(1.0)
+        service.sendPrivateMessageNotification(from: "Alice", message: "two", peerID: peerID, threadKey: "fp-alice", isCatchUp: true)
+        now.addTimeInterval(5.0)
+        service.sendPrivateMessageNotification(from: "Alice", message: "three", peerID: peerID, threadKey: "fp-alice", isCatchUp: false)
+
+        XCTAssertEqual(requests.count, 3)
+        // Catch-up messages share one updatable identifier per thread.
+        XCTAssertEqual(requests[0].identifier, requests[1].identifier)
+        XCTAssertNotEqual(requests[2].identifier, requests[1].identifier)
+        // Sound plays on first, is throttled on second (1s later), and plays again on third (5s later).
+        XCTAssertNotNil(requests[0].content.sound)
+        XCTAssertNil(requests[1].content.sound)
+        XCTAssertNotNil(requests[2].content.sound)
+    }
+
+    func test_removeDeliveredNotificationsForThreadIdentifiers_delegatesToCenter() {
+        var cleared: [Set<String>] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.removeDeliveredForThreads = { cleared.append($0) }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps
+        )
+
+        service.removeDeliveredNotifications(forThreadIdentifiers: ["dm-abc", "verify-abc"])
+        service.removeDeliveredNotifications(forThreadIdentifiers: [])
+
+        XCTAssertEqual(cleared, [["dm-abc", "verify-abc"]])
+    }
+
+    func test_verificationNotification_withPeerID_populatesRoutingAndThread() {
+        var requests: [UNNotificationRequest] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.deliver = { requests.append($0) }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            hidePreviewsProvider: { false }
+        )
+        let peerID = PeerID(str: "0011223344556677")
+
+        service.sendVerificationNotification(title: "Verified", body: "You verified Alice", identifier: "verify-1", peerID: peerID)
+
+        let req = requests.singleValue
+        XCTAssertEqual(req?.content.userInfo["peerID"] as? String, peerID.id)
+        XCTAssertEqual(req?.content.threadIdentifier, NotificationService.verificationThreadID(for: peerID))
     }
 
     private static func request(_ identifier: String) -> UNNotificationRequest {

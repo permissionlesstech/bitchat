@@ -10,8 +10,10 @@
 //
 
 import Testing
+import Combine
 import Foundation
 import BitFoundation
+import Tor
 @testable import bitchat
 
 // MARK: - Mock Context
@@ -28,7 +30,7 @@ private final class MockChatNostrContext: ChatNostrContext {
     var geoDmSubscriptionID: String?
     var geoSamplingSubs: [String: String] = [:]
     var lastGeoNotificationAt: [String: Date] = [:]
-    var nostrRelayManager: NostrRelayManager? { nil }
+    var nostrRelayManager: NostrRelayManager?
 
     func setGeoChatSubscriptionID(_ id: String?) { geoSubscriptionID = id }
     func setGeoDmSubscriptionID(_ id: String?) { geoDmSubscriptionID = id }
@@ -70,10 +72,15 @@ private final class MockChatNostrContext: ChatNostrContext {
     private(set) var mentionCheckedMessageIDs: [String] = []
     private(set) var hapticMessageIDs: [String] = []
 
-    func handlePublicMessage(_ message: BitchatMessage) { handledPublicMessages.append(message) }
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage) -> Bool {
+        handledPublicMessages.append(message)
+        return true
+    }
     func checkForMentions(_ message: BitchatMessage) { mentionCheckedMessageIDs.append(message.id) }
     func sendHapticFeedback(for message: BitchatMessage) { hapticMessageIDs.append(message.id) }
     func parseMentions(from content: String) -> [String] { [] }
+    let spamFilter = SpamFilter()
 
     // Inbound private (geohash DM) payloads
     var nostrKeyMapping: [PeerID: String] = [:]
@@ -130,8 +137,19 @@ private final class MockChatNostrContext: ChatNostrContext {
     private(set) var recordedNostrEventIDs: [String] = []
     private var processedNostrEventIDs: Set<String> = []
     private(set) var clearProcessedNostrEventsCount = 0
+    var onWaitForNostrEventPreload: (@MainActor () async -> Void)?
 
     func hasProcessedNostrEvent(_ eventID: String) -> Bool { processedNostrEventIDs.contains(eventID) }
+
+    var isNostrEventPreloadSettled: Bool { onWaitForNostrEventPreload == nil }
+
+    func waitForNostrEventPreload() async {
+        await onWaitForNostrEventPreload?()
+    }
+
+    func markPreloadedNostrEventID(_ eventID: String) {
+        processedNostrEventIDs.insert(eventID)
+    }
 
     func recordProcessedNostrEvent(_ eventID: String) {
         processedNostrEventIDs.insert(eventID)
@@ -206,7 +224,7 @@ private final class MockChatNostrContext: ChatNostrContext {
     var regionalGeohashes: Set<String> = []
 
     func isGeohashOutsideRegionalChannels(_ geohash: String) -> Bool {
-        !regionalGeohashes.isEmpty && !regionalGeohashes.contains(geohash)
+        !regionalGeohashes.contains(geohash)
     }
 
     // Routing & acknowledgements
@@ -504,6 +522,86 @@ struct ChatNostrCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func handleGiftWrap_waitsForNostrEventPreloadBeforeDecryptingPersistedDM() async throws {
+        final class PreloadGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            private var released = false
+            private var enteredCont: CheckedContinuation<Void, Never>?
+            private var releaseCont: CheckedContinuation<Void, Never>?
+
+            func waitForPreload() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    entered = true
+                    let enteredCallback = enteredCont
+                    enteredCont = nil
+                    if released {
+                        lock.unlock()
+                        enteredCallback?.resume()
+                        cont.resume()
+                    } else {
+                        releaseCont = cont
+                        lock.unlock()
+                        enteredCallback?.resume()
+                    }
+                }
+            }
+
+            func awaitEntered() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    if entered {
+                        lock.unlock()
+                        cont.resume()
+                    } else {
+                        enteredCont = cont
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func release() {
+                lock.lock()
+                released = true
+                let cont = releaseCont
+                releaseCont = nil
+                lock.unlock()
+                cont?.resume()
+            }
+        }
+
+        let context = MockChatNostrContext()
+        let coordinator = ChatNostrCoordinator(context: context)
+        let recipient = try NostrIdentity.generate()
+        let sender = try NostrIdentity.generate()
+        let embedded = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+            content: "already processed before relaunch",
+            messageID: "gm-preloaded-1"
+        ))
+        let giftWrap = try NostrProtocol.createPrivateMessage(
+            content: embedded,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+
+        let gate = PreloadGate()
+        context.onWaitForNostrEventPreload = {
+            await gate.waitForPreload()
+            context.markPreloadedNostrEventID(giftWrap.id)
+        }
+
+        coordinator.inbound.handleGiftWrap(giftWrap, id: recipient)
+        await gate.awaitEntered()
+        gate.release()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        await drainMainQueue()
+
+        #expect(context.handledPrivateMessages.isEmpty)
+        #expect(context.recordedNostrEventIDs.isEmpty)
+    }
+
+    @Test @MainActor
     func handleGiftWrap_panicWipeAfterSpawnDropsDecryptedResult() async throws {
         let context = MockChatNostrContext()
         let coordinator = ChatNostrCoordinator(context: context)
@@ -596,6 +694,126 @@ struct ChatNostrCoordinatorContextTests {
         #expect(context.geoNicknames.isEmpty)
         // Mesh never starts a geohash subscription or refresh timer.
         #expect(context.refreshTimerStartCount == 0)
+    }
+
+    @Test @MainActor
+    func switchLocationChannel_dropsActiveSamplingAndRestoresDepartedGeohash() async throws {
+        TorManager.shared.setAppForeground(true)
+        let relayManager = makeIsolatedRelayManager()
+        let context = MockChatNostrContext()
+        context.nostrRelayManager = relayManager
+        let coordinator = ChatNostrCoordinator(context: context)
+
+        // Start sampling two bookmarked geohashes while on Mesh.
+        coordinator.subscriptions.beginGeohashSampling(for: ["u4pru", "dr5ru"])
+        #expect(Set(context.geoSamplingSubs.values) == ["u4pru", "dr5ru"])
+        let u4pruInitialSubID = try #require(context.geoSamplingSubs.first { $0.value == "u4pru" }?.key)
+        #expect(relayManager.hasRegisteredSubscription(id: u4pruInitialSubID))
+
+        // Opening u4pru drops its duplicate sampling subscription while keeping dr5ru.
+        coordinator.subscriptions.switchLocationChannel(
+            to: .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        )
+        #expect(Set(context.geoSamplingSubs.values) == ["dr5ru"])
+        #expect(!relayManager.hasRegisteredSubscription(id: u4pruInitialSubID))
+
+        // Switching to dr5ru drops dr5ru's sampling subscription and restores u4pru.
+        coordinator.subscriptions.switchLocationChannel(
+            to: .location(GeohashChannel(level: .city, geohash: "dr5ru"))
+        )
+        #expect(Set(context.geoSamplingSubs.values) == ["u4pru"])
+        let u4pruRestoredSubID = try #require(context.geoSamplingSubs.first { $0.value == "u4pru" }?.key)
+        #expect(relayManager.hasRegisteredSubscription(id: u4pruRestoredSubID))
+
+        // Returning to Mesh restores dr5ru as well.
+        coordinator.subscriptions.switchLocationChannel(to: .mesh)
+        #expect(Set(context.geoSamplingSubs.values) == ["u4pru", "dr5ru"])
+        for subID in context.geoSamplingSubs.keys {
+            #expect(relayManager.hasRegisteredSubscription(id: subID))
+        }
+
+        // Ending sampling clears desired geohashes so later switches stay quiet.
+        coordinator.subscriptions.endGeohashSampling()
+        #expect(context.geoSamplingSubs.isEmpty)
+        coordinator.subscriptions.switchLocationChannel(to: .mesh)
+        #expect(context.geoSamplingSubs.isEmpty)
+    }
+
+    @Test @MainActor
+    func geohashSubscriptionManager_resubscribeEnsureAndSendGeohash() async throws {
+        let context = MockChatNostrContext()
+        let relayManager = makeIsolatedRelayManager(hasLocationPermission: true)
+        context.nostrRelayManager = relayManager
+        let coordinator = ChatNostrCoordinator(context: context)
+
+        let channel = GeohashChannel(level: .city, geohash: "u4pru")
+        context.geohashIdentities[channel.geohash] = try NostrIdentity.generate()
+        // 1. Switching to location channel subscribes both geo chat and geo DM with opaque IDs.
+        coordinator.subscriptions.switchLocationChannel(to: .location(channel))
+        let initialGeoSub = try #require(context.geoSubscriptionID)
+        let initialDmSub = try #require(context.geoDmSubscriptionID)
+        #expect(relayManager.hasRegisteredSubscription(id: initialGeoSub))
+        #expect(relayManager.hasRegisteredSubscription(id: initialDmSub))
+
+        // 2. ensureCurrentGeohashSubscribed is a no-op when both subs are already registered.
+        coordinator.subscriptions.ensureCurrentGeohashSubscribed()
+        #expect(context.geoSubscriptionID == initialGeoSub)
+        #expect(context.geoDmSubscriptionID == initialDmSub)
+
+        // 3. Unsubscribing DM sub makes ensureCurrentGeohashSubscribed trigger resubscribeCurrentGeohash.
+        relayManager.unsubscribe(id: initialDmSub)
+        coordinator.subscriptions.ensureCurrentGeohashSubscribed()
+        let refreshedGeoSub = try #require(context.geoSubscriptionID)
+        let refreshedDmSub = try #require(context.geoDmSubscriptionID)
+        #expect(refreshedGeoSub != initialGeoSub)
+        #expect(refreshedDmSub != initialDmSub)
+        #expect(relayManager.hasRegisteredSubscription(id: refreshedGeoSub))
+        #expect(relayManager.hasRegisteredSubscription(id: refreshedDmSub))
+
+        // 4. sendGeohash records participant, key mapping, processed event ID, and marks self teleported when outside region.
+        let identity = try NostrIdentity.generate()
+        let event = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "hello teleport",
+            geohash: channel.geohash,
+            senderIdentity: identity,
+            nickname: "me"
+        )
+        let geoCtx = ChatViewModel.GeoOutgoingContext(
+            channel: channel,
+            event: event,
+            identity: identity,
+            teleported: true
+        )
+        coordinator.subscriptions.sendGeohash(context: geoCtx)
+
+        #expect(context.nostrKeyMapping[PeerID(nostr: identity.publicKeyHex)] == identity.publicKeyHex)
+        #expect(context.recordedNostrEventIDs.contains(event.id))
+        #expect(context.teleportedKeys.contains(identity.publicKeyHex.lowercased()))
+    }
+
+    @MainActor
+    private func makeIsolatedRelayManager(hasLocationPermission: Bool = false) -> NostrRelayManager {
+        let session = StubRelaySession()
+        return NostrRelayManager(
+            dependencies: NostrRelayManagerDependencies(
+                activationAllowed: { true },
+                userTorEnabled: { false },
+                hasMutualFavorites: { false },
+                hasLocationPermission: { hasLocationPermission },
+                mutualFavoritesPublisher: Just(Set<Data>()).eraseToAnyPublisher(),
+                locationPermissionPublisher: Just(hasLocationPermission ? .authorized : .denied).eraseToAnyPublisher(),
+                torEnforced: { false },
+                torIsReady: { true },
+                torIsForeground: { true },
+                awaitTorReady: { $0(true) },
+                makeSession: { session },
+                scheduleAfter: { _, _ in },
+                now: { Date() },
+                jitterUnit: { 0.5 },
+                notificationCenter: NotificationCenter(),
+                customRelays: { [] }
+            )
+        )
     }
 
     @Test @MainActor
@@ -767,6 +985,54 @@ struct GeoPresenceTrackerTests {
             context.geohashActivityNotifications.last?.bodyPreview
                 == String(repeating: "x", count: TransportConfig.uiGeoNotifySnippetMaxLen) + "…"
         )
+
+        // Wire reaction syntax is formatted into human-readable preview copy.
+        let reactionEvent = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "[react:12345678:🔥]",
+            geohash: "dr5reg",
+            senderIdentity: sender,
+            nickname: "alice"
+        )
+        coordinator.presence.cooldownPerGeohash("dr5reg", content: "[react:12345678:🔥]", event: reactionEvent)
+        await drainMainQueue()
+        #expect(context.geohashActivityNotifications.last?.bodyPreview == "Reacted 🔥")
     }
 
+    @Test @MainActor
+    func handleNostrEvent_historyReplayDoesNotTriggerMentionsOrHaptics() async throws {
+        let context = MockChatNostrContext()
+        let coordinator = ChatNostrCoordinator(context: context)
+        let sender = try NostrIdentity.generate()
+
+        let event = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "old mention @me",
+            geohash: "u4pruyd",
+            senderIdentity: sender,
+            nickname: "alice"
+        )
+        coordinator.inbound.handleNostrEvent(event, isHistoryReplay: true)
+
+        #expect(context.handledPublicMessages.count == 1)
+        #expect(context.mentionCheckedMessageIDs.isEmpty)
+        #expect(context.hapticMessageIDs.isEmpty)
+    }
+
+}
+
+private final class StubRelaySession: NostrRelaySessionProtocol {
+    func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
+        StubRelayConnection()
+    }
+}
+
+private final class StubRelayConnection: NostrRelayConnectionProtocol {
+    func resume() {}
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void) {
+        completionHandler(nil)
+    }
+    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {}
+    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
+        pongReceiveHandler(nil)
+    }
 }

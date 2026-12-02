@@ -6,12 +6,12 @@
 //
 
 import BitFoundation
-import CoreBluetooth
 import SwiftUI
 
 private struct MessageDisplayItem: Identifiable {
     let id: String
     let message: BitchatMessage
+    let groupPosition: MessageGroupPosition
 }
 
 /// What the list's change detection keys on. The count alone stops moving
@@ -45,13 +45,10 @@ private struct TimelineSignature: Equatable {
 /// Public timeline host: observes only public-channel state so private DM
 /// traffic never invalidates the public message list.
 struct PublicMessageListView: View {
-    @EnvironmentObject private var publicChatModel: PublicChatModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(PublicChatModel.self) private var publicChatModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
 
     @Binding var isAtBottom: Bool
-    @Binding var selectedMessageSender: String?
-    @Binding var selectedMessageSenderID: PeerID?
-    @Binding var imagePreviewURL: URL?
     @Binding var windowCountPublic: Int
     @Binding var showSidebar: Bool
     var isTextFieldFocused: FocusState<Bool>.Binding
@@ -68,6 +65,7 @@ struct PublicMessageListView: View {
         MessageListContentView(
             privatePeer: nil,
             messages: publicChatModel.messages,
+            timelineRevision: publicChatModel.timelineRevision,
             contextKey: publicChatModel.activeChannel.contextKey,
             selectedPublicChannel: locationChannelsModel.selectedChannel,
             topContentInset: topContentInset,
@@ -79,15 +77,12 @@ struct PublicMessageListView: View {
             liveWindowCount: { _ in windowCountPublic },
             setWindowCount: { count, _ in windowCountPublic = count },
             isAtBottom: $isAtBottom,
-            selectedMessageSender: $selectedMessageSender,
-            selectedMessageSenderID: $selectedMessageSenderID,
-            imagePreviewURL: $imagePreviewURL,
             showSidebar: $showSidebar,
             isTextFieldFocused: isTextFieldFocused
         )
         .onAppear { updateNotesCounterHold() }
         .onDisappear { releaseNotesCounterHold() }
-        .onChange(of: locationChannelsModel.selectedChannel) { _ in updateNotesCounterHold() }
+        .onChange(of: locationChannelsModel.selectedChannel) { updateNotesCounterHold() }
     }
 
     /// The nearby-notes counter is held whenever the mesh public timeline is
@@ -116,13 +111,10 @@ struct PublicMessageListView: View {
 /// channel messages, location updates, and nearby-note counts never invalidate
 /// an open direct-message timeline.
 struct PrivateMessageListView: View {
-    @EnvironmentObject private var privateInboxModel: PrivateInboxModel
+    @Environment(PrivateInboxModel.self) private var privateInboxModel
 
     let privatePeer: PeerID?
     @Binding var isAtBottom: Bool
-    @Binding var selectedMessageSender: String?
-    @Binding var selectedMessageSenderID: PeerID?
-    @Binding var imagePreviewURL: URL?
     @Binding var windowCountPrivate: [PeerID: Int]
     @Binding var showSidebar: Bool
     var isTextFieldFocused: FocusState<Bool>.Binding
@@ -133,6 +125,7 @@ struct PrivateMessageListView: View {
         MessageListContentView(
             privatePeer: privatePeer,
             messages: privateInboxModel.messages(for: privatePeer),
+            timelineRevision: privateInboxModel.selectedTimelineRevision,
             contextKey: Self.contextKey(for: privatePeer),
             selectedPublicChannel: nil,
             topContentInset: 0,
@@ -153,9 +146,6 @@ struct PrivateMessageListView: View {
                 }
             },
             isAtBottom: $isAtBottom,
-            selectedMessageSender: $selectedMessageSender,
-            selectedMessageSenderID: $selectedMessageSenderID,
-            imagePreviewURL: $imagePreviewURL,
             showSidebar: $showSidebar,
             isTextFieldFocused: isTextFieldFocused
         )
@@ -172,12 +162,19 @@ struct PrivateMessageListView: View {
 private struct MessageListContentView: View {
     private static let allowedGeohashChars = Set("0123456789bcdefghjkmnpqrstuvwxyz")
 
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.composerDraftModel) private var composerDraftModel
+    @Environment(\.isSplitLayout) private var isSplitLayout
 
     let privatePeer: PeerID?
     let messages: [BitchatMessage]
+    /// Monotonic revision token from the owning timeline model. `BitchatMessage`
+    /// is a reference type whose `deliveryStatus` is mutated in place by
+    /// `ConversationStore`, so status-only changes (sending → sent → delivered
+    /// → read) leave `messages` element-by-element pointer-equal; carrying the
+    /// revision here prevents SwiftUI from skipping `body` until the next append.
+    let timelineRevision: UInt64
     let contextKey: String
     let selectedPublicChannel: ChannelID?
     let topContentInset: CGFloat
@@ -190,14 +187,13 @@ private struct MessageListContentView: View {
     let setWindowCount: (Int, PeerID?) -> Void
 
     @Binding var isAtBottom: Bool
-    @Binding var selectedMessageSender: String?
-    @Binding var selectedMessageSenderID: PeerID?
-    @Binding var imagePreviewURL: URL?
     @Binding var showSidebar: Bool
 
     var isTextFieldFocused: FocusState<Bool>.Binding
 
-    @State private var showMessageActions = false
+    @State private var selectedProfileTarget: MessageSenderProfileTarget?
+    @State private var pendingOpenConversationPeerID: PeerID?
+    @State private var pendingMentionSender: String?
     @State private var showClearConfirmation = false
     @State private var lastScrollTime: Date = .distantPast
     @State private var scrollThrottleTimer: Timer?
@@ -221,21 +217,24 @@ private struct MessageListContentView: View {
     /// expansion waits for it.
     @State private var bottomSettledContextKey: String?
     /// Visible height of the scroll viewport, read non-structurally only while
-    /// the empty mesh state needs it to center its radar. Keeping GeometryReader
-    /// out from around ScrollView prevents double top safe-area insets under
-    /// Liquid Glass's `.safeAreaInset` chrome.
+    /// the empty mesh state needs it to center its radar. No GeometryReader
+    /// wraps the ScrollView, so the Liquid Glass chrome insets reach it once,
+    /// as overlays plus `.contentMargins` (see `ContentView.mainContent`).
     @State private var emptyStateViewportHeight: CGFloat = 0
     @State private var quoteHighlightMessageID: String?
     @State private var quoteHighlightTask: Task<Void, Never>?
     @State private var readReceiptRetryTask: Task<Void, Never>?
 
+    @State private var reactionCache = MessageReactionSummaryCache()
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
     var body: some View {
+        let _ = timelineRevision
         let currentWindowCount = liveWindowCount(privatePeer)
-        let reactionSummary = MessageInteractionCodec.aggregateReactions(
-            in: messages,
+        let reactionSummary = reactionCache.summary(
+            contextKey: contextKey,
+            messages: messages,
             isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
         )
         let activeHighlightID = highlightedMessageID ?? quoteHighlightMessageID
@@ -254,12 +253,20 @@ private struct MessageListContentView: View {
             )
         let windowedSlice = messages.suffix(renderedWindowCount)
 
-        let messageItems: [MessageDisplayItem] = windowedSlice.compactMap { message in
-            guard message.content.hasNonWhitespaceContent,
-                  !reactionSummary.consumedControlMessageIDs.contains(message.id) else {
-                return nil
-            }
-            return MessageDisplayItem(id: "\(contextKey)|\(message.id)", message: message)
+        let filteredMessages: [BitchatMessage] = windowedSlice.filter { message in
+            message.content.hasNonWhitespaceContent
+                && !reactionSummary.consumedControlMessageIDs.contains(message.id)
+        }
+        let groupPositions = MessageGroupingPolicy.positions(
+            for: filteredMessages,
+            isSelf: { conversationUIModel.isSentByCurrentUser($0) }
+        )
+        let messageItems: [MessageDisplayItem] = zip(filteredMessages, groupPositions).map { message, groupPosition in
+            MessageDisplayItem(
+                id: "\(contextKey)|\(message.id)",
+                message: message,
+                groupPosition: groupPosition
+            )
         }
         let hasEarlierMessages = messages.count > windowedSlice.count
         // Top edge of the rendered window (whitespace-only messages get no
@@ -285,7 +292,7 @@ private struct MessageListContentView: View {
                                         privatePeer: privatePeer,
                                         reactions: reactionSummary.reactionsByMessageID[message.id] ?? [],
                                         isHighlighted: activeHighlightID == message.id,
-                                        imagePreviewURL: $imagePreviewURL,
+                                        groupPosition: item.groupPosition,
                                         showSidebar: $showSidebar,
                                         onInsertMention: insertMention,
                                         onReply: { target in
@@ -295,7 +302,7 @@ private struct MessageListContentView: View {
                                         onReact: { emoji in
                                             let payload = MessageInteractionCodec.encodeReaction(
                                                 emoji: emoji,
-                                                toMessageID: message.id
+                                                toMessageID: MessageInteractionCodec.reactionTargetID(for: message)
                                             )
                                             conversationUIModel.sendMessage(payload)
                                         },
@@ -382,7 +389,7 @@ private struct MessageListContentView: View {
                                     emptyStateViewportHeight = geometry.size.height
                                 }
                             }
-                            .onChange(of: geometry.size.height) { newHeight in
+                            .onChange(of: geometry.size.height) { _, newHeight in
                                 if emptyStateViewportHeight != newHeight {
                                     emptyStateViewportHeight = newHeight
                                 }
@@ -396,14 +403,21 @@ private struct MessageListContentView: View {
                         .padding(.bottom, bottomContentInset)
                 }
             }
-            .onOpenURL(perform: handleOpenURL)
-            .onTapGesture(count: 3) {
-                showClearConfirmation = true
+            .onOpenURL { url in
+                // External geohash deep links only; in-app sender/geohash taps
+                // are handled directly by the list that drew them in `.openURL`.
+                if url.scheme == "bitchat", url.host == "geohash" {
+                    handleOpenURL(url)
+                }
             }
-            .confirmationDialog(
+            .onTapGesture(count: 3) {
+                if actionsTargetThisList {
+                    showClearConfirmation = true
+                }
+            }
+            .alert(
                 String(localized: "content.clear.confirm_title"),
-                isPresented: $showClearConfirmation,
-                titleVisibility: .visible
+                isPresented: $showClearConfirmation
             ) {
                 Button(String(localized: "content.clear.confirm_action"), role: .destructive) {
                     conversationUIModel.clearCurrentConversation()
@@ -419,59 +433,63 @@ private struct MessageListContentView: View {
                 bottomSettledContextKey = nil
                 scrollToBottom(on: proxy, privatePeer: privatePeer)
             }
+            .onGeometryChange(for: CGFloat.self) { geo in
+                geo.size.width
+            } action: { newWidth in
+                // Keep timeline pinned to the bottom across fold/unfold width
+                // changes using the live conversation key (never a stale peer).
+                guard newWidth > 0, isAtBottom else { return }
+                let expectedKey = liveContextKey(privatePeer)
+                DispatchQueue.main.async {
+                    guard liveContextKey(privatePeer) == expectedKey, isAtBottom else { return }
+                    scrollToBottom(on: proxy, privatePeer: privatePeer)
+                }
+            }
             // The one change handler: a channel or DM switch changes the
             // signature too, so landing in the new timeline happens here,
             // ahead of that update's row callbacks.
-            .onChange(of: TimelineSignature(privatePeer: privatePeer, contextKey: contextKey, messages: messages)) { signature in
+            .onChange(of: TimelineSignature(privatePeer: privatePeer, contextKey: contextKey, messages: messages)) { _, signature in
                 onTimelineChange(signature, proxy: proxy)
             }
-            .onChange(of: jumpRequestID) { _ in
+            .onChange(of: jumpRequestID) {
                 if let targetID = highlightedMessageID {
                     jumpToMessage(id: targetID, proxy: proxy)
                 }
             }
-            .onChange(of: highlightedMessageID) { targetID in
+            .onChange(of: highlightedMessageID) { _, targetID in
                 if let targetID {
                     jumpToMessage(id: targetID, proxy: proxy)
                 }
             }
-            .confirmationDialog(
-                selectedMessageSender.map { "@\($0)" } ?? String(localized: "content.actions.title", comment: "Fallback title for the message action sheet"),
-                isPresented: $showMessageActions,
-                titleVisibility: .visible
-            ) {
-                Button(String(localized: "content.actions.mention")) {
-                    if let sender = selectedMessageSender {
-                        insertMention(sender)
-                    }
+            .sheet(item: $selectedProfileTarget, onDismiss: handleProfileSheetDismiss) { target in
+                if let models = appEnvironmentModels.require("MessageListContentView.senderProfile") {
+                    let isCurrentOneToOneDM = privatePeer != nil && privatePeer?.isGroup == false
+                    ContactDetailSheet(
+                        peerID: target.peerID,
+                        conversationPeerID: isCurrentOneToOneDM ? privatePeer : nil,
+                        fallbackDisplayName: target.fallbackDisplayName,
+                        isInDirectChat: isCurrentOneToOneDM,
+                        actions: ContactDetailActions(
+                            onDirectMessage: isCurrentOneToOneDM ? nil : {
+                                pendingOpenConversationPeerID = target.peerID
+                            },
+                            onMention: (!isCurrentOneToOneDM && actionsTargetThisList) ? { name in
+                                pendingMentionSender = name
+                            } : nil,
+                            onHug: (!isCurrentOneToOneDM && actionsTargetThisList) ? { name in
+                                conversationUIModel.sendHug(to: name)
+                            } : nil,
+                            onSlap: (!isCurrentOneToOneDM && actionsTargetThisList) ? { name in
+                                conversationUIModel.sendSlap(to: name)
+                            } : nil,
+                            onOpenConversation: { groupPeerID in
+                                pendingOpenConversationPeerID = groupPeerID
+                            },
+                            blockTarget: listConversationTarget
+                        )
+                    )
+                    .installAppEnvironment(models)
                 }
-
-                Button(String(localized: "content.actions.direct_message")) {
-                    if let peerID = selectedMessageSenderID {
-                        appEnvironmentModels.require("MessageListContentView.directMessage")?.privateConversationModel.openConversation(for: peerID)
-                        withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                            showSidebar = true
-                        }
-                    }
-                }
-
-                Button(String(localized: "content.actions.hug")) {
-                    if let sender = selectedMessageSender {
-                        conversationUIModel.sendHug(to: sender)
-                    }
-                }
-
-                Button(String(localized: "content.actions.slap")) {
-                    if let sender = selectedMessageSender {
-                        conversationUIModel.sendSlap(to: sender)
-                    }
-                }
-
-                Button(String(localized: "content.actions.block"), role: .destructive) {
-                    conversationUIModel.block(peerID: selectedMessageSenderID, displayName: selectedMessageSender)
-                }
-
-                Button(String(localized: "common.cancel"), role: .cancel) {}
             }
             .onAppear {
                 // Also check when view appears; cancel pending retries if the
@@ -520,6 +538,13 @@ private struct MessageListContentView: View {
             guard MessageListExternalURLPolicy.isAllowed(url) else {
                 return .discarded
             }
+            // Handle in-app bitchat://user and bitchat://geohash links directly
+            // in the list that rendered the row, so two mounted lists in split
+            // layout never double-handle one tap.
+            if url.scheme?.lowercased() == "bitchat" {
+                handleOpenURL(url)
+                return .handled
+            }
             // Intercept custom cashu:/lightning: links created in attributed text
             if let scheme = url.scheme?.lowercased(), scheme == "cashu" || scheme == "lightning" {
                 #if os(iOS)
@@ -533,17 +558,44 @@ private struct MessageListContentView: View {
             return .systemAction
         })
     }
+
+    /// True when the active composer targets this list. In book split mode,
+    /// when a DM is open beside `#mesh` (or a Place chat), the public list
+    /// suppresses `/clear`, mention, hug, and slap so they cannot fire into
+    /// the DM.
+    private var actionsTargetThisList: Bool {
+        if privatePeer != nil { return true }
+        return appEnvironmentModels?.privateConversationModel.selectedPeerID == nil
+    }
+
+    private var listConversationTarget: ConversationTarget {
+        let channel = selectedPublicChannel ?? .mesh
+        if let peer = privatePeer {
+            return .privateChat(peerID: peer, channel: channel)
+        }
+        return .publicChannel(channel)
+    }
+
+    private func handleProfileSheetDismiss() {
+        if let peerToOpen = pendingOpenConversationPeerID {
+            pendingOpenConversationPeerID = nil
+            appEnvironmentModels.require("MessageListContentView.openConversation")?.privateConversationModel.openConversation(for: peerToOpen)
+            if !isSplitLayout {
+                withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                    showSidebar = true
+                }
+            }
+        } else if let mentionSender = pendingMentionSender {
+            pendingMentionSender = nil
+            insertMention(mentionSender)
+        }
+    }
 }
 
-enum MessageListExternalURLPolicy {
-    static func isAllowed(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased() else { return false }
-        return scheme == "https"
-            || scheme == "http"
-            || scheme == "cashu"
-            || scheme == "lightning"
-            || scheme == "bitchat"
-    }
+private struct MessageSenderProfileTarget: Identifiable {
+    let id = UUID()
+    let peerID: PeerID
+    let fallbackDisplayName: String?
 }
 
 private extension MessageListContentView {
@@ -708,18 +760,16 @@ private extension MessageListContentView {
         case "user":
             let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let peerID = PeerID(str: id.removingPercentEncoding ?? id)
-            selectedMessageSenderID = peerID
-
-            selectedMessageSender = conversationUIModel.senderDisplayName(
+            let displayName = conversationUIModel.senderDisplayName(
                 for: peerID,
                 fallbackMessages: liveMessages(privatePeer)
             )
 
-            if conversationUIModel.isSelfSender(peerID: peerID, displayName: selectedMessageSender) {
-                selectedMessageSender = nil
-                selectedMessageSenderID = nil
-            } else {
-                showMessageActions = true
+            if !conversationUIModel.isSelfSender(peerID: peerID, displayName: displayName) {
+                selectedProfileTarget = MessageSenderProfileTarget(
+                    peerID: peerID,
+                    fallbackDisplayName: displayName
+                )
             }
 
         case "geohash":
@@ -767,12 +817,22 @@ private extension MessageListContentView {
     }
 
     /// Row ID of the newest message that has a row (whitespace-only
-    /// messages render none).
+    /// messages and consumed reaction control messages render none).
     func newestRowID(for privatePeer: PeerID?) -> String? {
-        guard let newest = liveMessages(privatePeer).last(where: { $0.content.hasNonWhitespaceContent }) else {
+        let messages = liveMessages(privatePeer)
+        let contextKey = liveContextKey(privatePeer)
+        let consumed = reactionCache.summary(
+            contextKey: contextKey,
+            messages: messages,
+            isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
+        ).consumedControlMessageIDs
+        guard let newest = MessageListScrollPolicy.newestRenderedMessage(
+            in: messages,
+            consumedControlMessageIDs: consumed
+        ) else {
             return nil
         }
-        return "\(liveContextKey(privatePeer))|\(newest.id)"
+        return "\(contextKey)|\(newest.id)"
     }
 
     /// Handles any change to the shown timeline: an append, a late message
@@ -854,15 +914,16 @@ private extension MessageListContentView {
         }
         // Schedule a delayed scroll
         let scheduledContextKey = liveContextKey(privatePeer)
+        nonisolated(unsafe) let scrollProxy = proxy
         scrollThrottleTimer?.invalidate()
         scrollThrottleTimer = Timer.scheduledTimer(withTimeInterval: TransportConfig.uiScrollThrottleSeconds, repeats: false) { _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard MessageListScrollPolicy.shouldRunDeferredFollowScroll(
                     isAtBottom: isAtBottom,
                     scheduledContextKey: scheduledContextKey,
                     currentContextKey: liveContextKey(privatePeer)
                 ) else { return }
-                scrollToNewestRow(privatePeer: privatePeer, proxy: proxy, at: Date())
+                scrollToNewestRow(privatePeer: privatePeer, proxy: scrollProxy, at: Date())
             }
         }
     }
@@ -924,323 +985,6 @@ private extension MessageListContentView {
             if quoteHighlightMessageID == match.id {
                 quoteHighlightMessageID = nil
             }
-        }
-    }
-}
-
-private struct MessageRowView: View, Equatable {
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
-    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.appTheme) private var theme
-    @ThemedPalette private var palette
-
-    let message: BitchatMessage
-    private let messageIdentity: ObjectIdentifier
-    let deliveryStatus: DeliveryStatus
-    let privatePeer: PeerID?
-    let reactions: [AggregatedReaction]
-    let isHighlighted: Bool
-    @Binding var imagePreviewURL: URL?
-    @Binding var showSidebar: Bool
-    let onInsertMention: (String) -> Void
-    let onReply: (MessageReplyTarget) -> Void
-    let onReact: (String) -> Void
-    let onTapQuote: (String, String) -> Void
-
-    init(
-        message: BitchatMessage,
-        deliveryStatus: DeliveryStatus,
-        privatePeer: PeerID?,
-        reactions: [AggregatedReaction],
-        isHighlighted: Bool,
-        imagePreviewURL: Binding<URL?>,
-        showSidebar: Binding<Bool>,
-        onInsertMention: @escaping (String) -> Void,
-        onReply: @escaping (MessageReplyTarget) -> Void,
-        onReact: @escaping (String) -> Void,
-        onTapQuote: @escaping (String, String) -> Void
-    ) {
-        self.message = message
-        self.messageIdentity = ObjectIdentifier(message)
-        self.deliveryStatus = deliveryStatus
-        self.privatePeer = privatePeer
-        self.reactions = reactions
-        self.isHighlighted = isHighlighted
-        self._imagePreviewURL = imagePreviewURL
-        self._showSidebar = showSidebar
-        self.onInsertMention = onInsertMention
-        self.onReply = onReply
-        self.onReact = onReact
-        self.onTapQuote = onTapQuote
-    }
-
-    nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
-        lhs.messageIdentity == rhs.messageIdentity
-            && lhs.deliveryStatus == rhs.deliveryStatus
-            && lhs.privatePeer == rhs.privatePeer
-            && lhs.reactions == rhs.reactions
-            && lhs.isHighlighted == rhs.isHighlighted
-    }
-
-    var body: some View {
-        rowContent
-            // Archived echoes ("heard here earlier") render dimmed: real
-            // history, visually distinct from the live conversation.
-            .opacity(message.isArchivedEcho ? 0.55 : 1)
-            .contentShape(Rectangle())
-            .contextMenu {
-                let isRegularMessage = message.sender != "system"
-                let showsUserActions = isRegularMessage && !conversationUIModel.isSentByCurrentUser(message)
-                if isRegularMessage {
-                    Button {
-                        onReply(
-                            MessageReplyTarget(
-                                messageID: message.id,
-                                sender: message.sender,
-                                content: message.content
-                            )
-                        )
-                    } label: {
-                        Label(
-                            String(localized: "content.actions.reply", defaultValue: "Reply", comment: "Context menu action to quote-reply to a message"),
-                            systemImage: "arrowshape.turn.up.left"
-                        )
-                    }
-
-                    Menu {
-                        ForEach(MessageInteractionCodec.quickReactionPalette, id: \.self) { emoji in
-                            Button(emoji) {
-                                onReact(emoji)
-                            }
-                        }
-                    } label: {
-                        Label(
-                            String(localized: "content.actions.react", defaultValue: "React", comment: "Context menu submenu to add an emoji reaction to a message"),
-                            systemImage: "face.smiling"
-                        )
-                    }
-                }
-                if showsUserActions {
-                    // Mention and DM are redundant inside a 1:1 conversation:
-                    // mentioning the only other participant is noise, and "DM"
-                    // would just reopen the conversation that is already open.
-                    if privatePeer == nil {
-                        Button(String(localized: "content.actions.mention")) {
-                            onInsertMention(message.sender)
-                        }
-                        if let peerID = message.senderPeerID {
-                            Button(String(localized: "content.actions.direct_message")) {
-                                appEnvironmentModels.require("MessageRowView.directMessage")?.privateConversationModel.openConversation(for: peerID)
-                                withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                                    showSidebar = true
-                                }
-                            }
-                        }
-                    }
-                    Button(String(localized: "content.actions.hug")) {
-                        conversationUIModel.sendHug(to: message.sender)
-                    }
-                    Button(String(localized: "content.actions.slap")) {
-                        conversationUIModel.sendSlap(to: message.sender)
-                    }
-                }
-                Button(String(localized: "content.message.copy")) {
-                    let copyText = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
-                    ClipboardHelper.copy(copyText)
-                }
-                if isResendableFailedMessage(message) {
-                    Button(String(localized: "content.actions.resend")) {
-                        conversationUIModel.resendFailedPrivateMessage(message)
-                    }
-                }
-                if showsUserActions {
-                    Button(String(localized: "content.actions.block"), role: .destructive) {
-                        conversationUIModel.block(peerID: message.senderPeerID, displayName: message.sender)
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 2)
-    }
-
-    @ViewBuilder
-    private var rowContent: some View {
-        if message.sender == "system" {
-            Text(conversationUIModel.formatMessage(message, colorScheme: colorScheme, theme: theme))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        } else if let media = conversationUIModel.mediaAttachment(for: message) {
-            VStack(alignment: .leading, spacing: 4) {
-                MediaMessageView(message: message, media: media, imagePreviewURL: $imagePreviewURL)
-                if !reactions.isEmpty {
-                    MessageReactionChipsView(reactions: reactions, onToggleReaction: onReact)
-                }
-            }
-            .padding(.vertical, isHighlighted ? 4 : 0)
-            .padding(.horizontal, isHighlighted ? 6 : 0)
-            .background(
-                isHighlighted
-                    ? RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(palette.accent.opacity(0.16))
-                    : nil
-            )
-        } else {
-            TextMessageView(
-                message: message,
-                reactions: reactions,
-                isHighlighted: isHighlighted,
-                onToggleReaction: onReact,
-                onTapQuote: onTapQuote
-            )
-            .equatable()
-        }
-    }
-
-    /// A failed private text message of our own can be resent through the
-    /// normal send path (the context menu removes the failed original and
-    /// re-submits its content).
-    private func isResendableFailedMessage(_ message: BitchatMessage) -> Bool {
-        guard message.isPrivate,
-              conversationUIModel.isSentByCurrentUser(message),
-              conversationUIModel.mediaAttachment(for: message) == nil,
-              case .failed = deliveryStatus
-        else { return false }
-        return true
-    }
-}
-
-private struct ScrollChromeInsetsModifier: ViewModifier {
-    let top: CGFloat
-    let bottom: CGFloat
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 17.0, macOS 14.0, *) {
-            content
-                .contentMargins(.top, top, for: .scrollContent)
-                .contentMargins(.bottom, bottom, for: .scrollContent)
-                .contentMargins(.top, top, for: .scrollIndicators)
-                .contentMargins(.bottom, bottom, for: .scrollIndicators)
-        } else {
-            content
-        }
-    }
-}
-
-#if os(iOS)
-/// Guards the SwiftUI-backed `UIScrollView` against programmatic overscroll
-/// past `-adjustedContentInset.top` or beyond the bottom bound when
-/// `.contentMargins` or keyboard safe-area insets change on a short timeline.
-/// Never touches `scrollView.delegate` and never interferes while the user is
-/// tracking, dragging, or decelerating.
-private struct ScrollViewOffsetClamper: UIViewRepresentable {
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIView(context: Context) -> ClamperAnchorView {
-        let view = ClamperAnchorView()
-        view.backgroundColor = .clear
-        view.isUserInteractionEnabled = false
-        view.onMoveToWindow = { [weak coordinator = context.coordinator] anchor in
-            coordinator?.attachIfNeeded(from: anchor)
-        }
-        return view
-    }
-
-    func updateUIView(_ uiView: ClamperAnchorView, context: Context) {
-        context.coordinator.attachIfNeeded(from: uiView)
-        context.coordinator.clampIfNeeded()
-    }
-
-    final class ClamperAnchorView: UIView {
-        var onMoveToWindow: ((UIView) -> Void)?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            onMoveToWindow?(self)
-        }
-    }
-
-    @MainActor
-    final class Coordinator {
-        private weak var scrollView: UIScrollView?
-        private var observations: [NSKeyValueObservation] = []
-        private var isClamping = false
-
-        deinit {
-            observations.removeAll()
-        }
-
-        func attachIfNeeded(from anchor: UIView) {
-            var current = anchor.superview
-            var found: UIScrollView?
-            while let view = current {
-                if let sv = view as? UIScrollView {
-                    found = sv
-                    break
-                }
-                current = view.superview
-            }
-            guard let found, found !== scrollView else { return }
-            observations.removeAll()
-            scrollView = found
-
-            observations.append(found.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
-                MainActor.assumeIsolated {
-                    self?.clampIfNeeded()
-                }
-            })
-            observations.append(found.observe(\.adjustedContentInset, options: [.new]) { [weak self] _, _ in
-                MainActor.assumeIsolated {
-                    self?.clampIfNeeded()
-                    self?.scheduleDeferredClamp()
-                }
-            })
-            observations.append(found.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
-                MainActor.assumeIsolated {
-                    self?.clampIfNeeded()
-                    self?.scheduleDeferredClamp()
-                }
-            })
-            clampIfNeeded()
-        }
-
-        func clampIfNeeded() {
-            guard !isClamping,
-                  let sv = scrollView,
-                  sv.window != nil,
-                  sv.bounds.height > 0,
-                  !sv.isTracking,
-                  !sv.isDragging,
-                  !sv.isDecelerating else { return }
-
-            let minY = -sv.adjustedContentInset.top
-            let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-            let currentY = sv.contentOffset.y
-            let clampedY = min(max(currentY, minY), maxY)
-            guard abs(currentY - clampedY) > 0.5 else { return }
-
-            isClamping = true
-            sv.contentOffset.y = clampedY
-            isClamping = false
-        }
-
-        private func scheduleDeferredClamp() {
-            DispatchQueue.main.async { [weak self] in
-                self?.clampIfNeeded()
-            }
-        }
-    }
-}
-#endif
-
-private extension ChannelID {
-    var contextKey: String {
-        switch self {
-        case .mesh:             "mesh"
-        case .location(let ch): "geo:\(ch.geohash)"
         }
     }
 }

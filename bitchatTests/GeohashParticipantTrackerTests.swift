@@ -211,6 +211,23 @@ struct GeohashParticipantTrackerTests {
         #expect(tracker.participantCount(for: "geo2") == 0)
     }
 
+    @Test func participantCount_excludesBlockedParticipantsEvenAfterRecording() async {
+        let tracker = GeohashParticipantTracker()
+        let context = MockParticipantContext()
+        tracker.configure(context: context)
+
+        context.blockedPubkeys.insert("blocked1")
+        #expect(!tracker.recordParticipant(pubkeyHex: "blocked1", geohash: "geo1"))
+        #expect(tracker.participantCount(for: "geo1") == 0)
+
+        #expect(tracker.recordParticipant(pubkeyHex: "laterblocked", geohash: "geo1"))
+        #expect(tracker.participantCount(for: "geo1") == 1)
+
+        // Blocking after recording must exclude them from counts defensively.
+        context.blockedPubkeys.insert("laterblocked")
+        #expect(tracker.participantCount(for: "geo1") == 0)
+    }
+
     // MARK: - Clear Tests
 
     @Test func clear_removesAllData() async {

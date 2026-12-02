@@ -11,9 +11,48 @@ import BitFoundation
 import Foundation
 
 final class NoiseRateLimiter {
+    /// Head-index deque of timestamps so sliding-window expiry is O(1)
+    /// amortized without allocating a new `[Date]` array on every packet.
+    private struct TimestampDeque {
+        private var buffer: [Date] = []
+        private var head: Int = 0
+
+        var count: Int { buffer.count - head }
+        var isEmpty: Bool { head >= buffer.count }
+
+        mutating func trim(olderThanOrEqualTo cutoff: Date) {
+            // Fast path for monotonic clocks: advance head past expired entries.
+            while head < buffer.count && buffer[head] <= cutoff {
+                head += 1
+            }
+            // Handle non-monotonic backwards clock steps if any remain after head.
+            if head < buffer.count, let last = buffer.last, last <= cutoff {
+                buffer.removeAll(keepingCapacity: true)
+                head = 0
+                return
+            }
+            if head == buffer.count {
+                buffer.removeAll(keepingCapacity: true)
+                head = 0
+            } else if head >= 64 && head * 2 >= buffer.count {
+                buffer.removeFirst(head)
+                head = 0
+            }
+        }
+
+        mutating func append(_ timestamp: Date) {
+            buffer.append(timestamp)
+        }
+
+        mutating func removeAll() {
+            buffer.removeAll(keepingCapacity: false)
+            head = 0
+        }
+    }
+
     private struct SlidingWindow {
-        var global: [Date] = []
-        var byPeer: [PeerID: [Date]] = [:]
+        var global = TimestampDeque()
+        var byPeer: [PeerID: TimestampDeque] = [:]
 
         mutating func allow(
             peerID: PeerID,
@@ -26,14 +65,16 @@ final class NoiseRateLimiter {
         ) -> Bool {
             let cutoff = now.addingTimeInterval(-window)
 
-            global = global.filter { $0 > cutoff }
+            global.trim(olderThanOrEqualTo: cutoff)
             if global.count >= globalLimit {
                 SecureLogger.warning("Global \(label) rate limit exceeded: \(global.count)/\(globalLimit) per \(unit)", category: .security)
                 return false
             }
 
-            var timestamps = (byPeer[peerID] ?? []).filter { $0 > cutoff }
+            var timestamps = byPeer[peerID] ?? TimestampDeque()
+            timestamps.trim(olderThanOrEqualTo: cutoff)
             if timestamps.count >= perPeerLimit {
+                byPeer[peerID] = timestamps
                 SecureLogger.warning("Per-peer \(label) rate limit exceeded for \(peerID): \(timestamps.count)/\(perPeerLimit) per \(unit)", category: .security)
                 return false
             }
@@ -49,10 +90,16 @@ final class NoiseRateLimiter {
         /// lifetime of the process.
         mutating func prune(now: Date, window: TimeInterval) {
             let cutoff = now.addingTimeInterval(-window)
-            global = global.filter { $0 > cutoff }
-            byPeer = byPeer.compactMapValues { timestamps in
-                let recent = timestamps.filter { $0 > cutoff }
-                return recent.isEmpty ? nil : recent
+            global.trim(olderThanOrEqualTo: cutoff)
+            var stalePeers: [PeerID] = []
+            for key in byPeer.keys {
+                byPeer[key]?.trim(olderThanOrEqualTo: cutoff)
+                if byPeer[key]?.isEmpty ?? true {
+                    stalePeers.append(key)
+                }
+            }
+            for peerID in stalePeers {
+                byPeer.removeValue(forKey: peerID)
             }
         }
 

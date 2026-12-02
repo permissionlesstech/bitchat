@@ -196,6 +196,37 @@ final class GeohashPresenceServiceTests: XCTestCase {
         XCTAssertFalse(sent)
     }
 
+    func test_backgroundingDuringDecorrelationDelay_dropsThePendingBroadcast() async throws {
+        let identity = try NostrIdentity.generate()
+        var isForeground = true
+        var sleeperContinuation: CheckedContinuation<Void, Never>?
+        var sendCount = 0
+        let service = makeService(
+            scheduler: MockGeohashPresenceScheduler(),
+            torIsForeground: { isForeground },
+            deriveIdentity: { _ in identity },
+            relaySender: { _, _ in sendCount += 1 },
+            sleeper: { _ in
+                await withCheckedContinuation { continuation in
+                    sleeperContinuation = continuation
+                }
+            },
+            burstMinDelay: 1,
+            burstMaxDelay: 1
+        )
+
+        service.start()
+        service.performHeartbeat()
+        let delayStarted = await waitUntil { sleeperContinuation != nil }
+        XCTAssertTrue(delayStarted)
+
+        isForeground = false
+        sleeperContinuation?.resume()
+        let sent = await waitUntil(timeout: TestConstants.negativeWaitWindow) { sendCount > 0 }
+
+        XCTAssertFalse(sent)
+    }
+
     func test_stopForPanic_cancelsTimerAndSuppressesDelayedBroadcast() async throws {
         let identity = try NostrIdentity.generate()
         let scheduler = MockGeohashPresenceScheduler()
@@ -261,6 +292,27 @@ final class GeohashPresenceServiceTests: XCTestCase {
         XCTAssertEqual(sendCount, 0)
     }
 
+    func test_handleLocationChange_coalescesRapidBurstsOntoSingleTimer() {
+        let scheduler = MockGeohashPresenceScheduler()
+        let service = makeService(scheduler: scheduler)
+        service.start()
+        XCTAssertEqual(scheduler.timers.count, 1)
+
+        // Four rapid startup location updates must arm only ONE 5-second settle timer.
+        service.handleLocationChange()
+        service.handleLocationChange()
+        service.handleLocationChange()
+        service.handleLocationChange()
+
+        XCTAssertEqual(scheduler.timers.count, 2)
+        XCTAssertEqual(scheduler.intervals.last, 5.0)
+
+        // Once that timer fires, a subsequent location change arms a new 5-second timer.
+        scheduler.timers.last?.invalidate()
+        service.handleLocationChange()
+        XCTAssertEqual(scheduler.timers.count, 3)
+    }
+
     private func makeService(
         scheduler: MockGeohashPresenceScheduler,
         availableChannels: [GeohashChannel] = [
@@ -318,7 +370,7 @@ private final class MockGeohashPresenceScheduler {
     private(set) var intervals: [TimeInterval] = []
     private(set) var timers: [MockGeohashPresenceTimer] = []
 
-    func schedule(interval: TimeInterval, handler: @escaping () -> Void) -> GeohashPresenceTimerProtocol {
+    func schedule(interval: TimeInterval, handler: @escaping @Sendable () -> Void) -> GeohashPresenceTimerProtocol {
         intervals.append(interval)
         let timer = MockGeohashPresenceTimer(handler: handler)
         timers.append(timer)

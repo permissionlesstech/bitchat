@@ -406,6 +406,37 @@ struct BoardStoreTests {
         #expect(store.posts(forGeohash: "9q8yy").isEmpty)
     }
 
+    @Test @MainActor func wipeEnqueuesDidWipeBeforeSubsequentPostArrival() async throws {
+        let clock = MutableClock(now: baseDate)
+        let store = makeStore(clock: clock)
+        let author = Curve25519.Signing.PrivateKey()
+        let first = try makePost(author: author, createdAt: baseMs)
+        let second = try makePost(author: author, createdAt: baseMs + 1000)
+
+        #expect(store.ingest(first.wire, packet: first.packet) == .accepted)
+
+        var events: [String] = []
+        let sub1 = store.didWipe.sink { _ in events.append("wipe") }
+        let sub2 = store.postArrivals.sink { _ in events.append("arrival") }
+        defer {
+            sub1.cancel()
+            sub2.cancel()
+        }
+
+        await Task.yield()
+        events.removeAll()
+
+        store.wipe()
+        #expect(store.ingest(second.wire, packet: second.packet) == .accepted)
+
+        let deadline = Date().addingTimeInterval(TestConstants.settleTimeout)
+        while Date() < deadline, events.count < 2 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        #expect(events == ["wipe", "arrival"])
+    }
+
     @Test func attackerOrphanEvictionDoesNotDeleteGenuineAuthorTombstone() throws {
         let clock = MutableClock(now: baseDate)
         let store = makeStore(clock: clock)

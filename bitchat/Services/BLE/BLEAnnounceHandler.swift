@@ -111,7 +111,7 @@ final class BLEAnnounceHandler {
         case .accept(let acceptance):
             announcement = acceptance.announcement
         case .reject(.malformed):
-            SecureLogger.error("❌ Failed to decode announce packet from \(peerID.id.prefix(8))…", category: .session)
+            SecureLogger.error("❌ Failed to decode announce packet from \(peerID.id.prefix(8))…", category: .ble)
             return nil
         case .reject(.senderMismatch(let derivedFromKey)):
             SecureLogger.warning("⚠️ Announce sender mismatch: derived \(derivedFromKey.id.prefix(8))… vs packet \(peerID.id.prefix(8))…", category: .security)
@@ -119,7 +119,7 @@ final class BLEAnnounceHandler {
         case .reject(.selfAnnounce):
             return nil
         case .reject(.stale(let ageSeconds)):
-            SecureLogger.debug("⏰ Ignoring stale announce from \(peerID.id.prefix(8))… (age: \(ageSeconds)s)", category: .session)
+            SecureLogger.debug("⏰ Ignoring stale announce from \(peerID.id.prefix(8))… (age: \(ageSeconds)s)", category: .ble)
             return nil
         }
 
@@ -229,13 +229,13 @@ final class BLEAnnounceHandler {
             if isDirectAnnounce || hasPeripheralConnection || hasCentralSubscription {
                 let now = env.now()
                 if update.isNewPeer {
-                    SecureLogger.debug("🆕 New peer: \(announcement.nickname)", category: .session)
+                    SecureLogger.info("🆕 New peer peer=\(peerID.id.prefix(8))… nick=\(announcement.nickname)", category: .ble)
                 } else if update.wasDisconnected {
                     if env.shouldEmitReconnectLog(peerID, now) {
-                        SecureLogger.debug("🔄 Peer \(announcement.nickname) reconnected", category: .session)
+                        SecureLogger.info("🔄 Peer reconnected peer=\(peerID.id.prefix(8))… nick=\(announcement.nickname)", category: .ble)
                     }
                 } else if let previousNickname = update.previousNickname, previousNickname != announcement.nickname {
-                    SecureLogger.debug("🔄 Peer \(peerID.id.prefix(8))… changed nickname: \(previousNickname) -> \(announcement.nickname)", category: .session)
+                    SecureLogger.debug("🔄 Peer \(peerID.id.prefix(8))… changed nickname: \(previousNickname) -> \(announcement.nickname)", category: .ble)
                 }
             }
         }

@@ -195,6 +195,8 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
         return rateLimitAllowed
     }
 
+    let spamFilter = SpamFilter()
+
     func enqueuePublicMessage(_ message: BitchatMessage, to conversationID: ConversationID) {
         enqueuedMessages.append((message.id, conversationID))
     }
@@ -412,6 +414,9 @@ struct ChatPublicConversationCoordinatorContextTests {
         let context = MockChatPublicConversationContext()
         let coordinator = ChatPublicConversationCoordinator(context: context)
         context.activeChannel = .mesh
+        // Clearing the mesh timeline writes MeshEchoSettings.clearedThrough to
+        // UserDefaults.standard; don't leak that into other tests or the host app.
+        defer { MeshEchoSettings.reset() }
 
         coordinator.clearCurrentPublicTimeline()
 
@@ -429,6 +434,7 @@ struct ChatPublicConversationCoordinatorContextTests {
 
         coordinator.clearCurrentPublicTimeline()
 
+        #expect(context.clearedConversations == [.geohash("u4pruy")])
         #expect(context.archivePurgeCount == 0)
     }
 
@@ -663,4 +669,187 @@ struct ChatPublicConversationCoordinatorContextTests {
         #expect(context.mentionNotifications.map(\.message) == ["hi @me", "yo @me"])
     }
 
+    @Test @MainActor
+    func checkForMentions_matchesGeohashSuffixAndIgnoresPrivateMessages() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        let myGeoHex = MockChatPublicConversationContext.dummyIdentity.publicKeyHex
+        let myGeoSuffix = String(myGeoHex.suffix(4))
+        let otherHex = String(repeating: "ef", count: 32)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+        context.currentGeohash = "u4pruy"
+
+        // Autocomplete geohash mention (`@me#<geoSuffix>`) must trigger a notification.
+        coordinator.checkForMentions(
+            BitchatMessage(
+                id: "geo-suffix-mention",
+                sender: "bob#efef",
+                content: "hey @me#\(myGeoSuffix)",
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: PeerID(nostr: otherHex),
+                mentions: ["me#\(myGeoSuffix)"]
+            )
+        )
+        #expect(context.mentionNotifications.map(\.message) == ["hey @me#\(myGeoSuffix)"])
+
+        // Private messages must never trigger public mention notifications.
+        coordinator.checkForMentions(
+            BitchatMessage(
+                id: "pm-mention",
+                sender: "bob",
+                content: "hey @me",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: PeerID(str: "1122334455667788"),
+                mentions: ["me"]
+            )
+        )
+        #expect(context.mentionNotifications.count == 1)
+    }
+
+    @Test @MainActor
+    func handlePublicMessage_returnsFalseWhenBlockedRateLimitedOrDuplicate() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+
+        let msg = BitchatMessage(
+            id: "pub-ret-1",
+            sender: "alice",
+            content: "hello",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "1122334455667788")
+        )
+        context.blockedMessageIDs = ["pub-ret-1"]
+        #expect(!coordinator.handlePublicMessage(msg))
+
+        context.blockedMessageIDs = []
+        context.rateLimitAllowed = false
+        #expect(!coordinator.handlePublicMessage(msg))
+
+        context.rateLimitAllowed = true
+        #expect(coordinator.handlePublicMessage(msg))
+        // Duplicate already in store returns false.
+        context.appendPublicMessage(msg, to: .mesh)
+        #expect(!coordinator.handlePublicMessage(msg))
+    }
+
+    // MARK: - Spam filter
+
+    @Test @MainActor
+    func handlePublicMessage_floodFromOneSender_hidesSpamAndItsMention() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        let words = ["apple", "bridge", "candle", "dolphin", "engine", "forest", "garden"]
+        let messages = words.enumerated().map { i, word in
+            BitchatMessage(
+                id: "flood-\(i)",
+                sender: "flooder",
+                content: "@me \(word) \(i)",
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: PeerID(str: "aabbccddeeff0011"),
+                mentions: ["me"]
+            )
+        }
+
+        for message in messages {
+            coordinator.handlePublicMessage(message)
+            coordinator.checkForMentions(message)
+        }
+
+        // A burst of 6, then the 7th is over the message budget.
+        #expect(context.enqueuedMessageIDs == (0..<6).map { "flood-\($0)" })
+        #expect(context.mentionNotifications.count == 6)
+
+        // A duplicate of the hidden message keeps its verdict.
+        coordinator.handlePublicMessage(messages[6])
+        #expect(context.enqueuedMessageIDs.count == 6)
+    }
+
+    @Test @MainActor
+    func handlePublicMessage_sameTextFromManyGeohashIdentities_hidesTheFourth() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+        context.currentGeohash = "u4pruy"
+
+        for i in 0..<5 {
+            let pubkey = String(repeating: String(format: "%02x", i + 1), count: 32)
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "swarm-\(i)",
+                content: "Free sats for everyone at freesats dot example",
+                senderPeerID: PeerID(nostr: pubkey)
+            ))
+        }
+
+        #expect(context.enqueuedMessageIDs == ["swarm-0", "swarm-1", "swarm-2"])
+    }
+
+    @Test @MainActor
+    func handlePublicMessage_ownEchoesAndLocalNotices_areNotJudged() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+
+        // Gossip replays of my own text, stamped with my peer ID.
+        for i in 0..<10 {
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "own-\(i)",
+                sender: "me",
+                content: "my own message number \(i)",
+                senderPeerID: context.myPeerID
+            ))
+        }
+        #expect(context.enqueuedMessageIDs.count == 10)
+        #expect(!context.spamFilter.wasHidden(messageID: "own-9"))
+    }
+
+    @Test @MainActor
+    func handlePublicMessage_filterOff_letsFloodThrough() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        context.spamFilter.enabled = false
+
+        for i in 0..<10 {
+            coordinator.handlePublicMessage(makePublicMessage(id: "off-\(i)", content: String(repeating: "A", count: 40) + "\(i)"))
+        }
+        #expect(context.enqueuedMessageIDs.count == 10)
+    }
+
+    @Test @MainActor
+    func clearCurrentPublicTimeline_meshPurgesArchiveButLocationPreservesMeshArchive() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+
+        // 1. Clearing a location channel clears only that location timeline and never purges mesh archives.
+        let channel = GeohashChannel(level: .city, geohash: "u4pru")
+        let geoConv = ConversationID(channelID: .location(channel))
+        context.activeChannel = .location(channel)
+        context.conversations[geoConv] = [makePublicMessage(id: "geo-1", content: "in city")]
+        context.conversations[.mesh] = [makePublicMessage(id: "mesh-1", content: "on mesh")]
+
+        coordinator.addGeohashOnlySystemMessage("live geo notice")
+        #expect(context.publicMessages(in: geoConv).last?.content == "live geo notice")
+
+        coordinator.clearCurrentPublicTimeline()
+        #expect(context.publicMessages(in: geoConv).isEmpty)
+        #expect(context.publicMessages(in: .mesh).count == 1)
+        #expect(context.archivePurgeCount == 0)
+
+        // 2. Clearing mesh clears .mesh timeline and purges archived public messages.
+        context.activeChannel = .mesh
+        coordinator.addMeshOnlySystemMessage("mesh notice")
+        #expect(context.publicMessages(in: .mesh).count == 2)
+
+        coordinator.clearCurrentPublicTimeline()
+        #expect(context.publicMessages(in: .mesh).isEmpty)
+        #expect(context.archivePurgeCount == 1)
+
+        // 3. sendPublicRaw targeting a location channel does not route over mesh transport.
+        coordinator.sendPublicRaw("hello geo", to: .location(channel))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        #expect(context.sentMeshMessages.isEmpty)
+    }
 }

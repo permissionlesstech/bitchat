@@ -90,7 +90,7 @@ final class BoardManager: ObservableObject {
         content: String,
         geohash: String,
         urgent: Bool,
-        expiryDays: Int,
+        lifetime: TimeInterval,
         nickname: String
     ) -> Bool {
         guard let trimmed = content.trimmedOrNilIfEmpty,
@@ -112,8 +112,12 @@ final class BoardManager: ObservableObject {
             cleanNickname.removeLast()
         }
         let createdAt = UInt64(max(0, now().timeIntervalSince1970) * 1000)
+        let maxLifetimeSeconds = TimeInterval(BoardWireConstants.maxLifetimeMs) / 1000
+        let safeLifetimeSeconds = lifetime.isFinite
+            ? max(1, min(lifetime, maxLifetimeSeconds))
+            : maxLifetimeSeconds
         let lifetimeMs = min(
-            UInt64(max(1, expiryDays)) * 24 * 60 * 60 * 1000,
+            UInt64((safeLifetimeSeconds * 1000).rounded()),
             BoardWireConstants.maxLifetimeMs
         )
         let expiresAt = createdAt + lifetimeMs

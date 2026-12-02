@@ -7,19 +7,13 @@
 //
 
 import Foundation
+import Observation
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
 import AppKit
 #endif
 
-/// User preference for live push-to-talk voice. One switch controls both
-/// directions: streaming your holds live, and auto-playing inbound bursts.
-/// Off means voice messages behave exactly like classic voice notes.
-///
-/// Off by default: live mode sends audio to other people before the hold is
-/// released and plays strangers' voices out of the speaker unprompted. Both
-/// are consequences someone must opt into, not discover.
 /// Per-conversation live voice speaker auto-play override.
 enum PTTAutoListenPolicy: String, CaseIterable, Identifiable {
     case automatic
@@ -51,6 +45,15 @@ enum PTTAutoListenPolicy: String, CaseIterable, Identifiable {
     }
 }
 
+/// User preference for live push-to-talk voice. One switch controls both
+/// directions: streaming your holds live, and auto-playing inbound bursts.
+/// Off means voice messages behave exactly like classic voice notes.
+/// Autoplay also needs `shouldAutoPlayInbound`: the session mute, the #mesh
+/// setting, or the chat's auto-listen policy.
+///
+/// Off by default: live mode sends audio to other people before the hold is
+/// released and plays strangers' voices out of the speaker unprompted. Both
+/// are consequences someone must opt into, not discover.
 enum PTTSettings {
     static let liveVoiceEnabledKey = "ptt.liveVoiceEnabled"
     static let toneCuesEnabledKey = "ptt.toneCuesEnabled"
@@ -101,7 +104,10 @@ enum PTTSettings {
     }
 
     static func publicAutoPlayEnabled(in defaults: UserDefaults) -> Bool {
-        defaults.object(forKey: publicAutoPlayEnabledKey) as? Bool ?? false
+        if PrivacyModeSettings.currentMode(in: defaults) == .stealth {
+            return false
+        }
+        return defaults.object(forKey: publicAutoPlayEnabledKey) as? Bool ?? false
     }
 
     static func setPublicAutoPlayEnabled(_ enabled: Bool, in defaults: UserDefaults) {
@@ -211,17 +217,19 @@ enum PTTSettings {
 
 /// Observable SwiftUI bridge over `PTTSettings` so Settings, headers, composer,
 /// and the Walkie-Talkie deck stay instantly synchronized.
+@Observable
 @MainActor
-final class PTTPreferences: ObservableObject {
+final class PTTPreferences {
     static let shared = PTTPreferences()
 
-    @Published private(set) var liveVoiceEnabled: Bool
-    @Published private(set) var toneCuesEnabled: Bool
-    @Published private(set) var publicAutoPlayEnabled: Bool
-    @Published private(set) var isAutoListenMuted: Bool
-    @Published private(set) var policyRevision: UInt64 = 0
+    private(set) var liveVoiceEnabled: Bool
+    private(set) var toneCuesEnabled: Bool
+    private(set) var publicAutoPlayEnabled: Bool
+    private(set) var isAutoListenMuted: Bool
+    private(set) var policyRevision: UInt64 = 0
 
-    private var observer: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var observer: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
 
     private init() {
         self.liveVoiceEnabled = PTTSettings.liveVoiceEnabled
@@ -237,11 +245,23 @@ final class PTTPreferences: ObservableObject {
                 self?.syncFromSettings()
             }
         }
+        privacyModeObserver = NotificationCenter.default.addObserver(
+            forName: PrivacyModeSettings.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncFromSettings()
+            }
+        }
     }
 
     deinit {
         if let observer {
             NotificationCenter.default.removeObserver(observer)
+        }
+        if let privacyModeObserver {
+            NotificationCenter.default.removeObserver(privacyModeObserver)
         }
     }
 

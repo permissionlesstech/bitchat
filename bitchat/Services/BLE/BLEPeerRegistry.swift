@@ -32,6 +32,7 @@ struct BLEPeerConnectivityChanges: Equatable {
 
 struct BLEPeerRegistry {
     private var peers: [PeerID: BLEPeerInfo] = [:]
+    private(set) var connectedCount: Int = 0
 
     var isEmpty: Bool {
         peers.isEmpty
@@ -45,12 +46,12 @@ struct BLEPeerRegistry {
         Array(peers.keys)
     }
 
-    var connectedCount: Int {
-        var count = 0
-        for peer in peers.values where peer.isConnected {
-            count += 1
+    private mutating func setPeer(_ info: BLEPeerInfo, for key: PeerID) {
+        let wasConnected = peers[key]?.isConnected ?? false
+        if wasConnected != info.isConnected {
+            connectedCount += info.isConnected ? 1 : -1
         }
-        return count
+        peers[key] = info
     }
 
     var connectedPeerIDs: [PeerID] {
@@ -77,19 +78,24 @@ struct BLEPeerRegistry {
 
     mutating func removeAll() {
         peers.removeAll()
+        connectedCount = 0
     }
 
     func info(for peerID: PeerID) -> BLEPeerInfo? {
-        peers[peerID]
+        peers[peerID.toShort()]
     }
 
     mutating func upsert(_ info: BLEPeerInfo) {
-        peers[info.peerID] = info
+        setPeer(info, for: info.peerID)
     }
 
     @discardableResult
     mutating func remove(_ peerID: PeerID) -> BLEPeerInfo? {
-        peers.removeValue(forKey: peerID)
+        guard let removed = peers.removeValue(forKey: peerID) else { return nil }
+        if removed.isConnected {
+            connectedCount -= 1
+        }
+        return removed
     }
 
     func isConnected(_ peerID: PeerID) -> Bool {
@@ -110,13 +116,13 @@ struct BLEPeerRegistry {
     }
 
     func nickname(for peerID: PeerID, connectedOnly: Bool) -> String? {
-        guard let peer = peers[peerID] else { return nil }
+        guard let peer = peers[peerID.toShort()] else { return nil }
         if connectedOnly && !peer.isConnected { return nil }
         return peer.nickname
     }
 
     func fingerprint(for peerID: PeerID) -> String? {
-        peers[peerID]?.noisePublicKey?.sha256Fingerprint()
+        peers[peerID.toShort()]?.noisePublicKey?.sha256Fingerprint()
     }
 
     func capabilities(for peerID: PeerID) -> PeerCapabilities {
@@ -128,13 +134,24 @@ struct BLEPeerRegistry {
         peers.values.filter { $0.capabilities.contains(capability) }.map(\.peerID)
     }
 
-    /// A rendezvous cell advertised by any bridge-capable peer, if one is
-    /// known — lets location-less devices join the island's rendezvous.
-    func advertisedBridgeGeohash() -> String? {
+    /// A rendezvous cell advertised by a reachable bridge-capable peer, if one
+    /// is known — lets location-less devices join the island's rendezvous.
+    /// Prefers the most recently seen reachable peer (tie-breaking by peer ID)
+    /// so selection is deterministic.
+    func advertisedBridgeGeohash(now: Date) -> String? {
         peers.values
-            .filter { $0.capabilities.contains(.bridge) }
-            .compactMap(\.bridgeGeohash)
-            .first
+            .filter {
+                $0.capabilities.contains(.bridge)
+                    && $0.bridgeGeohash != nil
+                    && isReachable($0.peerID, now: now)
+            }
+            .max { lhs, rhs in
+                if lhs.lastSeen != rhs.lastSeen {
+                    return lhs.lastSeen < rhs.lastSeen
+                }
+                return lhs.peerID.id > rhs.peerID.id
+            }?
+            .bridgeGeohash
     }
 
     func displayNicknames(selfNickname: String) -> [PeerID: String] {
@@ -164,7 +181,7 @@ struct BLEPeerRegistry {
     mutating func markDisconnected(_ peerID: PeerID) {
         guard var info = peers[peerID] else { return }
         info.isConnected = false
-        peers[peerID] = info
+        setPeer(info, for: peerID)
     }
 
     /// Flips an already-known peer to connected. Returns false when the peer
@@ -173,7 +190,7 @@ struct BLEPeerRegistry {
     mutating func markConnected(_ peerID: PeerID) -> Bool {
         guard var info = peers[peerID], !info.isConnected else { return false }
         info.isConnected = true
-        peers[peerID] = info
+        setPeer(info, for: peerID)
         return true
     }
 
@@ -223,17 +240,20 @@ struct BLEPeerRegistry {
             previousNickname: existing?.nickname
         )
 
-        peers[peerID] = BLEPeerInfo(
-            peerID: existing?.peerID ?? peerID,
-            nickname: nickname.normalizedNickname,
-            isConnected: isConnected,
-            noisePublicKey: noisePublicKey,
-            // Never drop an already-pinned signing key.
-            signingPublicKey: signingPublicKey ?? existing?.signingPublicKey,
-            isVerifiedNickname: true,
-            lastSeen: now,
-            capabilities: capabilities ?? [],
-            bridgeGeohash: bridgeGeohash
+        setPeer(
+            BLEPeerInfo(
+                peerID: existing?.peerID ?? peerID,
+                nickname: nickname.normalizedNickname,
+                isConnected: isConnected,
+                noisePublicKey: noisePublicKey,
+                // Never drop an already-pinned signing key.
+                signingPublicKey: signingPublicKey ?? existing?.signingPublicKey,
+                isVerifiedNickname: true,
+                lastSeen: now,
+                capabilities: capabilities ?? [],
+                bridgeGeohash: bridgeGeohash
+            ),
+            for: peerID
         )
 
         return update
@@ -256,13 +276,13 @@ struct BLEPeerRegistry {
                 if !state.isConnected {
                     var updated = peer
                     updated.isConnected = false
-                    peers[peerID] = updated
+                    setPeer(updated, for: peerID)
                     changes.disconnectedPeerIDs.append(peerID)
                 }
             }
 
             if !peer.isConnected && age > retention {
-                peers.removeValue(forKey: peerID)
+                _ = remove(peerID)
                 changes.removedPeers.append(BLERemovedPeer(peerID: peerID, nickname: peer.nickname))
             }
         }
@@ -320,8 +340,8 @@ final class BLEPeerRegistryStore: @unchecked Sendable {
         read { $0.capabilities(for: peerID) }
     }
 
-    func advertisedBridgeGeohash() -> String? {
-        read { $0.advertisedBridgeGeohash() }
+    func advertisedBridgeGeohash(now: Date) -> String? {
+        read { $0.advertisedBridgeGeohash(now: now) }
     }
 
     func displayNicknames(selfNickname: String) -> [PeerID: String] {
@@ -336,6 +356,17 @@ final class BLEPeerRegistryStore: @unchecked Sendable {
         read { registry in
             registry.peers(advertising: capability)
                 .filter { registry.isReachable($0, now: now) }
+        }
+    }
+
+    func verifiedReachablePeersWithNoiseKeys(now: Date) -> [(peerID: PeerID, noiseKey: Data)] {
+        read { registry in
+            registry.snapshotByID.values.compactMap { info in
+                guard info.isVerifiedNickname,
+                      let key = info.noisePublicKey,
+                      registry.isReachable(info.peerID, now: now) else { return nil }
+                return (info.peerID, key)
+            }
         }
     }
 }

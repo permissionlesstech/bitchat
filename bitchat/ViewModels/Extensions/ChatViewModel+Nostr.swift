@@ -11,11 +11,6 @@ import Foundation
 extension ChatViewModel {
 
     @MainActor
-    func resubscribeCurrentGeohash() {
-        nostrCoordinator.subscriptions.resubscribeCurrentGeohash()
-    }
-
-    @MainActor
     func ensureCurrentGeohashSubscribed() {
         nostrCoordinator.subscriptions.ensureCurrentGeohashSubscribed()
     }
@@ -61,6 +56,11 @@ extension ChatViewModel {
     }
 
     @MainActor
+    func ensureNostrMessageHandlingSubscribed() {
+        nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
+    }
+
+    @MainActor
     func findNoiseKey(for nostrPubkey: String) -> Data? {
         nostrCoordinator.inbound.findNoiseKey(for: nostrPubkey)
     }
@@ -81,8 +81,8 @@ extension ChatViewModel {
     }
 
     @MainActor
-    func startGeohashDM(withPubkeyHex hex: String) {
-        nostrCoordinator.startGeohashDM(withPubkeyHex: hex)
+    func startGeohashDM(withPubkeyHex hex: String, inGeohash geohash: String? = nil) {
+        nostrCoordinator.startGeohashDM(withPubkeyHex: hex, inGeohash: geohash)
     }
 
     @MainActor

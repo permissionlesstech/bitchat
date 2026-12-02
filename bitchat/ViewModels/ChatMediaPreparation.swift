@@ -57,6 +57,7 @@ enum ChatMediaPreparation {
             return ChatPreparedImage(outputURL: outputURL, packet: packet)
         } catch {
             try? FileManager.default.removeItem(at: outputURL)
+            ImageDownsampler.purge(url: outputURL)
             throw error
         }
     }

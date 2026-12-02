@@ -34,28 +34,46 @@ struct MeshTopologyView: View {
 
     /// Fetches a fresh model; called on appear and on manual refresh.
     let provider: @MainActor () -> MeshTopologyDisplayModel
+    var isEmbedded: Bool = false
+    var refreshToken: Int = 0
     @State private var model: MeshTopologyDisplayModel = .empty
 
     var body: some View {
-        VStack(spacing: 0) {
-            ThemedSheetHeader(
-                title: String(localized: "topology.title", defaultValue: "Mesh Topology", comment: "Title for mesh topology sheet"),
-                trailing: {
+        if isEmbedded {
+            content
+                .overlay(alignment: .topTrailing) {
                     TopBarIconButton(
                         systemImage: "arrow.clockwise",
                         accessibilityLabel: String(localized: "topology.refresh", defaultValue: "Refresh", comment: "Refresh mesh topology"),
+                        color: palette.secondary,
                         action: { model = provider() }
                     )
-                },
-                onClose: { dismiss() }
-            )
+                    .padding(10)
+                }
+                .onChange(of: refreshToken) {
+                    model = provider()
+                }
+        } else {
+            VStack(spacing: 0) {
+                ThemedSheetHeader(
+                    title: String(localized: "topology.title", defaultValue: "Mesh Topology", comment: "Title for mesh topology sheet"),
+                    trailing: {
+                        TopBarIconButton(
+                            systemImage: "arrow.clockwise",
+                            accessibilityLabel: String(localized: "topology.refresh", defaultValue: "Refresh", comment: "Refresh mesh topology"),
+                            action: { model = provider() }
+                        )
+                    },
+                    onClose: { dismiss() }
+                )
 
-            content
+                content
+            }
+            #if os(macOS)
+            .frame(width: 500, height: 520)
+            #endif
+            .themedSheetBackground()
         }
-        #if os(macOS)
-        .frame(width: 500, height: 520)
-        #endif
-        .themedSheetBackground()
     }
 
     @ViewBuilder

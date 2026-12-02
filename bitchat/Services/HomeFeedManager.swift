@@ -30,8 +30,11 @@ struct HomeFeedDependencies {
     var sendDefaultRelays: SendDefaultRelays
     var publicIdentity: () throws -> NostrIdentity?
     var ensureProfiles: @MainActor (_ pubkeys: [String]) -> Void
+    var isNetworkActivationAllowed: @MainActor () -> Bool = { true }
+    var isLocationNotesEnabled: () -> Bool = { LocationNotesSettings.enabled }
     var now: () -> Date
 
+    @MainActor
     static let live = HomeFeedDependencies(
         acquirePlaceManager: { LocationNotesPool.shared.acquire($0) },
         releasePlaceManager: { LocationNotesPool.shared.release($0) },
@@ -48,6 +51,7 @@ struct HomeFeedDependencies {
         sendDefaultRelays: { NostrRelayManager.shared.sendEvent($0) },
         publicIdentity: { try NostrIdentityBridge.shared.getCurrentNostrIdentity() },
         ensureProfiles: { NostrProfileStore.shared.ensureProfiles(for: $0) },
+        isNetworkActivationAllowed: { NetworkActivationService.shared.activationAllowed },
         now: Date.init
     )
 }
@@ -74,26 +78,51 @@ final class HomeFeedManager: ObservableObject {
     /// Cap concurrently subscribed Saved Places to keep Tor circuit/socket load bounded.
     static let maxSubscribedPlaces = 12
     private static let maxFollowingNotesInMemory = 300
+    private static let maxFollowingReplyThreads = 300
+    private static let maxFollowingRepliesPerThread = 100
+    private static let maxRequestedProfilePubkeys = 1_000
+    private static let maxDeletedFollowingIDs = 500
 
     @Published private(set) var items: [HomeFeedItem] = []
     @Published private(set) var isLoadingFollowing: Bool = false
     @Published private(set) var isSending: Bool = false
     @Published private(set) var errorMessage: String?
 
-    private let dependencies: HomeFeedDependencies
+    private nonisolated(unsafe) let dependencies: HomeFeedDependencies
     private var placeManagers: [String: LocationNotesManager] = [:]
     private var placeCancellables: [String: AnyCancellable] = [:]
+    private var settingsCancellable: AnyCancellable?
     private var followingNotes: [LocationNotesManager.Note] = []
     private var followingRepliesByRootID: [String: [LocationNotesManager.Note]] = [:]
     private var followingNoteIDs = Set<String>()
+    private var deletedFollowingIDs = Set<String>()
     private var followingSubscriptionID: String?
+    private var requestedBookmarks: [String] = []
     private var subscribedBookmarks: [String] = []
     private var subscribedFollows: [String] = []
-    private var expiryPruneTimer: Timer?
+    private nonisolated(unsafe) var expiryPruneTimer: Timer?
     private var isActive = false
+    private var rebuildScheduled = false
+    private var requestedProfilePubkeys = Set<String>()
 
     init(dependencies: HomeFeedDependencies = .live) {
         self.dependencies = dependencies
+        self.settingsCancellable = NotificationCenter.default
+            .publisher(for: LocationNotesSettings.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.isActive else { return }
+                let notesEnabled = self.dependencies.isLocationNotesEnabled()
+                if !notesEnabled {
+                    self.releaseAllPlaceManagers()
+                    self.subscribedBookmarks = []
+                    self.rebuildItems()
+                } else if self.requestedBookmarks != self.subscribedBookmarks {
+                    self.reconcilePlaceManagers(targetBookmarks: self.requestedBookmarks)
+                    self.subscribedBookmarks = self.requestedBookmarks
+                    self.rebuildItems()
+                }
+            }
     }
 
     deinit {
@@ -119,18 +148,24 @@ final class HomeFeedManager: ObservableObject {
 
     func activate(bookmarks: [String], followedPubkeys: [String]) {
         isActive = true
-        startExpiryPruneTimer()
         updateSources(bookmarks: bookmarks, followedPubkeys: followedPubkeys)
     }
 
     func updateSources(bookmarks: [String], followedPubkeys: [String]) {
         guard isActive else { return }
 
-        let normalizedBookmarks = Array(
+        let validBookmarks = Array(
             NSOrderedSet(array: bookmarks.map { $0.lowercased() }.filter { Geohash.isValidGeohash($0) })
                 .compactMap { $0 as? String }
                 .prefix(Self.maxSubscribedPlaces)
         )
+        requestedBookmarks = validBookmarks
+
+        // Respect the Location Notes privacy kill switch: when disabled, do
+        // not acquire or maintain pooled place subscriptions.
+        let normalizedBookmarks: [String] = dependencies.isLocationNotesEnabled()
+            ? validBookmarks
+            : []
         let normalizedFollows = Array(
             NSOrderedSet(array: followedPubkeys.compactMap { NostrProtocol.normalizePubkeyHex($0) })
                 .compactMap { $0 as? String }
@@ -151,16 +186,30 @@ final class HomeFeedManager: ObservableObject {
 
     func deactivate() {
         isActive = false
+        rebuildScheduled = false
         stopExpiryPruneTimer()
         releaseAllPlaceManagers()
         closeFollowingSubscription()
+        requestedBookmarks = []
         subscribedBookmarks = []
         subscribedFollows = []
+        requestedProfilePubkeys.removeAll(keepingCapacity: false)
     }
 
     func refresh() {
-        for manager in placeManagers.values {
-            manager.refresh()
+        guard isActive else { return }
+        if !dependencies.isLocationNotesEnabled() {
+            if !placeManagers.isEmpty || !subscribedBookmarks.isEmpty {
+                releaseAllPlaceManagers()
+                subscribedBookmarks = []
+            }
+        } else if requestedBookmarks != subscribedBookmarks {
+            reconcilePlaceManagers(targetBookmarks: requestedBookmarks)
+            subscribedBookmarks = requestedBookmarks
+        } else {
+            for manager in placeManagers.values {
+                manager.refresh()
+            }
         }
         resubscribeFollowing(pubkeys: subscribedFollows)
         rebuildItems()
@@ -260,6 +309,10 @@ final class HomeFeedManager: ObservableObject {
         expiresAt: Date? = nil
     ) -> Bool {
         guard let trimmed = content.trimmedOrNilIfEmpty else { return false }
+        guard dependencies.isNetworkActivationAllowed() else {
+            errorMessage = String(localized: "location_notes.error.no_relays")
+            return false
+        }
         guard let identity = try? dependencies.publicIdentity() else {
             errorMessage = String(localized: "home_feed.error.handle_required", defaultValue: "Enable your Public Handle to post globally.", comment: "Shown when attempting a global post without a persistent handle")
             return false
@@ -300,10 +353,17 @@ final class HomeFeedManager: ObservableObject {
         }
         if let identity = try? dependencies.publicIdentity(),
            item.note.pubkey.lowercased() == identity.publicKeyHex.lowercased() {
+            let targetID = item.id.lowercased()
+            if deletedFollowingIDs.count >= Self.maxDeletedFollowingIDs {
+                deletedFollowingIDs.removeAll(keepingCapacity: true)
+            }
+            deletedFollowingIDs.insert(targetID)
+            followingNoteIDs.remove(targetID)
+            followingRepliesByRootID.removeValue(forKey: targetID)
             if let deletion = try? NostrProtocol.createDeleteEvent(ofEventID: item.id, senderIdentity: identity) {
                 dependencies.sendDefaultRelays(deletion)
             }
-            followingNotes.removeAll { $0.id == item.id }
+            followingNotes.removeAll { $0.id == targetID }
             rebuildItems()
         }
     }
@@ -313,14 +373,18 @@ final class HomeFeedManager: ObservableObject {
     func resetForPanic() {
         isSending = false
         isActive = false
+        rebuildScheduled = false
         stopExpiryPruneTimer()
         releaseAllPlaceManagers()
         closeFollowingSubscription()
         followingNotes.removeAll(keepingCapacity: false)
         followingRepliesByRootID.removeAll(keepingCapacity: false)
         followingNoteIDs.removeAll(keepingCapacity: false)
+        deletedFollowingIDs.removeAll(keepingCapacity: false)
+        requestedBookmarks = []
         subscribedBookmarks = []
         subscribedFollows = []
+        requestedProfilePubkeys.removeAll(keepingCapacity: false)
         items.removeAll(keepingCapacity: false)
         isLoadingFollowing = false
         errorMessage = nil
@@ -345,7 +409,7 @@ final class HomeFeedManager: ObservableObject {
             )
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.rebuildItems()
+                self?.scheduleRebuildItems()
             }
         }
     }
@@ -388,36 +452,38 @@ final class HomeFeedManager: ObservableObject {
         let filter = NostrFilter.authorNotes(authors, since: nil, limit: 150)
 
         dependencies.subscribeDefaultRelays(filter, subID, { [weak self] event in
-            self?.ingestFollowingEvent(event)
+            guard let self, self.followingSubscriptionID == subID else { return }
+            self.ingestFollowingEvent(event)
         }, { [weak self] in
-            self?.isLoadingFollowing = false
+            guard let self, self.followingSubscriptionID == subID else { return }
+            self.isLoadingFollowing = false
         })
     }
 
     private func ingestFollowingEvent(_ event: NostrEvent) {
         guard event.kind == NostrProtocol.EventKind.textNote.rawValue else { return }
+        guard event.content.count <= 16_000 else { return }
         let normalizedID = event.id.lowercased()
-        guard !followingNoteIDs.contains(normalizedID) else { return }
+        guard !followingNoteIDs.contains(normalizedID),
+              !deletedFollowingIDs.contains(normalizedID) else { return }
 
         var geohash = ""
         var nick: String?
         var expiresAt: Date?
-        var urgent = false
         var teleported = false
         for tag in event.tags where tag.count >= 2 {
             switch tag[0].lowercased() {
             case "g":
                 if geohash.isEmpty { geohash = tag[1].lowercased() }
             case "n":
-                if nick == nil { nick = tag[1] }
+                if nick == nil { nick = tag[1].normalizedNickname.truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes).trimmedOrNilIfEmpty }
             case "expiration":
                 if expiresAt == nil, let secs = TimeInterval(tag[1]) {
                     expiresAt = Date(timeIntervalSince1970: secs)
                 }
             case "t":
                 let val = tag[1].lowercased()
-                if val == "urgent" { urgent = true }
-                else if val == "teleport" { teleported = true }
+                if val == "teleport" { teleported = true }
             default:
                 break
             }
@@ -440,7 +506,7 @@ final class HomeFeedManager: ObservableObject {
             nickname: nick,
             geohash: geohash,
             expiresAt: expiresAt,
-            isUrgent: urgent,
+            isUrgent: false,
             rootEventID: threadRef?.rootEventID,
             replyToEventID: threadRef?.replyEventID,
             powDifficulty: powDifficulty,
@@ -449,18 +515,66 @@ final class HomeFeedManager: ObservableObject {
         )
 
         if let rootID = note.rootEventID {
+            if followingRepliesByRootID[rootID] == nil,
+               followingRepliesByRootID.count >= Self.maxFollowingReplyThreads {
+                let liveNoteIDs = Set(followingNotes.map(\.id))
+                let orphans = followingRepliesByRootID.keys.filter { !liveNoteIDs.contains($0) }
+                for key in orphans.prefix(max(1, followingRepliesByRootID.count / 4)) {
+                    followingRepliesByRootID.removeValue(forKey: key)
+                }
+            }
             var thread = followingRepliesByRootID[rootID] ?? []
-            thread.append(note)
-            thread.sort { $0.createdAt < $1.createdAt }
+            var low = 0
+            var high = thread.count
+            while low < high {
+                let mid = (low + high) / 2
+                if thread[mid].createdAt <= note.createdAt {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            thread.insert(note, at: low)
+            if thread.count > Self.maxFollowingRepliesPerThread {
+                thread = Array(thread.suffix(Self.maxFollowingRepliesPerThread))
+            }
             followingRepliesByRootID[rootID] = thread
         } else {
-            followingNotes.append(note)
-            followingNotes.sort { $0.createdAt > $1.createdAt }
+            var low = 0
+            var high = followingNotes.count
+            while low < high {
+                let mid = (low + high) / 2
+                if followingNotes[mid].createdAt >= note.createdAt {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            followingNotes.insert(note, at: low)
             if followingNotes.count > Self.maxFollowingNotesInMemory {
-                followingNotes = Array(followingNotes.prefix(Self.maxFollowingNotesInMemory))
+                followingNotes.removeLast(followingNotes.count - Self.maxFollowingNotesInMemory)
             }
         }
-        rebuildItems()
+        if note.expiresAt != nil {
+            startExpiryPruneTimer()
+        }
+        scheduleRebuildItems()
+    }
+
+    private func scheduleRebuildItems() {
+        if TestEnvironment.isRunningTests {
+            rebuildItems()
+            return
+        }
+        guard !rebuildScheduled else { return }
+        rebuildScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.rebuildScheduled else { return }
+                self.rebuildScheduled = false
+                self.rebuildItems()
+            }
+        }
     }
 
     /// Drops NIP-40 expired entries from the Following cache and triggers a
@@ -540,8 +654,14 @@ final class HomeFeedManager: ObservableObject {
             for note in manager.notes {
                 if let expiresAt = note.expiresAt, expiresAt <= now { continue }
                 let pubkey = note.pubkey.lowercased()
-                authorPubkeys.insert(pubkey)
+                // Only query default relays for kind-0 profiles of followed
+                // public accounts — never query default relays for per-place
+                // ephemeral `.placePersona` pubkeys, which would link our
+                // primary-identity WebSocket to our bookmarked places & personas.
                 let isFollowed = followedSet.contains(pubkey) || (ownPublicHex == pubkey)
+                if isFollowed {
+                    authorPubkeys.insert(pubkey)
+                }
                 if let existing = mergedByID[note.id] {
                     mergedByID[note.id] = HomeFeedItem(
                         note: existing.note,
@@ -580,14 +700,38 @@ final class HomeFeedManager: ObservableObject {
             }
         }
 
-        if !authorPubkeys.isEmpty {
-            dependencies.ensureProfiles(Array(authorPubkeys))
+        var newAuthorPubkeys: [String] = []
+        for pubkey in authorPubkeys where !requestedProfilePubkeys.contains(pubkey) {
+            newAuthorPubkeys.append(pubkey)
+        }
+        if !newAuthorPubkeys.isEmpty {
+            if requestedProfilePubkeys.count + newAuthorPubkeys.count > Self.maxRequestedProfilePubkeys {
+                requestedProfilePubkeys.removeAll(keepingCapacity: true)
+            }
+            // Chunk to match NostrProfileStore's 64-key REQ cap so rebuilds with
+            // >64 newly discovered authors never silently drop the tail.
+            let batchSize = 64
+            var start = 0
+            while start < newAuthorPubkeys.count {
+                let end = min(start + batchSize, newAuthorPubkeys.count)
+                let batch = Array(newAuthorPubkeys[start..<end])
+                requestedProfilePubkeys.formUnion(batch)
+                dependencies.ensureProfiles(batch)
+                start = end
+            }
         }
 
-        items = mergedByID.values.sorted { lhs, rhs in
+        let sorted = mergedByID.values.sorted { lhs, rhs in
             if lhs.note.isUrgent != rhs.note.isUrgent { return lhs.note.isUrgent }
             if lhs.note.createdAt != rhs.note.createdAt { return lhs.note.createdAt > rhs.note.createdAt }
             return lhs.id < rhs.id
+        }
+        if items != sorted {
+            items = sorted
+        } else {
+            // Replies or reactions on existing items may have changed; notify
+            // observers without re-allocating/diffing an identical list.
+            objectWillChange.send()
         }
     }
 }

@@ -397,4 +397,29 @@ struct MessageListScrollPolicyTests {
         let shortMark = Policy.TimelineMark(contextKey: "mesh", messages: short, windowCount: 10)
         #expect(!Policy.isRenderedWindowUnchanged(since: shortMark, appendedCount: 0, windowCount: 10, in: short))
     }
+
+    @Test
+    func newestRenderedMessage_skipsConsumedReactionsAndWhitespace() {
+        let regular = message(1)
+        let whitespace = BitchatMessage(
+            id: "ws-1",
+            sender: "alice",
+            content: "   \n ",
+            timestamp: Date(timeIntervalSince1970: 2),
+            isRelay: false
+        )
+        let reactionControl = message(3)
+
+        let resolved = Policy.newestRenderedMessage(
+            in: [regular, whitespace, reactionControl],
+            consumedControlMessageIDs: [reactionControl.id]
+        )
+        #expect(resolved?.id == regular.id)
+
+        let noneRendered = Policy.newestRenderedMessage(
+            in: [whitespace, reactionControl],
+            consumedControlMessageIDs: [reactionControl.id]
+        )
+        #expect(noneRendered == nil)
+    }
 }
