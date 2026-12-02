@@ -35,6 +35,15 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         sentReadReceipts.insert(messageID).inserted
     }
 
+    private(set) var withheldReadReceipts: Set<String> = []
+
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String) -> Bool {
+        guard sentReadReceipts.insert(messageID).inserted else { return false }
+        withheldReadReceipts.insert(messageID)
+        return true
+    }
+
     @discardableResult
     func markGeoDeliveryAckSent(_ messageID: String) -> Bool {
         sentGeoDeliveryAcks.insert(messageID).inserted
@@ -1479,7 +1488,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
             messageTimestamp: Date()
         )
         #expect(context.geoReadReceipts.isEmpty)
-        #expect(context.sentReadReceipts.contains("geo-muted-rr"))
+        #expect(context.withheldReadReceipts.contains("geo-muted-rr"))
         #expect(!context.unreadPrivateMessages.contains(geoConvKey))
     }
 
@@ -1554,7 +1563,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
         context.sendReadReceiptsEnabled = false
         coordinator.handlePrivateMessage(makeIncomingMessage(id: "pm-muted-rr", senderPeerID: peerID))
         #expect(context.meshReadReceipts.isEmpty)
-        #expect(context.sentReadReceipts.contains("pm-muted-rr"))
+        #expect(context.withheldReadReceipts.contains("pm-muted-rr"))
         #expect(!context.unreadPrivateMessages.contains(peerID))
 
         // Enabled read receipts but router reports unroutable (e.g. courier mail with peer offline):

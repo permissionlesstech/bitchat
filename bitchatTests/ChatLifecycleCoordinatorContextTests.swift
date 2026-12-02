@@ -68,6 +68,15 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
         sentReadReceipts.insert(messageID).inserted
     }
 
+    private(set) var withheldReadReceipts: Set<String> = []
+
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String) -> Bool {
+        guard sentReadReceipts.insert(messageID).inserted else { return false }
+        withheldReadReceipts.insert(messageID)
+        return true
+    }
+
     func markPrivateMessagesAsRead(from peerID: PeerID) {
         ownerLevelReadPasses.append(peerID)
     }
@@ -405,6 +414,7 @@ struct ChatLifecycleCoordinatorContextTests {
         coordinator.markPrivateMessagesAsRead(from: peerID)
         #expect(context.routedReadReceipts.isEmpty)
         #expect(context.sentReadReceipts == ["in-1"])
+        #expect(context.withheldReadReceipts == ["in-1"])
 
         // Re-enabled: the withheld read stays silent; only a new read emits.
         context.sendReadReceiptsEnabled = true
@@ -414,6 +424,7 @@ struct ChatLifecycleCoordinatorContextTests {
         coordinator.markPrivateMessagesAsRead(from: peerID)
         #expect(context.routedReadReceipts.map(\.messageID) == ["in-2"])
         #expect(context.sentReadReceipts == ["in-1", "in-2"])
+        #expect(context.withheldReadReceipts == ["in-1"])
     }
 
     @Test @MainActor
@@ -462,6 +473,7 @@ struct ChatLifecycleCoordinatorContextTests {
         coordinator.markPrivateMessagesAsRead(from: convKey)
         #expect(context.geoReadReceipts.isEmpty)
         #expect(context.sentReadReceipts == ["geo-1"])
+        #expect(context.withheldReadReceipts == ["geo-1"])
 
         // Re-enabled: the withheld read stays silent; only a new read emits.
         context.sendReadReceiptsEnabled = true

@@ -77,6 +77,9 @@ private final class StubWalkieLiveContext: ChatLiveVoiceContext {
     func hasSentReadReceipt(_ messageID: String) -> Bool { false }
     @discardableResult
     func markReadReceiptSent(_ messageID: String) -> Bool { true }
+    func hasWithheldReadReceipt(_ messageID: String) -> Bool { false }
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String) -> Bool { true }
     func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {}
     func removeMessage(withID messageID: String, cleanupFile: Bool) {}
 

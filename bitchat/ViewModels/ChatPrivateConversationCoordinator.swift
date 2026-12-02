@@ -598,7 +598,7 @@ final class ChatPrivateConversationCoordinator {
             } else {
                 // Receipts are off: record the read as handled, so turning
                 // receipts on later never sends a READ for it after the fact.
-                context.markReadReceiptSent(messageId)
+                context.markReadReceiptWithheld(messageId)
             }
         }
 
@@ -747,7 +747,7 @@ final class ChatPrivateConversationCoordinator {
             if !context.sendReadReceiptsEnabled {
                 // Receipts are off: record the read as handled, so turning
                 // receipts on later never sends a READ for it after the fact.
-                context.markReadReceiptSent(processedMessage.id)
+                context.markReadReceiptWithheld(processedMessage.id)
             } else if !context.sentReadReceipts.contains(processedMessage.id) {
                 let receipt = ReadReceipt(
                     originalMessageID: processedMessage.id,

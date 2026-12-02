@@ -232,7 +232,7 @@ extension ChatViewModel {
         participantTracker.clear()
 
         // Clear read receipt tracking
-        sentReadReceipts.removeAll()
+        clearReadReceiptsForPanic()
         flushPersistedReadReceiptsSynchronously()
         deduplicationService.clearAll()
 

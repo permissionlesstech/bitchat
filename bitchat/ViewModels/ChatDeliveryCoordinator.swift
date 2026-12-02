@@ -124,7 +124,7 @@ extension ChatViewModel: ChatDeliveryContext {
             }
         }
         guard !stale.isEmpty else { return 0 }
-        sentReadReceipts.subtract(stale)
+        removeReadReceipts(stale)
         return stale.count
     }
 }

@@ -44,6 +44,10 @@ protocol ChatLiveVoiceContext: AnyObject {
     func hasSentReadReceipt(_ messageID: String) -> Bool
     @discardableResult
     func markReadReceiptSent(_ messageID: String) -> Bool
+    /// Whether the read of `messageID` was recorded with its READ withheld.
+    func hasWithheldReadReceipt(_ messageID: String) -> Bool
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String) -> Bool
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
     func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID)
@@ -570,8 +574,12 @@ final class ChatLiveVoiceCoordinator {
             // Capture read state before rekeying. The user may have read the
             // live bubble and navigated away before the finalized .m4a lands.
             // Never emit a read receipt while backgrounded/locked.
-            let wasAdoptedMessageRead = context.hasSentReadReceipt(finished.messageID)
-                || (context.isAppActive && context.selectedPrivateChatPeer == finished.peerID)
+            let isViewingNow = context.isAppActive && context.selectedPrivateChatPeer == finished.peerID
+            let wasAdoptedMessageRead = context.hasSentReadReceipt(finished.messageID) || isViewingNow
+            // A live bubble read with receipts off carries that choice to the
+            // adopted ID, unless the user reads the finished note now.
+            let withholdsAdoptedRead = !context.sendReadReceiptsEnabled
+                || (context.hasWithheldReadReceipt(finished.messageID) && !isViewingNow)
 
             // Insert first so replacing the only row in a DM never
             // transiently deletes its conversation, unread state, or current
@@ -585,10 +593,10 @@ final class ChatLiveVoiceCoordinator {
             // for the adopted stable ID now that the file has arrived.
             if wasAdoptedMessageRead,
                !context.hasSentReadReceipt(replacementID) {
-                if !context.sendReadReceiptsEnabled {
-                    // Receipts are off: record the read as handled, so turning
-                    // receipts on later never sends a READ for it.
-                    context.markReadReceiptSent(replacementID)
+                if withholdsAdoptedRead {
+                    // Record the read as handled without a READ, so turning
+                    // receipts on later never sends one for it.
+                    context.markReadReceiptWithheld(replacementID)
                 } else {
                     let receipt = ReadReceipt(
                         originalMessageID: replacementID,

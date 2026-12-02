@@ -26,6 +26,10 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     /// Returns `false` when one was already recorded — the caller must skip sending.
     @discardableResult
     func markReadReceiptSent(_ messageID: String) -> Bool
+    /// Records the read of `messageID` as handled without a READ (receipts off).
+    /// Returns `false` when the read was already recorded.
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String) -> Bool
     /// The owner-level read pass (chat manager + receipts); used for the
     /// delayed re-run after the app becomes active.
     func markPrivateMessagesAsRead(from peerID: PeerID)
@@ -72,8 +76,8 @@ extension ChatViewModel: ChatLifecycleContext {
     // `messages`, `privateMessages(for:)`, `unreadPrivateMessages`,
     // `selectedPrivateChatPeer`, `sentReadReceipts`, `nickname`, `myPeerID`,
     // `activeChannel`, `nostrKeyMapping`, `markReadReceiptSent(_:)`,
-    // `markPrivateMessagesAsRead(from:)`, `appendPrivateMessage(_:to:)`,
-    // `markPrivateChatRead(_:)`,
+    // `markReadReceiptWithheld(_:)`, `markPrivateMessagesAsRead(from:)`,
+    // `appendPrivateMessage(_:to:)`, `markPrivateChatRead(_:)`,
     // `peerNickname(for:)`, `unifiedPeer(for:)`, `noiseSessionState(for:)`,
     // the routing/ack members, and
     // `deriveNostrIdentity(forGeohash:)`
@@ -218,7 +222,7 @@ final class ChatLifecycleCoordinator {
                 // READ for it after the fact.
                 for message in context.privateMessages(for: peerID)
                 where message.senderPeerID == peerID && !message.isRelay {
-                    context.markReadReceiptSent(message.id)
+                    context.markReadReceiptWithheld(message.id)
                 }
                 return
             }
@@ -297,7 +301,7 @@ final class ChatLifecycleCoordinator {
 
             guard !context.sentReadReceipts.contains(message.id) else { continue }
             guard sendsReadReceipts else {
-                context.markReadReceiptSent(message.id)
+                context.markReadReceiptWithheld(message.id)
                 continue
             }
 

@@ -67,6 +67,7 @@ extension ChatViewModel {
             geoDMGeohashByPeerID: geoDMGeohashByPeerID,
             nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
             sentReadReceipts: sentReadReceipts,
+            withheldReadReceipts: withheldReadReceipts,
             synchronous: true
         )
     }
@@ -370,6 +371,7 @@ extension ChatViewModel {
         if !snapshot.sentReadReceipts.isEmpty {
             sentReadReceipts.formUnion(snapshot.sentReadReceipts)
         }
+        restoreWithheldReadReceipts(snapshot.withheldReadReceipts)
         let unreadSet = Set(snapshot.unreadPeerIDs)
         for (rawPeerID, messages) in snapshot.messagesByPeerID where !messages.isEmpty {
             let peerID = PeerID(str: rawPeerID)
@@ -402,7 +404,8 @@ extension ChatViewModel {
                 nostrKeyMapping: self.nostrKeyMapping,
                 geoDMGeohashByPeerID: self.geoDMGeohashByPeerID,
                 nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
-                sentReadReceipts: self.sentReadReceipts
+                sentReadReceipts: self.sentReadReceipts,
+                withheldReadReceipts: self.withheldReadReceipts
             )
             self.historyPersistTask = nil
         }
