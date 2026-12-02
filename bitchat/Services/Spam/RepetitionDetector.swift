@@ -69,6 +69,11 @@ enum RepetitionDetector {
                     pendingSpace = !out.isEmpty
                     continue
                 }
+                // NUL and the other non-whitespace controls are invisible to
+                // the scalar path. Drop them without eating a pending space.
+                if byte < 0x20 || byte == 0x7F {
+                    continue
+                }
                 if pendingSpace && out.count < maxLength - 1 { out.append(0x20) }
                 pendingSpace = false
                 let lower = (byte >= 65 && byte <= 90) ? byte &+ 32 : byte
