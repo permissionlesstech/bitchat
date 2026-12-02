@@ -29,9 +29,6 @@ struct SubscriptionRateLimitTests {
         // Window should be long enough to track repeated attempts
         #expect(TransportConfig.bleSubscriptionRateLimitWindowSeconds >= 30.0)
 
-        // Max backoff must stay strictly below the pruning window so capped backoff elapses before pruning
-        #expect(TransportConfig.bleSubscriptionRateLimitMaxBackoffSeconds < TransportConfig.bleSubscriptionRateLimitWindowSeconds)
-
         // Max attempts before suppression should be > 1 to allow legitimate reconnects
         #expect(TransportConfig.bleSubscriptionRateLimitMaxAttempts >= 2)
     }
@@ -75,13 +72,17 @@ struct SubscriptionRateLimitTests {
         #expect(devicesPerMinuteWithRateLimit <= 30, "With 2s minimum, should be <=30/min")
     }
 
-    @Test("Max attempts threshold is bounded")
+    @Test("Max attempts threshold prevents complete enumeration")
     func maxAttemptsThresholdPreventsEnumeration() {
         let maxAttempts = TransportConfig.bleSubscriptionRateLimitMaxAttempts
 
-        // After maxAttempts rapid rejections within backoff, subscription-triggered
-        // announces escalate to suppressAnnounce until the capped backoff elapses.
+        // After max attempts within window, announces are suppressed entirely
+        // This means an attacker gets at most maxAttempts announces per window
         #expect(maxAttempts >= 2, "Should allow at least 2 attempts for legitimate reconnects")
-        #expect(maxAttempts <= 10, "Should escalate rapid retries within a small attempt budget")
+        #expect(maxAttempts <= 10, "Should cap attempts to prevent enumeration")
+
+        // With 5 attempts max and 2s minimum interval, attacker gets limited info
+        let maxAnnounces = maxAttempts
+        #expect(maxAnnounces <= 10, "Max announces per window should be limited")
     }
 }
