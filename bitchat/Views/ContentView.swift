@@ -923,12 +923,11 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Matrix: classic opaque bars with dividers. Glass on iOS 17+/macOS 14+:
-    /// full-bleed message list scrolling underneath floating chrome overlays
-    /// with explicit scroll content margins, avoiding SwiftUI `.safeAreaInset`
-    /// double top-insetting on iOS while preserving full-bleed translucency.
-    /// Older OS versions without `.contentMargins` keep single-level
-    /// `.safeAreaInset` so programmatic `scrollTo` targets still clear the bar.
+    /// Matrix: opaque header and composer stacked above and below the list.
+    /// Glass: full-bleed message list scrolling underneath floating chrome
+    /// overlays with explicit scroll content margins, avoiding SwiftUI
+    /// `.safeAreaInset` double top-insetting on iOS while preserving
+    /// full-bleed translucency.
     @ViewBuilder
     private func mainContent(
         onBack: (() -> Void)?,
@@ -1170,18 +1169,13 @@ struct ContentView: View {
         }
     }
 
-    private var usesOverlayChrome: Bool {
-        usesGlassLayout
-    }
-
     private var glassTopContentInset: CGFloat {
-        guard usesOverlayChrome else { return 0 }
-        return topChromeHeight > 0 ? topChromeHeight : headerHeight + 4
+        usesGlassLayout ? topChromeHeight : 0
     }
 
     private var glassBottomContentInset: CGFloat {
-        guard usesOverlayChrome, selectedPrivatePeerID == nil else { return 0 }
-        return bottomChromeHeight > 0 ? bottomChromeHeight : 58
+        guard usesGlassLayout, selectedPrivatePeerID == nil else { return 0 }
+        return bottomChromeHeight
     }
 
     private var publicMessageList: some View {

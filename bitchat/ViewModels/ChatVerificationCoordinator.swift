@@ -84,7 +84,7 @@ extension ChatVerificationContext {
 extension ChatViewModel: ChatVerificationContext {
     // `getFingerprint(for:)`, `verifiedFingerprints`, `saveIdentityState()`,
     // `updateEncryptionStatus(for:)`, `invalidateEncryptionCache(for:)`,
-    // `notifyUIChanged()`, `unifiedPeer(for:)`, `unifiedFingerprint(for:)`,
+    // `unifiedPeer(for:)`, `unifiedFingerprint(for:)`,
     // `isVerifiedFingerprint(_:)`, `setEncryptionStatus(_:for:)`,
     // `resolveNickname(for:)`, `cachedStablePeerID(for:)`,
     // `cacheStablePeerID(_:for:)`, `noiseSessionPublicKeyData(for:)`,

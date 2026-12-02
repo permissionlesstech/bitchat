@@ -1039,8 +1039,7 @@ struct ChatDeliveryCoordinatorContextTests {
         #expect(isRead(coordinator.deliveryStatus(for: messageID)))
         // The peer-scoped router clear re-runs (idempotent: the earlier read
         // receipt already emptied this peer's retained copy), but the stale
-        // delivered ack must not downgrade the read status, release media, or
-        // notify the UI.
+        // delivered ack must not downgrade the read status or release media.
         #expect(context.peerBoundDeliveredMessages.count == 1)
         #expect(context.peerBoundDeliveredMessages[0].peerIDs == [peerID])
         #expect(context.markedDeliveredMessageIDs.isEmpty)
@@ -1059,7 +1058,7 @@ struct ChatDeliveryCoordinatorContextTests {
         #expect(isSent(context.store.conversation(for: .mesh).message(withID: "public-mock-1")?.deliveryStatus))
         #expect(context.markedDeliveredMessageIDs.isEmpty)
 
-        // Unknown message: no state change, no extra UI notification.
+        // Unknown message: no state change.
         let didUpdateUnknown = coordinator.updateMessageDeliveryStatus("missing-msg", status: .sent)
         #expect(!didUpdateUnknown)
     }
