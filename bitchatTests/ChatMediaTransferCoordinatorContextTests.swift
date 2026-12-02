@@ -503,12 +503,11 @@ struct ChatMediaTransferCoordinatorContextTests {
         coordinator.sendImage(from: sourceURL)
         #expect(await TestHelpers.waitUntil(
             { preparer.hasStarted },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         ))
 
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(
-            deadline: .now() + .milliseconds(100)
-        ) {
+        Thread.detachNewThread {
+            Thread.sleep(forTimeInterval: 0.02)
             preparer.release()
         }
         coordinator.resetForPanic()
@@ -521,7 +520,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         try? FileManager.default.removeItem(at: outputURL)
         #expect(await TestHelpers.waitUntil(
             { !FileManager.default.fileExists(atPath: outputURL.path) },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         ))
         await Task.yield()
         #expect(context.privateFileSends.isEmpty)
@@ -848,23 +847,22 @@ struct ChatMediaTransferCoordinatorContextTests {
         coordinator.sendImage(from: sourceURL)
         #expect(await TestHelpers.waitUntil(
             { preparer.hasStarted },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         ))
 
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(
-            deadline: .now() + .milliseconds(100)
-        ) {
+        Thread.detachNewThread {
+            Thread.sleep(forTimeInterval: 0.02)
             preparer.release()
         }
         coordinator.resetForPanic()
 
         #expect(await TestHelpers.waitUntil(
             { preparer.hasFinished },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         ))
         #expect(await TestHelpers.waitUntil(
             { !FileManager.default.fileExists(atPath: outputURL.path) },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         ))
         #expect(context.privateChats[peerID]?.isEmpty != false)
         #expect(context.appendedPublicMessages.isEmpty)
@@ -901,8 +899,7 @@ struct ChatMediaTransferCoordinatorContextTests {
 
         coordinator.cancelMediaSend(messageID: messageID)
         preparer.release()
-        #expect(await TestHelpers.waitUntil({ preparer.hasFinished }, timeout: TestConstants.longTimeout))
-        for _ in 0..<10 { await Task.yield() }
+        #expect(await TestHelpers.waitUntil({ preparer.hasFinished && context.cancelledTransfers == [transferId] }, timeout: TestConstants.longTimeout))
 
         #expect(context.cancelledTransfers == [transferId])
         #expect(context.privateFileSends.isEmpty)
@@ -935,8 +932,7 @@ struct ChatMediaTransferCoordinatorContextTests {
 
         coordinator.deleteMediaMessage(messageID: messageID)
         preparer.release()
-        #expect(await TestHelpers.waitUntil({ preparer.hasFinished }, timeout: TestConstants.longTimeout))
-        for _ in 0..<10 { await Task.yield() }
+        #expect(await TestHelpers.waitUntil({ preparer.hasFinished && context.cancelledTransfers == [transferId] }, timeout: TestConstants.longTimeout))
 
         #expect(context.cancelledTransfers == [transferId])
         #expect(context.broadcastFileSends.isEmpty)
@@ -1890,9 +1886,8 @@ struct ChatMediaTransferCoordinatorContextTests {
             timeout: TestConstants.settleTimeout
         ))
 
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(
-            deadline: .now() + .milliseconds(100)
-        ) {
+        Thread.detachNewThread {
+            Thread.sleep(forTimeInterval: 0.02)
             preparer.release()
         }
         coordinator.resetForPanic()
@@ -1972,84 +1967,87 @@ struct ChatMediaTransferCoordinatorContextTests {
 
     @Test @MainActor
     func sendEncryptedRemoteMedia_uploadsViaInjectedBlossomServiceAndHandlesFailure() async throws {
-        let senderIdentity = try NostrIdentity.generate()
-        let remotePeer = PeerID(nostr_: senderIdentity.publicKeyHex)
-        let suiteName = "blossom-coordinator-di-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let senderIdentity = try NostrIdentity.generate()
+            let remotePeer = PeerID(nostr_: senderIdentity.publicKeyHex)
+            let suiteName = "blossom-coordinator-di-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let statusBox = LockBox<Int>(200)
-        let uploadCount = LockBox<Int>(0)
-        let blossom = BlossomMediaService(
-            defaults: defaults,
-            dependencies: BlossomMediaDependencies(
-                awaitTorReady: { true },
-                isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in
-                    uploadCount.set(uploadCount.get() + 1)
-                    let status = statusBox.get()
-                    guard (200...299).contains(status) else {
-                        return (Data(), status)
-                    }
-                    let json = "{\"url\":\"https://blossom.primal.net/encrypted-blob-1.bin\"}"
-                    return (Data(json.utf8), status)
-                },
-                now: Date.init
-            )
-        )
-
-        let context = MockChatMediaTransferContext()
-        context.selectedPrivateChatPeer = remotePeer
-        context.bleMediaReachableOverride = false
-        context.nostrIdentityForMedia = senderIdentity
-
-        let coordinator = ChatMediaTransferCoordinator(
-            context: context,
-            prepareVoiceNotePacket: { url in
-                let bytes = Data("encrypted-remote-voice-note".utf8)
-                return BitchatFilePacket(
-                    fileName: url.lastPathComponent,
-                    fileSize: UInt64(bytes.count),
-                    mimeType: "audio/mp4",
-                    content: bytes
+            let statusBox = LockBox<Int>(200)
+            let uploadCount = LockBox<Int>(0)
+            let blossom = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in
+                        uploadCount.set(uploadCount.get() + 1)
+                        let status = statusBox.get()
+                        guard (200...299).contains(status) else {
+                            return (Data(), status)
+                        }
+                        let json = "{\"url\":\"https://blossom.primal.net/encrypted-blob-1.bin\"}"
+                        return (Data(json.utf8), status)
+                    },
+                    now: { Date() }
                 )
-            },
-            blossomMediaService: blossom
-        )
+            )
 
-        // 1. Success path: uploads via injected Blossom service, removes placeholder, and sends marker.
-        let okURL = try makeCoordinatorVoiceURL(fileName: "remote_ok.m4a")
-        defer { try? FileManager.default.removeItem(at: okURL.deletingLastPathComponent()) }
-        coordinator.sendVoiceNote(at: okURL)
+            let context = MockChatMediaTransferContext()
+            context.selectedPrivateChatPeer = remotePeer
+            context.bleMediaReachableOverride = false
+            context.nostrIdentityForMedia = senderIdentity
 
-        #expect(await TestHelpers.waitUntil(
-            { !context.sentRemoteEncryptedMediaMarkers.isEmpty },
-            timeout: TestConstants.longTimeout
-        ))
-        #expect(uploadCount.get() == 1)
-        let sent = try #require(context.sentRemoteEncryptedMediaMarkers.first)
-        #expect(sent.peerID == remotePeer)
-        let decoded = try #require(EncryptedRemoteMedia.parseMarker(from: sent.marker))
-        #expect(decoded.u == "https://blossom.primal.net/encrypted-blob-1.bin")
-        #expect(decoded.m == "audio/mp4")
-        #expect(context.outgoingMediaRemovals.count == 1)
+            let coordinator = ChatMediaTransferCoordinator(
+                context: context,
+                prepareVoiceNotePacket: { url in
+                    let bytes = Data("encrypted-remote-voice-note".utf8)
+                    return BitchatFilePacket(
+                        fileName: url.lastPathComponent,
+                        fileSize: UInt64(bytes.count),
+                        mimeType: "audio/mp4",
+                        content: bytes
+                    )
+                },
+                blossomMediaService: blossom
+            )
 
-        // 2. Failure path: HTTP 500 surfaces `.failed` delivery status on the placeholder.
-        statusBox.set(500)
-        let failURL = try makeCoordinatorVoiceURL(fileName: "remote_fail.m4a")
-        defer { try? FileManager.default.removeItem(at: failURL.deletingLastPathComponent()) }
-        coordinator.sendVoiceNote(at: failURL)
+            // 1. Success path: uploads via injected Blossom service, removes placeholder, and sends marker.
+            let okURL = try makeCoordinatorVoiceURL(fileName: "remote_ok.m4a")
+            defer { try? FileManager.default.removeItem(at: okURL.deletingLastPathComponent()) }
+            coordinator.sendVoiceNote(at: okURL)
 
-        #expect(await TestHelpers.waitUntil(
-            {
-                context.deliveryStatusUpdates.contains {
-                    if case .failed = $0.status { return true }
-                    return false
-                }
-            },
-            timeout: TestConstants.longTimeout
-        ))
-        #expect(uploadCount.get() == 1 + BlossomMediaService.defaultEncryptedBlobServerURLStrings.count)
+            #expect(await TestHelpers.waitUntil(
+                { !context.sentRemoteEncryptedMediaMarkers.isEmpty },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(uploadCount.get() == 1)
+            let sent = try #require(context.sentRemoteEncryptedMediaMarkers.first)
+            #expect(sent.peerID == remotePeer)
+            let decoded = try #require(EncryptedRemoteMedia.parseMarker(from: sent.marker))
+            #expect(decoded.u == "https://blossom.primal.net/encrypted-blob-1.bin")
+            #expect(decoded.m == "audio/mp4")
+            #expect(context.outgoingMediaRemovals.count == 1)
+            blossom.invalidateEncryptedMediaCache(for: decoded)
+
+            // 2. Failure path: HTTP 500 surfaces `.failed` delivery status on the placeholder.
+            statusBox.set(500)
+            let failURL = try makeCoordinatorVoiceURL(fileName: "remote_fail.m4a")
+            defer { try? FileManager.default.removeItem(at: failURL.deletingLastPathComponent()) }
+            coordinator.sendVoiceNote(at: failURL)
+
+            #expect(await TestHelpers.waitUntil(
+                {
+                    context.deliveryStatusUpdates.contains {
+                        if case .failed = $0.status { return true }
+                        return false
+                    }
+                },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(uploadCount.get() == 1 + BlossomMediaService.defaultEncryptedBlobServerURLStrings.count)
+        }
     }
 }
 
@@ -2159,27 +2157,10 @@ private final class PausedImagePreparer: @unchecked Sendable {
 private func makeCoordinatorTestImageURL() throws -> URL {
     let url = FileManager.default.temporaryDirectory
         .appendingPathComponent("coordinator-image-\(UUID().uuidString).png")
-    #if os(iOS)
-    let image = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16))
-        .image { context in
-            UIColor.systemBlue.setFill()
-            context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
-        }
-    guard let data = image.pngData() else {
+    let data = TestImageFixtures.makePNG(width: 16, height: 16)
+    guard !data.isEmpty else {
         throw CoordinatorImageTestError.encodingFailed
     }
-    #else
-    let image = NSImage(size: NSSize(width: 16, height: 16))
-    image.lockFocus()
-    NSColor.systemBlue.setFill()
-    NSRect(x: 0, y: 0, width: 16, height: 16).fill()
-    image.unlockFocus()
-    guard let tiff = image.tiffRepresentation,
-          let bitmap = NSBitmapImageRep(data: tiff),
-          let data = bitmap.representation(using: .png, properties: [:]) else {
-        throw CoordinatorImageTestError.encodingFailed
-    }
-    #endif
     try data.write(to: url, options: .atomic)
     return url
 }

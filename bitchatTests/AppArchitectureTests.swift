@@ -17,13 +17,16 @@ private func makeArchitectureViewModel(
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let locationManager = locationManager ?? makeArchitectureLocationManager()
+    let defaults = UserDefaults(suiteName: "AppArchitectureTests.ud.\(UUID().uuidString)")!
 
     return ChatViewModel(
         keychain: keychain,
         idBridge: idBridge,
         identityManager: identityManager,
         transport: MockTransport(),
-        locationManager: locationManager
+        locationManager: locationManager,
+        userDefaults: defaults,
+        panicMediaWipe: {}
     )
 }
 
@@ -469,45 +472,47 @@ struct AppArchitectureTests {
 
     @Test("App Info pane routing: a promised pane overrides the sticky memory, a plain present never touches it")
     @MainActor
-    func presentAppInfoPaneRouting() {
-        let viewModel = makeArchitectureViewModel()
-        let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
-        let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
+    func presentAppInfoPaneRouting() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let viewModel = makeArchitectureViewModel()
+            let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
+            let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
 
-        // The sticky pane lives in standard defaults (@AppStorage's store);
-        // restore whatever was there so this test can't leak state.
-        let key = "appInfo.selectedPane"
-        let defaults = UserDefaults.standard
-        let original = defaults.string(forKey: key)
-        defer {
-            if let original {
-                defaults.set(original, forKey: key)
-            } else {
-                defaults.removeObject(forKey: key)
+            // The sticky pane lives in standard defaults (@AppStorage's store);
+            // restore whatever was there so this test can't leak state.
+            let key = "appInfo.selectedPane"
+            let defaults = UserDefaults.standard
+            let original = defaults.string(forKey: key)
+            defer {
+                if let original {
+                    defaults.set(original, forKey: key)
+                } else {
+                    defaults.removeObject(forKey: key)
+                }
             }
+
+            // First-ever open: the logo tap passes no pane, and the absent key is
+            // what lands new users on the gentler Info default — a plain present
+            // must not create it.
+            defaults.removeObject(forKey: key)
+            chromeModel.presentAppInfo()
+            #expect(defaults.string(forKey: key) == nil)
+            #expect(chromeModel.isAppInfoPresented)
+
+            // Later opens: the logo tap keeps whatever pane the sheet was left on.
+            chromeModel.isAppInfoPresented = false
+            defaults.set(AppInfoView.Pane.info.rawValue, forKey: key)
+            chromeModel.presentAppInfo()
+            #expect(defaults.string(forKey: key) == AppInfoView.Pane.info.rawValue)
+            #expect(chromeModel.isAppInfoPresented)
+
+            // Controls that promise a pane (such as the Chats nickname button
+            // opening settings) must land there even against sticky memory.
+            chromeModel.isAppInfoPresented = false
+            chromeModel.presentAppInfo(pane: .settings)
+            #expect(defaults.string(forKey: key) == AppInfoView.Pane.settings.rawValue)
+            #expect(chromeModel.isAppInfoPresented)
         }
-
-        // First-ever open: the logo tap passes no pane, and the absent key is
-        // what lands new users on the gentler Info default — a plain present
-        // must not create it.
-        defaults.removeObject(forKey: key)
-        chromeModel.presentAppInfo()
-        #expect(defaults.string(forKey: key) == nil)
-        #expect(chromeModel.isAppInfoPresented)
-
-        // Later opens: the logo tap keeps whatever pane the sheet was left on.
-        chromeModel.isAppInfoPresented = false
-        defaults.set(AppInfoView.Pane.info.rawValue, forKey: key)
-        chromeModel.presentAppInfo()
-        #expect(defaults.string(forKey: key) == AppInfoView.Pane.info.rawValue)
-        #expect(chromeModel.isAppInfoPresented)
-
-        // Controls that promise a pane (such as the Chats nickname button
-        // opening settings) must land there even against sticky memory.
-        chromeModel.isAppInfoPresented = false
-        chromeModel.presentAppInfo(pane: .settings)
-        #expect(defaults.string(forKey: key) == AppInfoView.Pane.settings.rawValue)
-        #expect(chromeModel.isAppInfoPresented)
     }
 
     @Test("Triple-tap panic entry point only raises the confirmation dialog")
@@ -536,24 +541,26 @@ struct AppArchitectureTests {
 
     @Test("Panic wipe dismisses chrome sheets so its outcome is visible")
     @MainActor
-    func panicWipeDismissesChromePresentation() {
-        let viewModel = makeArchitectureViewModel()
-        let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
-        let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
+    func panicWipeDismissesChromePresentation() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let viewModel = makeArchitectureViewModel()
+            let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
+            let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
 
-        // The App Info danger-zone path wipes while its own sheet is up; the
-        // success message and the failed-wipe banner both render on the root
-        // timeline, so any sheet left presented would hide the one signal
-        // that says whether the wipe worked.
-        chromeModel.presentAppInfo()
-        chromeModel.presentNotices()
-        chromeModel.showFingerprint(for: PeerID(str: "peer-3"))
+            // The App Info danger-zone path wipes while its own sheet is up; the
+            // success message and the failed-wipe banner both render on the root
+            // timeline, so any sheet left presented would hide the one signal
+            // that says whether the wipe worked.
+            chromeModel.presentAppInfo()
+            chromeModel.presentNotices()
+            chromeModel.showFingerprint(for: PeerID(str: "peer-3"))
 
-        chromeModel.panicClearAllData()
+            chromeModel.panicClearAllData()
 
-        #expect(!chromeModel.isAppInfoPresented)
-        #expect(!chromeModel.isNoticesSheetPresented)
-        #expect(chromeModel.showingFingerprintFor == nil)
+            #expect(!chromeModel.isAppInfoPresented)
+            #expect(!chromeModel.isNoticesSheetPresented)
+            #expect(chromeModel.showingFingerprintFor == nil)
+        }
     }
 
     @Test("Recent chats list direct conversations with people absent from the rosters")
@@ -919,112 +926,118 @@ struct AppArchitectureTests {
 
     @Test("ComposerDraftModel manages mentions, sends, and panic reset")
     @MainActor
-    func composerDraftModelBehavior() {
-        ComposerDraftStore.replaceAllForTesting([:])
-        defer { ComposerDraftStore.replaceAllForTesting([:]) }
+    func composerDraftModelBehavior() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            ComposerDraftStore.replaceAllForTesting([:])
+            defer { ComposerDraftStore.replaceAllForTesting([:]) }
 
-        let draftModel = ComposerDraftModel()
-        draftModel.insertMention("alice")
-        #expect(draftModel.messageText == "@alice ")
+            let draftModel = ComposerDraftModel()
+            draftModel.insertMention("alice")
+            #expect(draftModel.messageText == "@alice ")
 
-        draftModel.insertMention("bob")
-        #expect(draftModel.messageText == "@alice @bob ")
+            draftModel.insertMention("bob")
+            #expect(draftModel.messageText == "@alice @bob ")
 
-        draftModel.replaceText("hello")
-        draftModel.insertMention("carol")
-        #expect(draftModel.messageText == "hello @carol ")
+            draftModel.replaceText("hello")
+            draftModel.insertMention("carol")
+            #expect(draftModel.messageText == "hello @carol ")
 
-        let sent = draftModel.takeMessageToSend()
-        #expect(sent == "hello @carol")
-        #expect(draftModel.messageText.isEmpty)
+            let sent = draftModel.takeMessageToSend()
+            #expect(sent == "hello @carol")
+            #expect(draftModel.messageText.isEmpty)
 
-        draftModel.replaceText("secret")
-        draftModel.resetForPanic()
-        #expect(draftModel.messageText.isEmpty)
-        #expect(draftModel.activeDraftKey == .mesh)
+            draftModel.replaceText("secret")
+            draftModel.resetForPanic()
+            #expect(draftModel.messageText.isEmpty)
+            #expect(draftModel.activeDraftKey == .mesh)
+        }
     }
 
     @Test("AppChromeModel runs all per-window panic preparations and survives sibling window close")
     @MainActor
-    func panicWipeRunsAllWindowPreparationsAndSurvivesSiblingClose() {
-        let viewModel = makeArchitectureViewModel()
-        let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
-        let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
+    func panicWipeRunsAllWindowPreparationsAndSurvivesSiblingClose() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let viewModel = makeArchitectureViewModel()
+            let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
+            let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
 
-        let draftA = ComposerDraftModel()
-        let draftB = ComposerDraftModel()
-        draftA.replaceText("window A sensitive draft")
-        draftB.replaceText("window B sensitive draft")
+            let draftA = ComposerDraftModel()
+            let draftB = ComposerDraftModel()
+            draftA.replaceText("window A sensitive draft")
+            draftB.replaceText("window B sensitive draft")
 
-        chromeModel.setPanicPreparation({ [weak draft = draftA] in
-            draft?.resetForPanic()
-        }, id: draftA.id)
-        chromeModel.setPanicPreparation({ [weak draft = draftB] in
-            draft?.resetForPanic()
-        }, id: draftB.id)
+            chromeModel.setPanicPreparation({ [weak draft = draftA] in
+                draft?.resetForPanic()
+            }, id: draftA.id)
+            chromeModel.setPanicPreparation({ [weak draft = draftB] in
+                draft?.resetForPanic()
+            }, id: draftB.id)
 
-        // Closing window B clears only window B's hook; window A must still wipe.
-        chromeModel.setPanicPreparation(nil, id: draftB.id)
-        chromeModel.panicClearAllData()
+            // Closing window B clears only window B's hook; window A must still wipe.
+            chromeModel.setPanicPreparation(nil, id: draftB.id)
+            chromeModel.panicClearAllData()
 
-        #expect(draftA.messageText.isEmpty)
-        #expect(draftA.activeDraftKey == .mesh)
-        #expect(draftB.messageText == "window B sensitive draft")
+            #expect(draftA.messageText.isEmpty)
+            #expect(draftA.activeDraftKey == .mesh)
+            #expect(draftB.messageText == "window B sensitive draft")
 
-        // When both windows remain open, one panic wipe clears both drafts.
-        draftA.replaceText("draft A2")
-        draftB.replaceText("draft B2")
-        chromeModel.setPanicPreparation({ [weak draft = draftB] in
-            draft?.resetForPanic()
-        }, id: draftB.id)
+            // When both windows remain open, one panic wipe clears both drafts.
+            draftA.replaceText("draft A2")
+            draftB.replaceText("draft B2")
+            chromeModel.setPanicPreparation({ [weak draft = draftB] in
+                draft?.resetForPanic()
+            }, id: draftB.id)
 
-        chromeModel.panicClearAllData()
+            chromeModel.panicClearAllData()
 
-        #expect(draftA.messageText.isEmpty)
-        #expect(draftB.messageText.isEmpty)
+            #expect(draftA.messageText.isEmpty)
+            #expect(draftB.messageText.isEmpty)
+        }
     }
 
     @Test("ComposerDraftModel isolates live drafts per window")
     @MainActor
-    func composerDraftModelIsolatesPerWindowDrafts() {
-        ComposerDraftStore.replaceAllForTesting([:])
-        defer { ComposerDraftStore.replaceAllForTesting([:]) }
+    func composerDraftModelIsolatesPerWindowDrafts() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            ComposerDraftStore.replaceAllForTesting([:])
+            defer { ComposerDraftStore.replaceAllForTesting([:]) }
 
-        let draftA = ComposerDraftModel()
-        let draftB = ComposerDraftModel()
+            let draftA = ComposerDraftModel()
+            let draftB = ComposerDraftModel()
 
-        draftA.messageText = "unsaved in window A"
-        draftB.loadInitialDraft(for: .mesh)
+            draftA.messageText = "unsaved in window A"
+            draftB.loadInitialDraft(for: .mesh)
 
-        #expect(draftA.messageText == "unsaved in window A")
-        #expect(draftB.messageText.isEmpty)
+            #expect(draftA.messageText == "unsaved in window A")
+            #expect(draftB.messageText.isEmpty)
 
-        // Switching channels in both windows saves each window's draft under its
-        // own scope instead of overwriting the shared `.mesh` key.
-        draftB.messageText = "unsaved in window B"
-        draftA.switchDraft(to: .location(geohash: "9q8yy"))
-        draftB.switchDraft(to: .location(geohash: "9q8yy"))
+            // Switching channels in both windows saves each window's draft under its
+            // own scope instead of overwriting the shared `.mesh` key.
+            draftB.messageText = "unsaved in window B"
+            draftA.switchDraft(to: .location(geohash: "9q8yy"))
+            draftB.switchDraft(to: .location(geohash: "9q8yy"))
 
-        draftA.replaceText("window A geo")
-        draftA.switchDraft(to: .mesh)
-        draftB.switchDraft(to: .mesh)
+            draftA.replaceText("window A geo")
+            draftA.switchDraft(to: .mesh)
+            draftB.switchDraft(to: .mesh)
 
-        #expect(draftA.messageText == "unsaved in window A")
-        #expect(draftB.messageText == "unsaved in window B")
+            #expect(draftA.messageText == "unsaved in window A")
+            #expect(draftB.messageText == "unsaved in window B")
 
-        ComposerDraftStore.reset()
-        draftA.loadInitialDraft(for: .mesh)
-        #expect(draftA.messageText.isEmpty)
+            ComposerDraftStore.reset()
+            draftA.loadInitialDraft(for: .mesh)
+            #expect(draftA.messageText.isEmpty)
 
-        // Deallocating a scoped draft model purges its window-scoped entries.
-        let orphanedKey = ComposerDraftStore.Key.location(geohash: "u4pruy")
-        var scopedModel: ComposerDraftModel? = ComposerDraftModel()
-        let orphanedID = scopedModel!.id
-        scopedModel?.replaceText("temp window draft")
-        scopedModel?.switchDraft(to: orphanedKey)
-        #expect(ComposerDraftStore.load(.mesh, scope: orphanedID) == "temp window draft")
-        scopedModel = nil
-        #expect(ComposerDraftStore.load(.mesh, scope: orphanedID).isEmpty)
+            // Deallocating a scoped draft model purges its window-scoped entries.
+            let orphanedKey = ComposerDraftStore.Key.location(geohash: "u4pruy")
+            var scopedModel: ComposerDraftModel? = ComposerDraftModel()
+            let orphanedID = scopedModel!.id
+            scopedModel?.replaceText("temp window draft")
+            scopedModel?.switchDraft(to: orphanedKey)
+            #expect(ComposerDraftStore.load(.mesh, scope: orphanedID) == "temp window draft")
+            scopedModel = nil
+            #expect(ComposerDraftStore.load(.mesh, scope: orphanedID).isEmpty)
+        }
     }
 
     @Test("ComposerAutocompleteModel isolates open mention suggestions and completion to the owning window")
@@ -1106,60 +1119,63 @@ struct AppArchitectureTests {
     @Test("ComposerDraftModel cancels pending autocomplete debounce across draft lifecycle transitions")
     @MainActor
     func composerDraftModelCancelsPendingAutocompleteDebounceOnLifecycleTransitions() async {
-        ComposerDraftStore.replaceAllForTesting([:])
-        defer { ComposerDraftStore.replaceAllForTesting([:]) }
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            ComposerDraftStore.replaceAllForTesting([:])
+            defer { ComposerDraftStore.replaceAllForTesting([:]) }
 
-        let viewModel = makeArchitectureViewModel()
-        guard let transport = viewModel.meshService as? MockTransport else {
-            Issue.record("Expected ChatViewModel meshService to be a MockTransport in architecture tests")
-            return
-        }
-        let peerID = PeerID(str: "0011223344556688")
-        transport.peerNicknames[peerID] = "alice"
-        transport.updatePeerSnapshots([
-            makeArchitectureSnapshot(
-                peerID: peerID,
-                nickname: "alice",
-                connected: true,
-                noisePublicKey: Data(repeating: 0x22, count: 32)
-            )
-        ])
-        let autocompleteModel = ComposerAutocompleteModel(chatViewModel: viewModel)
-        let draftModel = ComposerDraftModel(autocompleteDebounceDuration: .milliseconds(30))
+            let viewModel = makeArchitectureViewModel()
+            guard let transport = viewModel.meshService as? MockTransport else {
+                Issue.record("Expected ChatViewModel meshService to be a MockTransport in architecture tests")
+                return
+            }
+            let peerID = PeerID(str: "0011223344556688")
+            transport.peerNicknames[peerID] = "alice"
+            transport.updatePeerSnapshots([
+                makeArchitectureSnapshot(
+                    peerID: peerID,
+                    nickname: "alice",
+                    connected: true,
+                    noisePublicKey: Data(repeating: 0x22, count: 32)
+                )
+            ])
+            let autocompleteModel = ComposerAutocompleteModel(chatViewModel: viewModel)
+            let draftModel = ComposerDraftModel(autocompleteDebounceDuration: .milliseconds(30))
 
-        // Baseline sanity check: without cancellation, the 30ms debounce fires.
-        draftModel.replaceText("@a")
-        draftModel.scheduleAutocompleteUpdate(for: "@a", in: autocompleteModel)
-        await waitUntil { autocompleteModel.showAutocomplete }
-        #expect(autocompleteModel.autocompleteSuggestions == ["@alice"])
-        autocompleteModel.dismissAutocomplete()
-        await waitUntil { !autocompleteModel.showAutocomplete }
-
-        func assertDebounceCancelled(after transition: () -> Void) async {
+            // Baseline sanity check: without cancellation, the 30ms debounce fires.
+            draftModel.replaceText("@a")
             draftModel.scheduleAutocompleteUpdate(for: "@a", in: autocompleteModel)
-            transition()
-            try? await Task.sleep(nanoseconds: 80_000_000)
-            #expect(!autocompleteModel.showAutocomplete)
-        }
+            await waitUntil { autocompleteModel.showAutocomplete }
+            #expect(autocompleteModel.autocompleteSuggestions == ["@alice"])
+            autocompleteModel.dismissAutocomplete()
+            await waitUntil { !autocompleteModel.showAutocomplete }
 
-        draftModel.replaceText("@a")
-        await assertDebounceCancelled {
-            _ = draftModel.takeMessageToSend()
-        }
+            @MainActor
+            func assertDebounceCancelled(after transition: () -> Void) async {
+                draftModel.scheduleAutocompleteUpdate(for: "@a", in: autocompleteModel)
+                transition()
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                #expect(!autocompleteModel.showAutocomplete)
+            }
 
-        draftModel.replaceText("@a")
-        await assertDebounceCancelled {
-            draftModel.switchDraft(to: .location(geohash: "9q8yy"))
-        }
+            draftModel.replaceText("@a")
+            await assertDebounceCancelled {
+                _ = draftModel.takeMessageToSend()
+            }
 
-        draftModel.replaceText("@a")
-        await assertDebounceCancelled {
-            draftModel.loadInitialDraft(for: .mesh)
-        }
+            draftModel.replaceText("@a")
+            await assertDebounceCancelled {
+                draftModel.switchDraft(to: .location(geohash: "9q8yy"))
+            }
 
-        draftModel.replaceText("@a")
-        await assertDebounceCancelled {
-            draftModel.replaceText("replaced")
+            draftModel.replaceText("@a")
+            await assertDebounceCancelled {
+                draftModel.loadInitialDraft(for: .mesh)
+            }
+
+            draftModel.replaceText("@a")
+            await assertDebounceCancelled {
+                draftModel.replaceText("replaced")
+            }
         }
     }
 

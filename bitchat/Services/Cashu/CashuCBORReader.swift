@@ -40,7 +40,10 @@ struct CashuCBORReader {
             maxDepth = 15
             maxContainerCount = 10_000
         case .wallet:
-            itemsRemaining = 2_048
+            // Up to 256 V4 proofs with NUT-12 DLEQ (`e`, `s`, `r`) consume 15 CBOR items
+            // per proof (plus up to 5 items per keyset group and root metadata), so 8,192
+            // comfortably accommodates every valid 256-proof token while bounding DoS cost.
+            itemsRemaining = 8_192
             maxDepth = 12
             maxContainerCount = 2_048
         }

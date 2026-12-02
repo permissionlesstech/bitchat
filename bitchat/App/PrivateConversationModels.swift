@@ -185,6 +185,8 @@ final class PrivateConversationModel {
     @ObservationIgnored private let nostrIdentityBridge: NostrIdentityBridge
     @ObservationIgnored private let nostrRelayManager: NostrRelayManager
     @ObservationIgnored private let networkActivationService: NetworkActivationService
+    @ObservationIgnored private let linkingService: DeviceLinkingService
+    @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
@@ -203,6 +205,8 @@ final class PrivateConversationModel {
         nostrIdentityBridge: NostrIdentityBridge? = nil,
         nostrRelayManager: NostrRelayManager? = nil,
         networkActivationService: NetworkActivationService? = nil,
+        linkingService: DeviceLinkingService? = nil,
+        notificationCenter: NotificationCenter = .default,
         hasLinkedDevicesProvider: (@MainActor () -> Bool)? = nil
     ) {
         self.chatViewModel = chatViewModel
@@ -215,13 +219,17 @@ final class PrivateConversationModel {
         self.nostrIdentityBridge = nostrIdentityBridge ?? .shared
         self.nostrRelayManager = nostrRelayManager ?? .shared
         self.networkActivationService = networkActivationService ?? .shared
-        self.hasLinkedDevicesProvider = hasLinkedDevicesProvider ?? { DeviceLinkingService.shared.hasLinkedDevices }
+        let resolvedLinkingService = linkingService ?? .shared
+        self.linkingService = resolvedLinkingService
+        self.notificationCenter = notificationCenter
+        self.hasLinkedDevicesProvider = hasLinkedDevicesProvider ?? { resolvedLinkingService.hasLinkedDevices }
         let initialPeerID = conversations.selectedPrivatePeerID
         self.selectedPeerID = initialPeerID
         self.selectedHeaderState = initialPeerID.flatMap { peerID in
             makeHeaderState(for: peerID)
         }
 
+        _ = refreshMultiDeviceSelfCopySync()
         bind()
     }
 
@@ -321,15 +329,33 @@ final class PrivateConversationModel {
         return invite.universalURL
     }
 
+    @discardableResult
+    func refreshMultiDeviceSelfCopySync() -> Bool {
+        let isEnabled = hasLinkedDevicesProvider()
+        let linkedDevicesProvider = hasLinkedDevicesProvider
+        chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = isEnabled
+            ? { linkedDevicesProvider() }
+            : { false }
+        settingsRevision &+= 1
+        return isEnabled
+    }
+
     func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
+        let currentNostrPubkey = (try? nostrIdentityBridge.getCurrentNostrIdentity())?.publicKeyHex.lowercased()
+        if let previousPubkey = previousNostrIdentity?.publicKeyHex.lowercased(),
+           previousPubkey != currentNostrPubkey {
+            chatViewModel.nostrPeerRouteStore.wipe()
+            chatViewModel.encryptedHistoryStore.wipe()
+            conversations.clearAll()
+        }
+        chatViewModel.invalidateCachedGeohashIdentity()
         if let ble = chatViewModel.meshService as? BLEService {
             ble.reloadIdentityFromKeychain()
         }
+        BridgeCourierService.shared.refresh()
+        chatViewModel.syncDirectNostrRoutes()
         chatViewModel.nostrCoordinator.subscriptions.replaceNostrMessageHandlingSubscription()
-        let linkedDevicesProvider = hasLinkedDevicesProvider
-        chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
-            linkedDevicesProvider()
-        }
+        _ = refreshMultiDeviceSelfCopySync()
         pushWakeupService.syncExtensionBridgeIfAvailable()
         let pushService = pushWakeupService
         Task {
@@ -649,6 +675,14 @@ final class PrivateConversationModel {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshSelectedConversation()
+            }
+            .store(in: &cancellables)
+
+        notificationCenter.publisher(for: DeviceLinkingService.didChangeNotification, object: linkingService)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    _ = self?.refreshMultiDeviceSelfCopySync()
+                }
             }
             .store(in: &cancellables)
     }

@@ -47,6 +47,8 @@ struct VoiceBurstPacket: Equatable {
     private static let baseHeaderSize = burstIDSize + 2 + 1
     /// Sanity cap on frames per packet; real packets carry 1-2 frames.
     static let maxFramesPerPacket = 8
+    /// Maximum byte length of a single AAC frame (`8,191 - 7 = 8,184`), matching the 13-bit ADTS frame limit.
+    static let maxFrameBytes = ADTSFramer.maxAACFramePayloadBytes
 
     private enum Flags {
         static let start: UInt8 = 0x01
@@ -70,7 +72,7 @@ struct VoiceBurstPacket: Equatable {
         if case .frames(let frames) = kind {
             guard !frames.isEmpty,
                   frames.count <= Self.maxFramesPerPacket,
-                  frames.allSatisfy({ !$0.isEmpty && $0.count <= Int(UInt16.max) })
+                  frames.allSatisfy({ !$0.isEmpty && $0.count <= Self.maxFrameBytes })
             else { return nil }
         }
         self.burstID = burstID
@@ -136,17 +138,19 @@ struct VoiceBurstPacket: Equatable {
         let kind: Kind
         switch kindFlags {
         case Flags.start:
-            guard let codecByte = payload.first,
+            guard payload.count == 1,
+                  let codecByte = payload.first,
                   let codec = VoiceBurstCodec(rawValue: codecByte)
             else { return nil }
             kind = .start(codec: codec)
         case Flags.end:
-            guard payload.count >= 6,
+            guard payload.count == 6,
                   let total: UInt16 = payload.prefix(2).readBigEndian(),
                   let duration: UInt32 = payload.dropFirst(2).prefix(4).readBigEndian()
             else { return nil }
             kind = .end(totalDataPackets: total, durationMs: duration)
         case Flags.canceled:
+            guard payload.isEmpty else { return nil }
             kind = .canceled
         case 0:
             var frames: [Data] = []
@@ -156,6 +160,7 @@ struct VoiceBurstPacket: Equatable {
                 let length = (Int(payload[offset]) << 8) | Int(payload[payload.index(after: offset)])
                 offset = payload.index(offset, offsetBy: 2)
                 guard length > 0,
+                      length <= maxFrameBytes,
                       payload.distance(from: offset, to: payload.endIndex) >= length,
                       frames.count < maxFramesPerPacket
                 else { return nil }

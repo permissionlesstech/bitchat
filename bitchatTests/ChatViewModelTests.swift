@@ -17,10 +17,11 @@ import BitFoundation
 @MainActor
 private func makeTestableViewModel(
     keychain injectedKeychain: MockKeychain? = nil,
-    panicMediaWipe: (() throws -> Void)? = nil,
+    panicMediaWipe: (() throws -> Void)? = {},
     panicRecoveryOperations: PanicRecoveryOperations? = nil,
     panicNetworkLifecycle: PanicNetworkLifecycle = .noop,
-    locationManager: LocationChannelManager = .shared,
+    locationManager: LocationChannelManager? = nil,
+    userDefaults: UserDefaults? = nil,
     encryptedHistoryStore: EncryptedHistoryStore? = nil
 ) -> (viewModel: ChatViewModel, transport: MockTransport) {
     let keychain = injectedKeychain ?? MockKeychain()
@@ -28,13 +29,22 @@ private func makeTestableViewModel(
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let transport = MockTransport()
+    let resolvedDefaults = userDefaults ?? UserDefaults(suiteName: "ChatViewModelTests.ud.\(UUID().uuidString)")!
+    let resolvedLocationManager: LocationChannelManager
+    if let locationManager {
+        resolvedLocationManager = locationManager
+    } else {
+        let locDefaults = UserDefaults(suiteName: "ChatViewModelTests.loc.\(UUID().uuidString)")!
+        resolvedLocationManager = LocationChannelManager(storage: locDefaults)
+    }
 
     let viewModel = ChatViewModel(
         keychain: keychain,
         idBridge: idBridge,
         identityManager: identityManager,
         transport: transport,
-        locationManager: locationManager,
+        locationManager: resolvedLocationManager,
+        userDefaults: resolvedDefaults,
         encryptedHistoryStore: encryptedHistoryStore,
         panicMediaWipe: panicMediaWipe,
         panicRecoveryOperations: panicRecoveryOperations,
@@ -67,7 +77,9 @@ struct ChatViewModelInitializationTests {
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: MockIdentityManager(keychain),
             transport: MockTransport(),
-            userDefaults: defaults
+            locationManager: LocationChannelManager(storage: defaults),
+            userDefaults: defaults,
+            panicMediaWipe: {}
         )
 
         for key in retiredKeys {
@@ -217,11 +229,18 @@ struct ChatViewModelIdentityTests {
         let idBridge = NostrIdentityBridge(keychain: keychainHelper)
         let identityManager = MockIdentityManager(keychain)
         let transport = MockTransport()
+        let suiteName = "ChatViewModelTests.petname.\(UUID().uuidString)"
+        let storage = UserDefaults(suiteName: suiteName) ?? .standard
+        storage.removePersistentDomain(forName: suiteName)
+        defer { storage.removePersistentDomain(forName: suiteName) }
         let viewModel = ChatViewModel(
             keychain: keychain,
             idBridge: idBridge,
             identityManager: identityManager,
-            transport: transport
+            transport: transport,
+            locationManager: LocationChannelManager(storage: storage),
+            userDefaults: storage,
+            panicMediaWipe: {}
         )
         let peerID = PeerID(str: "00000000000000d3")
         let fingerprint = "fingerprint-petname"
@@ -774,8 +793,8 @@ struct ChatViewModelFormattingTests {
             )
             let url = try #require(URL(string: expected))
 
-            #expect(viewModel.formatMessageAsText(message, colorScheme: .dark).runs.first?.link == url)
-            #expect(viewModel.formatMessageHeader(message, colorScheme: .dark).runs.first?.link == url)
+            #expect(viewModel.formatMessageAsText(message, colorScheme: .dark).runs.first?.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] == url)
+            #expect(viewModel.formatMessageHeader(message, colorScheme: .dark).runs.first?.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] == url)
         }
     }
 }
@@ -1184,8 +1203,11 @@ struct ChatViewModelPrivateChatTests {
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: MockIdentityManager(keychain),
             transport: transport,
+            locationManager: LocationChannelManager(storage: defaults),
+            userDefaults: defaults,
             readReceiptsDefaults: defaults,
-            encryptedHistoryStore: historyStore
+            encryptedHistoryStore: historyStore,
+            panicMediaWipe: {}
         )
 
         // Legacy plaintext key must be scrubbed on startup.
@@ -1255,8 +1277,11 @@ struct ChatViewModelPrivateChatTests {
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: MockIdentityManager(keychain),
             transport: transport2,
+            locationManager: LocationChannelManager(storage: defaults),
+            userDefaults: defaults,
             readReceiptsDefaults: defaults,
-            encryptedHistoryStore: historyStore2
+            encryptedHistoryStore: historyStore2,
+            panicMediaWipe: {}
         )
         #expect(await TestHelpers.waitUntil({ viewModel2.hasSentReadReceipt("namesake-delivered") }))
         viewModel2.startPrivateChat(with: peerID)
@@ -1285,7 +1310,10 @@ struct ChatViewModelPrivateChatTests {
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: MockIdentityManager(keychain),
             transport: transport,
-            readReceiptsDefaults: defaults
+            locationManager: LocationChannelManager(storage: defaults),
+            userDefaults: defaults,
+            readReceiptsDefaults: defaults,
+            panicMediaWipe: {}
         )
 
         // Stealth mode scrubs legacy plaintext key and does NOT load it.
@@ -1370,19 +1398,21 @@ struct ChatViewModelPrivateChatTests {
     }
 
     @Test @MainActor
-    func canSendGeohashReadReceipt_requiresConnectedDMRelaySoOfflineReadsStayRetryable() {
-        let (viewModel, _) = makeTestableViewModel()
-        #expect(viewModel.networkActivationAllowed)
-        #expect(!NostrRelayManager.shared.isDMRelayConnected)
-        #expect(!viewModel.canSendGeohashReadReceipt)
+    func canSendGeohashReadReceipt_requiresConnectedDMRelaySoOfflineReadsStayRetryable() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let (viewModel, _) = makeTestableViewModel()
+            #expect(viewModel.networkActivationAllowed)
+            #expect(!NostrRelayManager.shared.isDMRelayConnected)
+            #expect(!viewModel.canSendGeohashReadReceipt)
 
-        // Failed panic recovery also keeps GeoDM read receipts blocked.
-        let blockedKeychain = MockKeychain()
-        blockedKeychain.simulatedDeleteAllResult = false
-        let (blockedViewModel, _) = makeTestableViewModel(keychain: blockedKeychain)
-        _ = blockedViewModel.panicClearAllData()
-        #expect(!blockedViewModel.networkActivationAllowed)
-        #expect(!blockedViewModel.canSendGeohashReadReceipt)
+            // Failed panic recovery also keeps GeoDM read receipts blocked.
+            let blockedKeychain = MockKeychain()
+            blockedKeychain.simulatedDeleteAllResult = false
+            let (blockedViewModel, _) = makeTestableViewModel(keychain: blockedKeychain)
+            _ = blockedViewModel.panicClearAllData()
+            #expect(!blockedViewModel.networkActivationAllowed)
+            #expect(!blockedViewModel.canSendGeohashReadReceipt)
+        }
     }
 
     @Test @MainActor
@@ -1638,10 +1668,8 @@ struct ChatViewModelBluetoothTests {
 
         transport.simulateBluetoothStateChange(.poweredOff)
 
-        // Give time for async processing
-        try? await Task.sleep(nanoseconds: 100_000_000)
-
-        #expect(viewModel.showBluetoothAlert)
+        let shown = await TestHelpers.waitUntil({ viewModel.showBluetoothAlert })
+        #expect(shown)
     }
 
     @Test @MainActor
@@ -1650,10 +1678,8 @@ struct ChatViewModelBluetoothTests {
 
         transport.simulateBluetoothStateChange(.unauthorized)
 
-        // Give time for async processing
-        try? await Task.sleep(nanoseconds: 100_000_000)
-
-        #expect(viewModel.showBluetoothAlert)
+        let shown = await TestHelpers.waitUntil({ viewModel.showBluetoothAlert })
+        #expect(shown)
     }
 }
 
@@ -2453,65 +2479,67 @@ struct ChatViewModelPrivateMediaDeletionTests {
     }
 
     @Test @MainActor
-    func panicInvalidatesActiveAndQueuedPrivateChatClears() {
-        let (viewModel, transport) = makeTestableViewModel()
-        transport.deferDeletedPrivateMediaPersistence = true
-        let firstPeerID = PeerID(str: String(repeating: "4", count: 64))
-        let secondPeerID = PeerID(str: String(repeating: "5", count: 64))
-        let firstID = "media-\(String(repeating: "6", count: 32))"
-        let secondID = "media-\(String(repeating: "7", count: 32))"
-        viewModel.seedPrivateChat([
-            privateMediaMessage(
-                id: firstID,
-                sender: "First",
-                senderPeerID: firstPeerID,
-                recipient: viewModel.nickname,
-                filename: "first-pre-panic.jpg"
-            )
-        ], for: firstPeerID)
-        viewModel.seedPrivateChat([
-            privateMediaMessage(
-                id: secondID,
-                sender: "Second",
-                senderPeerID: secondPeerID,
-                recipient: viewModel.nickname,
-                filename: "second-pre-panic.jpg"
-            )
-        ], for: secondPeerID)
+    func panicInvalidatesActiveAndQueuedPrivateChatClears() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+            transport.deferDeletedPrivateMediaPersistence = true
+            let firstPeerID = PeerID(str: String(repeating: "4", count: 64))
+            let secondPeerID = PeerID(str: String(repeating: "5", count: 64))
+            let firstID = "media-\(String(repeating: "6", count: 32))"
+            let secondID = "media-\(String(repeating: "7", count: 32))"
+            viewModel.seedPrivateChat([
+                privateMediaMessage(
+                    id: firstID,
+                    sender: "First",
+                    senderPeerID: firstPeerID,
+                    recipient: viewModel.nickname,
+                    filename: "first-pre-panic.jpg"
+                )
+            ], for: firstPeerID)
+            viewModel.seedPrivateChat([
+                privateMediaMessage(
+                    id: secondID,
+                    sender: "Second",
+                    senderPeerID: secondPeerID,
+                    recipient: viewModel.nickname,
+                    filename: "second-pre-panic.jpg"
+                )
+            ], for: secondPeerID)
 
-        viewModel.clearPrivateChat(firstPeerID)
-        viewModel.clearPrivateChat(secondPeerID)
-        #expect(
-            transport.deletedPrivateMediaMessageIDBatches == [[firstID]]
-        )
-
-        _ = viewModel.panicClearAllData(restartServices: false)
-        viewModel.seedPrivateChat([
-            privateMediaMessage(
-                id: firstID,
-                sender: "First",
-                senderPeerID: firstPeerID,
-                recipient: viewModel.nickname,
-                filename: "first-post-panic.jpg"
+            viewModel.clearPrivateChat(firstPeerID)
+            viewModel.clearPrivateChat(secondPeerID)
+            #expect(
+                transport.deletedPrivateMediaMessageIDBatches == [[firstID]]
             )
-        ], for: firstPeerID)
-        viewModel.seedPrivateChat([
-            privateMediaMessage(
-                id: secondID,
-                sender: "Second",
-                senderPeerID: secondPeerID,
-                recipient: viewModel.nickname,
-                filename: "second-post-panic.jpg"
+
+            _ = viewModel.panicClearAllData(restartServices: false)
+            viewModel.seedPrivateChat([
+                privateMediaMessage(
+                    id: firstID,
+                    sender: "First",
+                    senderPeerID: firstPeerID,
+                    recipient: viewModel.nickname,
+                    filename: "first-post-panic.jpg"
+                )
+            ], for: firstPeerID)
+            viewModel.seedPrivateChat([
+                privateMediaMessage(
+                    id: secondID,
+                    sender: "Second",
+                    senderPeerID: secondPeerID,
+                    recipient: viewModel.nickname,
+                    filename: "second-post-panic.jpg"
+                )
+            ], for: secondPeerID)
+
+            transport.resolveNextDeletedPrivateMediaPersistence(true)
+
+            #expect(
+                transport.deletedPrivateMediaMessageIDBatches == [[firstID]]
             )
-        ], for: secondPeerID)
-
-        transport.resolveNextDeletedPrivateMediaPersistence(true)
-
-        #expect(
-            transport.deletedPrivateMediaMessageIDBatches == [[firstID]]
-        )
-        #expect(viewModel.privateChats[firstPeerID]?.map(\.id) == [firstID])
-        #expect(viewModel.privateChats[secondPeerID]?.map(\.id) == [secondID])
+            #expect(viewModel.privateChats[firstPeerID]?.map(\.id) == [firstID])
+            #expect(viewModel.privateChats[secondPeerID]?.map(\.id) == [secondID])
+        }
     }
 
     private func privateMediaMessage(
@@ -2536,98 +2564,107 @@ struct ChatViewModelPrivateMediaDeletionTests {
 
 // MARK: - Panic Clear Tests
 
+@Suite(.serialized)
 struct ChatViewModelPanicTests {
 
     @Test @MainActor
-    func panicClearAllData_turnsLiveVoiceBackOff() {
-        let defaults = UserDefaults.standard
-        let previous = defaults.object(forKey: PTTSettings.liveVoiceEnabledKey)
-        defer {
-            if let previous {
-                defaults.set(previous, forKey: PTTSettings.liveVoiceEnabledKey)
-            } else {
-                defaults.removeObject(forKey: PTTSettings.liveVoiceEnabledKey)
+    func panicClearAllData_turnsLiveVoiceBackOff() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let defaults = UserDefaults.standard
+            let previous = defaults.object(forKey: PTTSettings.liveVoiceEnabledKey)
+            defer {
+                if let previous {
+                    defaults.set(previous, forKey: PTTSettings.liveVoiceEnabledKey)
+                } else {
+                    defaults.removeObject(forKey: PTTSettings.liveVoiceEnabledKey)
+                }
             }
+            PTTSettings.liveVoiceEnabled = true
+            let (viewModel, _) = makeTestableViewModel(userDefaults: defaults)
+            // Every other test replaces the coordinator's switch reader, so this is
+            // the one check that its default follows the stored setting.
+            #expect(viewModel.liveVoiceCoordinator.liveVoiceEnabled())
+
+            viewModel.panicClearAllData()
+
+            // A wiped device comes back like a fresh install: not streaming holds
+            // and not auto-playing strangers.
+            #expect(!viewModel.liveVoiceCoordinator.liveVoiceEnabled())
         }
-        PTTSettings.liveVoiceEnabled = true
-        let (viewModel, _) = makeTestableViewModel()
-        // Every other test replaces the coordinator's switch reader, so this is
-        // the one check that its default follows the stored setting.
-        #expect(viewModel.liveVoiceCoordinator.liveVoiceEnabled())
-
-        viewModel.panicClearAllData()
-
-        // A wiped device comes back like a fresh install: not streaming holds
-        // and not auto-playing strangers.
-        #expect(!viewModel.liveVoiceCoordinator.liveVoiceEnabled())
     }
 
     @Test @MainActor
-    func panicClearAllData_finishesMediaWipeBeforeReturning() {
-        var wipeFinished = false
-        let (viewModel, _) = makeTestableViewModel(panicMediaWipe: {
-            wipeFinished = true
-        })
+    func panicClearAllData_finishesMediaWipeBeforeReturning() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var wipeFinished = false
+            let (viewModel, _) = makeTestableViewModel(panicMediaWipe: {
+                wipeFinished = true
+            })
 
-        viewModel.panicClearAllData()
+            viewModel.panicClearAllData()
 
-        #expect(wipeFinished)
+            #expect(wipeFinished)
+        }
     }
 
     @Test @MainActor
-    func panicClearAllData_stopsNetworkBeforeWipeAndRestartsAfterCommit() {
-        var events: [String] = []
-        let lifecycle = PanicNetworkLifecycle(
-            stop: { events.append("stop") },
-            restart: { events.append("restart") }
-        )
-        let (viewModel, _) = makeTestableViewModel(
-            panicMediaWipe: { events.append("wipe") },
-            panicNetworkLifecycle: lifecycle
-        )
+    func panicClearAllData_stopsNetworkBeforeWipeAndRestartsAfterCommit() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var events: [String] = []
+            let lifecycle = PanicNetworkLifecycle(
+                stop: { events.append("stop") },
+                restart: { events.append("restart") }
+            )
+            let (viewModel, _) = makeTestableViewModel(
+                panicMediaWipe: { events.append("wipe") },
+                panicNetworkLifecycle: lifecycle
+            )
 
-        let completed = viewModel.panicClearAllData()
+            let completed = viewModel.panicClearAllData()
 
-        #expect(completed)
-        #expect(events == ["stop", "wipe", "restart"])
-        #expect(viewModel.networkActivationAllowed)
+            #expect(completed)
+            #expect(events == ["stop", "wipe", "restart"])
+            #expect(viewModel.networkActivationAllowed)
+        }
     }
 
     @Test @MainActor
-    func panicKeychainFailureKeepsRecoveryPendingAndServicesStopped() {
-        let keychain = MockKeychain()
-        keychain.simulatedDeleteAllResult = false
-        var events: [String] = []
-        let operations = PanicRecoveryOperations(
-            isPending: { false },
-            begin: {
-                events.append("begin")
-                return PanicRecoveryIntent(
-                    fileMarkerEstablished: true,
-                    externalMarkerEstablished: false
-                )
-            },
-            wipeMedia: { _ in events.append("wipe") },
-            complete: { events.append("complete") }
-        )
-        let lifecycle = PanicNetworkLifecycle(
-            stop: { events.append("stop") },
-            restart: { events.append("restart") }
-        )
-        let (viewModel, transport) = makeTestableViewModel(
-            keychain: keychain,
-            panicRecoveryOperations: operations,
-            panicNetworkLifecycle: lifecycle
-        )
-        let startsBeforePanic = transport.startServicesCallCount
+    func panicKeychainFailureKeepsRecoveryPendingAndServicesStopped() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            keychain.simulatedDeleteAllResult = false
+            var events: [String] = []
+            let operations = PanicRecoveryOperations(
+                isPending: { false },
+                begin: {
+                    events.append("begin")
+                    return PanicRecoveryIntent(
+                        fileMarkerEstablished: true,
+                        externalMarkerEstablished: false
+                    )
+                },
+                wipeMedia: { _ in events.append("wipe") },
+                complete: { events.append("complete") }
+            )
+            let lifecycle = PanicNetworkLifecycle(
+                stop: { events.append("stop") },
+                restart: { events.append("restart") }
+            )
+            let (viewModel, transport) = makeTestableViewModel(
+                keychain: keychain,
+                panicRecoveryOperations: operations,
+                panicNetworkLifecycle: lifecycle
+            )
+            let startsBeforePanic = transport.startServicesCallCount
 
-        let completed = viewModel.panicClearAllData()
+            let completed = viewModel.panicClearAllData()
 
-        #expect(!completed)
-        #expect(events == ["stop", "begin", "wipe"])
-        #expect(keychain.deleteAllCallCount == 1)
-        #expect(transport.startServicesCallCount == startsBeforePanic)
-        #expect(!viewModel.networkActivationAllowed)
+            #expect(!completed)
+            #expect(events == ["stop", "begin", "wipe"])
+            #expect(keychain.deleteAllCallCount == 1)
+            #expect(transport.startServicesCallCount == startsBeforePanic)
+            #expect(!viewModel.networkActivationAllowed)
+        }
     }
 
     @Test @MainActor
@@ -2717,122 +2754,130 @@ struct ChatViewModelPanicTests {
 
     @Test @MainActor
     func panicClearAllData_delegatesToTransport() async {
-        let (viewModel, transport) = makeTestableViewModel()
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let (viewModel, transport) = makeTestableViewModel()
 
-        // Set up some state
-        transport.connectedPeers.insert(PeerID(str: "PEER1"))
-        viewModel.seedPublicMessages([
-            BitchatMessage(
-                id: "panic-1",
-                sender: "Tester",
-                content: "Before",
-                timestamp: Date(),
-                isRelay: false
-            )
-        ])
-        viewModel.seedPrivateChat([
-            BitchatMessage(
-                id: "pm-1",
-                sender: "Peer",
-                content: "Secret",
-                timestamp: Date(),
-                isRelay: false,
-                isPrivate: true,
-                recipientNickname: "Me",
-                senderPeerID: PeerID(str: "PEER1")
-            )
-        ], for: PeerID(str: "PEER1"))
-        viewModel.markPrivateChatUnread(PeerID(str: "PEER1"))
+            // Set up some state
+            transport.connectedPeers.insert(PeerID(str: "PEER1"))
+            viewModel.seedPublicMessages([
+                BitchatMessage(
+                    id: "panic-1",
+                    sender: "Tester",
+                    content: "Before",
+                    timestamp: Date(),
+                    isRelay: false
+                )
+            ])
+            viewModel.seedPrivateChat([
+                BitchatMessage(
+                    id: "pm-1",
+                    sender: "Peer",
+                    content: "Secret",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: "Me",
+                    senderPeerID: PeerID(str: "PEER1")
+                )
+            ], for: PeerID(str: "PEER1"))
+            viewModel.markPrivateChatUnread(PeerID(str: "PEER1"))
 
-        viewModel.panicClearAllData()
+            viewModel.panicClearAllData()
 
-        // After panic, emergency disconnect should be called
-        #expect(transport.emergencyDisconnectCallCount == 1)
-        // Pre-panic content is gone; the only survivor is the system message
-        // confirming the wipe (in duress, "did it work?" must not be a guess).
-        #expect(viewModel.messages.map(\.sender) == ["system"])
-        #expect(viewModel.privateChats.isEmpty)
-        #expect(viewModel.unreadPrivateMessages.isEmpty)
-        #expect(viewModel.selectedPrivateChatPeer == nil)
+            // After panic, emergency disconnect should be called
+            #expect(transport.emergencyDisconnectCallCount == 1)
+            // Pre-panic content is gone; the only survivor is the system message
+            // confirming the wipe (in duress, "did it work?" must not be a guess).
+            #expect(viewModel.messages.map(\.sender) == ["system"])
+            #expect(viewModel.privateChats.isEmpty)
+            #expect(viewModel.unreadPrivateMessages.isEmpty)
+            #expect(viewModel.selectedPrivateChatPeer == nil)
+        }
     }
 
     @Test @MainActor
     func panicClearAllData_resetsLiveGeohashAndNostrState() async throws {
-        let (viewModel, _) = makeTestableViewModel()
-        let geohash = "u4pruy"
-        let channel = GeohashChannel(level: .city, geohash: geohash)
-        let identity = try NostrIdentity.generate()
-        let pubkey = String(repeating: "ab", count: 32)
-        let peerID = PeerID(nostr: pubkey)
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (viewModel, _) = makeTestableViewModel()
+            let geohash = "u4pruy"
+            let channel = GeohashChannel(level: .city, geohash: geohash)
+            let identity = try NostrIdentity.generate()
+            let pubkey = String(repeating: "ab", count: 32)
+            let peerID = PeerID(nostr: pubkey)
 
-        viewModel.activeChannel = .location(channel)
-        viewModel.setGeoChatSubscriptionID("geo-\(geohash)")
-        viewModel.setGeoDmSubscriptionID("geo-dm-\(geohash)")
-        viewModel.addGeoSamplingSub("geo-sample-\(geohash)", forGeohash: geohash)
-        viewModel.cachedGeohashIdentity = (geohash, identity)
-        viewModel.registerNostrKeyMapping(pubkey, for: peerID)
-        viewModel.currentGeohash = geohash
-        viewModel.geoNicknames = [pubkey: "alice"]
-        viewModel.teleportedGeo = [pubkey]
+            viewModel.activeChannel = .location(channel)
+            viewModel.setGeoChatSubscriptionID("geo-\(geohash)")
+            viewModel.setGeoDmSubscriptionID("geo-dm-\(geohash)")
+            viewModel.addGeoSamplingSub("geo-sample-\(geohash)", forGeohash: geohash)
+            viewModel.cachedGeohashIdentity = (geohash, identity)
+            viewModel.registerNostrKeyMapping(pubkey, for: peerID)
+            viewModel.currentGeohash = geohash
+            viewModel.geoNicknames = [pubkey: "alice"]
+            viewModel.teleportedGeo = [pubkey]
 
-        viewModel.panicClearAllData()
+            viewModel.panicClearAllData()
 
-        #expect(viewModel.activeChannel == .mesh)
-        #expect(viewModel.geoSubscriptionID == nil)
-        #expect(viewModel.geoDmSubscriptionID == nil)
-        #expect(viewModel.geoSamplingSubs.isEmpty)
-        #expect(viewModel.cachedGeohashIdentity == nil)
-        #expect(viewModel.nostrKeyMapping.isEmpty)
-        #expect(viewModel.currentGeohash == nil)
-        #expect(viewModel.geoNicknames.isEmpty)
-        #expect(viewModel.teleportedGeo.isEmpty)
-    }
-
-    @Test @MainActor
-    func panicClearAllData_wipesTheLocationStateOfItsOwnManager() throws {
-        // Where the device has been, persisted the way the location manager
-        // writes it: a teleport and a bookmark.
-        let suiteName = "ChatViewModelPanicTests.\(UUID().uuidString)"
-        let storage = try #require(UserDefaults(suiteName: suiteName))
-        defer { storage.removePersistentDomain(forName: suiteName) }
-        storage.set(try JSONEncoder().encode(["u4pruy"]), forKey: "locationChannel.teleportedSet")
-        storage.set(try JSONEncoder().encode(["u4pruy"]), forKey: "locationChannel.bookmarks")
-        let locationManager = LocationChannelManager(storage: storage)
-        #expect(locationManager.bookmarks == ["u4pruy"])
-        let (viewModel, _) = makeTestableViewModel(locationManager: locationManager)
-
-        viewModel.panicClearAllData()
-
-        // The wipe lands on the manager the view model runs on: `.shared` in
-        // the app, this test's own here, which leaves the process-wide one to
-        // the tests that select channels on it.
-        #expect(locationManager.bookmarks.isEmpty)
-        #expect(storage.object(forKey: "locationChannel.teleportedSet") == nil)
-        #expect(storage.object(forKey: "locationChannel.bookmarks") == nil)
-    }
-
-    @Test @MainActor
-    func panicClearAllData_clearsLegacyMeshSightingsKeys() {
-        let legacyKeys = [
-            "meshSightings.dayKey",
-            "meshSightings.salt",
-            "meshSightings.hashes",
-            "meshSightings.lastSeenAt"
-        ]
-        defer {
-            legacyKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+            #expect(viewModel.activeChannel == .mesh)
+            #expect(viewModel.geoSubscriptionID == nil)
+            #expect(viewModel.geoDmSubscriptionID == nil)
+            #expect(viewModel.geoSamplingSubs.isEmpty)
+            #expect(viewModel.cachedGeohashIdentity == nil)
+            #expect(viewModel.nostrKeyMapping.isEmpty)
+            #expect(viewModel.currentGeohash == nil)
+            #expect(viewModel.geoNicknames.isEmpty)
+            #expect(viewModel.teleportedGeo.isEmpty)
         }
-        // Startup deletes these keys too, so write them after the view model exists.
-        let (viewModel, _) = makeTestableViewModel()
-        UserDefaults.standard.set("2026-11-28", forKey: "meshSightings.dayKey")
-        UserDefaults.standard.set(Data([1, 2, 3]), forKey: "meshSightings.salt")
-        UserDefaults.standard.set(["abc"], forKey: "meshSightings.hashes")
-        UserDefaults.standard.set(1_700_000_000.0, forKey: "meshSightings.lastSeenAt")
+    }
 
-        viewModel.panicClearAllData()
+    @Test @MainActor
+    func panicClearAllData_wipesTheLocationStateOfItsOwnManager() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            // Where the device has been, persisted the way the location manager
+            // writes it: a teleport and a bookmark.
+            let suiteName = "ChatViewModelPanicTests.\(UUID().uuidString)"
+            let storage = try #require(UserDefaults(suiteName: suiteName))
+            defer { storage.removePersistentDomain(forName: suiteName) }
+            storage.set(try JSONEncoder().encode(["u4pruy"]), forKey: "locationChannel.teleportedSet")
+            storage.set(try JSONEncoder().encode(["u4pruy"]), forKey: "locationChannel.bookmarks")
+            let locationManager = LocationChannelManager(storage: storage)
+            #expect(locationManager.bookmarks == ["u4pruy"])
+            let (viewModel, _) = makeTestableViewModel(locationManager: locationManager)
 
-        for key in legacyKeys {
-            #expect(UserDefaults.standard.object(forKey: key) == nil)
+            viewModel.panicClearAllData()
+
+            // The wipe lands on the manager the view model runs on: `.shared` in
+            // the app, this test's own here, which leaves the process-wide one to
+            // the tests that select channels on it.
+            #expect(locationManager.bookmarks.isEmpty)
+            #expect(storage.object(forKey: "locationChannel.teleportedSet") == nil)
+            #expect(storage.object(forKey: "locationChannel.bookmarks") == nil)
+        }
+    }
+
+    @Test @MainActor
+    func panicClearAllData_clearsLegacyMeshSightingsKeys() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let legacyKeys = [
+                "meshSightings.dayKey",
+                "meshSightings.salt",
+                "meshSightings.hashes",
+                "meshSightings.lastSeenAt"
+            ]
+            defer {
+                legacyKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+            }
+            // Startup deletes these keys too, so write them after the view model exists.
+            let (viewModel, _) = makeTestableViewModel(userDefaults: .standard)
+            UserDefaults.standard.set("2026-11-28", forKey: "meshSightings.dayKey")
+            UserDefaults.standard.set(Data([1, 2, 3]), forKey: "meshSightings.salt")
+            UserDefaults.standard.set(["abc"], forKey: "meshSightings.hashes")
+            UserDefaults.standard.set(1_700_000_000.0, forKey: "meshSightings.lastSeenAt")
+
+            viewModel.panicClearAllData()
+
+            for key in legacyKeys {
+                #expect(UserDefaults.standard.object(forKey: key) == nil)
+            }
         }
     }
 }

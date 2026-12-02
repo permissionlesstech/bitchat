@@ -2,6 +2,7 @@ import SwiftUI
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import AVFoundation
+import os
 #if os(iOS)
 import UIKit
 #else
@@ -50,14 +51,88 @@ struct MyQRView: View {
     }
 }
 
+/// Shares a single CoreImage `CIContext` and caches rendered QR `CGImage`s by
+/// payload + scale so SwiftUI re-renders (e.g. copy-banner toggles) never rebuild
+/// CoreImage pipelines on the main thread.
+enum QRCodeImageCache {
+    private struct CacheKey: Hashable, Sendable {
+        let data: String
+        let scale: Int
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.data == rhs.data && lhs.scale == rhs.scale
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(data)
+            hasher.combine(scale)
+        }
+    }
+
+    private struct CachedEntry: @unchecked Sendable {
+        let image: CGImage
+    }
+
+    private struct CacheState: Sendable {
+        var entries: [CacheKey: CachedEntry] = [:]
+        var order: [CacheKey] = []
+    }
+
+    /// `CIContext` is thread-safe and intended to be reused across renders.
+    private final class SharedCIContext: @unchecked Sendable {
+        let value = CIContext(options: nil)
+    }
+
+    private static let maxEntries = 16
+    private static let sharedContext = SharedCIContext()
+    private static let cache = OSAllocatedUnfairLock(initialState: CacheState())
+
+    static func image(for data: String, size: CGFloat) -> CGImage? {
+        let scale = max(1, Int(size / 32))
+        let key = CacheKey(data: data, scale: scale)
+
+        if let cached = cache.withLock({ $0.entries[key]?.image }) {
+            return cached
+        }
+
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(data.utf8)
+        filter.correctionLevel = "M"
+        guard let outputImage = filter.outputImage else { return nil }
+        let transformed = outputImage.transformed(
+            by: CGAffineTransform(scaleX: CGFloat(scale), y: CGFloat(scale))
+        )
+        guard let cgImage = sharedContext.value.createCGImage(transformed, from: transformed.extent)
+            ?? outputImage.cgImage else {
+            return nil
+        }
+
+        cache.withLock { state in
+            if state.entries[key] == nil {
+                if state.order.count >= maxEntries, let evicted = state.order.first {
+                    state.order.removeFirst()
+                    state.entries.removeValue(forKey: evicted)
+                }
+                state.order.append(key)
+            }
+            state.entries[key] = CachedEntry(image: cgImage)
+        }
+        return cgImage
+    }
+
+    static func clearCache() {
+        cache.withLock { state in
+            state.entries.removeAll()
+            state.order.removeAll()
+        }
+    }
+}
+
 // Render a QR code image for a given string using CoreImage
 struct QRCodeImage: View {
     let data: String
     let size: CGFloat
     @ThemedPalette private var palette
-
-    private let context = CIContext()
-    private let filter = CIFilter.qrCodeGenerator()
 
     private enum Strings {
         static let unavailable = String(localized: "verification.my_qr.unavailable")
@@ -65,7 +140,7 @@ struct QRCodeImage: View {
 
     var body: some View {
         Group {
-            if let image = generateImage() {
+            if let image = QRCodeImageCache.image(for: data, size: size) {
                 Image(decorative: image, scale: 1.0)
                     .interpolation(.none)
                     .resizable()
@@ -81,16 +156,6 @@ struct QRCodeImage: View {
                     )
             }
         }
-    }
-
-    private func generateImage() -> CGImage? {
-        let inputData = Data(data.utf8)
-        filter.message = inputData
-        filter.correctionLevel = "M"
-        guard let outputImage = filter.outputImage else { return nil }
-        let scale = max(1, Int(size / 32))
-        let transformed = outputImage.transformed(by: CGAffineTransform(scaleX: CGFloat(scale), y: CGFloat(scale)))
-        return context.createCGImage(transformed, from: transformed.extent)
     }
 }
 
@@ -273,6 +338,10 @@ struct CameraScannerView: NSViewRepresentable {
 
     func updateNSView(_ nsView: PreviewView, context: Context) {
         context.coordinator.setActive(isActive)
+    }
+
+    static func dismantleNSView(_ nsView: PreviewView, coordinator: CameraScannerCoordinator) {
+        coordinator.setActive(false)
     }
 
     func makeCoordinator() -> CameraScannerCoordinator { CameraScannerCoordinator() }

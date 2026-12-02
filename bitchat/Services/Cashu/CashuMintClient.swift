@@ -133,18 +133,65 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
     }
 
     static func validatedMintBaseURL(_ raw: String, allowOnion: Bool) -> URL? {
+        guard raw.count <= 1024 else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
+        guard !trimmed.isEmpty,
+              trimmed.count <= 1024,
+              let rawComponents = URLComponents(string: trimmed),
+              rawComponents.user == nil,
+              rawComponents.password == nil,
+              rawComponents.query == nil,
+              rawComponents.fragment == nil else {
+            return nil
+        }
+        let canonical = CashuProtocol.canonicalMintURL(trimmed)
+        guard !canonical.isEmpty,
+              canonical.count <= 1024,
+              let url = URL(string: canonical),
+              url.user == nil,
+              url.password == nil,
+              url.query == nil,
+              url.fragment == nil,
               let scheme = url.scheme?.lowercased(),
               let host = url.host?.lowercased(),
               !host.isEmpty else {
             return nil
         }
-        if host.hasSuffix(".onion") {
-            guard allowOnion, (scheme == "http" || scheme == "https") else { return nil }
+        if host == "onion" || host.hasSuffix(".onion") {
+            guard allowOnion,
+                  (scheme == "http" || scheme == "https"),
+                  isValidOnionHost(host) else {
+                return nil
+            }
             return url
         }
-        return NostrProtocol.validatedRemoteHTTPSURL(trimmed)
+        return NostrProtocol.validatedRemoteHTTPSURL(canonical)
+    }
+
+    private static func isValidOnionHost(_ rawHost: String) -> Bool {
+        let lower = rawHost.lowercased()
+        guard lower.hasSuffix(".onion"), lower != ".onion", !lower.contains("%") else {
+            return false
+        }
+        let prefix = lower.dropLast(".onion".count)
+        guard !prefix.isEmpty else { return false }
+        let labels = prefix.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return false }
+        for label in labels {
+            guard !label.isEmpty,
+                  label.count <= 63,
+                  label.first != "-",
+                  label.last != "-" else {
+                return false
+            }
+            let validChars = label.unicodeScalars.allSatisfy { scalar in
+                (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                    || (scalar.value >= 0x30 && scalar.value <= 0x39)
+                    || scalar.value == 0x2D
+            }
+            guard validChars else { return false }
+        }
+        return true
     }
 
     func fetchKeysets(mintURL: String) async throws -> [CashuKeysetInfo] {
@@ -159,9 +206,14 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
     }
 
     func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String] {
-        let safeID = keysetID.filter { $0.isHexDigit }
-        guard !safeID.isEmpty else { throw CashuMintError.invalidResponse }
-        let data = try await send(mintURL: mintURL, path: "/v1/keys/\(safeID)", method: "GET", body: nil)
+        let trimmedID = keysetID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty,
+              trimmedID.count <= 128,
+              trimmedID.allSatisfy(\.isHexDigit) else {
+            throw CashuMintError.invalidResponse
+        }
+        let normalizedID = trimmedID.lowercased()
+        let data = try await send(mintURL: mintURL, path: "/v1/keys/\(normalizedID)", method: "GET", body: nil)
         struct KeysetEntry: Decodable {
             let id: String
             let keys: [String: String]
@@ -170,7 +222,7 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
             let keysets: [KeysetEntry]
         }
         guard let decoded = try? JSONDecoder().decode(Response.self, from: data),
-              let entry = decoded.keysets.first else {
+              let entry = decoded.keysets.first(where: { $0.id.lowercased() == normalizedID }) else {
             throw CashuMintError.invalidResponse
         }
         var result: [Int: String] = [:]
@@ -178,6 +230,9 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
             if let amount = Int(amountStr), amount > 0, Data(hexString: pubHex)?.count == 33 {
                 result[amount] = pubHex.lowercased()
             }
+        }
+        guard !result.isEmpty else {
+            throw CashuMintError.invalidResponse
         }
         return result
     }

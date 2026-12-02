@@ -445,7 +445,7 @@ struct PushWakeupServiceTests {
             defaults: defaults,
             dependencies: .init(
                 isNetworkActivationAllowed: { true },
-                isTorEnabled: { false },
+                isTorEnabled: { true },
                 awaitTorReady: { true },
                 isStealthMode: { false },
                 performRequest: { req in
@@ -748,6 +748,66 @@ struct PushWakeupServiceTests {
         try? await Task.sleep(nanoseconds: 50_000_000)
 
         // Must never fall back to clearnet when Tor is unavailable during panic wipe
+        #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
+    }
+
+    @Test @MainActor func panicWipeWithTorDisabledSkipsClearnetRevocationAndWipesLocalState() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-panic-tor-disabled-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let panicCallbackCalled = MutableFlag(false)
+        let unregisteredSystemPush = MutableFlag(false)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                performPanicRevocationRequest: { req, _ in
+                    panicCallbackCalled.value = true
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                unregisterSystemPushRegistration: {
+                    unregisteredSystemPush.value = true
+                },
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        #expect(requestBox.all.count == 1)
+
+        // When Tor is disabled, preparePanicRevocation MUST return nil and resetForPanic
+        // MUST NOT transmit the wiped pubkey/token over clearnet (even if a forged plan is passed).
+        #expect(service.preparePanicRevocation() == nil)
+        let syntheticClearnetPlan = PushWakeupService.PanicRevocationPlan(
+            request: URLRequest(url: URL(string: "https://push.bitchat.free/v1/unregister")!),
+            torEnabled: false
+        )
+        service.resetForPanic(revocation: syntheticClearnetPlan)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        #expect(!service.hasDeviceToken)
+        #expect(service.state == .disabled)
+        #expect(unregisteredSystemPush.value)
+        #expect(!panicCallbackCalled.value)
         #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
     }
 

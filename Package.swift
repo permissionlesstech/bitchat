@@ -78,6 +78,9 @@ let package = Package(
                 // and Android (b7f0b33d) private-DM implementations; prove
                 // receive compatibility independently of the local generator.
                 .process("Nostr/Fixtures")
+            ],
+            swiftSettings: [
+                .unsafeFlags(["-strict-concurrency=complete"])
             ]
         )
     ]

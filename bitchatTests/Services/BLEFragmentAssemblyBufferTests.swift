@@ -124,7 +124,7 @@ struct BLEFragmentAssemblyBufferTests {
     }
 
     @Test
-    func appendOversizedAssemblyDropsPartialState() throws {
+    func appendOversizedSubsequentFragmentRejectsWithoutEvictingAssembly() throws {
         var buffer = BLEFragmentAssemblyBuffer()
         let fragmentID = Data(repeating: 0x05, count: 8)
         let limit = PacketPayloadLimits.maxFrameBytes(forType: MessageType.message.rawValue)
@@ -133,14 +133,21 @@ struct BLEFragmentAssemblyBufferTests {
             index: 0,
             total: 2,
             originalType: MessageType.message.rawValue,
-            fragmentData: Data(repeating: 0x01, count: limit)
+            fragmentData: Data(repeating: 0x01, count: limit - 1)
         )))
         let oversized = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
             fragmentID: fragmentID,
             index: 1,
             total: 2,
             originalType: MessageType.message.rawValue,
-            fragmentData: Data([0x02])
+            fragmentData: Data([0x02, 0x03])
+        )))
+        let honestSecond = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 1,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x04])
         )))
 
         _ = buffer.append(first, maxInFlightAssemblies: 8)
@@ -151,13 +158,15 @@ struct BLEFragmentAssemblyBufferTests {
             #expect(reportedLimit == limit)
             #expect(!started)
         } else {
-            Issue.record("Expected oversized fragment assembly to be evicted")
+            Issue.record("Expected oversized subsequent fragment to be rejected")
         }
 
-        if case let .stored(_, started) = buffer.append(oversized, maxInFlightAssemblies: 8) {
-            #expect(started)
+        if case let .complete(_, data, started) = buffer.append(honestSecond, maxInFlightAssemblies: 8) {
+            #expect(!started)
+            #expect(data.count == limit)
+            #expect(data.last == 0x04)
         } else {
-            Issue.record("Expected later fragment to start a clean assembly")
+            Issue.record("Expected honest second fragment to complete preserved assembly")
         }
     }
 

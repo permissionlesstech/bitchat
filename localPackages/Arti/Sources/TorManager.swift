@@ -369,6 +369,8 @@ public final class TorManager: ObservableObject {
                 await MainActor.run {
                     guard generation == self.bootstrapGeneration else { return }
                     self.isStarting = false
+                    self.didStart = false
+                    self.bootstrapMonitorStarted = false
                     self.bootstrapSummary = summary.isEmpty ? "Error [StartFailed]: rc=\(result)" : summary
                     if !self.bootstrapDidStall { self.bootstrapDidStall = true }
                     NotificationCenter.default.post(name: .TorBootstrapDidStall, object: nil)
@@ -424,6 +426,46 @@ public final class TorManager: ObservableObject {
             // slow or blocked networks do not spam loopback sockets.
             let sleepNs: UInt64 = attempts < 4 ? min(250_000_000, runtime.pollIntervalNanoseconds) : runtime.pollIntervalNanoseconds
             try? await Task.sleep(nanoseconds: sleepNs)
+        }
+
+        // If the initial SOCKS deadline elapsed while Rust Arti is still live
+        // (e.g. cold consensus download >80s), surface the stall if needed and
+        // continue low-frequency readiness polling rather than stranding the
+        // live Arti client at `didStart = true, isReady = false` forever.
+        guard runtime.isRunning() != 0 else {
+            await MainActor.run {
+                guard generation == self.bootstrapGeneration, !self.restarting else { return }
+                self.didStart = false
+                self.bootstrapMonitorStarted = false
+            }
+            return false
+        }
+
+        await MainActor.run {
+            guard generation == self.bootstrapGeneration, !self.isReady else { return }
+            if self.isStarting { self.isStarting = false }
+            if !self.bootstrapDidStall {
+                self.bootstrapDidStall = true
+                NotificationCenter.default.post(name: .TorBootstrapDidStall, object: nil)
+            }
+        }
+
+        let slowSleepNs = max(runtime.pollIntervalNanoseconds * 2, 10_000_000)
+        while !Task.isCancelled {
+            let stillCurrent = await MainActor.run { self.bootstrapGeneration == generation }
+            if !stillCurrent { return false }
+            if runtime.isRunning() == 0 {
+                await MainActor.run {
+                    guard generation == self.bootstrapGeneration, !self.restarting else { return }
+                    self.didStart = false
+                    self.bootstrapMonitorStarted = false
+                }
+                return false
+            }
+            if await runtime.probeSocks(port) {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: slowSleepNs)
         }
         return false
     }
@@ -567,6 +609,8 @@ public final class TorManager: ObservableObject {
                 if !self.bootstrapDidStall { self.bootstrapDidStall = true }
                 let detail = diagnosticSummary.isEmpty ? "none" : diagnosticSummary
                 if didExitEarly {
+                    self.didStart = false
+                    self.bootstrapMonitorStarted = false
                     SecureLogger.warning(
                         "TorManager: Arti exited before completing bootstrap (progress=\(self.bootstrapProgress), summary=\(detail))",
                         category: .tor
@@ -583,6 +627,51 @@ public final class TorManager: ObservableObject {
 
             if shouldAutoRecoverStorage {
                 await self.restartArti(clearState: true)
+                return
+            }
+
+            // If Arti is still running past the initial deadline (slow cold
+            // bootstrap >75s), keep polling at low frequency so late completion
+            // transitions cleanly to `isReady = true` instead of stranding Arti.
+            if !didExitEarly {
+                let slowSleepNs = max(runtime.pollIntervalNanoseconds * 2, 10_000_000)
+                let port = socksPort
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: slowSleepNs)
+                    if Task.isCancelled { return }
+                    let progress = Int(runtime.bootstrapProgress())
+                    let running = runtime.isRunning() != 0
+                    let summary = runtime.bootstrapSummary()
+                    let socksUp = progress >= 100 ? await runtime.probeSocks(port) : false
+
+                    let shouldContinue: Bool = await MainActor.run {
+                        guard generation == self.bootstrapGeneration else { return false }
+                        if self.bootstrapProgress != progress {
+                            self.bootstrapProgress = progress
+                        }
+                        if !summary.isEmpty, self.bootstrapSummary != summary {
+                            self.bootstrapSummary = summary
+                        }
+                        if socksUp && !self.socksReady {
+                            self.socksReady = true
+                        }
+                        self.recomputeReady()
+                        if self.isReady {
+                            return false
+                        }
+                        if !running {
+                            if !self.restarting {
+                                self.didStart = false
+                                self.bootstrapMonitorStarted = false
+                            }
+                            return false
+                        }
+                        return true
+                    }
+                    if !shouldContinue {
+                        break
+                    }
+                }
             }
         }
     }
@@ -774,6 +863,9 @@ public final class TorManager: ObservableObject {
             }
             isReady = ready
             if ready {
+                if bootstrapDidStall {
+                    bootstrapDidStall = false
+                }
                 didAttemptCorruptStateRecovery = false
                 resumeAllReadyWaiters()
                 NotificationCenter.default.post(name: .TorDidBecomeReady, object: nil)

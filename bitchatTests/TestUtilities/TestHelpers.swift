@@ -68,7 +68,7 @@ final class TestHelpers {
 
     // MARK: - Async Helpers
     
-    static func waitFor(_ condition: @escaping () -> Bool, timeout: TimeInterval = TestConstants.settleTimeout) async throws {
+    static func waitFor(_ condition: () -> Bool, timeout: TimeInterval = TestConstants.settleTimeout) async throws {
         let start = Date()
         while !condition() {
             if Date().timeIntervalSince(start) > timeout {
@@ -80,7 +80,7 @@ final class TestHelpers {
 
     @MainActor
     static func waitUntil(
-        _ condition: @escaping () -> Bool,
+        _ condition: @MainActor () -> Bool,
         timeout: TimeInterval = TestConstants.settleTimeout,
         pollInterval: TimeInterval = 0.01
     ) async -> Bool {
@@ -129,4 +129,91 @@ extension ChatViewModel {
 
 func sleep(_ seconds: TimeInterval) async throws {
     try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+}
+
+/// Coordinates parallel Swift Testing suites that access process-wide singletons
+/// (`FavoritesPersistenceService.shared`, `BlossomMediaService` encrypted cache,
+/// `TransferProgressManager.shared`, `NostrPeerInteropStore.shared`,
+/// `LocationChannelManager.shared`, `UserDefaults.standard`, `Application Support/files/`)
+/// against destructive global wipes (`panicClearAllData()`, `resetForPanic()`).
+@MainActor
+final class SharedStateTestGate {
+    static let shared = SharedStateTestGate()
+
+    private enum Waiter {
+        case shared(CheckedContinuation<Void, Never>)
+        case exclusive(CheckedContinuation<Void, Never>)
+    }
+
+    private var activeSharedCount = 0
+    private var isExclusiveActive = false
+    private var waiters: [Waiter] = []
+
+    @discardableResult
+    func withSharedAccess<T>(_ operation: @MainActor () async throws -> T) async rethrows -> T {
+        await acquireShared()
+        defer { releaseShared() }
+        return try await operation()
+    }
+
+    @discardableResult
+    func withExclusiveAccess<T>(_ operation: @MainActor () async throws -> T) async rethrows -> T {
+        await acquireExclusive()
+        defer { releaseExclusive() }
+        return try await operation()
+    }
+
+    private var hasPendingExclusiveWaiter: Bool {
+        waiters.contains {
+            if case .exclusive = $0 { return true }
+            return false
+        }
+    }
+
+    private func acquireShared() async {
+        if !isExclusiveActive && !hasPendingExclusiveWaiter {
+            activeSharedCount += 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(.shared(continuation))
+        }
+    }
+
+    private func releaseShared() {
+        activeSharedCount -= 1
+        drainWaitersIfPossible()
+    }
+
+    private func acquireExclusive() async {
+        if !isExclusiveActive && activeSharedCount == 0 {
+            isExclusiveActive = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(.exclusive(continuation))
+        }
+    }
+
+    private func releaseExclusive() {
+        isExclusiveActive = false
+        drainWaitersIfPossible()
+    }
+
+    private func drainWaitersIfPossible() {
+        guard !isExclusiveActive, !waiters.isEmpty else { return }
+        if case .exclusive(let continuation) = waiters[0] {
+            guard activeSharedCount == 0 else { return }
+            waiters.removeFirst()
+            isExclusiveActive = true
+            continuation.resume()
+            return
+        }
+        while let first = waiters.first {
+            guard case .shared(let continuation) = first else { break }
+            waiters.removeFirst()
+            activeSharedCount += 1
+            continuation.resume()
+        }
+    }
 }

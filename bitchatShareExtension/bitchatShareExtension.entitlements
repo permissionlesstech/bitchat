@@ -6,5 +6,9 @@
 	<array>
 		<string>$(APP_GROUP_ID)</string>
 	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)$(PUSH_KEYCHAIN_GROUP)</string>
+	</array>
 </dict>
 </plist>
