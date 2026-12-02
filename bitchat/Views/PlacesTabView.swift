@@ -14,6 +14,16 @@ import SwiftUI
 
 private let placesGeohashCharset = Set("0123456789bcdefghjkmnpqrstuvwxyz")
 
+enum PlacesTabSplitPolicy {
+    static func showsModalGlobeButton(
+        isSplitLayout: Bool,
+        hasSplitLayout: Bool,
+        hasActiveLocationChannel: Bool
+    ) -> Bool {
+        !((isSplitLayout || hasSplitLayout) && !hasActiveLocationChannel)
+    }
+}
+
 struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
@@ -21,8 +31,20 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appTheme) private var theme
+    @Environment(\.isSplitLayout) private var isSplitLayout
     @Environment(\.topCornerClearance) private var cornerClearance
+    @ScaledMetric(relativeTo: .body) private var topBarHeight: CGFloat = ChromeMetrics.barHeight
     @ThemedPalette private var palette
+
+    private var floatingTopInset: CGFloat { topBarHeight + 10 }
+
+    private var showsModalGlobeButton: Bool {
+        PlacesTabSplitPolicy.showsModalGlobeButton(
+            isSplitLayout: isSplitLayout,
+            hasSplitLayout: splitLayout != nil,
+            hasActiveLocationChannel: activeLocationChannel != nil
+        )
+    }
 
     let navItems: [SectionNavItem<AppRootTab>]
     let onSelectTab: (AppRootTab) -> Void
@@ -187,7 +209,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             if tabMode == .feed {
                 HomeFeedView(
                     senderNickname: appChromeModel.nickname,
-                    topContentInset: ChromeMetrics.barHeight + 10,
+                    topContentInset: floatingTopInset,
                     usesOverlayChrome: theme.usesGlassChrome,
                     onSelectPlace: { gh, title in
                         let level = GeohashCoverage.level(forLength: gh.count)
@@ -208,6 +230,9 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
+                        if appChromeModel.panicWipeBlocked {
+                            ConnectivityStatusBanner(issue: .panicWipeBlocked)
+                        }
                         if appChromeModel.torBlocked {
                             ConnectivityStatusBanner(issue: .torBlocked)
                         }
@@ -238,8 +263,8 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                         .overlay(alignment: .top) { topBar }
                 } else {
                     scrollBody
-                        .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                        .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                        .contentMargins(.top, floatingTopInset, for: .scrollContent)
+                        .contentMargins(.top, floatingTopInset, for: .scrollIndicators)
                         .overlay(alignment: .top) { topBar }
                 }
             } else {
@@ -455,6 +480,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
 
                         Image(systemName: "chevron.right")
                             .font(.system(size: 12, weight: .semibold))
+                            .flipsForRightToLeftLayoutDirection(true)
                             .foregroundColor(palette.secondary)
                     }
                 }
@@ -488,6 +514,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                         Spacer()
                         Image(systemName: "chevron.right")
                             .font(.system(size: 12, weight: .semibold))
+                            .flipsForRightToLeftLayoutDirection(true)
                             .foregroundColor(palette.secondary)
                     }
                 }
@@ -537,31 +564,34 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             ThemedSectionLabel(text: String(localized: "places.section.explore", defaultValue: "EXPLORE ANYWHERE", comment: "Section header for globe and geohash teleport"))
 
             ThemedCard(spacing: 12) {
-                Button {
-                    showGlobePicker = true
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "globe.americas.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(palette.locationAccent)
-                            .frame(width: 32, height: 32)
-                            .background(palette.locationAccent.opacity(0.14))
-                            .clipShape(Circle())
-                        Text(String(localized: "places.action.pick_on_globe", defaultValue: "Pick a Place on the Globe", comment: "Button to open the 3D globe picker"))
-                            .bitchatFont(size: 15, weight: .medium)
-                            .foregroundColor(palette.primary)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
-                            .foregroundColor(palette.secondary)
+                if showsModalGlobeButton {
+                    Button {
+                        showGlobePicker = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "globe.americas.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(palette.locationAccent)
+                                .frame(width: 32, height: 32)
+                                .background(palette.locationAccent.opacity(0.14))
+                                .clipShape(Circle())
+                            Text(String(localized: "places.action.pick_on_globe", defaultValue: "Pick a Place on the Globe", comment: "Button to open the 3D globe picker"))
+                                .bitchatFont(size: 15, weight: .medium)
+                                .foregroundColor(palette.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                                .flipsForRightToLeftLayoutDirection(true)
+                                .foregroundColor(palette.secondary)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                    .buttonStyle(.plain)
 
-                Rectangle()
-                    .fill(palette.divider)
-                    .frame(height: 1)
+                    Rectangle()
+                        .fill(palette.divider)
+                        .frame(height: 1)
+                }
 
                 HStack(spacing: 8) {
                     Text(verbatim: "#")
@@ -618,7 +648,9 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     private func joinCustomGeohash() {
         let normalized = customGeohash.trimmed.lowercased()
         if normalized.isEmpty {
-            showGlobePicker = true
+            if showsModalGlobeButton {
+                showGlobePicker = true
+            }
             return
         }
         guard Geohash.isValidGeohash(normalized) else {

@@ -85,6 +85,7 @@ struct WalkieTalkieSheetView: View {
     #endif
     @Environment(\.dismiss) private var dismiss
     @Environment(\.contentFlexLayout) private var flexLayout
+    @Environment(\.layoutDirection) private var layoutDirection
     @ThemedPalette private var palette
 
     @State private var isSlideCanceling = false
@@ -524,6 +525,26 @@ struct WalkieTalkieSheetView: View {
                 )
                 .labelsHidden()
                 .tint(palette.accent)
+                .accessibilityLabel(
+                    String(
+                        localized: "walkie.toggle.title",
+                        defaultValue: "Live Walkie-Talkie",
+                        comment: "Toggle title in the walkie-talkie deck to arm real-time voice streaming"
+                    )
+                )
+                .accessibilityHint(
+                    pttPreferences.liveVoiceEnabled
+                    ? String(
+                        localized: "walkie.toggle.subtitle_on",
+                        defaultValue: "Streams as you speak · Incoming live voice plays aloud",
+                        comment: "Subtitle when Live Walkie-Talkie is turned on"
+                    )
+                    : String(
+                        localized: "walkie.toggle.subtitle_off",
+                        defaultValue: "Off · Holding records a normal voice note",
+                        comment: "Subtitle when Live Walkie-Talkie is turned off"
+                    )
+                )
             }
 
             Divider().opacity(0.4)
@@ -589,6 +610,14 @@ struct WalkieTalkieSheetView: View {
                             .background(Capsule().fill(palette.accent.opacity(0.12)))
                         }
                         .menuStyle(.borderlessButton)
+                        .accessibilityLabel(
+                            String(
+                                localized: "contact.detail.walkie_autolisten",
+                                defaultValue: "Walkie-Talkie Auto-Play",
+                                comment: "Row label for per-chat live voice auto-play setting"
+                            )
+                        )
+                        .accessibilityValue(policy.displayName)
                     }
                 }
             }
@@ -652,7 +681,7 @@ struct WalkieTalkieSheetView: View {
     }
 
     private var padForegroundColor: Color {
-        if isSlideCanceling || voiceRecordingVM.state.isActive || activeTalker != nil || !isLiveReady {
+        if isSlideCanceling || voiceRecordingVM.state.isActive || activeTalker != nil {
             return .white
         }
         return palette.accentForeground
@@ -733,7 +762,12 @@ struct WalkieTalkieSheetView: View {
                 }
             }
             .offset(
-                x: max(-28, min(0, padDragOffset.width * 0.25)),
+                x: VoiceSlideCancelGesture.visualDragOffsetX(
+                    translationWidth: padDragOffset.width,
+                    damping: 0.25,
+                    maxMagnitude: 28,
+                    layoutDirection: layoutDirection
+                ),
                 y: max(-24, min(0, padDragOffset.height * 0.25))
             )
             .opacity(canTalk ? 1.0 : 0.45)
@@ -758,7 +792,11 @@ struct WalkieTalkieSheetView: View {
                         }
                         if voiceRecordingVM.state.isActive {
                             padDragOffset = value.translation
-                            let cancelHit = value.translation.width <= -72
+                            let cancelHit = VoiceSlideCancelGesture.shouldCancel(
+                                translationWidth: value.translation.width,
+                                threshold: VoiceSlideCancelGesture.walkieCancelThreshold,
+                                layoutDirection: layoutDirection
+                            )
                             if cancelHit != isSlideCanceling {
                                 isSlideCanceling = cancelHit
                                 WalkieFeedback.detent()

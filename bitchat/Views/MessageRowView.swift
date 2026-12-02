@@ -49,6 +49,10 @@ struct MessageRowView: View, Equatable {
         self.onTapQuote = onTapQuote
     }
 
+    nonisolated static func showsMentionAndDMActions(privatePeer: PeerID?) -> Bool {
+        privatePeer == nil || privatePeer?.isGroup == true
+    }
+
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
         lhs.messageIdentity == rhs.messageIdentity
             && lhs.deliveryStatus == rhs.deliveryStatus
@@ -97,10 +101,11 @@ struct MessageRowView: View, Equatable {
                     }
                 }
                 if showsUserActions {
-                    // Mention and DM are redundant inside a 1:1 conversation:
-                    // mentioning the only other participant is noise, and "DM"
-                    // would just reopen the conversation that is already open.
-                    if privatePeer == nil {
+                    // Mention and DM are redundant inside a 1:1 conversation,
+                    // where mentioning the only other participant is noise and
+                    // "DM" would reopen the current chat; keep both in public
+                    // channels and multi-party private groups.
+                    if Self.showsMentionAndDMActions(privatePeer: privatePeer) {
                         Button(String(localized: "content.actions.mention")) {
                             onInsertMention(message.sender)
                         }

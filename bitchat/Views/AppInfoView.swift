@@ -11,7 +11,10 @@ struct AppInfoView: View {
     @Environment(\.dismiss) var dismiss
     @Environment(\.appTheme) private var theme
     @Environment(\.topCornerClearance) private var cornerClearance
+    @ScaledMetric(relativeTo: .body) private var topBarHeight: CGFloat = ChromeMetrics.barHeight
     @ThemedPalette var palette
+
+    private var floatingTopInset: CGFloat { topBarHeight + 10 }
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel: PrivateConversationModel?
@@ -219,8 +222,8 @@ struct AppInfoView: View {
         let scroll = ScrollView { content() }
         if theme.usesGlassChrome {
             scroll
-                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                .contentMargins(.top, floatingTopInset, for: .scrollContent)
+                .contentMargins(.top, floatingTopInset, for: .scrollIndicators)
                 .overlay(alignment: .top) { topBar }
         } else {
             VStack(spacing: 0) {
@@ -268,8 +271,8 @@ struct AppInfoView: View {
         return Group {
             if theme.usesGlassChrome {
                 scrollBody
-                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                    .contentMargins(.top, floatingTopInset, for: .scrollContent)
+                    .contentMargins(.top, floatingTopInset, for: .scrollIndicators)
                     .overlay(alignment: .top) { topBar }
             } else {
                 VStack(spacing: 0) {
@@ -706,7 +709,7 @@ struct AppInfoView: View {
                                 Text(String(localized: "cashu.wallet.title", defaultValue: "Pocket Wallet", comment: "Title of the built-in offline Cashu ecash wallet sheet"))
                                     .bitchatFont(size: 13, weight: .semibold)
                                     .foregroundColor(textColor)
-                                Text(verbatim: "\(cashuWallet.spendableBalance(unit: "sat")) sat")
+                                Text(verbatim: CashuWalletSheetView.formattedSpendableSummary(for: cashuWallet))
                                     .bitchatFont(size: 11)
                                     .foregroundColor(secondaryTextColor)
                             }

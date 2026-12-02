@@ -3,6 +3,60 @@ import SwiftUI
 import AppKit
 #endif
 
+/// Direction-aware horizontal slide-to-cancel math shared by the inline mic
+/// composer and the Walkie-Talkie pad so dragging toward the cancel cue
+/// (left in LTR, right in RTL) behaves symmetrically across all locales.
+enum VoiceSlideCancelGesture {
+    static let composerCancelThreshold: CGFloat = 68
+    static let walkieCancelThreshold: CGFloat = 72
+
+    /// Returns a signed horizontal translation where negative values always
+    /// point toward the cancel cue (left in LTR, right in RTL).
+    static func signedCancelTranslation(
+        translationWidth: CGFloat,
+        layoutDirection: LayoutDirection
+    ) -> CGFloat {
+        layoutDirection == .rightToLeft ? -translationWidth : translationWidth
+    }
+
+    static func shouldCancel(
+        translationWidth: CGFloat,
+        threshold: CGFloat,
+        layoutDirection: LayoutDirection
+    ) -> Bool {
+        signedCancelTranslation(
+            translationWidth: translationWidth,
+            layoutDirection: layoutDirection
+        ) <= -abs(threshold)
+    }
+
+    /// Returns a damped physical X offset that follows the finger toward the
+    /// cancel cue (negative in LTR, positive in RTL) without drifting opposite.
+    static func visualDragOffsetX(
+        translationWidth: CGFloat,
+        damping: CGFloat,
+        maxMagnitude: CGFloat,
+        layoutDirection: LayoutDirection
+    ) -> CGFloat {
+        let signed = min(
+            0,
+            signedCancelTranslation(
+                translationWidth: translationWidth,
+                layoutDirection: layoutDirection
+            )
+        )
+        let damped = max(-abs(maxMagnitude), signed * damping)
+        return layoutDirection == .rightToLeft ? -damped : damped
+    }
+
+    /// Mirrors a directional left-arrow glyph (`←`) to `→` in RTL so one-handed
+    /// slide-to-cancel prompts point in the actual drag direction.
+    static func directionalHint(_ text: String, layoutDirection: LayoutDirection) -> String {
+        guard layoutDirection == .rightToLeft else { return text }
+        return text.replacingOccurrences(of: "←", with: "→")
+    }
+}
+
 struct ContentComposerView: View {
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(ComposerAutocompleteModel.self) private var autocompleteModel
@@ -12,6 +66,7 @@ struct ContentComposerView: View {
     private let pttPreferences = PTTPreferences.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
+    @Environment(\.layoutDirection) private var layoutDirection
     @ThemedPalette private var palette
 
     @Bindable var draftModel: ComposerDraftModel
@@ -440,10 +495,13 @@ private extension ContentComposerView {
             Spacer(minLength: 4)
             if !isSlideCanceling {
                 Text(
-                    String(
-                        localized: "walkie.hud.slide_to_cancel",
-                        defaultValue: "← Slide to cancel",
-                        comment: "Subtle hint inside the recording HUD showing one-handed slide-to-cancel"
+                    verbatim: VoiceSlideCancelGesture.directionalHint(
+                        String(
+                            localized: "walkie.hud.slide_to_cancel",
+                            defaultValue: "← Slide to cancel",
+                            comment: "Subtle hint inside the recording HUD showing one-handed slide-to-cancel"
+                        ),
+                        layoutDirection: layoutDirection
                     )
                 )
                 .bitchatFont(size: 11)
@@ -559,7 +617,7 @@ private extension ContentComposerView {
                 .font(.bitchatSystem(size: 24))
                 .foregroundColor(isSlideCanceling ? .orange : micColor)
                 .scaleEffect(voiceRecordingVM.state.isActive ? 1.15 : 1.0)
-                .offset(x: max(-24, micDragOffsetX * 0.35))
+                .offset(x: micDragOffsetX)
                 .animation(.easeOut(duration: 0.12), value: voiceRecordingVM.state.isActive)
                 .modifier(PulsingOpacityModifier(active: busyTalker != nil && !voiceRecordingVM.state.isActive))
                 .modifier(ComposerActionFrame())
@@ -592,9 +650,17 @@ private extension ContentComposerView {
                                 )
                             }
                             if voiceRecordingVM.state.isActive {
-                                let clampedX = min(0, value.translation.width)
-                                micDragOffsetX = clampedX
-                                let shouldCancel = clampedX <= -68
+                                micDragOffsetX = VoiceSlideCancelGesture.visualDragOffsetX(
+                                    translationWidth: value.translation.width,
+                                    damping: 0.35,
+                                    maxMagnitude: 24,
+                                    layoutDirection: layoutDirection
+                                )
+                                let shouldCancel = VoiceSlideCancelGesture.shouldCancel(
+                                    translationWidth: value.translation.width,
+                                    threshold: VoiceSlideCancelGesture.composerCancelThreshold,
+                                    layoutDirection: layoutDirection
+                                )
                                 if shouldCancel != isSlideCanceling {
                                     isSlideCanceling = shouldCancel
                                     WalkieFeedback.detent()

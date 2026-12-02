@@ -38,6 +38,41 @@ struct CrewRadarSheetView: View {
         status == .sos || status == .needHelp
     }
 
+    static func radarAccessibilitySummary(
+        pins: [CrewMemberPin],
+        ownCoordinate: CLLocationCoordinate2D?
+    ) -> String {
+        let title = String(localized: "crew.radar.title", defaultValue: "Crew Radar", comment: "Title of the Offline Crew Mode radar sheet")
+        guard !pins.isEmpty else {
+            let empty = String(localized: "crew.radar.empty", defaultValue: "No crew pins yet. Members who tap Update Pin or Check-In appear here.", comment: "Empty state text when no crew members have shared pins")
+            return "\(title), North up, \(empty)"
+        }
+
+        let pinSummaries: [String] = pins.map { pin in
+            var parts: [String] = [pin.nickname]
+            if let loc = pin.location {
+                if let me = ownCoordinate {
+                    let vec = CrewRadarStore.relativeVector(
+                        fromLat: me.latitude,
+                        fromLon: me.longitude,
+                        toLat: loc.latitude,
+                        toLon: loc.longitude
+                    )
+                    parts.append("\(vec.formattedDistance) \(vec.cardinalDirection)")
+                } else {
+                    parts.append(String(localized: "crew.radar.gps_pin", defaultValue: "GPS pin", comment: "Short label indicating a crew member shared a GPS location pin when distance cannot be computed"))
+                }
+            }
+            if let checkIn = pin.checkIn {
+                parts.append(Self.localizedCheckInLabel(for: checkIn.status))
+            }
+            return parts.joined(separator: " ")
+        }
+
+        let countText = pins.count == 1 ? "1 active pin" : "\(pins.count) active pins"
+        return "\(title), North up, \(countText): \(pinSummaries.joined(separator: "; "))"
+    }
+
     private var isStealthMode: Bool {
         PrivacyModeSettings.mode == .stealth
     }
@@ -200,6 +235,8 @@ struct CrewRadarSheetView: View {
                     }
                     .frame(height: 210)
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: Self.radarAccessibilitySummary(pins: activePins, ownCoordinate: ownCoordinate)))
 
                 if let statusBanner {
                     Text(verbatim: statusBanner)
@@ -394,12 +431,12 @@ struct CrewRadarSheetView: View {
             parts.append(String(localized: "crew.radar.gps_pin", defaultValue: "GPS pin", comment: "Short label indicating a crew member shared a GPS location pin when distance cannot be computed"))
         }
         if let checkIn = pin.checkIn {
-            parts.append("\(checkIn.status.emoji) \(localizedCheckInLabel(for: checkIn.status))")
+            parts.append("\(checkIn.status.emoji) \(Self.localizedCheckInLabel(for: checkIn.status))")
         }
         return parts.joined(separator: " · ")
     }
 
-    private func localizedCheckInLabel(for status: CrewCheckInStatus) -> String {
+    private static func localizedCheckInLabel(for status: CrewCheckInStatus) -> String {
         switch status {
         case .safe:
             return String(localized: "crew.checkin.safe", defaultValue: "I'm Safe", comment: "Crew check-in button for safe status")
