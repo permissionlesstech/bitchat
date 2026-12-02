@@ -2126,4 +2126,93 @@ struct ChatPrivateConversationCoordinatorContextTests {
             Issue.record("Expected terminal failure after 8 rejected GeoDM attempts")
         }
     }
+
+    @Test @MainActor
+    func handlePrivateMessage_formatsValidActionMessagesAsSystemAcrossBLEAndNostr() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let blePeerID = PeerID(str: "1122334455667788")
+        context.nicknamesByPeerID[blePeerID] = "jack"
+
+        // 1. BLE inbound screenshot notice becomes a system line while notifications keep the peer's display name.
+        let bleScreenshot = BitchatMessage(
+            id: "ble-ss-1",
+            sender: "jack",
+            content: "* jack took a screenshot *",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: blePeerID
+        )
+        coordinator.handlePrivateMessage(bleScreenshot)
+
+        let storedBLE = try #require(context.privateChats[blePeerID]?.first(where: { $0.id == "ble-ss-1" }))
+        #expect(storedBLE.sender == "system")
+        #expect(storedBLE.content == "jack took a screenshot")
+        #expect(storedBLE.senderPeerID == blePeerID)
+        #expect(context.privateMessageNotifications.last?.senderName == "jack")
+        #expect(context.privateMessageNotifications.last?.message == "jack took a screenshot")
+
+        // 2. Spoofed actor name over BLE stays a regular peer message.
+        let spoofedBLE = BitchatMessage(
+            id: "ble-ss-spoof",
+            sender: "jack",
+            content: "* alice took a screenshot *",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: blePeerID
+        )
+        coordinator.handlePrivateMessage(spoofedBLE)
+
+        let storedSpoof = try #require(context.privateChats[blePeerID]?.first(where: { $0.id == "ble-ss-spoof" }))
+        #expect(storedSpoof.sender == "jack")
+        #expect(storedSpoof.content == "* alice took a screenshot *")
+
+        // 3. Nostr BitChat embedded DM action notice formats as system too.
+        let nostrPubkey = String(repeating: "a", count: 64)
+        let nostrNoiseKey = Data(repeating: 0x33, count: 32)
+        let nostrConvKey = PeerID(hexData: nostrNoiseKey)
+        context.favoriteRelationshipsByNoiseKey[nostrNoiseKey] = makeFavoriteRelationship(
+            noiseKey: nostrNoiseKey,
+            nostrPublicKey: nostrPubkey,
+            nickname: "jack"
+        )
+        let pmPacket = PrivateMessagePacket(messageID: "nostr-ss-1", content: "* jack took a screenshot *")
+        let encodedPM = try #require(pmPacket.encode())
+        let payload = NoisePayload(type: .privateMessage, data: encodedPM)
+
+        coordinator.handlePrivateMessage(
+            payload,
+            senderPubkey: nostrPubkey,
+            convKey: nostrConvKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: false
+        )
+
+        let storedNostr = try #require(context.privateChats[nostrConvKey]?.first(where: { $0.id == "nostr-ss-1" }))
+        #expect(storedNostr.sender == "system")
+        #expect(storedNostr.content == "jack took a screenshot")
+        #expect(context.privateMessageNotifications.last?.senderName == "jack")
+        #expect(context.privateMessageNotifications.last?.message == "jack took a screenshot")
+
+        // 4. Standard NIP-17 plaintext DM emote formats as system.
+        coordinator.handleStandardNIP17Message(
+            messageID: "nip17-hug-1",
+            content: "* 🫂 jack hugs you *",
+            senderPubkey: nostrPubkey,
+            convKey: nostrConvKey,
+            messageTimestamp: Date(),
+            isSelfCopy: false
+        )
+
+        let storedNIP17 = try #require(context.privateChats[nostrConvKey]?.first(where: { $0.id == "nip17-hug-1" }))
+        #expect(storedNIP17.sender == "system")
+        #expect(storedNIP17.content == "🫂 jack hugs you")
+        #expect(context.privateMessageNotifications.last?.senderName == "jack")
+        #expect(context.privateMessageNotifications.last?.message == "🫂 jack hugs you")
+    }
 }
