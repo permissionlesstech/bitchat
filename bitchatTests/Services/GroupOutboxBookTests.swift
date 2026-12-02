@@ -228,9 +228,12 @@ struct GroupOutboxBookTests {
         var book = GroupOutboxBook(limits: limits(perGroup: 10, total: 2))
         _ = book.enqueue(entry(group: groupA, id: "a1", members: ["alice"]))
         _ = book.enqueue(entry(group: groupB, id: "b1", members: ["bob"]))
-        let evicted = book.enqueue(entry(group: groupA, id: "a1", members: ["alice", "carol"]))
+        let replaced = book.enqueue(entry(group: groupA, id: "a1", members: ["alice", "carol"]))
+        #expect(replaced.isEmpty)
+        #expect(book.entries.map(\.messageID) == ["b1", "a1"])
+        let evicted = book.enqueue(entry(group: groupB, id: "c1", members: ["carol"]))
         #expect(evicted.map(\.messageID) == ["b1"])
-        #expect(book.entries.map(\.messageID) == ["a1"])
+        #expect(book.entries.map(\.messageID) == ["a1", "c1"])
         #expect(book.entries[0].pendingMemberFingerprints == ["alice", "carol"])
     }
 }
