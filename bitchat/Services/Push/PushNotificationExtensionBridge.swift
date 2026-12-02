@@ -151,6 +151,7 @@ enum PushNotificationExtensionBridge {
     static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
     static let seenEventIDsKey = "pushExt.seenEventIDs"
     static let pendingHandoffsKey = "pushExt.pendingHandoffs"
+    static let sealedMetadataKey = NotificationServiceProcessor.sealedMetadataKey
     private static let handoffTTLSeconds = 24 * 60 * 60
     private static let maxSeenEventIDs = 256
 
@@ -193,17 +194,45 @@ enum PushNotificationExtensionBridge {
         if !persistPrivateHistory {
             pruneContentBearingHandoffs(in: store, nostrPrivateKey: nostrPrivateKey)
         }
-        if let peerNames {
-            store.set(peerNames, forKey: peerNamesKey)
+        let hasLegacyPlaintext = store.object(forKey: peerNamesKey) != nil
+            || store.object(forKey: peerIDsKey) != nil
+            || store.object(forKey: blockedPubkeysKey) != nil
+            || store.object(forKey: mutedPubkeysKey) != nil
+        if peerNames != nil || peerIDs != nil || blockedPubkeys != nil || mutedPubkeys != nil || hasLegacyPlaintext {
+            var metadata = NotificationServiceProcessor.loadMetadata(
+                from: store,
+                nostrPrivateKey: nostrPrivateKey
+            )
+            if let peerNames {
+                metadata.peerNames = peerNames
+            }
+            if let peerIDs {
+                metadata.peerIDs = peerIDs
+            }
+            if let blockedPubkeys {
+                metadata.blockedPubkeys = blockedPubkeys
+            }
+            if let mutedPubkeys {
+                metadata.mutedPubkeys = mutedPubkeys
+            }
+            if let sealed = NotificationServiceProcessor.sealMetadata(metadata, nostrPrivateKey: nostrPrivateKey) {
+                store.set(sealed, forKey: sealedMetadataKey)
+            }
+            // Always remove legacy plaintext social-graph keys so no unencrypted
+            // contact names, peer IDs, or block/mute lists remain in App Group defaults.
+            store.removeObject(forKey: peerNamesKey)
+            store.removeObject(forKey: peerIDsKey)
+            store.removeObject(forKey: blockedPubkeysKey)
+            store.removeObject(forKey: mutedPubkeysKey)
         }
-        if let peerIDs {
-            store.set(peerIDs, forKey: peerIDsKey)
-        }
-        if let blockedPubkeys {
-            store.set(blockedPubkeys, forKey: blockedPubkeysKey)
-        }
-        if let mutedPubkeys {
-            store.set(mutedPubkeys, forKey: mutedPubkeysKey)
+    }
+
+    private static func zeroize(_ data: inout Data) {
+        let count = data.count
+        guard count > 0 else { return }
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            _ = memset_s(base, count, 0, count)
         }
     }
 
@@ -211,11 +240,15 @@ enum PushNotificationExtensionBridge {
         guard let raw = store.data(forKey: pendingHandoffsKey) else { return }
         guard nostrPrivateKey.count == 32,
               let box = try? ChaChaPoly.SealedBox(combined: raw),
-              let plaintext = try? ChaChaPoly.open(
+              var plaintext = try? ChaChaPoly.open(
                   box,
                   using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
-              ),
-              let handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
+              ) else {
+            store.removeObject(forKey: pendingHandoffsKey)
+            return
+        }
+        defer { zeroize(&plaintext) }
+        guard let handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
             store.removeObject(forKey: pendingHandoffsKey)
             return
         }
@@ -262,6 +295,7 @@ enum PushNotificationExtensionBridge {
         store.removeObject(forKey: deliveredEventIDsKey)
         store.removeObject(forKey: seenEventIDsKey)
         store.removeObject(forKey: pendingHandoffsKey)
+        store.removeObject(forKey: sealedMetadataKey)
     }
 
     /// Derives the ChaCha20-Poly1305 sealing key for `pendingHandoffs` from the
@@ -282,11 +316,14 @@ enum PushNotificationExtensionBridge {
         nostrPrivateKey: Data
     ) -> Data? {
         guard nostrPrivateKey.count == 32,
-              let encoded = try? JSONEncoder().encode(handoffs),
-              let sealed = try? ChaChaPoly.seal(
-                  encoded,
-                  using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
-              ) else {
+              var encoded = try? JSONEncoder().encode(handoffs) else {
+            return nil
+        }
+        defer { zeroize(&encoded) }
+        guard let sealed = try? ChaChaPoly.seal(
+            encoded,
+            using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
+        ) else {
             return nil
         }
         return sealed.combined
@@ -313,8 +350,11 @@ enum PushNotificationExtensionBridge {
 
         let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
         guard let box = try? ChaChaPoly.SealedBox(combined: raw),
-              let plaintext = try? ChaChaPoly.open(box, using: sealingKey),
-              var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
+              var plaintext = try? ChaChaPoly.open(box, using: sealingKey) else {
+            return nil
+        }
+        defer { zeroize(&plaintext) }
+        guard var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
             return nil
         }
 

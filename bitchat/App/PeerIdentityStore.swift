@@ -30,6 +30,11 @@ final class PeerIdentityStore: ObservableObject {
            shortPeerIDsByStableID[previousStable] == peerID {
             shortPeerIDsByStableID.removeValue(forKey: previousStable)
         }
+        if let previousShort = shortPeerIDsByStableID[stablePeerID],
+           previousShort != peerID,
+           stablePeerIDsByShortID[previousShort] == stablePeerID {
+            stablePeerIDsByShortID.removeValue(forKey: previousShort)
+        }
         stablePeerIDsByShortID[peerID] = stablePeerID
         shortPeerIDsByStableID[stablePeerID] = peerID
         stablePeerMappingRevision &+= 1

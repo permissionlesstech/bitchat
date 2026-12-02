@@ -3,7 +3,7 @@ import BitLogger
 import BitFoundation
 
 // Gossip-based sync manager using on-demand GCS filters
-final class GossipSyncManager {
+final class GossipSyncManager: @unchecked Sendable {
     protocol Delegate: AnyObject {
         func sendPacket(_ packet: BitchatPacket)
         func sendPacket(to peerID: PeerID, packet: BitchatPacket)
@@ -840,7 +840,7 @@ final class GossipSyncManager {
     /// Snapshot of the carried public-message packets (fresh window only),
     /// for the "heard here earlier" timeline echoes. Completion runs on the
     /// sync queue.
-    func collectPublicMessagePackets(completion: @escaping ([BitchatPacket]) -> Void) {
+    func collectPublicMessagePackets(completion: @escaping @Sendable ([BitchatPacket]) -> Void) {
         queue.async { [weak self] in
             guard let self else {
                 completion([])

@@ -105,7 +105,7 @@ final class GroupOutboxStore {
     static let messageTTLSeconds: TimeInterval = 24 * 60 * 60
     static let maxSendAttempts = 8
 
-    private static let encryptionKeychainKey = "groupOutboxEncryptionKey"
+    private nonisolated static let encryptionKeychainKey = "groupOutboxEncryptionKey"
 
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore

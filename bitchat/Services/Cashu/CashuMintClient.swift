@@ -298,10 +298,13 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         let (data, response) = try await dependencies.performRequest(request)
 
         guard (200..<300).contains(response.statusCode) else {
-            // Only classify 4xx client rejections with a JSON `detail` as `.mintRejected`.
-            // 5xx server failures are ambiguous (the mint may have committed the swap before
-            // failing) and must preserve their HTTP status so NUT-09 recovery intents stay intact.
-            if (400..<500).contains(response.statusCode),
+            // Only classify definitive client-rejection status codes (400 Bad Request,
+            // 422 Unprocessable Entity) with a JSON `detail` as `.mintRejected`.
+            // Transient proxy/Tor-exit 4xx responses (403 WAF, 404, 408 timeout,
+            // 429 rate-limit, 451 geo-block) and 5xx failures often include a JSON
+            // `detail` field too and MUST preserve their HTTP status so valid pending
+            // proofs are never quarantined and NUT-09 recovery intents stay intact.
+            if (response.statusCode == 400 || response.statusCode == 422),
                let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let detail = dict["detail"] as? String, !detail.isEmpty {
                 throw CashuMintError.mintRejected(detail)

@@ -933,17 +933,7 @@ final class NostrRelayManager: ObservableObject {
             onEOSE?()
             return
         }
-        // Coalesce rapid duplicate subscribe requests even while Tor readiness is pending.
         let now = dependencies.now()
-        if let last = subscribeCoalesce[id], now.timeIntervalSince(last) < subscribeCoalesceInterval {
-            if eoseTrackers[id] == nil && pendingEOSECallbacks[id] == nil {
-                onEOSE?()
-            }
-            return
-        }
-        subscribeCoalesce[id] = now
-        messageHandlers[id] = handler
-        
         let req = NostrRequest.subscribe(id: id, filters: [filter])
         
         do {
@@ -964,12 +954,21 @@ final class NostrRelayManager: ObservableObject {
                 relayURLs: targetSet,
                 usesDefaultRelays: usesDefaultRelays
             )
-            if subscriptionRequestState[id] == requestState, subscriptionStateExists(id: id, requestState: requestState) {
+
+            // Only coalesce rapid duplicate subscribe requests when the requested
+            // filter and relay set are identical — never drop a genuine filter or
+            // relay-set update.
+            let isIdenticalRequest = subscriptionRequestState[id] == requestState
+            let withinCoalesceWindow = subscribeCoalesce[id].map { now.timeIntervalSince($0) < subscribeCoalesceInterval } ?? false
+            if isIdenticalRequest && (withinCoalesceWindow || subscriptionStateExists(id: id, requestState: requestState)) {
+                messageHandlers[id] = handler
                 if eoseTrackers[id] == nil && pendingEOSECallbacks[id] == nil {
                     onEOSE?()
                 }
                 return
             }
+            subscribeCoalesce[id] = now
+            messageHandlers[id] = handler
 
             // If updating an existing subscription ID with a changed filter or
             // relay set, send CLOSE to removed relays and clear active flags on

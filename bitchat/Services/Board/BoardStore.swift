@@ -33,7 +33,7 @@ enum BoardIngestResult {
 /// The on-disk format is the raw signed packets themselves (like
 /// `GossipMessageArchive`); state is rebuilt by re-verifying and re-ingesting
 /// them on launch. Wiped on panic.
-final class BoardStore {
+final class BoardStore: @unchecked Sendable {
     enum Limits {
         static let maxPosts = 200
         static let maxPostsPerAuthor = 5

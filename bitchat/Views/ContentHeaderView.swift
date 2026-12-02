@@ -193,6 +193,7 @@ struct ContentHeaderView: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .buttonStyle(.plain)
+                    .accessibilityLabel(String(localized: "content.accessibility.channel_actions", defaultValue: "Channel actions", comment: "Accessibility label for the channel actions menu"))
                 } else {
                     TopBarIconButton(
                         systemImage: locationChannelsModel.isBookmarked(channel.geohash) ? "bookmark.fill" : "bookmark",
@@ -284,12 +285,11 @@ struct ContentHeaderView: View {
         } message: {
             Text(String(localized: "content.alert.screenshot.message"))
         }
-        .confirmationDialog(
-            String(localized: "channel.share.precision_warning.title", defaultValue: "share a precise location channel?", comment: "Title of the confirmation before sharing a neighborhood-or-finer geohash invite"),
-            isPresented: $showSharePrecisionWarning,
-            titleVisibility: .visible
+        .alert(
+            String(localized: "channel.share.precision_warning.title", defaultValue: "Share a precise location channel?", comment: "Title of the confirmation before sharing a neighborhood-or-finer geohash invite"),
+            isPresented: $showSharePrecisionWarning
         ) {
-            Button(String(localized: "channel.share.precision_warning.confirm", defaultValue: "share anyway", comment: "Confirms sharing a fine-precision location channel after the OpSec warning")) {
+            Button(String(localized: "channel.share.precision_warning.confirm", defaultValue: "Share Anyway", comment: "Confirms sharing a fine-precision location channel after the OpSec warning")) {
                 if let gh = pendingShareGeohash {
                     activeSharePayload = ChannelSharePayload(text: ChannelShare.payload(forGeohash: gh))
                 }
@@ -299,7 +299,7 @@ struct ContentHeaderView: View {
                 pendingShareGeohash = nil
             }
         } message: {
-            Text(String(localized: "channel.share.precision_warning.message", defaultValue: "this channel covers a small area. an invite sent over sms or imessage is visible to the carrier and both handsets — it discloses interest in that place, not only that someone uses bitchat.", comment: "Body of the confirmation before sharing a fine-precision geohash invite"))
+            Text(String(localized: "channel.share.precision_warning.message", defaultValue: "This channel covers a small area. An invite sent over SMS or iMessage is visible to the carrier and both handsets — it discloses interest in that place, not only that someone uses BitChat.", comment: "Body of the confirmation before sharing a fine-precision geohash invite"))
         }
         .sheet(item: $activeSharePayload) { payload in
             ShareActivityView(text: payload.text)
@@ -332,6 +332,7 @@ struct ContentHeaderView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
         .padding(2)

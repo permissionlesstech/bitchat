@@ -58,11 +58,11 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
     }
 }
 
-struct BlossomMediaDependencies {
+struct BlossomMediaDependencies: Sendable {
     var awaitTorReady: @Sendable () async -> Bool
-    var isNetworkActivationAllowed: @MainActor () -> Bool
+    var isNetworkActivationAllowed: @MainActor @Sendable () -> Bool
     var performRequest: @Sendable (URLRequest, Int) async throws -> (Data, Int)
-    var now: () -> Date
+    var now: @Sendable () -> Date
 
     static let live = BlossomMediaDependencies(
         awaitTorReady: {
@@ -90,7 +90,7 @@ struct BlossomMediaDependencies {
                 throw BlossomMediaError.invalidResponse
             }
         },
-        now: Date.init
+        now: { Date() }
     )
 }
 
@@ -416,6 +416,7 @@ final class BlossomMediaService {
     // MARK: - End-to-End Encrypted Remote Media (1:1 DMs & Groups)
 
     nonisolated static let maxEncryptedMediaBytes = 2 * 1024 * 1024
+    nonisolated static let maxEncryptedMediaCacheTotalBytes = 50 * 1024 * 1024
 
     nonisolated static func encryptedMediaCacheDirectory(create: Bool = false) throws -> URL {
         let base = try FileManager.default.url(
@@ -427,6 +428,9 @@ final class BlossomMediaService {
         let dir = base.appendingPathComponent("bitchat-encrypted-media", isDirectory: true)
         if create {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            #if os(macOS)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            #endif
         }
         return dir
     }
@@ -452,10 +456,38 @@ final class BlossomMediaService {
             try plaintext.write(to: target, options: [.atomic, .completeFileProtection])
             #else
             try plaintext.write(to: target, options: [.atomic])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
             #endif
+            enforceEncryptedMediaCacheCap(in: dir, preserving: target)
             return target
         } catch {
             return nil
+        }
+    }
+
+    nonisolated private static func enforceEncryptedMediaCacheCap(in dir: URL, preserving keepURL: URL) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        var entries: [(url: URL, size: Int, mtime: Date)] = []
+        var totalBytes = 0
+        for url in urls {
+            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = vals?.fileSize ?? 0
+            let mtime = vals?.contentModificationDate ?? .distantPast
+            totalBytes += size
+            entries.append((url, size, mtime))
+        }
+        guard totalBytes > maxEncryptedMediaCacheTotalBytes else { return }
+        entries.sort { $0.mtime < $1.mtime }
+        for entry in entries where totalBytes > maxEncryptedMediaCacheTotalBytes {
+            if entry.url.standardizedFileURL == keepURL.standardizedFileURL { continue }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                totalBytes -= entry.size
+            }
         }
     }
 

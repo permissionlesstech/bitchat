@@ -60,4 +60,30 @@ struct BoundedCacheTests {
         #expect(cache.value(for: "t2") == ["bob"])
         #expect(cache.value(for: "t3") == ["carol"])
     }
+
+    @Test func fifoTTLUpdatesDoNotStallExpiryPruningAndExpiredReinsertReturnsTrue() {
+        var cache = BoundedCache<String, Int>(capacity: 4, ttl: 10)
+        let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
+
+        let insertedA = cache.set("a", value: 1, now: t0, refreshOrder: false)
+        let insertedB = cache.set("b", value: 2, now: t0.addingTimeInterval(2), refreshOrder: false)
+        #expect(insertedA)
+        #expect(insertedB)
+
+        // Updating live key "a" with refreshOrder: false keeps FIFO timestamp monotonic.
+        let updatedA = cache.set("a", value: 10, now: t0.addingTimeInterval(5), refreshOrder: false)
+        #expect(!updatedA)
+
+        // At t0 + 13 both "a" and "b" have expired; pruning must not stall on "a".
+        let tExpired = t0.addingTimeInterval(13)
+        cache.pruneExpired(now: tExpired)
+        #expect(cache.count == 0)
+
+        // Reinserting an expired key with refreshOrder: false returns true.
+        let insertedC = cache.set("c", value: 3, now: t0, refreshOrder: false)
+        let reinsertedC = cache.set("c", value: 30, now: t0.addingTimeInterval(20), refreshOrder: false)
+        #expect(insertedC)
+        #expect(reinsertedC)
+        #expect(cache.value(for: "c") == 30)
+    }
 }

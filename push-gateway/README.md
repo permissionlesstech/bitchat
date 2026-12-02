@@ -65,13 +65,15 @@ curl "https://${APP}.fly.dev/health"
 Optional cluster environment variables (all automatic on Fly.io by default):
 - `CLUSTER_SYNC_INTERVAL_SECONDS` — peer discovery + anti-entropy sync interval (default `15`).
 - `CLUSTER_SECRET` — explicit shared secret for `/internal/*` peer auth (defaults to a SHA-256 key derived from `APNS_KEY_BASE64`, and `/internal/*` always rejects public proxy requests carrying `Fly-Client-IP`).
+- `REQUIRE_EXPLICIT_CLUSTER_SECRET=1` — fail closed at startup if clustering is enabled and `CLUSTER_SECRET` is unset (recommended for production instead of falling back to key derivation from `APNS_KEY_BASE64`).
+- `INTERNAL_PORT` (and optional `INTERNAL_BIND_HOST`) — serve `/internal/*` cluster endpoints on a dedicated internal TCP port and remove `/internal/*` from the public `PORT` listener.
 - `CLUSTER_ENABLED=false` — disable peer discovery and run standalone.
 - `CLUSTER_SELF_URL` & `CLUSTER_PEERS` — comma-separated static peer URLs for local or non-Fly multi-node testing.
 
-Then on your iPhone in **BitChat → Settings → Wallet & Sync**:
+Then on your iPhone in **BitChat → Settings**:
 1. Make sure Privacy Mode is **Everyday** (push is always disabled in Stealth Mode).
-2. Toggle **Background Push Wake-Ups** ON.
-3. Enter `https://<APP_NAME>.fly.dev` and tap **Save**.
+2. Under **NOTIFICATIONS**, toggle **Background Notifications** ON.
+3. *(Debug builds only)* Expand **Advanced & Network** at the bottom of Settings, enter `https://<APP_NAME>.fly.dev` under **Custom Push Gateway**, and tap **Save**. *(Release / App Store builds are pinned to `https://bitchat-push.fly.dev` because Apple APNs requires the publisher's `.p8` key.)*
 
 ## 2. Run Locally on Your Mac with Your `.p8` Key
 

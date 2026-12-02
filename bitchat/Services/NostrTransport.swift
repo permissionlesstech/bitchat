@@ -5,7 +5,7 @@ import Combine
 
 // Minimal Nostr transport conforming to Transport for offline sending
 final class NostrTransport: Transport, @unchecked Sendable {
-    struct Dependencies {
+    struct Dependencies: @unchecked Sendable {
         let notificationCenter: NotificationCenter
         let loadFavorites: @MainActor () -> [Data: FavoritesPersistenceService.FavoriteRelationship]
         let favoriteStatusForNoiseKey: @MainActor (Data) -> FavoritesPersistenceService.FavoriteRelationship?
@@ -34,7 +34,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             favoriteStatusForPeerID: @escaping @MainActor (PeerID) -> FavoritesPersistenceService.FavoriteRelationship?,
             currentIdentity: @escaping @MainActor () throws -> NostrIdentity?,
             registerPendingGiftWrap: @escaping @MainActor (String) -> Void,
-            sendEvent: @escaping @MainActor (NostrEvent) -> Void,
+            sendEvent: @escaping @MainActor @Sendable (NostrEvent) -> Void,
             sendEventImmediately: (@MainActor (NostrEvent, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
             scheduleAfter: @escaping @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void,
             relayConnectivity: @escaping @MainActor () -> AnyPublisher<Bool, Never>,
@@ -173,7 +173,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             self.scheduleAfter = scheduleAfter
         }
 
-        func enqueue(_ send: @escaping () -> Void) {
+        func enqueue(_ send: @escaping @Sendable () -> Void) {
             queue.async {
                 if self.pending.count - self.pendingHead >= Self.maxPendingAcks {
                     self.pendingHead += 1
@@ -598,7 +598,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     ) {
         let generation = dependencies.ackPacer.currentGeneration()
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self else {
+                completion(false)
+                return
+            }
             guard dependencies.ackPacer.currentGeneration() == generation else {
                 completion(false)
                 return

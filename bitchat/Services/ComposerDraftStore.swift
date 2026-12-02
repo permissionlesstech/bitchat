@@ -25,7 +25,7 @@ enum ComposerDraftStore {
     /// Cap how many conversations keep a draft; oldest entries fall off first.
     static let maxDraftCount = 64
 
-    private static var cache = BoundedCache<String, String>(capacity: maxDraftCount)
+    private nonisolated(unsafe) static var cache = BoundedCache<String, String>(capacity: maxDraftCount)
     private static let lock = NSLock()
 
     enum Key: Hashable, Equatable {

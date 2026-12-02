@@ -15,6 +15,7 @@ struct PulsingOpacityModifier: ViewModifier {
     let pausedOpacity: Double
     let pulseAnimation: Animation
     let pauseAnimation: Animation
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dimmed = false
 
     init(
@@ -33,15 +34,18 @@ struct PulsingOpacityModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .opacity(dimmed ? minOpacity : 1.0)
-            .animation(active ? pulseAnimation : pauseAnimation, value: dimmed)
+            .opacity((dimmed && !reduceMotion) ? minOpacity : 1.0)
+            .animation(reduceMotion ? nil : (active ? pulseAnimation : pauseAnimation), value: dimmed)
             .opacity(active ? 1.0 : pausedOpacity)
-            .animation(pauseAnimation, value: active)
+            .animation(reduceMotion ? nil : pauseAnimation, value: active)
             .onAppear {
-                dimmed = active
+                dimmed = active && !reduceMotion
             }
             .onChange(of: active) { _, nowActive in
-                dimmed = nowActive
+                dimmed = nowActive && !reduceMotion
+            }
+            .onChange(of: reduceMotion) { _, nowReduced in
+                dimmed = active && !nowReduced
             }
     }
 }

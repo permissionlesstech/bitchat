@@ -464,7 +464,7 @@ public struct BinaryProtocol {
                 offset &+= signatureSize
             }
 
-            guard offset <= validCount else { return nil }
+            guard offset == validCount else { return nil }
 
             return BitchatPacket(
                 type: type,

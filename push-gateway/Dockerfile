@@ -17,12 +17,18 @@ WORKDIR /app
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --user-group --create-home --shell /usr/sbin/nologin bitchat \
+    && mkdir -p /data \
+    && chown -R bitchat:bitchat /app /data \
+    && chmod 0700 /data
 
-COPY --from=build /src/push-gateway/.build/release/bitchat-push-gateway /app/bitchat-push-gateway
+COPY --from=build --chown=bitchat:bitchat /src/push-gateway/.build/release/bitchat-push-gateway /app/bitchat-push-gateway
 
 ENV PORT=8787
 ENV PUSH_DATA_PATH=/data/registrations.json
 EXPOSE 8787
+
+USER bitchat
 
 CMD ["/app/bitchat-push-gateway"]

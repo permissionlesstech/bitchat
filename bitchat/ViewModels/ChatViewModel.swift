@@ -89,9 +89,9 @@ import UIKit
 #endif
 import UniformTypeIdentifiers
 
-struct PanicNetworkLifecycle {
-    let stop: @MainActor () -> Void
-    let restart: @MainActor () -> Void
+struct PanicNetworkLifecycle: Sendable {
+    let stop: @MainActor @Sendable () -> Void
+    let restart: @MainActor @Sendable () -> Void
 
     static let noop = PanicNetworkLifecycle(stop: {}, restart: {})
 

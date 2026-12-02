@@ -108,7 +108,7 @@ struct BLEServiceCoreTests {
 
         ble._test_handlePacket(packet, fromPeerID: sender)
 
-        let didReceive = await TestHelpers.waitUntil({ !delegate.publicMessagesSnapshot().isEmpty }, timeout: 0.3)
+        let didReceive = await TestHelpers.waitUntil({ !delegate.publicMessagesSnapshot().isEmpty }, timeout: TestConstants.negativeWaitWindow)
         #expect(!didReceive)
         #expect(delegate.publicMessagesSnapshot().isEmpty)
     }
@@ -143,7 +143,7 @@ struct BLEServiceCoreTests {
 
         ble._test_handlePacket(signed, fromPeerID: wrongPeerID, preseedPeer: false)
 
-        _ = await TestHelpers.waitUntil({ !ble.currentPeerSnapshots().isEmpty }, timeout: 0.3)
+        _ = await TestHelpers.waitUntil({ !ble.currentPeerSnapshots().isEmpty }, timeout: TestConstants.negativeWaitWindow)
         #expect(ble.currentPeerSnapshots().isEmpty)
     }
 
@@ -479,7 +479,7 @@ struct BLEServiceCoreTests {
         // The rebind must be refused: the identity already owns a live link.
         let stolen = await TestHelpers.waitUntil(
             { ble._test_centralBinding(attackerLink) == victimPeerID },
-            timeout: 0.3
+            timeout: TestConstants.negativeWaitWindow
         )
         #expect(!stolen)
         #expect(ble._test_centralBinding(attackerLink) == attackerPeerID)

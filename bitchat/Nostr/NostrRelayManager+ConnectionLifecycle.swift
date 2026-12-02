@@ -303,7 +303,7 @@ extension NostrRelayManager {
                 return true
             }
             guard shouldHandle else { return }
-            DispatchQueue.main.async {
+            Task { @MainActor [weak self] in
                 guard let self, self.connections[urlString] === task else { return }
                 self.cancelConnectTimeoutTask(for: urlString)
                 if error == nil {
@@ -623,12 +623,12 @@ extension NostrRelayManager {
         encodedMessage: String,
         connection: NostrRelayConnectionProtocol,
         relayUrl: String,
-        completion: ((Bool) -> Void)? = nil
+        completion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) {
         SecureLogger.debug("📤 Send kind=\(event.kind) id=\(event.id.prefix(16))… relay=\(relayUrl)", category: .nostr)
 
         connection.send(.string(encodedMessage)) { [weak self] error in
-            DispatchQueue.main.async {
+            Task { @MainActor [weak self] in
                 if let error = error {
                     SecureLogger.error("❌ Failed to send event to \(relayUrl): \(error)", category: .nostr)
                     completion?(false)

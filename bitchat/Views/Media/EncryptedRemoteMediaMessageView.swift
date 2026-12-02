@@ -157,7 +157,9 @@ struct EncryptedRemoteMediaMessageView: View {
                         Text(
                             descriptor.isAudio
                                 ? String(localized: "media.encrypted.retry_voice", defaultValue: "Tap to load encrypted voice note", comment: "Retry label for encrypted remote voice note")
-                                : String(localized: "media.encrypted.retry_photo", defaultValue: "Tap to load encrypted photo", comment: "Retry label for encrypted remote photo")
+                                : (descriptor.isImage
+                                    ? String(localized: "media.encrypted.retry_photo", defaultValue: "Tap to load encrypted photo", comment: "Retry label for encrypted remote photo")
+                                    : String(localized: "media.encrypted.retry_file", defaultValue: "Tap to load encrypted file", comment: "Retry label for encrypted remote file"))
                         )
                         .bitchatFont(size: 13, weight: .medium)
                         .foregroundColor(palette.primary)
@@ -184,11 +186,14 @@ struct EncryptedRemoteMediaMessageView: View {
                 Text(
                     descriptor.isAudio
                         ? String(localized: "media.encrypted.loading_voice", defaultValue: "Decrypting voice note…", comment: "Loading indicator for encrypted remote voice note")
-                        : String(localized: "media.encrypted.loading_photo", defaultValue: "Decrypting photo…", comment: "Loading indicator for encrypted remote photo")
+                        : (descriptor.isImage
+                            ? String(localized: "media.encrypted.loading_photo", defaultValue: "Decrypting photo…", comment: "Loading indicator for encrypted remote photo")
+                            : String(localized: "media.encrypted.loading_file", defaultValue: "Decrypting file…", comment: "Loading indicator for encrypted remote file"))
                 )
                 .bitchatFont(size: 13)
                 .foregroundColor(palette.secondary)
             }
+            .accessibilityElement(children: .combine)
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
             .background(palette.cardBackground)

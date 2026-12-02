@@ -82,7 +82,7 @@ struct NostrTransportTests {
         )
         notificationCenter.post(name: .favoriteStatusChanged, object: nil)
 
-        let didRefresh = await TestHelpers.waitUntil({ transport.isPeerReachable(peerID) }, timeout: 5.0)
+        let didRefresh = await TestHelpers.waitUntil({ transport.isPeerReachable(peerID) }, timeout: TestConstants.settleTimeout)
         #expect(didRefresh)
     }
 
@@ -119,14 +119,14 @@ struct NostrTransportTests {
         connectivity.send(true)
         let deliverable = await TestHelpers.waitUntil(
             { transport.canDeliverPromptly(to: peerID) },
-            timeout: 5.0
+            timeout: TestConstants.settleTimeout
         )
         #expect(deliverable)
 
         connectivity.send(false)
         let undeliverable = await TestHelpers.waitUntil(
             { !transport.canDeliverPromptly(to: peerID) },
-            timeout: 5.0
+            timeout: TestConstants.settleTimeout
         )
         #expect(undeliverable)
     }
@@ -948,9 +948,10 @@ struct NostrTransportTests {
         transport.sendPrivateMessage("sync me", to: peerID, recipientNickname: "LinkedPeer", messageID: "sync-pm-1")
         let done = await TestHelpers.waitUntil(
             { pmResults == [true] && probe.sentEvents.count == 2 },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
-        #expect(done)
+        try #require(done)
+        try #require(probe.sentEvents.count == 2)
 
         let selfCopy = try NostrProtocol.decryptPrivateMessageDetailed(
             giftWrap: probe.sentEvents[1],

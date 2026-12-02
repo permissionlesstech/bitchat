@@ -415,10 +415,9 @@ private struct MessageListContentView: View {
                     showClearConfirmation = true
                 }
             }
-            .confirmationDialog(
+            .alert(
                 String(localized: "content.clear.confirm_title"),
-                isPresented: $showClearConfirmation,
-                titleVisibility: .visible
+                isPresented: $showClearConfirmation
             ) {
                 Button(String(localized: "content.clear.confirm_action"), role: .destructive) {
                     conversationUIModel.clearCurrentConversation()
@@ -915,15 +914,16 @@ private extension MessageListContentView {
         }
         // Schedule a delayed scroll
         let scheduledContextKey = liveContextKey(privatePeer)
+        nonisolated(unsafe) let scrollProxy = proxy
         scrollThrottleTimer?.invalidate()
         scrollThrottleTimer = Timer.scheduledTimer(withTimeInterval: TransportConfig.uiScrollThrottleSeconds, repeats: false) { _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard MessageListScrollPolicy.shouldRunDeferredFollowScroll(
                     isAtBottom: isAtBottom,
                     scheduledContextKey: scheduledContextKey,
                     currentContextKey: liveContextKey(privatePeer)
                 ) else { return }
-                scrollToNewestRow(privatePeer: privatePeer, proxy: proxy, at: Date())
+                scrollToNewestRow(privatePeer: privatePeer, proxy: scrollProxy, at: Date())
             }
         }
     }

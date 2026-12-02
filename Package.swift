@@ -51,7 +51,7 @@ let package = Package(
                 .process("Localizable.xcstrings")
             ],
             swiftSettings: [
-                .unsafeFlags(["-strict-concurrency=targeted"])
+                .unsafeFlags(["-strict-concurrency=complete"])
             ]
         ),
         .testTarget(
