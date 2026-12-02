@@ -47,6 +47,12 @@ final class CashuWalletStore: ObservableObject {
         }
     }
 
+    enum SwapOrigin: String, Codable, Equatable, Sendable {
+        case claim
+        case onlineSplit
+        case reclaim
+    }
+
     /// Durable pre-swap journal persisted BEFORE sending `POST /v1/swap` to a mint.
     /// If the swap response is lost or the app crashes mid-flight, `recoverPendingSwaps`
     /// recovers the fresh outputs via NUT-09 `/v1/restore` or verifies inputs via NUT-07.
@@ -58,6 +64,9 @@ final class CashuWalletStore: ObservableObject {
         let inputProofs: [CashuProof]
         let drafts: [PendingSwapOutputDraft]
         let createdAt: Date
+        let origin: SwapOrigin?
+        let claimTransactionID: String?
+        let reclaimTransactionID: String?
     }
 
     struct Snapshot: Codable, Equatable {
@@ -393,6 +402,7 @@ final class CashuWalletStore: ObservableObject {
             allDLEQVerified = allDLEQVerified && entryDLEQVerified
             let isLastEntry = index == entriesToClaim.count - 1
             let txTokenString: String? = isLastEntry ? rawToken : nil
+            let entryTxID = UUID().uuidString
 
             var handledEntry = false
             if attemptOnlineSwap {
@@ -401,7 +411,9 @@ final class CashuWalletStore: ObservableObject {
                         mintURL: token.mintURL,
                         unit: token.unit,
                         inputProofs: newProofs,
-                        generation: gen
+                        generation: gen,
+                        origin: .claim,
+                        claimTransactionID: entryTxID
                     ) { fee in
                         let netAmount = amount - fee
                         guard netAmount > 0 else {
@@ -429,7 +441,7 @@ final class CashuWalletStore: ObservableObject {
                     recordClaimedInputProofs(newProofs, mintURL: token.mintURL)
                     recordTransaction(
                         CashuWalletTransaction(
-                            id: UUID().uuidString,
+                            id: entryTxID,
                             direction: .received,
                             amount: netReceived,
                             unit: token.unit,
@@ -461,7 +473,7 @@ final class CashuWalletStore: ObservableObject {
                     if hasAmbiguousSwap {
                         recordTransaction(
                             CashuWalletTransaction(
-                                id: UUID().uuidString,
+                                id: entryTxID,
                                 direction: .received,
                                 amount: amount,
                                 unit: token.unit,
@@ -488,7 +500,6 @@ final class CashuWalletStore: ObservableObject {
                 guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
                 let savedProofs = proofs
                 let savedTransactions = transactions
-                let offlineTxID = UUID().uuidString
                 let pendingEntries = newProofs.map {
                     StoredCashuProof(
                         mintURL: token.mintURL,
@@ -498,13 +509,13 @@ final class CashuWalletStore: ObservableObject {
                         dleqVerifiedOffline: entryDLEQVerified,
                         addedAt: now(),
                         sentTokenID: nil,
-                        claimTransactionID: offlineTxID
+                        claimTransactionID: entryTxID
                     )
                 }
                 proofs.append(contentsOf: pendingEntries)
                 recordTransaction(
                     CashuWalletTransaction(
-                        id: offlineTxID,
+                        id: entryTxID,
                         direction: .received,
                         amount: amount,
                         unit: token.unit,
@@ -688,7 +699,8 @@ final class CashuWalletStore: ObservableObject {
                     mintURL: targetMint,
                     unit: unit,
                     inputProofs: inputs,
-                    generation: gen
+                    generation: gen,
+                    origin: .onlineSplit
                 ) { fee in
                     let changeAmount = coverSum - amount - fee
                     guard changeAmount >= 0 else {
@@ -911,7 +923,7 @@ final class CashuWalletStore: ObservableObject {
             }
         }
 
-        // 2. Refresh pendingSend states via NUT-07 (skip proofs locked by an active reclaim swap)
+        // 2. Refresh pendingSend states via NUT-07 (skip proofs locked by an active or unresolved reclaim swap)
         let sendLockedIDs = pendingSwapInputIDs.union(reservedProofIDs)
         let pendingSends = proofs.filter { $0.status == .pendingSend && !sendLockedIDs.contains($0.id) }
         let groupedSends = Dictionary(grouping: pendingSends, by: \.mintURL)
@@ -920,18 +932,20 @@ final class CashuWalletStore: ObservableObject {
             var yToProofID: [String: String] = [:]
             for entry in entries {
                 if let y = try? CashuProtocol.secretPointY(for: entry.proof.secret) {
-                    yToProofID[y.hexEncodedString()] = entry.id
+                    yToProofID[y.hexEncodedString().lowercased()] = entry.id
                 }
             }
             guard !yToProofID.isEmpty else { continue }
             do {
                 let states = try await mintClient.checkStates(mintURL: mintURL, ys: Array(yToProofID.keys))
                 guard wipeGeneration == gen else { return }
+                let activeLockedSendIDs = pendingSwapInputIDs.union(reservedProofIDs)
                 var changed = false
                 var touchedTxIDs = Set<String>()
                 for (yHex, state) in states where state == .spent {
-                    if let pid = yToProofID[yHex],
-                       let idx = proofs.firstIndex(where: { $0.id == pid }) {
+                    if let pid = yToProofID[yHex.lowercased()],
+                       !activeLockedSendIDs.contains(pid),
+                       let idx = proofs.firstIndex(where: { $0.id == pid && $0.status == .pendingSend }) {
                         proofs[idx].status = .spent
                         if let txID = proofs[idx].sentTokenID {
                             touchedTxIDs.insert(txID)
@@ -940,19 +954,22 @@ final class CashuWalletStore: ObservableObject {
                     }
                 }
                 // Only mark an outgoing transfer confirmed once ALL of its proofs
-                // are spent; partially redeemed transfers stay `.pendingRecipient`
-                // so the user can still reclaim the unredeemed remainder.
+                // are spent and no unresolved reclaim swap targets it; partially
+                // redeemed transfers stay `.pendingRecipient` so the user can still
+                // reclaim the unredeemed remainder.
                 for txID in touchedTxIDs {
                     let hasRemainingPending = proofs.contains {
                         $0.sentTokenID == txID && $0.status == .pendingSend
                     }
                     if !hasRemainingPending,
-                       let txIdx = transactions.firstIndex(where: { $0.id == txID }) {
+                       !hasPendingReclaimWork(forTxID: txID),
+                       let txIdx = transactions.firstIndex(where: { $0.id == txID && $0.state == .pendingRecipient }) {
                         transactions[txIdx].state = .confirmed
                     }
                 }
                 if changed { persistToDisk() }
             } catch {
+                guard wipeGeneration == gen else { return }
                 lastSyncError = error.localizedDescription
             }
         }
@@ -972,7 +989,9 @@ final class CashuWalletStore: ObservableObject {
             mintURL: first.mintURL,
             unit: first.unit,
             inputProofs: inputs,
-            generation: gen
+            generation: gen,
+            origin: .reclaim,
+            reclaimTransactionID: txID
         ) { fee in
             let netAmount = amount - fee
             guard netAmount > 0 else {
@@ -986,7 +1005,10 @@ final class CashuWalletStore: ObservableObject {
 
         let reclaimedAmount = fresh.reduce(0) { $0 + $1.amount }
         let oldIDs = Set(entries.map(\.id))
-        proofs.removeAll { oldIDs.contains($0.id) }
+        for i in proofs.indices where oldIDs.contains(proofs[i].id) {
+            proofs[i].status = .spent
+        }
+        recordClaimedInputProofs(inputs, mintURL: first.mintURL)
         proofs.append(contentsOf: fresh.map {
             StoredCashuProof(
                 mintURL: first.mintURL,

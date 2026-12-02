@@ -25,7 +25,8 @@ extension CashuWalletStore {
                 mintURL: mintURL,
                 unit: unit,
                 inputProofs: inputProofs,
-                generation: gen
+                generation: gen,
+                origin: .claim
             ) { fee in
                 let netAmount = total - fee
                 guard netAmount > 0 else {
@@ -98,38 +99,38 @@ extension CashuWalletStore {
     /// Updates `.pendingOffline` transaction states strictly for the affected offline
     /// claim transactions (matching `claimTransactionID` when present, or falling back
     /// to `(mintURL, unit)` for legacy untagged entries only when no `.pendingClaim`
-    /// proofs remain for that mint and unit).
+    /// proofs or claim swap intents remain for that mint and unit).
     func reconcileOfflineClaimTransactions(
         forEntries entries: [StoredCashuProof],
+        extraTxIDs: Set<String> = [],
+        includeLegacyFallback: Bool? = nil,
         mintURL: String,
         unit: String,
         succeeded: Bool
     ) {
-        let taggedTxIDs = Set(entries.compactMap(\.claimTransactionID))
+        let targetState: CashuWalletTransaction.State = succeeded ? .confirmed : .failed
+        let taggedTxIDs = Set(entries.compactMap(\.claimTransactionID)).union(extraTxIDs)
         for txID in taggedTxIDs {
-            let hasRemainingPending = proofs.contains {
-                $0.claimTransactionID == txID && $0.status == .pendingClaim
-            }
-            guard !hasRemainingPending,
-                  let idx = transactions.firstIndex(where: { $0.id == txID && $0.state == .pendingOffline }) else {
+            if !succeeded && hasPendingClaimWork(forTxID: txID) {
                 continue
             }
-            transactions[idx].state = succeeded ? .confirmed : .failed
+            guard let idx = transactions.firstIndex(where: { $0.id == txID && $0.state == .pendingOffline }) else {
+                continue
+            }
+            transactions[idx].state = targetState
         }
 
-        let hasUntaggedEntries = entries.isEmpty || entries.contains { $0.claimTransactionID == nil }
+        let hasUntaggedEntries = includeLegacyFallback ?? (entries.isEmpty || entries.contains { $0.claimTransactionID == nil })
         guard hasUntaggedEntries else { return }
+        guard !hasLegacyPendingClaimWork(mintURL: mintURL, unit: unit) else { return }
         let allTaggedProofTxIDs = Set(proofs.compactMap(\.claimTransactionID))
-        let hasRemainingUntaggedPending = proofs.contains {
-            $0.mintURL == mintURL && $0.unit == unit && $0.status == .pendingClaim && $0.claimTransactionID == nil
-        }
-        guard !hasRemainingUntaggedPending else { return }
         for i in transactions.indices
             where transactions[i].mintURL == mintURL
                 && transactions[i].unit == unit
                 && transactions[i].state == .pendingOffline
-                && !allTaggedProofTxIDs.contains(transactions[i].id) {
-            transactions[i].state = succeeded ? .confirmed : .failed
+                && !allTaggedProofTxIDs.contains(transactions[i].id)
+                && !hasPendingClaimWork(forTxID: transactions[i].id) {
+            transactions[i].state = targetState
         }
     }
 
@@ -139,161 +140,398 @@ extension CashuWalletStore {
             guard wipeGeneration == gen else { return }
             guard !isIntentActive(intent) else { continue }
             do {
-                let keys: [Int: String]
-                if let cached = cachedKeysets[intent.mintURL]?[intent.keysetID], !cached.isEmpty {
-                    keys = cached
-                } else {
-                    keys = try await mintClient.fetchKeys(mintURL: intent.mintURL, keysetID: intent.keysetID)
-                    guard wipeGeneration == gen else { return }
-                    cachedKeysets[intent.mintURL, default: [:]][intent.keysetID] = keys
-                }
-                guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
-                    continue
-                }
-
                 // 1. Try NUT-09 /v1/restore to recover signatures if the mint already executed the swap.
                 let outputs = intent.drafts.map(\.blindedMessage)
-                let restoredPairs = (try? await mintClient.restore(mintURL: intent.mintURL, outputs: outputs)) ?? []
+                let restoredPairs: [(CashuBlindedMessage, CashuBlindSignature)]
+                let restoreSucceeded: Bool
+                do {
+                    restoredPairs = try await mintClient.restore(mintURL: intent.mintURL, outputs: outputs)
+                    restoreSucceeded = true
+                } catch {
+                    restoredPairs = []
+                    restoreSucceeded = false
+                }
                 guard wipeGeneration == gen else { return }
                 guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
                     continue
                 }
 
                 if !restoredPairs.isEmpty {
-                    let sigByB = Dictionary(
-                        restoredPairs.map { ($0.0.B_.lowercased(), $0.1) },
-                        uniquingKeysWith: { first, _ in first }
-                    )
-                    var recovered: [CashuProof] = []
-                    for draft in intent.drafts {
-                        guard let sig = sigByB[draft.blindedMessageB_.lowercased()],
-                              sig.amount == draft.amount,
-                              sig.id == draft.keysetID,
-                              let blindingFactor = Data(hexString: draft.blindingFactorHex),
-                              let pubHex = keys[sig.amount],
-                              let pubData = Data(hexString: pubHex),
-                              let cPrime = Data(hexString: sig.C_) else {
+                    let keys: [Int: String]
+                    if let cached = cachedKeysets[intent.mintURL]?[intent.keysetID],
+                       intent.drafts.allSatisfy({ cached[$0.amount] != nil }) {
+                        keys = cached
+                    } else {
+                        let fetched = try await mintClient.fetchKeys(mintURL: intent.mintURL, keysetID: intent.keysetID)
+                        guard wipeGeneration == gen else { return }
+                        var merged = cachedKeysets[intent.mintURL]?[intent.keysetID] ?? [:]
+                        for (amt, pub) in fetched {
+                            merged[amt] = pub
+                        }
+                        if !merged.isEmpty {
+                            cachedKeysets[intent.mintURL, default: [:]][intent.keysetID] = merged
+                        }
+                        keys = merged
+                        guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
                             continue
                         }
-                        if let cPoint = try? CashuProtocol.unblindSignature(
-                            C_: cPrime,
-                            blindingFactor: blindingFactor,
-                            mintPublicKey: pubData
-                        ) {
-                            let forwardDLEQ = sig.dleq.map {
-                                CashuDLEQ(e: $0.e, s: $0.s, r: draft.blindingFactorHex)
-                            }
-                            let candidate = CashuProof(
-                                id: sig.id,
-                                amount: sig.amount,
-                                secret: draft.secret,
-                                C: cPoint.hexEncodedString(),
-                                dleq: forwardDLEQ
-                            )
-                            if forwardDLEQ != nil, !CashuProtocol.verifyDLEQ(proof: candidate, mintPublicKey: pubData) {
-                                continue
-                            }
-                            recovered.append(candidate)
-                        }
                     }
-
-                    if recovered.count == intent.drafts.count {
-                        let inputIDs = Set(intent.inputProofs.map { "\(intent.mintURL)|\($0.id)|\($0.secret)" })
-                        let matchedInputs = proofs.filter { inputIDs.contains($0.id) }
-                        let reclaimedSentTxIDs = Set(matchedInputs.compactMap(\.sentTokenID))
-                        for i in proofs.indices where inputIDs.contains(proofs[i].id) {
-                            proofs[i].status = .spent
-                        }
-                        recordClaimedInputProofs(intent.inputProofs, mintURL: intent.mintURL)
-                        let existingIDs = Set(proofs.map(\.id))
-                        for p in recovered {
-                            let pid = "\(intent.mintURL)|\(p.id)|\(p.secret)"
-                            if !existingIDs.contains(pid) {
-                                proofs.append(StoredCashuProof(
-                                    mintURL: intent.mintURL,
-                                    unit: intent.unit,
-                                    proof: p,
-                                    status: .unspent,
-                                    dleqVerifiedOffline: true,
-                                    addedAt: now(),
-                                    sentTokenID: nil
-                                ))
-                            }
-                        }
-                        if !reclaimedSentTxIDs.isEmpty {
-                            let recoveredAmount = recovered.reduce(0) { $0 + $1.amount }
-                            for txID in reclaimedSentTxIDs {
-                                let hasRemainingPendingSend = proofs.contains {
-                                    $0.sentTokenID == txID && $0.status == .pendingSend
-                                }
-                                if !hasRemainingPendingSend,
-                                   let txIdx = transactions.firstIndex(where: { $0.id == txID }) {
-                                    transactions[txIdx].state = .failed
-                                }
-                            }
-                            recordTransaction(
-                                CashuWalletTransaction(
-                                    id: UUID().uuidString,
-                                    direction: .reclaimed,
-                                    amount: recoveredAmount,
-                                    unit: intent.unit,
-                                    mintURL: intent.mintURL,
-                                    memo: nil,
-                                    peerNickname: nil,
-                                    tokenString: nil,
-                                    timestamp: now(),
-                                    state: .confirmed
-                                )
-                            )
-                        } else {
-                            reconcileOfflineClaimTransactions(
-                                forEntries: matchedInputs,
-                                mintURL: intent.mintURL,
-                                unit: intent.unit,
-                                succeeded: true
-                            )
-                        }
-                        pendingSwaps.removeAll { $0.id == intent.id }
-                        if !persistToDisk() {
-                            SecureLogger.warning("CashuWallet: failed to persist NUT-09 recovered swap", category: .session)
-                        }
-                        continue
-                    }
+                    // Once /v1/restore returns any pairs for our blinded outputs, never fall
+                    // through to /v1/checkstate: if restoration is partial or fails DLEQ, keep
+                    // the intent intact so a subsequent sync can retry recovery.
+                    recoverOutputsFromRestorePairs(restoredPairs, intent: intent, keys: keys)
+                    continue
                 }
 
                 // 2. Otherwise inspect input proof states via NUT-07 /v1/checkstate.
-                let ys = intent.inputProofs.compactMap { try? CashuProtocol.secretPointY(for: $0.secret).hexEncodedString() }
-                guard !ys.isEmpty else { continue }
-                let states = try await mintClient.checkStates(mintURL: intent.mintURL, ys: ys)
+                let proofEntries = indexedInputProofs(for: intent)
+                guard proofEntries.count == intent.inputProofs.count, !proofEntries.isEmpty else { continue }
+                let uniqueYs = Array(Set(proofEntries.map(\.yHex)))
+                let rawStates = try await mintClient.checkStates(mintURL: intent.mintURL, ys: uniqueYs)
                 guard wipeGeneration == gen else { return }
                 guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
                     continue
                 }
 
-                let allUnspent = ys.allSatisfy { states[$0.lowercased()] == .unspent }
-                if allUnspent {
-                    // Mint definitely never executed this swap; restore inputs as pendingClaim if not already tracked.
-                    let existingIDs = Set(proofs.map(\.id))
-                    for p in intent.inputProofs {
-                        let pid = "\(intent.mintURL)|\(p.id)|\(p.secret)"
-                        if !existingIDs.contains(pid) {
-                            proofs.append(StoredCashuProof(
-                                mintURL: intent.mintURL,
-                                unit: intent.unit,
-                                proof: p,
-                                status: .pendingClaim,
-                                dleqVerifiedOffline: false,
-                                addedAt: now(),
-                                sentTokenID: nil
-                            ))
-                        }
-                    }
-                    pendingSwaps.removeAll { $0.id == intent.id }
-                    persistToDisk()
-                }
+                reconcilePendingSwapFromCheckStates(
+                    rawStates,
+                    proofEntries: proofEntries,
+                    intent: intent,
+                    restoreConfirmedEmpty: restoreSucceeded && restoredPairs.isEmpty
+                )
             } catch {
+                guard wipeGeneration == gen else { return }
                 lastSyncError = error.localizedDescription
             }
+        }
+    }
+
+    private func recoverOutputsFromRestorePairs(
+        _ restoredPairs: [(CashuBlindedMessage, CashuBlindSignature)],
+        intent: PendingSwapIntent,
+        keys: [Int: String]
+    ) {
+        let sigByB = Dictionary(
+            restoredPairs.map { ($0.0.B_.lowercased(), $0.1) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var recovered: [CashuProof] = []
+        for draft in intent.drafts {
+            guard let sig = sigByB[draft.blindedMessageB_.lowercased()],
+                  sig.amount == draft.amount,
+                  sig.id == draft.keysetID,
+                  let blindingFactor = Data(hexString: draft.blindingFactorHex),
+                  let pubHex = keys[sig.amount],
+                  let pubData = Data(hexString: pubHex),
+                  let cPrime = Data(hexString: sig.C_) else {
+                continue
+            }
+            if let cPoint = try? CashuProtocol.unblindSignature(
+                C_: cPrime,
+                blindingFactor: blindingFactor,
+                mintPublicKey: pubData
+            ) {
+                let forwardDLEQ = sig.dleq.map {
+                    CashuDLEQ(e: $0.e, s: $0.s, r: draft.blindingFactorHex)
+                }
+                let candidate = CashuProof(
+                    id: sig.id,
+                    amount: sig.amount,
+                    secret: draft.secret,
+                    C: cPoint.hexEncodedString(),
+                    dleq: forwardDLEQ
+                )
+                if forwardDLEQ != nil, !CashuProtocol.verifyDLEQ(proof: candidate, mintPublicKey: pubData) {
+                    continue
+                }
+                recovered.append(candidate)
+            }
+        }
+
+        guard recovered.count == intent.drafts.count else { return }
+
+        let isClaim = isClaimOriginIntent(intent)
+        let inputIDs = Set(intent.inputProofs.map { "\(intent.mintURL)|\($0.id)|\($0.secret)" })
+        let matchedInputs = proofs.filter { inputIDs.contains($0.id) }
+        var settledClaimTxIDs = Set<String>()
+        var hasLegacyClaimInput = false
+        if let explicitClaimTxID = intent.claimTransactionID {
+            settledClaimTxIDs.insert(explicitClaimTxID)
+        }
+        var reclaimTxIDs = Set<String>()
+        if let explicitReclaimTxID = intent.reclaimTransactionID {
+            reclaimTxIDs.insert(explicitReclaimTxID)
+        }
+        for i in proofs.indices where inputIDs.contains(proofs[i].id) {
+            if let claimTxID = proofs[i].claimTransactionID {
+                settledClaimTxIDs.insert(claimTxID)
+            } else if proofs[i].status == .pendingClaim {
+                hasLegacyClaimInput = true
+            }
+            if let sentTxID = proofs[i].sentTokenID {
+                reclaimTxIDs.insert(sentTxID)
+            }
+            proofs[i].status = .spent
+        }
+        if intent.origin == nil && isClaim && settledClaimTxIDs.isEmpty {
+            hasLegacyClaimInput = true
+        }
+        recordClaimedInputProofs(intent.inputProofs, mintURL: intent.mintURL)
+        var existingIDs = Set(proofs.map(\.id))
+        for p in recovered {
+            let pid = "\(intent.mintURL)|\(p.id)|\(p.secret)"
+            if existingIDs.insert(pid).inserted {
+                proofs.append(StoredCashuProof(
+                    mintURL: intent.mintURL,
+                    unit: intent.unit,
+                    proof: p,
+                    status: .unspent,
+                    dleqVerifiedOffline: true,
+                    addedAt: now(),
+                    sentTokenID: nil
+                ))
+            }
+        }
+        pendingSwaps.removeAll { $0.id == intent.id }
+
+        if intent.origin == .reclaim || (intent.origin == nil && !reclaimTxIDs.isEmpty) {
+            let reclaimedAmount = recovered.reduce(0) { $0 + $1.amount }
+            for txID in reclaimTxIDs {
+                let hasRemainingPending = proofs.contains {
+                    $0.sentTokenID == txID && $0.status == .pendingSend
+                }
+                if !hasRemainingPending,
+                   let txIdx = transactions.firstIndex(where: { $0.id == txID }) {
+                    transactions[txIdx].state = .failed
+                }
+            }
+            if reclaimedAmount > 0 {
+                recordTransaction(
+                    CashuWalletTransaction(
+                        id: UUID().uuidString,
+                        direction: .reclaimed,
+                        amount: reclaimedAmount,
+                        unit: intent.unit,
+                        mintURL: intent.mintURL,
+                        memo: nil,
+                        peerNickname: nil,
+                        tokenString: nil,
+                        timestamp: now(),
+                        state: .confirmed
+                    )
+                )
+            }
+        } else if isClaim {
+            reconcileOfflineClaimTransactions(
+                forEntries: matchedInputs,
+                extraTxIDs: settledClaimTxIDs,
+                includeLegacyFallback: hasLegacyClaimInput,
+                mintURL: intent.mintURL,
+                unit: intent.unit,
+                succeeded: true
+            )
+        }
+        if !persistToDisk() {
+            SecureLogger.warning("CashuWallet: failed to persist NUT-09 recovered swap", category: .session)
+        }
+    }
+
+    private func indexedInputProofs(
+        for intent: PendingSwapIntent
+    ) -> [(proof: CashuProof, pid: String, yHex: String)] {
+        var result: [(proof: CashuProof, pid: String, yHex: String)] = []
+        result.reserveCapacity(intent.inputProofs.count)
+        for p in intent.inputProofs {
+            guard let y = try? CashuProtocol.secretPointY(for: p.secret) else {
+                break
+            }
+            let pid = "\(intent.mintURL)|\(p.id)|\(p.secret)"
+            result.append((p, pid, y.hexEncodedString().lowercased()))
+        }
+        return result
+    }
+
+    private func reconcilePendingSwapFromCheckStates(
+        _ rawStates: [String: CashuProofState],
+        proofEntries: [(proof: CashuProof, pid: String, yHex: String)],
+        intent: PendingSwapIntent,
+        restoreConfirmedEmpty: Bool
+    ) {
+        let states = Dictionary(
+            rawStates.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { lhs, rhs in
+                if lhs == .pending || rhs == .pending { return .pending }
+                if lhs == .unspent || rhs == .unspent { return .unspent }
+                return .spent
+            }
+        )
+
+        var unspentEntries: [(proof: CashuProof, pid: String)] = []
+        var spentEntries: [(proof: CashuProof, pid: String)] = []
+        for entry in proofEntries {
+            switch states[entry.yHex] {
+            case .unspent:
+                unspentEntries.append((entry.proof, entry.pid))
+            case .spent:
+                spentEntries.append((entry.proof, entry.pid))
+            case .pending, nil:
+                // Keep the intent intact when any input is pending at the mint or
+                // omitted from a partial /v1/checkstate response.
+                return
+            }
+        }
+
+        // If every input is spent, only drop the intent when NUT-09 /v1/restore
+        // succeeded with no outputs; a transient /v1/restore error may still
+        // recover outputs on a later retry.
+        if unspentEntries.isEmpty && !restoreConfirmedEmpty {
+            return
+        }
+
+        let isClaimIntent = isClaimOriginIntent(intent)
+        var touchedSendTxIDs = Set<String>()
+        var touchedClaimTxIDs = Set<String>()
+        var matchedSpentEntries: [StoredCashuProof] = []
+        var hasLegacySpentClaim = false
+
+        if !spentEntries.isEmpty {
+            let spentIDs = Set(spentEntries.map(\.pid))
+            for i in proofs.indices where spentIDs.contains(proofs[i].id) {
+                proofs[i].status = .spent
+                matchedSpentEntries.append(proofs[i])
+                if let txID = proofs[i].sentTokenID {
+                    touchedSendTxIDs.insert(txID)
+                }
+                if let claimTxID = proofs[i].claimTransactionID {
+                    touchedClaimTxIDs.insert(claimTxID)
+                } else if isClaimIntent {
+                    hasLegacySpentClaim = true
+                }
+            }
+            if isClaimIntent {
+                if let explicitClaimTxID = intent.claimTransactionID {
+                    touchedClaimTxIDs.insert(explicitClaimTxID)
+                } else if touchedClaimTxIDs.isEmpty {
+                    hasLegacySpentClaim = true
+                }
+            }
+            recordClaimedInputProofs(spentEntries.map(\.proof), mintURL: intent.mintURL)
+        }
+
+        if !unspentEntries.isEmpty && isClaimIntent {
+            // NUT-03 /v1/swap is atomic across all inputs, so any .unspent input
+            // proves our swap never committed. Preserve existing wallet statuses
+            // (.unspent / .pendingSend / .pendingClaim) and only add claimToken
+            // inputs not yet persisted in `proofs` or previously consumed.
+            var existingIDs = Set(proofs.map(\.id)).union(claimedInputProofIDs)
+            for entry in unspentEntries where existingIDs.insert(entry.pid).inserted {
+                proofs.append(StoredCashuProof(
+                    mintURL: intent.mintURL,
+                    unit: intent.unit,
+                    proof: entry.proof,
+                    status: .pendingClaim,
+                    dleqVerifiedOffline: false,
+                    addedAt: now(),
+                    sentTokenID: nil,
+                    claimTransactionID: intent.claimTransactionID
+                ))
+            }
+        }
+
+        pendingSwaps.removeAll { $0.id == intent.id }
+
+        for txID in touchedSendTxIDs {
+            let hasRemainingPending = proofs.contains {
+                $0.sentTokenID == txID && $0.status == .pendingSend
+            }
+            if !hasRemainingPending,
+               !hasPendingReclaimWork(forTxID: txID),
+               let txIdx = transactions.firstIndex(where: { $0.id == txID && $0.state == .pendingRecipient }) {
+                transactions[txIdx].state = .confirmed
+            }
+        }
+
+        if isClaimIntent && !spentEntries.isEmpty {
+            reconcileOfflineClaimTransactions(
+                forEntries: matchedSpentEntries,
+                extraTxIDs: touchedClaimTxIDs,
+                includeLegacyFallback: hasLegacySpentClaim,
+                mintURL: intent.mintURL,
+                unit: intent.unit,
+                succeeded: false
+            )
+        }
+
+        if !persistToDisk() {
+            SecureLogger.warning("CashuWallet: failed to persist NUT-07 reconciled swap", category: .session)
+        }
+    }
+
+    private func isClaimOriginIntent(_ intent: PendingSwapIntent) -> Bool {
+        if let origin = intent.origin {
+            return origin == .claim
+        }
+        return intent.inputProofs.allSatisfy { p in
+            let pid = "\(intent.mintURL)|\(p.id)|\(p.secret)"
+            guard let existing = proofs.first(where: { $0.id == pid }) else {
+                return true
+            }
+            return existing.status == .pendingClaim
+        }
+    }
+
+    private func claimTransactionIDs(for intent: PendingSwapIntent) -> Set<String> {
+        var ids = Set<String>()
+        if let explicit = intent.claimTransactionID {
+            ids.insert(explicit)
+        }
+        let inputIDs = Set(intent.inputProofs.map { "\(intent.mintURL)|\($0.id)|\($0.secret)" })
+        for entry in proofs where inputIDs.contains(entry.id) {
+            if let claimTxID = entry.claimTransactionID {
+                ids.insert(claimTxID)
+            }
+        }
+        return ids
+    }
+
+    private func hasPendingClaimWork(forTxID txID: String) -> Bool {
+        if proofs.contains(where: { $0.status == .pendingClaim && $0.claimTransactionID == txID }) {
+            return true
+        }
+        return pendingSwaps.contains { intent in
+            isClaimOriginIntent(intent) && claimTransactionIDs(for: intent).contains(txID)
+        }
+    }
+
+    private func hasLegacyPendingClaimWork(mintURL: String, unit: String) -> Bool {
+        if proofs.contains(where: {
+            $0.mintURL == mintURL && $0.unit == unit && $0.status == .pendingClaim && $0.claimTransactionID == nil
+        }) {
+            return true
+        }
+        return pendingSwaps.contains { intent in
+            intent.mintURL == mintURL
+                && intent.unit == unit
+                && isClaimOriginIntent(intent)
+                && claimTransactionIDs(for: intent).isEmpty
+        }
+    }
+
+    func hasPendingReclaimWork(forTxID txID: String) -> Bool {
+        let txProofIDs = Set(proofs.filter { $0.sentTokenID == txID }.map(\.id))
+        if !txProofIDs.isDisjoint(with: reservedProofIDs) {
+            return true
+        }
+        return pendingSwaps.contains { intent in
+            if intent.reclaimTransactionID == txID {
+                return true
+            }
+            if intent.origin == nil || intent.origin == .reclaim {
+                return intent.inputProofs.contains { p in
+                    txProofIDs.contains("\(intent.mintURL)|\(p.id)|\(p.secret)")
+                }
+            }
+            return false
         }
     }
 
@@ -302,6 +540,9 @@ extension CashuWalletStore {
         unit: String,
         inputProofs: [CashuProof],
         generation gen: UInt64,
+        origin: SwapOrigin,
+        claimTransactionID: String? = nil,
+        reclaimTransactionID: String? = nil,
         outputAmountsForFee: (_ inputFee: Int) throws -> [Int]
     ) async throws -> [CashuProof] {
         guard wipeGeneration == gen, !loadUnavailable else {
@@ -357,16 +598,24 @@ extension CashuWalletStore {
             throw CashuMintError.invalidResponse
         }
         let keys: [Int: String]
-        if let cached = cachedKeysets[mintURL]?[activeKeyset.id], !cached.isEmpty {
+        if let cached = cachedKeysets[mintURL]?[activeKeyset.id],
+           outputAmounts.allSatisfy({ cached[$0] != nil }) {
             keys = cached
         } else {
             do {
-                keys = try await mintClient.fetchKeys(mintURL: mintURL, keysetID: activeKeyset.id)
+                let fetched = try await mintClient.fetchKeys(mintURL: mintURL, keysetID: activeKeyset.id)
+                guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+                var merged = cachedKeysets[mintURL]?[activeKeyset.id] ?? [:]
+                for (amt, pub) in fetched {
+                    merged[amt] = pub
+                }
+                if !merged.isEmpty {
+                    cachedKeysets[mintURL, default: [:]][activeKeyset.id] = merged
+                }
+                keys = merged
             } catch let error as CashuMintError where isDefinitiveRejection(error) {
                 throw CashuWalletError.mintSwapFailed(error.localizedDescription)
             }
-            guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
-            cachedKeysets[mintURL, default: [:]][activeKeyset.id] = keys
         }
 
         // Blind outputs and durably persist the swap intent BEFORE submitting to the mint
@@ -400,7 +649,10 @@ extension CashuWalletStore {
                     blindedMessageB_: $0.message.B_
                 )
             },
-            createdAt: now()
+            createdAt: now(),
+            origin: origin,
+            claimTransactionID: claimTransactionID,
+            reclaimTransactionID: reclaimTransactionID
         )
         pendingSwaps.append(intent)
         guard persistToDisk() else {
