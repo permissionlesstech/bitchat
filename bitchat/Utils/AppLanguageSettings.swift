@@ -28,19 +28,16 @@ enum AppLanguageSettings {
     }
 
     /// The language's name in that language ("English", "Français", "فارسی",
-    /// "한국어") with its leading character capitalized for standalone menu rows
+    /// "한국어") with its leading character title-cased for standalone menu rows
     /// so every user can find their own entry regardless of the current UI language.
-    /// Georgian Mkhedruli is kept lowercase because Unicode uppercases it to
-    /// Mtavruli (all-caps heading forms), which is not used for initial title case.
+    /// Title case (`capitalized(with:)`) keeps Georgian Mkhedruli (`ქართული`)
+    /// instead of uppercasing it to all-caps Mtavruli.
     static func endonym(for code: String) -> String {
         let canonical = canonicalCode(code)
         let locale = Locale(identifier: canonical)
         let name = locale.localizedString(forIdentifier: canonical) ?? canonical
         guard let first = name.first else { return name }
-        if canonical == "ka" || canonical.hasPrefix("ka-") {
-            return name
-        }
-        return String(first).uppercased(with: locale) + name.dropFirst()
+        return String(first).capitalized(with: locale) + name.dropFirst()
     }
 
     /// Migrates persisted legacy locale overrides (such as `pt` → `pt-PT`)
