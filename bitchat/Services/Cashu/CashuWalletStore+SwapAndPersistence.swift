@@ -323,10 +323,7 @@ extension CashuWalletStore {
                     continue
                 }
 
-                var states: [String: CashuProofState] = [:]
-                for (k, v) in rawStates {
-                    states[k.lowercased()] = v
-                }
+                let states = CashuMintClient.normalizeCheckStates(rawStates)
 
                 // Keep the intent for retry on next sync if any input is still `.pending` (or missing).
                 let hasPendingOrMissing = intent.inputProofs.contains { input in
