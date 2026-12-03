@@ -182,12 +182,35 @@ enum NotificationServiceProcessor {
         return "default"
     }
 
+    enum SharedStateLockResult<T> {
+        case acquired(T)
+        case lockFailed
+    }
+
     /// Serializes shared App Group push state across both in-process threads
     /// and separate OS processes (`bitchat` vs `bitchatNotificationServiceExtension`).
+    /// Fails closed (returns `.lockFailed`) when a configured `lockFileURL` cannot
+    /// be opened or locked with `flock`.
     static func withSharedStateLock<T>(
         defaults: UserDefaults? = nil,
         lockFileURL: URL? = nil,
         _ body: (Int32) throws -> T
+    ) rethrows -> SharedStateLockResult<T> {
+        try withSharedStateLockAllowingFailure(defaults: defaults, lockFileURL: lockFileURL) { lockFD in
+            guard let lockFD else {
+                return .lockFailed
+            }
+            return .acquired(try body(lockFD))
+        }
+    }
+
+    /// Variant for panic-wipe cleanup (`clearAll`) that still runs under the
+    /// in-process `NSLock` with `nil` descriptor when a lock file cannot be
+    /// opened or locked, so `UserDefaults` and Keychain wipes never stall.
+    static func withSharedStateLockAllowingFailure<T>(
+        defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil,
+        _ body: (Int32?) throws -> T
     ) rethrows -> T {
         let lock = sharedLockRegistry.lock(
             forKey: lockKey(defaults: defaults, lockFileURL: lockFileURL)
@@ -200,9 +223,15 @@ enum NotificationServiceProcessor {
         }
         let fd = openSharedLockFile(at: lockFileURL)
         guard fd >= 0 else {
-            return try body(-1)
+            return try body(nil)
         }
-        while flock(fd, LOCK_EX) != 0 && errno == EINTR {}
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR {
+                continue
+            }
+            close(fd)
+            return try body(nil)
+        }
         defer {
             _ = flock(fd, LOCK_UN)
             close(fd)
@@ -271,9 +300,15 @@ enum NotificationServiceProcessor {
         in sharedDefaults: UserDefaults?,
         lockFileURL: URL? = nil
     ) -> UInt64 {
-        withSharedStateLock(defaults: sharedDefaults, lockFileURL: lockFileURL) { lockFD in
+        let result = withSharedStateLock(defaults: sharedDefaults, lockFileURL: lockFileURL) { lockFD in
             _ = sharedDefaults?.synchronize()
             return readPanicGenerationLocked(from: sharedDefaults, lockFileFD: lockFD)
+        }
+        switch result {
+        case .acquired(let generation):
+            return generation
+        case .lockFailed:
+            return 0
         }
     }
 
@@ -388,7 +423,7 @@ enum NotificationServiceProcessor {
         let initialDeliveredSet: Set<String>
         let initialSeenSet: Set<String>
         if let sharedDefaults {
-            let phase1: Phase1ReadOutcome = withSharedStateLock(
+            let phase1Result: SharedStateLockResult<Phase1ReadOutcome> = withSharedStateLock(
                 defaults: sharedDefaults,
                 lockFileURL: lockFileURL
             ) { lockFD in
@@ -409,6 +444,13 @@ enum NotificationServiceProcessor {
                     deliveredSet: delivered,
                     seenSet: seen
                 )
+            }
+            let phase1: Phase1ReadOutcome
+            switch phase1Result {
+            case .acquired(let outcome):
+                phase1 = outcome
+            case .lockFailed:
+                phase1 = .fenced
             }
             switch phase1 {
             case .fenced:
@@ -473,7 +515,7 @@ enum NotificationServiceProcessor {
         let commitMetadata: SealedExtensionMetadata
         let handoffIDToAttach: String?
         if let sharedDefaults {
-            let phase3: Phase3CommitOutcome = withSharedStateLock(
+            let phase3Result: SharedStateLockResult<Phase3CommitOutcome> = withSharedStateLock(
                 defaults: sharedDefaults,
                 lockFileURL: lockFileURL
             ) { lockFD in
@@ -531,6 +573,14 @@ enum NotificationServiceProcessor {
                     metadata: liveMetadata,
                     handoffID: storedHandoff ? handoffID : nil
                 )
+            }
+
+            let phase3: Phase3CommitOutcome
+            switch phase3Result {
+            case .acquired(let outcome):
+                phase3 = outcome
+            case .lockFailed:
+                phase3 = .fenced
             }
 
             switch phase3 {

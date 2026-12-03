@@ -1318,6 +1318,181 @@ struct NotificationServiceProcessorTests {
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == nil)
         #expect(defaults.data(forKey: PushNotificationExtensionBridge.sealedMetadataKey) == nil)
     }
+
+    @Test func unopenableLockFileFailsClosedAndClearAllRemainsFailSafe() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        let suiteName = "nse-lock-fail-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nse-lock-fail-dir-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // A regular file as the parent forces open(..., O_CREAT) to fail with ENOTDIR.
+        let parentFileURL = tempDir.appendingPathComponent("not-a-directory", isDirectory: false)
+        try Data("blocker".utf8).write(to: parentFileURL)
+        let unopenableLockURL = parentFileURL.appendingPathComponent(".pushExt.lock", isDirectory: false)
+
+        // Seed initial state via valid in-memory defaults lock so we can verify
+        // both non-mutation on lock failure and full wipe on clearAll.
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: true,
+            peerNames: [sender.publicKeyHex.lowercased(): "Alice"],
+            in: defaults
+        )
+        let seededHandoffID = UUID().uuidString
+        let seededHandoff = PushAuthenticatedHandoff(
+            id: seededHandoffID,
+            recipientPubkeyHex: recipient.publicKeyHex,
+            senderPubkeyHex: sender.publicKeyHex.lowercased(),
+            peerID: nil,
+            rumorID: "seeded-rumor",
+            rumorTimestamp: Int(now.timeIntervalSince1970),
+            decryptedContent: "seeded content",
+            storedAt: Int(now.timeIntervalSince1970)
+        )
+        let sealedHandoffs = try #require(
+            PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+                [seededHandoff],
+                nostrPrivateKey: recipient.privateKey
+            )
+        )
+        defaults.set(sealedHandoffs, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+        defaults.set(["existing-delivered"], forKey: PushNotificationExtensionBridge.deliveredEventIDsKey)
+
+        // 1. NSE process() Phase 1 must fail closed when the lock file cannot be opened.
+        let wrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "Should fail closed when lock unavailable",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        let content = UNMutableNotificationContent()
+        content.userInfo = [
+            "event_id": wrap.id,
+            "gw": ["p": wrap.pubkey, "c": wrap.content]
+        ]
+        let result = NotificationServiceProcessor.process(
+            content: content,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now,
+            lockFileURL: unopenableLockURL
+        )
+
+        #expect(result == nil)
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(content))
+        #expect(content.title.isEmpty)
+        #expect(content.body.isEmpty)
+        #expect(content.userInfo["bitchat_handoff_id"] == nil)
+        #expect(NotificationServiceProcessor.deliveryContent(for: content).userInfo.isEmpty)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == ["existing-delivered"])
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
+
+        // 2. Non-wipe bridge operations must fail closed when lock acquisition fails.
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: true,
+            persistPrivateHistory: false,
+            in: defaults,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) as? Bool == false)
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) as? Bool == true)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
+
+        PushNotificationExtensionBridge.syncHideMessagePreviews(
+            true,
+            in: defaults,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) as? Bool == false)
+
+        PushNotificationExtensionBridge.syncPersistPrivateHistory(
+            false,
+            in: defaults,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) as? Bool == true)
+
+        PushNotificationExtensionBridge.recordSeenEventIDs(
+            ["seen-while-locked-out"],
+            in: defaults,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.seenEventIDsKey) == nil)
+
+        #expect(
+            PushNotificationExtensionBridge.consumeDeliveredEventIDs(
+                ["existing-delivered"],
+                in: defaults,
+                lockFileURL: unopenableLockURL
+            ) == false
+        )
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == ["existing-delivered"])
+
+        #expect(
+            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                id: seededHandoffID,
+                expectedRecipientPubkeyHex: recipient.publicKeyHex,
+                nostrPrivateKey: recipient.privateKey,
+                now: now,
+                in: defaults,
+                lockFileURL: unopenableLockURL
+            ) == nil
+        )
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
+
+        // 3. Phase 3 must also fail closed if the lock file becomes unopenable mid-flight.
+        let phase3LockURL = tempDir.appendingPathComponent("phase3.lock", isDirectory: false)
+        let wrapPhase3 = try NostrProtocol.createNIP17PrivateMessage(
+            content: "Should fail closed at Phase 3",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        let contentPhase3 = UNMutableNotificationContent()
+        contentPhase3.userInfo = [
+            "event_id": wrapPhase3.id,
+            "gw": ["p": wrapPhase3.pubkey, "c": wrapPhase3.content]
+        ]
+        let phase3Result = NotificationServiceProcessor.process(
+            content: contentPhase3,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now,
+            lockFileURL: phase3LockURL,
+            beforeCommit: {
+                try? FileManager.default.removeItem(at: phase3LockURL)
+                try? FileManager.default.createDirectory(at: phase3LockURL, withIntermediateDirectories: true)
+            }
+        )
+        #expect(phase3Result == nil)
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(contentPhase3))
+        #expect(contentPhase3.userInfo["bitchat_handoff_id"] == nil)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == ["existing-delivered"])
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
+
+        // 4. clearAll must remain fail-safe: wipe App Group keys and advance
+        // UserDefaults panic generation even with an unopenable lockFileURL.
+        let preClearGen = (defaults.object(forKey: NotificationServiceProcessor.panicGenerationKey) as? NSNumber)?.uint64Value ?? 0
+        PushNotificationExtensionBridge.clearAll(in: defaults, lockFileURL: unopenableLockURL)
+
+        let postClearGen = (defaults.object(forKey: NotificationServiceProcessor.panicGenerationKey) as? NSNumber)?.uint64Value ?? 0
+        #expect(postClearGen == preClearGen + 1)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == nil)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.sealedMetadataKey) == nil)
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) == nil)
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) == nil)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.seenEventIDsKey) == nil)
+    }
 }
 
 private final class LockAsyncSignal: @unchecked Sendable {

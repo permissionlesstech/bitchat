@@ -217,7 +217,7 @@ enum PushNotificationExtensionBridge {
         }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
         let store = defaults ?? sharedDefaults
-        NotificationServiceProcessor.withSharedStateLock(
+        _ = NotificationServiceProcessor.withSharedStateLock(
             defaults: store,
             lockFileURL: resolvedLockURL
         ) { _ in
@@ -316,7 +316,7 @@ enum PushNotificationExtensionBridge {
         let store = defaults ?? sharedDefaults
         guard let store else { return }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
-        NotificationServiceProcessor.withSharedStateLock(
+        _ = NotificationServiceProcessor.withSharedStateLock(
             defaults: store,
             lockFileURL: resolvedLockURL
         ) { _ in
@@ -334,7 +334,7 @@ enum PushNotificationExtensionBridge {
         let store = defaults ?? sharedDefaults
         guard let store else { return }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
-        NotificationServiceProcessor.withSharedStateLock(
+        _ = NotificationServiceProcessor.withSharedStateLock(
             defaults: store,
             lockFileURL: resolvedLockURL
         ) { _ in
@@ -358,12 +358,17 @@ enum PushNotificationExtensionBridge {
         let store = defaults ?? sharedDefaults
         if store == nil && !isDefaultContainer { return }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
-        NotificationServiceProcessor.withSharedStateLock(
+        // Panic wipe must remain fail-safe even if the lock file cannot be opened
+        // or locked: still advance UserDefaults panic generation and wipe state.
+        NotificationServiceProcessor.withSharedStateLockAllowingFailure(
             defaults: store,
             lockFileURL: resolvedLockURL
         ) { lockFD in
             _ = store?.synchronize()
-            _ = NotificationServiceProcessor.advancePanicGenerationLocked(in: store, lockFileFD: lockFD)
+            _ = NotificationServiceProcessor.advancePanicGenerationLocked(
+                in: store,
+                lockFileFD: lockFD ?? -1
+            )
             if isDefaultContainer {
                 deletePrivateKeyFromSharedKeychain()
             }
@@ -428,10 +433,10 @@ enum PushNotificationExtensionBridge {
         let store = defaults ?? sharedDefaults
         guard let store else { return nil }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
-        return NotificationServiceProcessor.withSharedStateLock(
+        let result = NotificationServiceProcessor.withSharedStateLock(
             defaults: store,
             lockFileURL: resolvedLockURL
-        ) { _ in
+        ) { _ -> PushAuthenticatedHandoff? in
             _ = store.synchronize()
             guard let raw = store.data(forKey: pendingHandoffsKey) else {
                 return nil
@@ -473,6 +478,10 @@ enum PushNotificationExtensionBridge {
             }
             return matched
         }
+        guard case .acquired(let matched) = result else {
+            return nil
+        }
+        return matched
     }
 
     /// Returns `true` (and consumes all matching markers) if
@@ -489,7 +498,7 @@ enum PushNotificationExtensionBridge {
         let store = defaults ?? sharedDefaults
         guard let store else { return false }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
-        return NotificationServiceProcessor.withSharedStateLock(
+        let result = NotificationServiceProcessor.withSharedStateLock(
             defaults: store,
             lockFileURL: resolvedLockURL
         ) { _ in
@@ -502,6 +511,10 @@ enum PushNotificationExtensionBridge {
             _ = store.synchronize()
             return true
         }
+        guard case .acquired(let consumed) = result else {
+            return false
+        }
+        return consumed
     }
 
     /// Records event/message IDs already processed by the main app into the shared
@@ -521,7 +534,7 @@ enum PushNotificationExtensionBridge {
         let store = defaults ?? sharedDefaults
         guard let store else { return }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
-        NotificationServiceProcessor.withSharedStateLock(
+        _ = NotificationServiceProcessor.withSharedStateLock(
             defaults: store,
             lockFileURL: resolvedLockURL
         ) { _ in
