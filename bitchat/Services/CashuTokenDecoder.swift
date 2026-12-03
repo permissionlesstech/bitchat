@@ -3,9 +3,9 @@
 // bitchat
 //
 // Decodes Cashu ecash tokens (V3 `cashuA` = base64url JSON, V4 `cashuB` =
-// base64url CBOR) just far enough to summarize them for the UI: total
-// amount, unit, mint host, and memo. The app never contacts a mint — tokens
-// are bearer strings and redemption is delegated to an external wallet.
+// base64url CBOR) to summarize them for chat chips and gate pasted `/pay`
+// sends: total amount, unit, mint host, and memo. Full cryptographic token
+// decoding and mint swaps live in `CashuProtocol` / `CashuWalletStore`.
 //
 // This parses attacker-controlled message content, so every path is
 // bounds-checked, size-capped, and returns nil instead of trapping.
@@ -26,7 +26,7 @@ enum CashuTokenDecoder {
         let amount: Int?
         /// Currency unit as declared by the token (commonly "sat"), if any.
         let unit: String?
-        /// Host of the (first) mint URL, for display.
+        /// Host of the mint URL (or "<first> +N" for multi-mint V3 tokens), for display.
         let mintHost: String?
         /// Optional sender memo, sanitized for display.
         let memo: String?
@@ -220,10 +220,24 @@ enum CashuTokenDecoder {
         var total: Int64 = 0
         var sawAmount = false
         var hasMalformedProof = false
-        var mintHost: String?
+        var uniqueHosts: [String] = []
+        var seenHosts = Set<String>()
+        var hasUnresolvedMintHost = false
+        var seenSecrets = Set<String>()
         for entry in entries {
-            if mintHost == nil, let mint = entry["mint"] as? String {
-                mintHost = sanitizedHost(from: mint)
+            let canonicalMint: String
+            if let mint = entry["mint"] as? String {
+                canonicalMint = CashuProtocol.canonicalMintURL(mint)
+                if let host = sanitizedHost(from: mint) {
+                    if seenHosts.insert(host).inserted {
+                        uniqueHosts.append(host)
+                    }
+                } else {
+                    hasUnresolvedMintHost = true
+                }
+            } else {
+                canonicalMint = ""
+                hasUnresolvedMintHost = true
             }
             guard let proofs = entry["proofs"] as? [[String: Any]], !proofs.isEmpty else {
                 if strict { return nil }
@@ -237,6 +251,14 @@ enum CashuTokenDecoder {
                     hasMalformedProof = true
                     continue
                 }
+                if let secret = proof["secret"] as? String, !secret.isEmpty {
+                    let secretKey = "\(canonicalMint)|\(secret)"
+                    if !seenSecrets.insert(secretKey).inserted {
+                        if strict { return nil }
+                        hasMalformedProof = true
+                        continue
+                    }
+                }
                 total += value
                 guard total <= maxAmount else { return nil }
                 sawAmount = true
@@ -244,6 +266,14 @@ enum CashuTokenDecoder {
         }
         let parsedUnit = parseJSONUnit(obj["unit"])
         if strict, parsedUnit.isInvalid { return nil }
+        let mintHost: String?
+        if uniqueHosts.isEmpty || (entries.count > 1 && hasUnresolvedMintHost) {
+            mintHost = nil
+        } else if uniqueHosts.count > 1 {
+            mintHost = "\(uniqueHosts[0]) +\(uniqueHosts.count - 1)"
+        } else {
+            mintHost = uniqueHosts[0]
+        }
         return TokenInfo(
             version: "A",
             amount: (sawAmount && !hasMalformedProof && !parsedUnit.isInvalid) ? Int(total) : nil,
@@ -266,6 +296,7 @@ enum CashuTokenDecoder {
         var total: Int64 = 0
         var sawAmount = false
         var hasMalformedProof = false
+        var seenSecrets = Set<String>()
         for (key, value) in pairs {
             guard case .text(let name, _) = key else { continue }
             switch (name, value) {
@@ -292,6 +323,13 @@ enum CashuTokenDecoder {
                             if strict { return nil }
                             hasMalformedProof = true
                             continue
+                        }
+                        if case .text(let secret, _)? = cborValue("s", in: proof), !secret.isEmpty {
+                            if !seenSecrets.insert(secret).inserted {
+                                if strict { return nil }
+                                hasMalformedProof = true
+                                continue
+                            }
                         }
                         total += Int64(amount)
                         guard total <= maxAmount else { return nil }

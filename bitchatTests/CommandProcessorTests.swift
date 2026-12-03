@@ -749,7 +749,9 @@ struct CommandProcessorTests {
         let json: [String: Any] = [
             "token": [[
                 "mint": mint,
-                "proofs": amounts.map { ["amount": $0, "id": "009a1f293253e41e", "secret": "s", "C": "02c"] }
+                "proofs": amounts.enumerated().map { index, amount in
+                    ["amount": amount, "id": "009a1f293253e41e", "secret": "s-\(index)", "C": "02c"]
+                }
             ]],
             "unit": "sat"
         ]
@@ -781,8 +783,8 @@ struct CommandProcessorTests {
         func array(_ items: [[UInt8]]) -> [UInt8] { head(4, UInt64(items.count)) + items.flatMap { $0 } }
         func map(_ pairs: [(String, [UInt8])]) -> [UInt8] { head(5, UInt64(pairs.count)) + pairs.flatMap { text($0.0) + $0.1 } }
 
-        let proofs = [UInt64(1), 4, 16].map { amount in
-            map([("a", uint(amount)), ("s", text("secret")), ("c", bytes([0x02, 0xAB, 0xCD]))])
+        let proofs = [UInt64(1), 4, 16].enumerated().map { index, amount in
+            map([("a", uint(amount)), ("s", text("secret-\(index)")), ("c", bytes([0x02, 0xAB, 0xCD]))])
         }
         let cbor = map([
             ("m", text("https://mint.example.com")),
