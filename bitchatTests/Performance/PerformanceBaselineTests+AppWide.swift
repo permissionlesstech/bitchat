@@ -166,7 +166,7 @@ extension PerformanceBaselineTests {
     func testMessageRateLimiterSteadyStateEviction() {
         let cap = 2_000
         let opsPerPass = 4_000
-        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let baseInstant = ContinuousClock.now
         let senderKeys = (0..<(cap + opsPerPass)).map { "sender-\($0)" }
         let contentKeys = (0..<(cap + opsPerPass)).map { "content-\($0)" }
         var samples: [TimeInterval] = []
@@ -183,12 +183,12 @@ extension PerformanceBaselineTests {
             )
             // Prefill to full capacity before measuring steady-state eviction.
             for i in 0..<cap {
-                _ = limiter.allow(senderKey: senderKeys[i], contentKey: contentKeys[i], now: baseDate)
+                _ = limiter.allow(senderKey: senderKeys[i], contentKey: contentKeys[i], now: baseInstant)
             }
             let start = Date()
             var allowed = 0
             for i in cap..<(cap + opsPerPass) {
-                if limiter.allow(senderKey: senderKeys[i], contentKey: contentKeys[i], now: baseDate.addingTimeInterval(Double(i - cap) * 0.01)) {
+                if limiter.allow(senderKey: senderKeys[i], contentKey: contentKeys[i], now: baseInstant.advanced(by: .seconds(Double(i - cap) * 0.01))) {
                     allowed += 1
                 }
             }
