@@ -102,7 +102,7 @@ final class LocalPrekeyStore {
             let date = now()
             guard let record = records.first(where: { $0.id == id }) else { return nil }
             if let consumedAt = record.consumedAt,
-               date.timeIntervalSince(consumedAt) > Policy.consumedGraceSeconds {
+               elapsed(since: consumedAt, now: date) > Policy.consumedGraceSeconds {
                 return nil
             }
             return try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: record.privateKey)
@@ -253,6 +253,14 @@ final class LocalPrekeyStore {
         return decoded
     }
 
+    /// Age of a persisted stamp. A stamp ahead of `now` is not a live window:
+    /// the clock stepped back, and `now - stamp` would stay negative until
+    /// wall time caught up, so a consumed prekey would stay open and an
+    /// unconsumed one would never rotate.
+    private func elapsed(since stamp: Date, now: Date) -> TimeInterval {
+        stamp > now ? .infinity : now.timeIntervalSince(stamp)
+    }
+
     // MARK: - Internals (call only on `queue`)
 
     private func replenishLocked() -> Bool {
@@ -264,9 +272,9 @@ final class LocalPrekeyStore {
         let unconsumedBefore = records.filter { $0.consumedAt == nil }.count
         records.removeAll { record in
             if let consumedAt = record.consumedAt {
-                return date.timeIntervalSince(consumedAt) > Policy.consumedGraceSeconds
+                return elapsed(since: consumedAt, now: date) > Policy.consumedGraceSeconds
             }
-            return date.timeIntervalSince(record.createdAt) > Policy.unconsumedRetentionSeconds
+            return elapsed(since: record.createdAt, now: date) > Policy.unconsumedRetentionSeconds
         }
         // Only a change to the *unconsumed* set alters the published bundle;
         // grace-expired consumed keys were never in it.
