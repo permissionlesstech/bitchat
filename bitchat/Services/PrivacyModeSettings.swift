@@ -171,15 +171,15 @@ enum PrivacyModeSettings {
     }
 
     /// Whether the iOS app-switcher privacy cover is active.
-    /// Defaults to `false` in Everyday Mode (when local history is persisted) for
-    /// snappy app switching, and is always `true` in Stealth Mode or whenever
-    /// private history is RAM-only (`persistPrivateHistory == false`) so iOS never
-    /// writes an unencrypted screenshot of an ephemeral chat to disk.
+    /// Defaults to `true` in Everyday Mode (opt-out in Settings), and is always
+    /// `true` in Stealth Mode or whenever private history is RAM-only
+    /// (`persistPrivateHistory == false`) so iOS never writes an unencrypted
+    /// screenshot of an ephemeral chat to disk.
     static func shouldHideAppSwitcherScreen(in defaults: UserDefaults = .standard) -> Bool {
         if currentMode(in: defaults) == .stealth || !shouldPersistPrivateHistory(in: defaults) {
             return true
         }
-        return defaults.object(forKey: hideAppSwitcherKey) as? Bool ?? false
+        return defaults.object(forKey: hideAppSwitcherKey) as? Bool ?? true
     }
 
     #if os(iOS)
