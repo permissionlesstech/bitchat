@@ -989,6 +989,156 @@ struct PushWakeupServiceTests {
         #expect(PushWakeupSettings.lastSyncedAt(in: defaults) == day7)
     }
 
+    @Test @MainActor func refreshRegistrationIfNeededRefreshesWhenClockStepsBackward() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-refresh-clock-back-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = MutableBox(baseDate)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { true },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { clock.value }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xAA, 0xBB, 0xCC, 0xDD]))
+        await service.configure(enabled: true, gatewayURL: PushWakeupSettings.defaultGatewayURL)
+        #expect(requestBox.all.count == 1)
+
+        // Clock stepped backward: negative elapsed time must not suppress refresh.
+        let steppedBack = baseDate.addingTimeInterval(-3600)
+        clock.value = steppedBack
+        await service.refreshRegistrationIfNeeded()
+        #expect(requestBox.all.count == 2)
+        #expect(PushWakeupSettings.lastSyncedAt(in: defaults) == steppedBack)
+    }
+
+    @Test @MainActor func refreshRegistrationIfNeededCoalescesConcurrentCallsBeforeTorReady() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-refresh-coalesce-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let torGate = AsyncGate()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = MutableBox(baseDate)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { true },
+                awaitTorReady: {
+                    await torGate.wait()
+                    return true
+                },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { clock.value }
+            )
+        )
+
+        PushWakeupSettings.setEnabled(false, in: defaults)
+        service.updateDeviceToken(Data([0xAA, 0xBB, 0xCC, 0xDD]))
+        PushWakeupSettings.setGatewayURL(PushWakeupSettings.defaultGatewayURL, in: defaults)
+        PushWakeupSettings.setEnabled(true, in: defaults)
+
+        let firstRefresh = Task { await service.refreshRegistrationIfNeeded() }
+        await torGate.waitUntilWaiting()
+        #expect(service.state != .registering)
+
+        // A second concurrent refresh (e.g., didBecomeActive right after start) must coalesce.
+        let secondRefresh = Task { await service.refreshRegistrationIfNeeded() }
+        await Task.yield()
+        await Task.yield()
+
+        await torGate.open()
+        await firstRefresh.value
+        await secondRefresh.value
+
+        #expect(requestBox.all.count == 1)
+        #expect(PushWakeupSettings.lastSyncedAt(in: defaults) == baseDate)
+
+        // Once the first sync finishes, a later due refresh still runs normally.
+        let day7 = baseDate.addingTimeInterval(PushWakeupSettings.registrationRefreshInterval)
+        clock.value = day7
+        await service.refreshRegistrationIfNeeded()
+        #expect(requestBox.all.count == 2)
+        #expect(PushWakeupSettings.lastSyncedAt(in: defaults) == day7)
+    }
+
+    @Test @MainActor func refreshRegistrationIfNeededUnregistersPreviousGatewayOnMismatch() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-refresh-mismatch-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { true },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { baseDate }
+            )
+        )
+
+        PushWakeupSettings.setEnabled(false, in: defaults)
+        service.updateDeviceToken(Data([0xAA, 0xBB, 0xCC, 0xDD]))
+        PushWakeupSettings.setGatewayURL(PushWakeupSettings.defaultGatewayURL, in: defaults)
+        PushWakeupSettings.setRegisteredGatewayURL("https://old-gateway.example.com", in: defaults)
+        PushWakeupSettings.setLastSyncedAt(baseDate, in: defaults)
+        PushWakeupSettings.setEnabled(true, in: defaults)
+
+        await service.refreshRegistrationIfNeeded()
+
+        #expect(requestBox.all.map { $0.url?.absoluteString } == [
+            "https://old-gateway.example.com/v1/unregister",
+            "\(PushWakeupSettings.defaultGatewayURL)/v1/register"
+        ])
+        #expect(PushWakeupSettings.registeredGatewayURL(in: defaults) == PushWakeupSettings.defaultGatewayURL)
+    }
+
     @Test("syncRegistrationWithGateway enforces Stealth, token, URL, network, Tor, identity, and HTTP failure states")
     @MainActor
     func syncRegistrationWithGatewayGuardsAndUnregister() async throws {

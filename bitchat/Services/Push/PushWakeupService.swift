@@ -186,6 +186,7 @@ final class PushWakeupService: ObservableObject {
     private let defaults: UserDefaults
     private let dependencies: Dependencies
     private var wipeGeneration: UInt64 = 0
+    private var inFlightRegistrationGeneration: UInt64?
     nonisolated(unsafe) private var blockedUsersObserver: NSObjectProtocol?
     nonisolated(unsafe) private var mutedChatsObserver: NSObjectProtocol?
     private var blockedNostrPubkeysProvider: (() -> Set<String>)?
@@ -596,18 +597,31 @@ final class PushWakeupService: ObservableObject {
               PushWakeupSettings.isEnabled(in: defaults) else {
             return
         }
-        if state == .registering {
+        let gen = wipeGeneration
+        if state == .registering || inFlightRegistrationGeneration == gen {
             return
         }
         let now = dependencies.now()
         let expectedGateway = Self.normalizedGatewayURL(PushWakeupSettings.effectiveGatewayURL(in: defaults))
         let registeredGateway = PushWakeupSettings.registeredGatewayURL(in: defaults)
         let gatewayMatches = !registeredGateway.isEmpty
-            && Self.normalizedGatewayURL(registeredGateway).lowercased() == expectedGateway.lowercased()
+            && Self.normalizedGatewayURL(registeredGateway).caseInsensitiveCompare(expectedGateway) == .orderedSame
         if gatewayMatches,
-           let lastSynced = PushWakeupSettings.lastSyncedAt(in: defaults),
-           now.timeIntervalSince(lastSynced) < PushWakeupSettings.registrationRefreshInterval {
-            return
+           let lastSynced = PushWakeupSettings.lastSyncedAt(in: defaults) {
+            let elapsed = now.timeIntervalSince(lastSynced)
+            if elapsed >= 0 && elapsed < PushWakeupSettings.registrationRefreshInterval {
+                return
+            }
+        }
+        inFlightRegistrationGeneration = gen
+        defer {
+            if inFlightRegistrationGeneration == gen {
+                inFlightRegistrationGeneration = nil
+            }
+        }
+        if !registeredGateway.isEmpty && !gatewayMatches {
+            await unregisterFromGateway(gatewayURL: registeredGateway)
+            guard isRegistrationStillValid(generation: gen) else { return }
         }
         await syncRegistrationWithGateway()
     }
@@ -631,6 +645,15 @@ final class PushWakeupService: ObservableObject {
             SecureLogger.warning("PushWakeup: invalid gateway URL", category: .push)
             state = .failed("Configure a valid HTTPS push gateway URL.")
             return
+        }
+        let ownsInFlightRegistration = inFlightRegistrationGeneration != gen
+        if ownsInFlightRegistration {
+            inFlightRegistrationGeneration = gen
+        }
+        defer {
+            if ownsInFlightRegistration && inFlightRegistrationGeneration == gen {
+                inFlightRegistrationGeneration = nil
+            }
         }
         let networkAllowed = await dependencies.isNetworkActivationAllowed()
         guard isRegistrationStillValid(generation: gen) else { return }
