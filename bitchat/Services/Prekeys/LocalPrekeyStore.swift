@@ -253,12 +253,17 @@ final class LocalPrekeyStore {
         return decoded
     }
 
-    /// Age of a persisted stamp. A stamp ahead of `now` is not a live window:
-    /// the clock stepped back, and `now - stamp` would stay negative until
-    /// wall time caught up, so a consumed prekey would stay open and an
-    /// unconsumed one would never rotate.
+    /// Age of a persisted stamp. A stamp further ahead than the skew
+    /// `PrekeyBundleStore` already accepts is not a live window: the clock
+    /// stepped back, and `now - stamp` would stay negative until wall time
+    /// caught up. A smaller gap is normal between two devices.
     private func elapsed(since stamp: Date, now: Date) -> TimeInterval {
-        stamp > now ? .infinity : now.timeIntervalSince(stamp)
+        let delta = now.timeIntervalSince(stamp)
+        if delta >= 0 { return delta }
+        if -delta > PrekeyBundleStore.Limits.maxFutureClockSkewSeconds {
+            return .infinity
+        }
+        return 0
     }
 
     // MARK: - Internals (call only on `queue`)
