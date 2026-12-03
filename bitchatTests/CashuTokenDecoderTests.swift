@@ -79,6 +79,9 @@ struct CashuTokenDecoderTests {
         static func map(_ pairs: [(String, [UInt8])]) -> [UInt8] {
             head(5, UInt64(pairs.count)) + pairs.flatMap { text($0.0) + $0.1 }
         }
+        static func tag(_ number: UInt64, _ body: [UInt8]) -> [UInt8] {
+            head(6, number) + body
+        }
     }
 
     private func makeV4Token(
@@ -428,6 +431,52 @@ struct CashuTokenDecoderTests {
         ])
         let token = "cashuB" + base64URL(Data(payload))
         #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+    }
+
+    @Test func v4DoesNotUnwrapCBORTagsIntoProtocolFields() throws {
+        let validC = CBOREncode.bytes([0x02] + Array(repeating: 0xAB, count: 32))
+        let taggedAmountProof = CBOREncode.map([
+            ("a", CBOREncode.tag(3, CBOREncode.uint(7))),
+            ("s", CBOREncode.text("secret")),
+            ("c", validC)
+        ])
+        let taggedKeyProof = CBOREncode.head(5, 3)
+            + CBOREncode.tag(0, CBOREncode.text("a")) + CBOREncode.uint(7)
+            + CBOREncode.text("s") + CBOREncode.text("secret")
+            + CBOREncode.text("c") + validC
+        for proof in [taggedAmountProof, taggedKeyProof] {
+            let group = CBOREncode.map([
+                ("i", CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8C])),
+                ("p", CBOREncode.array([proof]))
+            ])
+            let payload = CBOREncode.map([
+                ("m", CBOREncode.text("https://mint.example.com")),
+                ("u", CBOREncode.text("sat")),
+                ("t", CBOREncode.array([group]))
+            ])
+            let token = "cashuB" + base64URL(Data(payload))
+            #expect(CashuTokenDecoder.decode(token)?.amount == nil)
+            #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+            #expect(throws: Error.self) {
+                _ = try CashuProtocol.decodeTokens(from: token)
+            }
+        }
+
+        // Tagged unknown extensions remain tolerated when well-formed, and fail closed when invalid.
+        let validTaggedExt = "cashuB" + base64URL(
+            makeV4Payload(extensions: [("ext_ts", CBOREncode.tag(1, CBOREncode.uint(1_700_000_000)))])
+        )
+        #expect(CashuTokenDecoder.decode(validTaggedExt)?.amount == 5)
+        #expect(CashuTokenDecoder.decode(validTaggedExt, strict: true)?.amount == 5)
+        #expect(try CashuProtocol.decodeTokens(from: validTaggedExt).first?.totalAmount == 5)
+
+        let badTaggedExt = "cashuB" + base64URL(
+            makeV4Payload(extensions: [("ext_bad", CBOREncode.tag(0, [0x61, 0xFF]))])
+        )
+        #expect(CashuTokenDecoder.decode(badTaggedExt, strict: true) == nil)
+        #expect(throws: CashuProtocolError.invalidToken) {
+            _ = try CashuProtocol.decodeTokens(from: badTaggedExt)
+        }
     }
 
     @Test func strictV3RejectsMalformedNeighboringProofs() {

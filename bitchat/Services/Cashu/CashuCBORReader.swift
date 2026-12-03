@@ -94,7 +94,9 @@ struct CashuCBORReader {
             }
             return .map(pairs)
         case 6:
-            return readValue(depth: depth + 1)
+            // Validate and bound the tagged item, but never unwrap tags into Cashu protocol fields.
+            guard readValue(depth: depth + 1) != nil else { return nil }
+            return .other
         default:
             // Negative integers and simple values are not used in Cashu token summaries or proofs.
             return .other
