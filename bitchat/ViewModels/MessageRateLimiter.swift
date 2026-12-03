@@ -19,6 +19,10 @@ struct MessageRateLimiter {
             if dt > 0 {
                 tokens = min(capacity, tokens + dt * refillPerSec)
                 lastRefill = now
+            } else if dt < 0 {
+                // lastRefill is ahead of this clock. Leaving it there makes
+                // every later dt stay negative, so the bucket never refills.
+                lastRefill = now
             }
             if tokens >= cost {
                 tokens -= cost
@@ -28,7 +32,8 @@ struct MessageRateLimiter {
         }
 
         func isIdle(since now: Date, idleTTL: TimeInterval) -> Bool {
-            now.timeIntervalSince(lastRefill) >= idleTTL
+            // A refill stamp ahead of now is not a live bucket.
+            lastRefill > now || now.timeIntervalSince(lastRefill) >= idleTTL
         }
     }
 
