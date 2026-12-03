@@ -4,5 +4,6 @@ DEVELOPMENT_TEAM = ABC123
 // Unique bundle id to be able to register and run locally
 PRODUCT_BUNDLE_IDENTIFIER = chat.bitchat.$(DEVELOPMENT_TEAM)
 
-// App and share extension must use an App Group registered to your team.
+// App and extensions must use an App Group and push Keychain group registered to your team.
 APP_GROUP_ID = group.chat.bitchat.$(DEVELOPMENT_TEAM)
+PUSH_KEYCHAIN_GROUP = chat.bitchat.$(DEVELOPMENT_TEAM).push

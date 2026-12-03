@@ -7,9 +7,10 @@ use std::ffi::{c_char, c_int, CStr};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
-use arti_client::TorClient;
+use arti_client::{HasKind, TorClient};
 use once_cell::sync::OnceCell;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
@@ -18,12 +19,65 @@ use tor_rtcompat::PreferredRuntime;
 
 mod socks;
 
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const LOCAL_RESOURCE_TIMEOUT: Duration = Duration::from_secs(5);
+const BOOTSTRAP_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Synchronization barrier signaling that a spawned Arti run has fully unwound
+/// (dropping its `TorClient` and `TcpListener`) before `arti_stop()` returns.
+struct RunCompletion {
+    done: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl RunCompletion {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(false),
+            condvar: Condvar::new(),
+        })
+    }
+
+    fn mark_done(&self) {
+        if let Ok(mut done) = self.done.lock() {
+            *done = true;
+            self.condvar.notify_all();
+        }
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let Ok(guard) = self.done.lock() else {
+            return false;
+        };
+        if *guard {
+            return true;
+        }
+        let Ok((done, _)) = self
+            .condvar
+            .wait_timeout_while(guard, timeout, |completed| !*completed)
+        else {
+            return false;
+        };
+        *done
+    }
+}
+
+struct RunCompletionGuard(Arc<RunCompletion>);
+
+impl Drop for RunCompletionGuard {
+    fn drop(&mut self) {
+        self.0.mark_done();
+    }
+}
+
 /// Global state for the Arti instance
 struct ArtiState {
     /// Tokio runtime (owned, single instance)
     runtime: Runtime,
     /// Shutdown signal sender
     shutdown_tx: Option<oneshot::Sender<()>>,
+    /// Completion barrier for the currently running Arti task
+    completion: Option<Arc<RunCompletion>>,
     /// TorClient handle for status queries
     client: Option<Arc<TorClient<PreferredRuntime>>>,
 }
@@ -41,6 +95,7 @@ fn init_state() -> Result<(), &'static str> {
         Ok(Mutex::new(ArtiState {
             runtime,
             shutdown_tx: None,
+            completion: None,
             client: None,
         }))
     })?;
@@ -107,9 +162,11 @@ pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int 
     // earlier start cannot clear IS_RUNNING or client state for a newer run.
     let generation = RUN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
 
-    // Create shutdown channel
+    // Create shutdown channel and completion barrier
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let completion = RunCompletion::new();
     guard.shutdown_tx = Some(shutdown_tx);
+    guard.completion = Some(completion.clone());
     guard.client = None;
 
     let socks_addr: SocketAddr = format!("127.0.0.1:{}", socks_port)
@@ -122,6 +179,10 @@ pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int 
     // Spawn the main Arti task
     let data_path_clone = data_path.clone();
     guard.runtime.spawn(async move {
+        // Declared first so Drop fires last, after `run_arti` unwinds and drops
+        // its `TorClient`, SQLite/state handles, and SOCKS `TcpListener`.
+        let _completion_guard = RunCompletionGuard(completion);
+
         match run_arti(data_path_clone, socks_addr, shutdown_rx, generation).await {
             Ok(_) => {
                 tracing::info!("Arti shutdown cleanly");
@@ -129,7 +190,7 @@ pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int 
             Err(e) => {
                 tracing::error!("Arti error: {}", e);
                 if RUN_GENERATION.load(Ordering::SeqCst) == generation {
-                    update_summary(&format!("Error: {}", e));
+                    update_summary(&e);
                 }
             }
         }
@@ -139,11 +200,15 @@ pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int 
                     if RUN_GENERATION.load(Ordering::SeqCst) == generation {
                         guard.client = None;
                         guard.shutdown_tx = None;
+                        guard.completion = None;
+                        BOOTSTRAP_PROGRESS.store(0, Ordering::SeqCst);
+                        IS_RUNNING.store(false, Ordering::SeqCst);
                     }
                 }
+            } else {
+                BOOTSTRAP_PROGRESS.store(0, Ordering::SeqCst);
+                IS_RUNNING.store(false, Ordering::SeqCst);
             }
-            IS_RUNNING.store(false, Ordering::SeqCst);
-            BOOTSTRAP_PROGRESS.store(0, Ordering::SeqCst);
         }
     });
 
@@ -152,15 +217,16 @@ pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int 
 
 /// Stop Arti gracefully.
 ///
+/// Signals the active Arti task to shut down and waits (bounded by
+/// `STOP_WAIT_TIMEOUT`) for it to unwind and release its state locks and SOCKS
+/// listener before releasing `IS_RUNNING`.
+///
 /// # Returns
 /// * 0 on success
 /// * -1 if not running
 #[no_mangle]
 pub extern "C" fn arti_stop() -> c_int {
-    if IS_RUNNING
-        .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    if !IS_RUNNING.load(Ordering::SeqCst) {
         return -1;
     }
 
@@ -169,30 +235,38 @@ pub extern "C" fn arti_stop() -> c_int {
         None => return -1,
     };
 
-    {
+    let (shutdown_tx, completion) = {
         let mut guard = match state.lock() {
             Ok(g) => g,
             Err(_) => return -1,
         };
 
+        // Only one caller claims shutdown of an active run. Any concurrent
+        // caller sees `shutdown_tx == None` and returns -1.
+        let Some(tx) = guard.shutdown_tx.take() else {
+            return -1;
+        };
+        let completion = guard.completion.take();
+
         // Advance generation before signaling shutdown so the exiting task
         // cannot race with a subsequent restart.
         RUN_GENERATION.fetch_add(1, Ordering::SeqCst);
 
-        // Send shutdown signal
-        if let Some(tx) = guard.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-
-        // Clear client reference
+        // Drop our Arc<TorClient> handle before waiting for the task to unwind.
         guard.client = None;
+
+        (tx, completion)
+    };
+
+    let _ = shutdown_tx.send(());
+
+    if let Some(completion) = completion {
+        let _ = completion.wait_timeout(STOP_WAIT_TIMEOUT);
     }
 
     BOOTSTRAP_PROGRESS.store(0, Ordering::SeqCst);
     update_summary("");
-
-    // Give async tasks time to unwind outside the state lock
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    IS_RUNNING.store(false, Ordering::SeqCst);
 
     0
 }
@@ -297,15 +371,35 @@ fn update_summary(s: &str) {
     }
 }
 
+fn bootstrap_percent(frac: f32) -> i32 {
+    if !frac.is_finite() {
+        return 0;
+    }
+    // Keep 100 reserved exclusively for after the SOCKS5 listener is bound.
+    (frac.clamp(0.0, 1.0) * 99.0).round() as i32
+}
+
+fn format_bootstrap_status(status: &arti_client::status::BootstrapStatus) -> String {
+    if let Some(blockage) = status.blocked() {
+        format!("Blocked: {}", blockage)
+    } else {
+        status.to_string()
+    }
+}
+
+fn format_arti_error(err: &arti_client::Error) -> String {
+    format!("Error [{:?}]: {}", err.kind(), err)
+}
+
 /// Main async entry point for Arti
 async fn run_arti(
     data_dir: PathBuf,
     socks_addr: SocketAddr,
     mut shutdown_rx: oneshot::Receiver<()>,
     generation: u64,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), String> {
     // Ensure data directory exists
-    std::fs::create_dir_all(&data_dir)?;
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("Error [StorageIO]: {}", e))?;
 
     if RUN_GENERATION.load(Ordering::SeqCst) != generation {
         return Ok(());
@@ -313,18 +407,23 @@ async fn run_arti(
     update_summary("Configuring...");
 
     // Build Arti configuration with custom directories and onion-service routing enabled
-    let config = build_tor_config(&data_dir)?;
+    let config = build_tor_config(&data_dir).map_err(|e| format!("Error [Config]: {}", e))?;
 
     if RUN_GENERATION.load(Ordering::SeqCst) != generation {
         return Ok(());
     }
-    update_summary("Bootstrapping...");
+    update_summary("Initializing...");
 
-    // Create and bootstrap the Tor client while honoring arti_stop() immediately
+    // Create the unbootstrapped client with a bounded local-resource timeout so
+    // stale state lockfiles cannot hang startup indefinitely, while still
+    // honoring arti_stop() immediately.
+    let builder = TorClient::builder()
+        .config(config)
+        .local_resource_timeout(LOCAL_RESOURCE_TIMEOUT);
     let client = tokio::select! {
-        res = TorClient::create_bootstrapped(config) => res?,
+        res = builder.create_unbootstrapped_async() => res.map_err(|e| format_arti_error(&e))?,
         _ = &mut shutdown_rx => {
-            tracing::info!("Shutdown signal received during bootstrap");
+            tracing::info!("Shutdown signal received during client init");
             return Ok(());
         }
     };
@@ -340,9 +439,42 @@ async fn run_arti(
         }
     }
 
+    if RUN_GENERATION.load(Ordering::SeqCst) != generation {
+        return Ok(());
+    }
+    update_summary("Bootstrapping...");
+
+    // Bootstrap while streaming real incremental progress/status and honoring
+    // arti_stop() immediately.
+    let bootstrap_fut = client.bootstrap();
+    tokio::pin!(bootstrap_fut);
+    let mut status_interval = tokio::time::interval(BOOTSTRAP_POLL_INTERVAL);
+    status_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            res = &mut bootstrap_fut => {
+                res.map_err(|e| format_arti_error(&e))?;
+                break;
+            }
+            _ = status_interval.tick() => {
+                if RUN_GENERATION.load(Ordering::SeqCst) != generation {
+                    return Ok(());
+                }
+                let status = client.bootstrap_status();
+                BOOTSTRAP_PROGRESS.store(bootstrap_percent(status.as_frac()), Ordering::SeqCst);
+                update_summary(&format_bootstrap_status(&status));
+            }
+            _ = &mut shutdown_rx => {
+                tracing::info!("Shutdown signal received during bootstrap");
+                return Ok(());
+            }
+        }
+    }
+
     // Bind SOCKS listener while still observing shutdown
     let listener = tokio::select! {
-        res = TcpListener::bind(socks_addr) => res?,
+        res = TcpListener::bind(socks_addr) => res.map_err(|e| format!("Error [SocksBind]: {}", e))?,
         _ = &mut shutdown_rx => {
             tracing::info!("Shutdown signal received before SOCKS bind");
             return Ok(());
@@ -456,6 +588,52 @@ mod tests {
         assert_eq!(arti_is_running(), 0);
         assert_eq!(arti_stop(), -1);
 
+        // Immediate restart after stop must succeed without racing the prior task.
+        assert_eq!(arti_start(c_dir.as_ptr(), 0), 0);
+        assert_eq!(arti_is_running(), 1);
+        assert_eq!(arti_stop(), 0);
+        assert_eq!(arti_is_running(), 0);
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arti_start_records_error_summary_when_data_dir_is_a_regular_file() {
+        let _guard = FFI_TEST_LOCK.lock().unwrap();
+        let file_path = std::env::temp_dir().join("arti-bitchat-not-a-dir-test");
+        std::fs::write(&file_path, b"block-dir-creation").unwrap();
+        let c_path = CString::new(file_path.to_string_lossy().as_ref()).unwrap();
+
+        assert_eq!(arti_start(c_path.as_ptr(), 0), 0);
+
+        // Wait briefly for the spawned task to fail create_dir_all and clear IS_RUNNING.
+        for _ in 0..50 {
+            if arti_is_running() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(arti_is_running(), 0);
+
+        let mut buf = vec![0u8; 256];
+        let written = arti_bootstrap_summary(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int);
+        assert!(written > 0, "expected error summary, got written={written}");
+        let summary = std::str::from_utf8(&buf[..written as usize]).unwrap();
+        assert!(
+            summary.starts_with("Error [StorageIO]:"),
+            "unexpected summary: {summary}"
+        );
+
+        let _ = std::fs::remove_file(&file_path);
+    }
+
+    #[test]
+    fn bootstrap_percent_clamps_below_100_until_socks_bind() {
+        assert_eq!(bootstrap_percent(0.0), 0);
+        assert_eq!(bootstrap_percent(-0.5), 0);
+        assert_eq!(bootstrap_percent(f32::NAN), 0);
+        assert_eq!(bootstrap_percent(0.5), 50);
+        assert_eq!(bootstrap_percent(1.0), 99);
+        assert_eq!(bootstrap_percent(1.5), 99);
     }
 }

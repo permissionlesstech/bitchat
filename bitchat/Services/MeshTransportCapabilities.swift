@@ -52,7 +52,7 @@ protocol MeshFileTransferring: AnyObject {
     func authenticatedPrivateMediaReceiptSessionGeneration(to peerID: PeerID) -> UUID?
     func resolvePrivateMediaSendPolicy(
         to peerID: PeerID,
-        completion: @escaping @MainActor (PrivateMediaSendPolicy) -> Void
+        completion: @escaping @MainActor @Sendable (PrivateMediaSendPolicy) -> Void
     )
 }
 
@@ -96,7 +96,7 @@ protocol MeshBoardBroadcasting: AnyObject {
 protocol MeshDiagnosing: AnyObject {
     /// Sends a directed ping probe; the completion fires exactly once on
     /// the main actor with the measured result, or nil on timeout.
-    func sendMeshPing(to peerID: PeerID, completion: @escaping @MainActor (MeshPingResult?) -> Void)
+    func sendMeshPing(to peerID: PeerID, completion: @escaping @MainActor @Sendable (MeshPingResult?) -> Void)
     /// Estimated intermediate hops toward `peerID` from gossiped topology
     /// ([] = direct link, nil = no known path).
     func computeMeshPath(to peerID: PeerID) -> [PeerID]?
@@ -115,7 +115,7 @@ protocol MeshVerifying: AnyObject {
 /// Store-and-forward archive: the public messages this device is carrying
 /// for gossip sync, decoded for display as "heard here earlier" echoes.
 protocol MeshPublicArchiving: AnyObject {
-    func collectArchivedPublicMessages(completion: @escaping @MainActor ([ArchivedPublicMessage]) -> Void)
+    func collectArchivedPublicMessages(completion: @escaping @MainActor @Sendable ([ArchivedPublicMessage]) -> Void)
     /// Drops any carried public messages from a (newly blocked) sender so
     /// they can't resurface as archived echoes on a later launch.
     func purgeArchivedPublicMessages(from peerID: PeerID)

@@ -20,7 +20,7 @@ struct PrekeyEndToEndTests {
 
     // MARK: - Helpers
 
-    private final class PacketTap {
+    private final class PacketTap: @unchecked Sendable {
         private let lock = NSLock()
         private var packets: [BitchatPacket] = []
 
@@ -34,7 +34,7 @@ struct PrekeyEndToEndTests {
         }
     }
 
-    private final class NoiseCaptureDelegate: TransportEventDelegate {
+    private final class NoiseCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
         private let lock = NSLock()
         private var payloads: [(peerID: PeerID, type: NoisePayloadType, payload: Data)] = []
 

@@ -1,6 +1,7 @@
 import BitFoundation
 import BitLogger
 import CoreBluetooth
+@preconcurrency import Dispatch
 import Foundation
 
 extension BLEService {
@@ -180,12 +181,20 @@ extension BLEService {
             return true
         }
 
+        let endUntrackedScanPauseIfNeeded: () -> Void = { [weak self] in
+            guard transferIdentifier == nil, let pauseToken else { return }
+            self?.bleQueue.async { [weak self] in
+                self?.radio.endFragmentScanPause(token: pauseToken)
+            }
+        }
+
         // Strict courier handoff is transactional at the fragment-admission
         // boundary: every fragment must enter the intended authenticated
         // link or its bounded retry queue before the durable owner may commit.
         // A partial train is harmlessly abandoned and the envelope stays
         // retryable with a fresh fragment ID on the next encounter.
         if request.requireDirectPeerLink {
+            defer { endUntrackedScanPauseIfNeeded() }
             let admitted = plan.fragmentPackets.allSatisfy { fragmentPacket in
                 guard sendFragment(fragmentPacket) else { return false }
                 if let transferId = transferIdentifier {
@@ -203,7 +212,10 @@ extension BLEService {
         }
 
         let fragments = plan.fragmentPackets
-        guard !fragments.isEmpty else { return true }
+        guard !fragments.isEmpty else {
+            endUntrackedScanPauseIfNeeded()
+            return true
+        }
         let spacingSeconds = Double(plan.spacingMs) / 1_000.0
 
         // Drive the fragment train with a single self-chaining timer instead of
@@ -227,11 +239,13 @@ extension BLEService {
                 let nextIndex = index + 1
                 if nextIndex < fragments.count {
                     scheduleNext(at: nextIndex, delay: spacingSeconds)
+                } else {
+                    endUntrackedScanPauseIfNeeded()
                 }
             }
 
             if let transferId = transferIdentifier {
-                let updateWorkItem = { [weak self] in
+                let updateWorkItem: @Sendable () -> Void = { [weak self] in
                     _ = self?.outboundFragmentTransfers.updateWorkItems([workItem], for: transferId)
                 }
                 if DispatchQueue.getSpecific(key: messageQueueKey) != nil {
@@ -248,7 +262,7 @@ extension BLEService {
     }
 
     func markFragmentSent(transferId: String) {
-        let work = { [weak self] in
+        let work: @Sendable () -> Void = { [weak self] in
             guard let self = self else { return }
 
             let pauseToken = self.outboundFragmentTransfers.scanPauseToken(for: transferId)

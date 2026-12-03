@@ -124,7 +124,7 @@ private final class BLEReceiptCapture: TransportEventDelegate, @unchecked Sendab
     }
 }
 
-private func onReceiptMeshQueue<T>(_ operation: @escaping () -> T) async -> T {
+private func onReceiptMeshQueue<T: Sendable>(_ operation: @escaping @Sendable () -> T) async -> T {
     await withCheckedContinuation { continuation in
         DispatchQueue.global(qos: .userInitiated).async {
             continuation.resume(returning: operation())

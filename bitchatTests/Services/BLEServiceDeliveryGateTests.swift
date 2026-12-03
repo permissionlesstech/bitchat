@@ -1,5 +1,6 @@
 import BitFoundation
 import Foundation
+import os
 import Testing
 @testable import bitchat
 
@@ -73,7 +74,7 @@ struct BLEServiceDeliveryGateTests {
 
     // MARK: - Helpers
 
-    private struct Attempt {
+    private struct Attempt: Sendable {
         var deliveryChecks = 0
         var completions = 0
         var outcomes: [TransportEventDeliveryOutcome] = []
@@ -88,25 +89,27 @@ struct BLEServiceDeliveryGateTests {
     ) async -> Attempt {
         let ble = makeService()
         ble.eventDelegate = sink
-        var result = Attempt()
+        let result = OSAllocatedUnfairLock(initialState: Attempt())
 
         ble.emitTransportEvent(
             .messageReceived(makeMessage()),
             shouldDeliver: {
-                let index = result.deliveryChecks
-                result.deliveryChecks += 1
-                return answers.indices.contains(index) ? answers[index] : false
+                result.withLock { state in
+                    let index = state.deliveryChecks
+                    state.deliveryChecks += 1
+                    return answers.indices.contains(index) ? answers[index] : false
+                }
             },
-            completion: { result.completions += 1 },
-            finalization: { result.outcomes.append($0) }
+            completion: { result.withLock { $0.completions += 1 } },
+            finalization: { outcome in result.withLock { $0.outcomes.append(outcome) } }
         )
 
         var yields = 0
-        while result.outcomes.isEmpty, yields < 100 {
+        while result.withLock({ $0.outcomes.isEmpty }), yields < 100 {
             await Task.yield()
             yields += 1
         }
-        return result
+        return result.withLock { $0 }
     }
 
     private func makeService() -> BLEService {

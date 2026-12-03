@@ -894,6 +894,8 @@ private struct PlaceFeedComposerBar: View {
                                 .foregroundColor(palette.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(String(localized: "common.clear", defaultValue: "Clear", comment: "Remove attached photos"))
+                        .accessibilityHint(Text(verbatim: "Removes attached photos from this post"))
                     } else if let mediaUploadError {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 11))
@@ -911,6 +913,8 @@ private struct PlaceFeedComposerBar: View {
                                 .foregroundColor(palette.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(String(localized: "common.close", defaultValue: "Close", comment: "Dismiss media upload error"))
+                        .accessibilityHint(Text(verbatim: "Dismisses the media upload error"))
                     }
                 }
                 .padding(.horizontal, 12)

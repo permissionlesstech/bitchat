@@ -93,20 +93,19 @@ final class ChatMessageFormatter {
 
         if message.sender != "system" {
             let (baseName, suffix) = message.sender.splitSuffix()
-            var senderStyle = AttributeContainer()
-            senderStyle.foregroundColor = baseColor
             let fontWeight: Font.Weight = isSelf ? .bold : .medium
-            senderStyle.font = .bitchatSystem(size: 14, weight: fontWeight, design: design)
-            if let spid = message.senderPeerID,
-               let url = URL(string: "bitchat://user/\(spid.toPercentEncoded())") {
-                senderStyle.link = url
-            }
+            let senderLink = message.senderPeerID.flatMap { URL(string: "bitchat://user/\($0.toPercentEncoded())") }
+            let senderStyle = AttributeContainer.chatStyle(
+                foregroundColor: baseColor,
+                font: .bitchatSystem(size: 14, weight: fontWeight, design: design),
+                link: senderLink
+            )
 
             result.append(AttributedString("<@").mergingAttributes(senderStyle))
             result.append(AttributedString(baseName).mergingAttributes(senderStyle))
             if !suffix.isEmpty {
                 var suffixStyle = senderStyle
-                suffixStyle.foregroundColor = baseColor.opacity(0.6)
+                suffixStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor.opacity(0.6)
                 result.append(AttributedString(suffix).mergingAttributes(suffixStyle))
             }
             // Verification for 1:1 DMs lives in the chat header rather than
@@ -119,11 +118,12 @@ final class ChatMessageFormatter {
             let content = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
 
             if content.isOversizedForRichFormatting() {
-                var plainStyle = AttributeContainer()
-                plainStyle.foregroundColor = baseColor
-                plainStyle.font = isSelf
-                    ? .bitchatSystem(size: 14, weight: .bold, design: design)
-                    : .bitchatSystem(size: 14, design: design)
+                let plainStyle = AttributeContainer.chatStyle(
+                    foregroundColor: baseColor,
+                    font: isSelf
+                        ? .bitchatSystem(size: 14, weight: .bold, design: design)
+                        : .bitchatSystem(size: 14, design: design)
+                )
                 result.append(AttributedString(content).mergingAttributes(plainStyle))
             } else {
                 // Single-pass UTF-8 scanner avoids allocating lowercased copies
@@ -139,14 +139,16 @@ final class ChatMessageFormatter {
                 }
 
                 if !hints.any {
-                    var plainStyle = AttributeContainer()
-                    plainStyle.foregroundColor = baseColor
-                    plainStyle.font = isSelf
+                    var plainFont: Font = isSelf
                         ? .bitchatSystem(size: 14, weight: .bold, design: design)
                         : .bitchatSystem(size: 14, design: design)
                     if isMentioned {
-                        plainStyle.font = plainStyle.font?.bold()
+                        plainFont = plainFont.bold()
                     }
+                    let plainStyle = AttributeContainer.chatStyle(
+                        foregroundColor: baseColor,
+                        font: plainFont
+                    )
                     result.append(AttributedString(content).mergingAttributes(plainStyle))
                 } else {
                     let nsContent = content as NSString
@@ -249,14 +251,16 @@ final class ChatMessageFormatter {
                         if lastEnd < swiftRange.lowerBound {
                             let beforeText = String(content[lastEnd..<swiftRange.lowerBound])
                             if !beforeText.isEmpty {
-                                var beforeStyle = AttributeContainer()
-                                beforeStyle.foregroundColor = baseColor
-                                beforeStyle.font = isSelf
+                                var beforeFont: Font = isSelf
                                     ? .bitchatSystem(size: 14, weight: .bold, design: design)
                                     : .bitchatSystem(size: 14, design: design)
                                 if isMentioned {
-                                    beforeStyle.font = beforeStyle.font?.bold()
+                                    beforeFont = beforeFont.bold()
                                 }
+                                let beforeStyle = AttributeContainer.chatStyle(
+                                    foregroundColor: baseColor,
+                                    font: beforeFont
+                                )
                                 result.append(AttributedString(beforeText).mergingAttributes(beforeStyle))
                             }
                         }
@@ -281,58 +285,57 @@ final class ChatMessageFormatter {
                                 return false
                             }()
 
-                            var mentionStyle = AttributeContainer()
-                            mentionStyle.font = .bitchatSystem(
-                                size: 14,
-                                weight: isSelf ? .bold : .semibold,
-                                design: design
-                            )
                             let mentionColor: Color = isMentionToMe ? selfColor : baseColor
-                            mentionStyle.foregroundColor = mentionColor
+                            let mentionStyle = AttributeContainer.chatStyle(
+                                foregroundColor: mentionColor,
+                                font: .bitchatSystem(
+                                    size: 14,
+                                    weight: isSelf ? .bold : .semibold,
+                                    design: design
+                                )
+                            )
                             let at = "@"
                             result.append(AttributedString("\(at)").mergingAttributes(mentionStyle))
                             result.append(AttributedString(mentionBase).mergingAttributes(mentionStyle))
                             if !mentionSuffix.isEmpty {
                                 var lightStyle = mentionStyle
-                                lightStyle.foregroundColor = mentionColor.opacity(0.6)
+                                lightStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = mentionColor.opacity(0.6)
                                 result.append(AttributedString(mentionSuffix).mergingAttributes(lightStyle))
                             }
                         } else if type == "hashtag" {
                             let token = String(matchText.dropFirst()).lowercased()
                             let isGeohash = (2...12).contains(token.count) && token.allSatisfy { Self.allowedGeohashChars.contains($0) }
+                            let geohashURL = isGeohash ? URL(string: "bitchat://geohash/\(token)") : nil
 
-                            var tagStyle = AttributeContainer()
-                            tagStyle.font = isSelf
-                                ? .bitchatSystem(size: 14, weight: .bold, design: design)
-                                : .bitchatSystem(size: 14, design: design)
-                            tagStyle.foregroundColor = baseColor
-                            if isGeohash,
-                               let url = URL(string: "bitchat://geohash/\(token)") {
-                                tagStyle.link = url
-                                tagStyle.underlineStyle = .single
-                            }
+                            let tagStyle = AttributeContainer.chatStyle(
+                                foregroundColor: baseColor,
+                                font: isSelf
+                                    ? .bitchatSystem(size: 14, weight: .bold, design: design)
+                                    : .bitchatSystem(size: 14, design: design),
+                                link: geohashURL,
+                                underlineStyle: geohashURL != nil ? .single : nil
+                            )
                             result.append(AttributedString(matchText).mergingAttributes(tagStyle))
                         } else if type == "cashu" || type == "lightning" || type == "bolt11" || type == "lnurl" {
-                            var spacer = AttributeContainer()
-                            spacer.foregroundColor = baseColor
-                            spacer.font = isSelf
-                                ? .bitchatSystem(size: 14, weight: .bold, design: design)
-                                : .bitchatSystem(size: 14, design: design)
+                            let spacer = AttributeContainer.chatStyle(
+                                foregroundColor: baseColor,
+                                font: isSelf
+                                    ? .bitchatSystem(size: 14, weight: .bold, design: design)
+                                    : .bitchatSystem(size: 14, design: design)
+                            )
                             result.append(AttributedString(" ").mergingAttributes(spacer))
                         } else {
-                            var matchStyle = AttributeContainer()
-                            matchStyle.font = .bitchatSystem(
-                                size: 14,
-                                weight: isSelf ? .bold : .semibold,
-                                design: design
+                            let isURL = type == "url"
+                            let matchStyle = AttributeContainer.chatStyle(
+                                foregroundColor: isURL ? (isSelf ? selfColor : .blue) : nil,
+                                font: .bitchatSystem(
+                                    size: 14,
+                                    weight: isSelf ? .bold : .semibold,
+                                    design: design
+                                ),
+                                link: isURL ? URL(string: matchText) : nil,
+                                underlineStyle: isURL ? .single : nil
                             )
-                            if type == "url" {
-                                matchStyle.foregroundColor = isSelf ? selfColor : .blue
-                                matchStyle.underlineStyle = .single
-                                if let url = URL(string: matchText) {
-                                    matchStyle.link = url
-                                }
-                            }
                             result.append(AttributedString(matchText).mergingAttributes(matchStyle))
                         }
 
@@ -343,35 +346,40 @@ final class ChatMessageFormatter {
 
                     if lastEnd < content.endIndex {
                         let remainingText = String(content[lastEnd...])
-                        var remainingStyle = AttributeContainer()
-                        remainingStyle.foregroundColor = baseColor
-                        remainingStyle.font = isSelf
+                        var remainingFont: Font = isSelf
                             ? .bitchatSystem(size: 14, weight: .bold, design: design)
                             : .bitchatSystem(size: 14, design: design)
                         if isMentioned {
-                            remainingStyle.font = remainingStyle.font?.bold()
+                            remainingFont = remainingFont.bold()
                         }
+                        let remainingStyle = AttributeContainer.chatStyle(
+                            foregroundColor: baseColor,
+                            font: remainingFont
+                        )
                         result.append(AttributedString(remainingText).mergingAttributes(remainingStyle))
                     }
                 }
             }
 
             let timestamp = AttributedString(" [\(message.formattedTimestamp)]")
-            var timestampStyle = AttributeContainer()
-            timestampStyle.foregroundColor = Color.gray.opacity(0.7)
-            timestampStyle.font = .bitchatSystem(size: 10, design: design)
+            let timestampStyle = AttributeContainer.chatStyle(
+                foregroundColor: Color.gray.opacity(0.7),
+                font: .bitchatSystem(size: 10, design: design)
+            )
             result.append(timestamp.mergingAttributes(timestampStyle))
         } else {
-            var contentStyle = AttributeContainer()
-            contentStyle.foregroundColor = Color.gray
+            let contentStyle = AttributeContainer.chatStyle(
+                foregroundColor: Color.gray,
+                font: .bitchatSystem(size: 12, design: design).italic()
+            )
             let content = AttributedString("* \(message.content) *")
-            contentStyle.font = .bitchatSystem(size: 12, design: design).italic()
             result.append(content.mergingAttributes(contentStyle))
 
             let timestamp = AttributedString(" [\(message.formattedTimestamp)]")
-            var timestampStyle = AttributeContainer()
-            timestampStyle.foregroundColor = Color.gray.opacity(0.5)
-            timestampStyle.font = .bitchatSystem(size: 10, design: design)
+            let timestampStyle = AttributeContainer.chatStyle(
+                foregroundColor: Color.gray.opacity(0.5),
+                font: .bitchatSystem(size: 10, design: design)
+            )
             result.append(timestamp.mergingAttributes(timestampStyle))
         }
 
@@ -403,19 +411,18 @@ final class ChatMessageFormatter {
 
         var result = AttributedString()
         let (baseName, suffix) = message.sender.splitSuffix()
-        var senderStyle = AttributeContainer()
-        senderStyle.foregroundColor = baseColor
-        senderStyle.font = .bitchatSystem(size: 12, weight: .semibold, design: design)
-        if let spid = message.senderPeerID,
-           let url = URL(string: "bitchat://user/\(spid.toPercentEncoded())") {
-            senderStyle.link = url
-        }
+        let senderLink = message.senderPeerID.flatMap { URL(string: "bitchat://user/\($0.toPercentEncoded())") }
+        let senderStyle = AttributeContainer.chatStyle(
+            foregroundColor: baseColor,
+            font: .bitchatSystem(size: 12, weight: .semibold, design: design),
+            link: senderLink
+        )
 
         result.append(AttributedString(baseName).mergingAttributes(senderStyle))
         if !suffix.isEmpty {
             var suffixStyle = senderStyle
-            suffixStyle.foregroundColor = baseColor.opacity(0.6)
-            suffixStyle.font = .bitchatSystem(size: 11, weight: .medium, design: design)
+            suffixStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor.opacity(0.6)
+            suffixStyle[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = .bitchatSystem(size: 11, weight: .medium, design: design)
             result.append(AttributedString(suffix).mergingAttributes(suffixStyle))
         }
         if isVerifiedSender, !message.isPrivate {
@@ -446,9 +453,10 @@ final class ChatMessageFormatter {
         var result = AttributedString()
 
         if content.isOversizedForRichFormatting() {
-            var plainStyle = AttributeContainer()
-            plainStyle.foregroundColor = bodyColor
-            plainStyle.font = .bitchatSystem(size: 15, design: design)
+            let plainStyle = AttributeContainer.chatStyle(
+                foregroundColor: bodyColor,
+                font: .bitchatSystem(size: 15, design: design)
+            )
             result.append(AttributedString(content).mergingAttributes(plainStyle))
         } else {
             let hints = MessageFormattingEngine.scanContentHints(in: content)
@@ -461,9 +469,10 @@ final class ChatMessageFormatter {
             }
 
             if !hints.any {
-                var plainStyle = AttributeContainer()
-                plainStyle.foregroundColor = bodyColor
-                plainStyle.font = .bitchatSystem(size: 15, weight: isMentioned ? .semibold : .regular, design: design)
+                let plainStyle = AttributeContainer.chatStyle(
+                    foregroundColor: bodyColor,
+                    font: .bitchatSystem(size: 15, weight: isMentioned ? .semibold : .regular, design: design)
+                )
                 result.append(AttributedString(content).mergingAttributes(plainStyle))
             } else {
                 let nsContent = content as NSString
@@ -558,9 +567,10 @@ final class ChatMessageFormatter {
                     if lastEnd < swiftRange.lowerBound {
                         let beforeText = String(content[lastEnd..<swiftRange.lowerBound])
                         if !beforeText.isEmpty {
-                            var beforeStyle = AttributeContainer()
-                            beforeStyle.foregroundColor = bodyColor
-                            beforeStyle.font = .bitchatSystem(size: 15, weight: isMentioned ? .semibold : .regular, design: design)
+                            let beforeStyle = AttributeContainer.chatStyle(
+                                foregroundColor: bodyColor,
+                                font: .bitchatSystem(size: 15, weight: isMentioned ? .semibold : .regular, design: design)
+                            )
                             result.append(AttributedString(beforeText).mergingAttributes(beforeStyle))
                         }
                     }
@@ -585,44 +595,42 @@ final class ChatMessageFormatter {
                             return false
                         }()
 
-                        var mentionStyle = AttributeContainer()
-                        mentionStyle.font = .bitchatSystem(size: 15, weight: .semibold, design: design)
                         let color: Color = isMentionToMe ? mentionHighlightColor : linkColor
-                        mentionStyle.foregroundColor = color
+                        let mentionStyle = AttributeContainer.chatStyle(
+                            foregroundColor: color,
+                            font: .bitchatSystem(size: 15, weight: .semibold, design: design)
+                        )
                         result.append(AttributedString("@" + mentionBase).mergingAttributes(mentionStyle))
                         if !mentionSuffix.isEmpty {
                             var lightStyle = mentionStyle
-                            lightStyle.foregroundColor = color.opacity(0.65)
+                            lightStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = color.opacity(0.65)
                             result.append(AttributedString(mentionSuffix).mergingAttributes(lightStyle))
                         }
                     } else if type == "hashtag" {
                         let token = String(matchText.dropFirst()).lowercased()
                         let isGeohash = (2...12).contains(token.count) && token.allSatisfy { Self.allowedGeohashChars.contains($0) }
-                        var tagStyle = AttributeContainer()
-                        tagStyle.font = .bitchatSystem(size: 15, weight: isGeohash ? .medium : .regular, design: design)
-                        tagStyle.foregroundColor = isGeohash ? linkColor : bodyColor
-                        if isGeohash, let url = URL(string: "bitchat://geohash/\(token)") {
-                            tagStyle.link = url
-                            tagStyle.underlineStyle = .single
-                        }
+                        let geohashURL = isGeohash ? URL(string: "bitchat://geohash/\(token)") : nil
+                        let tagStyle = AttributeContainer.chatStyle(
+                            foregroundColor: isGeohash ? linkColor : bodyColor,
+                            font: .bitchatSystem(size: 15, weight: isGeohash ? .medium : .regular, design: design),
+                            link: geohashURL,
+                            underlineStyle: geohashURL != nil ? .single : nil
+                        )
                         result.append(AttributedString(matchText).mergingAttributes(tagStyle))
                     } else if type == "cashu" || type == "lightning" || type == "bolt11" || type == "lnurl" {
-                        var spacer = AttributeContainer()
-                        spacer.foregroundColor = bodyColor
-                        spacer.font = .bitchatSystem(size: 15, design: design)
+                        let spacer = AttributeContainer.chatStyle(
+                            foregroundColor: bodyColor,
+                            font: .bitchatSystem(size: 15, design: design)
+                        )
                         result.append(AttributedString(" ").mergingAttributes(spacer))
                     } else {
-                        var matchStyle = AttributeContainer()
-                        matchStyle.font = .bitchatSystem(size: 15, weight: .medium, design: design)
-                        if type == "url" {
-                            matchStyle.foregroundColor = linkColor
-                            matchStyle.underlineStyle = .single
-                            if let url = URL(string: matchText) {
-                                matchStyle.link = url
-                            }
-                        } else {
-                            matchStyle.foregroundColor = bodyColor
-                        }
+                        let isURL = type == "url"
+                        let matchStyle = AttributeContainer.chatStyle(
+                            foregroundColor: isURL ? linkColor : bodyColor,
+                            font: .bitchatSystem(size: 15, weight: .medium, design: design),
+                            link: isURL ? URL(string: matchText) : nil,
+                            underlineStyle: isURL ? .single : nil
+                        )
                         result.append(AttributedString(matchText).mergingAttributes(matchStyle))
                     }
 
@@ -633,9 +641,10 @@ final class ChatMessageFormatter {
 
                 if lastEnd < content.endIndex {
                     let remainingText = String(content[lastEnd...])
-                    var remainingStyle = AttributeContainer()
-                    remainingStyle.foregroundColor = bodyColor
-                    remainingStyle.font = .bitchatSystem(size: 15, weight: isMentioned ? .semibold : .regular, design: design)
+                    let remainingStyle = AttributeContainer.chatStyle(
+                        foregroundColor: bodyColor,
+                        font: .bitchatSystem(size: 15, weight: isMentioned ? .semibold : .regular, design: design)
+                    )
                     result.append(AttributedString(remainingText).mergingAttributes(remainingStyle))
                 }
             }
@@ -662,9 +671,10 @@ final class ChatMessageFormatter {
         }
 
         if message.sender == "system" {
-            var style = AttributeContainer()
-            style.foregroundColor = baseColor
-            style.font = .bitchatSystem(size: 14, weight: .medium, design: design)
+            let style = AttributeContainer.chatStyle(
+                foregroundColor: baseColor,
+                font: .bitchatSystem(size: 14, weight: .medium, design: design)
+            )
             let header = AttributedString(message.sender).mergingAttributes(style)
             message.setCachedFormattedText(header, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
             return header
@@ -672,19 +682,18 @@ final class ChatMessageFormatter {
 
         var result = AttributedString()
         let (baseName, suffix) = message.sender.splitSuffix()
-        var senderStyle = AttributeContainer()
-        senderStyle.foregroundColor = baseColor
-        senderStyle.font = .bitchatSystem(size: 14, weight: isSelf ? .bold : .medium, design: design)
-        if let spid = message.senderPeerID,
-           let url = URL(string: "bitchat://user/\(spid.toPercentEncoded())") {
-            senderStyle.link = url
-        }
+        let senderLink = message.senderPeerID.flatMap { URL(string: "bitchat://user/\($0.toPercentEncoded())") }
+        let senderStyle = AttributeContainer.chatStyle(
+            foregroundColor: baseColor,
+            font: .bitchatSystem(size: 14, weight: isSelf ? .bold : .medium, design: design),
+            link: senderLink
+        )
 
         result.append(AttributedString("<@").mergingAttributes(senderStyle))
         result.append(AttributedString(baseName).mergingAttributes(senderStyle))
         if !suffix.isEmpty {
             var suffixStyle = senderStyle
-            suffixStyle.foregroundColor = baseColor.opacity(0.6)
+            suffixStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor.opacity(0.6)
             result.append(AttributedString(suffix).mergingAttributes(suffixStyle))
         }
         if isVerifiedSender, !message.isPrivate {
@@ -813,10 +822,11 @@ private extension ChatMessageFormatter {
         baseColor: Color,
         design: Font.Design
     ) {
-        var sealStyle = AttributeContainer()
         // Match the peer-list verified seal: filled checkmark in the sender tint.
-        sealStyle.foregroundColor = baseColor
-        sealStyle.font = .bitchatSystem(size: 11, weight: .semibold, design: design)
+        let sealStyle = AttributeContainer.chatStyle(
+            foregroundColor: baseColor,
+            font: .bitchatSystem(size: 11, weight: .semibold, design: design)
+        )
         result.append(AttributedString(" ✓").mergingAttributes(sealStyle))
     }
 
@@ -909,5 +919,27 @@ private extension ChatMessageFormatter {
             return identity.publicKeyHex.lowercased()
         }
         return nil
+    }
+}
+
+private extension AttributeContainer {
+    static func chatStyle(
+        foregroundColor: Color? = nil,
+        font: Font,
+        link: URL? = nil,
+        underlineStyle: Text.LineStyle? = nil
+    ) -> AttributeContainer {
+        var container = AttributeContainer()
+        if let foregroundColor {
+            container[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = foregroundColor
+        }
+        container[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = font
+        if let link {
+            container[AttributeScopes.FoundationAttributes.LinkAttribute.self] = link
+        }
+        if let underlineStyle {
+            container[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] = underlineStyle
+        }
+        return container
     }
 }

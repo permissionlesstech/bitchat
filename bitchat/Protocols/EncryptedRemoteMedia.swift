@@ -183,14 +183,39 @@ enum EncryptedRemoteMedia {
         return descriptor
     }
 
-    /// Remote encrypted media markers may only render and auto-fetch inside
-    /// private 1:1 DMs and encrypted groups — never in public BLE mesh or
-    /// public Places timelines where an untrusted sender could inject a remote
-    /// URL to probe viewers' IP addresses.
-    static func allowsAutomaticFetch(message: BitchatMessage, privatePeer: PeerID?) -> Bool {
+    /// Remote encrypted media markers may only render inside private 1:1 DMs
+    /// and encrypted groups — never in public BLE mesh or public Places
+    /// timelines (`isGeoChat`).
+    static func allowsRendering(message: BitchatMessage, privatePeer: PeerID?) -> Bool {
         guard message.isPrivate, let peer = privatePeer, !peer.isGeoChat else {
             return false
         }
         return true
+    }
+
+    /// Automatic network fetch without an explicit tap is restricted to
+    /// Everyday Mode messages sent by the current user or arriving from a
+    /// trusted contact / authorized group (`isTrustedPeer == true`).
+    /// Unsolicited stranger DMs (`isGeoDM`, unverified BLE/Nostr strangers,
+    /// and unsolicited group invites) as well as Stealth Mode always require
+    /// an explicit tap to load (`PRIVACY_POLICY.md`).
+    static func allowsAutomaticFetch(
+        message: BitchatMessage,
+        privatePeer: PeerID?,
+        isSentByCurrentUser: Bool = false,
+        isTrustedPeer: Bool = false,
+        isStealthMode: Bool = PrivacyModeSettings.mode == .stealth
+    ) -> Bool {
+        guard allowsRendering(message: message, privatePeer: privatePeer),
+              let peer = privatePeer else {
+            return false
+        }
+        if isStealthMode {
+            return false
+        }
+        if peer.isGeoDM {
+            return isSentByCurrentUser
+        }
+        return isSentByCurrentUser || isTrustedPeer
     }
 }

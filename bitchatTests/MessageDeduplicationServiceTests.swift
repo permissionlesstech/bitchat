@@ -561,68 +561,49 @@ struct MessageDeduplicationServiceTests {
 
     @Test("Concurrent content recording is safe via MainActor")
     func concurrentContentRecording() async {
-        let service = MessageDeduplicationService(contentCapacity: 1000, nostrEventCapacity: 1000)
+        let service = DedupMainActorBox(MessageDeduplicationService(contentCapacity: 1000, nostrEventCapacity: 1000))
         let iterations = 100
 
         // All operations run on MainActor due to @MainActor annotation
         // This test verifies the pattern works correctly
-        await withTaskGroup(of: Void.self) { group in
-            for i in 0..<iterations {
-                group.addTask { @MainActor in
-                    service.recordContent("Message \(i)", timestamp: Date())
-                }
-            }
+        await runConcurrentMainActorTasks(iterations: iterations) { i in
+            service.value.recordContent("Message \(i)", timestamp: Date())
         }
 
         // Verify some entries were recorded
-        #expect(service.contentTimestamp(for: "Message 0") != nil)
-        #expect(service.contentTimestamp(for: "Message 99") != nil)
+        #expect(service.value.contentTimestamp(for: "Message 0") != nil)
+        #expect(service.value.contentTimestamp(for: "Message 99") != nil)
     }
 
     @Test("Concurrent Nostr event recording is safe via MainActor")
     func concurrentNostrEventRecording() async {
-        let service = MessageDeduplicationService(contentCapacity: 1000, nostrEventCapacity: 1000)
+        let service = DedupMainActorBox(MessageDeduplicationService(contentCapacity: 1000, nostrEventCapacity: 1000))
         let iterations = 100
 
-        await withTaskGroup(of: Void.self) { group in
-            for i in 0..<iterations {
-                group.addTask { @MainActor in
-                    service.recordNostrEvent("event_\(i)")
-                }
-            }
+        await runConcurrentMainActorTasks(iterations: iterations) { i in
+            service.value.recordNostrEvent("event_\(i)")
         }
 
         // Verify events were recorded
-        #expect(service.hasProcessedNostrEvent("event_0"))
-        #expect(service.hasProcessedNostrEvent("event_99"))
+        #expect(service.value.hasProcessedNostrEvent("event_0"))
+        #expect(service.value.hasProcessedNostrEvent("event_99"))
     }
 
     @Test("Mixed concurrent operations are safe via MainActor")
     func concurrentMixedOperations() async {
-        let service = MessageDeduplicationService(contentCapacity: 1000, nostrEventCapacity: 1000)
+        let service = DedupMainActorBox(MessageDeduplicationService(contentCapacity: 1000, nostrEventCapacity: 1000))
         let iterations = 50
 
-        await withTaskGroup(of: Void.self) { group in
-            // Content recording tasks
-            for i in 0..<iterations {
-                group.addTask { @MainActor in
-                    service.recordContent("Content \(i)", timestamp: Date())
-                }
-            }
-
-            // Event recording tasks
-            for i in 0..<iterations {
-                group.addTask { @MainActor in
-                    service.recordNostrEvent("event_\(i)")
-                }
-            }
-
-            // Read tasks
-            for i in 0..<iterations {
-                group.addTask { @MainActor in
-                    _ = service.contentTimestamp(for: "Content \(i)")
-                    _ = service.hasProcessedNostrEvent("event_\(i)")
-                }
+        await runConcurrentMainActorTasks(iterations: iterations * 3) { index in
+            let i = index % iterations
+            switch index / iterations {
+            case 0:
+                service.value.recordContent("Content \(i)", timestamp: Date())
+            case 1:
+                service.value.recordNostrEvent("event_\(i)")
+            default:
+                _ = service.value.contentTimestamp(for: "Content \(i)")
+                _ = service.value.hasProcessedNostrEvent("event_\(i)")
             }
         }
 
@@ -806,50 +787,58 @@ struct MessageDeduplicationServiceTests {
 
 // MARK: - LRU Cache Thread Safety Tests
 
+@MainActor
+private final class DedupMainActorBox<Value> {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+private func runConcurrentMainActorTasks(
+    iterations: Int,
+    _ work: @escaping @MainActor @Sendable (Int) -> Void
+) async {
+    await withTaskGroup(of: Void.self) { group in
+        for i in 0..<iterations {
+            group.addTask {
+                await work(i)
+            }
+        }
+    }
+}
+
 @Suite("LRU Cache Thread Safety")
 @MainActor
 struct LRUCacheThreadSafetyTests {
 
     @Test("Concurrent cache access is safe via MainActor")
     func concurrentCacheAccess() async {
-        let cache = LRUDeduplicationCache<Int>(capacity: 500)
+        let cache = DedupMainActorBox(LRUDeduplicationCache<Int>(capacity: 500))
         let iterations = 100
 
-        await withTaskGroup(of: Void.self) { group in
-            // Write tasks
-            for i in 0..<iterations {
-                group.addTask { @MainActor in
-                    cache.record("key_\(i)", value: i)
-                }
-            }
-
-            // Read tasks
-            for i in 0..<iterations {
-                group.addTask { @MainActor in
-                    _ = cache.contains("key_\(i)")
-                    _ = cache.value(for: "key_\(i)")
-                }
+        await runConcurrentMainActorTasks(iterations: iterations * 2) { index in
+            let i = index % iterations
+            if index < iterations {
+                cache.value.record("key_\(i)", value: i)
+            } else {
+                _ = cache.value.contains("key_\(i)")
+                _ = cache.value.value(for: "key_\(i)")
             }
         }
 
         // Verify cache is in consistent state
-        #expect(cache.count <= 500) // Respects capacity
+        #expect(cache.value.count <= 500) // Respects capacity
     }
 
     @Test("Cache eviction under concurrent load is safe")
     func cacheEvictionUnderLoad() async {
-        let cache = LRUDeduplicationCache<Int>(capacity: 10)
+        let cache = DedupMainActorBox(LRUDeduplicationCache<Int>(capacity: 10))
         let iterations = 100
 
-        await withTaskGroup(of: Void.self) { group in
-            for i in 0..<iterations {
-                group.addTask { @MainActor in
-                    cache.record("key_\(i)", value: i)
-                }
-            }
+        await runConcurrentMainActorTasks(iterations: iterations) { i in
+            cache.value.record("key_\(i)", value: i)
         }
 
         // Cache should maintain its capacity constraint
-        #expect(cache.count == 10)
+        #expect(cache.value.count == 10)
     }
 }

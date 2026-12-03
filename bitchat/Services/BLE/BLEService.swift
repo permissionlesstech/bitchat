@@ -1,16 +1,16 @@
 import BitLogger
 import BitFoundation
 import Foundation
-import CoreBluetooth
+@preconcurrency import CoreBluetooth
 import Combine
 #if os(iOS)
 import UIKit
 #endif
 
 /// BLEService — Bluetooth Mesh Transport
-/// - Emits events exclusively via `BitchatDelegate` for UI.
-/// - ChatViewModel must consume delegate callbacks (`didReceivePublicMessage`, `didReceiveNoisePayload`).
-final class BLEService: NSObject {
+/// - Emits typed `TransportEvent`s to `eventDelegate` for UI.
+/// - ChatViewModel consumes them in `didReceiveTransportEvent(_:)`.
+final class BLEService: NSObject, @unchecked Sendable {
     
     // MARK: - Constants
     
@@ -91,7 +91,7 @@ final class BLEService: NSObject {
     var courierStore: CourierStore = .shared
     // Bulletin-board posts this device carries; injectable for tests.
     var boardStore: BoardStore = .shared
-    var courierDepositPolicy: @MainActor (Data, Bool) -> CourierDepositTier? = { depositorNoiseKey, isVerifiedPeer in
+    var courierDepositPolicy: @MainActor @Sendable (Data, Bool) -> CourierDepositTier? = { depositorNoiseKey, isVerifiedPeer in
         if FavoritesPersistenceService.shared.isMutualFavorite(depositorNoiseKey) { return .favorite }
         return isVerifiedPeer ? .verified : nil
     }
@@ -197,8 +197,9 @@ final class BLEService: NSObject {
         get { serviceRefsLock.withLock { _noiseService } }
         set { serviceRefsLock.withLock { _noiseService = newValue } }
     }
-    /// Injected so tests can compress the quarantine/rollback window;
-    /// production always passes the security-constant default.
+    /// Injected so tests can make handshake timers unlosable and drive expiry
+    /// deterministically; production always passes the security-constant defaults.
+    let noiseHandshakeTimeout: TimeInterval
     let noiseResponderHandshakeTimeout: TimeInterval
     let identityManager: SecureIdentityStateManagerProtocol
     let keychain: KeychainManagerProtocol
@@ -370,6 +371,8 @@ final class BLEService: NSObject {
         initializeBluetoothManagers: Bool = true,
         incomingFileStore: BLEIncomingFileStore = .shared,
         startSuspendedForPanicRecovery: Bool = false,
+        noiseHandshakeTimeout: TimeInterval =
+            NoiseSecurityConstants.ordinaryHandshakeTimeout,
         noiseResponderHandshakeTimeout: TimeInterval =
             NoiseSecurityConstants.ordinaryResponderHandshakeTimeout,
         engineScheduler: BLEEngineScheduling = BLEEngineDispatchScheduler()
@@ -380,9 +383,11 @@ final class BLEService: NSObject {
         self.incomingFileStore = incomingFileStore
         self.shouldInitializeBluetoothManagers = initializeBluetoothManagers
         self._isPanicSuspended = startSuspendedForPanicRecovery
+        self.noiseHandshakeTimeout = noiseHandshakeTimeout
         self.noiseResponderHandshakeTimeout = noiseResponderHandshakeTimeout
         self._noiseService = NoiseEncryptionService(
             keychain: keychain,
+            ordinaryHandshakeTimeout: noiseHandshakeTimeout,
             ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
         )
         self.identityManager = identityManager
@@ -405,20 +410,24 @@ final class BLEService: NSObject {
         // sentinel would log a meaningless bgRemaining=∞ for exactly the
         // wake window that matters.
         if Thread.isMainThread {
-            isAppActive = UIApplication.shared.applicationState == .active
-            #if DEBUG
-            refreshCachedBackgroundTimeRemaining()
-            #endif
+            MainActor.assumeIsolated {
+                isAppActive = UIApplication.shared.applicationState == .active
+                #if DEBUG
+                refreshCachedBackgroundTimeRemaining()
+                #endif
+            }
         } else {
             // queue-contract-ok: init-time only — no engine or bleQueue work
             // exists yet that main could be sync-waiting on, so this cannot
             // pair into a cycle. Everything after init caches main-actor
             // state instead (see scheduleBluetoothStatusSample).
             DispatchQueue.main.sync {
-                isAppActive = UIApplication.shared.applicationState == .active
-                #if DEBUG
-                refreshCachedBackgroundTimeRemaining()
-                #endif
+                MainActor.assumeIsolated {
+                    isAppActive = UIApplication.shared.applicationState == .active
+                    #if DEBUG
+                    refreshCachedBackgroundTimeRemaining()
+                    #endif
+                }
             }
         }
         
@@ -569,9 +578,7 @@ final class BLEService: NSObject {
         radio.stopDutyCycle()
         centralManager?.stopScan()
         peripheralManager?.stopAdvertising()
-        #if os(iOS)
         NotificationCenter.default.removeObserver(self)
-        #endif
     }
 
     /// Close radio admission before application state starts disappearing.
@@ -618,9 +625,15 @@ final class BLEService: NSObject {
         onEngine {
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
+            ingressLinks.removeAll()
+            verifiedDirectAnnounceOwners.removeAll()
+            linkAuth.removeAll()
+            privateMediaSessions.panicReset()
+            lastPrekeyBundleSentAt = nil
             noiseService.clearEphemeralStateForPanic()
             let reloaded = NoiseEncryptionService(
                 keychain: keychain,
+                ordinaryHandshakeTimeout: noiseHandshakeTimeout,
                 ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
             )
             noiseService = reloaded
@@ -629,7 +642,22 @@ final class BLEService: NSObject {
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
         }
+        if !isPanicSuspended {
+            restartGossipManager()
+        }
         requestPeerDataPublish()
+        if !isPanicSuspended {
+            sendAnnounce(forceSend: true)
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                BridgeCourierService.shared.refresh()
+            }
+        } else {
+            Task { @MainActor in
+                BridgeCourierService.shared.refresh()
+            }
+        }
     }
 
     func resetIdentityForPanic(
@@ -703,6 +731,7 @@ final class BLEService: NSObject {
 
             let newNoise = NoiseEncryptionService(
                 keychain: keychain,
+                ordinaryHandshakeTimeout: noiseHandshakeTimeout,
                 ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
             )
             noiseService = newNoise

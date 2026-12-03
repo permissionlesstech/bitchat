@@ -8,7 +8,7 @@
 
 #if os(iOS)
 import BitLogger
-import UIKit
+@preconcurrency import UIKit
 
 /// Covers the window while the app is backgrounded when app-switcher privacy
 /// is active (always in Stealth Mode or RAM-only history mode, opt-in in
@@ -28,16 +28,17 @@ import UIKit
 ///
 /// Panic wipe and privacy-tightening transitions also delete snapshots already
 /// stored on disk; this keeps new ones from containing anything worth deleting.
+@MainActor
 final class PrivacyScreen {
     static let shared = PrivacyScreen()
 
-    private let notificationCenter: NotificationCenter
+    private nonisolated let notificationCenter: NotificationCenter
     private let shouldCover: () -> Bool
     private let windowsProvider: () -> [UIWindow]
     private let onClearSnapshots: () -> Void
 
     private var covers: [ObjectIdentifier: UIView] = [:]
-    private var observers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
     private var lastShouldCover = false
 
     init(
@@ -82,28 +83,36 @@ final class PrivacyScreen {
                 object: nil,
                 queue: nil
             ) { [weak self] notification in
-                guard let self else { return }
-                let windows = (notification.object as? UIWindowScene)?.windows ?? self.windowsProvider()
-                self.showIfEnabled(windows: windows)
+                nonisolated(unsafe) let sceneObject = notification.object
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let windows = (sceneObject as? UIWindowScene)?.windows ?? self.windowsProvider()
+                    self.showIfEnabled(windows: windows)
+                }
             },
             notificationCenter.addObserver(
                 forName: UIApplication.didEnterBackgroundNotification,
                 object: nil,
                 queue: nil
             ) { [weak self] _ in
-                guard let self else { return }
-                self.showIfEnabled(windows: self.windowsProvider())
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.showIfEnabled(windows: self.windowsProvider())
+                }
             },
             notificationCenter.addObserver(
                 forName: UIScene.willEnterForegroundNotification,
                 object: nil,
                 queue: nil
             ) { [weak self] notification in
-                guard let self else { return }
-                if let scene = notification.object as? UIWindowScene {
-                    self.hide(windows: scene.windows)
-                } else {
-                    self.hideAll()
+                nonisolated(unsafe) let sceneObject = notification.object
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let scene = sceneObject as? UIWindowScene {
+                        self.hide(windows: scene.windows)
+                    } else {
+                        self.hideAll()
+                    }
                 }
             },
             notificationCenter.addObserver(
@@ -111,23 +120,28 @@ final class PrivacyScreen {
                 object: nil,
                 queue: nil
             ) { [weak self] _ in
-                self?.hideAll()
+                MainActor.assumeIsolated {
+                    self?.hideAll()
+                }
             },
             notificationCenter.addObserver(
                 forName: UIApplication.didBecomeActiveNotification,
                 object: nil,
                 queue: nil
             ) { [weak self] _ in
-                self?.hideAll()
+                MainActor.assumeIsolated {
+                    self?.hideAll()
+                }
             },
             notificationCenter.addObserver(
                 forName: PrivacyModeSettings.didChangeNotification,
                 object: nil,
                 queue: nil
             ) { [weak self] _ in
-                guard let self else { return }
                 if Thread.isMainThread {
-                    self.handlePrivacySettingsChanged()
+                    MainActor.assumeIsolated {
+                        self?.handlePrivacySettingsChanged()
+                    }
                 } else {
                     DispatchQueue.main.async { [weak self] in
                         self?.handlePrivacySettingsChanged()

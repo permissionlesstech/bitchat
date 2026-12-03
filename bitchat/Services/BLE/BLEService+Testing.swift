@@ -69,8 +69,8 @@ extension BLEService {
 
     func _test_emitTransportEvent(
         _ event: TransportEvent,
-        completion: @escaping () -> Void,
-        finalization: @escaping (TransportEventDeliveryOutcome) -> Void
+        completion: @escaping @Sendable () -> Void,
+        finalization: @escaping @Sendable (TransportEventDeliveryOutcome) -> Void
     ) {
         emitTransportEvent(
             event,

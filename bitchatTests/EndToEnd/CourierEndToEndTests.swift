@@ -21,7 +21,7 @@ struct CourierEndToEndTests {
 
     // MARK: - Helpers
 
-    private final class PacketTap {
+    private final class PacketTap: @unchecked Sendable {
         private let lock = NSLock()
         private var packets: [BitchatPacket] = []
 
@@ -45,7 +45,7 @@ struct CourierEndToEndTests {
         }
     }
 
-    private final class NoiseCaptureDelegate: TransportEventDelegate {
+    private final class NoiseCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
         private let lock = NSLock()
         private var payloads: [(peerID: PeerID, type: NoisePayloadType, payload: Data)] = []
 
@@ -791,15 +791,17 @@ struct MessageRouterCourierTests {
     /// noise-key ID (offline favorite row) carries the key itself, and a
     /// short 16-hex ID resolves through the favorites store.
     @Test @MainActor
-    func favoritesBackedDirectoryResolvesBothIDForms() {
-        let directory = CourierDirectory.favoritesBacked()
-        let bobKey = Data(repeating: 0xB7, count: 32)
+    func favoritesBackedDirectoryResolvesBothIDForms() async {
+        await SharedStateTestGate.shared.withSharedAccess {
+            let directory = CourierDirectory.favoritesBacked()
+            let bobKey = TestHelpers.generateRandomData(length: 32)
 
-        #expect(directory.noiseKey(PeerID(hexData: bobKey)) == bobKey)
+            #expect(directory.noiseKey(PeerID(hexData: bobKey)) == bobKey)
 
-        FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: bobKey, peerNickname: "bob")
-        defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: bobKey) }
-        #expect(directory.noiseKey(PeerID(publicKey: bobKey)) == bobKey)
+            FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: bobKey, peerNickname: "bob")
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: bobKey) }
+            #expect(directory.noiseKey(PeerID(publicKey: bobKey)) == bobKey)
+        }
     }
 
     @Test @MainActor

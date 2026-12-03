@@ -98,4 +98,75 @@ final class BitSecp256k1Tests: XCTestCase {
             xonlyPublicKey: Data(repeating: 0, count: 32)
         ))
     }
+
+    func test_ecdhXOnlySymmetryAndValidation() throws {
+        let alice = try BitSecp256k1.SchnorrPrivateKey()
+        let bob = try BitSecp256k1.SchnorrPrivateKey()
+
+        let ab = try BitSecp256k1.ecdhXOnly(
+            privateKey: alice.dataRepresentation,
+            xonlyPublicKey: bob.xonlyPublicKey
+        )
+        let ba = try BitSecp256k1.ecdhXOnly(
+            privateKey: bob.dataRepresentation,
+            xonlyPublicKey: alice.xonlyPublicKey
+        )
+        XCTAssertEqual(ab.count, 32)
+        XCTAssertEqual(ab, ba)
+
+        XCTAssertThrowsError(try BitSecp256k1.ecdhXOnly(
+            privateKey: Data(repeating: 0, count: 32),
+            xonlyPublicKey: bob.xonlyPublicKey
+        ))
+        XCTAssertThrowsError(try BitSecp256k1.ecdhXOnly(
+            privateKey: alice.dataRepresentation,
+            xonlyPublicKey: Data(repeating: 0xFF, count: 32)
+        ))
+    }
+
+    func test_bdhkePointAndScalarOperations() throws {
+        let sk1 = hexData("0000000000000000000000000000000000000000000000000000000000000003")
+        let sk2 = hexData("0000000000000000000000000000000000000000000000000000000000000005")
+        let skSum = hexData("0000000000000000000000000000000000000000000000000000000000000008")
+        let skProd = hexData("000000000000000000000000000000000000000000000000000000000000000F")
+
+        XCTAssertTrue(BitSecp256k1.isValidPrivateKey(sk1))
+        XCTAssertFalse(BitSecp256k1.isValidPrivateKey(Data(repeating: 0, count: 32)))
+        XCTAssertFalse(BitSecp256k1.isValidPrivateKey(Data(repeating: 1, count: 31)))
+
+        let pk1 = try BitSecp256k1.publicKeyFromPrivateKey(sk1)
+        let pk2 = try BitSecp256k1.publicKeyFromPrivateKey(sk2)
+        let pkSumExpected = try BitSecp256k1.publicKeyFromPrivateKey(skSum)
+        let pkProdExpected = try BitSecp256k1.publicKeyFromPrivateKey(skProd)
+
+        XCTAssertEqual(pk1.count, 33)
+        XCTAssertTrue(BitSecp256k1.isValidCompressedPublicKey(pk1))
+        XCTAssertFalse(BitSecp256k1.isValidCompressedPublicKey(Data(repeating: 0, count: 33)))
+        XCTAssertFalse(BitSecp256k1.isValidCompressedPublicKey(Data([0x04]) + Data(repeating: 1, count: 32)))
+
+        // Uncompressed serialization starts with 0x04 and preserves the X coordinate.
+        let uncomp = try BitSecp256k1.publicKeyUncompressed(pk1)
+        XCTAssertEqual(uncomp.count, 65)
+        XCTAssertEqual(uncomp[0], 0x04)
+        XCTAssertEqual(uncomp[1..<33], pk1[1..<33])
+
+        // Point addition: 3*G + 5*G == 8*G
+        let combined = try BitSecp256k1.publicKeyCombine([pk1, pk2])
+        XCTAssertEqual(combined, pkSumExpected)
+
+        // Point scalar multiplication: 5 * (3*G) == 15*G
+        let tweaked = try BitSecp256k1.publicKeyTweakMul(pk1, scalar: sk2)
+        XCTAssertEqual(tweaked, pkProdExpected)
+
+        // Negation flips compressed parity byte and cancels back to point at infinity (rejected by combine).
+        let negPk1 = try BitSecp256k1.publicKeyNegate(pk1)
+        XCTAssertEqual(negPk1[1..<33], pk1[1..<33])
+        XCTAssertNotEqual(negPk1[0], pk1[0])
+        XCTAssertThrowsError(try BitSecp256k1.publicKeyCombine([pk1, negPk1]))
+
+        // Scalar arithmetic: 3 + 5 == 8, 3 * 5 == 15
+        XCTAssertEqual(try BitSecp256k1.privateKeyTweakAdd(sk1, tweak: sk2), skSum)
+        XCTAssertEqual(try BitSecp256k1.privateKeyTweakMul(sk1, tweak: sk2), skProd)
+        XCTAssertThrowsError(try BitSecp256k1.publicKeyCombine([]))
+    }
 }

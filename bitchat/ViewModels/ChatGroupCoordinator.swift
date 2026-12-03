@@ -2,21 +2,48 @@ import BitFoundation
 import BitLogger
 import Foundation
 
+@MainActor
+protocol ChatGroupNoiseSessionProviding: AnyObject {
+    func hasEstablishedNoiseSession(with peerID: PeerID) -> Bool
+    func triggerHandshake(with peerID: PeerID)
+}
+
+extension ChatViewModel: ChatGroupNoiseSessionProviding {}
+
 /// Owns the private-groups feature: creating groups, creator-managed invites
 /// and key rotation over Noise/Nostr, sealing/opening group message broadcasts,
 /// and durable Nostr outbox delivery with automatic Nostr routing discovery.
 @MainActor
 final class ChatGroupCoordinator {
+    nonisolated static let bufferedMessageTTLSeconds: TimeInterval = 60
+    nonisolated static let maxBufferedMessagesPerGroup = 32
+    nonisolated static let maxBufferedPayloadBytes = 65_536
+    nonisolated static let keySyncRequestCooldownSeconds: TimeInterval = 10
+
+    private struct BufferedGroupMessage {
+        let payload: Data
+        let messageTimestamp: Date
+        let receivedAt: Date
+        let observedEpoch: UInt32
+    }
+
     private unowned let context: any ChatGroupContext
+    private let now: () -> Date
     private var inFlightDeliveries: Set<String> = []
     private var retryTask: Task<Void, Never>?
     private var wipeGeneration: UInt64 = 0
+    /// Bounded 60s buffer for newer-epoch or momentarily undecryptable group
+    /// messages received before the rotated `groupKeyUpdate` arrives.
+    private var bufferedMessagesByGroupID: [Data: [BufferedGroupMessage]] = [:]
+    private var lastKeySyncRequestAt: [String: Date] = [:]
+    private var isDrainingBufferedMessages = false
     /// Cached bidirectional Ed25519 + BIP-340 Schnorr proof binding our current
     /// signing key and Nostr identity, regenerated whenever either key changes.
     private var cachedSignedNostrBinding: (signingKey: Data, nostrPubkeyHex: String, binding: GroupCrypto.SignedNostrBinding)?
 
-    init(context: any ChatGroupContext) {
+    init(context: any ChatGroupContext, now: @escaping () -> Date = Date.init) {
         self.context = context
+        self.now = now
     }
 
     deinit {
@@ -28,6 +55,9 @@ final class ChatGroupCoordinator {
         retryTask?.cancel()
         retryTask = nil
         inFlightDeliveries.removeAll()
+        bufferedMessagesByGroupID.removeAll()
+        lastKeySyncRequestAt.removeAll()
+        isDrainingBufferedMessages = false
         cachedSignedNostrBinding = nil
         context.groupOutboxStore?.wipe()
     }
@@ -141,8 +171,10 @@ final class ChatGroupCoordinator {
 
     // MARK: - Sending
 
-    /// Fire-and-flood send: local echo goes straight to `.sent` because group
-    /// messages have no per-member acknowledgments in v1.
+    /// Floods the mesh and queues a Nostr copy for every other member. The
+    /// local echo is `.sent` when a member is on mesh (or nobody else is in
+    /// the group), else `.sending` until the first relay `OK`. Group messages
+    /// have no per-member acknowledgments in v1.
     func sendGroupMessage(_ content: String, to groupPeerID: PeerID) {
         guard !content.isEmpty, content.count <= TransportConfig.maxMessageLength else { return }
         guard let group = context.groupStore.group(for: groupPeerID),
@@ -184,12 +216,14 @@ final class ChatGroupCoordinator {
         let myFingerprint = context.myNoiseFingerprint()
         let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
         let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
-        let anyNostrRoute = otherMembers.contains { resolvedNostrPubkeyHex(for: $0) != nil }
         let hasDurableOutbox = context.groupOutboxStore != nil
-        // When nobody is on BLE mesh right now and we have a Nostr route, start
-        // in `.sending` so the user sees queued progress until a DM relay
-        // confirms NIP-01 `OK` (either immediately or on reconnect).
-        let initialStatus: DeliveryStatus = (hasDurableOutbox && !anyMeshConnected && anyNostrRoute) ? .sending : .sent
+        // When nobody is on BLE mesh right now, start in `.sending`: the
+        // message waits in the outbox until a DM relay confirms NIP-01 `OK`,
+        // which may first need a member's Nostr pubkey to be learned. An
+        // unconfirmed entry is marked `.failed` when it expires, so it must
+        // not start as `.sent`, which group chats hide. Same rule as
+        // `sendCrewCheckIn`.
+        let initialStatus: DeliveryStatus = (hasDurableOutbox && !anyMeshConnected && !otherMembers.isEmpty) ? .sending : .sent
 
         let message = BitchatMessage(
             id: messageID,
@@ -204,6 +238,7 @@ final class ChatGroupCoordinator {
             mentions: nil,
             deliveryStatus: initialStatus
         )
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
         context.appendPrivateMessage(message, to: groupPeerID)
         context.broadcastGroupMessagePayload(payload)
 
@@ -243,6 +278,10 @@ final class ChatGroupCoordinator {
     /// relays. Safe to call on launch, relay reconnect, foreground resume,
     /// periodic sweep, or after learning a member's Nostr pubkey.
     func flushPendingNostrDeliveries(now: Date = Date()) {
+        if context.isNostrDMRelayConnected() {
+            flushPendingNostrKeyDeliveries()
+        }
+
         guard let outboxStore = context.groupOutboxStore else { return }
 
         if context.groupStore.hasCompleteRosterState {
@@ -399,9 +438,10 @@ final class ChatGroupCoordinator {
         }
         var admins = group.adminFingerprints
         admins.append(fingerprint)
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
         guard let (rotated, newKey) = context.groupStore.rotateKey(
             groupID: group.groupID,
-            members: enrichedRoutingMembers(group.members, preserving: group.members),
+            members: enrichedRoutingMembers(group.members, preserving: group.members, forGroupID: group.groupID),
             adminFingerprints: admins
         ), let payload = signedStatePayload(for: rotated, key: newKey) else {
             return false
@@ -419,9 +459,10 @@ final class ChatGroupCoordinator {
             return false
         }
         let admins = group.adminFingerprints.filter { $0 != fingerprint }
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
         guard let (rotated, newKey) = context.groupStore.rotateKey(
             groupID: group.groupID,
-            members: enrichedRoutingMembers(group.members, preserving: group.members),
+            members: enrichedRoutingMembers(group.members, preserving: group.members, forGroupID: group.groupID),
             adminFingerprints: admins
         ), let payload = signedStatePayload(for: rotated, key: newKey) else {
             return false
@@ -463,6 +504,7 @@ final class ChatGroupCoordinator {
 
         let myFingerprint = context.myNoiseFingerprint()
 
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
         CrewRadarStore.shared.recordTelemetry(
             groupID: group.groupID,
             memberFingerprint: myFingerprint,
@@ -559,6 +601,7 @@ final class ChatGroupCoordinator {
             senderPeerID: context.myPeerID,
             deliveryStatus: initialStatus
         )
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
         _ = context.appendPrivateMessage(localMessage, to: groupPeerID)
         context.broadcastGroupMessagePayload(sealed)
         if safeLocation != nil {
@@ -713,7 +756,12 @@ final class ChatGroupCoordinator {
         // A monotonically increasing epoch per roster gives the receiver a
         // strict ordering: two out-of-order invite states can no longer share
         // an epoch and last-writer-wins a just-added member back out.
-        let members = enrichedRoutingMembers(group.members + [newMember])
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
+        let members = enrichedRoutingMembers(
+            group.members + [newMember],
+            preserving: group.members,
+            forGroupID: group.groupID
+        )
         guard let (updated, key) = context.groupStore.rotateKey(groupID: group.groupID, members: members),
               let payload = signedStatePayload(for: updated, key: key) else {
             return .error(message: String(localized: "system.group.invite_failed", comment: "Error when building or signing a group invite fails"))
@@ -726,6 +774,21 @@ final class ChatGroupCoordinator {
             context.sendGroupInviteViaNostr(payload, to: nostrPeerID)
         } else if let nostrPubkeyHex {
             context.sendGroupInviteViaNostr(payload, toPubkeyHex: nostrPubkeyHex)
+        }
+        let bleDeliveredToInvitee = meshPeerID.map {
+            isAuthenticatedMeshSessionReady(for: $0, expectedFingerprint: identity.fingerprint)
+        } ?? false
+        let hasInviteeNostrRoute = nostrPeerID != nil || nostrPubkeyHex != nil
+        let nostrDeliveredToInvitee = hasInviteeNostrRoute && context.isNostrDMRelayConnected()
+        if bleDeliveredToInvitee || nostrDeliveredToInvitee {
+            context.groupStore.clearPendingKeyDelivery(groupID: updated.groupID, memberFingerprint: identity.fingerprint)
+        } else {
+            context.groupStore.recordPendingKeyDelivery(
+                groupID: updated.groupID,
+                memberFingerprint: identity.fingerprint,
+                kind: .invite,
+                epoch: updated.epoch
+            )
         }
         distributeState(payload, group: updated, excluding: [identity.fingerprint], type: .keyUpdate)
         return .success(message: String(
@@ -740,7 +803,12 @@ final class ChatGroupCoordinator {
         guard member.fingerprint != group.creatorFingerprint else {
             return .error(message: String(localized: "system.group.cannot_remove_creator", comment: "Error when the creator tries to remove themselves"))
         }
-        let remaining = enrichedRoutingMembers(group.members.filter { $0.fingerprint != member.fingerprint })
+        context.groupStore.markLocallyParticipated(groupID: group.groupID)
+        let remaining = enrichedRoutingMembers(
+            group.members.filter { $0.fingerprint != member.fingerprint },
+            preserving: group.members,
+            forGroupID: group.groupID
+        )
         guard let (rotated, newKey) = context.groupStore.rotateKey(groupID: group.groupID, members: remaining),
               let payload = signedStatePayload(for: rotated, key: newKey) else {
             return .error(message: String(localized: "system.group.rotate_failed", comment: "Error when rotating the group key fails"))
@@ -763,6 +831,7 @@ final class ChatGroupCoordinator {
         context.removePrivateChat(group.peerID)
         context.groupOutboxStore?.removeGroup(withID: group.groupID)
         context.groupStore.removeGroup(withID: group.groupID)
+        clearBufferedGroupMessages(forGroupID: group.groupID)
         CrewRadarStore.shared.removeGroup(group.groupID)
         return .success(message: String(
             format: String(localized: "system.group.left", comment: "System message after leaving a group; placeholder is the group name"),
@@ -771,16 +840,140 @@ final class ChatGroupCoordinator {
         ))
     }
 
+    // MARK: - BLE Reconnect Key Replay & Sync
+
+    /// True when we hold buffered newer-epoch/undecryptable group messages for a
+    /// group in which `fingerprint` is an authorized admin.
+    func hasBufferedGroupMessagesAwaitingAdmin(fingerprint: String) -> Bool {
+        guard !fingerprint.isEmpty else { return false }
+        let currentNow = now()
+        pruneExpiredBufferedMessages(at: currentNow)
+        for groupID in bufferedMessagesByGroupID.keys {
+            if let group = context.groupStore.group(withID: groupID),
+               group.isAdmin(fingerprint: fingerprint) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns any admin fingerprints for groups with buffered undecryptable
+    /// messages whose 16-hex short peer ID matches `peerID`.
+    func adminFingerprintsAwaitingKeySync(matchingShortPeerID peerID: PeerID) -> [String] {
+        let prefix = peerID.bare.lowercased()
+        guard prefix.count == 16 else { return [] }
+        let currentNow = now()
+        pruneExpiredBufferedMessages(at: currentNow)
+        var seen = Set<String>()
+        var matches: [String] = []
+        let myFP = context.myNoiseFingerprint()
+        for groupID in bufferedMessagesByGroupID.keys {
+            guard let group = context.groupStore.group(withID: groupID) else { continue }
+            for adminFP in ([group.creatorFingerprint] + group.adminFingerprints)
+            where adminFP != myFP && adminFP.lowercased().hasPrefix(prefix) && seen.insert(adminFP).inserted {
+                matches.append(adminFP)
+            }
+        }
+        return matches
+    }
+
+    /// Invoked when an offline BLE peer comes back into range and completes Noise
+    /// authentication: replays any durable pending `groupInvite` / `groupKeyUpdate`
+    /// owed to that member, and requests key sync if that peer is an admin for a
+    /// group where we hold buffered newer-epoch messages.
+    func replayPendingGroupKeyUpdates(forFingerprint fingerprint: String, peerID: PeerID) {
+        guard !fingerprint.isEmpty,
+              !context.isFingerprintBlocked(fingerprint) else {
+            return
+        }
+        if let liveFP = context.meshFingerprint(for: peerID), liveFP != fingerprint {
+            return
+        }
+        if let sessionProvider = context as? any ChatGroupNoiseSessionProviding,
+           !sessionProvider.hasEstablishedNoiseSession(with: peerID) {
+            if context.groupStore.hasPendingKeyDeliveries(forMemberFingerprint: fingerprint)
+                || hasBufferedGroupMessagesAwaitingAdmin(fingerprint: fingerprint) {
+                sessionProvider.triggerHandshake(with: peerID)
+            }
+            return
+        }
+
+        let myFingerprint = context.myNoiseFingerprint()
+        let pending = context.groupStore.pendingKeyDeliveries(forMemberFingerprint: fingerprint)
+        for (groupID, delivery) in pending {
+            guard let group = context.groupStore.group(withID: groupID),
+                  group.isMember(fingerprint: fingerprint) else {
+                context.groupStore.clearPendingKeyDelivery(groupID: groupID, memberFingerprint: fingerprint)
+                continue
+            }
+            guard group.isAdmin(fingerprint: myFingerprint),
+                  let key = context.groupStore.key(forGroupID: groupID),
+                  let payload = signedStatePayload(for: group, key: key) else {
+                continue
+            }
+            switch delivery.kind {
+            case .invite:
+                context.sendGroupInvitePayload(payload, to: peerID)
+            case .keyUpdate:
+                context.sendGroupKeyUpdatePayload(payload, to: peerID)
+            }
+            context.groupStore.clearPendingKeyDelivery(groupID: groupID, memberFingerprint: fingerprint)
+        }
+
+        // Pull side: if this authenticated peer is an admin of a group where we
+        // buffered newer-epoch messages while offline, request key sync immediately.
+        let currentNow = now()
+        pruneExpiredBufferedMessages(at: currentNow)
+        for (groupID, entries) in bufferedMessagesByGroupID where !entries.isEmpty {
+            guard let group = context.groupStore.group(withID: groupID),
+                  group.isAdmin(fingerprint: fingerprint),
+                  fingerprint != myFingerprint else {
+                continue
+            }
+            let maxObservedEpoch = entries.map(\.observedEpoch).max() ?? group.epoch
+            sendKeySyncRequest(
+                for: group,
+                observedEpoch: maxObservedEpoch,
+                toAdminFingerprint: fingerprint,
+                meshPeerID: peerID,
+                at: currentNow,
+                bypassCooldown: true
+            )
+        }
+    }
+
     // MARK: - Receiving
 
     /// Decrypt-verify path for an incoming 0x25 broadcast. Drops silently for
-    /// unknown groups (non-members relay but never read), wrong epochs, bad
-    /// sender signatures, and senders missing from the pinned roster.
-    func handleGroupMessagePayload(_ payload: Data, timestamp _: Date) {
+    /// unknown groups (non-members relay but never read), stale epochs, bad
+    /// sender signatures, and senders missing from the pinned roster. Buffers
+    /// newer-epoch or key-mismatched messages briefly and requests an
+    /// authenticated key sync so messages decrypt once the rotated key arrives.
+    func handleGroupMessagePayload(_ payload: Data, timestamp messageTimestamp: Date) {
+        let currentNow = now()
+        pruneExpiredBufferedMessages(at: currentNow)
+
         guard let envelope = GroupMessageEnvelope.decode(payload) else { return }
         guard let group = context.groupStore.group(withID: envelope.groupID) else { return }
-        guard envelope.epoch == group.epoch else {
-            SecureLogger.debug("Dropping group message with epoch \(envelope.epoch) (current \(group.epoch))", category: .encryption)
+        if envelope.epoch < group.epoch {
+            SecureLogger.debug("Dropping stale group message with epoch \(envelope.epoch) (current \(group.epoch))", category: .encryption)
+            return
+        }
+        if envelope.epoch > group.epoch {
+            if !isDrainingBufferedMessages {
+                SecureLogger.info(
+                    "Buffering group message for newer epoch \(envelope.epoch) (local \(group.epoch)); requesting key sync",
+                    category: .encryption
+                )
+                bufferUndecryptableGroupMessage(
+                    payload: payload,
+                    messageTimestamp: messageTimestamp,
+                    receivedAt: currentNow,
+                    groupID: group.groupID,
+                    observedEpoch: envelope.epoch
+                )
+                requestGroupKeySyncIfPossible(for: group, observedEpoch: envelope.epoch, at: currentNow)
+            }
             return
         }
         guard let key = context.groupStore.key(forGroupID: group.groupID) else { return }
@@ -788,6 +981,22 @@ final class ChatGroupCoordinator {
         let plaintext: GroupMessagePlaintext
         do {
             plaintext = try GroupCrypto.openMessage(envelope, key: key)
+        } catch GroupCryptoError.decryptionFailed {
+            if !isDrainingBufferedMessages {
+                SecureLogger.info(
+                    "Buffering undecryptable group message at epoch \(envelope.epoch); requesting key sync",
+                    category: .encryption
+                )
+                bufferUndecryptableGroupMessage(
+                    payload: payload,
+                    messageTimestamp: messageTimestamp,
+                    receivedAt: currentNow,
+                    groupID: group.groupID,
+                    observedEpoch: envelope.epoch
+                )
+                requestGroupKeySyncIfPossible(for: group, observedEpoch: envelope.epoch, at: currentNow)
+            }
+            return
         } catch {
             SecureLogger.debug("Failed to open group message: \(error)", category: .encryption)
             return
@@ -809,19 +1018,20 @@ final class ChatGroupCoordinator {
         }
 
         // Learn the sender's cryptographically bound Nostr pubkey from inside
-        // the encrypted group envelope so BLE-formed groups seamlessly gain
-        // Nostr delivery without allowing another group member to substitute
-        // or hijack routes.
+        // the encrypted group envelope (`SignedNostrBinding`) so BLE-formed
+        // groups seamlessly gain Nostr delivery and verified member provenance
+        // without allowing another member or admin `TLV 0x08` assertion to hijack routes.
         if let learnedNostrHex = plaintext.senderNostrPubkeyHex {
-            let claimedByAnotherMember = group.members.contains {
-                $0.fingerprint != member.fingerprint
-                    && FavoritesPersistenceService.nostrPubkeyHex(from: $0.nostrPubkeyHex) == learnedNostrHex
+            let claimedByAnotherKnownContact = group.members.contains { other in
+                guard other.fingerprint != member.fingerprint else { return false }
+                return context.nostrPubkeyHex(forFingerprint: other.fingerprint) == learnedNostrHex
             }
-            if !claimedByAnotherMember,
-               context.groupStore.updateMemberNostrPubkeys(
+            if !claimedByAnotherKnownContact,
+               context.groupStore.recordVerifiedMemberNostrPubkey(
                    groupID: group.groupID,
-                   updates: [member.fingerprint: learnedNostrHex],
-                   overwriteExisting: false
+                   memberFingerprint: member.fingerprint,
+                   signingKey: member.signingKey,
+                   nostrPubkeyHex: learnedNostrHex
                ) {
                 flushPendingNostrDeliveries()
             }
@@ -907,10 +1117,15 @@ final class ChatGroupCoordinator {
         applyGroupState(from: peerID, payload: payload, isInvite: true)
     }
 
-    /// Accepts creator-signed state updates (rotation/roster). A state from
-    /// the stored creator whose roster no longer includes us means we were
+    /// Accepts creator-signed state updates (rotation/roster), or an
+    /// authenticated member key-sync request when we are an admin. A state from
+    /// an authorized admin whose roster no longer includes us means we were
     /// removed: drop the group.
     func handleGroupKeyUpdatePayload(from peerID: PeerID, payload: Data) {
+        if let syncRequest = GroupKeySyncRequestPayload.decode(payload) {
+            handleGroupKeySyncRequest(syncRequest, from: peerID)
+            return
+        }
         applyGroupState(from: peerID, payload: payload, isInvite: false)
     }
 }
@@ -960,7 +1175,11 @@ private extension ChatGroupCoordinator {
         )
     }
 
-    func enrichedRoutingMembers(_ members: [GroupMember], preserving existing: [GroupMember] = []) -> [GroupMember] {
+    func enrichedRoutingMembers(
+        _ members: [GroupMember],
+        preserving existing: [GroupMember] = [],
+        forGroupID groupID: Data? = nil
+    ) -> [GroupMember] {
         let myFingerprint = context.myNoiseFingerprint()
         let existingPubkeys = Dictionary(
             existing.compactMap { member -> (String, String)? in
@@ -975,6 +1194,9 @@ private extension ChatGroupCoordinator {
                 copy.nostrPubkeyHex = context.myNostrPubkeyHex() ?? copy.nostrPubkeyHex ?? existingPubkeys[member.fingerprint]
             } else if let known = context.nostrPubkeyHex(forFingerprint: member.fingerprint) {
                 copy.nostrPubkeyHex = known
+            } else if let groupID,
+                      let verified = context.groupStore.verifiedMemberNostrPubkeyHex(inGroup: groupID, member: copy) {
+                copy.nostrPubkeyHex = verified
             } else if copy.nostrPubkeyHex == nil, let preserved = existingPubkeys[member.fingerprint] {
                 copy.nostrPubkeyHex = preserved
             }
@@ -999,35 +1221,330 @@ private extension ChatGroupCoordinator {
         }?.encode()
     }
 
+    func isAuthenticatedMeshSessionReady(for peerID: PeerID, expectedFingerprint: String) -> Bool {
+        let isConnected = context.isPeerConnected(peerID)
+            || context.connectedPeerID(forFingerprint: expectedFingerprint) == peerID
+        guard isConnected else { return false }
+        if let sessionProvider = context as? any ChatGroupNoiseSessionProviding {
+            return sessionProvider.hasEstablishedNoiseSession(with: peerID)
+                && context.meshFingerprint(for: peerID) == expectedFingerprint
+        }
+        if let liveFP = context.meshFingerprint(for: peerID) {
+            return liveFP == expectedFingerprint
+        }
+        return true
+    }
+
+    func flushPendingNostrKeyDeliveries() {
+        let myFingerprint = context.myNoiseFingerprint()
+        for group in context.groupStore.groups where group.isAdmin(fingerprint: myFingerprint) {
+            let pendingMap = context.groupStore.pendingKeyDeliveries(forGroupID: group.groupID)
+            guard !pendingMap.isEmpty,
+                  let key = context.groupStore.key(forGroupID: group.groupID),
+                  let payload = signedStatePayload(for: group, key: key) else {
+                continue
+            }
+            for (memberFP, delivery) in pendingMap {
+                guard let member = group.members.first(where: { $0.fingerprint == memberFP }) else {
+                    context.groupStore.clearPendingKeyDelivery(groupID: group.groupID, memberFingerprint: memberFP)
+                    continue
+                }
+                if let nostrPeerID = context.nostrReachablePeerID(forFingerprint: memberFP) {
+                    switch delivery.kind {
+                    case .invite:
+                        context.sendGroupInviteViaNostr(payload, to: nostrPeerID)
+                    case .keyUpdate:
+                        context.sendGroupKeyUpdateViaNostr(payload, to: nostrPeerID)
+                    }
+                    context.groupStore.clearPendingKeyDelivery(groupID: group.groupID, memberFingerprint: memberFP)
+                } else if let pubkeyHex = resolvedNostrPubkeyHex(for: member) {
+                    switch delivery.kind {
+                    case .invite:
+                        context.sendGroupInviteViaNostr(payload, toPubkeyHex: pubkeyHex)
+                    case .keyUpdate:
+                        context.sendGroupKeyUpdateViaNostr(payload, toPubkeyHex: pubkeyHex)
+                    }
+                    context.groupStore.clearPendingKeyDelivery(groupID: group.groupID, memberFingerprint: memberFP)
+                }
+            }
+        }
+    }
+
     /// Sends the state payload to every connected mesh or Nostr-reachable roster
-    /// member except us and the excluded fingerprints.
+    /// member except us and the excluded fingerprints, and durably records
+    /// pending key deliveries for any offline or unauthenticated BLE member.
     func distributeState(_ payload: Data, group: BitchatGroup, excluding excludedFingerprints: Set<String>, type: StateSendType) {
         let myFingerprint = context.myNoiseFingerprint()
         for member in group.members {
             guard member.fingerprint != myFingerprint,
                   !excludedFingerprints.contains(member.fingerprint) else { continue }
-            if let peerID = context.connectedPeerID(forFingerprint: member.fingerprint) {
-                switch type {
+            let priorPending = context.groupStore.pendingKeyDelivery(
+                groupID: group.groupID,
+                memberFingerprint: member.fingerprint
+            )
+            let effectiveType: StateSendType = (priorPending?.kind == .invite) ? .invite : type
+
+            let meshPeerID = context.connectedPeerID(forFingerprint: member.fingerprint)
+            if let peerID = meshPeerID {
+                switch effectiveType {
                 case .invite:
                     context.sendGroupInvitePayload(payload, to: peerID)
                 case .keyUpdate:
                     context.sendGroupKeyUpdatePayload(payload, to: peerID)
                 }
             }
+
+            var hasNostrRoute = false
             if let nostrPeerID = context.nostrReachablePeerID(forFingerprint: member.fingerprint) {
-                switch type {
+                hasNostrRoute = true
+                switch effectiveType {
                 case .invite:
                     context.sendGroupInviteViaNostr(payload, to: nostrPeerID)
                 case .keyUpdate:
                     context.sendGroupKeyUpdateViaNostr(payload, to: nostrPeerID)
                 }
             } else if let pubkeyHex = resolvedNostrPubkeyHex(for: member) {
-                switch type {
+                hasNostrRoute = true
+                switch effectiveType {
                 case .invite:
                     context.sendGroupInviteViaNostr(payload, toPubkeyHex: pubkeyHex)
                 case .keyUpdate:
                     context.sendGroupKeyUpdateViaNostr(payload, toPubkeyHex: pubkeyHex)
                 }
+            }
+
+            let bleDelivered = meshPeerID.map {
+                isAuthenticatedMeshSessionReady(for: $0, expectedFingerprint: member.fingerprint)
+            } ?? false
+            let nostrDelivered = hasNostrRoute && context.isNostrDMRelayConnected()
+            if bleDelivered || nostrDelivered {
+                context.groupStore.clearPendingKeyDelivery(
+                    groupID: group.groupID,
+                    memberFingerprint: member.fingerprint
+                )
+            } else {
+                context.groupStore.recordPendingKeyDelivery(
+                    groupID: group.groupID,
+                    memberFingerprint: member.fingerprint,
+                    kind: effectiveType == .invite ? .invite : .keyUpdate,
+                    epoch: group.epoch
+                )
+            }
+        }
+    }
+
+    func bufferUndecryptableGroupMessage(
+        payload: Data,
+        messageTimestamp: Date,
+        receivedAt: Date,
+        groupID: Data,
+        observedEpoch: UInt32
+    ) {
+        guard payload.count <= Self.maxBufferedPayloadBytes else { return }
+        var queue = bufferedMessagesByGroupID[groupID] ?? []
+        guard !queue.contains(where: { $0.payload == payload }) else { return }
+        if queue.count >= Self.maxBufferedMessagesPerGroup {
+            queue.removeFirst(queue.count - Self.maxBufferedMessagesPerGroup + 1)
+        }
+        queue.append(BufferedGroupMessage(
+            payload: payload,
+            messageTimestamp: messageTimestamp,
+            receivedAt: receivedAt,
+            observedEpoch: observedEpoch
+        ))
+        bufferedMessagesByGroupID[groupID] = queue
+    }
+
+    func pruneExpiredBufferedMessages(at currentNow: Date) {
+        for groupID in Array(bufferedMessagesByGroupID.keys) {
+            guard let queue = bufferedMessagesByGroupID[groupID] else { continue }
+            let kept = queue.filter { currentNow.timeIntervalSince($0.receivedAt) <= Self.bufferedMessageTTLSeconds }
+            if kept.isEmpty {
+                bufferedMessagesByGroupID.removeValue(forKey: groupID)
+            } else if kept.count != queue.count {
+                bufferedMessagesByGroupID[groupID] = kept
+            }
+        }
+    }
+
+    func clearBufferedGroupMessages(forGroupID groupID: Data) {
+        bufferedMessagesByGroupID.removeValue(forKey: groupID)
+        let prefix = "\(groupID.hexEncodedString()):"
+        for key in Array(lastKeySyncRequestAt.keys) where key.hasPrefix(prefix) {
+            lastKeySyncRequestAt.removeValue(forKey: key)
+        }
+    }
+
+    func drainBufferedGroupMessages(forGroupID groupID: Data) {
+        guard !isDrainingBufferedMessages else { return }
+        let currentNow = now()
+        pruneExpiredBufferedMessages(at: currentNow)
+        guard let queue = bufferedMessagesByGroupID[groupID],
+              !queue.isEmpty,
+              let group = context.groupStore.group(withID: groupID) else {
+            return
+        }
+        var stillWaiting: [BufferedGroupMessage] = []
+        var readyToOpen: [BufferedGroupMessage] = []
+        for entry in queue {
+            if entry.observedEpoch == group.epoch {
+                readyToOpen.append(entry)
+            } else if entry.observedEpoch > group.epoch {
+                stillWaiting.append(entry)
+            }
+        }
+        if stillWaiting.isEmpty {
+            bufferedMessagesByGroupID.removeValue(forKey: groupID)
+        } else {
+            bufferedMessagesByGroupID[groupID] = stillWaiting
+        }
+        guard !readyToOpen.isEmpty else { return }
+        isDrainingBufferedMessages = true
+        defer { isDrainingBufferedMessages = false }
+        for entry in readyToOpen {
+            handleGroupMessagePayload(entry.payload, timestamp: entry.messageTimestamp)
+        }
+    }
+
+    func requestGroupKeySyncIfPossible(for group: BitchatGroup, observedEpoch: UInt32, at currentNow: Date) {
+        let myFingerprint = context.myNoiseFingerprint()
+        var seenAdmins = Set<String>()
+        for adminFP in ([group.creatorFingerprint] + group.adminFingerprints)
+        where adminFP != myFingerprint && seenAdmins.insert(adminFP).inserted {
+            let meshPeerID = context.connectedPeerID(forFingerprint: adminFP)
+            sendKeySyncRequest(
+                for: group,
+                observedEpoch: observedEpoch,
+                toAdminFingerprint: adminFP,
+                meshPeerID: meshPeerID,
+                at: currentNow,
+                bypassCooldown: false
+            )
+        }
+    }
+
+    func sendKeySyncRequest(
+        for group: BitchatGroup,
+        observedEpoch: UInt32,
+        toAdminFingerprint adminFP: String,
+        meshPeerID: PeerID?,
+        at currentNow: Date,
+        bypassCooldown: Bool
+    ) {
+        let myFingerprint = context.myNoiseFingerprint()
+        guard !myFingerprint.isEmpty,
+              !context.isFingerprintBlocked(adminFP) else {
+            return
+        }
+        let cooldownKey = "\(group.groupID.hexEncodedString()):\(adminFP)"
+        if !bypassCooldown,
+           let lastSent = lastKeySyncRequestAt[cooldownKey],
+           currentNow.timeIntervalSince(lastSent) < Self.keySyncRequestCooldownSeconds {
+            return
+        }
+
+        let nostrPeerID = context.nostrReachablePeerID(forFingerprint: adminFP)
+        let nostrPubkeyHex = group.members.first(where: { $0.fingerprint == adminFP }).flatMap { resolvedNostrPubkeyHex(for: $0) }
+        let canSendNostr = (nostrPeerID != nil || nostrPubkeyHex != nil) && context.isNostrDMRelayConnected()
+
+        // Even if the admin's BLE peer hasn't completed Noise authentication yet,
+        // `sendGroupKeyUpdatePayload` queues behind a lazy Noise handshake (or we
+        // trigger the handshake explicitly via `ChatGroupNoiseSessionProviding`).
+        let shortAdminPeerID = meshPeerID ?? PeerID(str: String(adminFP.prefix(16)))
+        let isMeshConnected = meshPeerID != nil || context.isPeerConnected(shortAdminPeerID)
+        guard isMeshConnected || canSendNostr else { return }
+
+        let timestampMs = UInt64(max(0, currentNow.timeIntervalSince1970 * 1000))
+        guard let request = GroupKeySyncRequestPayload.makeSigned(
+            groupID: group.groupID,
+            currentEpoch: group.epoch,
+            observedEpoch: observedEpoch,
+            requesterFingerprint: myFingerprint,
+            timestampMs: timestampMs,
+            sign: { [weak context] data in context?.signWithNoiseKey(data) }
+        ), let encoded = request.encode() else {
+            return
+        }
+
+        lastKeySyncRequestAt[cooldownKey] = currentNow
+        if isMeshConnected {
+            if let sessionProvider = context as? any ChatGroupNoiseSessionProviding,
+               !sessionProvider.hasEstablishedNoiseSession(with: shortAdminPeerID) {
+                sessionProvider.triggerHandshake(with: shortAdminPeerID)
+            }
+            context.sendGroupKeyUpdatePayload(encoded, to: shortAdminPeerID)
+        }
+        if canSendNostr {
+            if let nostrPeerID {
+                context.sendGroupKeyUpdateViaNostr(encoded, to: nostrPeerID)
+            } else if let nostrPubkeyHex {
+                context.sendGroupKeyUpdateViaNostr(encoded, toPubkeyHex: nostrPubkeyHex)
+            }
+        }
+    }
+
+    func handleGroupKeySyncRequest(_ request: GroupKeySyncRequestPayload, from peerID: PeerID) {
+        guard let group = context.groupStore.group(withID: request.groupID) else { return }
+        let myFingerprint = context.myNoiseFingerprint()
+        guard group.isAdmin(fingerprint: myFingerprint) else { return }
+
+        let senderFingerprint: String? = {
+            if let direct = context.meshFingerprint(for: peerID) {
+                return direct.lowercased()
+            }
+            if let senderNostrHex = context.senderNostrPubkeyHex(for: peerID)?.lowercased(),
+               let matchedMember = group.members.first(where: { $0.nostrPubkeyHex?.lowercased() == senderNostrHex }) {
+                return matchedMember.fingerprint.lowercased()
+            }
+            return nil
+        }()
+        guard let senderFingerprint,
+              senderFingerprint == request.requesterFingerprint.lowercased(),
+              let member = group.members.first(where: { $0.fingerprint.lowercased() == senderFingerprint }),
+              !context.isFingerprintBlocked(member.fingerprint),
+              request.verifySignature(publicKey: member.signingKey) else {
+            SecureLogger.warning("Dropping unauthorized or unverified group key-sync request from \(peerID.id.prefix(8))…", category: .security)
+            return
+        }
+
+        guard group.epoch >= request.currentEpoch,
+              let key = context.groupStore.key(forGroupID: group.groupID),
+              let payload = signedStatePayload(for: group, key: key) else {
+            return
+        }
+
+        let pendingKind = context.groupStore.pendingKeyDelivery(
+            groupID: group.groupID,
+            memberFingerprint: member.fingerprint
+        )?.kind ?? .keyUpdate
+
+        if context.meshFingerprint(for: peerID) != nil {
+            switch pendingKind {
+            case .invite:
+                context.sendGroupInvitePayload(payload, to: peerID)
+            case .keyUpdate:
+                context.sendGroupKeyUpdatePayload(payload, to: peerID)
+            }
+            context.groupStore.clearPendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint)
+        } else if let nostrPeerID = context.nostrReachablePeerID(forFingerprint: member.fingerprint) {
+            switch pendingKind {
+            case .invite:
+                context.sendGroupInviteViaNostr(payload, to: nostrPeerID)
+            case .keyUpdate:
+                context.sendGroupKeyUpdateViaNostr(payload, to: nostrPeerID)
+            }
+            if context.isNostrDMRelayConnected() {
+                context.groupStore.clearPendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint)
+            }
+        } else if let pubkeyHex = resolvedNostrPubkeyHex(for: member) {
+            switch pendingKind {
+            case .invite:
+                context.sendGroupInviteViaNostr(payload, toPubkeyHex: pubkeyHex)
+            case .keyUpdate:
+                context.sendGroupKeyUpdateViaNostr(payload, toPubkeyHex: pubkeyHex)
+            }
+            if context.isNostrDMRelayConnected() {
+                context.groupStore.clearPendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint)
             }
         }
     }
@@ -1157,6 +1674,7 @@ private extension ChatGroupCoordinator {
                 context.removePrivateChat(existing.peerID)
                 context.groupOutboxStore?.removeGroup(withID: existing.groupID)
                 context.groupStore.removeGroup(withID: existing.groupID)
+                clearBufferedGroupMessages(forGroupID: existing.groupID)
                 CrewRadarStore.shared.removeGroup(existing.groupID)
                 context.addSystemMessage(String(
                     format: String(localized: "system.group.removed_from", comment: "System message when removed from a group; placeholder is the group name"),
@@ -1172,11 +1690,22 @@ private extension ChatGroupCoordinator {
         sanitizedGroup.name = trimmedName
         sanitizedGroup.members = enrichedRoutingMembers(
             sanitizedGroup.members,
-            preserving: existing?.members ?? []
+            preserving: existing?.members ?? [],
+            forGroupID: state.groupID
         )
         guard context.groupStore.upsert(sanitizedGroup, key: state.key) else {
             SecureLogger.error("Failed to store group state for \(trimmedName)", category: .session)
             return
+        }
+
+        if !sanitizedGroup.isAdmin(fingerprint: myFingerprint) {
+            context.groupStore.clearAllPendingKeyDeliveries(forGroupID: state.groupID)
+        } else {
+            context.groupStore.clearPendingKeyDelivery(groupID: state.groupID, memberFingerprint: senderFingerprint)
+        }
+        let cooldownPrefix = "\(state.groupID.hexEncodedString()):"
+        for key in Array(lastKeySyncRequestAt.keys) where key.hasPrefix(cooldownPrefix) {
+            lastKeySyncRequestAt.removeValue(forKey: key)
         }
 
         if isNewMembership {
@@ -1200,5 +1729,7 @@ private extension ChatGroupCoordinator {
         } else if isInvite == false, let existing, state.epoch > existing.epoch {
             SecureLogger.info("Group '\(trimmedName)' rotated to epoch \(state.epoch)", category: .session)
         }
+
+        drainBufferedGroupMessages(forGroupID: state.groupID)
     }
 }

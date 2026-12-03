@@ -86,6 +86,32 @@ public enum RendezvousHash {
 public enum ClusterAuth {
     public static let headerName = "x-cluster-auth"
 
+    public enum ClusterSecretResolution: Equatable, Sendable {
+        case explicit(String)
+        case derivedFallback(String, warning: String)
+        case missingRequired
+    }
+
+    /// Resolves the cluster shared secret from `CLUSTER_SECRET` or falls back to `.p8` PEM
+    /// derivation with a loud warning (or fails closed when `requireExplicit` is true).
+    public static func resolveClusterSecret(
+        explicitSecret: String?,
+        privateKeyPEM: String,
+        requireExplicit: Bool
+    ) -> ClusterSecretResolution {
+        if let explicit = explicitSecret?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return .explicit(explicit)
+        }
+        if requireExplicit {
+            return .missingRequired
+        }
+        return .derivedFallback(
+            deriveToken(fromPrivateKeyPEM: privateKeyPEM),
+            warning: "CLUSTER_SECRET is unset; falling back to key derivation from the APNs .p8 PEM. Configure an explicit CLUSTER_SECRET and set REQUIRE_EXPLICIT_CLUSTER_SECRET=1 in production."
+        )
+    }
+
     /// Deterministically derives a 64-char hex cluster secret from the shared APNs `.p8` PEM
     /// so all machines in the same Fly app authenticate automatically with zero extra secrets.
     public static func deriveToken(fromPrivateKeyPEM pem: String) -> String {
@@ -262,14 +288,53 @@ public struct ClusterConfiguration: Sendable {
         )
     }
 
+    /// Validates transport security for static `CLUSTER_PEERS` / `CLUSTER_SELF_URL` entries:
+    /// - `https://` is always allowed for any non-empty host.
+    /// - Plain `http://` is ONLY permitted for encrypted Fly 6PN targets (`.internal` or
+    ///   `fdaa::/16` ULA addresses) and loopback hosts (`localhost`, `127.0.0.0/8`, `::1`).
+    public static func isAllowedStaticPeerURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              let rawHost = url.host?.lowercased(),
+              !rawHost.isEmpty else {
+            return false
+        }
+        if scheme == "https" {
+            return true
+        }
+        guard scheme == "http" else {
+            return false
+        }
+        var host = rawHost
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if host == "localhost" || host.hasSuffix(".internal") {
+            return true
+        }
+        if let canonicalV6 = ClusterDNS.canonicalizeIPv6(host) {
+            return canonicalV6 == "::1" || canonicalV6.hasPrefix("fdaa:")
+        }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 {
+            let hostOrder = UInt32(bigEndian: addr4.s_addr)
+            return (hostOrder >> 24) == 127
+        }
+        return false
+    }
+
     /// Builds a static peer-list configuration (useful for local multi-node testing or custom meshes).
+    /// Rejects plain `http://` URLs targeting non-6PN, non-loopback hosts.
     public static func staticPeers(
         selfURL: URL,
         peerURLs: [URL],
         authToken: String,
         syncIntervalSeconds: TimeInterval = 15
     ) -> ClusterConfiguration? {
-        guard let selfPeer = ClusterPeer.fromURL(selfURL) else { return nil }
+        guard isAllowedStaticPeerURL(selfURL),
+              peerURLs.allSatisfy({ isAllowedStaticPeerURL($0) }),
+              let selfPeer = ClusterPeer.fromURL(selfURL) else {
+            return nil
+        }
         var peers = peerURLs.compactMap { ClusterPeer.fromURL($0) }
         if !peers.contains(selfPeer) {
             peers.append(selfPeer)
@@ -287,15 +352,21 @@ public struct ClusterConfiguration: Sendable {
 public final class ClusterCoordinator: @unchecked Sendable {
     public typealias PeerRequestSender = @Sendable (URLRequest) async throws -> (Data, Int)
 
+    public static let defaultSyncPageLimit = RegistrationStore.defaultSyncPageLimit
+    private static let maxSyncPages = 256
+
     private let config: ClusterConfiguration
     private let store: RegistrationStore
     private let sendRequest: PeerRequestSender
     private let onTopologyOrStateChanged: @Sendable () -> Void
+    public let syncPageLimit: Int
     private let lock = NSLock()
 
     private var discoveredPeers: [ClusterPeer]
     private var failureCountsByNodeID: [String: Int] = [:]
     private var activeNodes: [String]
+    private var topologyGeneration: UInt64 = 1
+    private var cachedCounts: (storeGen: UInt64, topoGen: UInt64, registered: Int, owned: Int)?
     private var roundRobinCursor = 0
     private var syncTimer: DispatchSourceTimer?
     private var isRunning = false
@@ -303,11 +374,13 @@ public final class ClusterCoordinator: @unchecked Sendable {
     public init(
         config: ClusterConfiguration,
         store: RegistrationStore,
+        syncPageLimit: Int = ClusterCoordinator.defaultSyncPageLimit,
         sendRequest: PeerRequestSender? = nil,
         onTopologyOrStateChanged: @escaping @Sendable () -> Void = {}
     ) {
         self.config = config
         self.store = store
+        self.syncPageLimit = max(1, min(syncPageLimit, RegistrationStore.maxSyncPageLimit))
         self.onTopologyOrStateChanged = onTopologyOrStateChanged
         self.discoveredPeers = [config.selfPeer]
         self.activeNodes = [config.selfPeer.nodeID]
@@ -316,7 +389,7 @@ public final class ClusterCoordinator: @unchecked Sendable {
             self.sendRequest = sendRequest
         } else {
             #if os(Linux)
-            let httpClient = HTTPClient(eventLoopGroupProvider: .singleton)
+            let httpClient = HTTPClient.shared
             self.sendRequest = { request in
                 guard let url = request.url else { throw URLError(.badURL) }
                 var ahcRequest = HTTPClientRequest(url: url.absoluteString)
@@ -368,6 +441,45 @@ public final class ClusterCoordinator: @unchecked Sendable {
         return pubkeys.filter {
             RendezvousHash.isOwned(pubkeyHex: $0, by: config.selfPeer.nodeID, in: nodes)
         }
+    }
+
+    /// Returns `(registered, owned)` pubkey counts with O(1) cache hits when neither
+    /// `RegistrationStore.pubkeyGeneration` nor `topologyGeneration` changed, and without
+    /// sorting strings or double-locking `RegistrationStore` on cache misses.
+    public func pubkeyCounts() -> (registered: Int, owned: Int) {
+        let currentRegistered = store.pubkeyCount
+        let storeGen = store.pubkeyGeneration
+        let (topoGen, nodes, cached): (UInt64, [String], (storeGen: UInt64, topoGen: UInt64, registered: Int, owned: Int)?) = lock.withLock {
+            (topologyGeneration, activeNodes, cachedCounts)
+        }
+        if let cached,
+           cached.storeGen == storeGen,
+           cached.topoGen == topoGen,
+           cached.registered == currentRegistered {
+            return (cached.registered, cached.owned)
+        }
+
+        if nodes.count <= 1 {
+            lock.withLock {
+                cachedCounts = (storeGen: storeGen, topoGen: topoGen, registered: currentRegistered, owned: currentRegistered)
+            }
+            return (currentRegistered, currentRegistered)
+        }
+
+        let (pubkeys, latestStoreGen) = store.unsortedRegisteredPubkeys()
+        let selfID = config.selfPeer.nodeID
+        var owned = 0
+        for pk in pubkeys where RendezvousHash.isOwned(pubkeyHex: pk, by: selfID, in: nodes) {
+            owned += 1
+        }
+        lock.withLock {
+            cachedCounts = (storeGen: latestStoreGen, topoGen: topoGen, registered: pubkeys.count, owned: owned)
+        }
+        return (pubkeys.count, owned)
+    }
+
+    public func ownedPubkeyCount() -> Int {
+        pubkeyCounts().owned
     }
 
     public func start() {
@@ -533,6 +645,9 @@ public final class ClusterCoordinator: @unchecked Sendable {
         }
         let changed = next != activeNodes
         activeNodes = next
+        if changed {
+            topologyGeneration &+= 1
+        }
         return changed
     }
 
@@ -575,23 +690,107 @@ public final class ClusterCoordinator: @unchecked Sendable {
     }
 
     private func syncWithPeer(_ peer: ClusterPeer) async -> Bool {
-        let localSnapshot = store.snapshot()
-        guard let body = try? JSONEncoder().encode(localSnapshot),
-              let request = makeInternalRequest(path: "/internal/sync", body: body, to: peer) else {
+        let localPages = store.snapshotPagesForPush(limit: syncPageLimit)
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        var mergedAnyChange = false
+
+        // 1. Exchange local page 0 and pull remote page 0 in a single round-trip.
+        let initialReqPayload = ClusterSyncRequest(
+            paginated: true,
+            pushSnapshot: localPages.first,
+            pull: true,
+            cursor: nil,
+            limit: syncPageLimit
+        )
+        guard let initialBody = try? encoder.encode(initialReqPayload),
+              let initialReq = makeInternalRequest(path: "/internal/sync", body: initialBody, to: peer) else {
             return false
         }
+
+        let firstResponse: ClusterSyncResponse
         do {
-            let (data, status) = try await sendRequest(request)
+            let (data, status) = try await sendRequest(initialReq)
             guard (200..<300).contains(status),
-                  let remoteSnapshot = try? JSONDecoder().decode(RegistrationSnapshot.self, from: data) else {
+                  let decoded = try? decoder.decode(ClusterSyncResponse.self, from: data) else {
                 recordFailure(for: peer)
                 return false
             }
-            recordSuccess(for: peer)
-            return store.merge(snapshot: remoteSnapshot)
+            firstResponse = decoded
+            if store.merge(snapshot: firstResponse.asSnapshot) {
+                mergedAnyChange = true
+            }
         } catch {
             recordFailure(for: peer)
             return false
         }
+
+        // 2. Push any remaining local snapshot pages (`pull: false` keeps responses tiny).
+        if localPages.count > 1 {
+            for page in localPages.dropFirst() {
+                let pushPayload = ClusterSyncRequest(
+                    paginated: true,
+                    pushSnapshot: page,
+                    pull: false,
+                    cursor: nil,
+                    limit: syncPageLimit
+                )
+                guard let pushBody = try? encoder.encode(pushPayload),
+                      let pushReq = makeInternalRequest(path: "/internal/sync", body: pushBody, to: peer) else {
+                    recordFailure(for: peer)
+                    return mergedAnyChange
+                }
+                do {
+                    let (_, status) = try await sendRequest(pushReq)
+                    guard (200..<300).contains(status) else {
+                        recordFailure(for: peer)
+                        return mergedAnyChange
+                    }
+                } catch {
+                    recordFailure(for: peer)
+                    return mergedAnyChange
+                }
+            }
+        }
+
+        // 3. Pull any remaining remote snapshot pages until `nextCursor == nil`.
+        var cursor = firstResponse.nextCursor
+        var pullCount = 1
+        while let activeCursor = cursor, pullCount < Self.maxSyncPages {
+            let pullPayload = ClusterSyncRequest(
+                paginated: true,
+                pushSnapshot: nil,
+                pull: true,
+                cursor: activeCursor,
+                limit: syncPageLimit
+            )
+            guard let pullBody = try? encoder.encode(pullPayload),
+                  let pullReq = makeInternalRequest(path: "/internal/sync", body: pullBody, to: peer) else {
+                recordFailure(for: peer)
+                return mergedAnyChange
+            }
+            do {
+                let (data, status) = try await sendRequest(pullReq)
+                guard (200..<300).contains(status),
+                      let pageResp = try? decoder.decode(ClusterSyncResponse.self, from: data) else {
+                    recordFailure(for: peer)
+                    return mergedAnyChange
+                }
+                if store.merge(snapshot: pageResp.asSnapshot) {
+                    mergedAnyChange = true
+                }
+                if pageResp.nextCursor == activeCursor {
+                    break
+                }
+                cursor = pageResp.nextCursor
+                pullCount += 1
+            } catch {
+                recordFailure(for: peer)
+                return mergedAnyChange
+            }
+        }
+
+        recordSuccess(for: peer)
+        return mergedAnyChange
     }
 }

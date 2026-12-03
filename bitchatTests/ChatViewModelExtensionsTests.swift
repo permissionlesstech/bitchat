@@ -8,6 +8,7 @@
 import Testing
 import Foundation
 import Combine
+import os
 #if os(iOS)
 import UIKit
 #else
@@ -20,20 +21,26 @@ import BitFoundation
 
 @MainActor
 private func makeTestableViewModel(
-    userDefaults: UserDefaults = .standard
+    userDefaults: UserDefaults? = nil,
+    locationManager: LocationChannelManager? = nil
 ) -> (viewModel: ChatViewModel, transport: MockTransport) {
     let keychain = MockKeychain()
     let keychainHelper = MockKeychainHelper()
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let transport = MockTransport()
+    let resolvedDefaults = userDefaults ?? UserDefaults(suiteName: "ChatViewModelExtensionsTests.ud.\(UUID().uuidString)")!
+    let isolatedLocationStorage = UserDefaults(suiteName: "ChatViewModelExtensionsTests.loc.\(UUID().uuidString)") ?? resolvedDefaults
+    let resolvedLocationManager = locationManager ?? LocationChannelManager(storage: isolatedLocationStorage)
 
     let viewModel = ChatViewModel(
         keychain: keychain,
         idBridge: idBridge,
         identityManager: identityManager,
         transport: transport,
-        userDefaults: userDefaults
+        locationManager: resolvedLocationManager,
+        userDefaults: resolvedDefaults,
+        panicMediaWipe: {}
     )
 
     return (viewModel, transport)
@@ -63,7 +70,8 @@ struct ChatViewModelPrivateChatExtensionTests {
         // ChatViewModel init sets up MessageRouter with the passed transport.
         
         // Wait for async processing
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        let stored = await TestHelpers.waitUntil({ viewModel.privateChats[peerID]?.count == 1 })
+        #expect(stored)
         
         // Verify message stored locally
         #expect(viewModel.privateChats[peerID]?.count == 1)
@@ -294,9 +302,10 @@ struct ChatViewModelPrivateChatExtensionTests {
         #expect(viewModel.privateChats[fullID]?.first { $0.id == meshID }?.senderPeerID == shortID)
 
         viewModel.startPrivateChat(with: fullID)
-        for _ in 0..<100 where !transport.sentReadReceipts.contains(where: {
-            $0.receipt.originalMessageID == meshID
-        }) { await Task.yield() }
+        _ = await TestHelpers.waitUntil({
+            transport.sentReadReceipts.contains { $0.receipt.originalMessageID == meshID }
+                && transport.sentReadReceipts.contains { $0.receipt.originalMessageID == courierID }
+        })
         #expect(transport.sentReadReceipts.contains { $0.receipt.originalMessageID == meshID })
         #expect(transport.sentReadReceipts.contains { $0.receipt.originalMessageID == courierID })
         #expect(!viewModel.unreadPrivateMessages.contains(fullID))
@@ -385,16 +394,26 @@ struct ChatViewModelNostrExtensionTests {
     func subscribeNostrEvent_addsToTimeline_ifMatchesGeohash() async throws {
         let geohash = "u4pruydq"
         let channel = ChannelID.location(GeohashChannel(level: .city, geohash: geohash))
+        let suiteName = "ChatViewModelExtensionsTests.geo.\(UUID().uuidString)"
+        let storage = try #require(UserDefaults(suiteName: suiteName))
+        defer { storage.removePersistentDomain(forName: suiteName) }
+        let locationManager = LocationChannelManager(storage: storage)
 
-        LocationChannelManager.shared.select(channel)
-        defer { LocationChannelManager.shared.select(.mesh) }
+        locationManager.select(channel)
+        let didSelect = await TestHelpers.waitUntil(
+            { locationManager.selectedChannel == channel },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(didSelect)
 
-        _ = await TestHelpers.waitUntil({ LocationChannelManager.shared.selectedChannel == channel }, timeout: TestConstants.settleTimeout)
+        let (viewModel, _) = makeTestableViewModel(locationManager: locationManager)
 
-        let (viewModel, _) = makeTestableViewModel()
-        
-        _ = await TestHelpers.waitUntil({ viewModel.activeChannel == channel }, timeout: TestConstants.settleTimeout)
-        
+        let didActivate = await TestHelpers.waitUntil(
+            { viewModel.activeChannel == channel },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(didActivate)
+
         let signer = try NostrIdentity.generate()
         let event = NostrEvent(
             pubkey: signer.publicKeyHex,
@@ -405,25 +424,10 @@ struct ChatViewModelNostrExtensionTests {
         )
         let signed = try event.sign(with: signer.schnorrSigningKey())
         viewModel.handleNostrEvent(signed)
-        
+
         let didAppend = await TestHelpers.waitUntil({
             viewModel.publicMessagePipeline.flushIfNeeded()
-            if viewModel.messages.contains(where: { $0.content == "Hello Geo" }) { return true }
-            // LocationChannelManager is a process-wide singleton: a suite
-            // running in parallel (e.g. CommandProcessorTests) can flip the
-            // selected channel mid-test, which reroutes or drops the event
-            // permanently — no amount of waiting recovers it. Re-assert the
-            // channel and redeliver on each poll: every channel switch clears
-            // the processed-event set and the store dedups by message ID, so
-            // redelivery is idempotent and interference heals on the next
-            // poll while a genuine failure still times out.
-            if LocationChannelManager.shared.selectedChannel != channel {
-                LocationChannelManager.shared.select(channel)
-            }
-            if viewModel.activeChannel == channel {
-                viewModel.handleNostrEvent(signed)
-            }
-            return false
+            return viewModel.messages.contains(where: { $0.content == "Hello Geo" })
         }, timeout: TestConstants.settleTimeout)
         #expect(didAppend)
     }
@@ -539,8 +543,8 @@ struct ChatViewModelNostrExtensionTests {
 
         viewModel.handleNostrEvent(signed)
 
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        #expect(viewModel.geohashParticipantCount(for: geohash) >= 1)
+        let tracked = await TestHelpers.waitUntil({ viewModel.geohashParticipantCount(for: geohash) >= 1 })
+        #expect(tracked)
         viewModel.publicMessagePipeline.flushIfNeeded()
         #expect(viewModel.messages.isEmpty)
     }
@@ -725,74 +729,80 @@ struct ChatViewModelNostrExtensionTests {
 
     @Test @MainActor
     func findNoiseKey_matchesFavoriteStoredAsNpub() async throws {
-        let (viewModel, _) = makeTestableViewModel()
-        let identity = try NostrIdentity.generate()
-        let noiseKey = Data((0..<32).map { UInt8(($0 + 80) & 0xFF) })
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, _) = makeTestableViewModel()
+            let identity = try NostrIdentity.generate()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
 
-        FavoritesPersistenceService.shared.addFavorite(
-            peerNoisePublicKey: noiseKey,
-            peerNostrPublicKey: identity.npub,
-            peerNickname: "Alice"
-        )
-        defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: identity.npub,
+                peerNickname: "Alice"
+            )
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
 
-        #expect(viewModel.findNoiseKey(for: identity.publicKeyHex) == noiseKey)
+            #expect(viewModel.findNoiseKey(for: identity.publicKeyHex) == noiseKey)
+        }
     }
 
     @Test @MainActor
     func findNoiseKey_matchesFavoriteStoredAsHex() async {
-        let (viewModel, _) = makeTestableViewModel()
-        let nostrHex = String(repeating: "ab", count: 32)
-        let noiseKey = Data((0..<32).map { UInt8(($0 + 112) & 0xFF) })
+        await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, _) = makeTestableViewModel()
+            let nostrHex = TestHelpers.generateRandomData(length: 32).hexEncodedString()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
 
-        FavoritesPersistenceService.shared.addFavorite(
-            peerNoisePublicKey: noiseKey,
-            peerNostrPublicKey: nostrHex,
-            peerNickname: "Bob"
-        )
-        defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: nostrHex,
+                peerNickname: "Bob"
+            )
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
 
-        #expect(viewModel.findNoiseKey(for: nostrHex) == noiseKey)
+            #expect(viewModel.findNoiseKey(for: nostrHex) == noiseKey)
+        }
     }
 
     /// An inbound Nostr [FAVORITED] marker must flip theyFavoritedUs and stay
     /// out of the conversation transcript.
     @Test @MainActor
     func handlePrivateMessage_nostrFavoritedMarkerUpdatesRelationship() async throws {
-        let (viewModel, _) = makeTestableViewModel()
-        let identity = try NostrIdentity.generate()
-        let noiseKey = Data((0..<32).map { UInt8(($0 + 144) & 0xFF) })
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, _) = makeTestableViewModel()
+            let identity = try NostrIdentity.generate()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
 
-        FavoritesPersistenceService.shared.addFavorite(
-            peerNoisePublicKey: noiseKey,
-            peerNostrPublicKey: identity.npub,
-            peerNickname: "Alice"
-        )
-        defer {
-            FavoritesPersistenceService.shared.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)
-            FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: identity.npub,
+                peerNickname: "Alice"
+            )
+            defer {
+                FavoritesPersistenceService.shared.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+
+            // The inbound pipeline resolves a known sender to their noise-key ID.
+            let convKey = PeerID(hexData: noiseKey)
+            let payloadData = try #require(
+                PrivateMessagePacket(messageID: "fav-e2e-1", content: "[FAVORITED]:\(identity.npub)").encode()
+            )
+            let payload = NoisePayload(type: .privateMessage, data: payloadData)
+
+            viewModel.handlePrivateMessage(
+                payload,
+                senderPubkey: identity.publicKeyHex,
+                convKey: convKey,
+                id: identity,
+                messageTimestamp: Date()
+            )
+
+            let relationship = FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)
+            #expect(relationship?.theyFavoritedUs == true)
+            #expect(relationship?.isMutual == true)
+            #expect(relationship?.peerNostrPublicKey == identity.npub)
+            #expect(viewModel.privateChats[convKey, default: []].isEmpty)
         }
-
-        // The inbound pipeline resolves a known sender to their noise-key ID.
-        let convKey = PeerID(hexData: noiseKey)
-        let payloadData = try #require(
-            PrivateMessagePacket(messageID: "fav-e2e-1", content: "[FAVORITED]:\(identity.npub)").encode()
-        )
-        let payload = NoisePayload(type: .privateMessage, data: payloadData)
-
-        viewModel.handlePrivateMessage(
-            payload,
-            senderPubkey: identity.publicKeyHex,
-            convKey: convKey,
-            id: identity,
-            messageTimestamp: Date()
-        )
-
-        let relationship = FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)
-        #expect(relationship?.theyFavoritedUs == true)
-        #expect(relationship?.isMutual == true)
-        #expect(relationship?.peerNostrPublicKey == identity.npub)
-        #expect(viewModel.privateChats[convKey, default: []].isEmpty)
     }
 
     @Test @MainActor
@@ -1104,38 +1114,44 @@ struct ChatViewModelMediaTransferTests {
     func sendImage_outsideAllowedContextRunsCleanup() async {
         let (viewModel, _) = makeTestableViewModel()
         let geohash = "u4pruydq"
-        var cleanupCalled = false
+        let cleanupCalled = OSAllocatedUnfairLock(initialState: false)
 
         viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: geohash)))
         viewModel.sendImage(from: URL(fileURLWithPath: "/tmp/ignored.jpg")) {
-            cleanupCalled = true
+            cleanupCalled.withLock { $0 = true }
         }
 
-        #expect(cleanupCalled)
+        #expect(cleanupCalled.withLock { $0 })
         #expect(viewModel.messages.contains(where: { $0.sender == "system" }))
     }
 
     @Test @MainActor
     func sendVoiceNote_privateChatUsesPrivateFileTransfer() async throws {
-        let (viewModel, transport) = makeTestableViewModel()
-        let peerID = PeerID(str: "2222222222222222222222222222222222222222222222222222222222222222")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("voice-\(UUID().uuidString).m4a")
-        try Data("voice payload".utf8).write(to: url, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: url) }
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+            let peerID = PeerID(str: "2222222222222222222222222222222222222222222222222222222222222222")
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("voice-\(UUID().uuidString).m4a")
+            try Data("voice payload".utf8).write(to: url, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: url) }
 
-        viewModel.selectedPrivateChatPeer = peerID
-        viewModel.sendVoiceNote(at: url)
+            viewModel.selectedPrivateChatPeer = peerID
+            viewModel.sendVoiceNote(at: url)
 
-        // Media sends hop through Task.detached; the global executor is
-        // shared with every parallel test worker, so a loaded runner can be
-        // starved for seconds. waitUntil returns as soon as the condition
-        // holds, so passing runs never pay the settle deadline.
-        let didSend = await TestHelpers.waitUntil({ transport.sentPrivateFiles.count == 1 }, timeout: TestConstants.settleTimeout)
-        #expect(didSend)
-        #expect(transport.sentPrivateFiles.first?.peerID == peerID)
-        #expect(viewModel.privateChats[peerID]?.last?.content.contains("[voice]") == true)
-        #expect(viewModel.messageIDToTransferId.count == 1)
-        #expect(viewModel.transferIdToMessageIDs.count == 1)
+            // Media sends hop through Task.detached; the global executor is
+            // shared with every parallel test worker, so a loaded runner can be
+            // starved for seconds. waitUntil returns as soon as the condition
+            // holds, so passing runs never pay the settle deadline.
+            let didSend = await TestHelpers.waitUntil({ transport.sentPrivateFiles.count == 1 }, timeout: TestConstants.settleTimeout)
+            #expect(didSend)
+            #expect(transport.sentPrivateFiles.first?.peerID == peerID)
+            #expect(viewModel.privateChats[peerID]?.last?.content.contains("[voice]") == true)
+            #expect(viewModel.messageIDToTransferId.count == 1)
+            #expect(viewModel.transferIdToMessageIDs.count == 1)
+            if let fileName = transport.sentPrivateFiles.first?.packet.fileName,
+               let outgoingURL = try? mediaFileURL(subdirectory: "voicenotes/outgoing", fileName: fileName) {
+                try? FileManager.default.removeItem(at: outgoingURL)
+            }
+        }
     }
 
     @Test @MainActor
@@ -1241,20 +1257,26 @@ struct ChatViewModelMediaTransferTests {
 
     @Test @MainActor
     func sendImage_privateChatProcessesAndTransfersImage() async throws {
-        let (viewModel, transport) = makeTestableViewModel()
-        let peerID = PeerID(str: "4444444444444444444444444444444444444444444444444444444444444444")
-        let sourceURL = try makeTemporaryImageURL()
-        defer { try? FileManager.default.removeItem(at: sourceURL) }
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+            let peerID = PeerID(str: "4444444444444444444444444444444444444444444444444444444444444444")
+            let sourceURL = try makeTemporaryImageURL()
+            defer { try? FileManager.default.removeItem(at: sourceURL) }
 
-        viewModel.selectedPrivateChatPeer = peerID
-        viewModel.sendImage(from: sourceURL)
+            viewModel.selectedPrivateChatPeer = peerID
+            viewModel.sendImage(from: sourceURL)
 
-        let didSend = await TestHelpers.waitUntil({ transport.sentPrivateFiles.count == 1 }, timeout: TestConstants.settleTimeout)
-        #expect(didSend)
-        #expect(transport.sentPrivateFiles.first?.peerID == peerID)
-        #expect(transport.sentPrivateFiles.first?.packet.mimeType == "image/jpeg")
-        #expect(viewModel.privateChats[peerID]?.last?.content.contains("[image]") == true)
-        #expect(viewModel.messageIDToTransferId.count == 1)
+            let didSend = await TestHelpers.waitUntil({ transport.sentPrivateFiles.count == 1 }, timeout: TestConstants.settleTimeout)
+            #expect(didSend)
+            #expect(transport.sentPrivateFiles.first?.peerID == peerID)
+            #expect(transport.sentPrivateFiles.first?.packet.mimeType == "image/jpeg")
+            #expect(viewModel.privateChats[peerID]?.last?.content.contains("[image]") == true)
+            #expect(viewModel.messageIDToTransferId.count == 1)
+            if let fileName = transport.sentPrivateFiles.first?.packet.fileName,
+               let outgoingURL = try? mediaFileURL(subdirectory: "images/outgoing", fileName: fileName) {
+                try? FileManager.default.removeItem(at: outgoingURL)
+            }
+        }
     }
 
     @Test @MainActor
@@ -1291,60 +1313,66 @@ struct ChatViewModelMediaTransferTests {
 
     @Test @MainActor
     func cancelMediaSend_cancelsActiveTransferRemovesMessageAndDeletesFile() async throws {
-        let (viewModel, transport) = makeTestableViewModel()
-        let peerID = PeerID(str: "6666666666666666666666666666666666666666666666666666666666666666")
-        let fileName = "cancel-\(UUID().uuidString).m4a"
-        let fileURL = try mediaFileURL(subdirectory: "voicenotes/outgoing", fileName: fileName)
-        try Data("cancel me".utf8).write(to: fileURL, options: .atomic)
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+            let peerID = PeerID(str: "6666666666666666666666666666666666666666666666666666666666666666")
+            let fileName = "cancel-\(UUID().uuidString).m4a"
+            let fileURL = try mediaFileURL(subdirectory: "voicenotes/outgoing", fileName: fileName)
+            try Data("cancel me".utf8).write(to: fileURL, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: fileURL) }
 
-        let message = BitchatMessage(
-            id: "cancel-msg",
-            sender: viewModel.nickname,
-            content: "[voice] \(fileName)",
-            timestamp: Date(),
-            isRelay: false,
-            isPrivate: true,
-            recipientNickname: "Peer",
-            senderPeerID: viewModel.meshService.myPeerID,
-            deliveryStatus: .sending
-        )
-        viewModel.seedPrivateChat([message], for: peerID)
-        viewModel.registerTransfer(transferId: "transfer-cancel", messageID: message.id)
+            let message = BitchatMessage(
+                id: "cancel-msg",
+                sender: viewModel.nickname,
+                content: "[voice] \(fileName)",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "Peer",
+                senderPeerID: viewModel.meshService.myPeerID,
+                deliveryStatus: .sending
+            )
+            viewModel.seedPrivateChat([message], for: peerID)
+            viewModel.registerTransfer(transferId: "transfer-cancel", messageID: message.id)
 
-        viewModel.cancelMediaSend(messageID: message.id)
+            viewModel.cancelMediaSend(messageID: message.id)
 
-        #expect(transport.cancelledTransfers == ["transfer-cancel"])
-        #expect(viewModel.privateChats[peerID] == nil)
-        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+            #expect(transport.cancelledTransfers == ["transfer-cancel"])
+            #expect(viewModel.privateChats[peerID] == nil)
+            #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        }
     }
 
     @Test @MainActor
     func deleteMediaMessage_removesStoredMessageAndCleansImageFile() async throws {
-        let (viewModel, _) = makeTestableViewModel()
-        let peerID = PeerID(str: "7777777777777777777777777777777777777777777777777777777777777777")
-        let fileName = "delete-\(UUID().uuidString).jpg"
-        let fileURL = try mediaFileURL(subdirectory: "images/outgoing", fileName: fileName)
-        try Data("image bytes".utf8).write(to: fileURL, options: .atomic)
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, _) = makeTestableViewModel()
+            let peerID = PeerID(str: "7777777777777777777777777777777777777777777777777777777777777777")
+            let fileName = "delete-\(UUID().uuidString).jpg"
+            let fileURL = try mediaFileURL(subdirectory: "images/outgoing", fileName: fileName)
+            try Data("image bytes".utf8).write(to: fileURL, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: fileURL) }
 
-        let message = BitchatMessage(
-            id: "delete-msg",
-            sender: viewModel.nickname,
-            content: "[image] \(fileName)",
-            timestamp: Date(),
-            isRelay: false,
-            isPrivate: true,
-            recipientNickname: "Peer",
-            senderPeerID: viewModel.meshService.myPeerID,
-            deliveryStatus: .sent
-        )
-        viewModel.seedPrivateChat([message], for: peerID)
-        viewModel.registerTransfer(transferId: "transfer-delete", messageID: message.id)
+            let message = BitchatMessage(
+                id: "delete-msg",
+                sender: viewModel.nickname,
+                content: "[image] \(fileName)",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "Peer",
+                senderPeerID: viewModel.meshService.myPeerID,
+                deliveryStatus: .sent
+            )
+            viewModel.seedPrivateChat([message], for: peerID)
+            viewModel.registerTransfer(transferId: "transfer-delete", messageID: message.id)
 
-        viewModel.deleteMediaMessage(messageID: message.id)
+            viewModel.deleteMediaMessage(messageID: message.id)
 
-        #expect(viewModel.privateChats[peerID] == nil)
-        #expect(viewModel.messageIDToTransferId[message.id] == nil)
-        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+            #expect(viewModel.privateChats[peerID] == nil)
+            #expect(viewModel.messageIDToTransferId[message.id] == nil)
+            #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        }
     }
 
     @Test @MainActor
@@ -1452,30 +1480,11 @@ private func makeTemporaryImageURL() throws -> URL {
 }
 
 private func makeImageData() throws -> Data {
-    #if os(iOS)
-    let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).image { context in
-        UIColor.systemTeal.setFill()
-        context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
-    }
-    guard let data = image.pngData() else {
+    let data = TestImageFixtures.makePNG(width: 64, height: 64)
+    guard !data.isEmpty else {
         throw ChatViewModelExtensionsTestError.invalidPrivateMessageContent
     }
     return data
-    #else
-    let image = NSImage(size: CGSize(width: 64, height: 64))
-    image.lockFocus()
-    NSColor.systemTeal.setFill()
-    NSBezierPath(rect: CGRect(x: 0, y: 0, width: 64, height: 64)).fill()
-    image.unlockFocus()
-    guard
-        let tiffData = image.tiffRepresentation,
-        let bitmap = NSBitmapImageRep(data: tiffData),
-        let data = bitmap.representation(using: .png, properties: [:])
-    else {
-        throw ChatViewModelExtensionsTestError.invalidPrivateMessageContent
-    }
-    return data
-    #endif
 }
 
 // MARK: - Tor Extension Tests
@@ -1504,8 +1513,8 @@ struct ChatViewModelTorExtensionTests {
         // exactly what must still be announced.
         defaults.set(true, forKey: key)
         viewModel.handleTorBootstrapDidStall()
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        #expect(viewModel.torStallAnnounced == true)
+        let announced = await TestHelpers.waitUntil({ viewModel.torStallAnnounced == true })
+        #expect(announced)
     }
 }
 

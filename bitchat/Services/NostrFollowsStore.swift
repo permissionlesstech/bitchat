@@ -51,7 +51,7 @@ final class NostrFollowsStore {
     @ObservationIgnored private var favoritesCancellable: AnyCancellable?
     @ObservationIgnored private var contactRoutesCancellable: AnyCancellable?
     #if os(iOS)
-    @ObservationIgnored private var unlockObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var unlockObserver: NSObjectProtocol?
     #endif
     /// True when the initial keychain read failed due to a transient error
     /// (e.g. locked boot) rather than `.itemNotFound`. While true, writes are

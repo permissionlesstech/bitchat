@@ -156,7 +156,7 @@ struct NotificationServiceProcessorTests {
         )
         #expect(visibleContent.title == "Alice")
         #expect(visibleContent.body == "Cashu ecash")
-        #expect(visibleContent.threadIdentifier.hasPrefix("private-"))
+        #expect(visibleContent.threadIdentifier == "dm-nostr_\(sender.publicKeyHex.lowercased().prefix(16))")
 
         // 3. Blocked sender is silenced
         let giftWrap3 = try NostrProtocol.createNIP17PrivateMessage(
@@ -245,8 +245,12 @@ struct NotificationServiceProcessorTests {
             pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
         ))
 
-        // 1b. Rolling-upgrade compatibility: legacy payload (no signatureV3 TLV) still verifies
-        let legacyState = GroupStatePayload(
+        // 1b. Security & rolling-upgrade boundary:
+        //     - Stripping `signatureV3` while keeping `memberRouting` (`nostrPubkeyHex != nil`)
+        //       MUST be rejected (prevents TLV 0x0C strip downgrade / Nostr routing hijack).
+        //     - True legacy payloads WITHOUT `memberRouting` (all `nostrPubkeyHex == nil`)
+        //       and no `signatureV3` still verify during rolling upgrades.
+        let downgradedWithRouting = GroupStatePayload(
             groupID: signed.groupID,
             name: signed.name,
             key: signed.key,
@@ -259,7 +263,33 @@ struct NotificationServiceProcessorTests {
             signature: signed.signature,
             signatureV3: nil
         )
-        #expect(legacyState.verifyAuthorizedSignature(
+        #expect(!downgradedWithRouting.verifyAuthorizedSignature(
+            authorizedAdmins: [creatorFP, coAdminFP],
+            pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
+        ))
+
+        let membersWithoutRouting = signed.members.map { member in
+            GroupMember(
+                fingerprint: member.fingerprint,
+                signingKey: member.signingKey,
+                nickname: member.nickname,
+                nostrPubkeyHex: nil
+            )
+        }
+        let legacyStateWithoutRouting = GroupStatePayload(
+            groupID: signed.groupID,
+            name: signed.name,
+            key: signed.key,
+            epoch: signed.epoch,
+            members: membersWithoutRouting,
+            creatorFingerprint: signed.creatorFingerprint,
+            adminFingerprints: signed.adminFingerprints,
+            signerFingerprint: signed.signerFingerprint,
+            crewModeEnabled: signed.crewModeEnabled,
+            signature: signed.signature,
+            signatureV3: nil
+        )
+        #expect(legacyStateWithoutRouting.verifyAuthorizedSignature(
             authorizedAdmins: [creatorFP, coAdminFP],
             pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
         ))
@@ -472,7 +502,7 @@ struct NotificationServiceProcessorTests {
 
         let portReady = await TestHelpers.waitUntil({
             boundPort.withLock { $0 != nil }
-        }, timeout: 2.0)
+        }, timeout: TestConstants.settleTimeout)
         try #require(portReady)
         let port = try #require(boundPort.withLock { $0 })
 
@@ -485,6 +515,10 @@ struct NotificationServiceProcessorTests {
 
         #expect(nostrSession !== blossomSession)
         #expect(blossomSession !== pushSession)
+        // Tor sessions talk only to local loopback SOCKS5 and must fail fast
+        // rather than parking tasks indefinitely after SOCKS5 status-5 errors.
+        #expect(nostrSession.configuration.waitsForConnectivity == false)
+        #expect(blossomSession.configuration.waitsForConnectivity == false)
 
         func probe(_ session: URLSession, expectedCount: Int) async throws {
             var req = URLRequest(url: try #require(URL(string: "https://example.invalid/")))
@@ -493,7 +527,7 @@ struct NotificationServiceProcessorTests {
             task.resume()
             let arrived = await TestHelpers.waitUntil({
                 capturedCredentials.withLock { $0.count >= expectedCount }
-            }, timeout: 3.0)
+            }, timeout: TestConstants.settleTimeout)
             task.cancel()
             try #require(arrived)
         }
@@ -782,5 +816,118 @@ struct NotificationServiceProcessorTests {
         let short = NotificationServiceProcessor.shortNpub(forHex: sender.publicKeyHex)
         #expect(short.hasPrefix("npub1"))
         #expect(NotificationServiceProcessor.shortNpub(forHex: "not-hex").isEmpty == false)
+    }
+
+    @Test func identityRecoveryKitEnforcesHardenedDefaultAndIterationBounds() throws {
+        #expect(IdentityRecoveryKit.defaultIterations >= 600_000)
+        let dummy = Data(repeating: 0x11, count: 32)
+        let payload = IdentityBackupPayload(
+            createdAt: Date(),
+            nickname: "Alice",
+            noiseStaticPrivateKey: dummy,
+            ed25519SigningPrivateKey: dummy,
+            nostrPrivateKey: dummy,
+            favorites: []
+        )
+        #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
+            _ = try IdentityRecoveryKit.seal(payload: payload, passphrase: "correct horse battery", iterations: 100)
+        }
+        #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
+            _ = try IdentityRecoveryKit.seal(payload: payload, passphrase: "correct horse battery", iterations: 5_000_000)
+        }
+    }
+
+    @Test func sealedAppGroupMetadataProtectsContactsAndBlocklistsWithZeroPlaintextLeakage() throws {
+        let recipient = try NostrIdentity.generate()
+        let wrongKey = try NostrIdentity.generate()
+        let alice = try NostrIdentity.generate()
+        let blocked = try NostrIdentity.generate()
+        let muted = try NostrIdentity.generate()
+        let now = Date()
+
+        let suiteName = "nse-sealed-metadata-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Seed legacy plaintext keys first to verify sync migrates & scrubs them.
+        defaults.set([alice.publicKeyHex.lowercased(): "OldAlice"], forKey: NotificationServiceProcessor.peerNamesKey)
+        defaults.set([blocked.publicKeyHex.lowercased()], forKey: NotificationServiceProcessor.blockedPubkeysKey)
+
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: false,
+            peerNames: [alice.publicKeyHex.lowercased(): "Alice"],
+            peerIDs: [alice.publicKeyHex.lowercased(): "deadbeef01234567"],
+            blockedPubkeys: [blocked.publicKeyHex.lowercased()],
+            mutedPubkeys: [muted.publicKeyHex.lowercased()],
+            in: defaults
+        )
+
+        // All 4 legacy plaintext keys MUST be removed; only sealed ciphertext may exist.
+        #expect(defaults.object(forKey: NotificationServiceProcessor.peerNamesKey) == nil)
+        #expect(defaults.object(forKey: NotificationServiceProcessor.peerIDsKey) == nil)
+        #expect(defaults.object(forKey: NotificationServiceProcessor.blockedPubkeysKey) == nil)
+        #expect(defaults.object(forKey: NotificationServiceProcessor.mutedPubkeysKey) == nil)
+        let sealedBlob = try #require(defaults.data(forKey: NotificationServiceProcessor.sealedMetadataKey))
+        #expect(sealedBlob.range(of: Data("Alice".utf8)) == nil)
+        #expect(sealedBlob.range(of: Data(blocked.publicKeyHex.lowercased().utf8)) == nil)
+        #expect(sealedBlob.range(of: Data("deadbeef01234567".utf8)) == nil)
+
+        // 1. NSE decrypts sealed metadata to show Alice's name and per-peer thread ID.
+        let aliceGW = try NostrProtocol.createNIP17PrivateMessage(
+            content: "Secret ping",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: alice
+        )
+        let aliceContent = UNMutableNotificationContent()
+        aliceContent.userInfo = ["event_id": aliceGW.id, "gw": ["p": aliceGW.pubkey, "c": aliceGW.content]]
+        _ = NotificationServiceProcessor.process(
+            content: aliceContent,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        )
+        #expect(aliceContent.title == "Alice")
+        #expect(aliceContent.body == "Secret ping")
+        #expect(aliceContent.threadIdentifier == "dm-deadbeef01234567")
+
+        // 2. Blocked & muted senders are silenced using sealed metadata.
+        for silencedSender in [blocked, muted] {
+            let gw = try NostrProtocol.createNIP17PrivateMessage(
+                content: "Should be silent",
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: silencedSender
+            )
+            let content = UNMutableNotificationContent()
+            content.userInfo = ["event_id": gw.id, "gw": ["p": gw.pubkey, "c": gw.content]]
+            _ = NotificationServiceProcessor.process(
+                content: content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+            #expect(content.title.isEmpty)
+            #expect(content.body.isEmpty)
+            #expect(content.userInfo["bitchat_silent_control"] as? Bool == true)
+        }
+
+        // 3. Wrong key or tampered ciphertext fails safe with empty metadata (no legacy fallback).
+        #expect(NotificationServiceProcessor.openMetadata(sealedBlob, nostrPrivateKey: wrongKey.privateKey) == nil)
+        var tampered = sealedBlob
+        tampered[tampered.count - 1] ^= 0xFF
+        #expect(NotificationServiceProcessor.openMetadata(tampered, nostrPrivateKey: recipient.privateKey) == nil)
+        defaults.set(tampered, forKey: NotificationServiceProcessor.sealedMetadataKey)
+        defaults.set([alice.publicKeyHex.lowercased(): "SpoofedLegacy"], forKey: NotificationServiceProcessor.peerNamesKey)
+        let loadedAfterTamper = NotificationServiceProcessor.loadMetadata(
+            from: defaults,
+            nostrPrivateKey: recipient.privateKey
+        )
+        #expect(loadedAfterTamper == NotificationServiceProcessor.SealedExtensionMetadata())
+
+        // 4. Panic wipe / clearAll wipes sealed metadata completely.
+        PushNotificationExtensionBridge.clearAll(in: defaults)
+        #expect(defaults.object(forKey: NotificationServiceProcessor.sealedMetadataKey) == nil)
+        #expect(defaults.object(forKey: NotificationServiceProcessor.peerNamesKey) == nil)
     }
 }

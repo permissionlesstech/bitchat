@@ -18,10 +18,42 @@ struct ContentSplitLayout: Equatable {
     /// `ReservedRegion(.division)` or on toolchains prior to iOS 27.1, so
     /// columns do not shift when the first region arrives.
     static let fallbackGapWidth: CGFloat = 40
+    /// Desktop two-column gap on wide macOS windows (no physical hinge).
+    static let desktopGapWidth: CGFloat = 12
+    /// Upper bound on the desktop leading column so ultra-wide windows give
+    /// extra horizontal space to the active conversation or feed canvas.
+    static let maximumDesktopLeadingWidth: CGFloat = 440
 
     let leadingWidth: CGFloat
     let gapWidth: CGFloat
     let trailingWidth: CGFloat
+
+    /// Resolves a native master-detail two-column layout for wide desktop
+    /// (macOS) windows, collapsing to `nil` (single-column) when narrower than
+    /// two `minimumColumnWidth` panes plus `desktopGapWidth`.
+    static func resolveDesktop(
+        width: CGFloat,
+        height: CGFloat
+    ) -> ContentSplitLayout? {
+        guard width > 0, height > 0 else { return nil }
+        let usableWidth = width - desktopGapWidth
+        guard usableWidth >= minimumColumnWidth * 2 else { return nil }
+        let preferredLeading = floor(width * 0.40)
+        let leadingWidth = min(
+            max(preferredLeading, minimumColumnWidth),
+            min(maximumDesktopLeadingWidth, usableWidth - minimumColumnWidth)
+        )
+        let trailingWidth = usableWidth - leadingWidth
+        guard leadingWidth >= minimumColumnWidth,
+              trailingWidth >= minimumColumnWidth else {
+            return nil
+        }
+        return ContentSplitLayout(
+            leadingWidth: leadingWidth,
+            gapWidth: desktopGapWidth,
+            trailingWidth: trailingWidth
+        )
+    }
 
     /// Resolves the two-column layout in layout-direction coordinates (ready
     /// for a SwiftUI `HStack`).

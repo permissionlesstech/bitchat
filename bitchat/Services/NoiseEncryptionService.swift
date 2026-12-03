@@ -93,7 +93,7 @@ import CryptoKit
 /// Provides a high-level API for establishing secure channels between peers,
 /// handling all cryptographic operations transparently.
 /// - Important: This service maintains the device's cryptographic identity
-final class NoiseEncryptionService {
+final class NoiseEncryptionService: @unchecked Sendable {
     // Static identity key (persistent across sessions)
     private let staticIdentityKey: Curve25519.KeyAgreement.PrivateKey
     let staticIdentityPublicKey: Curve25519.KeyAgreement.PublicKey

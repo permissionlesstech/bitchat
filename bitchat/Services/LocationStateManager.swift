@@ -4,7 +4,7 @@ import Combine
 import os
 
 #if os(iOS) || os(macOS)
-import CoreLocation
+@preconcurrency import CoreLocation
 
 protocol LocationStateManaging: AnyObject {
     var delegate: CLLocationManagerDelegate? { get set }
@@ -21,7 +21,7 @@ protocol LocationStateGeocoding: AnyObject {
     func cancelGeocode()
     func reverseGeocodeLocation(
         _ location: CLLocation,
-        completionHandler: @escaping ([CLPlacemark]?, Error?) -> Void
+        completionHandler: @escaping @Sendable ([CLPlacemark]?, Error?) -> Void
     )
 }
 
@@ -32,7 +32,7 @@ private final class CLGeocoderAdapter: LocationStateGeocoding {
     func cancelGeocode() { base.cancelGeocode() }
     func reverseGeocodeLocation(
         _ location: CLLocation,
-        completionHandler: @escaping ([CLPlacemark]?, Error?) -> Void
+        completionHandler: @escaping @Sendable ([CLPlacemark]?, Error?) -> Void
     ) {
         base.reverseGeocodeLocation(location, completionHandler: completionHandler)
     }
@@ -45,7 +45,7 @@ private final class CLGeocoderAdapter: LocationStateGeocoding {
 /// - Bookmark persistence and friendly name resolution
 ///
 /// Consolidates LocationChannelManager + GeohashBookmarksStore into a single source of truth.
-final class LocationStateManager: NSObject, CLLocationManagerDelegate, ObservableObject {
+final class LocationStateManager: NSObject, CLLocationManagerDelegate, ObservableObject, @unchecked Sendable {
     static let shared = LocationStateManager()
 
     // MARK: - Permission State
@@ -627,8 +627,9 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             let loc = CLLocation(latitude: center.lat, longitude: center.lon)
             bookmarkGeocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
                 let resolvedName = placemarks?.first.flatMap { Self.nameForGeohashLength(gh.count, from: $0) }
+                let manager = self
                 DispatchQueue.main.async {
-                    self?.applyResolvedBookmarkName(resolvedName, for: gh, generation: generation)
+                    manager?.applyResolvedBookmarkName(resolvedName, for: gh, generation: generation)
                 }
             }
         }

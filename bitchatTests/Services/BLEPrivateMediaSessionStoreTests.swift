@@ -1,5 +1,6 @@
 import BitFoundation
 import Foundation
+import os
 import Testing
 @testable import bitchat
 
@@ -26,10 +27,10 @@ struct BLEPrivateMediaSessionStoreTests {
 
     @Test func freshGenerationRejectsFingerprintMismatchedWaiters() {
         let store = BLEPrivateMediaSessionStore()
-        var completed = 0
+        let completed = OSAllocatedUnfairLock(initialState: 0)
         _ = store.registerPolicyResolution(
             for: peer, fingerprint: fingerprint, requestID: UUID(),
-            completion: { _ in completed += 1 }
+            completion: { _ in completed.withLock { $0 += 1 } }
         )
         // The replacement session authenticates a DIFFERENT identity: the
         // old waiters must come back for rejection instead of riding along.
@@ -37,6 +38,7 @@ struct BLEPrivateMediaSessionStoreTests {
             for: peer, fingerprint: "FEDCBA9876543210", generation: UUID()
         )
         #expect(fresh?.rejected.count == 1)
+        #expect(completed.withLock { $0 } == 0)
         #expect(!store.hasPendingPolicyResolution(for: peer))
     }
 

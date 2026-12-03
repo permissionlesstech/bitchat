@@ -62,27 +62,10 @@ struct ChatMediaPreparationTests {
 
 private func makeTemporaryImageURL() throws -> URL {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("image-\(UUID().uuidString).png")
-    #if os(iOS)
-    let renderer = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64))
-    let image = renderer.image { context in
-        UIColor.systemTeal.setFill()
-        context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
-    }
-    guard let data = image.pngData() else {
+    let data = TestImageFixtures.makePNG(width: 64, height: 64)
+    guard !data.isEmpty else {
         throw ChatMediaPreparationTestError.imageEncodingFailed
     }
-    #else
-    let image = NSImage(size: NSSize(width: 64, height: 64))
-    image.lockFocus()
-    NSColor.systemTeal.setFill()
-    NSRect(x: 0, y: 0, width: 64, height: 64).fill()
-    image.unlockFocus()
-    guard let tiff = image.tiffRepresentation,
-          let bitmap = NSBitmapImageRep(data: tiff),
-          let data = bitmap.representation(using: .png, properties: [:]) else {
-        throw ChatMediaPreparationTestError.imageEncodingFailed
-    }
-    #endif
     try data.write(to: url, options: .atomic)
     return url
 }
