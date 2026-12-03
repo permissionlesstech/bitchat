@@ -127,9 +127,26 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
     static let maxResponseBytes = 256 * 1024
 
     private let dependencies: Dependencies
+    private let panicGenerationLock = NSLock()
+    private var panicGeneration: UInt64 = 0
 
     init(dependencies: Dependencies = .live) {
         self.dependencies = dependencies
+    }
+
+    /// Invalidates any in-flight mint request that entered `send` before a
+    /// panic wipe so it cannot proceed to `performRequest` if Tor later
+    /// becomes ready (including under a temporary post-panic Tor lease).
+    func resetForPanic() {
+        panicGenerationLock.lock()
+        panicGeneration &+= 1
+        panicGenerationLock.unlock()
+    }
+
+    private func currentPanicGeneration() -> UInt64 {
+        panicGenerationLock.lock()
+        defer { panicGenerationLock.unlock() }
+        return panicGeneration
     }
 
     static func validatedMintBaseURL(_ raw: String, allowOnion: Bool) -> URL? {
@@ -367,13 +384,24 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
     // MARK: - Private HTTP Pipeline
 
     private func send(mintURL: String, path: String, method: String, body: Data?) async throws -> Data {
+        let generation = currentPanicGeneration()
         guard await dependencies.isNetworkActivationAllowed() else {
+            throw CashuMintError.networkDisabled
+        }
+        guard currentPanicGeneration() == generation else {
             throw CashuMintError.networkDisabled
         }
         let torEnabled = dependencies.isTorEnabled()
         if torEnabled {
             let ready = await dependencies.awaitTorReady()
             guard ready else { throw CashuMintError.torUnavailable }
+            // Re-check activation and panic generation after Tor readiness so
+            // a panic wipe or temporary post-panic Tor lease cannot wake a
+            // pre-wipe mint request while normal network activation is closed.
+            let allowedAfterWait = await dependencies.isNetworkActivationAllowed()
+            guard allowedAfterWait, currentPanicGeneration() == generation else {
+                throw CashuMintError.networkDisabled
+            }
         }
         guard let baseURL = Self.validatedMintBaseURL(mintURL, allowOnion: torEnabled) else {
             throw CashuMintError.invalidMintURL

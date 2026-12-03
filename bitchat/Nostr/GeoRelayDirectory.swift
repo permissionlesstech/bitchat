@@ -87,7 +87,8 @@ private extension GeoRelayDirectoryDependencies {
             // the fetch is skipped instead of silently leaking the IP.
             awaitTorReady: {
                 guard NetworkActivationService.persistedTorPreference() else { return true }
-                return await TorManager.shared.awaitReady()
+                guard await TorManager.shared.awaitReady() else { return false }
+                return await MainActor.run { NetworkActivationService.shared.activationAllowed }
             },
             makeFetchData: {
                 let session = TorURLSession.shared.session(for: .directory)

@@ -668,6 +668,13 @@ final class PushWakeupService: ObservableObject {
                 state = .failed("Waiting for Tor to connect.")
                 return
             }
+            let stillAllowed = await dependencies.isNetworkActivationAllowed()
+            guard isRegistrationStillValid(generation: gen) else { return }
+            guard stillAllowed else {
+                SecureLogger.warning("PushWakeup: network activation is disabled", category: .push)
+                state = .failed("Network activation is disabled.")
+                return
+            }
         }
         guard isRegistrationStillValid(generation: gen) else { return }
         guard let identity = dependencies.currentNostrIdentity() else {
@@ -768,6 +775,7 @@ final class PushWakeupService: ObservableObject {
         gatewayURL explicitGatewayURL: String? = nil,
         identity explicitIdentity: NostrIdentity? = nil
     ) async {
+        let gen = wipeGeneration
         guard let tokenHex = loadStoredDeviceTokenHex(),
               let identity = explicitIdentity ?? dependencies.currentNostrIdentity() else {
             return
@@ -779,11 +787,17 @@ final class PushWakeupService: ObservableObject {
         let rawGateway = Self.normalizedGatewayURL(candidate)
         let torEnabled = dependencies.isTorEnabled()
         guard let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: torEnabled),
-              await dependencies.isNetworkActivationAllowed() else {
+              await dependencies.isNetworkActivationAllowed(),
+              wipeGeneration == gen else {
             return
         }
         if torEnabled {
             guard await dependencies.awaitTorReady() else { return }
+            guard wipeGeneration == gen,
+                  await dependencies.isNetworkActivationAllowed(),
+                  wipeGeneration == gen else {
+                return
+            }
         }
         let endpointString = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/unregister"
         guard let endpointURL = URL(string: endpointString) else { return }
@@ -829,11 +843,14 @@ final class PushWakeupService: ObservableObject {
         }
         let isTorEnabled = dependencies.isTorEnabled
         let awaitTorReady = dependencies.awaitTorReady
+        let isNetworkActivationAllowed = dependencies.isNetworkActivationAllowed
         let receivedCount = await withTaskGroup(of: Int?.self) { group in
             group.addTask {
                 if isTorEnabled() {
                     let ready = await awaitTorReady()
                     guard ready, !Task.isCancelled else { return nil }
+                    let stillAllowed = await isNetworkActivationAllowed()
+                    guard stillAllowed, !Task.isCancelled else { return nil }
                 }
                 let stillValid = await MainActor.run { self.wipeGeneration == gen }
                 guard stillValid, !Task.isCancelled else { return nil }

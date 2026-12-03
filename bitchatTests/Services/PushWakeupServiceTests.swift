@@ -1528,6 +1528,45 @@ struct PushWakeupServiceTests {
         #expect(!torManager.isAutoStartAllowed())
         #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
     }
+
+    @MainActor
+    @Test("unregisterFromGateway rechecks activation after Tor readiness before issuing HTTP")
+    func unregisterFromGatewayAbortsWhenActivationClosesWhileAwaitingTor() async throws {
+        let suiteName = "PushWakeupServiceTests.unregisterPostWaitFence.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = MockKeychain()
+        let identity = try NostrIdentity.generate()
+        let requestBox = RequestRecorder()
+        let networkAllowed = MutableFlag(true)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { networkAllowed.value },
+                isTorEnabled: { true },
+                awaitTorReady: {
+                    networkAllowed.value = false
+                    return true
+                },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xAA, 0xBB, 0xCC, 0xDD]))
+        await service.unregisterFromGateway(gatewayURL: "https://push.bitchat.free", identity: identity)
+
+        #expect(requestBox.all.isEmpty)
+    }
 }
 
 private final class FakeArtiRuntimeState: @unchecked Sendable {
