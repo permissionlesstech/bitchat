@@ -14,163 +14,12 @@ import AppKit
 #endif
 import BitFoundation
 
-struct ContentRootModalPresentationState {
-    var isPeopleSheetPresented = false
-    var isAppInfoPresented = false
-    var isFingerprintPresented = false
-    var isNoticesSheetPresented = false
-    var isImagePreviewPresented = false
-    var isVoiceAlertPresented = false
-    var isScreenshotPrivacyAlertPresented = false
-    var isMediaPickerPresented = false
-    var isOnboardingPresented = false
-    var isWalkieTalkiePresented = false
-    var isLegacyConsentPresented = false
-
-    var hasPresentation: Bool {
-        isPeopleSheetPresented
-            || isAppInfoPresented
-            || isFingerprintPresented
-            || isNoticesSheetPresented
-            || isImagePreviewPresented
-            || isVoiceAlertPresented
-            || isScreenshotPrivacyAlertPresented
-            || isMediaPickerPresented
-            || isOnboardingPresented
-            || isWalkieTalkiePresented
-            || isLegacyConsentPresented
-    }
-}
-
-extension ContentRootModalPresentationState {
-    @MainActor
-    init(
-        appChromeModel: AppChromeModel,
-        isPeopleSheetPresented: Bool = false,
-        isImagePreviewPresented: Bool = false,
-        isVoiceAlertPresented: Bool = false,
-        isMediaPickerPresented: Bool = false,
-        isOnboardingPresented: Bool = false,
-        isWalkieTalkiePresented: Bool = false,
-        isLegacyConsentPresented: Bool = false
-    ) {
-        self.init(
-            isPeopleSheetPresented: isPeopleSheetPresented,
-            isAppInfoPresented: appChromeModel.isAppInfoPresented,
-            isFingerprintPresented:
-                appChromeModel.showingFingerprintFor != nil,
-            isNoticesSheetPresented:
-                appChromeModel.isNoticesSheetPresented,
-            isImagePreviewPresented: isImagePreviewPresented,
-            isVoiceAlertPresented: isVoiceAlertPresented,
-            isScreenshotPrivacyAlertPresented:
-                appChromeModel.showScreenshotPrivacyWarning,
-            isMediaPickerPresented: isMediaPickerPresented,
-            isOnboardingPresented: isOnboardingPresented,
-            isWalkieTalkiePresented: isWalkieTalkiePresented,
-            isLegacyConsentPresented: isLegacyConsentPresented
-        )
-    }
-}
-
-enum MediaPickerMode: Equatable {
-    case photoLibrary
-    #if os(iOS)
-    case camera
-    #endif
-}
-
-extension View {
-    func mediaPickerPresentation(
-        mode: Binding<MediaPickerMode?>,
-        isActive: Bool,
-        conversationUIModel: ConversationUIModel?,
-        destination: MediaDestination? = nil
-    ) -> some View {
-        let isPresented = Binding<Bool>(
-            get: { mode.wrappedValue != nil && isActive },
-            set: { newValue in
-                if !newValue {
-                    mode.wrappedValue = nil
-                }
-            }
-        )
-        #if os(iOS)
-        let requestedSourceType: UIImagePickerController.SourceType =
-            mode.wrappedValue == .camera ? .camera : .photoLibrary
-        let sourceType = ImagePickerView.resolvedSourceType(for: requestedSourceType)
-        return fullScreenCover(isPresented: isPresented) {
-            let boundDestination = destination
-            ImagePickerView(sourceType: sourceType) { image in
-                mode.wrappedValue = nil
-                conversationUIModel?.processSelectedImage(image, destination: boundDestination)
-            }
-            .ignoresSafeArea()
-        }
-        #else
-        return sheet(isPresented: isPresented) {
-            let boundDestination = destination
-            MacImagePickerView { url in
-                mode.wrappedValue = nil
-                conversationUIModel?.processSelectedImage(from: url, destination: boundDestination)
-            }
-        }
-        #endif
-    }
-
-    func voiceAndBluetoothAlerts(
-        voiceRecordingVM: VoiceRecordingViewModel,
-        appChromeModel: AppChromeModel,
-        isVoiceAlertPresented: Binding<Bool>,
-        isBluetoothAlertPresented: Binding<Bool>
-    ) -> some View {
-        self
-            .alert(
-                Text(String(localized: "voice.error.title", defaultValue: "recording error", comment: "Title of the voice recording error alert")),
-                isPresented: isVoiceAlertPresented,
-                actions: {
-                    Button(String(localized: "common.ok"), role: .cancel) {}
-                    if voiceRecordingVM.state == .permissionDenied {
-                        Button(String(localized: "location_channels.action.open_settings")) {
-                            SystemSettings.microphone.open()
-                        }
-                    }
-                },
-                message: {
-                    Text(voiceRecordingVM.state.alertMessage)
-                }
-            )
-            .alert(String(localized: "content.alert.bluetooth_required.title"), isPresented: isBluetoothAlertPresented) {
-                Button(String(localized: "content.alert.bluetooth_required.settings")) {
-                    // Powered-off needs the radio controls, not the privacy pane.
-                    (appChromeModel.bluetoothState == .poweredOff
-                        ? SystemSettings.bluetoothPower
-                        : SystemSettings.bluetooth).open()
-                }
-                Button(String(localized: "common.ok"), role: .cancel) {}
-            } message: {
-                Text(appChromeModel.bluetoothAlertMessage)
-            }
-    }
-}
-
-/// On macOS, disables the default system focus ring on TextFields.
-/// On iOS this is a no-op.
-struct FocusEffectDisabledModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        #if os(macOS)
-        content.focusEffectDisabled()
-        #else
-        content
-        #endif
-    }
-}
-
 /// Extracted from `ContentView.body` to keep SwiftUI modifier chains shallow
 /// for fast type-checking across Xcode toolchains.
 private struct NotificationRoutingObserversModifier: ViewModifier {
     let appChromeModel: AppChromeModel
     @Binding var selectedTab: AppRootTab
+    let onSelectRootTab: (AppRootTab) -> Void
     @Binding var showWalkieTalkieSheet: Bool
     let activePlaceChannel: GeohashChannel?
     let activePlaceMode: PlaceRoomMode
@@ -193,28 +42,18 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
             .onChange(of: activePlaceChannel) { _, _ in
                 onSyncViewingState()
             }
+            #if os(macOS)
+            .onReceive(NotificationCenter.default.publisher(for: .bitchatSelectRootTab)) { note in
+                guard let raw = note.object as? String,
+                      let tab = AppRootTab(rawValue: raw) else { return }
+                onSelectRootTab(tab)
+            }
+            #endif
     }
 }
 
-enum AppRootTab: String, Hashable {
-    case chats
-    case nearby
-    case places
-    case settings
-
-    static let storageKey = "app.lastSelectedTab"
-
-    static func persisted(in defaults: UserDefaults = .standard) -> AppRootTab {
-        guard let raw = defaults.string(forKey: storageKey),
-              let tab = AppRootTab(rawValue: raw) else {
-            return .chats
-        }
-        return tab
-    }
-
-    static func persist(_ tab: AppRootTab, in defaults: UserDefaults = .standard) {
-        defaults.set(tab.rawValue, forKey: storageKey)
-    }
+extension Notification.Name {
+    static let bitchatSelectRootTab = Notification.Name("chat.bitchat.selectRootTab")
 }
 
 struct ContentView: View {
@@ -417,6 +256,7 @@ struct ContentView: View {
                 appChromeModel.setPanicPreparation({ [weak voiceRecordingVM, weak draftModel] in
                     SystemPTTChannelManager.shared.leaveCurrentChannel()
                     voiceRecordingVM?.panicWipe()
+                    isImagePreviewPresented = false
                     // Drop in-memory composer text before ChatViewModel resets
                     // persisted drafts — otherwise the next inactive/background
                     // transition would write the pre-wipe draft back.
@@ -450,7 +290,7 @@ struct ContentView: View {
         #if os(macOS)
         .frame(minWidth: 600, minHeight: 400)
         #endif
-        .onChange(of: selectedPrivatePeerID) { _, newValue in
+        .onChange(of: selectedPrivatePeerID) { oldValue, newValue in
             if newValue == nil && !showSidebar {
                 appChromeModel.clearFingerprint()
             }
@@ -458,11 +298,11 @@ struct ContentView: View {
             sharedContentImportModel.updateDestination(sharedContentDestination)
             let models = appEnvironmentModels.require("ContentView.selectedPrivatePeerID")
             models?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
-            draftModel.switchDraft(to: ComposerDraftStore.Key.from(
-                peerID: newValue,
+            draftModel.switchPrivateDraft(
+                from: oldValue, to: newValue,
                 fingerprint: newValue.flatMap { models?.conversationUIModel.getFingerprint(for: $0) },
                 channel: locationChannelsModel.selectedChannel
-            ))
+            )
         }
         .onChange(of: locationChannelsModel.selectedChannel) { _, newChannel in
             isPublicSearchPresented = false
@@ -536,6 +376,7 @@ struct ContentView: View {
         .modifier(NotificationRoutingObserversModifier(
             appChromeModel: appChromeModel,
             selectedTab: $selectedTab,
+            onSelectRootTab: selectRootTab,
             showWalkieTalkieSheet: $showWalkieTalkieSheet,
             activePlaceChannel: activePlaceChannel,
             activePlaceMode: activePlaceMode,
@@ -706,7 +547,11 @@ struct ContentView: View {
             String(localized: "share_import.review.title", comment: "Title for reviewing content received from the share extension"),
             isPresented: Binding(
                 get: { sharedContentImportModel.offer != nil },
-                set: { _ in }
+                set: { isPresented in
+                    if !isPresented, sharedContentImportModel.offer != nil {
+                        sharedContentImportModel.cancel(destination: sharedContentDestination)
+                    }
+                }
             ),
             presenting: sharedContentImportModel.offer
         ) { _ in
@@ -748,19 +593,17 @@ struct ContentView: View {
             appChromeModel.setPanicPreparation(nil, id: draftModel.id)
         }
         // Hosted at the root so Stealth Mode triple-tap panic wipe works from
-        // every root tab (Chats, Nearby, Places, Settings).
-        .confirmationDialog(
-            Text(
-                String(localized: "app_info.settings.danger.panic_confirm_title", defaultValue: "wipe all data?", comment: "Title of the confirmation dialog before a panic wipe")
-            ),
-            isPresented: $chrome.showPanicConfirmation,
-            titleVisibility: .visible
+        // every root tab (Chats, Nearby, Places, Settings). Use `.alert` instead
+        // of `.confirmationDialog` so regular-width displays always show Cancel.
+        .alert(
+            String(localized: "app_info.settings.danger.panic_confirm_title", defaultValue: "Wipe all data?", comment: "Title of the confirmation dialog before a panic wipe"),
+            isPresented: $chrome.showPanicConfirmation
         ) {
             Button(role: .destructive) {
                 appChromeModel.panicClearAllData()
             } label: {
                 Text(
-                    String(localized: "app_info.settings.danger.panic_confirm_action", defaultValue: "wipe everything", comment: "Destructive confirmation button that performs the panic wipe")
+                    String(localized: "app_info.settings.danger.panic_confirm_action", defaultValue: "Wipe Everything", comment: "Destructive confirmation button that performs the panic wipe")
                 )
             }
             Button(String(localized: "common.cancel"), role: .cancel) {}
@@ -836,7 +679,6 @@ struct ContentView: View {
         appChromeModel.visibleGeohashChat = isViewingPlaceChat ? activePlaceChannel?.geohash.lowercased() : nil
     }
 
-    #if os(iOS)
     private func handleSplitLayoutChange(to newSplit: Bool) {
         guard isSplitLayout != newSplit else { return }
         isSplitLayout = newSplit
@@ -852,7 +694,6 @@ struct ContentView: View {
         }
         syncNearbyViewingState()
     }
-    #endif
 
     @ViewBuilder
     private var adaptiveRootContainer: some View {
@@ -893,7 +734,27 @@ struct ContentView: View {
             }
         }
         #else
-        tabRootView(splitLayout: nil, flexLayout: nil, cornerClearance: .zero)
+        GeometryReader { proxy in
+            let splitLayout = ContentSplitLayout.resolveDesktop(
+                width: proxy.size.width,
+                height: proxy.size.height
+            )
+            tabRootView(
+                splitLayout: splitLayout,
+                flexLayout: nil,
+                cornerClearance: .zero
+            )
+            .environment(\.isSplitLayout, splitLayout != nil)
+            .environment(\.usesWideNavStrip, splitLayout != nil)
+            .environment(\.contentFlexLayout, nil)
+            .environment(\.topCornerClearance, .zero)
+            .onAppear {
+                handleSplitLayoutChange(to: splitLayout != nil)
+            }
+            .onChange(of: splitLayout != nil) { _, newSplit in
+                handleSplitLayoutChange(to: newSplit)
+            }
+        }
         #endif
     }
 
@@ -1062,12 +923,11 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Matrix: classic opaque bars with dividers. Glass on iOS 17+/macOS 14+:
-    /// full-bleed message list scrolling underneath floating chrome overlays
-    /// with explicit scroll content margins, avoiding SwiftUI `.safeAreaInset`
-    /// double top-insetting on iOS while preserving full-bleed translucency.
-    /// Older OS versions without `.contentMargins` keep single-level
-    /// `.safeAreaInset` so programmatic `scrollTo` targets still clear the bar.
+    /// Matrix: opaque header and composer stacked above and below the list.
+    /// Glass: full-bleed message list scrolling underneath floating chrome
+    /// overlays with explicit scroll content margins, avoiding SwiftUI
+    /// `.safeAreaInset` double top-insetting on iOS while preserving
+    /// full-bleed translucency.
     @ViewBuilder
     private func mainContent(
         onBack: (() -> Void)?,
@@ -1237,13 +1097,17 @@ struct ContentView: View {
                         showWalkieTalkieSheet = true
                     }
                 },
-                onPeopleTap: isBookSplit && selectedTab == .nearby
-                    ? {
-                        if selectedPrivatePeerID != nil {
-                            privateConversationModel.endConversation()
+                onPeopleTap: isBookSplit
+                    ? (selectedTab == .nearby
+                        ? {
+                            if selectedPrivatePeerID != nil {
+                                privateConversationModel.endConversation()
+                            }
+                            nearbyCockpitMode = .peers
                         }
-                        nearbyCockpitMode = .peers
-                    }
+                        : (selectedTab == .places
+                            ? { showPlacePeopleSheet = true }
+                            : nil))
                     : nil
             )
 
@@ -1305,18 +1169,13 @@ struct ContentView: View {
         }
     }
 
-    private var usesOverlayChrome: Bool {
-        usesGlassLayout
-    }
-
     private var glassTopContentInset: CGFloat {
-        guard usesOverlayChrome else { return 0 }
-        return topChromeHeight > 0 ? topChromeHeight : headerHeight + 4
+        usesGlassLayout ? topChromeHeight : 0
     }
 
     private var glassBottomContentInset: CGFloat {
-        guard usesOverlayChrome, selectedPrivatePeerID == nil else { return 0 }
-        return bottomChromeHeight > 0 ? bottomChromeHeight : 58
+        guard usesGlassLayout, selectedPrivatePeerID == nil else { return 0 }
+        return bottomChromeHeight
     }
 
     private var publicMessageList: some View {

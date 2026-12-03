@@ -61,13 +61,6 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     func verifyIdentityKeyExists() -> Bool
 }
 
-extension ChatLifecycleContext {
-    var isAppActive: Bool { true }
-    var sendReadReceiptsEnabled: Bool { true }
-    func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
-    var canSendGeohashReadReceipt: Bool { true }
-}
-
 extension ChatViewModel: ChatLifecycleContext {
     // `messages`, `privateMessages(for:)`, `unreadPrivateMessages`,
     // `selectedPrivateChatPeer`, `sentReadReceipts`, `nickname`, `myPeerID`,
@@ -127,10 +120,17 @@ extension ChatViewModel: ChatLifecycleContext {
 
 @MainActor
 final class ChatLifecycleCoordinator {
+    static let screenshotDebounceSeconds: TimeInterval = 1.5
     private unowned let context: any ChatLifecycleContext
+    private let now: () -> Date
+    private var lastScreenshotNotificationAtByPeer: [PeerID: Date] = [:]
 
-    init(context: any ChatLifecycleContext) {
+    init(
+        context: any ChatLifecycleContext,
+        now: @escaping () -> Date = Date.init
+    ) {
         self.context = context
+        self.now = now
     }
 
     func handleDidBecomeActive() {
@@ -161,11 +161,21 @@ final class ChatLifecycleCoordinator {
         // notices remain a DM-only courtesy between the two people involved.
         guard let peerID = context.selectedPrivateChatPeer else { return }
 
+        let currentTime = now()
+        if let lastSent = lastScreenshotNotificationAtByPeer[peerID],
+           currentTime.timeIntervalSince(lastSent) < Self.screenshotDebounceSeconds {
+            return
+        }
+
         let screenshotMessage = "* \(context.nickname) took a screenshot *"
         // Only echo "you took a screenshot" when the peer was actually
         // notified — the unconditional echo used to imply a notice that
         // frequently was never sent (no established session).
         if sendPrivateScreenshotNotificationIfPossible(screenshotMessage, to: peerID) {
+            lastScreenshotNotificationAtByPeer = lastScreenshotNotificationAtByPeer.filter {
+                currentTime.timeIntervalSince($0.value) < Self.screenshotDebounceSeconds
+            }
+            lastScreenshotNotificationAtByPeer[peerID] = currentTime
             appendPrivateScreenshotNotice(for: peerID)
         }
     }
@@ -190,7 +200,11 @@ final class ChatLifecycleCoordinator {
         // receipt matching can't silently start leaking receipts into groups.
         guard !peerID.isGroup else { return }
 
-        if peerID.isGeoDM {
+        let accountMode = NostrPeerInteropStore.shared.accountDMMode(
+            for: peerID, mappedPubkey: context.nostrKeyMapping[peerID], geohash: context.geohashForGeoDM(peerID)
+        )
+        if accountMode?.expectsPlaintextRumor == true { return }
+        if peerID.isGeoDM && accountMode == nil {
             // GeoDMs are always handled exclusively on the Nostr path — never
             // fall through into BLE/favorite routing even when the active
             // channel is `.mesh` or read receipts are disabled.

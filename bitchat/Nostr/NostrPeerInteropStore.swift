@@ -12,6 +12,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitFoundation
 import Foundation
 
 /// Detected or preferred wire mode for a remote Nostr public key.
@@ -60,6 +61,13 @@ final class NostrPeerInteropStore: @unchecked Sendable {
     func mode(forPubkeyHex pubkeyHex: String) -> NostrPeerWireMode? {
         let normalized = pubkeyHex.lowercased()
         return lock.withLock { modesByPubkey[normalized] }
+    }
+
+    /// A virtual peer is an account DM when its full key was learned on the
+    /// account mailbox and the conversation has no location identity.
+    func accountDMMode(for peerID: PeerID, mappedPubkey: String?, geohash: String?) -> NostrPeerWireMode? {
+        guard geohash == nil, let mappedPubkey, peerID == PeerID(nostr_: mappedPubkey) else { return nil }
+        return mode(forPubkeyHex: mappedPubkey)
     }
 
     func allModes() -> [String: NostrPeerWireMode] {

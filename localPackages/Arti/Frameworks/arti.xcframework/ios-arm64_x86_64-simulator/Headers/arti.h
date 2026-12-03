@@ -23,6 +23,10 @@ int arti_start(const char *data_dir, uint16_t socks_port);
 /**
  * Stop Arti gracefully.
  *
+ * Signals the active Arti task to shut down and waits (bounded by
+ * `STOP_WAIT_TIMEOUT`) for it to unwind and release its state locks and SOCKS
+ * listener before releasing `IS_RUNNING`.
+ *
  * # Returns
  * * 0 on success
  * * -1 if not running

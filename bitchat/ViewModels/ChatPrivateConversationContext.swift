@@ -12,7 +12,7 @@ import Foundation
 /// documents the coordinator's real coupling to private-chat state, peer
 /// identity, and the routing/ack transports.
 @MainActor
-protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageStoreContext {
+protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageStoreContext, ChatAccountConversationMigrationContext {
     // MARK: Conversation state
     var privateChats: [PeerID: [BitchatMessage]] { get }
     var sentReadReceipts: Set<String> { get }
@@ -26,16 +26,11 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     var nostrKeyMapping: [PeerID: String] { get }
 
     // MARK: Conversation store intents
-    /// Replace-or-append a private message by ID, keeping its position.
-    func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID)
     /// Applies a delivery status by message ID; returns `false` when the
     /// message is unknown or the update would downgrade the status.
     @discardableResult
     func setPrivateDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String, peerID: PeerID) -> Bool
     func markPrivateChatUnread(_ peerID: PeerID)
-    /// Moves all messages from `oldPeerID`'s chat into `newPeerID`'s chat
-    /// (dedup by ID, order preserved, unread carried, old chat removed).
-    func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID)
     /// Reconciles the destination peer ID's disappearing timer with the source
     /// without removing the source (partial migrations).
     func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID)
@@ -74,6 +69,8 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func isPeerReachable(_ peerID: PeerID) -> Bool
     func isPeerBlocked(_ peerID: PeerID) -> Bool
     func noisePublicKey(for peerID: PeerID) -> Data?
+    /// Resolves a short conversation ID when its live mesh identity is gone.
+    func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID?
     /// Resolves the ephemeral (short) peer ID for a known Noise public key, if connected.
     func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID?
     func getFingerprint(for peerID: PeerID) -> String?
@@ -105,7 +102,6 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func markMessageDelivered(_ messageID: String, for peerIDs: [PeerID]) -> Bool
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID)
     func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String)
     func sendGeohashPrivateMessageConfirmed(
         _ content: String,
@@ -154,12 +150,11 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
 }
 
 extension ChatPrivateConversationContext {
+    func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? { nil }
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool { false }
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
         notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
     }
-    var sendReadReceiptsEnabled: Bool { true }
-    var isNostrRelayConnected: Bool { true }
     var usesConfirmedNostrPrivateSend: Bool { false }
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
@@ -185,18 +180,6 @@ extension ChatPrivateConversationContext {
     ) {
         sendGeohashPrivateMessage(content, toRecipientHex: recipientHex, from: identity, messageID: messageID)
         completion(true)
-    }
-    @discardableResult
-    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
-        sendMeshReadReceipt(receipt, to: peerID)
-        return true
-    }
-    func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
-        peerIDs.contains { peerID in
-            privateMessages(for: peerID).contains { message in
-                message.id == messageID && message.senderPeerID == myPeerID
-            }
-        }
     }
 }
 
@@ -237,6 +220,10 @@ extension ChatViewModel: ChatPrivateConversationContext {
         unifiedPeerService.peers.first(where: {
             $0.noisePublicKey == noiseKey && $0.peerID.isShort && ($0.isConnected || $0.isReachable)
         })?.peerID
+    }
+
+    func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? {
+        privateChatManager.resolveStablePeerID?(shortPeerID)
     }
 
     func myNoisePublicKey() -> Data {
@@ -296,9 +283,14 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String) {
         if nostrPeerRouteStore.upsert(noisePublicKey: noiseKey, nostrPubkey: nostrPubkey, nickname: nickname) {
+            let stablePeerID = PeerID(hexData: noiseKey)
+            if let accountPubkey = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey),
+               nostrKeyMapping[PeerID(nostr_: accountPubkey)] != nil {
+                privateConversationCoordinator.consolidateAccountConversationAliases(
+                    for: stablePeerID, accountPubkey: accountPubkey
+                )
+            }
             syncDirectNostrRoutes()
-            messageRouter.flushOutbox(for: PeerID(hexData: noiseKey))
-            messageRouter.flushOutbox(for: PeerID(publicKey: noiseKey))
         }
     }
 
@@ -339,10 +331,6 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func routeFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
         messageRouter.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
-    }
-
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {
-        meshService.sendReadReceipt(receipt, to: peerID)
     }
 
     func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {

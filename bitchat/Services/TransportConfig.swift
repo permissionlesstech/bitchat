@@ -288,6 +288,8 @@ enum TransportConfig {
     static let nostrSubscriptionEOSEFallbackSeconds: TimeInterval = 10.0
     // Grace window after at least one relay delivers EOSE so a single slow or
     // silent straggler relay does not pin the loading indicator for the full 10s.
+    // Opt-in per subscription (`allowsEOSEGrace`): subscribers that close the
+    // REQ on EOSE or treat it as the end of history keep the full wait.
     static let nostrSubscriptionEOSEGraceSeconds: TimeInterval = 2.0
     // A bridge drop is durable only after NIP-01 `OK`. Relays that omit OK must
     // not pin the router's in-flight state indefinitely.

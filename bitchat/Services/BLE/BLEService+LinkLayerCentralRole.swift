@@ -8,7 +8,7 @@
 
 import BitFoundation
 import BitLogger
-import CoreBluetooth
+@preconcurrency import CoreBluetooth
 import Foundation
 
 // The bleQueue half of the link layer: CoreBluetooth delegate callbacks do

@@ -46,7 +46,10 @@ struct AddFriendSheet: View {
                 onClose: { dismiss() }
             )
 
-            Picker("", selection: $selectedTab) {
+            Picker(
+                String(localized: "friend_invite.sheet.title", defaultValue: "Invite & Add Friends", comment: "Title of the add friend sheet"),
+                selection: $selectedTab
+            ) {
                 Text(String(localized: "friend_invite.tab.my_invite", defaultValue: "My Invite", comment: "Tab label for showing your own invite link and QR"))
                     .tag(Tab.myInvite)
                 Text(String(localized: "friend_invite.tab.add_friend", defaultValue: "Add Friend", comment: "Tab label for scanning or pasting a friend's invite"))
@@ -54,6 +57,7 @@ struct AddFriendSheet: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .accessibilityLabel(String(localized: "friend_invite.sheet.title", defaultValue: "Invite & Add Friends", comment: "Title of the add friend sheet"))
             .padding(.horizontal, 16)
             .padding(.top, 12)
             .padding(.bottom, 8)

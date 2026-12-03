@@ -31,6 +31,47 @@ struct CrewRadarSheetView: View {
     @State private var showInviteCopied = false
     @State private var statusBanner: String?
     @State private var pendingPinBroadcast = false
+    @State private var showSOSConfirmation = false
+    @State private var pendingSOSLabel = ""
+
+    static func requiresConfirmation(for status: CrewCheckInStatus) -> Bool {
+        status == .sos || status == .needHelp
+    }
+
+    static func radarAccessibilitySummary(
+        pins: [CrewMemberPin],
+        ownCoordinate: CLLocationCoordinate2D?
+    ) -> String {
+        let title = String(localized: "crew.radar.title", defaultValue: "Crew Radar", comment: "Title of the Offline Crew Mode radar sheet")
+        guard !pins.isEmpty else {
+            let empty = String(localized: "crew.radar.empty", defaultValue: "No crew pins yet. Members who tap Update Pin or Check-In appear here.", comment: "Empty state text when no crew members have shared pins")
+            return "\(title), North up, \(empty)"
+        }
+
+        let pinSummaries: [String] = pins.map { pin in
+            var parts: [String] = [pin.nickname]
+            if let loc = pin.location {
+                if let me = ownCoordinate {
+                    let vec = CrewRadarStore.relativeVector(
+                        fromLat: me.latitude,
+                        fromLon: me.longitude,
+                        toLat: loc.latitude,
+                        toLon: loc.longitude
+                    )
+                    parts.append("\(vec.formattedDistance) \(vec.cardinalDirection)")
+                } else {
+                    parts.append(String(localized: "crew.radar.gps_pin", defaultValue: "GPS pin", comment: "Short label indicating a crew member shared a GPS location pin when distance cannot be computed"))
+                }
+            }
+            if let checkIn = pin.checkIn {
+                parts.append(Self.localizedCheckInLabel(for: checkIn.status))
+            }
+            return parts.joined(separator: " ")
+        }
+
+        let countText = pins.count == 1 ? "1 active pin" : "\(pins.count) active pins"
+        return "\(title), North up, \(countText): \(pinSummaries.joined(separator: "; "))"
+    }
 
     private var isStealthMode: Bool {
         PrivacyModeSettings.mode == .stealth
@@ -106,9 +147,30 @@ struct CrewRadarSheetView: View {
                 radarStore.pruneExpired()
             }
         }
+        .alert(
+            sosAlertTitle,
+            isPresented: $showSOSConfirmation
+        ) {
+            Button(
+                String(localized: "crew.checkin.sos", defaultValue: "Need Help / SOS", comment: "Crew check-in button for SOS emergency status"),
+                role: .destructive
+            ) {
+                let label = pendingSOSLabel.isEmpty
+                    ? String(localized: "crew.checkin.sos", defaultValue: "Need Help / SOS", comment: "Crew check-in button for SOS emergency status")
+                    : pendingSOSLabel
+                sendCheckIn(.sos, label: label)
+            }
+            Button(String(localized: "common.cancel"), role: .cancel) {}
+        } message: {
+            Text(verbatim: "This immediately broadcasts an emergency SOS alert to everyone in #\(group.name), including your GPS pin if location sharing is enabled.")
+        }
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 560)
         #endif
+    }
+
+    private var sosAlertTitle: String {
+        "Send Emergency SOS Alert?"
     }
 
     private var radarCanvasCard: some View {
@@ -173,6 +235,8 @@ struct CrewRadarSheetView: View {
                     }
                     .frame(height: 210)
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: Self.radarAccessibilitySummary(pins: activePins, ownCoordinate: ownCoordinate)))
 
                 if let statusBanner {
                     Text(verbatim: statusBanner)
@@ -234,8 +298,8 @@ struct CrewRadarSheetView: View {
                     .disabled(isStealthMode)
 
                     Button {
-                        dismiss()
                         onOpenWalkieTalkie()
+                        dismiss()
                     } label: {
                         Label(
                             String(localized: "crew.radar.walkie_talkie", defaultValue: "Walkie-Talkie", comment: "Button to jump from Crew Radar straight into group push-to-talk"),
@@ -294,9 +358,12 @@ struct CrewRadarSheetView: View {
 
     private func checkInButton(_ status: CrewCheckInStatus, label: String, tint: Color) -> some View {
         Button {
-            let beacon = currentBeaconIfSharing()
-            onSendCheckIn(status, beacon)
-            statusBanner = "\(status.emoji) \(label)"
+            if Self.requiresConfirmation(for: status) {
+                pendingSOSLabel = label
+                showSOSConfirmation = true
+            } else {
+                sendCheckIn(status, label: label)
+            }
         } label: {
             Text(verbatim: "\(status.emoji) \(label)")
                 .bitchatFont(size: 12, weight: .semibold)
@@ -307,6 +374,12 @@ struct CrewRadarSheetView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
+    }
+
+    private func sendCheckIn(_ status: CrewCheckInStatus, label: String) {
+        let beacon = currentBeaconIfSharing()
+        onSendCheckIn(status, beacon)
+        statusBanner = "\(status.emoji) \(label)"
     }
 
     private var crewMembersCard: some View {
@@ -358,12 +431,12 @@ struct CrewRadarSheetView: View {
             parts.append(String(localized: "crew.radar.gps_pin", defaultValue: "GPS pin", comment: "Short label indicating a crew member shared a GPS location pin when distance cannot be computed"))
         }
         if let checkIn = pin.checkIn {
-            parts.append("\(checkIn.status.emoji) \(localizedCheckInLabel(for: checkIn.status))")
+            parts.append("\(checkIn.status.emoji) \(Self.localizedCheckInLabel(for: checkIn.status))")
         }
         return parts.joined(separator: " · ")
     }
 
-    private func localizedCheckInLabel(for status: CrewCheckInStatus) -> String {
+    private static func localizedCheckInLabel(for status: CrewCheckInStatus) -> String {
         switch status {
         case .safe:
             return String(localized: "crew.checkin.safe", defaultValue: "I'm Safe", comment: "Crew check-in button for safe status")

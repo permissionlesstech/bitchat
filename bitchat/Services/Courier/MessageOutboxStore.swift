@@ -22,13 +22,16 @@ import UIKit
 /// that property: the outbox is sealed with a ChaChaPoly key that lives only
 /// in the Keychain (after-first-unlock, this device only), on top of iOS file
 /// protection. Wiped on panic alongside the courier store.
-final class MessageOutboxStore {
+final class MessageOutboxStore: @unchecked Sendable {
     struct QueuedMessage: Codable, Equatable {
         let content: String
         let nickname: String
         let messageID: String
         let timestamp: Date
         var sendAttempts: Int
+        /// A relay already holds this DM. Keep the copy for mesh handoff and
+        /// recipient receipts without republishing it on each relay reconnect.
+        var acceptedNostrRecipientNpub: String?
         /// Noise keys of couriers already carrying this message, so deposit
         /// retries add couriers instead of re-burning the same ones.
         var depositedCourierKeys: Set<Data>
@@ -56,6 +59,7 @@ final class MessageOutboxStore {
             messageID = try container.decode(String.self, forKey: .messageID)
             timestamp = try container.decode(Date.self, forKey: .timestamp)
             sendAttempts = try container.decodeIfPresent(Int.self, forKey: .sendAttempts) ?? 0
+            acceptedNostrRecipientNpub = try container.decodeIfPresent(String.self, forKey: .acceptedNostrRecipientNpub)
             depositedCourierKeys = try container.decodeIfPresent(Set<Data>.self, forKey: .depositedCourierKeys) ?? []
         }
     }
@@ -115,7 +119,7 @@ final class MessageOutboxStore {
     /// reveals the durable queue. Unlike the legacy global tombstones above,
     /// these must not remove a colliding message ID queued for another peer.
     private var pendingScopedRemovalMessageIDs: [PeerID: Set<String>] = [:]
-    private var recoveryHandler: (@MainActor (Snapshot) -> Void)?
+    private var recoveryHandler: (@MainActor @Sendable (Snapshot) -> Void)?
     /// Recovery loaded durable state that MessageRouter has not merged yet.
     /// While true, router saves must union with `cachedSnapshot` instead of
     /// replacing unseen durable messages.
@@ -293,7 +297,7 @@ final class MessageOutboxStore {
     /// Installs the router-side merge hook used when a cold, locked launch
     /// initially received an empty snapshot and protected data later becomes
     /// readable.
-    func setRecoveryHandler(_ handler: @escaping @MainActor (Snapshot) -> Void) {
+    func setRecoveryHandler(_ handler: @escaping @MainActor @Sendable (Snapshot) -> Void) {
         lock.lock()
         recoveryHandler = handler
         let unreported = unreportedRecoveredSnapshot
@@ -697,6 +701,7 @@ final class MessageOutboxStore {
             for var candidate in pendingQueue {
                 if let index = queue.firstIndex(where: { $0.messageID == candidate.messageID }) {
                     candidate.sendAttempts = max(candidate.sendAttempts, queue[index].sendAttempts)
+                    candidate.acceptedNostrRecipientNpub = candidate.acceptedNostrRecipientNpub ?? queue[index].acceptedNostrRecipientNpub
                     candidate.depositedCourierKeys.formUnion(queue[index].depositedCourierKeys)
                     queue[index] = candidate
                 } else {

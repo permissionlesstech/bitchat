@@ -121,6 +121,11 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         }
     }
 
+    var deletedMessageIDs: Set<String> = []
+    func isDeletedPrivateMessage(messageID: String, peerID: PeerID, senderPubkey: String?, timestamp: Date) -> Bool {
+        deletedMessageIDs.contains(messageID)
+    }
+
     // Peers & identity
     var myPeerID = PeerID(str: "0011223344556677")
     var nicknamesByPeerID: [PeerID: String] = [:]
@@ -128,6 +133,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var reachablePeers: Set<PeerID> = []
     var blockedPeers: Set<PeerID> = []
     var noiseKeysByPeerID: [PeerID: Data] = [:]
+    var offlineStablePeerIDs: [PeerID: PeerID] = [:]
     var ephemeralPeerIDsByNoiseKey: [Data: PeerID] = [:]
     var fingerprintsByPeerID: [PeerID: String] = [:]
     private(set) var clearedFingerprints: [PeerID] = []
@@ -137,6 +143,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     func isPeerReachable(_ peerID: PeerID) -> Bool { reachablePeers.contains(peerID) }
     func isPeerBlocked(_ peerID: PeerID) -> Bool { blockedPeers.contains(peerID) }
     func noisePublicKey(for peerID: PeerID) -> Data? { noiseKeysByPeerID[peerID] }
+    func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? { offlineStablePeerIDs[shortPeerID] }
     func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID? { ephemeralPeerIDsByNoiseKey[noiseKey] }
     func getFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
     func storedFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
@@ -159,6 +166,11 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var isNostrRelayConnected: Bool { nostrRelayConnected }
     func currentNostrIdentity() -> NostrIdentity? { myNostrIdentityOverride }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { geohashesByGeoDM[peerID] }
+    func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
+        peerIDs.contains { peerID in
+            privateMessages(for: peerID).contains { $0.id == messageID && $0.senderPeerID == myPeerID }
+        }
+    }
     func mySigningPublicKey() -> Data { mySigningKeyOverride }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {
         sentNostrRouteExchanges.append((payload, peerID))
@@ -217,10 +229,6 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
         meshReadReceipts.append((receipt.originalMessageID, peerID))
         return routeReadReceiptResult
-    }
-
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {
-        meshReadReceipts.append((receipt.originalMessageID, peerID))
     }
 
     var geoDMConfirmDecision: Bool = true
@@ -681,7 +689,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
         )
         #expect(isRead(context.privateChats[convKey]?.last?.deliveryStatus, by: "alice#1234"))
 
-        // Unknown message id: no state change, no UI notification.
+        // Unknown message id: no state change.
         coordinator.handleDelivered(
             NoisePayload(type: .delivered, data: Data("missing".utf8)),
             senderPubkey: senderPubkey,
@@ -891,6 +899,127 @@ struct ChatPrivateConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func delayedPrivateSendsStayInTheOpenConversationAfterEachHandoff() {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let stable = PeerID(hexData: Data(repeating: 0x37, count: 32))
+        let short = stable.toShort()
+        context.selectedPrivateChatPeer = stable
+        coordinator.sendPrivateMessage("upload finished after disconnect", to: short)
+        #expect(context.privateChats[stable]?.count == 1)
+        #expect(context.privateChats[short] == nil)
+        #expect(context.routedPrivateMessages.last?.peerID == stable)
+
+        context.migratePrivateChat(from: stable, to: short)
+        context.selectedPrivateChatPeer = short
+        context.connectedPeers = [short]
+        coordinator.sendPrivateMessage("upload finished after reconnect", to: stable)
+        #expect(context.privateChats[short]?.count == 2)
+        #expect(context.privateChats[stable] == nil)
+        #expect(context.routedPrivateMessages.last?.peerID == short)
+
+        // Disconnect removes the live Noise key and short-keyed chat. Only
+        // the identity retained from the mesh session can resolve the upload.
+        context.offlineStablePeerIDs[short] = stable
+        context.migratePrivateChat(from: short, to: stable)
+        context.connectedPeers = []
+        context.selectedPrivateChatPeer = nil
+        #expect(context.noisePublicKey(for: short) == nil)
+        #expect(context.privateChats[short] == nil)
+        coordinator.sendPrivateMessage("upload finished after closing chat", to: short)
+        #expect(context.privateChats[stable]?.count == 3)
+        #expect(context.privateChats[short] == nil)
+        #expect(context.routedPrivateMessages.last?.peerID == stable)
+    }
+
+    @Test @MainActor
+    func delayedPrivateSendRejectsAnUnrelatedOfflineIdentity() {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let requested = PeerID(hexData: Data(repeating: 0x37, count: 32)).toShort()
+        let other = PeerID(hexData: Data(repeating: 0x38, count: 32))
+        coordinator.sendPrivateMessage("other conversation", to: other)
+        context.offlineStablePeerIDs[requested] = other
+
+        coordinator.sendPrivateMessage("upload complete", to: requested)
+
+        #expect(context.routedPrivateMessages.last?.peerID == requested)
+        #expect(context.privateChats[requested]?.map(\.content) == ["upload complete"])
+        #expect(context.privateChats[other]?.map(\.content) == ["other conversation"])
+    }
+
+    @Test @MainActor
+    func delayedPrivateSendsHonorTheOriginalRecipientsBlockAfterHandoff() {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let stable = PeerID(hexData: Data(repeating: 0x37, count: 32))
+        let short = stable.toShort()
+        coordinator.sendPrivateMessage("before block", to: stable)
+        context.offlineStablePeerIDs[short] = stable
+        context.blockedPeers = [short]
+
+        coordinator.sendPrivateMessage("upload complete", to: short)
+        coordinator.sendPrivateEmote("waves", localEcho: "wave", to: short)
+
+        #expect(context.routedPrivateMessages.count == 1)
+        #expect(context.privateChats[stable]?.map(\.content) == ["before block"])
+        #expect(context.privateSystemMessages.map(\.peerID) == [stable, stable])
+    }
+
+    @Test @MainActor
+    func nativeAccountConversationKeepsReplyAndReadStatusAcrossIdentityBinding() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let pubkey = try NostrIdentity.generate().publicKeyHex
+        let accountID = PeerID(nostr_: pubkey)
+        let noiseKey = Data(repeating: 0x75, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = stableID.toShort()
+        context.nostrKeyMapping[accountID] = pubkey
+        NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: pubkey)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+        context.selectedPrivateChatPeer = accountID
+
+        coordinator.sendPrivateMessage("before exchanging mesh keys", to: accountID)
+        let reply = try #require(context.routedPrivateMessages.first)
+        #expect(reply.peerID == accountID)
+        #expect(context.geoPrivateMessages.isEmpty)
+        context.queuedMessageIDsByPeerID[accountID] = [reply.messageID]
+
+        context.connectedPeers = [shortID]
+        coordinator.handleReadReceipt(
+            NoisePayload(type: .readReceipt, data: Data(reply.messageID.utf8)),
+            senderPubkey: pubkey, convKey: stableID
+        )
+        #expect(context.selectedPrivateChatPeer == shortID)
+        #expect(context.privateChats[accountID] == nil)
+        #expect(context.privateChats[shortID]?.count == 1)
+        #expect(context.privateChats[shortID]?.first?.senderPeerID == context.myPeerID)
+        #expect(isRead(context.privateChats[shortID]?.first?.deliveryStatus, by: "anon"))
+        #expect(context.queuedMessageIDsByPeerID[accountID]?.contains(reply.messageID) != true)
+    }
+
+    @Test @MainActor
+    func meshRedeliveryDoesNotRestoreADeletedNostrMessageOrRecreateTheShortAlias() {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let key = Data(repeating: 0xAB, count: 32)
+        let stableID = PeerID(hexData: key)
+        let shortID = stableID.toShort()
+        context.noiseKeysByPeerID[shortID] = key
+        context.ephemeralPeerIDsByNoiseKey[key] = shortID
+        context.reachablePeers = [shortID]
+        context.deletedMessageIDs = ["deleted"]
+        coordinator.handlePrivateMessage(makeIncomingMessage(id: "deleted", senderPeerID: shortID))
+        #expect(context.privateChats.isEmpty)
+        #expect(context.privateMessageNotifications.isEmpty)
+
+        coordinator.handlePrivateMessage(makeIncomingMessage(id: "current", senderPeerID: shortID))
+        #expect(context.privateChats[stableID]?.map(\.id) == ["current"])
+        #expect(context.privateChats[shortID] == nil)
+    }
+
+    @Test @MainActor
     func accountDM_aliasMergePreservesTheCanonicalDestinationCopy() async {
         let context = MockChatPrivateConversationContext()
         let coordinator = ChatPrivateConversationCoordinator(context: context)
@@ -962,6 +1091,40 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.privateChats[shortPeerID]?.last?.senderPeerID == shortPeerID)
         #expect(context.selectedPrivateChatPeer == shortPeerID)
         #expect(context.geoReadReceipts.map(\.messageID) == ["connected-live-1"])
+    }
+
+    @Test @MainActor
+    func accountDM_offlineShortIDDeliveryFoldsIntoStableNotBackwardsIntoShortID() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let noiseKey = Data(repeating: 0xB9, count: 32)
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+        let senderPubkey = "feedface00112233"
+        // Peer is NOT connected over BLE, but we know its Noise key for shortPeerID.
+        context.noiseKeysByPeerID[shortPeerID] = noiseKey
+        context.selectedPrivateChatPeer = stablePeerID
+        context.displayNamesByPubkey[senderPubkey] = "bob"
+        context.privateChats[stablePeerID] = [
+            makeIncomingMessage(id: "stable-history", senderPeerID: stablePeerID)
+        ]
+        context.privateChats[shortPeerID] = [
+            makeIncomingMessage(id: "short-history", senderPeerID: shortPeerID)
+        ]
+        let payloadData = PrivateMessagePacket(messageID: "late-short-msg", content: "relayed").encode()!
+
+        coordinator.handlePrivateMessage(
+            NoisePayload(type: .privateMessage, data: payloadData),
+            senderPubkey: senderPubkey,
+            convKey: shortPeerID,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date()
+        )
+
+        // Must consolidate INTO stablePeerID while offline, never backwards into shortPeerID!
+        #expect(context.privateChats[shortPeerID] == nil)
+        #expect(context.privateChats[stablePeerID]?.map(\.id) == ["stable-history", "short-history", "late-short-msg"])
+        #expect(context.selectedPrivateChatPeer == stablePeerID)
     }
 
     @Test @MainActor
@@ -2091,5 +2254,94 @@ struct ChatPrivateConversationCoordinatorContextTests {
         if case .failed = finalStatus {} else {
             Issue.record("Expected terminal failure after 8 rejected GeoDM attempts")
         }
+    }
+
+    @Test @MainActor
+    func handlePrivateMessage_formatsValidActionMessagesAsSystemAcrossBLEAndNostr() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let blePeerID = PeerID(str: "1122334455667788")
+        context.nicknamesByPeerID[blePeerID] = "jack"
+
+        // 1. BLE inbound screenshot notice becomes a system line while notifications keep the peer's display name.
+        let bleScreenshot = BitchatMessage(
+            id: "ble-ss-1",
+            sender: "jack",
+            content: "* jack took a screenshot *",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: blePeerID
+        )
+        coordinator.handlePrivateMessage(bleScreenshot)
+
+        let storedBLE = try #require(context.privateChats[blePeerID]?.first(where: { $0.id == "ble-ss-1" }))
+        #expect(storedBLE.sender == "system")
+        #expect(storedBLE.content == "jack took a screenshot")
+        #expect(storedBLE.senderPeerID == blePeerID)
+        #expect(context.privateMessageNotifications.last?.senderName == "jack")
+        #expect(context.privateMessageNotifications.last?.message == "jack took a screenshot")
+
+        // 2. Spoofed actor name over BLE stays a regular peer message.
+        let spoofedBLE = BitchatMessage(
+            id: "ble-ss-spoof",
+            sender: "jack",
+            content: "* alice took a screenshot *",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: blePeerID
+        )
+        coordinator.handlePrivateMessage(spoofedBLE)
+
+        let storedSpoof = try #require(context.privateChats[blePeerID]?.first(where: { $0.id == "ble-ss-spoof" }))
+        #expect(storedSpoof.sender == "jack")
+        #expect(storedSpoof.content == "* alice took a screenshot *")
+
+        // 3. Nostr BitChat embedded DM action notice formats as system too.
+        let nostrPubkey = String(repeating: "a", count: 64)
+        let nostrNoiseKey = Data(repeating: 0x33, count: 32)
+        let nostrConvKey = PeerID(hexData: nostrNoiseKey)
+        context.favoriteRelationshipsByNoiseKey[nostrNoiseKey] = makeFavoriteRelationship(
+            noiseKey: nostrNoiseKey,
+            nostrPublicKey: nostrPubkey,
+            nickname: "jack"
+        )
+        let pmPacket = PrivateMessagePacket(messageID: "nostr-ss-1", content: "* jack took a screenshot *")
+        let encodedPM = try #require(pmPacket.encode())
+        let payload = NoisePayload(type: .privateMessage, data: encodedPM)
+
+        coordinator.handlePrivateMessage(
+            payload,
+            senderPubkey: nostrPubkey,
+            convKey: nostrConvKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: false
+        )
+
+        let storedNostr = try #require(context.privateChats[nostrConvKey]?.first(where: { $0.id == "nostr-ss-1" }))
+        #expect(storedNostr.sender == "system")
+        #expect(storedNostr.content == "jack took a screenshot")
+        #expect(context.privateMessageNotifications.last?.senderName == "jack")
+        #expect(context.privateMessageNotifications.last?.message == "jack took a screenshot")
+
+        // 4. Standard NIP-17 plaintext DM emote formats as system.
+        coordinator.handleStandardNIP17Message(
+            messageID: "nip17-hug-1",
+            content: "* 🫂 jack hugs you *",
+            senderPubkey: nostrPubkey,
+            convKey: nostrConvKey,
+            messageTimestamp: Date(),
+            isSelfCopy: false
+        )
+
+        let storedNIP17 = try #require(context.privateChats[nostrConvKey]?.first(where: { $0.id == "nip17-hug-1" }))
+        #expect(storedNIP17.sender == "system")
+        #expect(storedNIP17.content == "🫂 jack hugs you")
+        #expect(context.privateMessageNotifications.last?.senderName == "jack")
+        #expect(context.privateMessageNotifications.last?.message == "🫂 jack hugs you")
     }
 }

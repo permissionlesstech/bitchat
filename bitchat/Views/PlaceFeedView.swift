@@ -756,12 +756,7 @@ private struct PlaceFeedContent: View {
     private func delete(_ item: NoticeItem) {
         switch item.source {
         case .board(let post):
-            board.deletePost(post)
-            if let bridgedNote = manager.notes.first(where: {
-                manager.isOwnNote($0) && UnifiedNotices.isBridgedCopy(post: post, note: $0)
-            }) {
-                manager.delete(note: bridgedNote)
-            }
+            board.deletePost(post, notesManager: manager)
         case .nostr(let note):
             manager.delete(note: note)
         }
@@ -894,6 +889,8 @@ private struct PlaceFeedComposerBar: View {
                                 .foregroundColor(palette.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(String(localized: "common.clear", defaultValue: "Clear", comment: "Remove attached photos"))
+                        .accessibilityHint(Text(verbatim: "Removes attached photos from this post"))
                     } else if let mediaUploadError {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 11))
@@ -911,6 +908,8 @@ private struct PlaceFeedComposerBar: View {
                                 .foregroundColor(palette.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(String(localized: "common.close", defaultValue: "Close", comment: "Dismiss media upload error"))
+                        .accessibilityHint(Text(verbatim: "Dismisses the media upload error"))
                     }
                 }
                 .padding(.horizontal, 12)

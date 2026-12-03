@@ -58,6 +58,8 @@ private final class StubWalkieLiveContext: ChatLiveVoiceContext {
     var myPeerID = PeerID(str: "0102030405060708")
     var selectedPrivateChatPeer: PeerID?
     var isViewingPublicMeshTimeline = false
+    var isAppActive = true
+    var sendReadReceiptsEnabled = true
 
     var authorizedGroupID: Data?
     var authorizedGroupPeerID: PeerID?
@@ -65,6 +67,9 @@ private final class StubWalkieLiveContext: ChatLiveVoiceContext {
     private(set) var appendedGroupMessages: [(message: BitchatMessage, groupPeerID: PeerID)] = []
     private(set) var publicTalker: String?
     private(set) var directTalker: LiveVoiceTalker?
+
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool { true }
 
     func isPeerBlocked(_ peerID: PeerID) -> Bool { false }
     func resolveNickname(for peerID: PeerID) -> String { "alice" }
@@ -77,7 +82,6 @@ private final class StubWalkieLiveContext: ChatLiveVoiceContext {
     func hasSentReadReceipt(_ messageID: String) -> Bool { false }
     @discardableResult
     func markReadReceiptSent(_ messageID: String) -> Bool { true }
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {}
     func removeMessage(withID messageID: String, cleanupFile: Bool) {}
 
     func setActivePublicVoiceTalker(_ nickname: String?) {
@@ -129,11 +133,11 @@ struct WalkieTalkieTests {
 
         vm.start(shouldShow: true, target: .publicMesh)
         // Wait for async start to enter .recording
-        for _ in 0..<40 {
-            if case .recording = vm.state { break }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        guard case .recording = vm.state else {
+        let started = await TestHelpers.waitUntil({
+            if case .recording = vm.state { return true }
+            return false
+        })
+        guard started, case .recording = vm.state else {
             Issue.record("Expected recording state, got \(vm.state)")
             return
         }
@@ -143,11 +147,8 @@ struct WalkieTalkieTests {
 
         // Live audio level callback propagates while active.
         stub.onAudioLevel?(0.75)
-        for _ in 0..<20 {
-            if vm.audioLevel > 0.5 { break }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(vm.audioLevel > 0.5)
+        let metered = await TestHelpers.waitUntil({ vm.audioLevel > 0.5 })
+        #expect(metered)
 
         // Cancel clears lock and resets metering.
         vm.cancel()
@@ -353,6 +354,30 @@ struct WalkieTalkieTests {
         #expect(manager.activeChannel == nearby1)
         manager.leaveCurrentChannel()
         #expect(!manager.isActive)
+        #expect(manager.activeChannel == nil)
+    }
+
+    @Test("SystemPTTChannelManager degrades cleanly when PushToTalk runtime is unavailable")
+    func test_systemPTTDegradesCleanlyWhenRuntimeUnavailable() {
+        let info = SystemPTTChannelInfo(channelKey: "mesh.public", displayName: "Nearby (#mesh)", target: .publicMesh)
+        let manager = SystemPTTChannelManager(isRuntimeAvailable: { false })
+
+        manager.warmUpIfNeeded()
+        #expect(manager.status == .idle)
+        #expect(manager.activeChannel == nil)
+
+        manager.joinChannel(info)
+        #expect(!manager.isActive)
+        #expect(manager.activeChannel == nil)
+        if case .unavailable(let reason) = manager.status {
+            #expect(!reason.isEmpty)
+        } else {
+            Issue.record("Expected unavailable status when PushToTalk runtime is absent, got \(manager.status)")
+        }
+
+        manager.reportRemoteSpeaker("alice")
+        manager.leaveCurrentChannel()
+        #expect(manager.status == .idle)
         #expect(manager.activeChannel == nil)
     }
     #endif

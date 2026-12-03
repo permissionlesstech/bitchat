@@ -347,7 +347,7 @@ extension BLEService {
             for: normalizedPeerID,
             expected: generation,
             {
-                () -> (accepted: Bool, completions: [@MainActor (PrivateMediaSendPolicy) -> Void]) in
+                () -> (accepted: Bool, completions: [@MainActor @Sendable (PrivateMediaSendPolicy) -> Void]) in
                 guard privateMediaSessions.currentGeneration(for: normalizedPeerID) == generation else {
                     return (false, [])
                 }

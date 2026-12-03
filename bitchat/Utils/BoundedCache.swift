@@ -15,13 +15,13 @@ import Foundation
 /// or superseded entries and compacts when the dead prefix exceeds half the
 /// buffer — avoiding O(N) `removeFirst()` shifts and O(N log N) sorts.
 struct BoundedCache<Key: Hashable, Value> {
-    private struct Entry {
+    fileprivate struct Entry {
         var value: Value
         var timestamp: TimeInterval?
         var seq: UInt64
     }
 
-    private struct OrderItem {
+    fileprivate struct OrderItem {
         let key: Key
         let seq: UInt64
         let timestamp: TimeInterval?
@@ -67,6 +67,12 @@ struct BoundedCache<Key: Hashable, Value> {
         value(for: key, nowSeconds: now?.timeIntervalSinceReferenceDate) != nil
     }
 
+    /// Same as `contains(_:now:)` for callers that already hold a
+    /// `CFAbsoluteTime`, which is what `MessageDeduplicator` stores.
+    func contains(_ key: Key, nowSeconds: TimeInterval) -> Bool {
+        value(for: key, nowSeconds: nowSeconds) != nil
+    }
+
     /// Single-lookup fused check-and-insert for FIFO deduplicators (`MessageDeduplicator`).
     /// Returns `true` if `key` was already live in the cache, `false` if freshly inserted.
     mutating func containsOrInsert(_ key: Key, value: Value, nowSeconds: TimeInterval) -> Bool {
@@ -110,10 +116,22 @@ struct BoundedCache<Key: Hashable, Value> {
         if let nowSeconds, ttl != nil {
             pruneExpiredFast(nowSeconds: nowSeconds)
         }
-        let wasPresent = storage[key] != nil
+        var wasPresent = false
+        if let existing = storage[key] {
+            if let ttl, let nowSeconds, let recorded = existing.timestamp, nowSeconds - recorded > ttl {
+                storage.removeValue(forKey: key)
+            } else {
+                wasPresent = true
+            }
+        }
         if wasPresent && !refreshOrder {
             storage[key]?.value = value
-            if let nowSeconds { storage[key]?.timestamp = nowSeconds }
+            // Keep `order` timestamps monotonic when `ttl != nil` so `pruneExpiredFast`
+            // never stalls on an out-of-order refreshed head entry; only update the
+            // stored timestamp in place when TTL pruning is inactive.
+            if ttl == nil, let nowSeconds {
+                storage[key]?.timestamp = nowSeconds
+            }
             return false
         }
 
@@ -131,11 +149,10 @@ struct BoundedCache<Key: Hashable, Value> {
     }
 
     mutating func mutateAllValues(_ body: (inout Value) -> Void) {
-        for key in storage.keys {
-            if var entry = storage[key] {
-                body(&entry.value)
-                storage[key] = entry
-            }
+        var index = storage.startIndex
+        while index < storage.endIndex {
+            body(&storage.values[index].value)
+            storage.formIndex(after: &index)
         }
     }
 
@@ -183,7 +200,7 @@ struct BoundedCache<Key: Hashable, Value> {
     mutating func shrinkIfOversized() {
         compactIfNeeded(force: true)
         if order.capacity > capacity * 2 && order.count < capacity {
-            order.reserveCapacity(capacity)
+            order = Array(order)
         }
     }
 
@@ -233,3 +250,7 @@ struct BoundedCache<Key: Hashable, Value> {
         }
     }
 }
+
+extension BoundedCache: Sendable where Key: Sendable, Value: Sendable {}
+extension BoundedCache.Entry: Sendable where Key: Sendable, Value: Sendable {}
+extension BoundedCache.OrderItem: Sendable where Key: Sendable, Value: Sendable {}

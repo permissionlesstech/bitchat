@@ -13,8 +13,6 @@
 	<true/>
 	<key>com.apple.developer.usernotifications.time-sensitive</key>
 	<true/>
-	<key>com.apple.security.app-sandbox</key>
-	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>$(APP_GROUP_ID)</string>
@@ -22,9 +20,7 @@
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-		<string>$(AppIdentifierPrefix)chat.bitchat.push</string>
+		<string>$(AppIdentifierPrefix)$(PUSH_KEYCHAIN_GROUP)</string>
 	</array>
-	<key>com.apple.security.device.bluetooth</key>
-	<true/>
 </dict>
 </plist>

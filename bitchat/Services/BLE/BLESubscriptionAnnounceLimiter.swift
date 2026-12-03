@@ -5,9 +5,12 @@ enum BLESubscriptionAnnounceDecision: Equatable {
     case rateLimited(backoffSeconds: TimeInterval, attemptCount: Int, suppressAnnounce: Bool)
 }
 
+/// Times come from `ContinuousClock`, not the wall clock. A wall-clock step
+/// (NTP, a manual change) can then neither pin an entry in the future, which
+/// locked a central out for the size of the step, nor reset its backoff.
 struct BLESubscriptionAnnounceLimiter {
     private struct State {
-        var lastAnnounceTime: Date
+        var lastAnnounceTime: ContinuousClock.Instant
         var attemptCount: Int
         var currentBackoffSeconds: TimeInterval
     }
@@ -22,7 +25,7 @@ struct BLESubscriptionAnnounceLimiter {
         states.removeAll()
     }
 
-    mutating func decision(for centralID: String, now: Date) -> BLESubscriptionAnnounceDecision {
+    mutating func decision(for centralID: String, now: ContinuousClock.Instant) -> BLESubscriptionAnnounceDecision {
         pruneStaleEntries(now: now)
 
         guard let existing = states[centralID] else {
@@ -30,8 +33,8 @@ struct BLESubscriptionAnnounceLimiter {
             return .allowed
         }
 
-        let timeSinceLastAnnounce = now.timeIntervalSince(existing.lastAnnounceTime)
-        guard timeSinceLastAnnounce < existing.currentBackoffSeconds else {
+        let timeSinceLastAnnounce = existing.lastAnnounceTime.duration(to: now)
+        guard timeSinceLastAnnounce < .seconds(existing.currentBackoffSeconds) else {
             recordAllowedAttempt(for: centralID, now: now)
             return .allowed
         }
@@ -64,7 +67,7 @@ struct BLESubscriptionAnnounceLimiter {
         )
     }
 
-    private mutating func recordAllowedAttempt(for centralID: String, now: Date) {
+    private mutating func recordAllowedAttempt(for centralID: String, now: ContinuousClock.Instant) {
         states[centralID] = State(
             lastAnnounceTime: now,
             attemptCount: 1,
@@ -72,10 +75,10 @@ struct BLESubscriptionAnnounceLimiter {
         )
     }
 
-    private mutating func pruneStaleEntries(now: Date) {
-        let windowSeconds = TransportConfig.bleSubscriptionRateLimitWindowSeconds
+    private mutating func pruneStaleEntries(now: ContinuousClock.Instant) {
+        let window = Duration.seconds(TransportConfig.bleSubscriptionRateLimitWindowSeconds)
         states = states.filter { _, state in
-            now.timeIntervalSince(state.lastAnnounceTime) < windowSeconds
+            state.lastAnnounceTime.duration(to: now) < window
         }
     }
 }

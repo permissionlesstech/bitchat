@@ -71,8 +71,8 @@ final class ChatPeerListCoordinator {
     // a confirmed-empty reset, so brief link flaps stay silent.
     private var meshWasEmpty = true
     private var lastNetworkNotificationTime = Date.distantPast
-    private var networkResetTimer: Timer?
-    private var networkEmptyTimer: Timer?
+    nonisolated(unsafe) private var networkResetTimer: Timer?
+    nonisolated(unsafe) private var networkEmptyTimer: Timer?
     private let networkResetGraceSeconds = TransportConfig.networkResetGraceSeconds
     private let notificationCooldownSeconds: TimeInterval
 
@@ -166,11 +166,11 @@ private extension ChatPeerListCoordinator {
         var idsToRemove: [PeerID] = []
 
         for staleID in staleIDs {
-            if staleID.isGeoDM, !context.privateMessages(for: staleID).isEmpty {
+            if staleID.isGroup {
                 continue
             }
 
-            if staleID.isNoiseKeyHex, !context.privateMessages(for: staleID).isEmpty {
+            if !context.privateMessages(for: staleID).isEmpty {
                 continue
             }
 

@@ -188,7 +188,7 @@ extension BLEService: CBPeripheralManagerDelegate {
         wakeMaintenanceCadenceIfNeeded()
 
         // BCH-01-004: Rate-limit subscription-triggered announces to prevent enumeration attacks
-        let now = Date()
+        let now = ContinuousClock.now
         switch subscriptionAnnounceLimiter.decision(for: centralUUID, now: now) {
         case .allowed:
             break
@@ -247,7 +247,7 @@ extension BLEService: CBPeripheralManagerDelegate {
     }
 
     func drainPendingNotifications(logPrefix: String) {
-        let work = { [weak self] in
+        let work: @Sendable () -> Void = { [weak self] in
             guard let self = self,
                   let characteristic = self.characteristic,
                   !self.pendingNotifications.isEmpty else { return }

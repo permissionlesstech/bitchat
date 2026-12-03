@@ -69,8 +69,8 @@ extension BLEService {
 
     func _test_emitTransportEvent(
         _ event: TransportEvent,
-        completion: @escaping () -> Void,
-        finalization: @escaping (TransportEventDeliveryOutcome) -> Void
+        completion: @escaping @Sendable () -> Void,
+        finalization: @escaping @Sendable (TransportEventDeliveryOutcome) -> Void
     ) {
         emitTransportEvent(
             event,
@@ -389,6 +389,10 @@ extension BLEService {
     /// production API that can emit the old value.
     func _test_makeEncryptedNoisePacket(_ typedPayload: Data, to peerID: PeerID) throws -> BitchatPacket {
         try makeEncryptedNoisePacket(typedPayload, to: peerID)
+    }
+
+    func _test_registerSyncRequest(to peerID: PeerID) {
+        requestSyncManager.registerRequest(to: peerID)
     }
 
     static func _test_shouldRediscoverBitChatService(

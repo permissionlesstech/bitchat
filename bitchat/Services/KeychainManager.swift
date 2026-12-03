@@ -79,7 +79,7 @@ private enum KeychainAccessDecision {
     case reconcile
 }
 
-final class KeychainManager: KeychainManagerProtocol {
+final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
     /// Default keychain for components that construct their own rather than
     /// having one injected. Under test this is an in-memory keychain: the
     /// xctest runner's code signature changes every build, so any read of a
@@ -168,7 +168,9 @@ final class KeychainManager: KeychainManagerProtocol {
     // restoration must be able to read the noise keys before the user
     // unlocks. ThisDeviceOnly prevents private identities and group keys from
     // migrating through device backups onto a second device.
-    private static let itemAccessibility = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    private static var itemAccessibility: CFString {
+        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    }
 
     init() {
         #if os(iOS)

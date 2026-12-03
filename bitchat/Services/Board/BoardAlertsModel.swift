@@ -31,7 +31,7 @@ final class BoardAlertsModel {
         var now: () -> Date = Date.init
         /// Schedules the collapsed flush of pending urgent alerts; tests
         /// inject a synchronous hook.
-        var scheduleFlush: (_ flush: @escaping @MainActor () -> Void) -> Void = { flush in
+        var scheduleFlush: (_ flush: @escaping @MainActor @Sendable () -> Void) -> Void = { flush in
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: UInt64(BoardAlertsModel.collapseDelaySeconds * 1_000_000_000))
                 flush()

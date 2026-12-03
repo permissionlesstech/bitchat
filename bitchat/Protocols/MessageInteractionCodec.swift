@@ -504,16 +504,20 @@ enum MessageInteractionCodec {
 
     /// Fast-path search matcher equivalent to `formattedPreview(for: content, sender: sender).localizedCaseInsensitiveContains(query)`
     /// (for non-reaction messages) without allocating a formatted `String` for plain-text lines.
+    /// A received file also matches by its name, because its preview is only "File".
     static func matchesFormattedPreview(
         content: String,
         sender: String? = nil,
         trimmedQuery query: String
     ) -> Bool {
-        // Plain single-line message fast path (no reply header, no media marker, no newlines).
+        // Plain single-line message fast path (no reply header, no media marker, no newlines,
+        // and no Cashu bearer token that `formattedPreview` redacts to "Cashu ecash").
         let firstByte = content.utf8.first
         let isPlainSingleLine = firstByte != 0x3E /* '>' */
             && firstByte != 0x5B /* '[' */
             && !content.utf8.contains { $0 == 0x0A || $0 == 0x0D }
+            && !content.contains("cashuA")
+            && !content.contains("cashuB")
         if isPlainSingleLine {
             if content.localizedCaseInsensitiveContains(query) {
                 return true
@@ -528,7 +532,25 @@ enum MessageInteractionCodec {
             }
             return false
         }
-        return formattedPreview(for: content, sender: sender).localizedCaseInsensitiveContains(query)
+        if formattedPreview(for: content, sender: sender).localizedCaseInsensitiveContains(query) {
+            return true
+        }
+        return receivedFileName(in: content)?.localizedCaseInsensitiveContains(query) ?? false
+    }
+
+    /// The name of a received `[file] <uuid>_<name>` message (see `BLEIncomingFileStore`),
+    /// without the storage UUID, so search does not match fragments of it.
+    private static func receivedFileName(in content: String) -> String? {
+        let body = parseReply(from: content)?.body ?? content
+        let prefix = MimeType.Category.file.messagePrefix
+        guard body.hasPrefix(prefix) else { return nil }
+        let storedName = body.dropFirst(prefix.count)
+        let uuidLength = 36
+        if storedName.dropFirst(uuidLength).first == "_",
+           UUID(uuidString: String(storedName.prefix(uuidLength))) != nil {
+            return String(storedName.dropFirst(uuidLength + 1))
+        }
+        return String(storedName)
     }
 
     /// Returns matching message IDs in chronological order (oldest → newest),

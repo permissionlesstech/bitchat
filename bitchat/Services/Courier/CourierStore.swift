@@ -30,7 +30,7 @@ enum CourierDepositTier: String, Codable {
 /// public mailbag: bounded count, bounded per-depositor count by trust tier,
 /// bounded size, and a 24-hour lifetime aligned with the outbox retention
 /// policy. Carried mail is included in the panic wipe.
-final class CourierStore {
+final class CourierStore: @unchecked Sendable {
     struct StoredEnvelope: Codable, Equatable {
         let recipientTag: Data
         let expiry: UInt64
@@ -47,6 +47,12 @@ final class CourierStore {
         var lastRemoteHandoverAt: Date?
         /// Last publish of this envelope as a bridge courier drop on relays.
         var lastBridgePublishAt: Date?
+        /// Last direct physical handover of a prekey-sealed envelope (retained
+        /// so a sibling linked device on another BLE link can still receive it
+        /// if the first device rotated prekeys independently).
+        var lastDirectHandoverAt: Date?
+        /// Physical link identifiers already served for a retained prekey envelope.
+        var handedOverLinkKeys: Set<String>
         /// Prekey-sealed (envelope v2) discriminator; nil for static-sealed v1.
         let prekeyID: UInt32?
 
@@ -65,6 +71,8 @@ final class CourierStore {
             sprayedTo: Set<Data> = [],
             lastRemoteHandoverAt: Date? = nil,
             lastBridgePublishAt: Date? = nil,
+            lastDirectHandoverAt: Date? = nil,
+            handedOverLinkKeys: Set<String> = [],
             prekeyID: UInt32? = nil
         ) {
             self.recipientTag = recipientTag
@@ -77,6 +85,8 @@ final class CourierStore {
             self.sprayedTo = sprayedTo
             self.lastRemoteHandoverAt = lastRemoteHandoverAt
             self.lastBridgePublishAt = lastBridgePublishAt
+            self.lastDirectHandoverAt = lastDirectHandoverAt
+            self.handedOverLinkKeys = handedOverLinkKeys
             self.prekeyID = prekeyID
         }
 
@@ -94,6 +104,8 @@ final class CourierStore {
             sprayedTo = try container.decodeIfPresent(Set<Data>.self, forKey: .sprayedTo) ?? []
             lastRemoteHandoverAt = try container.decodeIfPresent(Date.self, forKey: .lastRemoteHandoverAt)
             lastBridgePublishAt = try container.decodeIfPresent(Date.self, forKey: .lastBridgePublishAt)
+            lastDirectHandoverAt = try container.decodeIfPresent(Date.self, forKey: .lastDirectHandoverAt)
+            handedOverLinkKeys = try container.decodeIfPresent(Set<String>.self, forKey: .handedOverLinkKeys) ?? []
             prekeyID = try container.decodeIfPresent(UInt32.self, forKey: .prekeyID)
         }
     }
@@ -230,11 +242,17 @@ final class CourierStore {
                 return false
             }
             if envelopes.count >= Limits.maxEnvelopes {
-                // Oldest-first eviction, shedding verified-tier mail before
-                // favorites' so open couriering can't crowd out trusted mail.
-                // A verified deposit never displaces a favorite: when only
-                // favorite mail is stored, it is rejected instead.
-                if let victim = envelopes.firstIndex(where: { $0.tier == .verified }) {
+                // Shed already-handed-over retained prekey copies first, then
+                // oldest verified-tier mail before favorites' so open couriering
+                // and sibling retention can never crowd out fresh trusted mail.
+                if let handedVerified = envelopes.firstIndex(where: { $0.tier == .verified && $0.lastDirectHandoverAt != nil }) {
+                    let evicted = envelopes.remove(at: handedVerified)
+                    SecureLogger.debug("📦 Courier store full - evicted handed-over verified envelope stored at \(evicted.storedAt)", category: .courier)
+                } else if tier == .favorite,
+                          let handedFavorite = envelopes.firstIndex(where: { $0.lastDirectHandoverAt != nil }) {
+                    let evicted = envelopes.remove(at: handedFavorite)
+                    SecureLogger.debug("📦 Courier store full - evicted handed-over favorite envelope stored at \(evicted.storedAt)", category: .courier)
+                } else if let victim = envelopes.firstIndex(where: { $0.tier == .verified }) {
                     let evicted = envelopes.remove(at: victim)
                     SecureLogger.debug("📦 Courier store full - evicted verified envelope stored at \(evicted.storedAt)", category: .courier)
                 } else if tier == .favorite {
@@ -280,20 +298,38 @@ final class CourierStore {
 
     /// Attempts direct handover without retiring the durable carried copy
     /// until the transport accepts it onto the intended peer's physical link.
-    /// A failed encode, stale binding, or backpressure rejection leaves the
-    /// envelope unchanged for the next authenticated encounter.
+    /// When `prekeyRetentionCooldown` is supplied by the BLE transport,
+    /// prekey-sealed (v2) envelopes are retained across links/cooldown so a
+    /// sibling linked device that cannot open a rotated prekey never causes
+    /// permanent message loss for the device that holds the matching prekey.
     @discardableResult
     func handoverEnvelopes(
         for noiseStaticKey: Data,
+        linkKey: String? = nil,
+        prekeyRetentionCooldown: TimeInterval? = nil,
         accepting: (CourierEnvelope) -> Bool
     ) -> Int {
         let date = now()
         let candidates = CourierEnvelope.candidateTags(noiseStaticKey: noiseStaticKey, around: date)
-        let offered = queue.sync {
+        let offered: [CourierEnvelope] = queue.sync {
             pruneExpiredLocked(at: date)
-            return envelopes
-                .filter { candidates.contains($0.recipientTag) }
-                .map(\.envelope)
+            return envelopes.compactMap { stored -> CourierEnvelope? in
+                guard candidates.contains(stored.recipientTag) else { return nil }
+                if let cooldown = prekeyRetentionCooldown, stored.prekeyID != nil {
+                    if let linkKey {
+                        if stored.handedOverLinkKeys.contains(linkKey),
+                           let last = stored.lastDirectHandoverAt,
+                           date.timeIntervalSince(last) < cooldown {
+                            return nil
+                        }
+                    } else if let last = stored.lastDirectHandoverAt,
+                              date.timeIntervalSince(last) < cooldown {
+                        return nil
+                    }
+                    return stored.envelope.withCopies(1)
+                }
+                return stored.envelope
+            }
         }
 
         var acceptedCount = 0
@@ -305,7 +341,14 @@ final class CourierStore {
                 guard let index = envelopes.firstIndex(where: { $0.ciphertext == envelope.ciphertext }) else {
                     return false
                 }
-                envelopes.remove(at: index)
+                if prekeyRetentionCooldown != nil && envelopes[index].prekeyID != nil {
+                    envelopes[index].lastDirectHandoverAt = date
+                    if let linkKey, envelopes[index].handedOverLinkKeys.count < 16 {
+                        envelopes[index].handedOverLinkKeys.insert(linkKey)
+                    }
+                } else {
+                    envelopes.remove(at: index)
+                }
                 return true
             }
             if committed { acceptedCount += 1 }
@@ -580,6 +623,10 @@ final class CourierStore {
                 merged[index].lastBridgePublishAt = [merged[index].lastBridgePublishAt, candidate.lastBridgePublishAt]
                     .compactMap { $0 }
                     .max()
+                merged[index].lastDirectHandoverAt = [merged[index].lastDirectHandoverAt, candidate.lastDirectHandoverAt]
+                    .compactMap { $0 }
+                    .max()
+                merged[index].handedOverLinkKeys.formUnion(candidate.handedOverLinkKeys)
             } else {
                 merged.append(candidate)
             }

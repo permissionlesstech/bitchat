@@ -658,7 +658,17 @@ final class HybridGroupDeliveryTests: XCTestCase {
         func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) { bleInvites.append((payload, peerID)) }
         func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID) {}
         func broadcastGroupMessagePayload(_ payload: Data) { bleGroupBroadcasts.append(payload) }
-        func sendGroupInviteViaNostr(_ payload: Data, to peerID: PeerID) { nostrInvites.append((payload, peerID)) }
+        func sendGroupStateViaNostrConfirmed(
+            _ payload: Data,
+            kind: GroupStore.PendingKeyDelivery.Kind,
+            to member: GroupMember,
+            completion: @escaping @MainActor @Sendable (Bool) -> Void
+        ) {
+            if kind == .invite, let peerID = nostrPeerByFingerprint[member.fingerprint] {
+                nostrInvites.append((payload, peerID))
+            }
+            completion(true)
+        }
         func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {}
         func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) { nostrGroupMessages.append((payload, peerID)) }
         func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
@@ -1223,6 +1233,25 @@ final class InboxPinnedChatsTests: XCTestCase {
         )
         XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: [voice], query: "0D84B302"), [])
         XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: [voice], query: "voice"), ["v1"])
+    }
+
+    func test_inChatSearchMatchesReceivedFileNamesButNotStorageUUIDs() {
+        // BLEIncomingFileStore stores a received file as "<uuid>_<name>".
+        let stored = "[file] 6F9619FF-8B86-4011-B42D-00C04FC964FF_porch.pdf"
+        func message(_ id: String, _ content: String) -> BitchatMessage {
+            BitchatMessage(id: id, sender: "alice", content: content, timestamp: Date(), isRelay: false, isPrivate: true)
+        }
+        let messages = [
+            message("plain", stored),
+            message("quoted", "> @bob: see this\n" + stored),
+            message("noUUID", "[file] porch-notes.txt")
+        ]
+
+        XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: messages, query: "porch"), ["plain", "quoted", "noUUID"])
+        XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: messages, query: "PORCH.PDF"), ["plain", "quoted"])
+        XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: messages, query: "6F9619FF"), [])
+        XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: messages, query: "File"), ["plain", "quoted", "noUUID"])
+        XCTAssertTrue(MessageInteractionCodec.matchesFormattedPreview(content: stored, sender: "alice", trimmedQuery: "porch"))
     }
 
     func test_matchesQuotedSnippetHandlesFormattedMediaAndLegacyRawSnippets() {

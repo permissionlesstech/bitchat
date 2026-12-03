@@ -46,6 +46,20 @@ struct CommandProcessorTests {
     }
 
     @MainActor
+    @Test(arguments: ["/msg", "/m", "/msg ", "/msg @", "/msg  alice"])
+    func msgWithoutNicknameShowsUsage(command: String) {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let processor = CommandProcessor(contextProvider: nil, meshService: nil, identityManager: identityManager)
+        let result = processor.process(command)
+        switch result {
+        case .error(let message):
+            #expect(message == "usage: /msg @nickname [message]")
+        default:
+            Issue.record("Expected usage message for \(command)")
+        }
+    }
+
+    @MainActor
     @Test func msgStartsPrivateChatAndSendsMessage() async {
         let identityManager = MockIdentityManager(MockKeychain())
         let context = MockCommandContextProvider()
@@ -361,22 +375,22 @@ struct CommandProcessorTests {
 
         context.nicknameToPeerID["oneSided"] = peerID
         transport.peerFingerprints[peerID] = fingerprint
-        defer {
-            FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
-        }
 
-        // The store is process-wide, and a panic test in another suite clears
-        // it. withSelectedChannel can yield, so add the favorite next to
-        // /block, with no await between them.
+        // withSelectedChannel acquires SharedStateTestGate.shared.withExclusiveAccess,
+        // keeping the favorite mutation and /block atomic with respect to parallel suites.
         _ = await withSelectedChannel(.mesh, context: context) {
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
             FavoritesPersistenceService.shared.addFavorite(
                 peerNoisePublicKey: noiseKey,
                 peerNostrPublicKey: nostrIdentity.npub,
                 peerNickname: "oneSided"
             )
-            return processor.process("/block oneSided")
+            let result = processor.process("/block oneSided")
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+            return result
         }
-        #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
         #expect(identityManager.isBlocked(fingerprint: fingerprint))
         #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
 
@@ -572,24 +586,26 @@ struct CommandProcessorTests {
     }
 
     @MainActor
-    @Test func dropCommandEnforcesNotesToggleUsageAndLocationPermission() {
-        let context = MockCommandContextProvider()
-        let processor = makePayProcessor(context: context)
-        let prevEnabled = LocationNotesSettings.enabled
-        defer { LocationNotesSettings.enabled = prevEnabled }
+    @Test func dropCommandEnforcesNotesToggleUsageAndLocationPermission() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let context = MockCommandContextProvider()
+            let processor = makePayProcessor(context: context)
+            let prevEnabled = LocationNotesSettings.enabled
+            defer { LocationNotesSettings.enabled = prevEnabled }
 
-        LocationNotesSettings.enabled = false
-        if case .error = processor.process("/drop hello") {
-            // Expected notes-off error
-        } else {
-            Issue.record("Expected error when location notes disabled")
-        }
+            LocationNotesSettings.enabled = false
+            if case .error = processor.process("/drop hello") {
+                // Expected notes-off error
+            } else {
+                Issue.record("Expected error when location notes disabled")
+            }
 
-        LocationNotesSettings.enabled = true
-        if case .error = processor.process("/drop   ") {
-            // Expected usage error
-        } else {
-            Issue.record("Expected usage error for empty /drop")
+            LocationNotesSettings.enabled = true
+            if case .error = processor.process("/drop   ") {
+                // Expected usage error
+            } else {
+                Issue.record("Expected usage error for empty /drop")
+            }
         }
     }
 
@@ -660,18 +676,20 @@ struct CommandProcessorTests {
     private func withSelectedChannel<T>(
         _ channel: ChannelID,
         context: MockCommandContextProvider? = nil,
-        perform work: @escaping () throws -> T
+        perform work: @MainActor () throws -> T
     ) async rethrows -> T {
-        let originalChannel = LocationChannelManager.shared.selectedChannel
-        let originalContextChannel = context?.activeChannel
-        await setSelectedChannel(channel, context: context)
-        do {
-            let result = try work()
-            await setSelectedChannel(originalChannel, context: context, explicitChannel: originalContextChannel)
-            return result
-        } catch {
-            await setSelectedChannel(originalChannel, context: context, explicitChannel: originalContextChannel)
-            throw error
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let originalChannel = LocationChannelManager.shared.selectedChannel
+            let originalContextChannel = context?.activeChannel
+            await setSelectedChannel(channel, context: context)
+            do {
+                let result = try work()
+                await setSelectedChannel(originalChannel, context: context, explicitChannel: originalContextChannel)
+                return result
+            } catch {
+                await setSelectedChannel(originalChannel, context: context, explicitChannel: originalContextChannel)
+                throw error
+            }
         }
     }
 
@@ -683,13 +701,7 @@ struct CommandProcessorTests {
     ) async {
         context?.activeChannel = explicitChannel ?? channel
         LocationChannelManager.shared.select(channel)
-        for _ in 0..<40 {
-            if LocationChannelManager.shared.selectedChannel == channel {
-                return
-            }
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
+        _ = await TestHelpers.waitUntil({ LocationChannelManager.shared.selectedChannel == channel })
     }
 
     private func makeMessage(sender: String, content: String) -> BitchatMessage {

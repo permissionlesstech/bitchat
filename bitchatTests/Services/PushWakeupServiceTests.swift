@@ -445,7 +445,7 @@ struct PushWakeupServiceTests {
             defaults: defaults,
             dependencies: .init(
                 isNetworkActivationAllowed: { true },
-                isTorEnabled: { false },
+                isTorEnabled: { true },
                 awaitTorReady: { true },
                 isStealthMode: { false },
                 performRequest: { req in
@@ -751,6 +751,66 @@ struct PushWakeupServiceTests {
         #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
     }
 
+    @Test @MainActor func panicWipeWithTorDisabledSkipsClearnetRevocationAndWipesLocalState() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-panic-tor-disabled-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let panicCallbackCalled = MutableFlag(false)
+        let unregisteredSystemPush = MutableFlag(false)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                performPanicRevocationRequest: { req, _ in
+                    panicCallbackCalled.value = true
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                unregisterSystemPushRegistration: {
+                    unregisteredSystemPush.value = true
+                },
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        #expect(requestBox.all.count == 1)
+
+        // When Tor is disabled, preparePanicRevocation MUST return nil and resetForPanic
+        // MUST NOT transmit the wiped pubkey/token over clearnet (even if a forged plan is passed).
+        #expect(service.preparePanicRevocation() == nil)
+        let syntheticClearnetPlan = PushWakeupService.PanicRevocationPlan(
+            request: URLRequest(url: URL(string: "https://push.bitchat.free/v1/unregister")!),
+            torEnabled: false
+        )
+        service.resetForPanic(revocation: syntheticClearnetPlan)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        #expect(!service.hasDeviceToken)
+        #expect(service.state == .disabled)
+        #expect(unregisteredSystemPush.value)
+        #expect(!panicCallbackCalled.value)
+        #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
+    }
+
     @Test @MainActor func forgedRemotePushUserInfoCannotInjectPlaintextWithoutAuthenticatedHandoff() throws {
         let sender = try NostrIdentity.generate()
         let suiteName = "push-runtime-handoff-\(UUID().uuidString)"
@@ -839,6 +899,36 @@ struct PushWakeupServiceTests {
         #expect(runtime.conversations.selectedPrivatePeerID == expectedPeerID)
         let messages = runtime.conversations.conversationsByID[.directPeer(expectedPeerID)]?.messages ?? []
         #expect(messages.contains(where: { $0.id == "verified-rumor-1" && $0.content == "authentic NIP-17 message" }))
+
+        // The extension had no route snapshot. The app has since learned this
+        // sender's Noise binding and has a separate location-scoped thread.
+        let meshContact = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0x58, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let geoID = PeerID(nostr_: meshContact.publicKeyHex)
+        runtime.chatViewModel.registerGeoDMGeohash("u4pruy", for: geoID)
+        runtime.chatViewModel.registerNostrKeyMapping(meshContact.publicKeyHex, for: geoID)
+        runtime.chatViewModel.nostrPeerRouteStore.upsert(
+            noisePublicKey: noiseKey, nostrPubkey: meshContact.publicKeyHex, nickname: "mesh contact"
+        )
+        let offlineHandoff = PushAuthenticatedHandoff(
+            id: "before-binding", recipientPubkeyHex: localIdentity.publicKeyHex,
+            senderPubkeyHex: meshContact.publicKeyHex, peerID: nil,
+            rumorID: "account-after-mesh", rumorTimestamp: nowSec,
+            decryptedContent: "hello over Nostr", storedAt: nowSec
+        )
+        let encryptedHandoff = PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+            [offlineHandoff], nostrPrivateKey: localIdentity.privateKey
+        )
+        let handoffBytes = try #require(encryptedHandoff)
+        defaults.set(handoffBytes, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString, userInfo: ["bitchat_handoff_id": "before-binding"]
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == stableID)
+        #expect(runtime.chatViewModel.privateMessages(for: stableID).map(\.id) == ["account-after-mesh"])
+        #expect(runtime.chatViewModel.privateMessages(for: geoID).isEmpty)
+        #expect(runtime.chatViewModel.geohashForGeoDM(geoID) == "u4pruy")
     }
 
     @Test func effectiveGatewayURLPinsDefaultWhenCustomOverridesDisallowed() throws {
@@ -1054,8 +1144,20 @@ struct PushWakeupServiceTests {
         )
         #expect(defaults.bool(forKey: PushNotificationExtensionBridge.hidePreviewsKey) == true)
         #expect(defaults.bool(forKey: PushNotificationExtensionBridge.persistHistoryKey) == false)
-        #expect(defaults.dictionary(forKey: PushNotificationExtensionBridge.peerNamesKey)?["aa"] as? String == "Alice")
-        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.mutedPubkeysKey) == ["cc"])
+        // Contact names, peer IDs, blocklists, and mutes must be AEAD-sealed — never stored in plaintext.
+        #expect(defaults.dictionary(forKey: PushNotificationExtensionBridge.peerNamesKey) == nil)
+        #expect(defaults.dictionary(forKey: PushNotificationExtensionBridge.peerIDsKey) == nil)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.blockedPubkeysKey) == nil)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.mutedPubkeysKey) == nil)
+        let sealedMetadata = defaults.data(forKey: PushNotificationExtensionBridge.sealedMetadataKey)
+        #expect(sealedMetadata != nil)
+        let openedMetadata = sealedMetadata.flatMap {
+            NotificationServiceProcessor.openMetadata($0, nostrPrivateKey: privKey)
+        }
+        #expect(openedMetadata?.peerNames["aa"] == "Alice")
+        #expect(openedMetadata?.peerIDs["aa"] == "0123456789abcdef")
+        #expect(openedMetadata?.blockedPubkeys == ["bb"])
+        #expect(openedMetadata?.mutedPubkeys == ["cc"])
 
         // Disabling persistPrivateHistory must prune content-bearing handoffs while keeping metadata-only handoffs.
         let pruned = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
@@ -1074,9 +1176,100 @@ struct PushWakeupServiceTests {
         #expect(kept?.id == "metadata-only")
 
         PushNotificationExtensionBridge.clearAll(in: defaults)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.sealedMetadataKey) == nil)
         #expect(defaults.dictionary(forKey: PushNotificationExtensionBridge.peerNamesKey) == nil)
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.blockedPubkeysKey) == nil)
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.mutedPubkeysKey) == nil)
+    }
+
+    @Test @MainActor func syncExtensionBridgeIfAvailableUsesInjectedFavoritesBlocklistAndMutes() async throws {
+        let localIdentity = try NostrIdentity.generate()
+        let aliceIdentity = try NostrIdentity.generate()
+        let bobIdentity = try NostrIdentity.generate()
+        let charlieIdentity = try NostrIdentity.generate()
+
+        let suiteName = "push-ext-sync-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PushWakeupSettings.setEnabled(true, in: defaults)
+        let aliceNoiseKey = Data(repeating: 0xA1, count: 32)
+        let bobNoiseKey = Data(repeating: 0xB2, count: 32)
+        let alicePeerID = PeerID(hexData: aliceNoiseKey)
+        let bobFingerprint = bobNoiseKey.sha256Fingerprint()
+        let charliePeerID = PeerID(str: "0011223344556677")
+
+        _ = InboxMutedChats.toggle(alicePeerID.id, in: defaults)
+        _ = InboxMutedChats.toggle(charliePeerID.id, in: defaults)
+
+        let favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
+            aliceNoiseKey: .init(
+                peerNoisePublicKey: aliceNoiseKey,
+                peerNostrPublicKey: aliceIdentity.npub,
+                peerNickname: "alice",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: Date(),
+                lastUpdated: Date()
+            ),
+            bobNoiseKey: .init(
+                peerNoisePublicKey: bobNoiseKey,
+                peerNostrPublicKey: bobIdentity.publicKeyHex.uppercased(),
+                peerNickname: "bob",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(),
+                lastUpdated: Date()
+            )
+        ]
+
+        let stealthFlag = MutableFlag(false)
+        let syncedPayloads = MutableBox<[PushWakeupService.ExtensionBridgeSyncPayload]>([])
+        let service = PushWakeupService(
+            keychain: PreviewKeychainManager(),
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { stealthFlag.value },
+                performRequest: { req in
+                    (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                currentNostrIdentity: { localIdentity },
+                requestSystemPushRegistration: {},
+                favorites: { favorites },
+                blockedNostrPubkeys: { [String(repeating: "c", count: 64)] },
+                syncExtensionBridge: { payload in
+                    var current = syncedPayloads.value
+                    current.append(payload)
+                    syncedPayloads.value = current
+                },
+                now: { Date() }
+            )
+        )
+
+        service.configureExtensionSyncProviders(
+            blockedNostrPubkeys: { [String(repeating: "d", count: 64).uppercased()] },
+            isFingerprintBlocked: { $0 == bobFingerprint },
+            nostrKeyMapping: { [charliePeerID: charlieIdentity.publicKeyHex] }
+        )
+
+        let payload = try #require(syncedPayloads.value.last)
+        #expect(payload.nostrPrivateKey == localIdentity.privateKey)
+        #expect(payload.peerNames[aliceIdentity.publicKeyHex.lowercased()] == "alice")
+        #expect(payload.peerNames[bobIdentity.publicKeyHex.lowercased()] == "bob")
+        #expect(payload.peerIDs[aliceIdentity.publicKeyHex.lowercased()] == alicePeerID.id)
+        #expect(Set(payload.blockedPubkeys).contains(bobIdentity.publicKeyHex.lowercased()))
+        #expect(Set(payload.blockedPubkeys).contains(String(repeating: "d", count: 64)))
+        #expect(Set(payload.mutedPubkeys).contains(aliceIdentity.publicKeyHex.lowercased()))
+        #expect(Set(payload.mutedPubkeys).contains(charlieIdentity.publicKeyHex.lowercased()))
+
+        // Stealth mode suppresses extension sync completely.
+        let countBeforeStealth = syncedPayloads.value.count
+        stealthFlag.value = true
+        service.syncExtensionBridgeIfAvailable()
+        #expect(syncedPayloads.value.count == countBeforeStealth)
     }
 }
 

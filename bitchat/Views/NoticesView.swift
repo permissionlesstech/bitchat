@@ -272,6 +272,7 @@ struct NoticesView: View {
         static let retry = String(localized: "location_notes.action.retry")
         static let dismissError = String(localized: "location_notes.action.dismiss")
 
+        @MainActor
         static func fades(_ expiresAt: Date) -> String {
             String(
                 format: String(localized: "notices.fades", defaultValue: "fades %@", comment: "Shown on notices with an expiry; placeholder is a localized relative time like 'in 23h'"),
@@ -791,17 +792,8 @@ private struct NoticesList: View {
     private func delete(_ item: NoticeItem) {
         switch item.source {
         case .board(let post):
-            // Tombstones the board post and retracts the bridged Nostr copy.
-            board.deletePost(post)
-            // Post-relaunch fallback: if the in-memory bridgedEventIDs map was
-            // lost across restart and our own bridged kind-1 copy is loaded,
-            // delete it too so it does not reappear once the board copy vanishes.
-            if let notesManager,
-               let bridgedNote = notesManager.notes.first(where: {
-                   notesManager.isOwnNote($0) && UnifiedNotices.isBridgedCopy(post: post, note: $0)
-               }) {
-                notesManager.delete(note: bridgedNote)
-            }
+            // Tombstones the board post and asks to delete its bridged Nostr copy.
+            board.deletePost(post, notesManager: notesManager)
         case .nostr(let note):
             notesManager?.delete(note: note)
         }

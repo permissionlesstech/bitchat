@@ -29,14 +29,14 @@ import Foundation
 /// is not possible (the recipient cannot distinguish them), so the window is
 /// kept short and fixed.
 final class LocalPrekeyStore {
-    struct Record: Codable {
+    struct Record: Codable, Equatable, Sendable {
         let id: UInt32
         let privateKey: Data
         let createdAt: Date
         var consumedAt: Date?
     }
 
-    private struct Persisted: Codable {
+    private struct Persisted: Codable, Equatable, Sendable {
         var records: [Record]
         var nextID: UInt32
         var generatedAt: UInt64
@@ -52,9 +52,11 @@ final class LocalPrekeyStore {
         /// sender seals to a bundle that stale (see
         /// `PrekeyBundleStore.Limits.maxBundleAgeForSealingSeconds`).
         static let unconsumedRetentionSeconds: TimeInterval = 30 * 24 * 60 * 60
+        static let maxSerializedBytes = 64 * 1024
+        static let maxSerializedRecords = 256
     }
 
-    private static let keychainKey = "prekeysV1"
+    static let keychainKey = "prekeysV1"
 
     private let keychain: KeychainManagerProtocol
     private let now: () -> Date
@@ -100,7 +102,7 @@ final class LocalPrekeyStore {
             let date = now()
             guard let record = records.first(where: { $0.id == id }) else { return nil }
             if let consumedAt = record.consumedAt,
-               date.timeIntervalSince(consumedAt) > Policy.consumedGraceSeconds {
+               elapsed(since: consumedAt, now: date) > Policy.consumedGraceSeconds {
                 return nil
             }
             return try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: record.privateKey)
@@ -161,6 +163,109 @@ final class LocalPrekeyStore {
         }
     }
 
+    // MARK: - Portable Snapshot & Restore Hygiene
+
+    /// Validates a serialized `prekeysV1` snapshot before backup seal/open or
+    /// device-link import accepts it.
+    static func isValidSerialized(_ data: Data) -> Bool {
+        decodeValidated(data) != nil
+    }
+
+    /// Exports the current serialized `prekeysV1` store for identity backup or
+    /// multi-device linking, optionally minting the initial batch first so
+    /// primary and linked devices start from the exact same prekey set.
+    func exportSerialized(mintIfNeeded: Bool = true) -> Data? {
+        queue.sync {
+            guard loadLocked() else { return nil }
+            if mintIfNeeded {
+                _ = replenishLocked()
+            }
+            let persisted = Persisted(records: records, nextID: nextID, generatedAt: generatedAt)
+            return try? JSONEncoder().encode(persisted)
+        }
+    }
+
+    /// Replaces the local prekey store with a validated snapshot from an
+    /// encrypted backup or linked primary device.
+    @discardableResult
+    func importSerialized(_ data: Data) -> Bool {
+        guard let decoded = Self.decodeValidated(data) else { return false }
+        return queue.sync {
+            let maxRecordID = decoded.records.map(\.id).max()
+            let minNextID = maxRecordID.map { $0 &+ 1 } ?? 0
+            records = decoded.records
+            nextID = max(decoded.nextID, minNextID)
+            generatedAt = decoded.generatedAt
+            loaded = true
+            return persistLocked()
+        }
+    }
+
+    /// Wipes any pre-restore device-local `prekeysV1` keys and mints a fresh
+    /// batch under a strictly monotonic `generatedAt` stamp when restoring an
+    /// older backup that did not include `prekeysV1`.
+    @discardableResult
+    func resetAndRegenerate(minimumGeneratedAt: UInt64 = 0) -> Bool {
+        queue.sync {
+            var existingFloor: UInt64 = generatedAt
+            if let existingData = keychain.getIdentityKey(forKey: Self.keychainKey),
+               let existingPersisted = try? JSONDecoder().decode(Persisted.self, from: existingData) {
+                existingFloor = max(existingFloor, existingPersisted.generatedAt)
+            }
+            records.removeAll()
+            nextID = 0
+            _ = keychain.deleteIdentityKey(forKey: Self.keychainKey)
+
+            let date = now()
+            let nowMillis = UInt64(max(0, date.timeIntervalSince1970 * 1000))
+            let maxAllowedFutureMillis = nowMillis &+ UInt64(max(0, PrekeyBundleStore.Limits.maxFutureClockSkewSeconds * 1000)) - 1_000
+            let rawFloor = max(existingFloor, minimumGeneratedAt)
+            let clampedFloor = min(rawFloor, maxAllowedFutureMillis)
+
+            for _ in 0..<Policy.batchSize {
+                let key = Curve25519.KeyAgreement.PrivateKey()
+                records.append(Record(id: nextID, privateKey: key.rawRepresentation, createdAt: date, consumedAt: nil))
+                nextID &+= 1
+            }
+            generatedAt = rawFloor > 0 ? max(nowMillis, clampedFloor &+ 1) : max(nowMillis, 1)
+            loaded = true
+            return persistLocked()
+        }
+    }
+
+    private static func decodeValidated(_ data: Data) -> Persisted? {
+        guard !data.isEmpty,
+              data.count <= Policy.maxSerializedBytes,
+              let decoded = try? JSONDecoder().decode(Persisted.self, from: data),
+              decoded.records.count <= Policy.maxSerializedRecords else {
+            return nil
+        }
+        var seenIDs = Set<UInt32>()
+        seenIDs.reserveCapacity(decoded.records.count)
+        for record in decoded.records {
+            guard seenIDs.insert(record.id).inserted,
+                  record.privateKey.count == PrekeyBundle.keyLength,
+                  let privateKey = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: record.privateKey),
+                  (try? NoiseHandshakeState.validatePublicKey(privateKey.publicKey.rawRepresentation)) != nil else {
+                return nil
+            }
+        }
+        return decoded
+    }
+
+    /// Age of a persisted stamp. A stamp further ahead than the skew
+    /// `PrekeyBundleStore` already accepts is not a live window: the clock
+    /// stepped back, and `now - stamp` would stay negative until wall time
+    /// caught up. A smaller gap is normal between two devices.
+    private func elapsed(since stamp: Date, now: Date) -> TimeInterval {
+        let delta = now.timeIntervalSince(stamp)
+        if delta >= 0 { return delta }
+        if -delta > PrekeyBundleStore.Limits.maxFutureClockSkewSeconds {
+            return .infinity
+        }
+        return 0
+    }
+
     // MARK: - Internals (call only on `queue`)
 
     private func replenishLocked() -> Bool {
@@ -172,9 +277,9 @@ final class LocalPrekeyStore {
         let unconsumedBefore = records.filter { $0.consumedAt == nil }.count
         records.removeAll { record in
             if let consumedAt = record.consumedAt {
-                return date.timeIntervalSince(consumedAt) > Policy.consumedGraceSeconds
+                return elapsed(since: consumedAt, now: date) > Policy.consumedGraceSeconds
             }
-            return date.timeIntervalSince(record.createdAt) > Policy.unconsumedRetentionSeconds
+            return elapsed(since: record.createdAt, now: date) > Policy.unconsumedRetentionSeconds
         }
         // Only a change to the *unconsumed* set alters the published bundle;
         // grace-expired consumed keys were never in it.
@@ -192,7 +297,7 @@ final class LocalPrekeyStore {
             SecureLogger.debug("🔑 Replenished one-time prekeys (unconsumed was \(unconsumed))", category: .security)
         }
 
-        if bundleChanged || records.count != recordsBefore { persistLocked() }
+        if bundleChanged || records.count != recordsBefore { _ = persistLocked() }
         return bundleChanged
     }
 
@@ -217,7 +322,9 @@ final class LocalPrekeyStore {
             }
             return true
         case .itemNotFound:
-            loaded = true
+            // Leave `loaded = false` until a persist or wipe occurs so a store
+            // probed before `snapshotCurrentIdentity` / `createLinkOffer` mints
+            // `prekeysV1` picks up the newly persisted prekey batch on next use.
             return true
         case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
             // Leave `loaded = false` so a subsequent unlocked call retries,
@@ -230,14 +337,18 @@ final class LocalPrekeyStore {
         }
     }
 
-    private func persistLocked() {
+    @discardableResult
+    private func persistLocked() -> Bool {
         let persisted = Persisted(records: records, nextID: nextID, generatedAt: generatedAt)
         guard let data = try? JSONEncoder().encode(persisted) else {
             SecureLogger.error("Failed to encode prekey store", category: .keychain)
-            return
+            return false
         }
         if !keychain.saveIdentityKey(data, forKey: Self.keychainKey) {
             SecureLogger.error("Failed to persist prekey store", category: .keychain)
+            return false
         }
+        loaded = true
+        return true
     }
 }

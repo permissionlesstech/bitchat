@@ -48,7 +48,7 @@ final class PublicMessagePipeline {
     weak var delegate: PublicMessagePipelineDelegate?
 
     private var buffer: [(message: BitchatMessage, conversationID: ConversationID)] = []
-    private var timer: Timer?
+    private nonisolated(unsafe) var timer: Timer?
     private let baseFlushInterval: TimeInterval
     private var dynamicFlushInterval: TimeInterval
     private var recentBatchSizes: [Int] = []
