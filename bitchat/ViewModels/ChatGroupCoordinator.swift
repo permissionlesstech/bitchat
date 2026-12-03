@@ -1358,8 +1358,8 @@ private extension ChatGroupCoordinator {
             self.inFlightKeyVersions.removeValue(forKey: key)
             let store = self.context.groupStore
             guard let pending = store.pendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint),
-                  pending.kind == kind, pending.epoch <= group.epoch,
-                  store.group(withID: group.groupID)?.epoch == group.epoch,
+                  pending.kind == kind, pending.epoch <= version.epoch,
+                  store.group(withID: group.groupID)?.epoch == version.epoch,
                   store.key(forGroupID: group.groupID) == version.key else { return }
             if accepted {
                 store.clearPendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint)
