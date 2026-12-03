@@ -140,7 +140,10 @@ private final class MockChatGroupContext: ChatGroupContext {
     func startPrivateChat(with peerID: PeerID) { selectedPrivateChatPeer = peerID }
     func endPrivateChat() { endPrivateChatCount += 1 }
     func addSystemMessage(_ content: String) { systemMessages.append(content) }
-    func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {}
+    private(set) var localPrivateSystemMessages: [(content: String, peerID: PeerID)] = []
+    func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {
+        localPrivateSystemMessages.append((content, peerID))
+    }
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {
         notifiedMessages.append((senderName, message, peerID))
     }
@@ -973,6 +976,42 @@ struct ChatGroupCoordinatorContextTests {
         let created = try #require(context.groupStore.groups.first)
         #expect(created.members.contains { $0.fingerprint == member.fingerprint && $0.nostrPubkeyHex == contactNostrHex })
         #expect(context.sentNostrInvitesByPubkey.map(\.pubkeyHex) == [contactNostrHex])
+    }
+
+    @Test
+    func createGroupShowsEachFailedInitialInviteInTheNewGroupChat() throws {
+        let context = MockChatGroupContext(identity: creator)
+        let coordinator = ChatGroupCoordinator(context: context)
+        // Known identity, but no mesh link and no Nostr key (it left Bluetooth range).
+        let gone = TestIdentity(seed: 0xB3, nickname: "gone")
+        context.cryptoIdentitiesByPeerID[gone.peerID] = (gone.fingerprint, gone.member.signingKey)
+        context.peerNicknamesByPeerID[gone.peerID] = gone.nickname
+        // Reachable over Nostr, so this invite succeeds.
+        context.cryptoIdentitiesByPeerID[member.peerID] = (member.fingerprint, member.member.signingKey)
+        context.peerNicknamesByPeerID[member.peerID] = member.nickname
+        context.nostrPubkeyHexByFingerprint[member.fingerprint] = String(repeating: "a1", count: 32)
+        // No verified identity at all.
+        let unknown = TestIdentity(seed: 0xB4, nickname: "unknown")
+        context.peerNicknamesByPeerID[unknown.peerID] = unknown.nickname
+
+        let result = coordinator.createGroup(
+            named: "crew",
+            initialMemberPeerIDs: [gone.peerID, member.peerID, unknown.peerID]
+        )
+
+        guard case .success = result else {
+            Issue.record("Expected the group to be created, got \(result)")
+            return
+        }
+        let group = try #require(context.groupStore.groups.first)
+        #expect(Set(group.members.map(\.fingerprint)) == [creator.fingerprint, member.fingerprint])
+        let expected = [
+            String(format: String(localized: "system.group.peer_not_connected"), locale: .current, gone.nickname),
+            String(format: String(localized: "system.group.peer_identity_unknown"), locale: .current, unknown.nickname)
+        ]
+        #expect(context.localPrivateSystemMessages.map(\.content) == expected)
+        #expect(context.localPrivateSystemMessages.allSatisfy { $0.peerID == group.peerID })
+        #expect(context.systemMessages.isEmpty)
     }
 
     @Test
