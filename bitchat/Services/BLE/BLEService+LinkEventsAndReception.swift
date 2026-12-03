@@ -1073,7 +1073,8 @@ extension BLEService {
             // Invalid or deleted posts must not spread; skip the relay step.
             guard handleBoardPost(packet, from: senderID) else { return }
         case .nostrCarrier:
-            handleNostrCarrier(packet, from: peerID)
+            // Rejected broadcast carriers must not spread, like voice frames.
+            guard handleNostrCarrier(packet, from: peerID) else { return }
 
         case .voiceFrame:
             // Rejected frames (unsigned/stale/spoofed) must not spread; skip

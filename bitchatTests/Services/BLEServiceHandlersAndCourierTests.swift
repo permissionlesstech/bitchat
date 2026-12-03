@@ -470,17 +470,32 @@ struct BLEServiceHandlersAndCourierTests {
         let signedUplink = try #require(client.signPacketForTest(unsignedUplink))
         gateway.handleNostrCarrier(signedUplink, from: client.myPeerID)
 
-        // 4. Broadcast carrier (recipientID == nil, unsigned) is delivered with directedToUs == false.
+        // 4. Broadcast junk is rejected, with a nil or an all-0xFF recipient.
+        for recipient in [Data(repeating: 0xFF, count: 8), nil] {
+            let junk = BitchatPacket(
+                type: MessageType.nostrCarrier.rawValue,
+                senderID: client.myPeerIDData,
+                recipientID: recipient,
+                timestamp: nowMs,
+                payload: Data("junk".utf8),
+                signature: nil,
+                ttl: 3
+            )
+            #expect(!gateway.handleNostrCarrier(junk, from: client.myPeerID))
+        }
+
+        // 5. A valid broadcast downlink (unsigned packet) is delivered with directedToUs == false.
+        let downlink = try BLECarrierRelayGateTests.payload(BLECarrierRelayGateTests.event())
         let broadcastPkt = BitchatPacket(
             type: MessageType.nostrCarrier.rawValue,
             senderID: client.myPeerIDData,
             recipientID: nil,
             timestamp: nowMs,
-            payload: Data("from-gateway".utf8),
+            payload: downlink,
             signature: nil,
             ttl: 3
         )
-        gateway.handleNostrCarrier(broadcastPkt, from: client.myPeerID)
+        #expect(gateway.handleNostrCarrier(broadcastPkt, from: client.myPeerID))
 
         let deliveredBoth = await TestHelpers.waitUntil(
             { received.count == 2 },
@@ -490,7 +505,7 @@ struct BLEServiceHandlersAndCourierTests {
         #expect(received[0].0 == Data("unsigned-uplink".utf8))
         #expect(received[0].1 == client.myPeerID)
         #expect(received[0].2 == true)
-        #expect(received[1].0 == Data("from-gateway".utf8))
+        #expect(received[1].0 == downlink)
         #expect(received[1].2 == false)
     }
 
