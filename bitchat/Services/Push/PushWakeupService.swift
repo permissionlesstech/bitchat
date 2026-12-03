@@ -59,6 +59,7 @@ final class PushWakeupService: ObservableObject {
         var isTorEnabled: @Sendable () -> Bool
         var awaitTorReady: @Sendable () async -> Bool
         var awaitTorReadyForPanic: @Sendable () async -> Bool
+        var withPanicTorSession: (@Sendable (@escaping @Sendable () async -> Void) async -> Void)?
         var isStealthMode: @Sendable () -> Bool
         var performRequest: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
         var performPanicRevocationRequest: (@Sendable (URLRequest, Bool) async throws -> (Data, HTTPURLResponse))?
@@ -75,6 +76,7 @@ final class PushWakeupService: ObservableObject {
             isTorEnabled: @escaping @Sendable () -> Bool,
             awaitTorReady: @escaping @Sendable () async -> Bool,
             awaitTorReadyForPanic: (@Sendable () async -> Bool)? = nil,
+            withPanicTorSession: (@Sendable (@escaping @Sendable () async -> Void) async -> Void)? = nil,
             isStealthMode: @escaping @Sendable () -> Bool,
             performRequest: @escaping @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse),
             performPanicRevocationRequest: (@Sendable (URLRequest, Bool) async throws -> (Data, HTTPURLResponse))? = nil,
@@ -104,6 +106,7 @@ final class PushWakeupService: ObservableObject {
             self.isTorEnabled = isTorEnabled
             self.awaitTorReady = awaitTorReady
             self.awaitTorReadyForPanic = awaitTorReadyForPanic ?? awaitTorReady
+            self.withPanicTorSession = withPanicTorSession
             self.isStealthMode = isStealthMode
             self.performRequest = performRequest
             self.performPanicRevocationRequest = performPanicRevocationRequest
@@ -136,6 +139,17 @@ final class PushWakeupService: ObservableObject {
                 }
                 guard isReadyOrStarting else { return false }
                 return await TorManager.shared.awaitReady(timeout: 15.0)
+            },
+            withPanicTorSession: { work in
+                let holdID = await MainActor.run {
+                    NetworkActivationService.shared.beginTemporaryTorForPanicRevocation()
+                }
+                await work()
+                if let holdID {
+                    await MainActor.run {
+                        NetworkActivationService.shared.endTemporaryTorForPanicRevocation(holdID)
+                    }
+                }
             },
             isStealthMode: {
                 PrivacyModeSettings.mode == .stealth
@@ -477,11 +491,18 @@ final class PushWakeupService: ObservableObject {
         guard let plan, plan.torEnabled else { return }
         let deps = dependencies
         Task.detached(priority: .utility) {
-            guard await deps.awaitTorReadyForPanic() else { return }
-            if let performPanic = deps.performPanicRevocationRequest {
-                _ = try? await performPanic(plan.request, true)
+            let runRevocation: @Sendable () async -> Void = {
+                guard await deps.awaitTorReadyForPanic() else { return }
+                if let performPanic = deps.performPanicRevocationRequest {
+                    _ = try? await performPanic(plan.request, true)
+                } else {
+                    _ = try? await deps.performRequest(plan.request)
+                }
+            }
+            if let withPanicTorSession = deps.withPanicTorSession {
+                await withPanicTorSession(runRevocation)
             } else {
-                _ = try? await deps.performRequest(plan.request)
+                await runRevocation()
             }
         }
     }
