@@ -32,7 +32,10 @@ struct MessageRateLimiterTests {
         // skip every refill, so the sender stayed blocked.
         let stepped = Date(timeIntervalSince1970: 9_000)
         #expect(!limiter.allow(senderKey: "s", contentKey: "c3", now: stepped))
-        let later = stepped.addingTimeInterval(20_000)
+        // 10_000s later the rebased bucket has refilled. The original
+        // stamp at 10_000 has only added 0.9 of a token, so this still fails
+        // without the reset.
+        let later = Date(timeIntervalSince1970: 19_000)
         #expect(limiter.allow(senderKey: "s", contentKey: "c4", now: later))
     }
 
