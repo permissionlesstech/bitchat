@@ -219,6 +219,7 @@ enum CashuTokenDecoder {
         }
         var total: Int64 = 0
         var sawAmount = false
+        var hasMalformedProof = false
         var mintHost: String?
         for entry in entries {
             if mintHost == nil, let mint = entry["mint"] as? String {
@@ -226,12 +227,14 @@ enum CashuTokenDecoder {
             }
             guard let proofs = entry["proofs"] as? [[String: Any]], !proofs.isEmpty else {
                 if strict { return nil }
+                hasMalformedProof = true
                 continue
             }
             for proof in proofs {
                 guard let value = parseJSONIntegerAmount(proof["amount"]),
                       value <= maxAmount else {
                     if strict { return nil }
+                    hasMalformedProof = true
                     continue
                 }
                 total += value
@@ -243,7 +246,7 @@ enum CashuTokenDecoder {
         if strict, parsedUnit.isInvalid { return nil }
         return TokenInfo(
             version: "A",
-            amount: (sawAmount && !parsedUnit.isInvalid) ? Int(total) : nil,
+            amount: (sawAmount && !hasMalformedProof && !parsedUnit.isInvalid) ? Int(total) : nil,
             unit: parsedUnit.value,
             mintHost: mintHost,
             memo: sanitizedMemo(obj["memo"] as? String)
@@ -262,6 +265,7 @@ enum CashuTokenDecoder {
         var memo: String?
         var total: Int64 = 0
         var sawAmount = false
+        var hasMalformedProof = false
         for (key, value) in pairs {
             guard case .text(let name, _) = key else { continue }
             switch (name, value) {
@@ -274,17 +278,19 @@ enum CashuTokenDecoder {
             case ("d", .text(let d, _)):
                 memo = sanitizedMemo(d)
             case ("t", .array(let groups)):
-                for value in groups {
-                    guard case .map(let group) = value,
+                for groupValue in groups {
+                    guard case .map(let group) = groupValue,
                           case .array(let proofs)? = cborValue("p", in: group), !proofs.isEmpty else {
                         if strict { return nil }
+                        hasMalformedProof = true
                         continue
                     }
-                    for value in proofs {
-                        guard case .map(let proof) = value,
+                    for proofValue in proofs {
+                        guard case .map(let proof) = proofValue,
                               case .uint(let amount)? = cborValue("a", in: proof),
                               amount > 0, amount <= UInt64(maxAmount) else {
                             if strict { return nil }
+                            hasMalformedProof = true
                             continue
                         }
                         total += Int64(amount)
@@ -299,7 +305,7 @@ enum CashuTokenDecoder {
         if strict, parsedUnit.isInvalid { return nil }
         return TokenInfo(
             version: "B",
-            amount: (sawAmount && !parsedUnit.isInvalid) ? Int(total) : nil,
+            amount: (sawAmount && !hasMalformedProof && !parsedUnit.isInvalid) ? Int(total) : nil,
             unit: parsedUnit.value,
             mintHost: mintHost,
             memo: memo

@@ -199,18 +199,19 @@ struct CashuTokenDecoderTests {
     }
 
     @Test func v3RejectsNonsenseAmounts() throws {
-        // Negative and absurd amounts must not poison the sum
+        // Negative or malformed proofs must not produce a misleading partial sum.
         let json: [String: Any] = [
             "token": [[
                 "mint": "https://mint.example.com",
                 "proofs": [
-                    ["amount": -5, "id": "x", "secret": "s", "C": "c"],
-                    ["amount": 3, "id": "x", "secret": "s", "C": "c"]
+                    ["amount": -5, "id": "x", "secret": "s1", "C": "c"],
+                    ["amount": 3, "id": "x", "secret": "s2", "C": "c"]
                 ]
             ] as [String: Any]]
         ]
         let token = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: json))
-        #expect(CashuTokenDecoder.decode(token)?.amount == 3)
+        #expect(CashuTokenDecoder.decode(token)?.amount == nil)
+        #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
     }
 
     @Test func v3MemoIsSanitizedForDisplay() {
@@ -576,7 +577,7 @@ struct CashuTokenDecoderTests {
             for proofs in ["\(valid),\(malformed)", "\(malformed),\(valid)"] {
                 let json = "{\"token\":[{\"proofs\":[\(proofs)]}]}"
                 let token = "cashuA" + base64URL(Data(json.utf8))
-                #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+                #expect(CashuTokenDecoder.decode(token)?.amount == nil)
                 #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
             }
         }
@@ -587,7 +588,7 @@ struct CashuTokenDecoderTests {
         for malformed in ["{}", "{\"proofs\":[]}", "{\"proofs\":1}", "{\"proofs\":[1]}"] {
             for entries in ["\(valid),\(malformed)", "\(malformed),\(valid)"] {
                 let token = "cashuA" + base64URL(Data("{\"token\":[\(entries)]}".utf8))
-                #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+                #expect(CashuTokenDecoder.decode(token)?.amount == nil)
                 #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
             }
         }
@@ -606,7 +607,7 @@ struct CashuTokenDecoderTests {
                 let group = CBOREncode.map([("p", CBOREncode.array(proofs))])
                 let payload = CBOREncode.map([("t", CBOREncode.array([group]))])
                 let token = "cashuB" + base64URL(Data(payload))
-                #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+                #expect(CashuTokenDecoder.decode(token)?.amount == nil)
                 #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
             }
         }
@@ -624,7 +625,7 @@ struct CashuTokenDecoderTests {
             for groups in [[valid, malformed], [malformed, valid]] {
                 let payload = CBOREncode.map([("t", CBOREncode.array(groups))])
                 let token = "cashuB" + base64URL(Data(payload))
-                #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+                #expect(CashuTokenDecoder.decode(token)?.amount == nil)
                 #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
             }
         }
