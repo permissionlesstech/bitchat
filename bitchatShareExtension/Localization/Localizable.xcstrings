@@ -1,681 +1,1911 @@
 {
-  "sourceLanguage" : "en",
-  "strings" : {
-    "share.fallback.shared_link_title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "رابط مشترك",
-            "comment" : "Fallback title when saving a shared link"
+  "sourceLanguage": "en",
+  "strings": {
+    "share.fallback.shared_link_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የተጋራ አገናኝ"
           }
         },
-        "bn" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "শেয়ার করা লিঙ্ক"
+        "ar": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "رابط مشترك"
           }
         },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "geteilter link",
-            "comment" : "Fallback title when saving a shared link"
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "paylaşılan keçid"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "shared Link",
-            "comment" : "Fallback title when saving a shared link"
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "перададзеная спасылка"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "enlace compartido",
-            "comment" : "Fallback title when saving a shared link"
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "споделен линк"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "پیوند اشتراک‌گذاری‌شده"
+        "bn": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "শেয়ার করা লিঙ্ক"
           }
         },
-        "fil" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "naibahaging link"
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "بەستەری هاوبەشکراو"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "lien partagé",
-            "comment" : "Fallback title when saving a shared link"
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "sdílený odkaz"
           }
         },
-        "he" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "קישור משותף",
-            "comment" : "Fallback title when saving a shared link"
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "delt link"
           }
         },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "शेयर किया गया लिंक"
+        "de": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "geteilter link"
           }
         },
-        "id" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "tautan dibagikan",
-            "comment" : "Fallback title when saving a shared link"
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "κοινοποιημένος σύνδεσμος"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "link condiviso",
-            "comment" : "Fallback title when saving a shared link"
+        "en": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "shared Link"
           }
         },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "共有リンク",
-            "comment" : "Fallback title when saving a shared link"
+        "es": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "enlace compartido"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "공유된 링크",
-            "comment" : "Fallback title when saving a shared link"
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enlace compartido"
           }
         },
-        "ms" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "pautan dikongsi"
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پیوند اشتراک‌گذاری‌شده"
           }
         },
-        "ne" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "साझा गरिएको लिङ्क",
-            "comment" : "Fallback title when saving a shared link"
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "jaettu linkki"
           }
         },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "gedeelde link"
+        "fil": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "naibahaging link"
           }
         },
-        "pl" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "udostępniony link"
+        "fr": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "lien partagé"
           }
         },
-        "pt" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "ligação partilhada"
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "શેર કરેલી લિંક"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "link compartilhado",
-            "comment" : "Fallback title when saving a shared link"
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "hanyar da aka raba"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "поделился ссылкой",
-            "comment" : "Fallback title when saving a shared link"
+        "he": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "קישור משותף"
           }
         },
-        "sv" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "delad länk"
+        "hi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "शेयर किया गया लिंक"
           }
         },
-        "ta" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "பகிரப்பட்ட இணைப்பு"
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "dijeljena poveznica"
           }
         },
-        "th" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "ลิงก์ที่แชร์"
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "megosztott link"
           }
         },
-        "tr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "paylaşılan bağlantı",
-            "comment" : "Fallback title when saving a shared link"
+        "id": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "tautan dibagikan"
           }
         },
-        "uk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "спільне посилання",
-            "comment" : "Fallback title when saving a shared link"
+        "it": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "link condiviso"
           }
         },
-        "ur" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "شیئر کردہ لنک"
+        "ja": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "共有リンク"
           }
         },
-        "vi" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "liên kết đã chia sẻ"
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "გაზიარებული ბმული"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "分享的链接",
-            "comment" : "Fallback title when saving a shared link"
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "бөлісілген сілтеме"
           }
         },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "分享的連結"
-          }
-        }
-      }
-    },
-    "share.status.no_shareable_content" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "لا محتوى قابلاً للمشاركة",
-            "comment" : "Shown when provided content cannot be shared"
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "តំណដែលបានចែករំលែក"
           }
         },
-        "bn" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "শেয়ার করার মতো কোনো কনটেন্ট নেই"
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಹಂಚಿದ ಲಿಂಕ್"
           }
         },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "kein teilbarer inhalt",
-            "comment" : "Shown when provided content cannot be shared"
+        "ko": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "공유된 링크"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "no shareable content",
-            "comment" : "Shown when provided content cannot be shared"
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "പങ്കിട്ട ലിങ്ക്"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "sin contenido que se pueda compartir",
-            "comment" : "Shown when provided content cannot be shared"
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "शेअर केलेली लिंक"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "محتوای قابل اشتراک‌گذاری وجود ندارد"
+        "ms": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "pautan dikongsi"
           }
         },
-        "fil" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "walang maibabahaging nilalaman"
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "မျှဝေထားသော လင့်ခ်"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "aucun contenu partageable",
-            "comment" : "Shown when provided content cannot be shared"
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "delt lenke"
           }
         },
-        "he" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "אין תוכן שניתן לשתף",
-            "comment" : "Shown when provided content cannot be shared"
+        "ne": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "साझा गरिएको लिङ्क"
           }
         },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "शेयर करने योग्य कोई सामग्री नहीं"
+        "nl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "gedeelde link"
           }
         },
-        "id" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "tidak ada konten yang bisa dibagikan",
-            "comment" : "Shown when provided content cannot be shared"
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਸਾਂਝਾ ਕੀਤਾ ਲਿੰਕ"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "nessun contenuto condivisibile",
-            "comment" : "Shown when provided content cannot be shared"
+        "pl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "udostępniony link"
           }
         },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "共有可能なコンテンツがありません",
-            "comment" : "Shown when provided content cannot be shared"
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "شریک شوی لینک"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "공유할 수 있는 내용이 없습니다",
-            "comment" : "Shown when provided content cannot be shared"
+        "pt-BR": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "link compartilhado"
           }
         },
-        "ms" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "tiada kandungan yang boleh dikongsi"
+        "pt-PT": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "ligação partilhada"
           }
         },
-        "ne" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "बाँड्न मिल्ने सामग्री छैन",
-            "comment" : "Shown when provided content cannot be shared"
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "link partajat"
           }
         },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "geen deelbare inhoud"
+        "ru": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "поделился ссылкой"
           }
         },
-        "pl" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "brak treści do udostępnienia"
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "බෙදාගත් සබැඳිය"
           }
         },
-        "pt" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "sem conteúdo partilhável"
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "дељени линк"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "nenhum conteúdo compartilhável",
-            "comment" : "Shown when provided content cannot be shared"
+        "sv": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "delad länk"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "нет подходящего контента",
-            "comment" : "Shown when provided content cannot be shared"
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "kiungo kilichoshirikiwa"
           }
         },
-        "sv" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "inget delbart innehåll"
+        "ta": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "பகிரப்பட்ட இணைப்பு"
           }
         },
-        "ta" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "பகிரக்கூடிய உள்ளடக்கம் இல்லை"
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "షేర్ చేసిన లింక్"
           }
         },
-        "th" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "ไม่มีเนื้อหาที่แชร์ได้"
+        "th": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "ลิงก์ที่แชร์"
           }
         },
-        "tr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "paylaşılabilir içerik yok",
-            "comment" : "Shown when provided content cannot be shared"
+        "tr": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "paylaşılan bağlantı"
           }
         },
-        "uk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "нема відповідного контенту",
-            "comment" : "Shown when provided content cannot be shared"
+        "uk": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "спільне посилання"
           }
         },
-        "ur" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "شیئر کرنے کے قابل کوئی مواد نہیں"
+        "ur": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "شیئر کردہ لنک"
           }
         },
-        "vi" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "không có nội dung có thể chia sẻ"
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ulashilgan havola"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "没有可分享的素材",
-            "comment" : "Shown when provided content cannot be shared"
+        "vi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "liên kết đã chia sẻ"
           }
         },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "沒有可分享的素材"
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分享的連結"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "comment": "Fallback title when saving a shared link",
+            "state": "translated",
+            "value": "分享的链接"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "分享的連結"
           }
         }
       }
     },
-    "share.status.nothing_to_share" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "لا شيء لمشاركته",
-            "comment" : "Shown when the share extension receives no content"
+    "share.status.failed_to_save": {
+      "comment": "Shown when content cannot be staged for the main app",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ወደ bitchat ማስቀመጥ አልተቻለም"
           }
         },
-        "bn" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "শেয়ার করার কিছু নেই"
+        "ar": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "تعذر الحفظ في bitchat"
           }
         },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "nichts zum teilen",
-            "comment" : "Shown when the share extension receives no content"
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat tətbiqində yadda saxlamaq alınmadı"
           }
         },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "nothing to share",
-            "comment" : "Shown when the share extension receives no content"
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не ўдалося захаваць у bitchat"
           }
         },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "nada que compartir",
-            "comment" : "Shown when the share extension receives no content"
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не можа да се запази в bitchat"
           }
         },
-        "fa" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "چیزی برای اشتراک‌گذاری نیست"
+        "bn": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "bitchat-এ সংরক্ষণ করা যায়নি"
           }
         },
-        "fil" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "walang maibabahagi"
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "نەتوانرا لە bitchat هەڵبگیرێت"
           }
         },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "rien à partager",
-            "comment" : "Shown when the share extension receives no content"
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nepodařilo se uložit do bitchat"
           }
         },
-        "he" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "אין מה לשתף",
-            "comment" : "Shown when the share extension receives no content"
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kunne ikke gemme i bitchat"
           }
         },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "शेयर करने के लिए कुछ नहीं"
+        "de": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Konnte nicht in bitchat gespeichert werden"
           }
         },
-        "id" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "tidak ada yang bisa dibagikan",
-            "comment" : "Shown when the share extension receives no content"
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Δεν ήταν δυνατή η αποθήκευση στο bitchat"
           }
         },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "niente da condividere",
-            "comment" : "Shown when the share extension receives no content"
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save to bitchat"
           }
         },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "共有できるものがありません",
-            "comment" : "Shown when the share extension receives no content"
+        "es": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "No se pudo guardar en bitchat"
           }
         },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "공유할 내용이 없습니다",
-            "comment" : "Shown when the share extension receives no content"
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se pudo guardar en bitchat"
           }
         },
-        "ms" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "tiada apa-apa untuk dikongsi"
+        "fa": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "ذخیره در bitchat ممکن نشد"
           }
         },
-        "ne" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "बाँड्ने केही छैन",
-            "comment" : "Shown when the share extension receives no content"
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tallennus bitchat-sovellukseen epäonnistui"
           }
         },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "niets om te delen"
+        "fil": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Hindi ma-save sa bitchat"
           }
         },
-        "pl" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "nie ma nic do udostępnienia"
+        "fr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Impossible d’enregistrer dans bitchat"
           }
         },
-        "pt" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "nada para partilhar"
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat માં સાચવી શકાયું નહીં"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "nada para compartilhar",
-            "comment" : "Shown when the share extension receives no content"
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ba a iya adanawa zuwa bitchat ba"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "нечем поделиться",
-            "comment" : "Shown when the share extension receives no content"
+        "he": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "לא ניתן לשמור ב-bitchat"
           }
         },
-        "sv" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "inget att dela"
+        "hi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "bitchat में सेव नहीं किया जा सका"
           }
         },
-        "ta" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "பகிர எதுவும் இல்லை"
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spremanje u bitchat nije uspjelo"
           }
         },
-        "th" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "ไม่มีอะไรให้แชร์"
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nem sikerült menteni a bitchat alkalmazásba"
           }
         },
-        "tr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "paylaşılacak bir şey yok",
-            "comment" : "Shown when the share extension receives no content"
+        "id": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Tidak dapat menyimpan ke bitchat"
           }
         },
-        "uk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "нема чим ділитися",
-            "comment" : "Shown when the share extension receives no content"
+        "it": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Impossibile salvare in bitchat"
           }
         },
-        "ur" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "شیئر کرنے کے لیے کچھ نہیں"
+        "ja": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "bitchat に保存できませんでした"
           }
         },
-        "vi" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "không có gì để chia sẻ"
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat-ში შენახვა ვერ მოხერხდა"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "没有可分享的内容",
-            "comment" : "Shown when the share extension receives no content"
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat қолданбасына сақтау мүмкін болмады"
           }
         },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "沒有可分享的內容"
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មិនអាចរក្សាទុកក្នុង bitchat បានទេ"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat ನಲ್ಲಿ ಉಳಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "bitchat에 저장할 수 없습니다"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat-ലേക്ക് സംരക്ഷിക്കാനായില്ല"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat मध्ये जतन करता आले नाही"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Tidak dapat menyimpan ke bitchat"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat သို့ မသိမ်းဆည်းနိုင်ပါ"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kunne ikke lagre i bitchat"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "bitchat मा सुरक्षित गर्न सकिएन"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Kon niet opslaan in bitchat"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat ਵਿੱਚ ਸੁਰੱਖਿਅਤ ਨਹੀਂ ਕੀਤਾ ਜਾ ਸਕਿਆ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Nie udało się zapisać w bitchat"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "په bitchat کې خوندي نه شو"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Não foi possível salvar no bitchat"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Não foi possível guardar no bitchat"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nu s-a putut salva în bitchat"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Не удалось сохранить в bitchat"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat වෙත සුරැකීමට නොහැකි විය"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Чување у bitchat није успело"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Kunde inte spara i bitchat"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Haikuweza kuhifadhi kwenye bitchat"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "bitchat-இல் சேமிக்க முடியவில்லை"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat లో సేవ్ చేయలేకపోయాము"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "บันทึกไปยัง bitchat ไม่ได้"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "bitchat’e kaydedilemedi"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Не вдалося зберегти в bitchat"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "bitchat میں محفوظ نہیں ہو سکا"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat ga saqlab bo‘lmadi"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Không thể lưu vào bitchat"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法儲存至 bitchat"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "无法保存到 bitchat"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "無法儲存到 bitchat"
           }
         }
       }
     },
-    "share.status.failed_to_save" : {
-      "comment" : "Shown when content cannot be staged for the main app",
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : { "stringUnit" : { "state" : "needs_review", "value" : "تعذر الحفظ في bitchat" } },
-        "bn" : { "stringUnit" : { "state" : "needs_review", "value" : "bitchat-এ সংরক্ষণ করা যায়নি" } },
-        "de" : { "stringUnit" : { "state" : "needs_review", "value" : "Konnte nicht in bitchat gespeichert werden" } },
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Could not save to bitchat" } },
-        "es" : { "stringUnit" : { "state" : "needs_review", "value" : "No se pudo guardar en bitchat" } },
-        "fa" : { "stringUnit" : { "state" : "needs_review", "value" : "ذخیره در bitchat ممکن نشد" } },
-        "fil" : { "stringUnit" : { "state" : "needs_review", "value" : "Hindi ma-save sa bitchat" } },
-        "fr" : { "stringUnit" : { "state" : "needs_review", "value" : "Impossible d’enregistrer dans bitchat" } },
-        "he" : { "stringUnit" : { "state" : "needs_review", "value" : "לא ניתן לשמור ב-bitchat" } },
-        "hi" : { "stringUnit" : { "state" : "needs_review", "value" : "bitchat में सेव नहीं किया जा सका" } },
-        "id" : { "stringUnit" : { "state" : "needs_review", "value" : "Tidak dapat menyimpan ke bitchat" } },
-        "it" : { "stringUnit" : { "state" : "needs_review", "value" : "Impossibile salvare in bitchat" } },
-        "ja" : { "stringUnit" : { "state" : "needs_review", "value" : "bitchat に保存できませんでした" } },
-        "ko" : { "stringUnit" : { "state" : "needs_review", "value" : "bitchat에 저장할 수 없습니다" } },
-        "ms" : { "stringUnit" : { "state" : "needs_review", "value" : "Tidak dapat menyimpan ke bitchat" } },
-        "ne" : { "stringUnit" : { "state" : "needs_review", "value" : "bitchat मा सुरक्षित गर्न सकिएन" } },
-        "nl" : { "stringUnit" : { "state" : "needs_review", "value" : "Kon niet opslaan in bitchat" } },
-        "pl" : { "stringUnit" : { "state" : "needs_review", "value" : "Nie udało się zapisać w bitchat" } },
-        "pt" : { "stringUnit" : { "state" : "needs_review", "value" : "Não foi possível guardar no bitchat" } },
-        "pt-BR" : { "stringUnit" : { "state" : "needs_review", "value" : "Não foi possível salvar no bitchat" } },
-        "ru" : { "stringUnit" : { "state" : "needs_review", "value" : "Не удалось сохранить в bitchat" } },
-        "sv" : { "stringUnit" : { "state" : "needs_review", "value" : "Kunde inte spara i bitchat" } },
-        "ta" : { "stringUnit" : { "state" : "needs_review", "value" : "bitchat-இல் சேமிக்க முடியவில்லை" } },
-        "th" : { "stringUnit" : { "state" : "needs_review", "value" : "บันทึกไปยัง bitchat ไม่ได้" } },
-        "tr" : { "stringUnit" : { "state" : "needs_review", "value" : "bitchat’e kaydedilemedi" } },
-        "uk" : { "stringUnit" : { "state" : "needs_review", "value" : "Не вдалося зберегти в bitchat" } },
-        "ur" : { "stringUnit" : { "state" : "needs_review", "value" : "bitchat میں محفوظ نہیں ہو سکا" } },
-        "vi" : { "stringUnit" : { "state" : "needs_review", "value" : "Không thể lưu vào bitchat" } },
-        "zh-Hans" : { "stringUnit" : { "state" : "needs_review", "value" : "无法保存到 bitchat" } },
-        "zh-Hant" : { "stringUnit" : { "state" : "needs_review", "value" : "無法儲存到 bitchat" } }
+    "share.status.no_shareable_content": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ሊጋራ የሚችል ይዘት የለም"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "لا محتوى قابلاً للمشاركة"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "paylaşıla bilən məzmun yoxdur"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "няма змесціва для перадачы"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "няма съдържание за споделяне"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "শেয়ার করার মতো কোনো কনটেন্ট নেই"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هیچ ناوەڕۆکێکی گونجاو بۆ هاوبەشکردن نییە"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "žádný obsah ke sdílení"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "intet delbart indhold"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "kein teilbarer inhalt"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "δεν υπάρχει περιεχόμενο προς κοινοποίηση"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "no shareable content"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "sin contenido que se pueda compartir"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "no hay contenido para compartir"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "محتوای قابل اشتراک‌گذاری وجود ندارد"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ei jaettavaa sisältöä"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "walang maibabahaging nilalaman"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "aucun contenu partageable"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "શેર કરવા યોગ્ય કોઈ સામગ્રી નથી"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "babu abun da za a iya rabawa"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "אין תוכן שניתן לשתף"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "शेयर करने योग्य कोई सामग्री नहीं"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nema sadržaja za dijeljenje"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nincs megosztható tartalom"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "tidak ada konten yang bisa dibagikan"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "nessun contenuto condivisibile"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "共有可能なコンテンツがありません"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "გასაზიარებელი შიგთავსი არ არის"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "бөлісетін мазмұн жоқ"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "គ្មានខ្លឹមសារដែលអាចចែករំលែកបានទេ"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಹಂಚಿಕೊಳ್ಳಬಹುದಾದ ವಿಷಯವಿಲ್ಲ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "공유할 수 있는 내용이 없습니다"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "പങ്കിടാവുന്ന ഉള്ളടക്കമില്ല"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "शेअर करण्यायोग्य मजकूर नाही"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "tiada kandungan yang boleh dikongsi"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "မျှဝေနိုင်သော အကြောင်းအရာ မရှိပါ"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ikke noe delbart innhold"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "बाँड्न मिल्ने सामग्री छैन"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "geen deelbare inhoud"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਸਾਂਝਾ ਕਰਨ ਯੋਗ ਕੋਈ ਸਮੱਗਰੀ ਨਹੀਂ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "brak treści do udostępnienia"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "د شریکولو وړ منځپانګه نشته"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "nenhum conteúdo compartilhável"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "sem conteúdo partilhável"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "niciun conținut care poate fi partajat"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "нет подходящего контента"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "බෙදාගත හැකි අන්තර්ගතයක් නැත"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "нема садржаја за дељење"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "inget delbart innehåll"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "hakuna maudhui yanayoweza kushirikiwa"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "பகிரக்கூடிய உள்ளடக்கம் இல்லை"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "షేర్ చేయగల కంటెంట్ లేదు"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "ไม่มีเนื้อหาที่แชร์ได้"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "paylaşılabilir içerik yok"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "нема відповідного контенту"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "شیئر کرنے کے قابل کوئی مواد نہیں"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ulashish uchun kontent yo‘q"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "không có nội dung có thể chia sẻ"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有可供分享的內容"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "comment": "Shown when provided content cannot be shared",
+            "state": "translated",
+            "value": "没有可分享的素材"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "沒有可分享的素材"
+          }
+        }
       }
     },
-    "share.status.saved_for_review" : {
-      "comment" : "Shown after content is staged for review in the main app",
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ حُفظ في bitchat — افتح التطبيق للمراجعة" } },
-        "bn" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ bitchat-এ সংরক্ষিত — পর্যালোচনার জন্য অ্যাপটি খুলুন" } },
-        "de" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ In bitchat gespeichert — App zum Prüfen öffnen" } },
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "✓ Saved in bitchat — open the app to review" } },
-        "es" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Guardado en bitchat — abre la app para revisarlo" } },
-        "fa" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ در bitchat ذخیره شد — برای بازبینی، برنامه را باز کنید" } },
-        "fil" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Na-save sa bitchat — buksan ang app para suriin" } },
-        "fr" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Enregistré dans bitchat — ouvrez l’app pour vérifier" } },
-        "he" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ נשמר ב-bitchat — יש לפתוח את האפליקציה לבדיקה" } },
-        "hi" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ bitchat में सेव किया गया — समीक्षा के लिए ऐप खोलें" } },
-        "id" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Disimpan di bitchat — buka aplikasi untuk meninjau" } },
-        "it" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Salvato in bitchat — apri l’app per controllare" } },
-        "ja" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ bitchat に保存しました — アプリを開いて確認してください" } },
-        "ko" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ bitchat에 저장됨 — 앱을 열어 검토하세요" } },
-        "ms" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Disimpan dalam bitchat — buka aplikasi untuk menyemak" } },
-        "ne" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ bitchat मा सुरक्षित गरियो — समीक्षा गर्न एप खोल्नुहोस्" } },
-        "nl" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Opgeslagen in bitchat — open de app om te bekijken" } },
-        "pl" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Zapisano w bitchat — otwórz aplikację, aby sprawdzić" } },
-        "pt" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Guardado no bitchat — abra a app para rever" } },
-        "pt-BR" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Salvo no bitchat — abra o app para revisar" } },
-        "ru" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Сохранено в bitchat — откройте приложение для проверки" } },
-        "sv" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Sparat i bitchat — öppna appen för att granska" } },
-        "ta" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ bitchat-இல் சேமிக்கப்பட்டது — மதிப்பாய்வு செய்ய செயலியைத் திறக்கவும்" } },
-        "th" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ บันทึกใน bitchat แล้ว — เปิดแอปเพื่อตรวจสอบ" } },
-        "tr" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ bitchat’e kaydedildi — incelemek için uygulamayı açın" } },
-        "uk" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Збережено в bitchat — відкрийте застосунок для перегляду" } },
-        "ur" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ bitchat میں محفوظ ہو گیا — جائزے کے لیے ایپ کھولیں" } },
-        "vi" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ Đã lưu trong bitchat — mở ứng dụng để xem lại" } },
-        "zh-Hans" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ 已保存在 bitchat 中 — 打开应用查看" } },
-        "zh-Hant" : { "stringUnit" : { "state" : "needs_review", "value" : "✓ 已儲存在 bitchat 中 — 開啟 App 查看" } }
+    "share.status.nothing_to_share": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የሚጋራ ነገር የለም"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "لا شيء لمشاركته"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "paylaşılacaq heç nə yoxdur"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "няма чым падзяліцца"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "няма нищо за споделяне"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "শেয়ার করার কিছু নেই"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هیچ شتێک نییە بۆ هاوبەشکردن"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "není co sdílet"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "intet at dele"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "nichts zum teilen"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "τίποτα προς κοινοποίηση"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "nothing to share"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "nada que compartir"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nada que compartir"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "چیزی برای اشتراک‌گذاری نیست"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ei mitään jaettavaa"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "walang maibabahagi"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "rien à partager"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "શેર કરવા માટે કંઈ નથી"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "babu abin rabawa"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "אין מה לשתף"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "शेयर करने के लिए कुछ नहीं"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nema ničega za dijeljenje"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nincs mit megosztani"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "tidak ada yang bisa dibagikan"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "niente da condividere"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "共有できるものがありません"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "გასაზიარებელი არაფერია"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "бөлісетін ештеңе жоқ"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "គ្មានអ្វីត្រូវចែករំលែកទេ"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಹಂಚಿಕೊಳ್ಳಲು ಏನೂ ಇಲ್ಲ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "공유할 내용이 없습니다"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "പങ്കിടാൻ ഒന്നുമില്ല"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "शेअर करण्यासाठी काहीही नाही"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "tiada apa-apa untuk dikongsi"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "မျှဝေစရာ မရှိပါ"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ingenting å dele"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "बाँड्ने केही छैन"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "niets om te delen"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਸਾਂਝਾ ਕਰਨ ਲਈ ਕੁਝ ਨਹੀਂ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "nie ma nic do udostępnienia"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "د شریکولو لپاره هېڅ نشته"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "nada para compartilhar"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "nada para partilhar"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nimic de partajat"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "нечем поделиться"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "බෙදාගැනීමට කිසිවක් නැත"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "нема ничега за дељење"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "inget att dela"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "hakuna cha kushiriki"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "பகிர எதுவும் இல்லை"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "షేర్ చేయడానికి ఏమీ లేదు"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "ไม่มีอะไรให้แชร์"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "paylaşılacak bir şey yok"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "нема чим ділитися"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "شیئر کرنے کے لیے کچھ نہیں"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ulashiladigan hech narsa yo‘q"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "không có gì để chia sẻ"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有可分享的內容"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "comment": "Shown when the share extension receives no content",
+            "state": "translated",
+            "value": "没有可分享的内容"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "沒有可分享的內容"
+          }
+        }
+      }
+    },
+    "share.status.saved_for_review": {
+      "comment": "Shown after content is staged for review in the main app",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ በbitchat ውስጥ ተቀምጧል — ለመገምገም መተግበሪያውን ይክፈቱ"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ حُفظ في bitchat — افتح التطبيق للمراجعة"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ bitchat tətbiqində saxlanıldı — baxmaq üçün tətbiqi açın"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Захавана ў bitchat — адкрыйце праграму для праверкі"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Запазено в bitchat — отворете приложението за преглед"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ bitchat-এ সংরক্ষিত — পর্যালোচনার জন্য অ্যাপটি খুলুন"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ لە bitchat هەڵگیرا — ئەپەکە بکەرەوە بۆ پێداچوونەوە"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Uloženo v bitchat — otevřete aplikaci ke kontrole"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Gemt i bitchat — åbn appen for at gennemgå"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ In bitchat gespeichert — App zum Prüfen öffnen"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Αποθηκεύτηκε στο bitchat — ανοίξτε την εφαρμογή για έλεγχο"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Saved in bitchat — open the app to review"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Guardado en bitchat — abre la app para revisarlo"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Guardado en bitchat — abre la app para revisarlo"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ در bitchat ذخیره شد — برای بازبینی، برنامه را باز کنید"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Tallennettu bitchat-sovellukseen – avaa sovellus tarkistaaksesi"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Na-save sa bitchat — buksan ang app para suriin"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Enregistré dans bitchat — ouvrez l’app pour vérifier"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ bitchat માં સાચવ્યું — સમીક્ષા કરવા ઍપ ખોલો"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ An adana a bitchat — buɗe manhajar don dubawa"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ נשמר ב-bitchat — יש לפתוח את האפליקציה לבדיקה"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ bitchat में सेव किया गया — समीक्षा के लिए ऐप खोलें"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Spremljeno u bitchat — otvorite aplikaciju za pregled"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Mentve a bitchat alkalmazásba — nyisd meg az áttekintéshez"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Disimpan di bitchat — buka aplikasi untuk meninjau"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Salvato in bitchat — apri l’app per controllare"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ bitchat に保存しました — アプリを開いて確認してください"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ შენახულია bitchat-ში — შესამოწმებლად გახსენით აპი"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ bitchat ішінде сақталды — қарап шығу үшін қолданбаны ашыңыз"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ បានរក្សាទុកក្នុង bitchat — បើកកម្មវិធីដើម្បីពិនិត្យមើល"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ bitchat ನಲ್ಲಿ ಉಳಿಸಲಾಗಿದೆ — ಪರಿಶೀಲಿಸಲು ಆ್ಯಪ್ ತೆರೆಯಿರಿ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ bitchat에 저장됨 — 앱을 열어 검토하세요"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ bitchat-ൽ സംരക്ഷിച്ചു — പരിശോധിക്കാൻ ആപ്പ് തുറക്കുക"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ bitchat मध्ये जतन केले — पुनरावलोकनासाठी ॲप उघडा"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Disimpan dalam bitchat — buka aplikasi untuk menyemak"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ bitchat တွင် သိမ်းဆည်းပြီး — စစ်ဆေးရန် အက်ပ်ကို ဖွင့်ပါ"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Lagret i bitchat – åpne appen for å se gjennom"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ bitchat मा सुरक्षित गरियो — समीक्षा गर्न एप खोल्नुहोस्"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Opgeslagen in bitchat — open de app om te bekijken"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ bitchat ਵਿੱਚ ਸੁਰੱਖਿਅਤ ਹੋ ਗਿਆ — ਸਮੀਖਿਆ ਕਰਨ ਲਈ ਐਪ ਖੋਲ੍ਹੋ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Zapisano w bitchat — otwórz aplikację, aby sprawdzić"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ په bitchat کې خوندي شو — د کتلو لپاره اپلیکیشن پرانیزئ"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Salvo no bitchat — abra o app para revisar"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Guardado no bitchat — abra a app para rever"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Salvat în bitchat — deschide aplicația pentru a verifica"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Сохранено в bitchat — откройте приложение для проверки"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ bitchat තුළ සුරකින ලදී — සමාලෝචනය කිරීමට යෙදුම විවෘත කරන්න"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Сачувано у bitchat-у — отворите апликацију за преглед"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Sparat i bitchat — öppna appen för att granska"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ Imehifadhiwa kwenye bitchat — fungua programu kukagua"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ bitchat-இல் சேமிக்கப்பட்டது — மதிப்பாய்வு செய்ய செயலியைத் திறக்கவும்"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ bitchat లో సేవ్ చేయబడింది — సమీక్షించడానికి యాప్ తెరవండి"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ บันทึกใน bitchat แล้ว — เปิดแอปเพื่อตรวจสอบ"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ bitchat’e kaydedildi — incelemek için uygulamayı açın"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Збережено в bitchat — відкрийте застосунок для перегляду"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ bitchat میں محفوظ ہو گیا — جائزے کے لیے ایپ کھولیں"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ bitchat ga saqlandi — ko‘rib chiqish uchun ilovani oching"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ Đã lưu trong bitchat — mở ứng dụng để xem lại"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ 已儲存於 bitchat——開啟 App 檢視"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ 已保存在 bitchat 中 — 打开应用查看"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "✓ 已儲存在 bitchat 中 — 開啟 App 查看"
+          }
+        }
       }
     }
   },
-  "version" : "1.0"
+  "version": "1.0"
 }
