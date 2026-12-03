@@ -585,7 +585,10 @@ final class NostrRelayManager: ObservableObject {
 
     /// Tear down active Tor-routed sockets when Arti begins restarting so
     /// relays neither hold SOCKS tasks across `arti_stop()` nor accrue false
-    /// reconnect-attempt penalties when those sockets close.
+    /// reconnect-attempt penalties when those sockets close. Unconditionally
+    /// defers reconnection until `.TorDidBecomeReady` so sockets are never
+    /// recreated against a dying Arti instance even if `torIsReady()` has not
+    /// cleared yet when `.TorWillRestart` posts synchronously.
     func handleTorWillRestart() {
         guard shouldUseTor else { return }
         disconnect()
@@ -598,16 +601,15 @@ final class NostrRelayManager: ObservableObject {
             unblockPendingEOSECallbacks(reason: "tor-restart-inactive")
             return
         }
+        rearmPendingEOSECallbacks()
         guard dependencies.torIsForeground() else {
-            rearmPendingEOSECallbacks()
             return
         }
-        if shouldWaitForTorBeforeConnecting {
-            rearmPendingEOSECallbacks()
-        } else {
-            promoteAllPendingEOSECallbacks()
+        let keys = relayStates.map { RelayPoolKey(url: $0.url, context: $0.isolationContext) }
+        let targets = deduplicatedAllowedPoolKeys(from: keys)
+        if !targets.isEmpty {
+            pendingTorConnectionKeys.formUnion(targets)
         }
-        connect()
     }
 
     /// Disconnect from all relays across all isolation pools.

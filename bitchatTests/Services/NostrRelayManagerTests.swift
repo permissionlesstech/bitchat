@@ -3195,7 +3195,51 @@ final class NostrRelayManagerTests: XCTestCase {
     }
 
     @MainActor
-    func test_torWillRestart_whenTorAlreadyReady_promotesParkedEOSECallbacks() async throws {
+    func test_torWillRestart_whileTorStillReportsReady_defersReconnectUntilTorDidBecomeReady() async throws {
+        let center = NotificationCenter()
+        let context = makeContext(
+            permission: .authorized,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: true,
+            notificationCenter: center
+        )
+        context.manager.connect()
+
+        let initialConnected = await waitUntil {
+            context.manager.isDMRelayConnected &&
+            context.manager.relays.count == self.expectedDefaultRelayCount &&
+            context.manager.relays.allSatisfy(\.isConnected)
+        }
+        XCTAssertTrue(initialConnected)
+        let initialConnections = context.sessionFactory.allConnections
+        XCTAssertEqual(initialConnections.count, expectedDefaultRelayCount)
+
+        // Post `.TorWillRestart` while `torIsReady()` still returns true (the
+        // ordering when `.TorWillRestart` posts before `isReady` flips to false).
+        // Sockets must be torn down without immediately recreating connections
+        // against the dying Arti instance.
+        center.post(name: .TorWillRestart, object: nil)
+        await Task.yield()
+        await drainMainQueue()
+
+        XCTAssertFalse(context.manager.isConnected)
+        XCTAssertFalse(context.manager.isDMRelayConnected)
+        XCTAssertTrue(initialConnections.allSatisfy { $0.cancelCallCount >= 1 })
+        XCTAssertEqual(context.sessionFactory.allConnections.count, initialConnections.count)
+
+        // Reconnection proceeds only once `.TorDidBecomeReady` fires.
+        center.post(name: .TorDidBecomeReady, object: nil)
+        let reconnected = await waitUntil {
+            context.manager.isDMRelayConnected &&
+            context.manager.relays.allSatisfy(\.isConnected)
+        }
+        XCTAssertTrue(reconnected)
+        XCTAssertEqual(context.sessionFactory.allConnections.count, initialConnections.count * 2)
+    }
+
+    @MainActor
+    func test_torWillRestart_whenTorStillReportsReady_defersParkedEOSEUntilTorDidBecomeReady() async throws {
         let center = NotificationCenter()
         let relayURL = "wss://already-ready-restart.example"
         let context = makeContext(
@@ -3217,15 +3261,23 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(context.scheduler.scheduled.count, 1)
         XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
 
-        // Tor has already flipped back to ready when `.TorWillRestart` posts
-        // synchronously: `handleTorWillRestart()` must promote parked EOSE callbacks
-        // rather than re-arming or unblocking them.
+        // Even if `torIsReady()` returns true when `.TorWillRestart` posts
+        // synchronously, `handleTorWillRestart()` must keep parked EOSE
+        // callbacks parked (with a re-armed fallback timer) and defer socket
+        // creation until `.TorDidBecomeReady`.
         context.torWaiter.isReady = true
         center.post(name: .TorWillRestart, object: nil)
-        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 0)
-        XCTAssertEqual(eoseCount, 0)
+        await Task.yield()
+        await drainMainQueue()
 
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
+        XCTAssertEqual(context.scheduler.scheduled.count, 2)
+        XCTAssertEqual(eoseCount, 0)
+        XCTAssertTrue(context.sessionFactory.allConnections.isEmpty)
+
+        center.post(name: .TorDidBecomeReady, object: nil)
         let connected = await waitUntil {
+            context.manager.debugPendingEOSECallbackCount == 0 &&
             context.manager.relays.contains(where: { $0.url == relayURL && $0.isConnected })
         }
         XCTAssertTrue(connected)
