@@ -34,6 +34,9 @@ struct BoundedCache<Key: Hashable, Value> {
     private var order: [OrderItem] = []
     private var head: Int = 0
     private var nextSeq: UInt64 = 0
+    /// Entries behind a future-dated head are known not to expire before this.
+    /// Duplicate checks skip the suffix scan until `now` reaches it.
+    private var futureHeadClearUntil: TimeInterval?
 
     init(capacity: Int, ttl: TimeInterval? = nil) {
         precondition(capacity > 0, "BoundedCache capacity must be positive")
@@ -95,6 +98,7 @@ struct BoundedCache<Key: Hashable, Value> {
         nextSeq &+= 1
         storage[key] = Entry(value: value, timestamp: nowSeconds, seq: seq)
         order.append(OrderItem(key: key, seq: seq, timestamp: nowSeconds))
+        noteInsertedExpiry(nowSeconds)
         evictIfNeeded()
         return false
     }
@@ -139,6 +143,7 @@ struct BoundedCache<Key: Hashable, Value> {
         nextSeq &+= 1
         storage[key] = Entry(value: value, timestamp: nowSeconds, seq: seq)
         order.append(OrderItem(key: key, seq: seq, timestamp: nowSeconds))
+        noteInsertedExpiry(nowSeconds)
         evictIfNeeded()
         return !wasPresent
     }
@@ -160,6 +165,7 @@ struct BoundedCache<Key: Hashable, Value> {
         storage.removeAll(keepingCapacity: keepingCapacity)
         order.removeAll(keepingCapacity: keepingCapacity)
         head = 0
+        futureHeadClearUntil = nil
     }
 
     mutating func pruneExpired(now: Date) {
@@ -176,9 +182,13 @@ struct BoundedCache<Key: Hashable, Value> {
             let elapsed = nowSeconds - headTs
             if elapsed < 0,
                let entry = storage[order[head].key], entry.seq == order[head].seq {
-                dropExpiredEntriesBehindFutureHead(nowSeconds: nowSeconds, ttl: ttl)
+                if let until = futureHeadClearUntil, nowSeconds < until {
+                    return
+                }
+                futureHeadClearUntil = dropExpiredEntriesBehindFutureHead(nowSeconds: nowSeconds, ttl: ttl)
                 return
             }
+            futureHeadClearUntil = nil
             if elapsed >= 0, elapsed <= ttl {
                 return
             }
@@ -189,7 +199,7 @@ struct BoundedCache<Key: Hashable, Value> {
                 // Only stop if this item is still live; otherwise skip stale tombstone.
                 if let entry = storage[item.key], entry.seq == item.seq {
                     if nowSeconds - itemTs < 0 {
-                        dropExpiredEntriesBehindFutureHead(nowSeconds: nowSeconds, ttl: ttl)
+                        futureHeadClearUntil = dropExpiredEntriesBehindFutureHead(nowSeconds: nowSeconds, ttl: ttl)
                     }
                     break
                 }
@@ -213,16 +223,27 @@ struct BoundedCache<Key: Hashable, Value> {
     /// `head` is a live entry whose timestamp is ahead of `now`. Leave it in
     /// place (moving `head` past a live entry would drop it from the eviction
     /// order) and delete the expired entries queued behind it.
-    private mutating func dropExpiredEntriesBehindFutureHead(nowSeconds: TimeInterval, ttl: TimeInterval) {
+    private mutating func dropExpiredEntriesBehindFutureHead(nowSeconds: TimeInterval, ttl: TimeInterval) -> TimeInterval {
+        var nextExpiry = TimeInterval.greatestFiniteMagnitude
         var index = head &+ 1
         while index < order.count {
             let item = order[index]
             if let entry = storage[item.key], entry.seq == item.seq,
-               let recorded = entry.timestamp, nowSeconds - recorded > ttl {
-                storage.removeValue(forKey: item.key)
+               let recorded = entry.timestamp {
+                if nowSeconds - recorded > ttl {
+                    storage.removeValue(forKey: item.key)
+                } else {
+                    nextExpiry = min(nextExpiry, recorded + ttl)
+                }
             }
             index &+= 1
         }
+        return nextExpiry
+    }
+
+    private mutating func noteInsertedExpiry(_ timestamp: TimeInterval?) {
+        guard let timestamp, let ttl, futureHeadClearUntil != nil else { return }
+        futureHeadClearUntil = min(futureHeadClearUntil!, timestamp + ttl)
     }
 
     mutating func shrinkIfOversized() {
