@@ -72,7 +72,8 @@ enum NotificationServiceProcessor {
         "decryptedContent",
         "peerID",
         "bitchat_handoff_id",
-        "bitchat_silent_control"
+        "bitchat_silent_control",
+        "gw_oversized"
     ]
 
     struct PendingAuthenticatedHandoff: Codable, Equatable {
@@ -141,6 +142,20 @@ enum NotificationServiceProcessor {
         mutable.threadIdentifier = genericPrivateThreadID
     }
 
+    static func shouldSuppressNotification(_ content: UNNotificationContent) -> Bool {
+        (content.userInfo["bitchat_silent_control"] as? Bool) == true
+    }
+
+    /// Returns a genuinely empty `UNNotificationContent()` when `shouldSuppressNotification`
+    /// is true so iOS's `com.apple.developer.usernotifications.filtering` entitlement
+    /// drops background remote alerts for blocked/muted/already-seen/control envelopes.
+    static func deliveryContent(for processedContent: UNMutableNotificationContent) -> UNNotificationContent {
+        if shouldSuppressNotification(processedContent) {
+            return UNNotificationContent()
+        }
+        return processedContent
+    }
+
     /// Processes an incoming APNs notification content in-place.
     /// Always strips untrusted internal userInfo keys and overwrites remote alert
     /// title/body with safe generic defaults first so a rogue gateway can never
@@ -155,6 +170,7 @@ enum NotificationServiceProcessor {
         let incomingUserInfo = mutable.userInfo as? [String: Any]
         let incomingEventID = incomingUserInfo?["event_id"] as? String
         let incomingGiftWrap = incomingUserInfo?["gw"] as? [String: Any]
+        let isOversizedGiftWrap = (incomingUserInfo?["gw_oversized"] as? Bool) == true
 
         // Unconditionally sanitize gateway-supplied userInfo, banner strings, and
         // thread grouping before decryption so missing `gw`, decrypt failure,
@@ -176,6 +192,14 @@ enum NotificationServiceProcessor {
                   recipientPrivateKey: recipientPrivateKey,
                   now: now
               ) else {
+            if incomingGiftWrap == nil && isOversizedGiftWrap {
+                // When a gift wrap genuinely exceeded APNs's 4 KB limit, sender block/mute
+                // status cannot be verified inline: downgrade to quiet passive delivery
+                // rather than ringing loud time-sensitive alerts.
+                mutable.sound = nil
+                mutable.interruptionLevel = .passive
+                mutable.relevanceScore = 0
+            }
             return nil
         }
 
@@ -210,14 +234,15 @@ enum NotificationServiceProcessor {
         let peerIDs = metadata.peerIDs
         let mappedPeerID = peerIDs[senderHex].flatMap { $0.isEmpty ? nil : $0 }
 
-        // Only attach per-sender thread grouping when previews are enabled;
-        // when previews are hidden, keep a single generic thread identifier to
-        // prevent lock-screen sender correlation.
+        // Only attach per-sender thread grouping when previews are enabled
+        // (using the main app's canonical `dm-<peerID>` format so opening the
+        // conversation clears delivered APNs banners); when previews are hidden,
+        // keep a single generic thread identifier to prevent sender correlation.
         if !hidePreviews {
             if let mappedPeerID {
-                mutable.threadIdentifier = "private-\(mappedPeerID)"
+                mutable.threadIdentifier = "dm-\(mappedPeerID)"
             } else {
-                mutable.threadIdentifier = "private-nostr_\(senderHex.prefix(16))"
+                mutable.threadIdentifier = "dm-nostr_\(senderHex.prefix(16))"
             }
         }
 
@@ -285,11 +310,22 @@ enum NotificationServiceProcessor {
     /// bearer ecash tokens (`cashuA`/`cashuB`) are never rendered verbatim.
     static func sanitizePreviewText(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Strip leading reply metadata block (`[reply:<id>|<sender>|<snippet>]\n...`) if present.
-        if text.hasPrefix("[reply:"), let closeIdx = text.firstIndex(of: "]") {
-            let after = text[text.index(after: closeIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !after.isEmpty {
-                text = after
+        // Strip leading reply metadata block (`[reply:<id>|<sender>|<snippet>]\n...`) if present,
+        // matching the closing `]` of the header line rather than any `]` inside the quoted snippet.
+        if text.hasPrefix("[reply:") {
+            if let newlineIdx = text.firstIndex(where: { $0 == "\n" || $0 == "\r" }) {
+                let headerLine = text[..<newlineIdx].trimmingCharacters(in: .whitespaces)
+                if headerLine.hasSuffix("]") {
+                    let after = text[text.index(after: newlineIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !after.isEmpty {
+                        text = after
+                    }
+                }
+            } else if let closeIdx = text.lastIndex(of: "]") {
+                let after = text[text.index(after: closeIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !after.isEmpty {
+                    text = after
+                }
             }
         }
         // Strip BitChat wire quoted-reply prefix (`> @sender: snippet\nbody`) if present.

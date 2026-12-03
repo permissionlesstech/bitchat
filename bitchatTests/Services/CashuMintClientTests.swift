@@ -101,7 +101,7 @@ struct CashuMintClientTests {
         }
     }
 
-    @Test("NUT-01 fetchKeys sanitizes keyset ID, filters invalid pubkeys, and rejects empty responses")
+    @Test("NUT-01 fetchKeys validates hex keyset ID, verifies matching response ID, and filters invalid pubkeys")
     func fetchKeysSanitizesAndFilters() async throws {
         let validPub = "02" + String(repeating: "a", count: 64)
         let client = makeClient { req in
@@ -117,11 +117,25 @@ struct CashuMintClientTests {
             return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
         }
 
-        let keys = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: "../00ad268c!@#")
+        let keys = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: "00AD268C")
         #expect(keys == [1: validPub])
 
         await #expect(throws: CashuMintError.invalidResponse) {
+            _ = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: "../00ad268c!@#")
+        }
+
+        await #expect(throws: CashuMintError.invalidResponse) {
             _ = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: "zzz!!!")
+        }
+
+        let mismatchedIDClient = makeClient { req in
+            let body = """
+            {"keysets":[{"id":"00bd9999","keys":{"1":"\(validPub)"}}]}
+            """
+            return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+        await #expect(throws: CashuMintError.invalidResponse) {
+            _ = try await mismatchedIDClient.fetchKeys(mintURL: "https://mint.example.com", keysetID: "00ad268c")
         }
 
         let emptyClient = makeClient { req in
@@ -208,6 +222,56 @@ struct CashuMintClientTests {
         await #expect(throws: CashuMintError.invalidResponse) {
             _ = try await badRestore.restore(mintURL: "https://mint.example.com", outputs: [out])
         }
+    }
+
+    @Test("NUT-07 checkStates collapses conflicting duplicate Y rows fail-closed to pending")
+    func checkStatesNormalizesDuplicatesFailClosed() async throws {
+        let yPendingSpent = "02" + String(repeating: "a", count: 64)
+        let ySpentPending = "02" + String(repeating: "b", count: 64)
+        let yUnspentSpent = "02" + String(repeating: "c", count: 64)
+        let yIdenticalSpent = "02" + String(repeating: "d", count: 64)
+
+        let client = makeClient { req in
+            #expect(req.url?.path == "/v1/checkstate")
+            let body = """
+            {"states":[
+                {"Y":"\(yPendingSpent.uppercased())","state":"PENDING"},
+                {"Y":"\(yPendingSpent)","state":"SPENT"},
+                {"Y":"\(ySpentPending)","state":"SPENT"},
+                {"Y":"\(ySpentPending.uppercased())","state":"PENDING"},
+                {"Y":"\(yUnspentSpent.uppercased())","state":"UNSPENT"},
+                {"Y":"\(yUnspentSpent)","state":"SPENT"},
+                {"Y":"  \(yIdenticalSpent.uppercased()) ","state":"SPENT"},
+                {"Y":"\(yIdenticalSpent)","state":"SPENT"},
+                {"Y":"   ","state":"SPENT"}
+            ]}
+            """
+            return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+
+        let states = try await client.checkStates(
+            mintURL: "https://mint.example.com",
+            ys: [yPendingSpent, ySpentPending, yUnspentSpent, yIdenticalSpent]
+        )
+        #expect(states.count == 4)
+        #expect(states[yPendingSpent] == .pending)
+        #expect(states[ySpentPending] == .pending)
+        #expect(states[yUnspentSpent] == .pending)
+        #expect(states[yIdenticalSpent] == .spent)
+
+        let normalizedDict = CashuMintClient.normalizeCheckStates([
+            yPendingSpent: .spent,
+            yPendingSpent.uppercased(): .pending,
+            yUnspentSpent: .unspent,
+            yUnspentSpent.uppercased(): .spent,
+            yIdenticalSpent.uppercased(): .spent,
+            "   ": .spent
+        ])
+        #expect(normalizedDict == [
+            yPendingSpent: .pending,
+            yUnspentSpent: .pending,
+            yIdenticalSpent: .spent
+        ])
     }
 
     @Test("HTTP error classification distinguishes 4xx mint rejections from ambiguous 5xx server failures")

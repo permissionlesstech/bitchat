@@ -30,11 +30,11 @@ This project is released into the public domain. See the [LICENSE](LICENSE) file
 - **Privacy First**: No accounts, no phone numbers, no messaging servers. Note that the mesh does use a persistent per-device identifier derived from your identity key — see [the whitepaper](WHITEPAPER.md) on identity and metadata for what a nearby radio can observe
 - **Private Message End-to-End Encryption**: [Noise Protocol](https://noiseprotocol.org) for mesh (with one-time prekeys for forward-secret courier mail), and NIP-17 / NIP-44 v2 / NIP-59 (plus legacy `v2:` fallback) over Nostr
 - **Private Groups**: End-to-end encrypted group chats (`GroupProtocol`) with ChaCha20-Poly1305 encryption, Ed25519-signed membership/epoch updates, and dual mesh + Nostr delivery
-- **Offline Crew Mode**: Opt-in per-group encrypted GPS pins (Crew Radar) and check-ins (Safe, Moving, Meetup, SOS), stored in RAM only with automatic TTL expiry and hard-disabled in Stealth Mode
-- **Blossom End-to-End Encrypted Media**: Photos and voice notes in remote DMs and private groups are encrypted locally with per-file AES-256-GCM keys before uploading ciphertext to Blossom servers over Tor
+- **Offline Crew Mode**: Opt-in per-group encrypted GPS pins (Crew Radar), check-ins (Safe, Moving, Meetup, SOS), and copy/paste Crew invite links, stored in RAM only with automatic TTL expiry and hard-disabled in Stealth Mode
+- **Blossom End-to-End Encrypted Media**: Photos and voice notes in remote 1:1 DMs (and voice notes in private groups; group photo attachments are not yet enabled in the composer) are encrypted locally with per-file AES-256-GCM keys before uploading ciphertext to Blossom servers over Tor
 - **Push-to-Talk / Walkie-Talkie**: Live hold-to-talk audio over Bluetooth mesh
 - **Cashu Ecash Wallet**: Optional Chaumian ecash wallet (NUT-01/02/03/07/09/12) routed over Tor
-- **Backup & Device Linking**: Passphrase-encrypted portable identity backups (`IdentityRecoveryKit`) and short-lived encrypted local QR device linking (`DeviceLinkingService`)
+- **Backup & Device Linking**: Passphrase-encrypted portable identity backups (`IdentityRecoveryKit`) and short-lived copy/paste encrypted device-linking codes with a 6-digit PIN (`DeviceLinkingService`)
 - **Opt-In Background Push Notifications**: Zero-knowledge APNs wake-ups (Everyday Mode only, off by default) decrypted locally on-device by the Notification Service Extension
 - **IRC-Style Commands**: Familiar `/slap`, `/msg`, `/who` style interface
 - **Universal App**: Native support for iOS and macOS (including adaptive two-column master-detail split layout and keyboard shortcuts on wide macOS windows)
@@ -168,7 +168,7 @@ SwiftPM suite and `just test-ios` runs the iPhone 17 simulator suite.
 
 ## Localization
 
-- App localizations live in `bitchat/Localizable.xcstrings`.
-- Share extension strings are separate in `bitchatShareExtension/Localization/Localizable.xcstrings`.
-- Prefer keys that describe intent (`app_info.features.offline.title`) and reuse existing ones where possible.
+- App localizations live in `bitchat/Localizable.xcstrings` (61 locales). At runtime, plain strings ship compressed in `bitchat/Resources/Localizations.zlib`, CLDR plural/substitution entries ship in `bitchat/Resources/LocalizablePlurals.xcstrings`, and system permission prompts ship in `bitchat/Resources/InfoPlist.xcstrings`.
+- Share extension strings live in `bitchatShareExtension/Localization/Localizable.xcstrings` (61 locales), and Notification Service Extension strings live in `bitchatNotificationServiceExtension/Localization/Localizable.xcstrings` (61 locales).
+- Prefer keys that describe intent (`app_info.features.offline.title`) and reuse existing ones where possible. After editing `bitchat/Localizable.xcstrings`, regenerate the compressed and plural catalogs with `python3 scripts/compress_localizations.py --input bitchat/Localizable.xcstrings --zlib-out bitchat/Resources/Localizations.zlib --plurals-out bitchat/Resources/LocalizablePlurals.xcstrings` and verify 61-locale parity with `swift test --filter LocalizationCoverageTests`.
 - Run `xcodebuild -project bitchat.xcodeproj -scheme "bitchat (macOS)" -configuration Debug CODE_SIGNING_ALLOWED=NO build` to compile-check any localization updates.

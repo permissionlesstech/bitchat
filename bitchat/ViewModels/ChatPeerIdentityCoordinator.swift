@@ -86,7 +86,7 @@ protocol ChatPeerIdentityContext: AnyObject {
 extension ChatViewModel: ChatPeerIdentityContext {
     // `privateChats`, `unreadPrivateMessages`, `selectedPrivateChatPeer`,
     // `selectedPrivateChatFingerprint`, `myPeerID`,
-    // `activeChannel`, `connectedPeers`, `geoNicknames`, `notifyUIChanged()`,
+    // `activeChannel`, `connectedPeers`, `geoNicknames`,
     // `addSystemMessage(_:)`, `peerNickname(for:)`, `meshPeerNicknames()`,
     // `unifiedPeer(for:)`, `registerNostrKeyMapping(_:for:)`,
     // `visibleGeohashPeople()`, `markPrivateMessagesAsRead(from:)`,

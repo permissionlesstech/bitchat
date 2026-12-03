@@ -57,9 +57,30 @@ public enum APNSDeliveryResult: Equatable, Sendable {
     case delivered
     case invalidToken(reason: String)
     case failed(statusCode: Int, reason: String)
+
+    /// Returns `true` when the failure is transient (`5xx`, `429`, `408`, `400 IdleTimeout`,
+    /// or `403 ExpiredProviderToken`) and safe to retry on subsequent relay arrivals or
+    /// short asynchronous backoff.
+    public var isTransientFailure: Bool {
+        switch self {
+        case .delivered, .invalidToken:
+            return false
+        case .failed(let statusCode, let reason):
+            if statusCode == 429 || statusCode == 408 || (500...599).contains(statusCode) {
+                return true
+            }
+            if statusCode == 400 && reason == "IdleTimeout" {
+                return true
+            }
+            if statusCode == 403 && reason == "ExpiredProviderToken" {
+                return true
+            }
+            return false
+        }
+    }
 }
 
-public enum APNSError: Error, LocalizedError {
+public enum APNSError: Error, Equatable, Sendable, LocalizedError {
     case invalidPEMKey
     case invalidDeviceToken
 
@@ -193,10 +214,12 @@ public final class APNSClient: @unchecked Sendable {
         }
     }
 
+    public static let maxAPNSBodyBytes = 4_000
+
     /// Sends a zero-knowledge wake-up push to APNs.
     /// Never includes message plaintext or sender identity.
     /// Optionally forwards the already-encrypted opaque kind-1059 gift-wrap fields
-    /// (`ephemeralPubkey` + `ciphertext`, capped to stay well under APNs's 4 KiB limit)
+    /// (`ephemeralPubkey` + `ciphertext`, up to APNs's 4 KiB envelope limit)
     /// so iOS's `UNNotificationServiceExtension` can decrypt locally on-device.
     public func sendWakeup(
         deviceToken: String,
@@ -218,7 +241,6 @@ public final class APNSClient: @unchecked Sendable {
             throw APNSError.invalidDeviceToken
         }
 
-        let jwt = try providerJWT(now: now)
         let topic: String
         if let candidate = bundleID, Self.isValidBundleID(candidate) {
             topic = candidate
@@ -228,7 +250,6 @@ public final class APNSClient: @unchecked Sendable {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue("bearer \(jwt)", forHTTPHeaderField: "authorization")
         request.setValue(topic, forHTTPHeaderField: "apns-topic")
         request.setValue(silentOnly ? "background" : "alert", forHTTPHeaderField: "apns-push-type")
         request.setValue(silentOnly ? "5" : "10", forHTTPHeaderField: "apns-priority")
@@ -237,68 +258,107 @@ public final class APNSClient: @unchecked Sendable {
             request.setValue(collapseID, forHTTPHeaderField: "apns-collapse-id")
         }
 
-        var payload: [String: Any]
+        var aps: [String: Any]
         if silentOnly {
-            payload = [
-                "aps": ["content-available": 1],
-                "bitchat_wakeup": true,
-                "event_id": eventID
-            ]
+            aps = ["content-available": 1]
         } else {
-            payload = [
-                "aps": [
-                    "alert": [
-                        "title": "bitchat",
-                        "body": "New private message"
-                    ],
-                    "sound": "default",
-                    "mutable-content": 1,
-                    "interruption-level": "time-sensitive"
+            aps = [
+                "alert": [
+                    "title": "bitchat",
+                    "body": "New private message"
                 ],
-                "bitchat_wakeup": true,
-                "event_id": eventID
+                "sound": "default",
+                "mutable-content": 1,
+                "interruption-level": "time-sensitive"
             ]
         }
+
+        var payload: [String: Any] = [
+            "aps": aps,
+            "bitchat_wakeup": true,
+            "event_id": eventID
+        ]
+
+        let hasCandidateGiftWrap: Bool
         if let gwPub = giftWrapPubkey,
            gwPub.count == 64,
            let gwCipher = giftWrapCiphertext,
-           !gwCipher.isEmpty,
-           gwCipher.utf8.count <= 2600 {
-            payload["gw"] = [
-                "p": gwPub.lowercased(),
-                "c": gwCipher
-            ]
+           !gwCipher.isEmpty {
+            hasCandidateGiftWrap = true
+            // Fast pre-check: UTF-8 strings never shrink in JSON, so >4,000 raw UTF-8 bytes
+            // cannot fit inside APNs's 4 KiB envelope; anything <=4,000 bytes is serialized
+            // and verified against the exact post-JSON-escaping `maxAPNSBodyBytes` limit.
+            if gwCipher.utf8.count <= Self.maxAPNSBodyBytes {
+                payload["gw"] = [
+                    "p": gwPub.lowercased(),
+                    "c": gwCipher
+                ]
+            }
+        } else {
+            hasCandidateGiftWrap = false
         }
-        var encodedBody = try JSONSerialization.data(withJSONObject: payload)
-        // Guard against JSON escaping (e.g. control bytes) expanding the final APNs
-        // payload past Apple's 4,096-byte limit: drop optional inline `gw` so the
-        // wake-up notification still delivers reliably.
-        if encodedBody.count > 4000, payload["gw"] != nil {
+
+        func markGiftWrapOversizedPayload() {
             payload.removeValue(forKey: "gw")
+            payload["gw_oversized"] = true
+            if !silentOnly {
+                aps.removeValue(forKey: "interruption-level")
+                aps["content-available"] = 1
+                payload["aps"] = aps
+            }
+        }
+
+        if hasCandidateGiftWrap && payload["gw"] == nil {
+            markGiftWrapOversizedPayload()
+        }
+
+        var encodedBody = try JSONSerialization.data(withJSONObject: payload)
+        // Guard against JSON escaping (e.g. control bytes) or envelope overhead expanding
+        // the final APNs payload past Apple's 4,096-byte limit: strip inline `gw` and mark
+        // `gw_oversized` (without `time-sensitive` interruption) so delivery still succeeds safely.
+        if encodedBody.count > Self.maxAPNSBodyBytes, payload["gw"] != nil {
+            markGiftWrapOversizedPayload()
             encodedBody = try JSONSerialization.data(withJSONObject: payload)
         }
         request.httpBody = encodedBody
 
-        let (data, response) = try await sendRequest(request)
-        if response.statusCode == 200 {
-            return .delivered
+        var lastStatusCode = 500
+        var lastReason = "Unknown"
+
+        for attempt in 0..<2 {
+            let jwtTime = attempt == 0 ? now : max(now.addingTimeInterval(1), Date())
+            let jwt = try providerJWT(now: jwtTime)
+            request.setValue("bearer \(jwt)", forHTTPHeaderField: "authorization")
+
+            let (data, response) = try await sendRequest(request)
+            if response.statusCode == 200 {
+                return .delivered
+            }
+
+            let reason: String
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let r = json["reason"] as? String {
+                reason = r
+            } else {
+                reason = HTTPURLResponse.localizedString(forStatusCode: response.statusCode)
+            }
+
+            if response.statusCode == 403 && reason == "ExpiredProviderToken" {
+                invalidateCachedJWT()
+                lastStatusCode = response.statusCode
+                lastReason = reason
+                if attempt == 0 {
+                    continue
+                }
+                return .failed(statusCode: response.statusCode, reason: reason)
+            }
+            if response.statusCode == 410 || reason == "BadDeviceToken" || reason == "Unregistered" || reason == "DeviceTokenNotForTopic" {
+                return .invalidToken(reason: reason)
+            }
+            return .failed(statusCode: response.statusCode, reason: reason)
         }
 
-        let reason: String
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let r = json["reason"] as? String {
-            reason = r
-        } else {
-            reason = HTTPURLResponse.localizedString(forStatusCode: response.statusCode)
-        }
-
-        if response.statusCode == 403 && reason == "ExpiredProviderToken" {
-            invalidateCachedJWT()
-        }
-        if response.statusCode == 410 || reason == "BadDeviceToken" || reason == "Unregistered" || reason == "DeviceTokenNotForTopic" {
-            return .invalidToken(reason: reason)
-        }
-        return .failed(statusCode: response.statusCode, reason: reason)
+        return .failed(statusCode: lastStatusCode, reason: lastReason)
     }
 
     /// Returns an APNs-safe `apns-collapse-id` (max 64 UTF-8 bytes) for a Nostr event ID,

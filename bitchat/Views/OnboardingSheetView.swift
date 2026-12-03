@@ -32,6 +32,107 @@ enum OnboardingState {
     }
 }
 
+struct OnboardingSetupDraft: Equatable, Sendable {
+    struct CommitPlan: Equatable, Sendable {
+        let trimmedNickname: String?
+        let privacyMode: PrivacyMode
+        let shouldApplyMode: Bool
+        let everydayTorEnabled: Bool?
+        let everydayPushEnabled: Bool?
+        let shouldClearPersistedHistory: Bool
+        let markOnboardingCompleted: Bool
+    }
+
+    var nickname: String
+    var selectedMode: PrivacyMode
+    var enableEverydayTor: Bool
+    var enablePushNotifications: Bool
+
+    init(
+        nickname: String = "",
+        selectedMode: PrivacyMode = .everyday,
+        enableEverydayTor: Bool = true,
+        enablePushNotifications: Bool = false
+    ) {
+        self.nickname = nickname
+        self.selectedMode = selectedMode
+        self.enableEverydayTor = enableEverydayTor
+        self.enablePushNotifications = enablePushNotifications
+    }
+
+    static func load(
+        nickname: String,
+        currentMode: PrivacyMode,
+        userTorEnabled: Bool,
+        pushEnabled: Bool
+    ) -> OnboardingSetupDraft {
+        OnboardingSetupDraft(
+            nickname: nickname,
+            selectedMode: currentMode,
+            enableEverydayTor: userTorEnabled,
+            enablePushNotifications: pushEnabled
+        )
+    }
+
+    /// Updates only the draft selection; applying Stealth Mode (which clears
+    /// persisted history) is deferred until explicit confirmation.
+    mutating func selectMode(_ mode: PrivacyMode) {
+        selectedMode = mode
+    }
+
+    func commitPlan(confirmed: Bool) -> CommitPlan {
+        guard confirmed else {
+            return CommitPlan(
+                trimmedNickname: nil,
+                privacyMode: selectedMode,
+                shouldApplyMode: false,
+                everydayTorEnabled: nil,
+                everydayPushEnabled: nil,
+                shouldClearPersistedHistory: false,
+                markOnboardingCompleted: true
+            )
+        }
+
+        let trimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        return CommitPlan(
+            trimmedNickname: trimmed.isEmpty ? nil : trimmed,
+            privacyMode: selectedMode,
+            shouldApplyMode: true,
+            everydayTorEnabled: selectedMode == .everyday ? enableEverydayTor : nil,
+            everydayPushEnabled: selectedMode == .everyday ? enablePushNotifications : nil,
+            shouldClearPersistedHistory: selectedMode == .stealth,
+            markOnboardingCompleted: true
+        )
+    }
+
+    @MainActor
+    func apply(
+        confirmed: Bool,
+        setNickname: (String) -> Void,
+        applyPrivacyMode: (PrivacyMode) -> Void,
+        setEverydayTorEnabled: (Bool) -> Void,
+        configureEverydayPush: (Bool) -> Void,
+        markCompleted: () -> Void
+    ) {
+        let plan = commitPlan(confirmed: confirmed)
+        if let trimmedNickname = plan.trimmedNickname {
+            setNickname(trimmedNickname)
+        }
+        if plan.shouldApplyMode {
+            applyPrivacyMode(plan.privacyMode)
+        }
+        if let everydayTorEnabled = plan.everydayTorEnabled {
+            setEverydayTorEnabled(everydayTorEnabled)
+        }
+        if let everydayPushEnabled = plan.everydayPushEnabled {
+            configureEverydayPush(everydayPushEnabled)
+        }
+        if plan.markOnboardingCompleted {
+            markCompleted()
+        }
+    }
+}
+
 struct OnboardingSheetView: View {
     @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
@@ -40,17 +141,18 @@ struct OnboardingSheetView: View {
 
     let onComplete: (_ openAddFriend: Bool) -> Void
 
-    @State private var draftNickname = ""
-    @State private var selectedMode: PrivacyMode = PrivacyModeSettings.mode
-    @State private var enablePushNotifications = true
-    @State private var enableEverydayTor = false
+    @State private var draft = OnboardingSetupDraft(
+        selectedMode: PrivacyModeSettings.mode,
+        enableEverydayTor: NetworkActivationService.persistedTorPreference(),
+        enablePushNotifications: PushWakeupSettings.isEnabled()
+    )
 
     var body: some View {
         VStack(spacing: 0) {
             ThemedSheetHeader(
                 title: String(localized: "onboarding.title", defaultValue: "Welcome to bitchat", comment: "First-run onboarding sheet title"),
                 subtitle: String(localized: "onboarding.subtitle", defaultValue: "Private messaging over Bluetooth mesh and Nostr.", comment: "First-run onboarding sheet subtitle"),
-                onClose: { finish(openAddFriend: false) }
+                onClose: { dismissWithoutSaving() }
             )
 
             ScrollView {
@@ -68,10 +170,12 @@ struct OnboardingSheetView: View {
         .themedSheetBackground()
         .foregroundColor(palette.primary)
         .onAppear {
-            draftNickname = appChromeModel.nickname
-            selectedMode = PrivacyModeSettings.mode
-            enablePushNotifications = selectedMode == .everyday
-            enableEverydayTor = (selectedMode == .stealth)
+            draft = OnboardingSetupDraft.load(
+                nickname: appChromeModel.nickname,
+                currentMode: PrivacyModeSettings.mode,
+                userTorEnabled: locationChannelsModel.userTorEnabled,
+                pushEnabled: PushWakeupSettings.isEnabled()
+            )
         }
         .interactiveDismissDisabled(false)
         #if os(macOS)
@@ -152,7 +256,7 @@ struct OnboardingSheetView: View {
 
                     TextField(
                         String(localized: "onboarding.nickname.placeholder", defaultValue: "Choose a nickname", comment: "Placeholder for nickname text field in onboarding"),
-                        text: $draftNickname
+                        text: $draft.nickname
                     )
                     .textFieldStyle(.plain)
                     .bitchatFont(size: 15, weight: .medium)
@@ -202,11 +306,12 @@ struct OnboardingSheetView: View {
                     detail: String(localized: "onboarding.mode.stealth.detail", defaultValue: "RAM-only chats that clear on close, enforced Tor, no push wake-ups, hidden lock-screen previews, and triple-tap panic wipe.", comment: "Description of Stealth mode during onboarding")
                 )
 
-                if selectedMode == .everyday {
+                if draft.selectedMode == .everyday {
                     Divider()
                         .background(palette.divider)
 
-                    Toggle(isOn: $enablePushNotifications) {
+                    #if os(iOS)
+                    Toggle(isOn: $draft.enablePushNotifications) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(String(localized: "onboarding.push.title", defaultValue: "Background Notifications", comment: "Onboarding toggle title for zero-config background push notifications"))
                                 .bitchatFont(size: 13, weight: .semibold)
@@ -218,8 +323,9 @@ struct OnboardingSheetView: View {
                         }
                     }
                     .tint(palette.accent)
+                    #endif
 
-                    Toggle(isOn: $enableEverydayTor) {
+                    Toggle(isOn: $draft.enableEverydayTor) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(String(localized: "onboarding.tor.title", defaultValue: "Route Internet Traffic via Tor", comment: "Onboarding toggle title for optional Tor routing in Everyday mode"))
                                 .bitchatFont(size: 13, weight: .semibold)
@@ -243,13 +349,9 @@ struct OnboardingSheetView: View {
         title: String,
         detail: String
     ) -> some View {
-        let isSelected = selectedMode == mode
+        let isSelected = draft.selectedMode == mode
         return Button {
-            selectedMode = mode
-            PrivacyModeSettings.applyMode(
-                mode,
-                onClearPersistedHistory: { appChromeModel.clearPersistedPrivateHistory() }
-            )
+            draft.selectMode(mode)
         } label: {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: icon)
@@ -291,7 +393,7 @@ struct OnboardingSheetView: View {
             } label: {
                 Text(String(localized: "onboarding.action.get_started", defaultValue: "Get Started", comment: "Primary CTA button on first-run onboarding sheet"))
                     .bitchatFont(size: 15, weight: .semibold)
-                    .foregroundColor(.white)
+                    .foregroundColor(palette.accentForeground)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 13)
                     .background(palette.accent)
@@ -322,27 +424,52 @@ struct OnboardingSheetView: View {
         }
     }
 
-    private func finish(openAddFriend: Bool) {
-        let trimmed = draftNickname.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            appChromeModel.setNickname(trimmed)
-            appChromeModel.validateAndSaveNickname()
-        }
-        PrivacyModeSettings.applyMode(
-            selectedMode,
-            onClearPersistedHistory: { appChromeModel.clearPersistedPrivateHistory() }
+    private func dismissWithoutSaving() {
+        draft.apply(
+            confirmed: false,
+            setNickname: { _ in },
+            applyPrivacyMode: { _ in },
+            setEverydayTorEnabled: { _ in },
+            configureEverydayPush: { _ in },
+            markCompleted: { OnboardingState.markCompleted() }
         )
-        if selectedMode == .everyday {
-            locationChannelsModel.setUserTorEnabled(enableEverydayTor)
-            let wantsPush = enablePushNotifications
-            Task { @MainActor in
-                await PushWakeupService.shared.configure(
-                    enabled: wantsPush,
-                    gatewayURL: PushWakeupSettings.effectiveGatewayURL()
+        dismiss()
+    }
+
+    private func finish(openAddFriend: Bool) {
+        draft.apply(
+            confirmed: true,
+            setNickname: { trimmed in
+                appChromeModel.setNickname(trimmed)
+                appChromeModel.validateAndSaveNickname()
+            },
+            applyPrivacyMode: { mode in
+                PrivacyModeSettings.applyMode(
+                    mode,
+                    onClearPersistedHistory: { appChromeModel.clearPersistedPrivateHistory() }
                 )
-            }
-        }
-        OnboardingState.markCompleted()
+            },
+            setEverydayTorEnabled: { enabled in
+                if locationChannelsModel.userTorEnabled != enabled {
+                    locationChannelsModel.setUserTorEnabled(enabled)
+                }
+            },
+            configureEverydayPush: { wantsPush in
+                #if os(iOS)
+                if wantsPush || PushWakeupSettings.isEnabled() {
+                    Task { @MainActor in
+                        await PushWakeupService.shared.configure(
+                            enabled: wantsPush,
+                            gatewayURL: PushWakeupSettings.effectiveGatewayURL()
+                        )
+                    }
+                }
+                #else
+                _ = wantsPush
+                #endif
+            },
+            markCompleted: { OnboardingState.markCompleted() }
+        )
         dismiss()
         onComplete(openAddFriend)
     }

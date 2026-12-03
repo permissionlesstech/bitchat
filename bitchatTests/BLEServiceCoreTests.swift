@@ -7,6 +7,7 @@
 
 import Testing
 import Foundation
+import os
 import CoreBluetooth
 import BitFoundation
 @testable import bitchat
@@ -54,7 +55,7 @@ struct BLEServiceCoreTests {
         scheduler.advance(by: 0.02)
         let completed = await TestHelpers.waitUntil(
             { collector.results.count == 1 },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(completed)
         #expect(collector.results == [nil])
@@ -74,7 +75,7 @@ struct BLEServiceCoreTests {
         // Public messages must carry a valid signature from the claimed sender;
         // sign the packet and preseed the sender's signing key so the receiver
         // can verify it (production `sendMessage` signs public broadcasts too).
-        let signer = NoiseEncryptionService(keychain: MockKeychain())
+        let signer = makeNoiseService()
         let sender = PeerID(str: "1122334455667788")
         let timestamp = UInt64(Date().timeIntervalSince1970 * 1000)
         let unsigned = makePublicPacket(content: "Hello", sender: sender, timestamp: timestamp)
@@ -84,7 +85,7 @@ struct BLEServiceCoreTests {
         ble._test_handlePacket(packet, fromPeerID: sender, signingPublicKey: signingKey)
         let receivedFirst = await TestHelpers.waitUntil(
             { delegate.publicMessagesSnapshot().count == 1 },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(receivedFirst)
 
@@ -117,7 +118,7 @@ struct BLEServiceCoreTests {
     func announceSenderMismatch_isRejected() async throws {
         let ble = makeService()
 
-        let signer = NoiseEncryptionService(keychain: MockKeychain())
+        let signer = makeNoiseService()
         let announcement = AnnouncementPacket(
             nickname: "Spoof",
             noisePublicKey: signer.getStaticPublicKeyData(),
@@ -150,8 +151,8 @@ struct BLEServiceCoreTests {
     @Test
     func unsignedAndBadSignatureLeaveDoNotEvictOrRelayClaimedPeer() async throws {
         let ble = makeService()
-        let alice = NoiseEncryptionService(keychain: MockKeychain())
-        let mallory = NoiseEncryptionService(keychain: MockKeychain())
+        let alice = makeNoiseService()
+        let mallory = makeNoiseService()
         let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
         let outbound = OutboundPacketTap()
         ble._test_onOutboundPacket = outbound.record
@@ -184,7 +185,7 @@ struct BLEServiceCoreTests {
     @Test
     func validSignedLeaveEvictsSessionAndRelays() async throws {
         let ble = makeService()
-        let alice = NoiseEncryptionService(keychain: MockKeychain())
+        let alice = makeNoiseService()
         let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
 
         // Establish a real session so the leave regression also verifies that
@@ -220,12 +221,12 @@ struct BLEServiceCoreTests {
                     && !ble.canDeliverSecurely(to: alicePeerID)
                     && !ble._test_isNoiseAuthenticatedCentral(centralUUID, for: alicePeerID)
             },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(evicted)
         let relayed = await TestHelpers.waitUntil(
             { outbound.count(ofType: .leave) == 1 },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(relayed)
     }
@@ -294,7 +295,7 @@ struct BLEServiceCoreTests {
         ble.setNickname("tester")
         ble._test_fenceEngine()
 
-        let requester = NoiseEncryptionService(keychain: MockKeychain())
+        let requester = makeNoiseService()
         let requesterID = PeerID(publicKey: requester.getStaticPublicKeyData())
         let now = UInt64(Date().timeIntervalSince1970 * 1000)
         func signed(_ type: MessageType, to recipient: PeerID?, payload: Data, ttl: UInt8) throws -> BitchatPacket {
@@ -324,7 +325,7 @@ struct BLEServiceCoreTests {
 
         let outbound = OutboundPacketTap()
         ble._test_onOutboundPacket = outbound.record
-        let sentSyncReply = { outbound.snapshot().contains { $0.isRSR } }
+        let sentSyncReply: @MainActor () -> Bool = { outbound.snapshot().contains { $0.isRSR } }
         let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: .publicMessages).encode()
 
         ble._test_ingestFrame(
@@ -339,7 +340,7 @@ struct BLEServiceCoreTests {
 
         // The same packet ID, addressed to us.
         ble._test_ingestFrame(try signed(.requestSync, to: ble.myPeerID, payload: request, ttl: 0), link: link)
-        let answeredForUs = await TestHelpers.waitUntil(sentSyncReply, timeout: TestConstants.longTimeout)
+        let answeredForUs = await TestHelpers.waitUntil(sentSyncReply, timeout: TestConstants.settleTimeout)
         #expect(answeredForUs)
     }
 
@@ -355,7 +356,7 @@ struct BLEServiceCoreTests {
 
         // The relaunched device re-announces its rotated identity over the
         // still-open link.
-        let signer = NoiseEncryptionService(keychain: MockKeychain())
+        let signer = makeNoiseService()
         let announcement = AnnouncementPacket(
             nickname: "alice",
             noisePublicKey: signer.getStaticPublicKeyData(),
@@ -380,7 +381,7 @@ struct BLEServiceCoreTests {
 
         let rebound = await TestHelpers.waitUntil(
             { ble._test_centralBinding(centralUUID) == newPeerID },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(rebound)
 
@@ -389,7 +390,7 @@ struct BLEServiceCoreTests {
                 let peerIDs = ble.currentPeerSnapshots().map(\.peerID)
                 return peerIDs.contains(newPeerID) && !peerIDs.contains(oldPeerID)
             },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(retired)
     }
@@ -402,7 +403,7 @@ struct BLEServiceCoreTests {
         let attackerLink = "central-attacker"
 
         // The victim's identity, genuinely bound on its own link.
-        let victimSigner = NoiseEncryptionService(keychain: MockKeychain())
+        let victimSigner = makeNoiseService()
         let announcement = AnnouncementPacket(
             nickname: "victim",
             noisePublicKey: victimSigner.getStaticPublicKeyData(),
@@ -517,7 +518,7 @@ struct BLEServiceCoreTests {
 
         // The absent victim's fresh signed announce, replayed on the
         // attacker's bound link with its direct TTL restored.
-        let victimSigner = NoiseEncryptionService(keychain: MockKeychain())
+        let victimSigner = makeNoiseService()
         let announcement = AnnouncementPacket(
             nickname: "victim",
             noisePublicKey: victimSigner.getStaticPublicKeyData(),
@@ -544,7 +545,7 @@ struct BLEServiceCoreTests {
         // identity, so containment cannot refuse) …
         let rebound = await TestHelpers.waitUntil(
             { ble._test_centralBinding(attackerLink) == victimPeerID },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(rebound)
         // … and the promote marks the absent victim connected: the accepted,
@@ -552,7 +553,7 @@ struct BLEServiceCoreTests {
         // BLEAnnounceHandler's linkBoundToOtherPeer check) …
         let forgedPresence = await TestHelpers.waitUntil(
             { ble.isPeerConnected(victimPeerID) },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(forgedPresence)
         // … but secure delivery stays impossible — the DM gate holds, and
@@ -571,7 +572,7 @@ struct BLEServiceCoreTests {
         ble._test_seedConnectedPeer(attackerPeerID, nickname: "attacker")
         ble._test_bindCentral(attackerLink, to: attackerPeerID)
 
-        let victim = NoiseEncryptionService(keychain: MockKeychain())
+        let victim = makeNoiseService()
         let announcement = AnnouncementPacket(
             nickname: "victim",
             noisePublicKey: victim.getStaticPublicKeyData(),
@@ -614,7 +615,7 @@ struct BLEServiceCoreTests {
         // gone.
         let rebound = await TestHelpers.waitUntil(
             { ble._test_centralBinding(attackerLink) == victimPeerID },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         try #require(rebound)
         #expect(!ble.canDeliverSecurely(to: victimPeerID))
@@ -640,7 +641,7 @@ struct BLEServiceCoreTests {
     @Test
     func replacementXXMessageOneWithPayloadCannotAuthenticateIngressLink() async throws {
         let ble = makeService()
-        let victim = NoiseEncryptionService(keychain: MockKeychain())
+        let victim = makeNoiseService()
         let victimPeerID = PeerID(publicKey: victim.getStaticPublicKeyData())
 
         // Preserve a working victim session while an unauthenticated
@@ -715,30 +716,28 @@ struct BLEServiceCoreTests {
             preseedPeer: false
         )
 
-        // Waiting for the responder's message two proves the candidate was
-        // processed before checking its exact authentication result.
-        let candidateProcessed = await TestHelpers.waitUntil(
-            { outbound.count(ofType: .noiseHandshake) == 1 },
-            timeout: TestConstants.longTimeout
-        )
-        #expect(candidateProcessed)
+        // Non-initial (> 32-byte) handshake frames arriving for an already-established
+        // session must hit the ingress drop guard without emitting a handshake response,
+        // authenticating the link, or quarantining/freezing outbound encryption.
+        await ble._test_drainNoiseMessagePipeline()
+        #expect(outbound.count(ofType: .noiseHandshake) == 0)
         #expect(
             !ble._test_isNoiseAuthenticatedCentral(
                 centralUUID,
                 for: victimPeerID
             )
         )
-        // Ordinary reconnect hardening quarantines the cached transport while
-        // this candidate proves the claimed identity. It must be unavailable
-        // for sending as well as unable to authenticate this ingress link.
-        #expect(!ble.canDeliverSecurely(to: victimPeerID))
+        #expect(ble.canDeliverSecurely(to: victimPeerID))
     }
 
     @Test
     func failedInboundReconnectRestoresAndDrainsWaitingWorkOnce() async throws {
-        let ble = makeService()
-        let alice = NoiseEncryptionService(keychain: MockKeychain())
-        let mallory = NoiseEncryptionService(keychain: MockKeychain())
+        // Manual engine clock prevents the real 5s capability-proof watchdog
+        // armed at setup authentication from firing mid-quarantine on a slow
+        // runner and dropping queued payloads.
+        let ble = makeService(engineScheduler: BLEEngineManualScheduler())
+        let alice = makeNoiseService()
+        let mallory = makeNoiseService()
         let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
 
         // Establish BLE as responder so the following inbound reconnect is
@@ -790,7 +789,7 @@ struct BLEServiceCoreTests {
                             != NoiseSecurityConstants.xxInitialMessageSize
                 }
             },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         try #require(responseReady)
         let forgedMessage2 = try #require(
@@ -864,7 +863,7 @@ struct BLEServiceCoreTests {
         // new-generation capability proof or forced announce.
         let drained = await TestHelpers.waitUntil(
             { outbound.count(ofType: .noiseEncrypted) >= 2 },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         try #require(drained)
         await ble._test_drainNoiseMessagePipeline()
@@ -917,11 +916,10 @@ struct BLEServiceCoreTests {
         // encrypt under a quarantined session and drops the parked payload,
         // so the final drain comes up one packet short.
         let ble = makeService(
-            noiseResponderHandshakeTimeout: TestConstants.unlosableInterval,
             engineScheduler: BLEEngineManualScheduler()
         )
-        let alice = NoiseEncryptionService(keychain: MockKeychain())
-        let mallory = NoiseEncryptionService(keychain: MockKeychain())
+        let alice = makeNoiseService()
+        let mallory = makeNoiseService()
         let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
 
         // Establish BLE as responder so the inbound reconnect below is not
@@ -998,7 +996,7 @@ struct BLEServiceCoreTests {
         // retry's message 1 out of the tap until released.)
         let responderReady = await TestHelpers.waitUntil(
             { outbound.count(ofType: .noiseHandshake) >= 1 },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         try #require(responderReady)
         #expect(outbound.count(ofType: .noiseEncrypted) == 0)
@@ -1008,7 +1006,7 @@ struct BLEServiceCoreTests {
         #expect(ble._test_fireNoiseResponderTimeout(for: alicePeerID))
         let restoreRan = await TestHelpers.waitUntil(
             { reconciled.count(for: alicePeerID) == 1 },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         try #require(restoreRan)
         #expect(ble.canDeliverSecurely(to: alicePeerID))
@@ -1040,7 +1038,7 @@ struct BLEServiceCoreTests {
                             == NoiseSecurityConstants.xxInitialMessageSize
                 }
             },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         try #require(retryStarted)
         #expect(outbound.count(ofType: .noiseEncrypted) == 0)
@@ -1076,7 +1074,7 @@ struct BLEServiceCoreTests {
         ble._test_handlePacket(retryPacket, fromPeerID: alicePeerID)
         let drained = await TestHelpers.waitUntil(
             { outbound.count(ofType: .noiseEncrypted) >= 3 },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         try #require(drained)
         await ble._test_drainNoiseMessagePipeline()
@@ -1130,7 +1128,7 @@ struct BLEServiceCoreTests {
         ble._test_seedConnectedPeer(oldPeerID, nickname: "alice")
         ble._test_bindCentral(centralUUID, to: oldPeerID)
 
-        let signer = NoiseEncryptionService(keychain: MockKeychain())
+        let signer = makeNoiseService()
         let announcement = AnnouncementPacket(
             nickname: "alice",
             noisePublicKey: signer.getStaticPublicKeyData(),
@@ -1155,13 +1153,13 @@ struct BLEServiceCoreTests {
 
         let rebound = await TestHelpers.waitUntil(
             { ble._test_centralBinding(centralUUID) == newPeerID },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(rebound)
 
         let connected = await TestHelpers.waitUntil(
             { ble.isPeerConnected(newPeerID) },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(connected)
     }
@@ -1174,7 +1172,7 @@ struct BLEServiceCoreTests {
     @Test
     func canDeliverSecurelyNormalizesFullNoiseKeyPeerIDs() async throws {
         let ble = makeService()
-        let remote = NoiseEncryptionService(keychain: MockKeychain())
+        let remote = makeNoiseService()
         let remoteKey = remote.getStaticPublicKeyData()
         let shortID = PeerID(publicKey: remoteKey)
         let fullKeyID = PeerID(hexData: remoteKey)
@@ -1318,7 +1316,7 @@ struct BLEServiceCoreTests {
         ble._test_handlePacketFromBLEQueue(packet, fromPeerID: sender)
         #expect(await TestHelpers.waitUntil(
             { gate.hasPaused },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         ))
 
         // Panic closes the lifecycle before waiting for the paused bleQueue
@@ -1346,7 +1344,7 @@ struct BLEServiceCoreTests {
         ble._test_handlePacketFromBLEQueue(packet, fromPeerID: sender)
         #expect(await TestHelpers.waitUntil(
             { gate.handoffCount == 1 },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         ))
     }
 
@@ -1365,24 +1363,24 @@ struct BLEServiceCoreTests {
             recipientNickname: "Me",
             senderPeerID: PeerID(str: "1122334455667788")
         )
-        var completions = 0
-        var outcomes: [TransportEventDeliveryOutcome] = []
+        let state = OSAllocatedUnfairLock(initialState: (completions: 0, outcomes: [TransportEventDeliveryOutcome]()))
 
         ble._test_emitTransportEvent(
             .messageReceived(message),
-            completion: { completions += 1 },
-            finalization: { outcomes.append($0) }
+            completion: { state.withLock { $0.completions += 1 } },
+            finalization: { outcome in state.withLock { $0.outcomes.append(outcome) } }
         )
         ble.suspendForPanicReset()
         ble._test_emitTransportEvent(
             .messageReceived(message),
-            completion: { completions += 1 },
-            finalization: { outcomes.append($0) }
+            completion: { state.withLock { $0.completions += 1 } },
+            finalization: { outcome in state.withLock { $0.outcomes.append(outcome) } }
         )
         for _ in 0..<4 {
             await Task.yield()
         }
 
+        let (completions, outcomes) = state.withLock { $0 }
         #expect(delegate.messageIDs.isEmpty)
         #expect(completions == 0)
         #expect(outcomes == [.rejected, .rejected])
@@ -1541,7 +1539,7 @@ struct BLEServiceCoreTests {
 
         let reachedBudget = await TestHelpers.waitUntil(
             { outbound.count(ofType: .pong) >= budget },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(reachedBudget)
         // Drain all BLE/message queues to confirm the rotated sender IDs never
@@ -1552,7 +1550,7 @@ struct BLEServiceCoreTests {
 }
 
 /// Thread-safe capture of packets leaving the service under test.
-private final class OutboundPacketTap {
+private final class OutboundPacketTap: @unchecked Sendable {
     private let lock = NSLock()
     private var packets: [BitchatPacket] = []
 
@@ -1672,9 +1670,15 @@ private final class PanicIngressObserver: @unchecked Sendable {
     }
 }
 
+private func makeNoiseService() -> NoiseEncryptionService {
+    NoiseEncryptionService(
+        keychain: MockKeychain(),
+        ordinaryHandshakeTimeout: TestConstants.unlosableInterval,
+        ordinaryResponderHandshakeTimeout: TestConstants.unlosableInterval
+    )
+}
+
 private func makeService(
-    noiseResponderHandshakeTimeout: TimeInterval =
-        NoiseSecurityConstants.ordinaryResponderHandshakeTimeout,
     engineScheduler: BLEEngineScheduling = BLEEngineDispatchScheduler()
 ) -> BLEService {
     let keychain = MockKeychain()
@@ -1685,7 +1689,8 @@ private func makeService(
         idBridge: idBridge,
         identityManager: identityManager,
         initializeBluetoothManagers: false,
-        noiseResponderHandshakeTimeout: noiseResponderHandshakeTimeout,
+        noiseHandshakeTimeout: TestConstants.unlosableInterval,
+        noiseResponderHandshakeTimeout: TestConstants.unlosableInterval,
         engineScheduler: engineScheduler
     )
 }
@@ -1714,7 +1719,7 @@ private func makeLeavePacket(sender: PeerID, marker: String) -> BitchatPacket {
     )
 }
 
-private final class PublicCaptureDelegate: TransportEventDelegate {
+private final class PublicCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private(set) var publicMessages: [BitchatMessage] = []
 

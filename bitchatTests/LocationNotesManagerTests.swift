@@ -473,11 +473,7 @@ struct LocationNotesManagerTests {
 
         // Network returns online: manager refreshes immediately without waiting for poll.
         networkAvailable.send(())
-        for _ in 0..<5 {
-            await Task.yield()
-        }
-        #expect(subscribeCount == 2)
-        #expect(manager.state == .loading)
+        #expect(await TestHelpers.waitUntil({ subscribeCount == 2 && manager.state == .loading }))
     }
 
     @Test

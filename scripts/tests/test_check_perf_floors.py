@@ -66,6 +66,39 @@ class CheckPerfFloorsTests(unittest.TestCase):
             dropped_log.write_text("PERF[a.fast]: 250 ops/sec\n", encoding="utf-8")
             self.assertEqual(self.run_gate(dropped_log, floors).returncode, 3)
 
+    def test_fails_when_a_benchmark_has_no_floor(self) -> None:
+        # The mirror of a dropped benchmark: it measures but guards nothing.
+        with tempfile.TemporaryDirectory() as tmp:
+            floors = Path(tmp) / "floors.json"
+            floors.write_text(json.dumps({"floors": {"a.fast": 100}}), encoding="utf-8")
+            log = Path(tmp) / "unfloored.log"
+            log.write_text("PERF[a.fast]: 250 ops/sec\nPERF[c.new]: 90 ops/sec\n", encoding="utf-8")
+            res = self.run_gate(log, floors)
+            self.assertEqual(res.returncode, 3)
+            self.assertIn("NO-FLOOR c.new", res.stdout)
+
+    def test_malformed_floors_file_fails_without_a_retry(self) -> None:
+        # A re-measurement cannot repair the floors file. If the gate retried,
+        # the failing re-measure command would end it with exit 1 instead.
+        cases = {
+            "invalid JSON": '{"floors": {"a.fast": 100,}}',
+            "top level that is not an object": '[{"floors": {"a.fast": 100}}]',
+            "no floors object": '{"limits": {"a.fast": 100}}',
+            "floor that is not a number": '{"floors": {"a.fast": "100"}}',
+            "floor that is not finite": '{"floors": {"a.fast": NaN}}',
+        }
+        env = {"BITCHAT_PERF_GATE_ATTEMPTS": "3", "BITCHAT_PERF_REMEASURE_CMD": "false"}
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "perf.log"
+            log.write_text("PERF[a.fast]: 50 ops/sec\n", encoding="utf-8")
+            for case, text in cases.items():
+                with self.subTest(case):
+                    floors = Path(tmp) / "floors.json"
+                    floors.write_text(text, encoding="utf-8")
+                    res = self.run_gate(log, floors, env)
+                    self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                    self.assertIn("malformed floors file", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

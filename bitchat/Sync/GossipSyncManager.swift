@@ -407,7 +407,9 @@ final class GossipSyncManager: @unchecked Sendable {
             messages.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.seenCapacity), byteBudget: config.messageByteBudget)
             archiveDirty = true
         case .fragment:
-            guard BLEFragmentHeader.originalType(in: packet.payload) != MessageType.requestSync.rawValue else { return }
+            let originalType = BLEFragmentHeader.originalType(in: packet.payload)
+            guard originalType != MessageType.requestSync.rawValue,
+                  originalType != MessageType.fragment.rawValue else { return }
             let (idHex, entry) = Self.makeEntry(packet)
             fragments.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.fragmentCapacity), byteBudget: config.fragmentByteBudget)
         case .fileTransfer:

@@ -19,6 +19,8 @@ on:
       - "localPackages/Arti/**"
       - "docs/ARTI-BINARY-PROVENANCE.md"
       - ".github/workflows/arti-provenance.yml"
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -63,7 +65,8 @@ jobs:
   require-provenance-evidence:
     name: Binary changes must ship with provenance inputs
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    timeout-minutes: 15
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
 
     steps:
       - name: Checkout code
@@ -75,9 +78,14 @@ jobs:
       - name: Check changed files
         env:
           BASE_REF: ${{ github.base_ref }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
-          base="origin/$BASE_REF"
+          if [ -n "$MERGE_GROUP_BASE_SHA" ]; then
+            base="$MERGE_GROUP_BASE_SHA"
+          else
+            base="origin/$BASE_REF"
+          fi
           changed=$(git diff --name-only "$base"...HEAD)
           echo "Changed files:"
           echo "$changed"

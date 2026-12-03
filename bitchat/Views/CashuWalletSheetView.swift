@@ -67,18 +67,98 @@ struct CashuWalletSheetView: View {
         #endif
     }
 
+    struct UnitBalanceSummary: Equatable, Identifiable, Sendable {
+        let unit: String
+        let spendable: Int
+        let pendingOffline: Int
+
+        var id: String { unit }
+    }
+
+    static func spendableBalancesByUnit(from wallet: CashuWalletStore) -> [String: Int] {
+        let lockedIDs = wallet.pendingSwapInputIDs
+        var totals: [String: Int] = [:]
+        for entry in wallet.proofs where entry.status == .unspent && !lockedIDs.contains(entry.id) {
+            totals[entry.unit, default: 0] += entry.proof.amount
+        }
+        return totals
+    }
+
+    static func balanceSummaries(
+        spendableByUnit: [String: Int],
+        pendingByUnit: [String: Int]
+    ) -> [UnitBalanceSummary] {
+        let allUnits = Set(spendableByUnit.keys).union(pendingByUnit.keys)
+        let nonZeroUnits = allUnits.filter { unit in
+            (spendableByUnit[unit] ?? 0) > 0 || (pendingByUnit[unit] ?? 0) > 0
+        }
+        let sortedUnits = nonZeroUnits.sorted { lhs, rhs in
+            if lhs == "sat" { return true }
+            if rhs == "sat" { return false }
+            return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+        }
+        guard !sortedUnits.isEmpty else {
+            return [UnitBalanceSummary(unit: "sat", spendable: 0, pendingOffline: 0)]
+        }
+        return sortedUnits.map { unit in
+            UnitBalanceSummary(
+                unit: unit,
+                spendable: max(0, spendableByUnit[unit] ?? 0),
+                pendingOffline: max(0, pendingByUnit[unit] ?? 0)
+            )
+        }
+    }
+
+    static func formattedSpendableSummary(
+        spendableByUnit: [String: Int],
+        pendingByUnit: [String: Int] = [:]
+    ) -> String {
+        let summaries = balanceSummaries(
+            spendableByUnit: spendableByUnit,
+            pendingByUnit: pendingByUnit
+        )
+        let nonZeroSpendable = summaries.filter { $0.spendable > 0 }
+        if nonZeroSpendable.isEmpty {
+            let primaryUnit = summaries.first?.unit ?? "sat"
+            return "0 \(primaryUnit)"
+        }
+        return nonZeroSpendable
+            .map { "\($0.spendable) \($0.unit)" }
+            .joined(separator: " · ")
+    }
+
+    @MainActor
+    static func formattedSpendableSummary(for wallet: CashuWalletStore) -> String {
+        formattedSpendableSummary(
+            spendableByUnit: spendableBalancesByUnit(from: wallet),
+            pendingByUnit: wallet.pendingClaimBalancesByUnit
+        )
+    }
+
     private var balanceCard: some View {
-        ThemedCard {
+        let summaries = Self.balanceSummaries(
+            spendableByUnit: Self.spendableBalancesByUnit(from: wallet),
+            pendingByUnit: wallet.pendingClaimBalancesByUnit
+        )
+        let primarySummary = summaries.first ?? UnitBalanceSummary(unit: "sat", spendable: 0, pendingOffline: 0)
+        let additionalSpendable = summaries.dropFirst().filter { $0.spendable > 0 }
+        let pendingSummaries = summaries.filter { $0.pendingOffline > 0 }
+
+        return ThemedCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(String(localized: "cashu.wallet.balance_label", defaultValue: "AVAILABLE BALANCE", comment: "Label above the user's confirmed Cashu balance"))
                             .bitchatFont(size: 11, weight: .semibold)
                             .foregroundColor(palette.secondary)
-                        let satBalance = wallet.spendableBalance(unit: "sat")
-                        Text(verbatim: "\(satBalance) sat")
+                        Text(verbatim: "\(primarySummary.spendable) \(primarySummary.unit)")
                             .bitchatFont(size: 28, weight: .bold)
                             .foregroundColor(palette.primary)
+                        if !additionalSpendable.isEmpty {
+                            Text(verbatim: additionalSpendable.map { "\($0.spendable) \($0.unit)" }.joined(separator: " · "))
+                                .bitchatFont(size: 15, weight: .semibold)
+                                .foregroundColor(palette.primary.opacity(0.85))
+                        }
                     }
                     Spacer()
                     Button {
@@ -103,17 +183,22 @@ struct CashuWalletSheetView: View {
                     .disabled(wallet.isSyncing)
                 }
 
-                let pending = wallet.pendingClaimBalancesByUnit["sat"] ?? 0
-                if pending > 0 {
-                    Text(
-                        String(
-                            format: String(localized: "cashu.wallet.pending_offline", defaultValue: "%lld sat saved offline — will lock automatically when online", comment: "Notice showing offline Cashu balance awaiting mint swap"),
-                            locale: .current,
-                            pending
+                ForEach(pendingSummaries) { summary in
+                    if summary.unit == "sat" {
+                        Text(
+                            String(
+                                format: String(localized: "cashu.wallet.pending_offline", defaultValue: "%lld sat saved offline — will lock automatically when online", comment: "Notice showing offline Cashu balance awaiting mint swap"),
+                                locale: .current,
+                                summary.pendingOffline
+                            )
                         )
-                    )
-                    .bitchatFont(size: 12)
-                    .foregroundColor(.orange)
+                        .bitchatFont(size: 12)
+                        .foregroundColor(.orange)
+                    } else {
+                        Text(verbatim: "\(summary.pendingOffline) \(summary.unit) saved offline — will lock automatically when online")
+                            .bitchatFont(size: 12)
+                            .foregroundColor(.orange)
+                    }
                 }
 
                 if !wallet.activeMintURLs.isEmpty {
@@ -136,6 +221,10 @@ struct CashuWalletSheetView: View {
                     text: $receiveTokenInput
                 )
                 .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled(true)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
 
                 Button {
                     claimInputToken()
@@ -145,7 +234,7 @@ struct CashuWalletSheetView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                         .background(palette.accent)
-                        .foregroundColor(.white)
+                        .foregroundColor(palette.accentForeground)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
@@ -188,8 +277,8 @@ struct CashuWalletSheetView: View {
                     .bitchatFont(size: 13, weight: .semibold)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
-                    .background(palette.accentBlue)
-                    .foregroundColor(.white)
+                    .background(palette.accent)
+                    .foregroundColor(palette.accentForeground)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)

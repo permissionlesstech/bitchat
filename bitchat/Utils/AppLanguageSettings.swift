@@ -9,6 +9,16 @@ enum AppLanguageSettings {
     static let overrideKey = "app.languageOverride"
     private static let appleLanguagesKey = "AppleLanguages"
 
+    /// Normalizes legacy locale identifiers persisted by older builds.
+    static func canonicalCode(_ code: String) -> String {
+        switch code {
+        case "pt":
+            return "pt-PT"
+        default:
+            return code
+        }
+    }
+
     /// Language codes the app ships translations for, straight from the
     /// built bundle so this never drifts from the string catalog.
     static var availableLanguages: [String] {
@@ -18,22 +28,37 @@ enum AppLanguageSettings {
     }
 
     /// The language's name in that language ("English", "Français", "فارسی",
-    /// "한국어") with its leading character capitalized for standalone menu rows
+    /// "한국어") with its leading character title-cased for standalone menu rows
     /// so every user can find their own entry regardless of the current UI language.
+    /// Title case (`capitalized(with:)`) keeps Georgian Mkhedruli (`ქართული`)
+    /// instead of uppercasing it to all-caps Mtavruli.
     static func endonym(for code: String) -> String {
-        let locale = Locale(identifier: code)
-        let name = locale.localizedString(forIdentifier: code) ?? code
+        let canonical = canonicalCode(code)
+        let locale = Locale(identifier: canonical)
+        let name = locale.localizedString(forIdentifier: canonical) ?? canonical
         guard let first = name.first else { return name }
-        return String(first).uppercased(with: locale) + name.dropFirst()
+        return String(first).capitalized(with: locale) + name.dropFirst()
+    }
+
+    /// Migrates persisted legacy locale overrides (such as `pt` → `pt-PT`)
+    /// so upgrading users keep their chosen language.
+    static func migrateLegacyOverrideIfNeeded(defaults: UserDefaults = .standard) {
+        guard let stored = defaults.string(forKey: overrideKey), !stored.isEmpty else {
+            return
+        }
+        let canonical = canonicalCode(stored)
+        if canonical != stored {
+            setOverride(canonical, defaults: defaults)
+        }
     }
 
     /// Persists the override (nil clears it). AppleLanguages drives the
     /// actual localization lookup on next launch.
-    static func setOverride(_ code: String?) {
-        let defaults = UserDefaults.standard
+    static func setOverride(_ code: String?, defaults: UserDefaults = .standard) {
         if let code, !code.isEmpty {
-            defaults.set(code, forKey: overrideKey)
-            defaults.set([code], forKey: appleLanguagesKey)
+            let canonical = canonicalCode(code)
+            defaults.set(canonical, forKey: overrideKey)
+            defaults.set([canonical], forKey: appleLanguagesKey)
         } else {
             defaults.removeObject(forKey: overrideKey)
             defaults.removeObject(forKey: appleLanguagesKey)

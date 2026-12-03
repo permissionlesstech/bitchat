@@ -21,12 +21,18 @@ struct ChatViewModelRefactoringTests {
         let idBridge = NostrIdentityBridge(keychain: keychainHelper)
         let identityManager = MockIdentityManager(keychain)
         let transport = MockTransport()
+        let suiteName = "ChatViewModelRefactoringTests.\(UUID().uuidString)"
+        let storage = UserDefaults(suiteName: suiteName) ?? .standard
+        storage.removePersistentDomain(forName: suiteName)
 
         let viewModel = ChatViewModel(
             keychain: keychain,
             idBridge: idBridge,
             identityManager: identityManager,
-            transport: transport
+            transport: transport,
+            locationManager: LocationChannelManager(storage: storage),
+            userDefaults: storage,
+            panicMediaWipe: {}
         )
 
         return (viewModel, transport, identityManager)

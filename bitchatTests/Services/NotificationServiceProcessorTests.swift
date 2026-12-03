@@ -156,7 +156,7 @@ struct NotificationServiceProcessorTests {
         )
         #expect(visibleContent.title == "Alice")
         #expect(visibleContent.body == "Cashu ecash")
-        #expect(visibleContent.threadIdentifier.hasPrefix("private-"))
+        #expect(visibleContent.threadIdentifier == "dm-nostr_\(sender.publicKeyHex.lowercased().prefix(16))")
 
         // 3. Blocked sender is silenced
         let giftWrap3 = try NostrProtocol.createNIP17PrivateMessage(
@@ -245,8 +245,12 @@ struct NotificationServiceProcessorTests {
             pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
         ))
 
-        // 1b. Rolling-upgrade compatibility: legacy payload (no signatureV3 TLV) still verifies
-        let legacyState = GroupStatePayload(
+        // 1b. Security & rolling-upgrade boundary:
+        //     - Stripping `signatureV3` while keeping `memberRouting` (`nostrPubkeyHex != nil`)
+        //       MUST be rejected (prevents TLV 0x0C strip downgrade / Nostr routing hijack).
+        //     - True legacy payloads WITHOUT `memberRouting` (all `nostrPubkeyHex == nil`)
+        //       and no `signatureV3` still verify during rolling upgrades.
+        let downgradedWithRouting = GroupStatePayload(
             groupID: signed.groupID,
             name: signed.name,
             key: signed.key,
@@ -259,7 +263,33 @@ struct NotificationServiceProcessorTests {
             signature: signed.signature,
             signatureV3: nil
         )
-        #expect(legacyState.verifyAuthorizedSignature(
+        #expect(!downgradedWithRouting.verifyAuthorizedSignature(
+            authorizedAdmins: [creatorFP, coAdminFP],
+            pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
+        ))
+
+        let membersWithoutRouting = signed.members.map { member in
+            GroupMember(
+                fingerprint: member.fingerprint,
+                signingKey: member.signingKey,
+                nickname: member.nickname,
+                nostrPubkeyHex: nil
+            )
+        }
+        let legacyStateWithoutRouting = GroupStatePayload(
+            groupID: signed.groupID,
+            name: signed.name,
+            key: signed.key,
+            epoch: signed.epoch,
+            members: membersWithoutRouting,
+            creatorFingerprint: signed.creatorFingerprint,
+            adminFingerprints: signed.adminFingerprints,
+            signerFingerprint: signed.signerFingerprint,
+            crewModeEnabled: signed.crewModeEnabled,
+            signature: signed.signature,
+            signatureV3: nil
+        )
+        #expect(legacyStateWithoutRouting.verifyAuthorizedSignature(
             authorizedAdmins: [creatorFP, coAdminFP],
             pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
         ))
@@ -860,7 +890,7 @@ struct NotificationServiceProcessorTests {
         )
         #expect(aliceContent.title == "Alice")
         #expect(aliceContent.body == "Secret ping")
-        #expect(aliceContent.threadIdentifier == "private-deadbeef01234567")
+        #expect(aliceContent.threadIdentifier == "dm-deadbeef01234567")
 
         // 2. Blocked & muted senders are silenced using sealed metadata.
         for silencedSender in [blocked, muted] {

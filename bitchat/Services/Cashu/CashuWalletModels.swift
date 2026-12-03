@@ -12,7 +12,11 @@ enum StoredProofStatus: String, Codable, Equatable, Sendable {
 }
 
 struct StoredCashuProof: Codable, Equatable, Identifiable, Sendable {
-    var id: String { "\(mintURL)|\(proof.id)|\(proof.secret)" }
+    static func makeID(mintURL: String, keysetID: String, secret: String) -> String {
+        "\(CashuProtocol.canonicalMintURL(mintURL))|\(keysetID)|\(secret)"
+    }
+
+    var id: String { Self.makeID(mintURL: mintURL, keysetID: proof.id, secret: proof.secret) }
     let mintURL: String
     let unit: String
     let proof: CashuProof
@@ -20,7 +24,44 @@ struct StoredCashuProof: Codable, Equatable, Identifiable, Sendable {
     var dleqVerifiedOffline: Bool
     let addedAt: Date
     var sentTokenID: String?
-    var claimTransactionID: String? = nil
+    var claimTransactionID: String?
+
+    init(
+        mintURL: String,
+        unit: String,
+        proof: CashuProof,
+        status: StoredProofStatus,
+        dleqVerifiedOffline: Bool,
+        addedAt: Date,
+        sentTokenID: String?,
+        claimTransactionID: String? = nil
+    ) {
+        self.mintURL = CashuProtocol.canonicalMintURL(mintURL)
+        self.unit = unit
+        self.proof = proof
+        self.status = status
+        self.dleqVerifiedOffline = dleqVerifiedOffline
+        self.addedAt = addedAt
+        self.sentTokenID = sentTokenID
+        self.claimTransactionID = claimTransactionID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mintURL, unit, proof, status, dleqVerifiedOffline, addedAt, sentTokenID, claimTransactionID
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawMintURL = try c.decode(String.self, forKey: .mintURL)
+        mintURL = CashuProtocol.canonicalMintURL(rawMintURL)
+        unit = try c.decode(String.self, forKey: .unit)
+        proof = try c.decode(CashuProof.self, forKey: .proof)
+        status = try c.decode(StoredProofStatus.self, forKey: .status)
+        dleqVerifiedOffline = try c.decode(Bool.self, forKey: .dleqVerifiedOffline)
+        addedAt = try c.decode(Date.self, forKey: .addedAt)
+        sentTokenID = try c.decodeIfPresent(String.self, forKey: .sentTokenID)
+        claimTransactionID = try c.decodeIfPresent(String.self, forKey: .claimTransactionID)
+    }
 }
 
 struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
@@ -47,6 +88,49 @@ struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
     let tokenString: String?
     let timestamp: Date
     var state: State
+
+    init(
+        id: String,
+        direction: Direction,
+        amount: Int,
+        unit: String,
+        mintURL: String,
+        memo: String?,
+        peerNickname: String?,
+        tokenString: String?,
+        timestamp: Date,
+        state: State
+    ) {
+        self.id = id
+        self.direction = direction
+        self.amount = amount
+        self.unit = unit
+        self.mintURL = CashuProtocol.canonicalMintURL(mintURL)
+        self.memo = memo
+        self.peerNickname = peerNickname
+        self.tokenString = tokenString
+        self.timestamp = timestamp
+        self.state = state
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, direction, amount, unit, mintURL, memo, peerNickname, tokenString, timestamp, state
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        direction = try c.decode(Direction.self, forKey: .direction)
+        amount = try c.decode(Int.self, forKey: .amount)
+        unit = try c.decode(String.self, forKey: .unit)
+        let rawMintURL = try c.decode(String.self, forKey: .mintURL)
+        mintURL = CashuProtocol.canonicalMintURL(rawMintURL)
+        memo = try c.decodeIfPresent(String.self, forKey: .memo)
+        peerNickname = try c.decodeIfPresent(String.self, forKey: .peerNickname)
+        tokenString = try c.decodeIfPresent(String.self, forKey: .tokenString)
+        timestamp = try c.decode(Date.self, forKey: .timestamp)
+        state = try c.decode(State.self, forKey: .state)
+    }
 
     var mintHost: String {
         URL(string: mintURL)?.host?.lowercased() ?? mintURL

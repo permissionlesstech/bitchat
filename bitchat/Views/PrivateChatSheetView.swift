@@ -9,7 +9,6 @@ struct ContentPrivateChatSheetView: View {
     @Environment(PrivateInboxModel.self) private var privateInboxModel
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
-    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.contentFlexLayout) private var flexLayout
     private let pttPreferences = PTTPreferences.shared
 
@@ -23,6 +22,7 @@ struct ContentPrivateChatSheetView: View {
     @ThemedPalette private var palette
     @State private var showGroupInfoSheet = false
     @State private var showCrewRadarSheet = false
+    @State private var pendingOpenWalkieTalkieAfterCrewRadar = false
     @State private var isSearchPresented = false
     @State private var searchQuery = ""
     @State private var privateSearchMatches: [String] = []
@@ -36,6 +36,12 @@ struct ContentPrivateChatSheetView: View {
     /// True when hosted inline in the trailing pane of iPhone Duo's book split
     /// layout (matches adjacent floating top bar height and skips sheet chrome).
     var isInline: Bool = false
+
+    /// Inline panes share `ContentView`'s root `$showWalkieTalkieSheet` binding
+    /// and must not attach a second `.sheet` presenter to the same binding.
+    static func shouldAttachWalkieTalkieSheet(isInline: Bool) -> Bool {
+        !isInline
+    }
 
     private var activePrivateSearchMessageID: String? {
         guard isSearchPresented,
@@ -122,7 +128,15 @@ struct ContentPrivateChatSheetView: View {
                     .environment(peerListModel)
             }
         }
-        .sheet(isPresented: $showCrewRadarSheet) {
+        .sheet(
+            isPresented: $showCrewRadarSheet,
+            onDismiss: {
+                if pendingOpenWalkieTalkieAfterCrewRadar {
+                    pendingOpenWalkieTalkieAfterCrewRadar = false
+                    showWalkieTalkieSheet = true
+                }
+            }
+        ) {
             if let peerID = privateConversationModel.selectedPeerID,
                peerID.isGroup,
                let group = privateConversationModel.group(for: peerID) {
@@ -136,25 +150,20 @@ struct ContentPrivateChatSheetView: View {
                         privateConversationModel.sendCrewCheckIn(status, location: beacon, to: peerID)
                     },
                     onOpenWalkieTalkie: {
-                        showWalkieTalkieSheet = true
+                        pendingOpenWalkieTalkieAfterCrewRadar = true
                     }
                 )
             }
         }
-        .sheet(isPresented: $showWalkieTalkieSheet) {
-            if let models = appEnvironmentModels.require("ContentPrivateChatSheetView.walkieTalkieSheet") {
-                WalkieTalkieSheetView(
-                    voiceRecordingVM: voiceRecordingVM,
-                    allowsChannelSwitching: false
-                )
-                .installAppEnvironment(models)
-                #if os(iOS)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                #endif
-            }
-        }
+        .modifier(
+            PrivateChatWalkieTalkieSheetModifier(
+                isInline: isInline,
+                isPresented: $showWalkieTalkieSheet,
+                voiceRecordingVM: voiceRecordingVM
+            )
+        )
         .onChange(of: privateConversationModel.selectedPeerID) {
+            pendingOpenWalkieTalkieAfterCrewRadar = false
             searchTask?.cancel()
             searchTask = nil
             privateSearchMatches = []
@@ -163,6 +172,7 @@ struct ContentPrivateChatSheetView: View {
             searchMatchIndex = nil
         }
         .onDisappear {
+            pendingOpenWalkieTalkieAfterCrewRadar = false
             searchTask?.cancel()
             searchTask = nil
         }
@@ -196,6 +206,7 @@ struct ContentPrivateChatSheetView: View {
                     }) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: ChromeMetrics.backChevronSize, weight: .semibold))
+                            .flipsForRightToLeftLayoutDirection(true)
                             .foregroundColor(palette.primary)
                             .frame(minWidth: 36, minHeight: ChromeMetrics.iconTapSize)
                             .contentShape(Rectangle())
@@ -511,6 +522,34 @@ struct ContentPrivateChatSheetView: View {
                 Color.orange.opacity(0.9),
                 String(localized: "content.private.transport.offline_queue", defaultValue: "Offline · Messages queue until reconnect or courier", comment: "DM transport caption when peer is currently offline")
             )
+        }
+    }
+}
+
+private struct PrivateChatWalkieTalkieSheetModifier: ViewModifier {
+    let isInline: Bool
+    @Binding var isPresented: Bool
+    let voiceRecordingVM: VoiceRecordingViewModel
+    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if ContentPrivateChatSheetView.shouldAttachWalkieTalkieSheet(isInline: isInline) {
+            content.sheet(isPresented: $isPresented) {
+                if let models = appEnvironmentModels.require("ContentPrivateChatSheetView.walkieTalkieSheet") {
+                    WalkieTalkieSheetView(
+                        voiceRecordingVM: voiceRecordingVM,
+                        allowsChannelSwitching: false
+                    )
+                    .installAppEnvironment(models)
+                    #if os(iOS)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    #endif
+                }
+            }
+        } else {
+            content
         }
     }
 }

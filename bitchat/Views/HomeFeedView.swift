@@ -528,6 +528,7 @@ private struct HomeFeedComposerBar: View {
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.system(size: 12, weight: .semibold))
+                        .flipsForRightToLeftLayoutDirection(true)
                         .foregroundColor(palette.secondary)
                 }
                 .padding(.horizontal, 14)

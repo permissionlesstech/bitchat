@@ -29,6 +29,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     private var privKeysByAmount: [Int: Data] = [:]
     private var pubKeysByAmount: [Int: String] = [:]
     private var spentSecrets: Set<String> = []
+    private var mixedCaseConflictingCheckStates: [String: (CashuProofState, CashuProofState)] = [:]
     private var issuedSignaturesByB: [String: (CashuBlindedMessage, CashuBlindSignature)] = [:]
 
     init(amounts: [Int] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]) throws {
@@ -52,6 +53,12 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     func markSpentElsewhere(secret: String) {
         lock.withLock {
             _ = spentSecrets.insert(secret)
+        }
+    }
+
+    func setMixedCaseConflictingCheckState(secret: String, states: (CashuProofState, CashuProofState)?) {
+        lock.withLock {
+            mixedCaseConflictingCheckStates[secret] = states
         }
     }
 
@@ -147,16 +154,28 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     func checkStates(mintURL _: String, ys: [String]) async throws -> [String: CashuProofState] {
         lock.withLock { _checkStatesCallCount += 1 }
         if isOffline { throw CashuMintError.torUnavailable }
-        let spent = lock.withLock { spentSecrets }
+        let (spent, mixedConflicting) = lock.withLock { (spentSecrets, mixedCaseConflictingCheckStates) }
         var spentYs = Set<String>()
         for secret in spent {
             if let y = try? CashuProtocol.secretPointY(for: secret) {
-                spentYs.insert(y.hexEncodedString())
+                spentYs.insert(y.hexEncodedString().lowercased())
+            }
+        }
+        var mixedConflictingByY: [String: (CashuProofState, CashuProofState)] = [:]
+        for (secret, pair) in mixedConflicting {
+            if let y = try? CashuProtocol.secretPointY(for: secret) {
+                mixedConflictingByY[y.hexEncodedString().lowercased()] = pair
             }
         }
         var result: [String: CashuProofState] = [:]
         for y in ys {
-            result[y.lowercased()] = spentYs.contains(y.lowercased()) ? .spent : .unspent
+            let key = y.lowercased()
+            if let pair = mixedConflictingByY[key] {
+                result[key] = pair.0
+                result[key.uppercased()] = pair.1
+                continue
+            }
+            result[key] = spentYs.contains(key) ? .spent : .unspent
         }
         return result
     }
@@ -1392,6 +1411,320 @@ struct CashuWalletTests {
         let reclaimedTx = try #require(restarted.transactions.first(where: { $0.direction == .reclaimed }))
         #expect(reclaimedTx.state == .confirmed)
         #expect(reclaimedTx.amount == 16)
+    }
+
+    @Test @MainActor func wireLayerDuplicateCheckStateRowsKeepRecoveryClaimAndSendLocked() async throws {
+        let mintURL = "https://mint.example.com"
+        let keysetID = "00ad268c4d1f5826"
+        let wireMint = try WireCheckStateStubMint(keysetID: keysetID)
+        let realClient = CashuMintClient(dependencies: CashuMintClient.Dependencies(
+            isNetworkActivationAllowed: { true },
+            isTorEnabled: { false },
+            awaitTorReady: { true },
+            performRequest: { request in
+                try await wireMint.handle(request)
+            }
+        ))
+
+        let keychain = PreviewKeychainManager()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-wire-dup-\(UUID().uuidString)")
+        let fileStore = AppSupportFileStore(
+            fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu-wire-dup",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: realClient)
+
+        // 1. Step 0 (recoverPendingSwaps): empty /v1/restore + mixed-case [PENDING, SPENT] and
+        //    [UNSPENT, SPENT] rows must keep the PendingSwapIntent locked.
+        let pStep0 = try await wireMint.mintProof(amount: 4, secret: "wire-dup-step0-4")
+        let step0PID = StoredCashuProof.makeID(mintURL: mintURL, keysetID: pStep0.id, secret: pStep0.secret)
+        let tokenStep0 = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [pStep0]))
+        await wireMint.setFailNextSwap502(true)
+        _ = try await store.claimToken(tokenStep0, attemptOnlineSwap: true)
+        #expect(store.pendingSwaps.count == 1)
+        await wireMint.setFailNextSwap502(false)
+
+        let yStep0 = try CashuProtocol.secretPointY(for: pStep0.secret).hexEncodedString()
+        try await wireMint.setCheckStateRows(
+            forSecret: pStep0.secret,
+            rows: [(yStep0.uppercased(), "PENDING"), (yStep0.lowercased(), "SPENT")]
+        )
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.count == 1)
+        #expect(store.spendableBalance(unit: "sat") == 0)
+        #expect(!store.claimedInputProofIDs.contains(step0PID))
+        #expect(!store.proofs.contains { $0.id == step0PID && $0.status == .spent })
+        #expect(store.transactions.first { $0.tokenString == tokenStep0 }?.state == .pendingOffline)
+
+        try await wireMint.setCheckStateRows(
+            forSecret: pStep0.secret,
+            rows: [(yStep0.uppercased(), "UNSPENT"), (yStep0.lowercased(), "SPENT")]
+        )
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.count == 1)
+        #expect(!store.claimedInputProofIDs.contains(step0PID))
+
+        // Once the conflict clears back to UNSPENT, Step 0 + Step 1 settle the 4 sat.
+        try await wireMint.setCheckStateRows(forSecret: pStep0.secret, rows: nil)
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.spendableBalance(unit: "sat") == 4)
+        #expect(store.transactions.first { $0.tokenString == tokenStep0 }?.state == .confirmed)
+
+        // 2. Step 1 (.pendingClaim pre-check): conflicting [PENDING, SPENT] keeps pClaimLocked
+        //    in .pendingClaim while healthy sibling pClaimGood settles.
+        let pClaimLocked = try await wireMint.mintProof(amount: 4, secret: "wire-dup-claim-locked-4")
+        let pClaimGood = try await wireMint.mintProof(amount: 8, secret: "wire-dup-claim-good-8")
+        let tokClaimLocked = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [pClaimLocked]))
+        let tokClaimGood = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [pClaimGood]))
+        _ = try await store.claimToken(tokClaimLocked, attemptOnlineSwap: false)
+        _ = try await store.claimToken(tokClaimGood, attemptOnlineSwap: false)
+
+        let yClaimLocked = try CashuProtocol.secretPointY(for: pClaimLocked.secret).hexEncodedString()
+        try await wireMint.setCheckStateRows(
+            forSecret: pClaimLocked.secret,
+            rows: [(yClaimLocked.uppercased(), "PENDING"), (yClaimLocked.lowercased(), "SPENT")]
+        )
+        await store.syncPendingWithMints()
+        #expect(store.proofs.contains { $0.proof.secret == pClaimLocked.secret && $0.status == .pendingClaim })
+        #expect(store.transactions.first { $0.tokenString == tokClaimLocked }?.state == .pendingOffline)
+        #expect(store.transactions.first { $0.tokenString == tokClaimGood }?.state == .confirmed)
+        #expect(store.spendableBalance(unit: "sat") == 12)
+
+        try await wireMint.setCheckStateRows(forSecret: pClaimLocked.secret, rows: nil)
+        await store.syncPendingWithMints()
+        #expect(store.spendableBalance(unit: "sat") == 16)
+        #expect(store.transactions.first { $0.tokenString == tokClaimLocked }?.state == .confirmed)
+
+        // 3. Step 2 (.pendingSend refresh): conflicting [PENDING, SPENT] keeps sent4 .pendingSend
+        //    and reclaimable while externally spent sent8 confirms.
+        let send4Token = try await store.prepareSendToken(amount: 4, unit: "sat", allowOnlineSplit: false)
+        let sent4TxID = try #require(store.transactions.first { $0.direction == .sent && $0.amount == 4 }?.id)
+        let sent4Secret = try #require(try CashuProtocol.decodeTokens(from: send4Token).first?.proofs.first?.secret)
+        let send8Token = try await store.prepareSendToken(amount: 8, unit: "sat", allowOnlineSplit: false)
+        let sent8TxID = try #require(store.transactions.first { $0.direction == .sent && $0.amount == 8 }?.id)
+        let sent8Secret = try #require(try CashuProtocol.decodeTokens(from: send8Token).first?.proofs.first?.secret)
+
+        await wireMint.markSpent(secret: sent8Secret)
+        let ySent4 = try CashuProtocol.secretPointY(for: sent4Secret).hexEncodedString()
+        try await wireMint.setCheckStateRows(
+            forSecret: sent4Secret,
+            rows: [(ySent4.uppercased(), "PENDING"), (ySent4.lowercased(), "SPENT")]
+        )
+        await store.syncPendingWithMints()
+        #expect(store.proofs.contains { $0.proof.secret == sent4Secret && $0.status == .pendingSend })
+        #expect(store.transactions.first { $0.id == sent4TxID }?.state == .pendingRecipient)
+        #expect(store.transactions.first { $0.id == sent8TxID }?.state == .confirmed)
+
+        try await wireMint.setCheckStateRows(forSecret: sent4Secret, rows: nil)
+        let reclaimed = try await store.reclaimSentTransaction(id: sent4TxID)
+        #expect(reclaimed == 4)
+        #expect(store.spendableBalance(unit: "sat") == 8)
+    }
+
+    @Test @MainActor func mockMixedCaseConflictingCheckStatesProtectPendingSwapClaimAndSend() async throws {
+        let mint = try MockCashuMint()
+        let mintURL = "https://mint.example.com"
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-mock-mixed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileStore = AppSupportFileStore(
+            fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        let store = CashuWalletStore(keychain: PreviewKeychainManager(), fileStore: fileStore, mintClient: mint)
+
+        // Step 0: mixed-case dictionary [lower: .spent, upper: .pending] keeps intent intact.
+        let pStep0 = try mint.mintProof(amount: 4, secret: "mock-conflict-step0-4")
+        let tokStep0 = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [pStep0]))
+        mint.swapOverrideError = .httpError(502)
+        _ = try await store.claimToken(tokStep0, attemptOnlineSwap: true)
+        mint.swapOverrideError = nil
+        mint.setMixedCaseConflictingCheckState(secret: pStep0.secret, states: (.spent, .pending))
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.count == 1)
+        #expect(store.spendableBalance(unit: "sat") == 0)
+
+        mint.setMixedCaseConflictingCheckState(secret: pStep0.secret, states: nil)
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.spendableBalance(unit: "sat") == 4)
+
+        // Step 1: mixed-case [.spent, .pending] keeps offline claim .pendingClaim while sibling settles.
+        let pLocked = try mint.mintProof(amount: 4, secret: "mock-conflict-claim-4")
+        let pGood = try mint.mintProof(amount: 8, secret: "mock-conflict-good-8")
+        let tokLocked = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [pLocked]))
+        let tokGood = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [pGood]))
+        _ = try await store.claimToken(tokLocked, attemptOnlineSwap: false)
+        _ = try await store.claimToken(tokGood, attemptOnlineSwap: false)
+        mint.setMixedCaseConflictingCheckState(secret: pLocked.secret, states: (.spent, .pending))
+        await store.syncPendingWithMints()
+        #expect(store.proofs.contains { $0.proof.secret == pLocked.secret && $0.status == .pendingClaim })
+        #expect(store.transactions.first { $0.tokenString == tokLocked }?.state == .pendingOffline)
+        #expect(store.transactions.first { $0.tokenString == tokGood }?.state == .confirmed)
+        #expect(store.spendableBalance(unit: "sat") == 12)
+
+        mint.setMixedCaseConflictingCheckState(secret: pLocked.secret, states: nil)
+        await store.syncPendingWithMints()
+        #expect(store.spendableBalance(unit: "sat") == 16)
+
+        // Step 2: mixed-case [.spent, .pending] keeps sent proof .pendingSend while spent sibling confirms.
+        let outbound4 = try await store.prepareSendToken(amount: 4, unit: "sat", allowOnlineSplit: false)
+        let sent4TxID = try #require(store.transactions.first { $0.direction == .sent && $0.amount == 4 }?.id)
+        let sent4Secret = try #require(try CashuProtocol.decodeTokens(from: outbound4).first?.proofs.first?.secret)
+        let outbound8 = try await store.prepareSendToken(amount: 8, unit: "sat", allowOnlineSplit: false)
+        let sent8TxID = try #require(store.transactions.first { $0.direction == .sent && $0.amount == 8 }?.id)
+        let sent8Secret = try #require(try CashuProtocol.decodeTokens(from: outbound8).first?.proofs.first?.secret)
+
+        mint.markSpentElsewhere(secret: sent8Secret)
+        mint.setMixedCaseConflictingCheckState(secret: sent4Secret, states: (.spent, .pending))
+        await store.syncPendingWithMints()
+        #expect(store.proofs.contains { $0.proof.secret == sent4Secret && $0.status == .pendingSend })
+        #expect(store.transactions.first { $0.id == sent4TxID }?.state == .pendingRecipient)
+        #expect(store.transactions.first { $0.id == sent8TxID }?.state == .confirmed)
+    }
+}
+
+private actor WireCheckStateStubMint {
+    private let keysetID: String
+    private var failNextSwap502 = false
+    private var privKeys: [Int: Data] = [:]
+    private var pubKeys: [Int: String] = [:]
+    private var spentSecrets: Set<String> = []
+    private var overrideCheckStateRowsByY: [String: [(y: String, state: String)]] = [:]
+
+    init(keysetID: String) throws {
+        self.keysetID = keysetID
+        for amt in [1, 2, 4, 8, 16] {
+            let key = try BitSecp256k1.SchnorrPrivateKey()
+            let pub = try BitSecp256k1.publicKeyFromPrivateKey(key.dataRepresentation)
+            privKeys[amt] = key.dataRepresentation
+            pubKeys[amt] = pub.hexEncodedString()
+        }
+    }
+
+    func setFailNextSwap502(_ value: Bool) {
+        failNextSwap502 = value
+    }
+
+    func markSpent(secret: String) {
+        spentSecrets.insert(secret)
+    }
+
+    func setCheckStateRows(forSecret secret: String, rows: [(y: String, state: String)]?) throws {
+        let yHex = try CashuProtocol.secretPointY(for: secret).hexEncodedString().lowercased()
+        overrideCheckStateRowsByY[yHex] = rows
+    }
+
+    func mintProof(amount: Int, secret: String) throws -> CashuProof {
+        let mintPriv = try #require(privKeys[amount])
+        let mintPub = try BitSecp256k1.publicKeyFromPrivateKey(mintPriv)
+        let draft = try CashuProtocol.blindMessage(amount: amount, keysetID: keysetID, secret: secret)
+        let bPrime = try #require(Data(hexString: draft.message.B_))
+        let cPrime = try CashuProtocol.signBlindedMessage(B_: bPrime, mintPrivateKey: mintPriv)
+        let cPoint = try CashuProtocol.unblindSignature(C_: cPrime, blindingFactor: draft.blindingFactor, mintPublicKey: mintPub)
+        let dleq = try CashuProtocol.createDLEQProof(B_: bPrime, C_: cPrime, mintPrivateKey: mintPriv, blindingFactor: draft.blindingFactor)
+        return CashuProof(id: keysetID, amount: amount, secret: secret, C: cPoint.hexEncodedString(), dleq: dleq)
+    }
+
+    func handle(_ request: URLRequest) throws -> (Data, HTTPURLResponse) {
+        let url = try #require(request.url)
+        switch url.path {
+        case "/v1/keysets":
+            return try jsonResponse(
+                url: url,
+                status: 200,
+                object: ["keysets": [["id": keysetID, "unit": "sat", "active": true, "input_fee_ppk": 0]]]
+            )
+        case "/v1/keys/\(keysetID)":
+            let stringKeys = Dictionary(uniqueKeysWithValues: pubKeys.map { (String($0.key), $0.value) })
+            return try jsonResponse(
+                url: url,
+                status: 200,
+                object: ["keysets": [["id": keysetID, "unit": "sat", "keys": stringKeys]]]
+            )
+        case "/v1/swap":
+            return try handleSwap(url: url, body: try #require(request.httpBody))
+        case "/v1/checkstate":
+            return try handleCheckState(url: url, body: try #require(request.httpBody))
+        case "/v1/restore":
+            return try jsonResponse(url: url, status: 200, object: ["outputs": [], "signatures": []])
+        default:
+            return try jsonResponse(url: url, status: 404, object: ["detail": "not found"])
+        }
+    }
+
+    private func handleSwap(url: URL, body: Data) throws -> (Data, HTTPURLResponse) {
+        if failNextSwap502 {
+            return try jsonResponse(url: url, status: 502, object: ["detail": "upstream timeout"])
+        }
+        let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let inputs = try #require(json["inputs"] as? [[String: Any]])
+        let outputs = try #require(json["outputs"] as? [[String: Any]])
+        for input in inputs {
+            let secret = try #require(input["secret"] as? String)
+            if spentSecrets.contains(secret) {
+                return try jsonResponse(url: url, status: 400, object: ["detail": "Token already spent"])
+            }
+        }
+        for input in inputs {
+            let secret = try #require(input["secret"] as? String)
+            spentSecrets.insert(secret)
+        }
+        var sigObjects: [[String: Any]] = []
+        for out in outputs {
+            let amount = try #require(out["amount"] as? Int)
+            let ks = try #require(out["id"] as? String)
+            let bHex = try #require(out["B_"] as? String)
+            let priv = try #require(privKeys[amount])
+            let bPrime = try #require(Data(hexString: bHex))
+            let cPrime = try CashuProtocol.signBlindedMessage(B_: bPrime, mintPrivateKey: priv)
+            let dleq = try CashuProtocol.createDLEQProof(B_: bPrime, C_: cPrime, mintPrivateKey: priv)
+            sigObjects.append([
+                "amount": amount,
+                "id": ks,
+                "C_": cPrime.hexEncodedString(),
+                "dleq": ["e": dleq.e, "s": dleq.s]
+            ])
+        }
+        return try jsonResponse(url: url, status: 200, object: ["signatures": sigObjects])
+    }
+
+    private func handleCheckState(url: URL, body: Data) throws -> (Data, HTTPURLResponse) {
+        let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let ys = try #require(json["Ys"] as? [String])
+        var spentYs = Set<String>()
+        for secret in spentSecrets {
+            if let y = try? CashuProtocol.secretPointY(for: secret) {
+                spentYs.insert(y.hexEncodedString().lowercased())
+            }
+        }
+        var states: [[String: Any]] = []
+        for y in ys {
+            let lower = y.lowercased()
+            if let overrideRows = overrideCheckStateRowsByY[lower] {
+                for row in overrideRows {
+                    states.append(["Y": row.y, "state": row.state, "witness": NSNull()])
+                }
+            } else {
+                states.append([
+                    "Y": lower.uppercased(),
+                    "state": spentYs.contains(lower) ? "SPENT" : "UNSPENT",
+                    "witness": NSNull()
+                ])
+            }
+        }
+        return try jsonResponse(url: url, status: 200, object: ["states": states])
+    }
+
+    private func jsonResponse(url: URL, status: Int, object: [String: Any]) throws -> (Data, HTTPURLResponse) {
+        let data = try JSONSerialization.data(withJSONObject: object)
+        let response = try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil))
+        return (data, response)
     }
 }
 

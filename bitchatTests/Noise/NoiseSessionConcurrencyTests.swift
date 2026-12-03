@@ -8,6 +8,7 @@
 
 import CryptoKit
 import Foundation
+import os
 import Testing
 import BitFoundation
 @testable import bitchat
@@ -45,49 +46,38 @@ struct NoiseSessionConcurrencyTests {
     @Test func concurrentEncryptDecryptAndRenegotiationCheckAreThreadSafe() throws {
         let (alice, bob) = try makeEstablishedPair()
         let iterations = 200
-        let ciphertextsLock = NSLock()
-        var ciphertexts: [Data] = []
-        ciphertexts.reserveCapacity(iterations)
-        var encryptionErrors: [Error] = []
+        let encryptionState = OSAllocatedUnfairLock(initialState: (ciphertexts: [Data](), errors: [any Error]()))
 
         DispatchQueue.concurrentPerform(iterations: iterations) { index in
             do {
                 let payload = Data("msg-\(index)".utf8)
                 let encrypted = try alice.encrypt(payload)
                 _ = alice.needsRenegotiation()
-                ciphertextsLock.lock()
-                ciphertexts.append(encrypted)
-                ciphertextsLock.unlock()
+                encryptionState.withLock { $0.ciphertexts.append(encrypted) }
             } catch {
-                ciphertextsLock.lock()
-                encryptionErrors.append(error)
-                ciphertextsLock.unlock()
+                encryptionState.withLock { $0.errors.append(error) }
             }
         }
 
+        let (ciphertexts, encryptionErrors) = encryptionState.withLock { $0 }
         #expect(encryptionErrors.isEmpty)
         #expect(ciphertexts.count == iterations)
 
-        let decryptedLock = NSLock()
-        var decryptedPayloads: Set<String> = []
-        var decryptionErrors: [Error] = []
+        let decryptionState = OSAllocatedUnfairLock(initialState: (payloads: Set<String>(), errors: [any Error]()))
 
         DispatchQueue.concurrentPerform(iterations: ciphertexts.count) { index in
             do {
                 let plaintext = try bob.decrypt(ciphertexts[index])
                 _ = bob.needsRenegotiation()
                 if let text = String(data: plaintext, encoding: .utf8) {
-                    decryptedLock.lock()
-                    decryptedPayloads.insert(text)
-                    decryptedLock.unlock()
+                    _ = decryptionState.withLock { $0.payloads.insert(text) }
                 }
             } catch {
-                decryptedLock.lock()
-                decryptionErrors.append(error)
-                decryptedLock.unlock()
+                decryptionState.withLock { $0.errors.append(error) }
             }
         }
 
+        let (decryptedPayloads, decryptionErrors) = decryptionState.withLock { $0 }
         #expect(decryptionErrors.isEmpty)
         #expect(decryptedPayloads.count == iterations)
     }
@@ -99,20 +89,17 @@ struct NoiseSessionConcurrencyTests {
         alice.setMessageCountForTesting(threshold - UInt64(batch))
         #expect(!alice.needsRenegotiation())
 
-        let errorLock = NSLock()
-        var errors: [Error] = []
+        let errors = OSAllocatedUnfairLock(initialState: [any Error]())
 
         DispatchQueue.concurrentPerform(iterations: batch) { index in
             do {
                 _ = try alice.encrypt(Data("rekey-\(index)".utf8))
             } catch {
-                errorLock.lock()
-                errors.append(error)
-                errorLock.unlock()
+                errors.withLock { $0.append(error) }
             }
         }
 
-        #expect(errors.isEmpty)
+        #expect(errors.withLock { $0.isEmpty })
         #expect(alice.needsRenegotiation())
     }
 }

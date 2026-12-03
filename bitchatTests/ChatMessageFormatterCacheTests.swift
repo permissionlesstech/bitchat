@@ -93,7 +93,9 @@ struct ChatMessageFormatterCacheTests {
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: MockIdentityManager(keychain),
             transport: MockTransport(),
-            locationManager: LocationChannelManager(storage: locationStorage)
+            locationManager: LocationChannelManager(storage: locationStorage),
+            userDefaults: locationStorage,
+            panicMediaWipe: {}
         )
     }
 

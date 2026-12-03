@@ -241,8 +241,8 @@ final class PeerListModel {
         refresh(sections: [.mesh, .groups, .recent, .inbox])
     }
 
-    /// Filters `inboxRows` by contact/group name, preview text, or any
-    /// stored message content inside that conversation.
+    /// Filters `inboxRows` by contact/group name, preview text, or the
+    /// formatted text or received file name of a message in that conversation.
     func filteredInboxRows(matching query: String) -> [InboxChatRow] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return inboxRows }

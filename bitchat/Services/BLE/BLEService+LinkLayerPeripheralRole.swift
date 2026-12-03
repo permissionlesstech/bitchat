@@ -188,7 +188,7 @@ extension BLEService: CBPeripheralManagerDelegate {
         wakeMaintenanceCadenceIfNeeded()
 
         // BCH-01-004: Rate-limit subscription-triggered announces to prevent enumeration attacks
-        let now = Date()
+        let now = ContinuousClock.now
         switch subscriptionAnnounceLimiter.decision(for: centralUUID, now: now) {
         case .allowed:
             break
