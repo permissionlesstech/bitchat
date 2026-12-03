@@ -113,7 +113,7 @@ extension NostrRelayManager {
         let parked = pendingEOSECallbacks
         for id in parked.keys.sorted() {
             guard let entry = parked[id] else { continue }
-            parkEOSECallbackUntilTorReady(id: id, callback: entry.callback)
+            parkEOSECallbackUntilTorReady(id: id, allowsEOSEGrace: entry.allowsEOSEGrace, callback: entry.callback)
         }
     }
 
