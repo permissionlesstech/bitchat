@@ -573,7 +573,9 @@ final class AppRuntime {
                    currentIdentity.privateKey
                ) {
                 let senderHex = handoff.senderPubkeyHex.lowercased()
-                let targetPeerID = PeerID(str: handoff.peerID) ?? PeerID(nostr_: senderHex)
+                let targetPeerID = chatViewModel.accountDMConversationKey(
+                    for: senderHex, fallback: PeerID(str: handoff.peerID)
+                )
                 chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
                 chatViewModel.startPrivateChat(with: targetPeerID)
                 if let content = handoff.decryptedContent, !content.isEmpty {

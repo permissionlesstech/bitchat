@@ -198,15 +198,6 @@ private extension ChatViewModelBootstrapper {
             guard let viewModel else { return }
             _ = viewModel.conversations.setDeliveryStatus(.sent, forMessageID: messageID)
         }
-        // Settle Nostr 1:1 DM sends against real NIP-01 `OK` relay acceptance
-        // so half-dead sockets or transient rejections stay `.sending` and retry.
-        viewModel.messageRouter.nostrTransport?.onPrivateMessageSendResult = { [weak viewModel] messageID, peerID, accepted in
-            viewModel?.messageRouter.handleNostrPrivateMessageSendResult(
-                messageID: messageID,
-                peerID: peerID,
-                accepted: accepted
-            )
-        }
         // Offline → online DM handoff: flush retained outbox messages, retry
         // bridge courier drops, flush queued hybrid group Nostr deliveries,
         // flush queued GeoDMs, ensure the gift-wrap inbox subscription is
@@ -250,8 +241,7 @@ private extension ChatViewModelBootstrapper {
                     if groups.contains(where: { $0.members.count > 1 }) {
                         viewModel.groupCoordinator.refreshMemberNostrRoutingFromFavorites()
                     }
-                    if viewModel.groupStore.hasCompleteRosterState,
-                       viewModel.groupOutboxStore?.entries.isEmpty == false {
+                    if viewModel.groupStore.hasCompleteRosterState {
                         viewModel.groupCoordinator.flushPendingNostrDeliveries()
                     }
                     viewModel.syncDirectNostrRoutes()
@@ -789,7 +779,7 @@ private extension ChatViewModelBootstrapper {
             viewModel.ensureNostrMessageHandlingSubscribed()
         }
         if includeRouterOutbox {
-            viewModel.messageRouter.flushAllOutbox()
+            viewModel.messageRouter.retryUnconfirmedNostrMessages(onRelayReconnect: true)
             viewModel.messageRouter.retryBridgeCourierDeposits()
         }
         viewModel.groupCoordinator.flushPendingNostrDeliveries()

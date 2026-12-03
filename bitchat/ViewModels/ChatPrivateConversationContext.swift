@@ -12,7 +12,7 @@ import Foundation
 /// documents the coordinator's real coupling to private-chat state, peer
 /// identity, and the routing/ack transports.
 @MainActor
-protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageStoreContext {
+protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageStoreContext, ChatAccountConversationMigrationContext {
     // MARK: Conversation state
     var privateChats: [PeerID: [BitchatMessage]] { get }
     var sentReadReceipts: Set<String> { get }
@@ -26,16 +26,11 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     var nostrKeyMapping: [PeerID: String] { get }
 
     // MARK: Conversation store intents
-    /// Replace-or-append a private message by ID, keeping its position.
-    func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID)
     /// Applies a delivery status by message ID; returns `false` when the
     /// message is unknown or the update would downgrade the status.
     @discardableResult
     func setPrivateDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String, peerID: PeerID) -> Bool
     func markPrivateChatUnread(_ peerID: PeerID)
-    /// Moves all messages from `oldPeerID`'s chat into `newPeerID`'s chat
-    /// (dedup by ID, order preserved, unread carried, old chat removed).
-    func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID)
     /// Reconciles the destination peer ID's disappearing timer with the source
     /// without removing the source (partial migrations).
     func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID)
@@ -281,9 +276,14 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String) {
         if nostrPeerRouteStore.upsert(noisePublicKey: noiseKey, nostrPubkey: nostrPubkey, nickname: nickname) {
+            let stablePeerID = PeerID(hexData: noiseKey)
+            if let accountPubkey = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey),
+               nostrKeyMapping[PeerID(nostr_: accountPubkey)] != nil {
+                privateConversationCoordinator.consolidateAccountConversationAliases(
+                    for: stablePeerID, accountPubkey: accountPubkey
+                )
+            }
             syncDirectNostrRoutes()
-            messageRouter.flushOutbox(for: PeerID(hexData: noiseKey))
-            messageRouter.flushOutbox(for: PeerID(publicKey: noiseKey))
         }
     }
 

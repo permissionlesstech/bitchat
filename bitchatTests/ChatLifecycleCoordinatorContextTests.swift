@@ -413,6 +413,23 @@ struct ChatLifecycleCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func readReceiptUsesAccountRouteEvenWhileViewingALocationChannel() throws {
+        let context = MockChatLifecycleContext()
+        let coordinator = ChatLifecycleCoordinator(context: context)
+        let pubkey = try NostrIdentity.generate().publicKeyHex
+        let peerID = PeerID(nostr_: pubkey)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+        context.nostrKeyMapping[peerID] = pubkey
+        context.privateChats[peerID] = [makePrivateMessage(id: "account-dm", senderPeerID: peerID)]
+        NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: pubkey)
+
+        coordinator.markPrivateMessagesAsRead(from: peerID)
+        #expect(context.routedReadReceipts.map(\.messageID) == ["account-dm"])
+        #expect(context.routedReadReceipts.map(\.peerID) == [peerID])
+        #expect(context.geoReadReceipts.isEmpty)
+    }
+
+    @Test @MainActor
     func markPrivateMessagesAsRead_geoDM_usesBoundGeohashAndNeverFallsThroughToBLE() {
         let context = MockChatLifecycleContext()
         let coordinator = ChatLifecycleCoordinator(context: context)

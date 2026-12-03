@@ -1,3 +1,4 @@
+import BitFoundation
 import Combine
 import Foundation
 import Observation
@@ -69,6 +70,22 @@ final class ComposerDraftModel {
         activeDraftKey = newKey
         clearReplyTarget()
         replaceText(ComposerDraftStore.load(newKey, scope: id))
+    }
+
+    func switchPrivateDraft(from previous: PeerID?, to peer: PeerID?, fingerprint: String?, channel: ChannelID) {
+        let key = ComposerDraftStore.Key.from(peerID: peer, fingerprint: fingerprint, channel: channel)
+        guard key != activeDraftKey else { return }
+        if case .privateChat = activeDraftKey,
+           let previous, let peer, previous.prefix == .empty, peer.prefix == .empty,
+           previous.toShort() == peer.toShort(), previous.isNoiseKeyHex != peer.isNoiseKeyHex {
+            // A chat opened before its first handshake may still have a draft
+            // under the short ID. Carry the live text, caret and reply across.
+            ComposerDraftStore.save("", for: activeDraftKey, scope: id)
+            activeDraftKey = key
+            saveCurrentDraft()
+        } else {
+            switchDraft(to: key)
+        }
     }
 
     func saveCurrentDraft() {

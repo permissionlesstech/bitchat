@@ -35,10 +35,17 @@ final class GroupStore: ObservableObject {
         let epoch: UInt32
     }
 
+    /// An epoch floor without a group key, roster, or conversation history.
+    private struct RemovedMembership: Codable, Sendable {
+        let groupID: Data
+        let epoch: UInt32
+    }
+
     private struct PersistedEnvelope: Codable, Sendable {
         static let currentVersion = 1
 
         let version: Int
+        let removedMemberships: [RemovedMembership]
         let groups: [BitchatGroup]
         let verifiedMemberBindingsByGroupHex: [String: [String: VerifiedMemberNostrBinding]]
         let locallyParticipatedGroupHexes: [String]
@@ -46,6 +53,7 @@ final class GroupStore: ObservableObject {
 
         private enum CodingKeys: String, CodingKey {
             case version
+            case removedMemberships
             case groups
             case verifiedMemberBindingsByGroupHex
             case locallyParticipatedGroupHexes
@@ -54,12 +62,14 @@ final class GroupStore: ObservableObject {
 
         init(
             version: Int,
+            removedMemberships: [RemovedMembership] = [],
             groups: [BitchatGroup],
             verifiedMemberBindingsByGroupHex: [String: [String: VerifiedMemberNostrBinding]],
             locallyParticipatedGroupHexes: [String],
             pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]] = [:]
         ) {
             self.version = version
+            self.removedMemberships = removedMemberships
             self.groups = groups
             self.verifiedMemberBindingsByGroupHex = verifiedMemberBindingsByGroupHex
             self.locallyParticipatedGroupHexes = locallyParticipatedGroupHexes
@@ -68,6 +78,7 @@ final class GroupStore: ObservableObject {
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.removedMemberships = try container.decodeIfPresent([RemovedMembership].self, forKey: .removedMemberships) ?? []
             self.version = try container.decode(Int.self, forKey: .version)
             self.groups = try container.decode([BitchatGroup].self, forKey: .groups)
             self.verifiedMemberBindingsByGroupHex = try container.decodeIfPresent(
@@ -102,12 +113,14 @@ final class GroupStore: ObservableObject {
     private var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:]
     private var locallyParticipatedGroupIDs: Set<Data> = []
     private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
+    private var removedMemberships: [RemovedMembership] = []
     private var lifecycleGeneration: UInt64 = 0
     /// True when initial disk or keychain load failed with a transient error
     /// (such as locked background boot). Prevents `persist()` from overwriting
     /// durable group metadata on disk with a truncated in-memory roster.
     private var loadUnavailable = false
     private var isInitialLoadPending = false
+    private var rosterWaiters: [CheckedContinuation<Bool, Never>] = []
     private var needsPersistAfterLoad = false
     /// Group IDs explicitly removed while `loadUnavailable` or initial async
     /// load was pending so a subsequent load completion does not resurrect them.
@@ -181,6 +194,21 @@ final class GroupStore: ObservableObject {
     }
 
     // MARK: - Reads
+
+    /// Share the background roster read across simultaneous group arrivals.
+    /// A locked keychain leaves relay events eligible for the next delivery.
+    func waitForInboundState() async -> Bool {
+        if hasCompleteRosterState { return true }
+        if !isInitialLoadPending { loadFromDiskAsync() }
+        guard isInitialLoadPending else { return hasCompleteRosterState }
+        return await withCheckedContinuation { rosterWaiters.append($0) }
+    }
+
+    private func finishRosterWaiters(ready: Bool) {
+        let waiters = rosterWaiters
+        rosterWaiters.removeAll()
+        for waiter in waiters { waiter.resume(returning: ready) }
+    }
 
     func group(withID groupID: Data) -> BitchatGroup? {
         groups.first { $0.groupID == groupID }
@@ -347,6 +375,8 @@ final class GroupStore: ObservableObject {
             removedGroupIDsWhileUnavailable.remove(group.groupID)
             loadFromDisk()
         }
+        if let removal = removedMemberships.first(where: { $0.groupID == group.groupID }),
+           group.epoch <= removal.epoch { return false }
         let existingIndex = groups.firstIndex(where: { $0.groupID == group.groupID })
         if let existingIndex {
             let existing = groups[existingIndex]
@@ -370,6 +400,7 @@ final class GroupStore: ObservableObject {
                 return false
             }
         }
+        removedMemberships.removeAll { $0.groupID == group.groupID }
         keyCache[group.groupID] = key
         var sanitized = group
         reconcileVerifiedBindings(for: &sanitized)
@@ -521,12 +552,15 @@ final class GroupStore: ObservableObject {
         return (rotated, newKey)
     }
 
-    func removeGroup(withID groupID: Data) {
+    func removeGroup(withID groupID: Data, throughEpoch removalEpoch: UInt32? = nil) {
         if loadUnavailable && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             loadFromDisk()
         }
         if loadUnavailable || isInitialLoadPending {
             removedGroupIDsWhileUnavailable.insert(groupID)
+        }
+        if let epoch = removalEpoch ?? group(withID: groupID)?.epoch {
+            rememberRemoval(RemovedMembership(groupID: groupID, epoch: epoch))
         }
         groups.removeAll { $0.groupID == groupID }
         keyCache.removeValue(forKey: groupID)
@@ -542,6 +576,7 @@ final class GroupStore: ObservableObject {
     /// here keeps the store safe to wipe on its own.)
     func wipe() {
         lifecycleGeneration &+= 1
+        finishRosterWaiters(ready: false)
         isInitialLoadPending = false
         needsPersistAfterLoad = false
         loadUnavailable = false
@@ -553,6 +588,7 @@ final class GroupStore: ObservableObject {
         cachedEncryptionKey = nil
         groups.removeAll()
         keyCache.removeAll()
+        removedMemberships.removeAll()
         verifiedMemberBindingsByGroupID.removeAll()
         locallyParticipatedGroupIDs.removeAll()
         pendingKeyDeliveriesByGroupID.removeAll()
@@ -663,6 +699,8 @@ final class GroupStore: ObservableObject {
         if !persistenceEnabled {
             // Transitioning into Stealth / RAM-only mode: keep live groups in RAM
             // for the active session, but scrub durable disk and Keychain artifacts.
+            lifecycleGeneration &+= 1
+            finishRosterWaiters(ready: false)
             isInitialLoadPending = false
             needsPersistAfterLoad = false
             loadUnavailable = false
@@ -676,7 +714,7 @@ final class GroupStore: ObservableObject {
                     Self.secureDeleteFile(at: fileURL)
                 }
             }
-        } else if !groups.isEmpty {
+        } else if !groups.isEmpty || !removedMemberships.isEmpty {
             // Re-entering persistent Everyday Mode: seal current in-memory groups.
             for group in groups {
                 if let key = keyCache[group.groupID] {
@@ -720,6 +758,18 @@ final class GroupStore: ObservableObject {
         }
     }
 
+    private func rememberRemoval(_ removal: RemovedMembership) {
+        guard removal.groupID.count == BitchatGroup.groupIDLength else { return }
+        if let previous = removedMemberships.firstIndex(where: { $0.groupID == removal.groupID }) {
+            guard removedMemberships[previous].epoch < removal.epoch else { return }
+            removedMemberships.remove(at: previous)
+        }
+        removedMemberships.append(removal)
+        if removedMemberships.count > BitchatGroup.maxGroups * 2 {
+            removedMemberships.removeFirst()
+        }
+    }
+
     private func makePersistedEnvelope() -> PersistedEnvelope {
         let validGroupIDs = Set(groups.map(\.groupID))
         var encodedBindings: [String: [String: VerifiedMemberNostrBinding]] = [:]
@@ -736,6 +786,7 @@ final class GroupStore: ObservableObject {
         }
         return PersistedEnvelope(
             version: PersistedEnvelope.currentVersion,
+            removedMemberships: removedMemberships,
             groups: groups,
             verifiedMemberBindingsByGroupHex: encodedBindings,
             locallyParticipatedGroupHexes: participatedHexes,
@@ -762,7 +813,7 @@ final class GroupStore: ObservableObject {
             SecureLogger.warning("⚠️ Skipping group store save while prior disk/keychain load was unavailable", category: .security)
             return
         }
-        if groups.isEmpty {
+        if groups.isEmpty && removedMemberships.isEmpty {
             AppSupportFileStore.performOffMain {
                 Self.secureDeleteFile(at: fileURL)
             }
@@ -877,6 +928,7 @@ final class GroupStore: ObservableObject {
             enum PreloadedResult {
                 case loaded(
                     pairs: [(BitchatGroup, Data)],
+                    removedMemberships: [RemovedMembership],
                     verifiedBindings: [Data: [String: VerifiedMemberNostrBinding]],
                     participatedIDs: Set<Data>,
                     pendingDeliveries: [Data: [String: PendingKeyDelivery]],
@@ -964,6 +1016,7 @@ final class GroupStore: ObservableObject {
                     }
                     return .loaded(
                         pairs: pairs,
+                        removedMemberships: envelope.removedMemberships,
                         verifiedBindings: decodedBindings,
                         participatedIDs: decodedParticipated,
                         pendingDeliveries: decodedPending,
@@ -981,9 +1034,12 @@ final class GroupStore: ObservableObject {
                 var shouldFlush = self.needsPersistAfterLoad
                 self.needsPersistAfterLoad = false
                 switch preloaded {
-                case .loaded(let pairs, let bindings, let participatedIDs, let pendingDeliveries, let encryptionKey, let migratedFromPlaintext):
+                case .loaded(let pairs, let removals, let bindings, let participatedIDs, let pendingDeliveries, let encryptionKey, let migratedFromPlaintext):
                     if let encryptionKey {
                         self.cachedEncryptionKey = encryptionKey
+                    }
+                    for removal in removals where self.group(withID: removal.groupID) == nil {
+                        self.rememberRemoval(removal)
                     }
                     var seenGroupIDs = Set(self.groups.map(\.groupID))
                     var loaded: [BitchatGroup] = []
@@ -1038,11 +1094,15 @@ final class GroupStore: ObservableObject {
                 if shouldFlush && !self.loadUnavailable {
                     self.persist()
                 }
+                self.finishRosterWaiters(ready: self.hasCompleteRosterState)
             }
         }
     }
 
     private func applyLoadedEnvelope(_ envelope: PersistedEnvelope, migratedFromPlaintext: Bool) {
+        for removal in envelope.removedMemberships where group(withID: removal.groupID) == nil {
+            rememberRemoval(removal)
+        }
         var decodedBindings: [Data: [String: VerifiedMemberNostrBinding]] = [:]
         for (groupHex, map) in envelope.verifiedMemberBindingsByGroupHex {
             if let gid = Data(hexString: groupHex), gid.count == BitchatGroup.groupIDLength {

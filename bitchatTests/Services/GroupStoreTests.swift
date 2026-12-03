@@ -293,6 +293,31 @@ struct GroupStoreTests {
         #expect(store.key(forGroupID: group.groupID) == nil)
     }
 
+    @Test func delayedInviteAtColdLaunchCannotRestoreRemovedMembership() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, center) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let original = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: center)
+        var group = try #require(original.createGroup(named: "trail", creator: makeMember(seed: 42)))
+        let key = try #require(original.key(forGroupID: group.groupID))
+        original.removeGroup(withID: group.groupID, throughEpoch: group.epoch + 1)
+        AppSupportFileStore.drainPendingWrites()
+
+        let restored = GroupStore(
+            keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: center, loadSynchronously: false
+        )
+        let ready = await restored.waitForInboundState()
+        #expect(ready)
+        #expect(!restored.upsert(group, key: key))
+        #expect(restored.key(forGroupID: group.groupID) == nil)
+        group.epoch += 2
+        #expect(restored.upsert(group, key: key))
+    }
+
     @Test func upsertRejectsEmptyAndOversizedGroupNames() {
         let keychain = MockKeychain()
         let store = GroupStore(keychain: keychain, persistsToDisk: false)
@@ -522,13 +547,16 @@ struct GroupStoreTests {
         keychain.simulatedReadError = .deviceLocked
         let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter, loadSynchronously: false)
 
-        // Wait until async load settles (still unavailable so hasCompleteRosterState stays false).
-        try await Task.sleep(nanoseconds: 80_000_000)
+        let locked = await store.waitForInboundState()
+        #expect(!locked)
         #expect(!store.hasCompleteRosterState)
         #expect(store.groups.isEmpty)
 
-        // Unlock and verify disk data was never clobbered.
+        // Retry the same background load after unlock.
         keychain.simulatedReadError = nil
+        let unlocked = await store.waitForInboundState()
+        #expect(unlocked)
+        #expect(store.groups.map(\.groupID) == [saved.groupID])
         let verified = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         #expect(verified.groups.map(\.groupID) == [saved.groupID])
     }

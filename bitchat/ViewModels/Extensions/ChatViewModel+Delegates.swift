@@ -361,6 +361,7 @@ extension ChatViewModel {
             transportEventCoordinator.didConnectToPeerSynchronously(peerID)
             mediaTransferCoordinator.peerDidReconnect(peerID)
             replayOrHandshakePendingGroupKeyUpdates(for: peerID)
+            groupCoordinator.flushPendingMeshDeliveries()
 
         case .peerDisconnected(let peerID):
             transportEventCoordinator.didDisconnectFromPeerSynchronously(peerID)
@@ -374,6 +375,7 @@ extension ChatViewModel {
             for peerID in peers {
                 replayOrHandshakePendingGroupKeyUpdates(for: peerID)
             }
+            groupCoordinator.flushPendingMeshDeliveries()
 
         case let .messageDeliveryStatusUpdated(messageID, status):
             deliveryCoordinator.didUpdateMessageDeliveryStatus(

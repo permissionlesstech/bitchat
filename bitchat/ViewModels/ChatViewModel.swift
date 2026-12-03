@@ -537,9 +537,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     @MainActor
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID) {
         nostrKeyMapping[peerID] = pubkey
-        if peerID.isGeoDM,
-           geoDMGeohashByPeerID[peerID] == nil,
-           NostrPeerInteropStore.shared.mode(forPubkeyHex: pubkey) == .standardNIP17Plaintext {
+        if NostrPeerInteropStore.shared.accountDMMode(
+            for: peerID, mappedPubkey: pubkey, geohash: geoDMGeohashByPeerID[peerID]
+        ) != nil {
             syncDirectNostrRoutes()
         }
     }
@@ -550,7 +550,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         guard peerID.isGeoDM, !geohash.isEmpty else { return }
         geoDMGeohashByPeerID[peerID] = geohash
         if let pubkey = nostrKeyMapping[peerID],
-           NostrPeerInteropStore.shared.mode(forPubkeyHex: pubkey) == .standardNIP17Plaintext {
+           NostrPeerInteropStore.shared.accountDMMode(for: peerID, mappedPubkey: pubkey, geohash: nil) != nil {
             syncDirectNostrRoutes()
         }
     }

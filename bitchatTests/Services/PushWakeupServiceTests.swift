@@ -899,6 +899,36 @@ struct PushWakeupServiceTests {
         #expect(runtime.conversations.selectedPrivatePeerID == expectedPeerID)
         let messages = runtime.conversations.conversationsByID[.directPeer(expectedPeerID)]?.messages ?? []
         #expect(messages.contains(where: { $0.id == "verified-rumor-1" && $0.content == "authentic NIP-17 message" }))
+
+        // The extension had no route snapshot. The app has since learned this
+        // sender's Noise binding and has a separate location-scoped thread.
+        let meshContact = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0x58, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let geoID = PeerID(nostr_: meshContact.publicKeyHex)
+        runtime.chatViewModel.registerGeoDMGeohash("u4pruy", for: geoID)
+        runtime.chatViewModel.registerNostrKeyMapping(meshContact.publicKeyHex, for: geoID)
+        runtime.chatViewModel.nostrPeerRouteStore.upsert(
+            noisePublicKey: noiseKey, nostrPubkey: meshContact.publicKeyHex, nickname: "mesh contact"
+        )
+        let offlineHandoff = PushAuthenticatedHandoff(
+            id: "before-binding", recipientPubkeyHex: localIdentity.publicKeyHex,
+            senderPubkeyHex: meshContact.publicKeyHex, peerID: nil,
+            rumorID: "account-after-mesh", rumorTimestamp: nowSec,
+            decryptedContent: "hello over Nostr", storedAt: nowSec
+        )
+        let encryptedHandoff = PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+            [offlineHandoff], nostrPrivateKey: localIdentity.privateKey
+        )
+        let handoffBytes = try #require(encryptedHandoff)
+        defaults.set(handoffBytes, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString, userInfo: ["bitchat_handoff_id": "before-binding"]
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == stableID)
+        #expect(runtime.chatViewModel.privateMessages(for: stableID).map(\.id) == ["account-after-mesh"])
+        #expect(runtime.chatViewModel.privateMessages(for: geoID).isEmpty)
+        #expect(runtime.chatViewModel.geohashForGeoDM(geoID) == "u4pruy")
     }
 
     @Test func effectiveGatewayURLPinsDefaultWhenCustomOverridesDisallowed() throws {

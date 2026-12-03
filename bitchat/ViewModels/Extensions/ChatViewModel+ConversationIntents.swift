@@ -391,6 +391,8 @@ extension ChatViewModel {
     /// reconciliation, and removes the old chat.
     @MainActor
     func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID) {
+        guard conversations.conversationsByID[.directPeer(oldPeerID)] != nil
+                || encryptedHistoryStore.timer(for: oldPeerID) != .off else { return }
         encryptedHistoryStore.migrateTimer(from: oldPeerID, to: newPeerID)
         conversations.migrateConversation(from: .directPeer(oldPeerID), to: .directPeer(newPeerID))
         pruneExpiredPrivateMessages(for: newPeerID)

@@ -5,10 +5,14 @@ import BitFoundation
 
 struct NostrEmbeddedBitChat {
     /// Build a `bitchat1:` base64url-encoded BitChat packet carrying a private message for Nostr DMs.
-    static func encodePMForNostr(content: String, messageID: String, recipientPeerID: PeerID, senderPeerID: PeerID) -> String? {
+    static func encodePMForNostr(content: String, messageID: String, recipientPeerID: PeerID, senderPeerID: PeerID, timestamp: Date = Date()) -> String? {
+        if recipientPeerID.isGeoDM {
+            return encodePMForNostrNoRecipient(content: content, messageID: messageID, timestamp: timestamp)
+        }
         // TLV-encode the private message
         let pm = PrivateMessagePacket(messageID: messageID, content: content)
-        guard let tlv = pm.encode() else { return nil }
+        guard let tlv = pm.encode(),
+              let milliseconds = UInt64(exactly: (timestamp.timeIntervalSince1970 * 1000).rounded(.down)) else { return nil }
 
         // Prefix with NoisePayloadType
         var payload = Data([NoisePayloadType.privateMessage.rawValue])
@@ -21,7 +25,7 @@ struct NostrEmbeddedBitChat {
             type: MessageType.noiseEncrypted.rawValue,
             senderID: Data(hexString: senderPeerID.id) ?? Data(),
             recipientID: Data(hexString: recipientID.id),
-            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            timestamp: milliseconds,
             payload: payload,
             signature: nil,
             ttl: 7
@@ -33,6 +37,9 @@ struct NostrEmbeddedBitChat {
 
     /// Build a `bitchat1:` base64url-encoded BitChat packet carrying a delivery/read ack for Nostr DMs.
     static func encodeAckForNostr(type: NoisePayloadType, messageID: String, recipientPeerID: PeerID, senderPeerID: PeerID) -> String? {
+        if recipientPeerID.isGeoDM {
+            return encodeAckForNostrNoRecipient(type: type, messageID: messageID)
+        }
         guard type == .delivered || type == .readReceipt else { return nil }
 
         var payload = Data([type.rawValue])
@@ -78,9 +85,10 @@ struct NostrEmbeddedBitChat {
 
     /// Build a `bitchat1:` payload without an embedded recipient peer ID (used for geohash DMs).
     /// The sender ID is random per envelope; see `unlinkableSenderID()`.
-    static func encodePMForNostrNoRecipient(content: String, messageID: String) -> String? {
+    static func encodePMForNostrNoRecipient(content: String, messageID: String, timestamp: Date = Date()) -> String? {
         let pm = PrivateMessagePacket(messageID: messageID, content: content)
-        guard let tlv = pm.encode() else { return nil }
+        guard let tlv = pm.encode(),
+              let milliseconds = UInt64(exactly: (timestamp.timeIntervalSince1970 * 1000).rounded(.down)) else { return nil }
 
         var payload = Data([NoisePayloadType.privateMessage.rawValue])
         payload.append(tlv)
@@ -89,7 +97,7 @@ struct NostrEmbeddedBitChat {
             type: MessageType.noiseEncrypted.rawValue,
             senderID: unlinkableSenderID(),
             recipientID: nil,
-            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            timestamp: milliseconds,
             payload: payload,
             signature: nil,
             ttl: 7
