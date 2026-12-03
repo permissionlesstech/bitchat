@@ -54,7 +54,14 @@ final class NotificationService: UNNotificationServiceExtension {
             infoValue: Bundle.main.object(forInfoDictionaryKey: "AppGroupID") as? String,
             fallbackBundleID: mainBundleID
         )
-        let sharedDefaults = UserDefaults(suiteName: appGroupID)
+        let sharedDefaults = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil
+            ? UserDefaults(suiteName: appGroupID)
+            : nil
+        let lockFileURL = NotificationServiceProcessor.defaultLockFileURL(appGroupID: appGroupID)
+        let initialPanicGeneration = NotificationServiceProcessor.currentPanicGeneration(
+            in: sharedDefaults,
+            lockFileURL: lockFileURL
+        )
         var recipientPrivateKey = Self.loadNostrPrivateKey(mainBundleID: mainBundleID)
         defer {
             recipientPrivateKey?.withUnsafeMutableBytes { raw in
@@ -68,7 +75,9 @@ final class NotificationService: UNNotificationServiceExtension {
         let decrypted = NotificationServiceProcessor.process(
             content: mutable,
             sharedDefaults: sharedDefaults,
-            recipientPrivateKey: recipientPrivateKey
+            recipientPrivateKey: recipientPrivateKey,
+            initialPanicGeneration: initialPanicGeneration,
+            lockFileURL: lockFileURL
         )
         #if DEBUG
         if let decrypted {
