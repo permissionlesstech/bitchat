@@ -823,7 +823,7 @@ struct NostrTransportTests {
 
         // Confirmed group send: valid hex + relay OK -> true.
         var confirmedResults: [Bool] = []
-        transport.sendGroupMessageConfirmed(groupPayload, toPubkeyHex: recipient.publicKeyHex) { ok in
+        transport.sendGroupPacketConfirmed(groupPayload, toPubkeyHex: recipient.publicKeyHex) { ok in
             confirmedResults.append(ok)
         }
         let confirmedOK = await TestHelpers.waitUntil({ confirmedResults.count == 1 }, timeout: TestConstants.settleTimeout)
@@ -833,7 +833,7 @@ struct NostrTransportTests {
 
         // Confirmed group send: relay rejects -> false.
         relayAccepts = false
-        transport.sendGroupMessageConfirmed(groupPayload, toPubkeyHex: recipient.publicKeyHex) { ok in
+        transport.sendGroupPacketConfirmed(groupPayload, toPubkeyHex: recipient.publicKeyHex) { ok in
             confirmedResults.append(ok)
         }
         let confirmedFail = await TestHelpers.waitUntil({ confirmedResults.count == 2 }, timeout: TestConstants.settleTimeout)
@@ -842,7 +842,7 @@ struct NostrTransportTests {
         #expect(confirmedResults[1] == false)
 
         // Confirmed group send: invalid hex -> false immediately.
-        transport.sendGroupMessageConfirmed(groupPayload, toPubkeyHex: "short") { ok in
+        transport.sendGroupPacketConfirmed(groupPayload, toPubkeyHex: "short") { ok in
             confirmedResults.append(ok)
         }
         let confirmedInvalid = await TestHelpers.waitUntil({ confirmedResults.count == 3 }, timeout: TestConstants.settleTimeout)
@@ -1041,6 +1041,25 @@ struct NostrTransportTests {
         )
     }
 
+    @Test
+    func nativeVirtualAccountPacketsOmitMeshIdentifiers() throws {
+        let virtualPeer = PeerID(nostr_: String(repeating: "a", count: 64))
+        let myPeer = PeerID(str: "aabbccddeeff1122")
+        let pm = NostrEmbeddedBitChat.encodePMForNostr(
+            content: "hello", messageID: "account", recipientPeerID: virtualPeer, senderPeerID: myPeer
+        )
+        let ack = NostrEmbeddedBitChat.encodeAckForNostr(
+            type: .readReceipt, messageID: "account", recipientPeerID: virtualPeer, senderPeerID: myPeer
+        )
+        for encoded in [pm, ack] {
+            let wrapped = try #require(encoded)
+            let bytes = try #require(Base64URLCoding.decode(String(wrapped.dropFirst("bitchat1:".count))))
+            let packet = try #require(BitchatPacket.from(bytes))
+            #expect(packet.recipientID == nil)
+            #expect(packet.senderID != myPeer.routingData)
+        }
+    }
+
     private func decodeEmbeddedPayload(
         from event: NostrEvent,
         recipient: NostrIdentity
@@ -1069,19 +1088,23 @@ struct NostrTransportTests {
         return message
     }
 
-    @Test("Empty favorite npub falls back to learned direct Nostr route")
+    @Test("Verified DM route survives an empty or one-sided favorite address", arguments: [true, false])
     @MainActor
-    func emptyFavoriteNpubFallsBackToAdditionalDirectNostrRoute() async throws {
+    func favoriteWithoutAuthorizedAddressUsesAdditionalDirectNostrRoute(emptyAddress: Bool) async throws {
         let keychain = MockKeychain()
         let idBridge = NostrIdentityBridge(keychain: keychain)
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
         let noiseKey = Data((40..<72).map(UInt8.init))
         let fullPeerID = PeerID(hexData: noiseKey)
-        let relationship = makeRelationship(
+        let relationship = FavoriteRelationship(
             peerNoisePublicKey: noiseKey,
-            peerNostrPublicKey: "   ",
-            peerNickname: "Lulu"
+            peerNostrPublicKey: emptyAddress ? "   " : sender.npub,
+            peerNickname: "Lulu",
+            isFavorite: true,
+            theyFavoritedUs: emptyAddress,
+            favoritedAt: Date(),
+            lastUpdated: Date()
         )
         let probe = NostrTransportProbe()
         let transport = NostrTransport(
@@ -1096,7 +1119,9 @@ struct NostrTransportTests {
             )
         )
         transport.senderPeerID = PeerID(str: "0123456789abcdef")
-        transport.updateAdditionalNostrRoutes([fullPeerID: recipient.publicKeyHex])
+        let routes = [fullPeerID: recipient.publicKeyHex]
+        #expect(transport.updateAdditionalNostrRoutes(routes) == [fullPeerID.toShort()])
+        #expect(transport.updateAdditionalNostrRoutes(routes).isEmpty)
 
         transport.sendPrivateMessage("like bad man", to: fullPeerID, recipientNickname: "Lulu", messageID: "pm-fallback-1")
 

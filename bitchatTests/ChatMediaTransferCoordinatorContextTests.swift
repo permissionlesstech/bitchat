@@ -266,7 +266,7 @@ private final class MockChatMediaTransferContext: ChatMediaTransferContext {
         bleMediaReachableOverride ?? !peerID.isGroup
     }
 
-    func currentNostrIdentityForMedia() -> NostrIdentity? {
+    func currentNostrIdentityForMedia(to peerID: PeerID) -> NostrIdentity? {
         nostrIdentityForMedia
     }
 
@@ -1997,6 +1997,46 @@ struct ChatMediaTransferCoordinatorContextTests {
         #expect(updates.contains(.partiallyDelivered(reached: 2, total: 4)))
         #expect(updates.contains(.sent))
         #expect(coordinator.transferIdToMessageIDs[transferID] == nil)
+    }
+
+    @Test @MainActor
+    func unsentVoiceNoteFollowsMeshLossAndReturnDuringRemoteUpload() async throws {
+        let peer = PeerID(hexData: Data(repeating: 0x27, count: 32))
+        let context = MockChatMediaTransferContext()
+        context.selectedPrivateChatPeer = peer
+        context.bleMediaReachableOverride = true
+        context.privateMediaPolicy = .awaitingCapabilityProof
+        context.resolvesPrivateMediaPolicyImmediately = false
+        context.nostrIdentityForMedia = try NostrIdentity.generate()
+
+        let blossom = BlossomMediaService(dependencies: BlossomMediaDependencies(
+            awaitTorReady: { true },
+            isNetworkActivationAllowed: { true },
+            performRequest: { _, _ in
+                await MainActor.run {
+                    context.bleMediaReachableOverride = true
+                    context.privateMediaPolicy = .encrypted
+                }
+                return (Data(), 503)
+            },
+            now: { Date() }
+        ))
+        let coordinator = ChatMediaTransferCoordinator(context: context, blossomMediaService: blossom)
+        let voiceURL = try makeCoordinatorVoiceURL(fileName: "handoff.m4a")
+        defer { try? FileManager.default.removeItem(at: voiceURL.deletingLastPathComponent()) }
+        coordinator.sendVoiceNote(at: voiceURL, target: .privateChat(peer))
+        try #require(await TestHelpers.waitUntil(
+            { context.pendingPrivateMediaPolicyResolutionCount == 1 }, timeout: TestConstants.settleTimeout
+        ))
+        context.bleMediaReachableOverride = false
+        context.selectedPrivateChatPeer = PeerID(str: "1122334455667788")
+        context.resolveNextPrivateMediaPolicy(.awaitingCapabilityProof)
+
+        try #require(await TestHelpers.waitUntil({ !context.privateFileSends.isEmpty }, timeout: TestConstants.settleTimeout))
+        #expect(context.privateFileSends.map(\.peerID) == [peer])
+        #expect(context.privateFileLegacyAllowances == [false])
+        #expect(context.sentRemoteEncryptedMediaMarkers.isEmpty)
+        #expect(context.outgoingMediaRemovals.isEmpty)
     }
 
     @Test @MainActor

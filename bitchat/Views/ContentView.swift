@@ -290,7 +290,7 @@ struct ContentView: View {
         #if os(macOS)
         .frame(minWidth: 600, minHeight: 400)
         #endif
-        .onChange(of: selectedPrivatePeerID) { _, newValue in
+        .onChange(of: selectedPrivatePeerID) { oldValue, newValue in
             if newValue == nil && !showSidebar {
                 appChromeModel.clearFingerprint()
             }
@@ -298,11 +298,11 @@ struct ContentView: View {
             sharedContentImportModel.updateDestination(sharedContentDestination)
             let models = appEnvironmentModels.require("ContentView.selectedPrivatePeerID")
             models?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
-            draftModel.switchDraft(to: ComposerDraftStore.Key.from(
-                peerID: newValue,
+            draftModel.switchPrivateDraft(
+                from: oldValue, to: newValue,
                 fingerprint: newValue.flatMap { models?.conversationUIModel.getFingerprint(for: $0) },
                 channel: locationChannelsModel.selectedChannel
-            ))
+            )
         }
         .onChange(of: locationChannelsModel.selectedChannel) { _, newChannel in
             isPublicSearchPresented = false

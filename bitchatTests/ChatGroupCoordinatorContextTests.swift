@@ -73,16 +73,31 @@ private final class MockChatGroupContext: ChatGroupContext {
     private(set) var confirmedNostrSends: [(payload: Data, pubkeyHex: String)] = []
     var confirmedNostrHandler: ((Data, String, @escaping @MainActor (Bool) -> Void) -> Void)?
 
-    func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) {}
-    func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID) {}
+    var meshInvites: [(Data, PeerID)] = []
+    var meshKeyUpdates: [(Data, PeerID)] = []
+    var confirmedStateHandler: ((Data, GroupStore.PendingKeyDelivery.Kind, GroupMember, @escaping @MainActor (Bool) -> Void) -> Void)?
+    func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) { meshInvites.append((payload, peerID)) }
+    func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID) { meshKeyUpdates.append((payload, peerID)) }
     var isStealthMode: Bool = false
     var broadcastedGroupPayloads: [Data] = []
 
     func broadcastGroupMessagePayload(_ payload: Data) {
         broadcastedGroupPayloads.append(payload)
     }
-    func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
-        sentNostrInvitesByPubkey.append((payload, pubkeyHex))
+    func sendGroupStateViaNostrConfirmed(
+        _ payload: Data,
+        kind: GroupStore.PendingKeyDelivery.Kind,
+        to member: GroupMember,
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        if kind == .invite, let hex = nostrPubkeyHex(forFingerprint: member.fingerprint) ?? member.nostrPubkeyHex {
+            sentNostrInvitesByPubkey.append((payload, hex))
+        }
+        if let confirmedStateHandler {
+            confirmedStateHandler(payload, kind, member, completion)
+        } else {
+            completion(true)
+        }
     }
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
@@ -98,6 +113,7 @@ private final class MockChatGroupContext: ChatGroupContext {
     }
 
     // Conversation intents
+    private let conversations = ConversationStore()
     private(set) var appendedMessages: [(message: BitchatMessage, peerID: PeerID)] = []
     private(set) var deliveryStatusUpdates: [(messageID: String, status: DeliveryStatus)] = []
     private(set) var unreadMarkedPeers: [PeerID] = []
@@ -112,6 +128,7 @@ private final class MockChatGroupContext: ChatGroupContext {
 
     @discardableResult
     func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool {
+        guard conversations.append(message, to: .directPeer(peerID)) else { return false }
         appendedMessages.append((message, peerID))
         return true
     }
@@ -134,6 +151,35 @@ private final class MockChatGroupContext: ChatGroupContext {
         removedPrivateChats.removeAll()
         endPrivateChatCount = 0
         systemMessages.removeAll()
+    }
+}
+
+/// Runs scheduled callbacks on the test's main actor as its clock advances.
+@MainActor
+private final class GroupRetryClock {
+    private(set) var date = Date()
+    private struct Wakeup {
+        let date: Date
+        let task: Task<Void, Never>
+        let action: @MainActor @Sendable () -> Void
+    }
+    private var wakeups: [Wakeup] = []
+
+    func schedule(_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Task<Void, Never> {
+        let task = Task<Void, Never> {}
+        wakeups.append(Wakeup(date: date.addingTimeInterval(delay), task: task, action: action))
+        return task
+    }
+
+    func advance(by interval: TimeInterval) {
+        let end = date.addingTimeInterval(interval)
+        while let index = wakeups.indices.min(by: { wakeups[$0].date < wakeups[$1].date }),
+              wakeups[index].date <= end {
+            let wakeup = wakeups.remove(at: index)
+            date = wakeup.date
+            if !wakeup.task.isCancelled { wakeup.action() }
+        }
+        date = end
     }
 }
 
@@ -336,6 +382,32 @@ struct ChatGroupCoordinatorContextTests {
         #expect(context.removedPrivateChats == [joined.peerID])
         #expect(context.endPrivateChatCount == 1)
         #expect(context.systemMessages.count == 1) // "removed from group"
+
+        let delayedInvite = try creatorState(epoch: joinedEpoch, members: joined.members, key: groupKey)
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: delayedInvite)
+        #expect(context.groupStore.group(withID: groupID) == nil)
+
+        let staleMessage = try GroupCrypto.sealMessage(
+            content: "stale after removal", messageID: "stale-after-removal",
+            senderNickname: creator.nickname, senderSigningKey: creator.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000), groupID: groupID,
+            epoch: joinedEpoch, key: groupKey, sign: creator.sign
+        )
+        #expect(coordinator.handleGroupMessagePayload(staleMessage, timestamp: Date(), viaNostr: true))
+
+        let freshKey = Data(repeating: 0x11, count: BitchatGroup.keyLength)
+        let freshMessage = try GroupCrypto.sealMessage(
+            content: "after reinvite", messageID: "after-reinvite",
+            senderNickname: creator.nickname, senderSigningKey: creator.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000), groupID: groupID,
+            epoch: joinedEpoch + 2, key: freshKey, sign: creator.sign
+        )
+        #expect(!coordinator.handleGroupMessagePayload(freshMessage, timestamp: Date(), viaNostr: true))
+
+        let freshInvite = try creatorState(epoch: joinedEpoch + 2, members: joined.members, key: freshKey)
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: freshInvite)
+        #expect(context.groupStore.key(forGroupID: groupID) == freshKey)
+        #expect(context.privateMessages(for: joined.peerID).map(\.id) == ["after-reinvite"])
     }
 
     @Test
@@ -556,6 +628,249 @@ struct ChatGroupCoordinatorContextTests {
     }
 
     @Test
+    func relayRejectionThenMeshReturnKeepsOneGroupMessageAndPreservesRelayFanout() throws {
+        let sender = MockChatGroupContext(identity: me)
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        sender.groupOutboxStore = outbox
+        let group = myGroup(in: sender, others: [member], withNostrKey: true)
+        let sending = ChatGroupCoordinator(context: sender)
+        let receiver = MockChatGroupContext(identity: member)
+        #expect(receiver.groupStore.upsert(group, key: groupKey))
+        let receiving = ChatGroupCoordinator(context: receiver)
+
+        var relayReply: (@MainActor (Bool) -> Void)?
+        sender.confirmedNostrHandler = { _, _, reply in relayReply = reply }
+        sending.sendGroupMessage("back on the trail", to: group.peerID)
+        let entry = try #require(outbox.entries.first)
+        #expect(sender.appendedMessages.first?.message.deliveryStatus == .sending)
+        sender.dmRelayConnected = false
+        let reject = try #require(relayReply)
+        reject(false)
+        sender.connectedFingerprints.insert(member.fingerprint)
+        sending.flushPendingMeshDeliveries()
+        sending.flushPendingMeshDeliveries()
+        #expect(sender.broadcastedGroupPayloads == [entry.payload, entry.payload])
+        #expect(outbox.entries.first?.hadMeshDelivery == true)
+        #expect(outbox.entries.first?.pendingMemberFingerprints == [member.fingerprint])
+        #expect(sender.deliveryStatusUpdates.contains { $0.messageID == entry.messageID && $0.status == .sent })
+        receiving.handleGroupMessagePayload(entry.payload, timestamp: Date())
+
+        sender.dmRelayConnected = true
+        sender.confirmedNostrHandler = { payload, _, reply in
+            receiving.handleGroupMessagePayload(payload, timestamp: Date(), viaNostr: true)
+            reply(true)
+        }
+        sending.flushPendingNostrDeliveries()
+        #expect(outbox.entries.isEmpty)
+        #expect(receiver.privateMessages(for: group.peerID).map(\.id) == [entry.messageID])
+        #expect(receiver.notifiedMessages.count == 1)
+    }
+
+    @Test
+    func targetedGroupMessageWaitsForInviteAndUsesTheSameIDOnMesh() throws {
+        let receiver = MockChatGroupContext(identity: me)
+        receiver.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+        let coordinator = ChatGroupCoordinator(context: receiver)
+        let groupPeerID = PeerID(groupID: groupID)
+        let payload = try GroupCrypto.sealMessage(
+            content: "arrived before invite", messageID: "before-invite",
+            senderNickname: creator.nickname, senderSigningKey: creator.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000), groupID: groupID,
+            epoch: joinedEpoch, key: groupKey, sign: creator.sign
+        )
+        #expect(!coordinator.handleGroupMessagePayload(payload, timestamp: Date(), viaNostr: true))
+        #expect(!coordinator.handleGroupMessagePayload(payload, timestamp: Date(), viaNostr: true))
+        #expect(receiver.privateMessages(for: groupPeerID).isEmpty)
+        let state = try creatorState(epoch: joinedEpoch, members: [creator.member, me.member], key: groupKey)
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: state)
+        #expect(receiver.privateMessages(for: groupPeerID).map(\.id) == ["before-invite"])
+        coordinator.handleGroupMessagePayload(payload, timestamp: Date())
+        #expect(receiver.privateMessages(for: groupPeerID).count == 1)
+    }
+
+    @Test
+    func stateStaysPendingUntilTheRelayAcceptsTheCurrentRotation() throws {
+        let context = MockChatGroupContext(identity: creator)
+        let clock = GroupRetryClock()
+        let coordinator = ChatGroupCoordinator(context: context, now: { clock.date }, scheduleRetry: clock.schedule)
+        context.cryptoIdentitiesByPeerID[member.peerID] = (member.fingerprint, member.member.signingKey)
+        context.peerNicknamesByPeerID[member.peerID] = member.nickname
+        context.nostrPubkeyHexByFingerprint[member.fingerprint] = String(repeating: "a1", count: 32)
+
+        var replies: [@MainActor (Bool) -> Void] = []
+        context.confirmedStateHandler = { _, _, _, reply in replies.append(reply) }
+        _ = coordinator.createGroup(named: "remote", initialMemberPeerIDs: [member.peerID])
+        let group = try #require(context.groupStore.groups.first)
+        func pending() -> GroupStore.PendingKeyDelivery? {
+            context.groupStore.pendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint)
+        }
+        coordinator.flushPendingNostrDeliveries()
+        try #require(replies.count == 1)
+        #expect(pending()?.kind == .invite)
+        replies[0](false)
+        #expect(pending()?.kind == .invite)
+        coordinator.flushPendingNostrDeliveries()
+        clock.advance(by: 14)
+        #expect(replies.count == 1)
+        clock.advance(by: 1)
+        try #require(replies.count == 2)
+        #expect(coordinator.promoteCoAdmin(fingerprint: member.fingerprint, in: group.peerID))
+        try #require(replies.count == 3)
+        replies[1](true)
+        #expect(pending()?.epoch == group.epoch + 1)
+        replies[2](true)
+        #expect(pending() == nil)
+    }
+
+    @Test
+    func keyRetriesHonorEachRecipientsDeadlineAndAllowEarlierChatRetry() throws {
+        let context = MockChatGroupContext(identity: me)
+        context.groupOutboxStore = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        let group = myGroup(in: context, others: [creator, member], withNostrKey: true)
+        let clock = GroupRetryClock()
+        let coordinator = ChatGroupCoordinator(context: context, now: { clock.date }, scheduleRetry: clock.schedule)
+        var attempts: [String: Int] = [:]
+        context.confirmedStateHandler = { _, _, target, reply in
+            attempts[target.fingerprint, default: 0] += 1
+            let acceptsOn = target.fingerprint == self.creator.fingerprint ? 3 : 2
+            reply(attempts[target.fingerprint] == acceptsOn)
+        }
+
+        context.groupStore.recordPendingKeyDelivery(groupID: group.groupID, memberFingerprint: creator.fingerprint, kind: .invite, epoch: group.epoch)
+        coordinator.flushPendingNostrDeliveries()
+        clock.advance(by: 15)
+        #expect(attempts == [creator.fingerprint: 2]) // creator's next attempt is due at 45s
+
+        clock.advance(by: 1)
+        context.groupStore.recordPendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint, kind: .invite, epoch: group.epoch)
+        coordinator.flushPendingNostrDeliveries()
+        var acceptsChat = false
+        context.confirmedNostrHandler = { _, _, reply in reply(acceptsChat) }
+        coordinator.sendGroupMessage("on the trail", to: group.peerID)
+        #expect(attempts == [creator.fingerprint: 2, member.fingerprint: 1])
+        #expect(context.confirmedNostrSends.count == 2)
+        acceptsChat = true
+
+        clock.advance(by: 14)
+        #expect(context.confirmedNostrSends.count == 2)
+        clock.advance(by: 1)
+        #expect(context.confirmedNostrSends.count == 4)
+        #expect(context.groupOutboxStore?.entries.isEmpty == true)
+        #expect(attempts == [creator.fingerprint: 2, member.fingerprint: 2])
+        clock.advance(by: 14)
+        #expect(attempts == [creator.fingerprint: 3, member.fingerprint: 2])
+        #expect(context.groupStore.pendingKeyDeliveries(forGroupID: group.groupID).isEmpty)
+    }
+
+    enum Recovery: CaseIterable, Sendable { case reconnect, restart, newAddress }
+
+    @Test(arguments: Recovery.allCases)
+    func exhaustedKeyResumesWhenDeliveryConditionsChange(recovery: Recovery) throws {
+        let context = MockChatGroupContext(identity: me)
+        let group = myGroup(in: context, others: [member], withNostrKey: true)
+        let clock = GroupRetryClock()
+        var coordinator = ChatGroupCoordinator(context: context, now: { clock.date }, scheduleRetry: clock.schedule)
+        context.groupStore.recordPendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint, kind: .keyUpdate, epoch: group.epoch)
+        var attempts = 0
+        var accepts = false
+        context.confirmedStateHandler = { _, _, _, reply in attempts += 1; reply(accepts) }
+        coordinator.flushPendingNostrDeliveries()
+        clock.advance(by: 2 * 3600)
+        for _ in 0..<3 { coordinator.flushPendingNostrDeliveries() }
+        #expect(attempts == GroupOutboxStore.maxSendAttempts)
+        #expect(context.groupStore.hasPendingKeyDeliveries(forMemberFingerprint: member.fingerprint))
+
+        accepts = true
+        switch recovery {
+        case .restart:
+            coordinator = ChatGroupCoordinator(context: context, now: { clock.date }, scheduleRetry: clock.schedule)
+        case .newAddress:
+            context.nostrPubkeyHexByFingerprint[member.fingerprint] = String(repeating: "f1", count: 32)
+        case .reconnect:
+            context.dmRelayConnected = false
+            coordinator.didDisconnectNostrRelay()
+            coordinator.flushPendingNostrDeliveries()
+            #expect(attempts == GroupOutboxStore.maxSendAttempts)
+            context.dmRelayConnected = true
+        }
+        coordinator.flushPendingNostrDeliveries()
+        #expect(attempts == GroupOutboxStore.maxSendAttempts + 1)
+        #expect(context.groupStore.pendingKeyDeliveries(forGroupID: group.groupID).isEmpty)
+    }
+
+    @Test
+    func acknowledgementFromReplacedNostrAddressLeavesKeyPending() throws {
+        let context = MockChatGroupContext(identity: me)
+        let group = myGroup(in: context, others: [member], withNostrKey: true)
+        let coordinator = ChatGroupCoordinator(context: context)
+        var replies: [@MainActor (Bool) -> Void] = []
+        context.confirmedStateHandler = { _, _, _, reply in replies.append(reply) }
+        context.groupStore.recordPendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint, kind: .invite, epoch: group.epoch)
+        coordinator.flushPendingNostrDeliveries()
+        try #require(replies.count == 1)
+        let replacement = String(repeating: "f1", count: 32)
+        context.nostrPubkeyHexByFingerprint[member.fingerprint] = replacement
+        replies[0](true)
+        #expect(context.groupStore.hasPendingKeyDeliveries(forMemberFingerprint: member.fingerprint))
+        coordinator.flushPendingNostrDeliveries()
+        try #require(replies.count == 2)
+        #expect(context.sentNostrInvitesByPubkey.last?.pubkeyHex == replacement)
+        replies[1](true)
+        #expect(!context.groupStore.hasPendingKeyDeliveries(forMemberFingerprint: member.fingerprint))
+    }
+
+    @Test
+    func returningMeshMemberAndRemovedMemberHaveNoFurtherKeyRetries() throws {
+        let context = MockChatGroupContext(identity: me)
+        let group = myGroup(in: context, others: [creator, member], withNostrKey: true)
+        let clock = GroupRetryClock()
+        let coordinator = ChatGroupCoordinator(context: context, now: { clock.date }, scheduleRetry: clock.schedule)
+        var recipients: [String] = []
+        context.confirmedStateHandler = { _, _, target, reply in recipients.append(target.fingerprint); reply(false) }
+        for target in [creator, member] {
+            context.groupStore.recordPendingKeyDelivery(groupID: group.groupID, memberFingerprint: target.fingerprint, kind: .invite, epoch: group.epoch)
+        }
+        coordinator.flushPendingNostrDeliveries()
+        context.connectedFingerprints.insert(creator.fingerprint)
+        context.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+        coordinator.replayPendingGroupKeyUpdates(forFingerprint: creator.fingerprint, peerID: creator.peerID)
+        #expect(context.meshInvites.count == 1)
+        clock.advance(by: 15)
+        #expect(recipients.filter { $0 == creator.fingerprint }.count == 1)
+        #expect(recipients.filter { $0 == member.fingerprint }.count == 2)
+
+        guard case .success = coordinator.removeMember(fingerprint: member.fingerprint, from: group.peerID) else {
+            Issue.record("Member removal failed")
+            return
+        }
+        let countAfterRotation = recipients.count
+        clock.advance(by: 60)
+        #expect(recipients.count == countAfterRotation)
+        #expect(context.groupStore.pendingKeyDeliveries(forGroupID: group.groupID).isEmpty)
+    }
+
+    @Test
+    func keySyncFromNostrNoiseAliasRepliesViaRelayWhenMeshIsOffline() throws {
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context)
+        let group = myGroup(in: context, others: [member], withNostrKey: true)
+        let alias = PeerID(hexData: Data(repeating: 0x44, count: 32))
+        context.fingerprintsByPeerID[alias] = member.fingerprint
+        var stateReplies: [Data] = []
+        context.confirmedStateHandler = { payload, _, _, reply in stateReplies.append(payload); reply(true) }
+        let request = try #require(GroupKeySyncRequestPayload.makeSigned(
+            groupID: group.groupID, currentEpoch: group.epoch, observedEpoch: group.epoch,
+            requesterFingerprint: member.fingerprint, timestampMs: UInt64(Date().timeIntervalSince1970 * 1000), sign: member.sign
+        ))
+        let payload = try #require(request.encode())
+        coordinator.handleGroupKeyUpdatePayload(from: alias, payload: payload)
+        #expect(context.meshKeyUpdates.isEmpty)
+        let state = try #require(stateReplies.first.flatMap(GroupStatePayload.decode))
+        #expect(state.key == groupKey)
+        #expect(state.epoch == group.epoch)
+    }
+
+    @Test
     func incomingGroupMessageLearnsMemberNostrPubkeyAndFlushesQueuedMessages() throws {
         let (context, coordinator, joined) = try makeJoinedGroup()
         context.groupOutboxStore = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
@@ -746,7 +1061,7 @@ struct ChatGroupCoordinatorContextTests {
         let appended = try #require(context.appendedMessages.last?.message)
         #expect(appended.deliveryStatus == .sending)
         let queued = try #require(outbox.entries.first)
-        #expect(queued.hadMeshDeliveryAtSend == false)
+        #expect(queued.hadMeshDelivery == false)
 
         // When the outbox entry expires without delivery, the SOS check-in transitions to `.failed`
         coordinator.flushPendingNostrDeliveries(now: queued.createdAt.addingTimeInterval(GroupOutboxStore.messageTTLSeconds + 1))
@@ -852,6 +1167,28 @@ struct ChatGroupCoordinatorContextTests {
         removedGroupOutbox.enqueue(entry("group-gone", pending: ["a"]))
         #expect(removedGroupOutbox.prune(now: now.addingTimeInterval(60), validMembersByGroupID: [:]).isEmpty)
         #expect(removedGroupOutbox.entries.isEmpty)
+    }
+
+    @Test
+    func pendingMessageFromBeforeARotationIsNotRebroadcastOrReportedAsSent() throws {
+        let context = MockChatGroupContext(identity: me)
+        context.groupOutboxStore = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        context.dmRelayConnected = false
+        let original = myGroup(in: context, others: [member, creator], withNostrKey: true)
+        let coordinator = ChatGroupCoordinator(context: context)
+        coordinator.sendGroupMessage("before rotation", to: original.peerID)
+        let messageID = try #require(context.appendedMessages.last?.message.id)
+        _ = coordinator.removeMember(fingerprint: member.fingerprint, from: original.peerID)
+        context.connectedFingerprints.insert(creator.fingerprint)
+        context.dmRelayConnected = true
+        coordinator.flushPendingNostrDeliveries()
+        #expect(context.broadcastedGroupPayloads.count == 1)
+        #expect(context.confirmedNostrSends.isEmpty)
+        #expect(context.groupOutboxStore?.entries.isEmpty == true)
+        #expect(context.deliveryStatusUpdates.contains { update in
+            if case .failed = update.status { return update.messageID == messageID }
+            return false
+        })
     }
 
     @Test
@@ -1037,8 +1374,16 @@ struct ChatGroupCoordinatorContextTests {
         let (carolCtx, carolCoord) = makeNode(identity: carol, initialGroup: baseGroup, initialKey: baseKey)
         let (daveCtx, daveCoord) = makeNode(identity: dave, initialGroup: baseGroup, initialKey: baseKey)
 
+        bobCtx.groupOutboxStore = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        bobCoord.sendGroupMessage("under the losing key", to: groupB.peerID)
+        let obsolete = try #require(bobCtx.groupOutboxStore?.entries.first)
         aliceCoord.handleGroupKeyUpdatePayload(from: bob.peerID, payload: payloadB)
         bobCoord.handleGroupKeyUpdatePayload(from: alice.peerID, payload: payloadA)
+        #expect(bobCtx.groupOutboxStore?.entries.isEmpty == true)
+        #expect(bobCtx.deliveryStatusUpdates.contains { update in
+            if case .failed = update.status { return update.messageID == obsolete.messageID }
+            return false
+        })
 
         carolCoord.handleGroupKeyUpdatePayload(from: alice.peerID, payload: payloadA)
         carolCoord.handleGroupKeyUpdatePayload(from: bob.peerID, payload: payloadB)

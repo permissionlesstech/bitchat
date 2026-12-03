@@ -293,6 +293,31 @@ struct GroupStoreTests {
         #expect(store.key(forGroupID: group.groupID) == nil)
     }
 
+    @Test func delayedInviteAtColdLaunchCannotRestoreRemovedMembership() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, center) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let original = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: center)
+        var group = try #require(original.createGroup(named: "trail", creator: makeMember(seed: 42)))
+        let key = try #require(original.key(forGroupID: group.groupID))
+        original.removeGroup(withID: group.groupID, throughEpoch: group.epoch + 1)
+        AppSupportFileStore.drainPendingWrites()
+
+        let restored = GroupStore(
+            keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: center, loadSynchronously: false
+        )
+        let ready = await restored.waitForInboundState()
+        #expect(ready)
+        #expect(!restored.upsert(group, key: key))
+        #expect(restored.key(forGroupID: group.groupID) == nil)
+        group.epoch += 2
+        #expect(restored.upsert(group, key: key))
+    }
+
     @Test func upsertRejectsEmptyAndOversizedGroupNames() {
         let keychain = MockKeychain()
         let store = GroupStore(keychain: keychain, persistsToDisk: false)
@@ -522,15 +547,67 @@ struct GroupStoreTests {
         keychain.simulatedReadError = .deviceLocked
         let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter, loadSynchronously: false)
 
-        // Wait until async load settles (still unavailable so hasCompleteRosterState stays false).
-        try await Task.sleep(nanoseconds: 80_000_000)
+        let locked = await store.waitForInboundState()
+        #expect(!locked)
         #expect(!store.hasCompleteRosterState)
         #expect(store.groups.isEmpty)
 
-        // Unlock and verify disk data was never clobbered.
+        // Retry the same background load after unlock.
         keychain.simulatedReadError = nil
+        let unlocked = await store.waitForInboundState()
+        #expect(unlocked)
+        #expect(store.groups.map(\.groupID) == [saved.groupID])
         let verified = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         #expect(verified.groups.map(\.groupID) == [saved.groupID])
+    }
+
+    @Test func synchronousLoadDuringPendingAsyncRetrySettlesWaiters() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let saved = try #require(initial.createGroup(named: "sync-settle", creator: makeMember(seed: 0x62)))
+        AppSupportFileStore.drainPendingWrites()
+
+        keychain.simulatedReadError = .deviceLocked
+        var pendingRead: GroupStore.RosterReadCompletion?
+        let store = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            readRosterAsync: { pendingRead = $0 }
+        )
+        defer { store.wipe() }
+        try #require(!store.hasCompleteRosterState)
+
+        keychain.simulatedReadError = nil
+        var waiterResult: Bool?
+        Task { @MainActor in
+            waiterResult = await store.waitForInboundState()
+        }
+        // The waiter requests the retry and registers its continuation in the
+        // same main-actor turn. Hold its disk callback until after the assertion.
+        let retryStarted = await TestHelpers.waitUntil { pendingRead != nil }
+        try #require(retryStarted)
+        try #require(waiterResult == nil)
+        let extra = BitchatGroup(
+            groupID: Data(repeating: 0x63, count: BitchatGroup.groupIDLength),
+            name: "added",
+            epoch: 1,
+            members: [makeMember(seed: 0x64)],
+            creatorFingerprint: makeMember(seed: 0x64).fingerprint
+        )
+        try #require(store.upsert(extra, key: Data(repeating: 0x65, count: BitchatGroup.keyLength)))
+        let resumed = await TestHelpers.waitUntil { waiterResult != nil }
+        try #require(resumed, "The synchronous roster reload must resume the suspended inbound waiter")
+        #expect(waiterResult == true)
+        #expect(Set(store.groups.map(\.groupID)) == Set([saved.groupID, extra.groupID]))
     }
 
     @Test func asyncLoadHandlesMissingFileAndCorruptJSON() async throws {

@@ -658,7 +658,17 @@ final class HybridGroupDeliveryTests: XCTestCase {
         func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) { bleInvites.append((payload, peerID)) }
         func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID) {}
         func broadcastGroupMessagePayload(_ payload: Data) { bleGroupBroadcasts.append(payload) }
-        func sendGroupInviteViaNostr(_ payload: Data, to peerID: PeerID) { nostrInvites.append((payload, peerID)) }
+        func sendGroupStateViaNostrConfirmed(
+            _ payload: Data,
+            kind: GroupStore.PendingKeyDelivery.Kind,
+            to member: GroupMember,
+            completion: @escaping @MainActor @Sendable (Bool) -> Void
+        ) {
+            if kind == .invite, let peerID = nostrPeerByFingerprint[member.fingerprint] {
+                nostrInvites.append((payload, peerID))
+            }
+            completion(true)
+        }
         func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {}
         func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) { nostrGroupMessages.append((payload, peerID)) }
         func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {

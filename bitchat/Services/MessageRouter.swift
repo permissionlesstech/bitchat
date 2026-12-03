@@ -142,6 +142,9 @@ final class MessageRouter {
     /// (and unsent `sendAttempts == 0` entries) are retried on the Nostr retry
     /// timer so already-accepted messages never spam relays.
     private var unconfirmedNostrMessages = Set<PeerMessageKey>()
+    /// The token belongs to one retained entry. A late result after an ACK,
+    /// eviction or wipe must never update a later send reusing the same ID.
+    private var inFlightNostrPublishes: [PeerMessageKey: UUID] = [:]
     /// Latest desired `[FAVORITED]` / `[UNFAVORITED]` notification for a peer
     /// that had no live BLE or Nostr route when toggled; flushed automatically
     /// on BLE reconnect or DM relay reconnect.
@@ -245,7 +248,7 @@ final class MessageRouter {
             enqueue(message, for: peerID)
             secureTransmissions.insert(PeerMessageKey(peerID: peerID, messageID: messageID))
             SecureLogger.info("Routing PM via \(type(of: transport)) (connected) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
-            transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
+            transmit(message, for: peerID, using: transport, to: peerID)
             scheduleConnectedFailoverIfNeeded(messageID: messageID, for: peerID, excluding: transport)
             return
         }
@@ -269,7 +272,7 @@ final class MessageRouter {
             SecureLogger.info("Routing PM via \(type(of: transport)) (connected, no secure session) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
             enqueue(message, for: peerID)
             secureTransmissions.remove(PeerMessageKey(peerID: peerID, messageID: messageID))
-            transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
+            transmit(message, for: peerID, using: transport, to: peerID)
             attemptCourierDeposit(messageID: messageID, for: peerID)
             scheduleConnectedFailoverIfNeeded(messageID: messageID, for: peerID, excluding: transport)
             return
@@ -286,7 +289,7 @@ final class MessageRouter {
             // Nostr. Relays see the DM only when the mesh did not deliver it.
             enqueue(message, for: peerID)
             SecureLogger.info("Routing PM via \(type(of: transport)) (reachable/prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
-            transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
+            transmit(message, for: peerID, using: transport, to: peerID)
             scheduleConnectedFailoverIfNeeded(messageID: messageID, for: peerID, excluding: transport)
             return
         }
@@ -302,7 +305,7 @@ final class MessageRouter {
             unsent.sendAttempts = 0
             enqueue(unsent, for: peerID)
             SecureLogger.info("Routing PM via \(type(of: transport)) (reachable, not prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
-            transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
+            transmit(message, for: peerID, using: transport, to: peerID)
             attemptCourierDeposit(messageID: messageID, for: peerID)
         } else {
             var unsent = message
@@ -491,11 +494,13 @@ final class MessageRouter {
                 let key = PeerMessageKey(peerID: peerID, messageID: messageID)
                 secureTransmissions.remove(key)
                 unconfirmedNostrMessages.remove(key)
+                inFlightNostrPublishes.removeValue(forKey: key)
                 connectedFailoverTasks.removeValue(forKey: key)?.cancel()
             }
         } else {
             secureTransmissions = secureTransmissions.filter { $0.messageID != messageID }
             unconfirmedNostrMessages = unconfirmedNostrMessages.filter { $0.messageID != messageID }
+            inFlightNostrPublishes = inFlightNostrPublishes.filter { $0.key.messageID != messageID }
             let matchingKeys = connectedFailoverTasks.keys.filter { $0.messageID == messageID }
             for key in matchingKeys {
                 connectedFailoverTasks.removeValue(forKey: key)?.cancel()
@@ -521,6 +526,7 @@ final class MessageRouter {
         // count fresh) but must not forget which couriers already carry it,
         // or the replacement re-burns the same courier slots.
         if let existing = queue.firstIndex(where: { $0.messageID == message.messageID }) {
+            message.acceptedNostrRecipientNpub = queue[existing].acceptedNostrRecipientNpub
             message.depositedCourierKeys.formUnion(queue[existing].depositedCourierKeys)
             queue.remove(at: existing)
         }
@@ -530,7 +536,7 @@ final class MessageRouter {
         if queue.count > Self.maxMessagesPerPeer {
             let evicted = queue.removeFirst()
             SecureLogger.warning("📤 Outbox overflow for \(peerID.id.prefix(8))… - evicted oldest message: \(evicted.messageID.prefix(8))…", category: .routing)
-            dropMessage(evicted.messageID, for: peerID)
+            dropMessage(evicted, for: peerID)
         }
         outbox[peerID] = queue
         persistOutbox()
@@ -578,12 +584,17 @@ final class MessageRouter {
         return true
     }
 
-    private func dropMessage(_ messageID: String, for peerID: PeerID) {
-        let key = PeerMessageKey(peerID: peerID, messageID: messageID)
+    private func dropMessage(_ message: QueuedMessage, for peerID: PeerID) {
+        let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
         secureTransmissions.remove(key)
         unconfirmedNostrMessages.remove(key)
+        inFlightNostrPublishes.removeValue(forKey: key)
         connectedFailoverTasks.removeValue(forKey: key)?.cancel()
-        onMessageDropped?(messageID, peerID)
+        // A relay has already accepted this message. Expiring its optional
+        // mesh retry cannot establish that delivery failed.
+        if message.acceptedNostrRecipientNpub == nil {
+            onMessageDropped?(message.messageID, peerID)
+        }
     }
 
     private func persistOutbox() {
@@ -600,7 +611,7 @@ final class MessageRouter {
         for (peerID, var queue) in merged where queue.count > Self.maxMessagesPerPeer {
             let overflow = queue.count - Self.maxMessagesPerPeer
             for dropped in queue.prefix(overflow) {
-                dropMessage(dropped.messageID, for: peerID)
+                dropMessage(dropped, for: peerID)
             }
             queue.removeFirst(overflow)
             merged[peerID] = queue
@@ -622,6 +633,7 @@ final class MessageRouter {
         outbox.removeAll()
         secureTransmissions.removeAll()
         unconfirmedNostrMessages.removeAll()
+        inFlightNostrPublishes.removeAll()
         pendingFavoriteNotifications.removeAll()
         bridgeDepositsInFlight.removeAll()
         outboxStore?.wipe()
@@ -711,40 +723,76 @@ final class MessageRouter {
         }
     }
 
-    /// Handles NIP-01 `OK` / failure settlement for a 1:1 Nostr DM send.
-    func handleNostrPrivateMessageSendResult(messageID: String, peerID: PeerID, accepted: Bool) {
-        let aliases = outboxAliases(for: peerID)
-        let matchedPeerID = aliases.first(where: { queuedMessage(messageID, for: $0) != nil }) ?? peerID
-        let key = PeerMessageKey(peerID: matchedPeerID, messageID: messageID)
+    private func canTransmit(
+        _ message: QueuedMessage,
+        for peerID: PeerID,
+        using transport: Transport,
+        to sendPeerID: PeerID
+    ) -> Bool {
+        guard let nostr = transport as? NostrTransport else { return true }
+        let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+        guard inFlightNostrPublishes[key] == nil else { return false }
+        if let acceptedNpub = message.acceptedNostrRecipientNpub {
+            guard let currentNpub = nostr.resolveRecipientNpub(for: sendPeerID) else { return false }
+            return currentNpub != acceptedNpub
+        }
+        return true
+    }
 
-        if accepted {
-            for alias in aliases {
-                unconfirmedNostrMessages.remove(PeerMessageKey(peerID: alias, messageID: messageID))
-            }
-            unconfirmedNostrMessages.remove(key)
-            onMessageSent?(messageID, matchedPeerID)
+    private func transmit(_ message: QueuedMessage, for peerID: PeerID, using transport: Transport, to sendPeerID: PeerID) {
+        guard let nostr = transport as? NostrTransport else {
+            transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
             return
         }
-
-        guard queuedMessage(messageID, for: matchedPeerID) != nil else { return }
-        unconfirmedNostrMessages.insert(key)
-        if nostrTransport?.hasConnectedDMRelay == true {
-            scheduleNostrRetryIfNeeded()
+        guard let retained = queuedMessage(message.messageID, for: peerID),
+              canTransmit(retained, for: peerID, using: nostr, to: sendPeerID) else { return }
+        let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+        let token = UUID()
+        inFlightNostrPublishes[key] = token
+        unconfirmedNostrMessages.remove(key)
+        nostr.sendPrivateMessageConfirmed(message.content, to: sendPeerID, messageID: message.messageID, timestamp: retained.timestamp) { [weak self] accepted, receiptNpub in
+            guard let self, self.inFlightNostrPublishes[key] == token else { return }
+            self.inFlightNostrPublishes.removeValue(forKey: key)
+            guard accepted else {
+                self.unconfirmedNostrMessages.insert(key)
+                if nostr.hasConnectedDMRelay {
+                    self.scheduleNostrRetryIfNeeded()
+                }
+                return
+            }
+            if let receiptNpub {
+                guard let index = self.outbox[peerID]?.firstIndex(where: { $0.messageID == message.messageID }) else { return }
+                self.outbox[peerID]?[index].acceptedNostrRecipientNpub = receiptNpub
+                self.persistOutbox()
+                // The route update may have already tried to flush while
+                // this publication was in flight against the previous key.
+                if let currentNpub = nostr.resolveRecipientNpub(for: sendPeerID), currentNpub != receiptNpub {
+                    self.flushOutbox(for: sendPeerID)
+                }
+            } else {
+                // Standard NIP-17 clients have no BitChat delivery ACK. The
+                // relay OK is terminal for their outbox entry; the UI stays sent.
+                self.markDelivered(message.messageID, from: [peerID])
+            }
+            self.onMessageSent?(message.messageID, peerID)
         }
     }
 
-    /// Retries only outbox entries whose Nostr send never received a relay `OK`
-    /// (or was never sent yet), without re-sending messages a relay already
-    /// accepted.
-    func retryUnconfirmedNostrMessages() {
+    /// A relay reconnect can also rescue a mesh send whose failover timer
+    /// fired while the relays were offline. Leave any *current* mesh attempt
+    /// its ACK window, and never spend a mesh retry on a relay-only event.
+    func retryUnconfirmedNostrMessages(onRelayReconnect: Bool = false) {
         guard let nostr = nostrTransport, nostr.hasConnectedDMRelay else { return }
+        if onRelayReconnect { flushPendingFavoriteNotifications() }
         let currentDate = now()
         var outboxChanged = false
         for (peerID, queue) in outbox {
             guard nostr.isPeerReachable(peerID) && nostr.canDeliverPromptly(to: peerID) else { continue }
             for message in queue {
                 let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
-                guard unconfirmedNostrMessages.contains(key) || message.sendAttempts == 0 else { continue }
+                guard connectedFailoverTasks[key] == nil,
+                      (onRelayReconnect || unconfirmedNostrMessages.contains(key) || message.sendAttempts == 0),
+                      canTransmit(message, for: peerID, using: nostr, to: peerID) else { continue }
                 guard queuedMessage(message.messageID, for: peerID) != nil else { continue }
                 if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: currentDate, enforceAttemptCap: true) {
                     outboxChanged = true
@@ -754,15 +802,7 @@ final class MessageRouter {
                     "Retry unconfirmed Nostr PM for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…",
                     category: .routing
                 )
-                // In flight until its result arrives: a reject puts the key
-                // back, so a sweep meanwhile must not send it a second time.
-                unconfirmedNostrMessages.remove(key)
-                nostr.sendPrivateMessage(
-                    message.content,
-                    to: peerID,
-                    recipientNickname: message.nickname,
-                    messageID: message.messageID
-                )
+                transmit(message, for: peerID, using: nostr, to: peerID)
                 outboxChanged = incrementSendAttemptsIfQueued(message.messageID, for: peerID) || outboxChanged
             }
         }
@@ -884,12 +924,7 @@ final class MessageRouter {
                 category: .routing
             )
             secureTransmissions.insert(key)
-            transport.sendPrivateMessage(
-                message.content,
-                to: sendPeerID,
-                recipientNickname: message.nickname,
-                messageID: message.messageID
-            )
+            transmit(message, for: peerID, using: transport, to: sendPeerID)
             onMessageSent?(message.messageID, peerID)
             if queuedMessage(message.messageID, for: peerID) != nil {
                 scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
@@ -1018,7 +1053,8 @@ final class MessageRouter {
             return markPreHandshakeHandoffIfUnsent(message.messageID, for: peerID)
         }
 
-        guard let (transport, sendPeerID) = promptReachableTargets(for: peerID, fallbackPeerID: fallbackPeerID).first else {
+        let targets = promptReachableTargets(for: peerID, fallbackPeerID: fallbackPeerID)
+        guard let (transport, sendPeerID) = targets.first(where: { canTransmit(message, for: peerID, using: $0.0, to: $0.1) }) else {
             return false
         }
 
@@ -1030,11 +1066,10 @@ final class MessageRouter {
             return true
         }
         SecureLogger.debug("Outbox -> \(type(of: transport)) (reachable/prompt) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
-        transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
+        transmit(message, for: peerID, using: transport, to: sendPeerID)
         // Nostr-only sends advance `.sending` → `.sent` when NIP-01 `OK` arrives
-        // via `handleNostrPrivateMessageSendResult` (or immediately if no result
-        // callback is wired in lightweight tests).
-        if !(transport is NostrTransport) || nostrTransport?.onPrivateMessageSendResult == nil {
+        // from the relay.
+        if !(transport is NostrTransport) {
             onMessageSent?(message.messageID, peerID)
         }
         scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
@@ -1065,7 +1100,7 @@ final class MessageRouter {
                 for: peerID,
                 fallbackAliases: peerIDAliases,
                 excluding: disconnectedTransport
-            )
+            ).filter { canTransmit(message, for: peerID, using: $0.0, to: $0.1) }
             guard !targets.isEmpty else { continue }
 
             if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: currentDate, enforceAttemptCap: true) {
@@ -1081,14 +1116,9 @@ final class MessageRouter {
                     "Failover -> \(type(of: transport)) after disconnect for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…",
                     category: .routing
                 )
-                transport.sendPrivateMessage(
-                    message.content,
-                    to: sendPeerID,
-                    recipientNickname: message.nickname,
-                    messageID: message.messageID
-                )
+                transmit(message, for: peerID, using: transport, to: sendPeerID)
             }
-            if nonNostrDelivered || nostrTransport?.onPrivateMessageSendResult == nil {
+            if nonNostrDelivered {
                 onMessageSent?(message.messageID, peerID)
             }
             outboxChanged = incrementSendAttemptsIfQueued(message.messageID, for: peerID) || outboxChanged
@@ -1143,7 +1173,7 @@ final class MessageRouter {
             for: peerID,
             fallbackAliases: aliases,
             excluding: staleTransport
-        )
+        ).filter { canTransmit(message, for: peerID, using: $0.0, to: $0.1) }
         guard !targets.isEmpty else { return }
 
         if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: now(), enforceAttemptCap: true) {
@@ -1159,14 +1189,9 @@ final class MessageRouter {
                 "Unacked failover -> \(type(of: transport)) after silent \(type(of: staleTransport)) for \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…",
                 category: .routing
             )
-            transport.sendPrivateMessage(
-                message.content,
-                to: sendPeerID,
-                recipientNickname: message.nickname,
-                messageID: messageID
-            )
+            transmit(message, for: peerID, using: transport, to: sendPeerID)
         }
-        if nonNostrDelivered || nostrTransport?.onPrivateMessageSendResult == nil {
+        if nonNostrDelivered {
             onMessageSent?(messageID, peerID)
         }
         if incrementSendAttemptsIfQueued(messageID, for: peerID) {
@@ -1251,7 +1276,7 @@ final class MessageRouter {
         if now.timeIntervalSince(message.timestamp) > Self.messageTTLSeconds {
             SecureLogger.debug("⏰ Expired queued message for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))… (age: \(Int(now.timeIntervalSince(message.timestamp)))s)", category: .routing)
             if removeQueuedMessage(message.messageID, for: peerID) {
-                dropMessage(message.messageID, for: peerID)
+                dropMessage(message, for: peerID)
                 return true
             }
             return false
@@ -1264,7 +1289,7 @@ final class MessageRouter {
             category: .routing
         )
         if removeQueuedMessage(message.messageID, for: peerID) {
-            dropMessage(message.messageID, for: peerID)
+            dropMessage(message, for: peerID)
             return true
         }
         return false
@@ -1288,18 +1313,18 @@ final class MessageRouter {
         let now = now()
         var droppedAny = false
         for peerID in Array(outbox.keys) {
-            var expiredMessageIDs: [String] = []
+            var expiredMessages: [QueuedMessage] = []
             outbox[peerID]?.removeAll { message in
                 guard now.timeIntervalSince(message.timestamp) > Self.messageTTLSeconds else { return false }
-                expiredMessageIDs.append(message.messageID)
+                expiredMessages.append(message)
                 return true
             }
             if outbox[peerID]?.isEmpty == true {
                 outbox.removeValue(forKey: peerID)
             }
-            for messageID in expiredMessageIDs {
-                SecureLogger.debug("⏰ Expired queued message for \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
-                dropMessage(messageID, for: peerID)
+            for message in expiredMessages {
+                SecureLogger.debug("⏰ Expired queued message for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
+                dropMessage(message, for: peerID)
                 droppedAny = true
             }
         }
