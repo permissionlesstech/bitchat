@@ -43,8 +43,14 @@ struct BLEMeshPingTracker {
         pendingProbes.removeValue(forKey: nonce)
     }
 
+    #if DEBUG
+    var trackedResponsePeerCount: Int {
+        responseLimiter.trackedPeerCount
+    }
+    #endif
+
     /// Whether an inbound ping delivered by this link is within budget.
-    mutating func shouldRespond(toLink linkPeerID: PeerID, now: Date) -> Bool {
+    mutating func shouldRespond(toLink linkPeerID: PeerID, now: ContinuousClock.Instant) -> Bool {
         responseLimiter.shouldRespond(to: linkPeerID, now: now)
     }
 

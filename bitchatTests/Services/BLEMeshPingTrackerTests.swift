@@ -47,7 +47,7 @@ struct BLEMeshPingTrackerTests {
 
     @Test func inboundBudgetIsPerLinkAndBounded() {
         var tracker = BLEMeshPingTracker()
-        let now = Date(timeIntervalSince1970: 2_000)
+        let now = ContinuousClock.now
         let linkA = PeerID(str: "aaaaaaaaaaaaaaaa")
         let linkB = PeerID(str: "bbbbbbbbbbbbbbbb")
 
@@ -61,9 +61,28 @@ struct BLEMeshPingTrackerTests {
         #expect(allowedOnB)
     }
 
+    @Test func inboundBudgetEvictsExpiredLinksWithoutExternalPrune() {
+        var tracker = BLEMeshPingTracker()
+        let now = ContinuousClock.now
+        let linkA = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let linkB = PeerID(str: "bbbbbbbbbbbbbbbb")
+
+        let initial = tracker.shouldRespond(toLink: linkA, now: now)
+        #expect(initial)
+        #expect(tracker.trackedResponsePeerCount == 1)
+
+        let later = now + .seconds(TransportConfig.meshPingInboundWindowSeconds + 1)
+        let allowedOnB = tracker.shouldRespond(toLink: linkB, now: later)
+        #expect(allowedOnB)
+        #expect(tracker.trackedResponsePeerCount == 1)
+
+        let allowedOnAAgain = tracker.shouldRespond(toLink: linkA, now: later)
+        #expect(allowedOnAAgain)
+    }
+
     @Test func resetDropsProbesRestoresBudgetAndHandsBackTimeouts() {
         var tracker = BLEMeshPingTracker()
-        let now = Date(timeIntervalSince1970: 3_000)
+        let now = ContinuousClock.now
         let link = PeerID(str: "aaaaaaaaaaaaaaaa")
         let nonce = Data([4, 4, 4, 4, 4, 4, 4, 4])
         tracker.register(makeProbe(peerID: link), nonce: nonce)
