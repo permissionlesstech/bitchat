@@ -236,6 +236,117 @@ struct LocationNotesManagerTests {
         #expect(manager.notes.first?.expiresAt == Date(timeIntervalSince1970: TimeInterval(Int(now.timeIntervalSince1970) + 3600)))
     }
 
+    @Test
+    func ingestIgnoresNonFiniteExpirationTagsAndPreservesValidFollowupTags() throws {
+        var storedHandler: ((NostrEvent) -> Void)?
+        var currentNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in
+                storedHandler = handler
+            },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { currentNow }
+        )
+
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+        let identity = try NostrIdentity.generate()
+
+        for (index, rawExpiry) in ["nan", "NaN", "inf", "+inf", "-inf", "-Infinity", "1e500", "soon"].enumerated() {
+            let note = try NostrEvent(
+                pubkey: identity.publicKeyHex,
+                createdAt: currentNow.addingTimeInterval(TimeInterval(index)),
+                kind: .textNote,
+                tags: [["g", "u4pruydq"], ["expiration", rawExpiry]],
+                content: "tag-\(rawExpiry)"
+            ).sign(with: identity.schnorrSigningKey())
+            storedHandler?(note)
+        }
+
+        // Invalid/non-finite expiration tags are ignored cleanly (`expiresAt == nil`).
+        #expect(manager.notes.count == 8)
+        #expect(manager.notes.allSatisfy { $0.expiresAt == nil })
+
+        // A leading non-finite tag must not shadow a subsequent valid expiration tag.
+        let pastFollowup = try NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: currentNow.addingTimeInterval(20),
+            kind: .textNote,
+            tags: [
+                ["g", "u4pruydq"],
+                ["expiration", "nan"],
+                ["expiration", String(Int(currentNow.timeIntervalSince1970) - 60)]
+            ],
+            content: "expired-after-nan"
+        ).sign(with: identity.schnorrSigningKey())
+        storedHandler?(pastFollowup)
+        #expect(!manager.notes.contains(where: { $0.id == pastFollowup.id.lowercased() }))
+
+        let futureEpoch = Int(currentNow.timeIntervalSince1970) + 120
+        let validFollowup = try NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: currentNow.addingTimeInterval(21),
+            kind: .textNote,
+            tags: [
+                ["g", "u4pruydq"],
+                ["expiration", "inf"],
+                ["expiration", String(futureEpoch)]
+            ],
+            content: "expires-after-inf"
+        ).sign(with: identity.schnorrSigningKey())
+        storedHandler?(validFollowup)
+
+        let storedValid = try #require(manager.notes.first(where: { $0.id == validFollowup.id.lowercased() }))
+        #expect(storedValid.expiresAt == Date(timeIntervalSince1970: TimeInterval(futureEpoch)))
+
+        currentNow = currentNow.addingTimeInterval(180)
+        manager.pruneExpiredNotes()
+        #expect(!manager.notes.contains(where: { $0.id == validFollowup.id.lowercased() }))
+        #expect(manager.notes.count == 8)
+
+        // Finite epoch <= 0 is still parsed as a past expiration and dropped at ingest.
+        for pastEpoch in ["0", "-60"] {
+            let pastNote = try NostrEvent(
+                pubkey: identity.publicKeyHex,
+                createdAt: currentNow,
+                kind: .textNote,
+                tags: [["g", "u4pruydq"], ["expiration", pastEpoch]],
+                content: "past-\(pastEpoch)"
+            ).sign(with: identity.schnorrSigningKey())
+            storedHandler?(pastNote)
+            #expect(!manager.notes.contains(where: { $0.id == pastNote.id.lowercased() }))
+        }
+
+        // Carried gateway replies with non-finite expiration tags keep nil expiresAt.
+        let rootID = try #require(manager.notes.first?.id)
+        let carriedReply = try NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: currentNow,
+            kind: .textNote,
+            tags: [["g", "u4pruydq"], ["e", rootID, "", "root"], ["expiration", "inf"]],
+            content: "carried-reply-inf"
+        ).sign(with: identity.schnorrSigningKey())
+        manager.ingestCarriedEvent(carriedReply)
+        let storedReply = try #require(manager.replies(forRootID: rootID).first(where: { $0.id == carriedReply.id.lowercased() }))
+        #expect(storedReply.expiresAt == nil)
+
+        // Direct Note initialization also drops non-finite dates instead of storing NaN/Inf.
+        for nonFinite in [Date(timeIntervalSince1970: .nan), Date(timeIntervalSince1970: .infinity), Date(timeIntervalSince1970: -.infinity)] {
+            let sanitized = LocationNotesManager.Note(
+                id: "direct",
+                pubkey: identity.publicKeyHex,
+                content: "direct",
+                createdAt: currentNow,
+                nickname: nil,
+                geohash: "u4pruydq",
+                expiresAt: nonFinite
+            )
+            #expect(sanitized.expiresAt == nil)
+        }
+    }
+
     /// created_at is author-chosen: a note dated 2100 used to sort above
     /// every real note forever and survive the newest-first memory cap.
     @Test
