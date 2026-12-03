@@ -862,6 +862,56 @@ struct AppArchitectureTests {
         #expect(rowRenderInvalidations.value == 0)
     }
 
+    @Test("Formatted message rows invalidate when my nickname changes")
+    @MainActor
+    func formattedRowsInvalidateWhenMyNicknameChanges() async {
+        let viewModel = makeArchitectureViewModel()
+        let locationChannelsModel = LocationChannelsModel(manager: makeArchitectureLocationManager())
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationChannelsModel
+        )
+        let uiModel = ConversationUIModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel,
+            conversations: viewModel.conversations
+        )
+        let message = makeArchitectureMessage(id: "mention-1", content: "hi @bob")
+
+        // The formatter highlights mentions of my own nickname.
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = uiModel.formatMessage(message, colorScheme: .light)
+        } onChange: {
+            invalidations.increment()
+        }
+
+        viewModel.nickname = "bob"
+        await waitUntil { uiModel.currentNickname == "bob" }
+
+        #expect(uiModel.currentNickname == "bob")
+        #expect(invalidations.value == 1)
+    }
+
+    @Test("LocationChannelsModel.isBookmarked invalidates when the bookmark is toggled")
+    @MainActor
+    func isBookmarkedInvalidatesOnToggle() async {
+        let model = LocationChannelsModel(manager: makeArchitectureLocationManager())
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = model.isBookmarked("u4pruy")
+        } onChange: {
+            invalidations.increment()
+        }
+
+        model.toggleBookmark("u4pruy")
+        await waitUntil { model.bookmarks.contains("u4pruy") }
+
+        #expect(model.isBookmarked("u4pruy"))
+        #expect(invalidations.value == 1)
+    }
+
     @Test("PrivateConversationModel skips redundant publishes when selection and header are unchanged")
     @MainActor
     func privateConversationModelSkipsUnchangedRefreshes() async {
