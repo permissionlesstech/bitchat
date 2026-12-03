@@ -104,8 +104,9 @@ extension ChatMediaTransferCoordinator {
         )
         context.resolvePrivateMediaSendPolicy(
             to: normalizedPeerID
-        ) { [weak self] policy in
+        ) { [weak self, weak context = self.context] policy in
             guard let self,
+                  context != nil,
                   let pending =
                     self.peersResolvingReconnectRetry[normalizedPeerID],
                   pending.id == resolutionID else {
@@ -571,12 +572,13 @@ extension ChatMediaTransferCoordinator {
                 TimeInterval(UInt64.max) / 1_000_000_000
             ) * 1_000_000_000
         )
-        reconnectRetryExpiryTasks[messageID] = Task { @MainActor [weak self] in
+        reconnectRetryExpiryTasks[messageID] = Task { @MainActor [weak self, weak context = self.context] in
             if nanoseconds > 0 {
                 try? await Task.sleep(nanoseconds: nanoseconds)
             }
             guard !Task.isCancelled,
                   let self,
+                  context != nil,
                   let current =
                     self.reconnectRetryRecords[messageID],
                   current.activeTransferID == nil,

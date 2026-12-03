@@ -35,7 +35,7 @@ struct PrivateMediaReconnectRetryLimits: Equatable {
 /// testable (see `ChatMediaTransferCoordinatorContextTests`) and makes its
 /// true dependencies explicit.
 @MainActor
-protocol ChatMediaTransferContext: ChatIdentityContext {
+protocol ChatMediaTransferContext: ChatIdentityContext, Sendable {
     // MARK: Composition state
     var canSendMediaInCurrentContext: Bool { get }
     var selectedPrivateChatPeer: PeerID? { get }
