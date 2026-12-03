@@ -2257,6 +2257,49 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(completed)
     }
 
+    func test_torReady_promotedTrackerWaitsForTheREQWhenTheFirstConnectFails() async throws {
+        let relayURL = "wss://tor-eose-first-fail.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false
+        )
+        context.sessionFactory.pingErrorByURL[relayURL] = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "geo-first-fail",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        // Tor is ready, but the first connect fails before the REQ is sent.
+        context.torWaiter.resolve(true)
+        let fallback = TransportConfig.nostrSubscriptionEOSEFallbackSeconds
+        let reconnectScheduled = await waitUntil {
+            context.scheduler.scheduled.contains { $0.delay < fallback }
+        }
+        XCTAssertTrue(reconnectScheduled)
+        // No relay got the REQ, so stored events have not ended.
+        XCTAssertEqual(eoseCount, 0)
+
+        // The reconnect sends the REQ, and that relay's EOSE completes the tracker.
+        context.sessionFactory.pingErrorByURL[relayURL] = nil
+        let reconnect = try XCTUnwrap(context.scheduler.scheduled.first { $0.delay < fallback })
+        context.scheduler.runFirst(matchingDelay: reconnect.delay)
+        let subscribed = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(subscribed)
+        XCTAssertEqual(eoseCount, 0)
+        try context.sessionFactory.latestConnection(for: relayURL)?.emitEOSE(subscriptionID: "geo-first-fail")
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+    }
+
     func test_resetForPanicWipe_marksConnectedRelaysDisconnected() async {
         let relayURL = "wss://panic-connected.example"
         let context = makeContext(permission: .denied)

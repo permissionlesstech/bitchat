@@ -20,6 +20,11 @@ struct NostrRelayEOSETracker {
     /// Opt-in for the post-first-EOSE grace deadline; without it, completion
     /// waits for every relay that got the REQ, or the fallback timer.
     let allowsGrace: Bool
+    /// Set for a callback parked until Tor was ready: its tracker starts
+    /// before any relay connects. Until the REQ reaches a relay, a dropped
+    /// relay stays a target, because it may reconnect and get the REQ. The
+    /// fallback timer limits the wait.
+    var keepsTargetsUntilFirstSend = false
     var callback: () -> Void
     let epoch: Int
 
@@ -95,6 +100,7 @@ struct NostrRelayEOSETracker {
     /// Drops a relay that disconnected or failed before sending EOSE so it
     /// cannot stall initial-load callbacks.
     mutating func dropRelay(_ relayURL: String) {
+        if keepsTargetsUntilFirstSend && !didSend { return }
         awaitingSend.remove(relayURL)
         awaitingEOSE.remove(relayURL)
     }
