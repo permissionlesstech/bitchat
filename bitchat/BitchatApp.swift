@@ -155,6 +155,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         // Installed before the first background transition so the app-switcher
         // snapshot never captures an open conversation when privacy cover is active.
+        if !TestEnvironment.isRunningTests {
+            PrivacyScreen.shared.clearPreMigrationSnapshotsIfNeeded()
+        }
         PrivacyScreen.shared.install()
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: PushWakeupSettings.bgRefreshTaskIdentifier,

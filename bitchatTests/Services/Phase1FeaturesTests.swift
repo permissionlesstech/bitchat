@@ -187,40 +187,43 @@ final class PrivacyModeSettingsTests: XCTestCase {
         XCTAssertFalse(PTTSettings.publicAutoPlayEnabled(in: defaults))
     }
 
-    func test_hideAppSwitcherScreen_defaultsOffInEverydayAndAlwaysOnInStealthOrRamOnly() {
+    func test_hideAppSwitcherScreen_defaultsOnInEverydayAndAlwaysOnInStealthOrRamOnly() {
         let defaults = makeDefaults()
 
-        // Everyday default (persisted history): off for snappy switching.
+        // Everyday default (persisted history): on by default.
+        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+
+        // Everyday explicit opt-out and re-enable work.
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
-        // Everyday opt-in toggle works.
         PrivacyModeSettings.setHideAppSwitcherScreen(true, in: defaults)
         XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
         PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
-        // Everyday RAM-only (history off) enforces app-switcher privacy.
+        // Everyday RAM-only (history off) enforces app-switcher privacy even if opted out.
         PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults)
         XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
-        // Re-enabling history restores the Everyday toggle value (false).
+        // Re-enabling history restores the Everyday explicit opt-out value (false).
         PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
-        // Stealth Mode always enforces app-switcher privacy even if toggle is false.
+        // Stealth Mode always enforces app-switcher privacy even if opted out.
         PrivacyModeSettings.setMode(.stealth, in: defaults)
         XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
-        // Panic wipe in Stealth keeps it on; panic wipe in Everyday resets to off.
+        // Panic wipe keeps cover on in Stealth and restores the protected default in Everyday.
         PrivacyModeSettings.resetForPanic(in: defaults)
         XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
         PrivacyModeSettings.setMode(.everyday, in: defaults)
-        PrivacyModeSettings.setHideAppSwitcherScreen(true, in: defaults)
-        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
-        PrivacyModeSettings.resetForPanic(in: defaults)
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+        PrivacyModeSettings.resetForPanic(in: defaults)
+        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
     }
 }
 
@@ -234,7 +237,7 @@ final class PrivacyScreenTests: XCTestCase {
         return defaults
     }
 
-    func test_privacyScreen_skipsCoverInEverydayDefault() {
+    func test_privacyScreen_coversInEverydayDefaultAndSkipsWhenOptedOut() {
         let defaults = makeDefaults()
         let center = NotificationCenter()
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
@@ -246,6 +249,17 @@ final class PrivacyScreenTests: XCTestCase {
         )
         screen.install()
 
+        // Everyday default covers on background.
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
+
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+
+        // Explicit Everyday opt-out skips the cover.
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
         center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
         XCTAssertEqual(screen.coveredWindowCount, 0)
         XCTAssertTrue(window.subviews.isEmpty)
@@ -253,6 +267,7 @@ final class PrivacyScreenTests: XCTestCase {
 
     func test_privacyScreen_coversOnBackgroundAndUncoversOnWillEnterForegroundWithoutResignFlash() {
         let defaults = makeDefaults()
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults)
         let center = NotificationCenter()
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         var clearCount = 0
@@ -265,7 +280,7 @@ final class PrivacyScreenTests: XCTestCase {
         )
         screen.install()
 
-        // Enabling Stealth triggers stale snapshot cleanup once.
+        // Enabling Stealth from an opted-out Everyday state triggers stale snapshot cleanup once.
         PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: center)
         XCTAssertEqual(clearCount, 1)
 
@@ -295,6 +310,39 @@ final class PrivacyScreenTests: XCTestCase {
         PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: center)
         XCTAssertEqual(screen.coveredWindowCount, 0)
         XCTAssertTrue(window.subviews.isEmpty)
+    }
+
+    func test_privacyScreen_clearPreMigrationSnapshotsIfNeeded_runsOnceWhenCoveredAndSkipsOptOut() {
+        let optedOutDefaults = makeDefaults()
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: optedOutDefaults)
+        var optedOutClearCount = 0
+        let optedOutScreen = PrivacyScreen(
+            notificationCenter: NotificationCenter(),
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: optedOutDefaults) },
+            windowsProvider: { [] },
+            onClearSnapshots: { optedOutClearCount += 1 }
+        )
+
+        optedOutScreen.clearPreMigrationSnapshotsIfNeeded(in: optedOutDefaults)
+        XCTAssertEqual(optedOutClearCount, 0)
+        XCTAssertFalse(optedOutDefaults.bool(forKey: PrivacyScreen.preMigrationSnapshotCleanupKey))
+
+        let defaultDefaults = makeDefaults()
+        var defaultClearCount = 0
+        let defaultScreen = PrivacyScreen(
+            notificationCenter: NotificationCenter(),
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaultDefaults) },
+            windowsProvider: { [] },
+            onClearSnapshots: { defaultClearCount += 1 }
+        )
+
+        defaultScreen.clearPreMigrationSnapshotsIfNeeded(in: defaultDefaults)
+        XCTAssertEqual(defaultClearCount, 1)
+        XCTAssertTrue(defaultDefaults.bool(forKey: PrivacyScreen.preMigrationSnapshotCleanupKey))
+
+        // Subsequent launches do not repeat the one-time sweep.
+        defaultScreen.clearPreMigrationSnapshotsIfNeeded(in: defaultDefaults)
+        XCTAssertEqual(defaultClearCount, 1)
     }
 
     func test_clearCachedSnapshots_removesBothSplashBoardAndLegacyCachesSnapshots() throws {
