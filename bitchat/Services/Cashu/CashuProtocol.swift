@@ -610,17 +610,19 @@ enum CashuProtocol {
                 for entry in entries {
                     guard case .map(let entryPairs) = entry else { throw CashuProtocolError.invalidToken }
                     var keysetID: String?
-                    var rawProofs: [CashuCBORReader.Value] = []
+                    var rawProofs: [CashuCBORReader.Value]?
                     for (ek, ev) in entryPairs {
                         guard case .text(let eKey, _) = ek else { continue }
                         if eKey == "i" {
                             if case .bytes(let b) = ev { keysetID = b.hexEncodedString() }
                             else if case .text(let t, _) = ev { keysetID = t }
-                        } else if eKey == "p", case .array(let pArr) = ev {
+                        } else if eKey == "p" {
+                            guard case .array(let pArr) = ev else { throw CashuProtocolError.invalidToken }
                             rawProofs = pArr
                         }
                     }
                     guard let keysetID, !keysetID.isEmpty else { throw CashuProtocolError.invalidProofData }
+                    guard let rawProofs, !rawProofs.isEmpty else { throw CashuProtocolError.invalidToken }
                     for rp in rawProofs {
                         guard proofs.count < maxProofsPerToken,
                               case .map(let pPairs) = rp else { throw CashuProtocolError.invalidProofData }

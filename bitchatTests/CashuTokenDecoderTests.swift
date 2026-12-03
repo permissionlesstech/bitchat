@@ -494,6 +494,38 @@ struct CashuTokenDecoderTests {
         }
     }
 
+    @Test func v4WalletRejectsMalformedNeighboringProofGroups() {
+        let validProof = CBOREncode.map([
+            ("a", CBOREncode.uint(7)),
+            ("s", CBOREncode.text("secret")),
+            ("c", CBOREncode.bytes([0x02] + Array(repeating: 0xAB, count: 32)))
+        ])
+        let validGroup = CBOREncode.map([
+            ("i", CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8C])),
+            ("p", CBOREncode.array([validProof]))
+        ])
+        let otherKeyset = CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8D])
+        let malformedGroups = [
+            CBOREncode.map([("i", otherKeyset)]),
+            CBOREncode.map([("i", otherKeyset), ("p", CBOREncode.uint(1))]),
+            CBOREncode.map([("i", otherKeyset), ("p", CBOREncode.array([]))])
+        ]
+        for malformed in malformedGroups {
+            for groups in [[validGroup, malformed], [malformed, validGroup]] {
+                let payload = CBOREncode.map([
+                    ("m", CBOREncode.text("https://mint.example.com")),
+                    ("u", CBOREncode.text("sat")),
+                    ("t", CBOREncode.array(groups))
+                ])
+                let token = "cashuB" + base64URL(Data(payload))
+                #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+                #expect(throws: CashuProtocolError.invalidToken) {
+                    _ = try CashuProtocol.decodeTokens(from: token)
+                }
+            }
+        }
+    }
+
     // MARK: - Detection Ranges (message scanning)
 
     @Test func detectionFindsWholeMessageToken() {
