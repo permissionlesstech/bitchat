@@ -116,7 +116,7 @@ public enum ClusterAuth {
     /// so all machines in the same Fly app authenticate automatically with zero extra secrets.
     public static func deriveToken(fromPrivateKeyPEM pem: String) -> String {
         let digest = SHA256.hash(data: Data("bitchat-push-cluster-v1:\(pem)".utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return NIP98Verifier.lowercaseHex(digest)
     }
 
     /// Constant-time string comparison to avoid timing side-channels on bearer verification.
