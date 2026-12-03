@@ -57,6 +57,10 @@ extension CashuWalletStore {
                     sentTokenID: nil
                 )
             })
+            recordSettledClaimAmounts(
+                forEntries: entries,
+                swappedAmount: swapped.reduce(0) { $0 + $1.amount }
+            )
             reconcileOfflineClaimTransactions(
                 forEntries: entries,
                 mintURL: mintURL,
@@ -103,6 +107,28 @@ extension CashuWalletStore {
         }
     }
 
+    private func addSettledClaimAmount(_ amount: Int, toTxID txID: String) {
+        guard amount > 0,
+              let idx = transactions.firstIndex(where: { $0.id == txID && $0.state == .pendingOffline }) else {
+            return
+        }
+        transactions[idx].settledClaimAmount = (transactions[idx].settledClaimAmount ?? 0) + amount
+    }
+
+    private func recordSettledClaimAmounts(forEntries entries: [StoredCashuProof], swappedAmount: Int) {
+        let taggedEntries = entries.filter { $0.claimTransactionID != nil }
+        guard !taggedEntries.isEmpty else { return }
+        let groupedByTxID = Dictionary(grouping: taggedEntries) { $0.claimTransactionID ?? "" }
+        if groupedByTxID.count == 1, taggedEntries.count == entries.count, let txID = groupedByTxID.keys.first {
+            addSettledClaimAmount(swappedAmount, toTxID: txID)
+            return
+        }
+        for (txID, txEntries) in groupedByTxID {
+            let entryAmount = txEntries.reduce(0) { $0 + $1.proof.amount }
+            addSettledClaimAmount(entryAmount, toTxID: txID)
+        }
+    }
+
     /// Updates `.pendingOffline` transaction states strictly for the affected offline
     /// claim transactions (matching `claimTransactionID` when present, or falling back
     /// to `(mintURL, unit)` for legacy untagged entries only when no `.pendingClaim`
@@ -117,15 +143,40 @@ extension CashuWalletStore {
     ) {
         let mintURL = CashuProtocol.canonicalMintURL(rawMintURL)
         let targetState: CashuWalletTransaction.State = succeeded ? .confirmed : .failed
+        let claimedSet = Set(claimedInputProofIDs)
         let taggedTxIDs = Set(entries.compactMap(\.claimTransactionID)).union(extraTxIDs)
         for txID in taggedTxIDs {
-            if !succeeded && hasPendingClaimWork(forTxID: txID) {
+            guard !hasPendingClaimWork(forTxID: txID) else {
                 continue
             }
             guard let idx = transactions.firstIndex(where: { $0.id == txID && $0.state == .pendingOffline }) else {
                 continue
             }
-            transactions[idx].state = targetState
+            let hasFailedProof = proofs.contains {
+                $0.claimTransactionID == txID && $0.status == .spent && !claimedSet.contains($0.id)
+            }
+            if succeeded && !hasFailedProof {
+                transactions[idx].state = .confirmed
+            } else {
+                let original = transactions[idx]
+                transactions[idx].state = .failed
+                if let settled = original.settledClaimAmount, settled > 0 {
+                    recordTransaction(
+                        CashuWalletTransaction(
+                            id: UUID().uuidString,
+                            direction: .received,
+                            amount: settled,
+                            unit: original.unit,
+                            mintURL: original.mintURL,
+                            memo: original.memo,
+                            peerNickname: original.peerNickname,
+                            tokenString: nil,
+                            timestamp: now(),
+                            state: .confirmed
+                        )
+                    )
+                }
+            }
         }
 
         let hasUntaggedEntries = includeLegacyFallback ?? (entries.isEmpty || entries.contains { $0.claimTransactionID == nil })
@@ -148,7 +199,7 @@ extension CashuWalletStore {
         }
         let canonicalMint = CashuProtocol.canonicalMintURL(intent.mintURL)
         let claimedSet = Set(claimedInputProofIDs)
-        return intent.inputProofs.allSatisfy { p in
+        return intent.inputProofs.contains { p in
             let pid = StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: p.id, secret: p.secret)
             guard let existing = proofs.first(where: { $0.id == pid }) else {
                 return !claimedSet.contains(pid)
@@ -208,13 +259,10 @@ extension CashuWalletStore {
             if intent.reclaimTransactionID == txID {
                 return true
             }
-            if intent.origin == nil || intent.origin == .reclaim {
-                let canonicalMint = CashuProtocol.canonicalMintURL(intent.mintURL)
-                return intent.inputProofs.contains { p in
-                    txProofIDs.contains(StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: p.id, secret: p.secret))
-                }
+            let canonicalMint = CashuProtocol.canonicalMintURL(intent.mintURL)
+            return intent.inputProofs.contains { p in
+                txProofIDs.contains(StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: p.id, secret: p.secret))
             }
-            return false
         }
     }
 
@@ -255,6 +303,7 @@ extension CashuWalletStore {
         claimedSet: Set<String>,
         indexByID: inout [String: Int]
     ) {
+        let canRestoreUntracked = isClaim || intent.origin == nil
         for p in unspentInputs {
             let pid = StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: p.id, secret: p.secret)
             if let idx = indexByID[pid] {
@@ -267,7 +316,7 @@ extension CashuWalletStore {
                         proofs[idx].status = .unspent
                     }
                 }
-            } else if isClaim && !claimedSet.contains(pid) {
+            } else if canRestoreUntracked && !claimedSet.contains(pid) {
                 indexByID[pid] = proofs.count
                 proofs.append(StoredCashuProof(
                     mintURL: canonicalMint,
@@ -433,7 +482,7 @@ extension CashuWalletStore {
                                 transactions[txIdx].state = .failed
                             }
                         }
-                        if intent.origin == .reclaim || (intent.origin == nil && !reclaimTxIDs.isEmpty) {
+                        if intent.origin == .reclaim || (intent.origin == nil && !reclaimTxIDs.isEmpty && !isClaim) {
                             let recoveredAmount = recovered.reduce(0) { $0 + $1.amount }
                             if recoveredAmount > 0 {
                                 recordTransaction(
@@ -452,6 +501,13 @@ extension CashuWalletStore {
                                 )
                             }
                         } else if isClaim || !settledClaimTxIDs.isEmpty || hasLegacyClaimInput {
+                            let recoveredAmount = recovered.reduce(0) { $0 + $1.amount }
+                            if let explicitClaimTxID = intent.claimTransactionID,
+                               settledClaimTxIDs == [explicitClaimTxID] {
+                                addSettledClaimAmount(recoveredAmount, toTxID: explicitClaimTxID)
+                            } else {
+                                recordSettledClaimAmounts(forEntries: matchedInputs, swappedAmount: recoveredAmount)
+                            }
                             reconcileOfflineClaimTransactions(
                                 forEntries: matchedInputs,
                                 extraTxIDs: settledClaimTxIDs,
@@ -626,7 +682,7 @@ extension CashuWalletStore {
                             )
                             indexByID[pid] = proofs.count
                             proofs.append(spentEntry)
-                            if isClaim {
+                            if isClaim || intent.origin == nil {
                                 failedClaimEntries.append(spentEntry)
                             }
                         }

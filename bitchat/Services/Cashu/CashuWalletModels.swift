@@ -88,6 +88,7 @@ struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
     let tokenString: String?
     let timestamp: Date
     var state: State
+    var settledClaimAmount: Int?
 
     init(
         id: String,
@@ -99,7 +100,8 @@ struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
         peerNickname: String?,
         tokenString: String?,
         timestamp: Date,
-        state: State
+        state: State,
+        settledClaimAmount: Int? = nil
     ) {
         self.id = id
         self.direction = direction
@@ -111,10 +113,12 @@ struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
         self.tokenString = tokenString
         self.timestamp = timestamp
         self.state = state
+        self.settledClaimAmount = settledClaimAmount
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, direction, amount, unit, mintURL, memo, peerNickname, tokenString, timestamp, state
+        case settledClaimAmount
     }
 
     init(from decoder: Decoder) throws {
@@ -130,6 +134,7 @@ struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
         tokenString = try c.decodeIfPresent(String.self, forKey: .tokenString)
         timestamp = try c.decode(Date.self, forKey: .timestamp)
         state = try c.decode(State.self, forKey: .state)
+        settledClaimAmount = try c.decodeIfPresent(Int.self, forKey: .settledClaimAmount)
     }
 
     var mintHost: String {

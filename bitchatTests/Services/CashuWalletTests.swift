@@ -38,6 +38,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     private var pubKeysByAmount: [Int: String] = [:]
     private var spentSecrets: Set<String> = []
     private var mixedCaseConflictingCheckStates: [String: (CashuProofState, CashuProofState)] = [:]
+    private var pendingSecrets: Set<String> = []
     private var issuedSignaturesByB: [String: (CashuBlindedMessage, CashuBlindSignature)] = [:]
 
     init(amounts: [Int] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]) throws {
@@ -60,6 +61,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
 
     func markSpentElsewhere(secret: String) {
         lock.withLock {
+            pendingSecrets.remove(secret)
             _ = spentSecrets.insert(secret)
         }
     }
@@ -67,6 +69,16 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     func setMixedCaseConflictingCheckState(secret: String, states: (CashuProofState, CashuProofState)?) {
         lock.withLock {
             mixedCaseConflictingCheckStates[secret] = states
+        }
+    }
+
+    func setPendingAtMint(secret: String, isPending: Bool) {
+        lock.withLock {
+            if isPending {
+                _ = pendingSecrets.insert(secret)
+            } else {
+                pendingSecrets.remove(secret)
+            }
         }
     }
 
@@ -169,10 +181,10 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         if let hook {
             await hook()
         }
-        let (overrideError, forceUnspent, spent, mixedConflicting) = lock.withLock {
-            () -> (CashuMintError?, Bool, Set<String>, [String: (CashuProofState, CashuProofState)]) in
+        let (overrideError, forceUnspent, spent, pending, mixedConflicting) = lock.withLock {
+            () -> (CashuMintError?, Bool, Set<String>, Set<String>, [String: (CashuProofState, CashuProofState)]) in
             _checkStatesCallCount += 1
-            return (checkStatesOverrideError, forceCheckStatesUnspent, spentSecrets, mixedCaseConflictingCheckStates)
+            return (checkStatesOverrideError, forceCheckStatesUnspent, spentSecrets, pendingSecrets, mixedCaseConflictingCheckStates)
         }
         if isOffline { throw CashuMintError.torUnavailable }
         if let overrideError { throw overrideError }
@@ -180,6 +192,12 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         for secret in spent {
             if let y = try? CashuProtocol.secretPointY(for: secret) {
                 spentYs.insert(y.hexEncodedString().lowercased())
+            }
+        }
+        var pendingYs = Set<String>()
+        for secret in pending {
+            if let y = try? CashuProtocol.secretPointY(for: secret) {
+                pendingYs.insert(y.hexEncodedString().lowercased())
             }
         }
         var mixedConflictingByY: [String: (CashuProofState, CashuProofState)] = [:]
@@ -196,7 +214,13 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
                 result[key.uppercased()] = pair.1
                 continue
             }
-            result[key] = (!forceUnspent && spentYs.contains(key)) ? .spent : .unspent
+            if !forceUnspent && spentYs.contains(key) {
+                result[key] = .spent
+            } else if !forceUnspent && pendingYs.contains(key) {
+                result[key] = .pending
+            } else {
+                result[key] = .unspent
+            }
         }
         return result
     }
@@ -1767,9 +1791,9 @@ struct CashuWalletTests {
         mint.swapOverrideError = nil
         await store.syncPendingWithMints()
 
-        // pMixedValid settled (+8) and Tx B settled (+2) -> total 22; narrowed intent keeps pMixedSpent + claimTransactionID.
+        // pMixedValid settled (+8) and Tx B settled (+2) -> total 22; txMixed stays .pendingOffline while narrowed intent persists.
         #expect(store.spendableBalance(unit: "sat") == 22)
-        #expect(store.transactions.first { $0.id == mixedTxID }?.state == .confirmed)
+        #expect(store.transactions.first { $0.id == mixedTxID }?.state == .pendingOffline)
         #expect(store.transactions.first { $0.tokenString == tokB }?.state == .confirmed)
         #expect(store.pendingSwaps.count == 1)
         let narrowed = try #require(store.pendingSwaps.first)
@@ -1777,11 +1801,16 @@ struct CashuWalletTests {
         #expect(narrowed.origin == .claim)
         #expect(narrowed.claimTransactionID == mixedTxID)
 
-        // Once /v1/restore returns 200 [], narrowed intent cleans up without overwriting .confirmed txMixed to .failed.
+        // Once /v1/restore returns 200 [], narrowed intent marks the full 12-sat txMixed .failed,
+        // keeps isTokenClaimed false, and records a separate 8-sat confirmed partial receive.
         mint.restoreOverrideError = nil
         await store.syncPendingWithMints()
         #expect(store.pendingSwaps.isEmpty)
-        #expect(store.transactions.first { $0.id == mixedTxID }?.state == .confirmed)
+        #expect(store.transactions.first { $0.id == mixedTxID }?.state == .failed)
+        #expect(!store.isTokenClaimed(tokMixed))
+        #expect(store.transactions.contains {
+            $0.direction == .received && $0.amount == 8 && $0.state == .confirmed && $0.tokenString == nil && $0.memo == "txMixed"
+        })
         #expect(store.proofs.contains { $0.proof.secret == pMixedSpent.secret && $0.status == .spent })
     }
 
@@ -1951,6 +1980,282 @@ struct CashuWalletTests {
         #expect(store.pendingSwaps.isEmpty)
         #expect(store.spendableBalance(unit: "sat") == 20)
         #expect(store.transactions.first { $0.tokenString == offlineTok }?.state == .confirmed)
+    }
+
+    @Test @MainActor func legacyMixedClaimRecoveryRestoresUntrackedInputsAndReconcilesTransactions() async throws {
+        let mint = try MockCashuMint()
+        let mintURL = "https://mint.example.com"
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-legacy-mixed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileStore = AppSupportFileStore(
+            fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        let store = CashuWalletStore(keychain: PreviewKeychainManager(), fileStore: fileStore, mintClient: mint)
+
+        // Seed three separate 4-sat proofs so each scenario can create an exact 4-sat offline send.
+        for _ in 0..<3 {
+            _ = try await store.claimToken(
+                try CashuProtocol.encodeV4Token(CashuToken(
+                    mintURL: mintURL,
+                    unit: "sat",
+                    memo: nil,
+                    proofs: [try mint.mintProof(amount: 4)]
+                )),
+                attemptOnlineSwap: true
+            )
+        }
+
+        // 1. All-unspent recovery on an upgraded origin == nil mixed claim ([.pendingSend, untracked new]):
+        //    must restore the untracked 8-sat proof as .pendingClaim rather than dropping it.
+        let send1 = try await store.prepareSendToken(amount: 4, unit: "sat", allowOnlineSplit: false)
+        let pSent1 = try #require(try CashuProtocol.decodeTokens(from: send1).first?.proofs.first)
+        let sentTx1ID = try #require(store.transactions.first { $0.direction == .sent && $0.tokenString == send1 }?.id)
+        let pNew1 = try mint.mintProof(amount: 8, secret: "legacy-mixed-unspent-8")
+        let mixedTok1 = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: "legacy-mixed-1", proofs: [pSent1, pNew1])
+        )
+        let draft12 = try CashuProtocol.blindMessage(amount: 8, keysetID: mint.keysetID)
+        store.pendingSwaps.append(CashuWalletStore.PendingSwapIntent(
+            id: "legacy-mixed-all-unspent",
+            mintURL: mintURL,
+            unit: "sat",
+            keysetID: mint.keysetID,
+            inputProofs: [pSent1, pNew1],
+            drafts: [
+                .init(
+                    amount: 8,
+                    keysetID: mint.keysetID,
+                    secret: draft12.secret,
+                    blindingFactorHex: draft12.blindingFactor.hexEncodedString(),
+                    blindedMessageB_: draft12.message.B_
+                )
+            ],
+            createdAt: Date()
+        ))
+        store.transactions.append(CashuWalletTransaction(
+            id: UUID().uuidString,
+            direction: .received,
+            amount: 12,
+            unit: "sat",
+            mintURL: mintURL,
+            memo: "legacy-mixed-1",
+            peerNickname: nil,
+            tokenString: mixedTok1,
+            timestamp: Date(),
+            state: .pendingOffline
+        ))
+
+        // First keep Step 1 swap failing 502 so we can directly observe Step 0 restoring pNew1 as .pendingClaim.
+        mint.swapOverrideError = .httpError(502)
+        await store.syncPendingWithMints()
+        #expect(store.proofs.contains { $0.proof.secret == pNew1.secret && $0.status == .pendingClaim })
+        #expect(store.proofs.contains { $0.proof.secret == pSent1.secret && $0.status == .pendingSend })
+
+        // Clearing the swap error settles the restored 8-sat proof while pSent1 remains reclaimable.
+        mint.swapOverrideError = nil
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.spendableBalance(unit: "sat") == 16)
+        #expect(store.transactions.first { $0.id == sentTx1ID }?.state == .pendingRecipient)
+        #expect(store.transactions.first { $0.tokenString == mixedTok1 }?.state == .confirmed)
+
+        // 2. NUT-07 spent recovery on an origin == nil mixed claim ([.pendingSend unspent, untracked externally spent]):
+        //    must mark pNew2 .spent without claiming it, fail the legacy .pendingOffline tx, and avoid phantom partial receipts.
+        let send2 = try await store.prepareSendToken(amount: 4, unit: "sat", allowOnlineSplit: false)
+        let pSent2 = try #require(try CashuProtocol.decodeTokens(from: send2).first?.proofs.first)
+        let pNew2 = try mint.mintProof(amount: 8, secret: "legacy-mixed-spent-8")
+        mint.markSpentElsewhere(secret: pNew2.secret)
+        let mixedTok2 = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: "legacy-mixed-2", proofs: [pSent2, pNew2])
+        )
+        let draftSpent = try CashuProtocol.blindMessage(amount: 8, keysetID: mint.keysetID)
+        store.pendingSwaps.append(CashuWalletStore.PendingSwapIntent(
+            id: "legacy-mixed-spent",
+            mintURL: mintURL,
+            unit: "sat",
+            keysetID: mint.keysetID,
+            inputProofs: [pSent2, pNew2],
+            drafts: [
+                .init(
+                    amount: 8,
+                    keysetID: mint.keysetID,
+                    secret: draftSpent.secret,
+                    blindingFactorHex: draftSpent.blindingFactor.hexEncodedString(),
+                    blindedMessageB_: draftSpent.message.B_
+                )
+            ],
+            createdAt: Date()
+        ))
+        store.transactions.append(CashuWalletTransaction(
+            id: UUID().uuidString,
+            direction: .received,
+            amount: 12,
+            unit: "sat",
+            mintURL: mintURL,
+            memo: "legacy-mixed-2",
+            peerNickname: nil,
+            tokenString: mixedTok2,
+            timestamp: Date(),
+            state: .pendingOffline
+        ))
+
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.proofs.contains { $0.proof.secret == pNew2.secret && $0.status == .spent })
+        #expect(store.proofs.contains { $0.proof.secret == pSent2.secret && $0.status == .pendingSend })
+        #expect(store.transactions.first { $0.tokenString == mixedTok2 }?.state == .failed)
+        #expect(!store.transactions.contains { $0.memo == "legacy-mixed-2" && $0.state == .confirmed })
+
+        // 3. NUT-09 restore on an origin == nil mixed claim that committed at the mint:
+        //    must recover all 12 sat, fail the reclaimed sent tx, confirm the legacy .pendingOffline tx,
+        //    and avoid recording a duplicate .reclaimed tx.
+        let send3 = try await store.prepareSendToken(amount: 4, unit: "sat", allowOnlineSplit: false)
+        let pSent3 = try #require(try CashuProtocol.decodeTokens(from: send3).first?.proofs.first)
+        let sentTx3ID = try #require(store.transactions.first { $0.direction == .sent && $0.tokenString == send3 }?.id)
+        let pNew3 = try mint.mintProof(amount: 8, secret: "legacy-mixed-nut09-8")
+        let mixedTok3 = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: "legacy-mixed-3", proofs: [pSent3, pNew3])
+        )
+        let out4 = try CashuProtocol.blindMessage(amount: 4, keysetID: mint.keysetID)
+        let out8 = try CashuProtocol.blindMessage(amount: 8, keysetID: mint.keysetID)
+        _ = try await mint.swap(mintURL: mintURL, inputs: [pSent3, pNew3], outputs: [out4.message, out8.message])
+        store.pendingSwaps.append(CashuWalletStore.PendingSwapIntent(
+            id: "legacy-mixed-nut09",
+            mintURL: mintURL,
+            unit: "sat",
+            keysetID: mint.keysetID,
+            inputProofs: [pSent3, pNew3],
+            drafts: [
+                .init(
+                    amount: 4,
+                    keysetID: mint.keysetID,
+                    secret: out4.secret,
+                    blindingFactorHex: out4.blindingFactor.hexEncodedString(),
+                    blindedMessageB_: out4.message.B_
+                ),
+                .init(
+                    amount: 8,
+                    keysetID: mint.keysetID,
+                    secret: out8.secret,
+                    blindingFactorHex: out8.blindingFactor.hexEncodedString(),
+                    blindedMessageB_: out8.message.B_
+                )
+            ],
+            createdAt: Date()
+        ))
+        store.transactions.append(CashuWalletTransaction(
+            id: UUID().uuidString,
+            direction: .received,
+            amount: 12,
+            unit: "sat",
+            mintURL: mintURL,
+            memo: "legacy-mixed-3",
+            peerNickname: nil,
+            tokenString: mixedTok3,
+            timestamp: Date(),
+            state: .pendingOffline
+        ))
+
+        let balanceBeforeNUT09 = store.spendableBalance(unit: "sat")
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.spendableBalance(unit: "sat") == balanceBeforeNUT09 + 12)
+        #expect(store.transactions.first { $0.id == sentTx3ID }?.state == .failed)
+        #expect(store.transactions.first { $0.tokenString == mixedTok3 }?.state == .confirmed)
+        #expect(!store.transactions.contains { $0.direction == .reclaimed })
+    }
+
+    @Test @MainActor func partialMultiProofClaimStaysPendingAcrossRestartAndSeparatesPartialReceipt() async throws {
+        let mint = try MockCashuMint()
+        let mintURL = "https://mint.example.com"
+        let keychain = PreviewKeychainManager()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-partial-claim-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileStore = AppSupportFileStore(
+            fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+
+        // 1. Ambiguous online claim of [p16 (externally spent), p2 (valid)] under /v1/restore 501 + disk restart:
+        //    must stay .pendingOffline while narrowed intent exists, then mark the 18-sat token .failed
+        //    and record a separate 2-sat confirmed receipt once /v1/restore returns 200 [].
+        let pSpent16 = try mint.mintProof(amount: 16, secret: "partial-spent-16")
+        let pValid2 = try mint.mintProof(amount: 2, secret: "partial-valid-2")
+        let tok18 = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: "partial-18", proofs: [pSpent16, pValid2])
+        )
+        mint.markSpentElsewhere(secret: pSpent16.secret)
+        mint.swapOverrideError = .httpError(502)
+        _ = try await store.claimToken(tok18, attemptOnlineSwap: true)
+        let tx18ID = try #require(store.transactions.first { $0.tokenString == tok18 }?.id)
+
+        mint.swapOverrideError = nil
+        mint.restoreOverrideError = .httpError(501)
+        await store.syncPendingWithMints()
+        #expect(store.spendableBalance(unit: "sat") == 2)
+        #expect(store.pendingSwaps.count == 1)
+        #expect(store.transactions.first { $0.id == tx18ID }?.state == .pendingOffline)
+
+        // Reload from disk while narrowed intent is still active, then restore healthy /v1/restore (200 []).
+        let restarted = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+        #expect(restarted.transactions.first { $0.id == tx18ID }?.state == .pendingOffline)
+        mint.restoreOverrideError = nil
+        await restarted.syncPendingWithMints()
+
+        #expect(restarted.pendingSwaps.isEmpty)
+        #expect(restarted.spendableBalance(unit: "sat") == 2)
+        #expect(restarted.transactions.first { $0.id == tx18ID }?.state == .failed)
+        #expect(!restarted.isTokenClaimed(tok18))
+        #expect(restarted.transactions.contains {
+            $0.direction == .received && $0.amount == 2 && $0.state == .confirmed && $0.tokenString == nil && $0.memo == "partial-18"
+        })
+
+        // 2. Offline multi-proof claim [p8 (externally spent), p4 (valid)] where Step 1 quarantines p8 first and swaps p4 second:
+        //    must also fail the 12-sat full-token tx and record a separate 4-sat confirmed partial receipt.
+        let pSpent8 = try mint.mintProof(amount: 8, secret: "partial-offline-spent-8")
+        let pValid4 = try mint.mintProof(amount: 4, secret: "partial-offline-valid-4")
+        let tok12 = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: "partial-offline-12", proofs: [pSpent8, pValid4])
+        )
+        _ = try await restarted.claimToken(tok12, attemptOnlineSwap: false)
+        let tx12ID = try #require(restarted.transactions.first { $0.tokenString == tok12 }?.id)
+        mint.markSpentElsewhere(secret: pSpent8.secret)
+
+        await restarted.syncPendingWithMints()
+        #expect(restarted.spendableBalance(unit: "sat") == 6)
+        #expect(restarted.transactions.first { $0.id == tx12ID }?.state == .failed)
+        #expect(!restarted.isTokenClaimed(tok12))
+        #expect(restarted.transactions.contains {
+            $0.direction == .received && $0.amount == 4 && $0.state == .confirmed && $0.tokenString == nil && $0.memo == "partial-offline-12"
+        })
+
+        // 3. Offline multi-proof claim [p4 (transiently .pending at mint), p8 (valid)]:
+        //    stays .pendingOffline after p8 swaps, then confirms the single 12-sat tx cleanly once p4 swaps.
+        let pPending4 = try mint.mintProof(amount: 4, secret: "partial-pending-4")
+        let pValid8 = try mint.mintProof(amount: 8, secret: "partial-valid-8")
+        let tokAllValid12 = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: "all-valid-12", proofs: [pPending4, pValid8])
+        )
+        _ = try await restarted.claimToken(tokAllValid12, attemptOnlineSwap: false)
+        let txAllValidID = try #require(restarted.transactions.first { $0.tokenString == tokAllValid12 }?.id)
+        mint.setPendingAtMint(secret: pPending4.secret, isPending: true)
+
+        await restarted.syncPendingWithMints()
+        #expect(restarted.spendableBalance(unit: "sat") == 14)
+        #expect(restarted.transactions.first { $0.id == txAllValidID }?.state == .pendingOffline)
+
+        mint.setPendingAtMint(secret: pPending4.secret, isPending: false)
+        await restarted.syncPendingWithMints()
+        #expect(restarted.spendableBalance(unit: "sat") == 18)
+        #expect(restarted.transactions.first { $0.id == txAllValidID }?.state == .confirmed)
+        #expect(restarted.isTokenClaimed(tokAllValid12))
+        #expect(restarted.transactions.filter { $0.memo == "all-valid-12" }.count == 1)
     }
 }
 
