@@ -206,12 +206,22 @@ final class ConversationUIModel {
     /// a public row gets the formatter's inline ✓.
     func showsVerifiedSeal(for message: BitchatMessage, in privatePeer: PeerID?) -> Bool {
         _ = verifiedRenderRevision
-        guard privatePeer?.isGroup == true,
+        guard let privatePeer, privatePeer.isGroup,
               message.sender != "system",
               !isSentByCurrentUser(message),
               let peerID = message.senderPeerID,
-              let fingerprint = chatViewModel.getFingerprint(for: peerID) else { return false }
+              let fingerprint = groupMemberFingerprint(for: peerID, in: privatePeer) else { return false }
         return chatViewModel.peerIdentityStore.isVerified(fingerprint)
+    }
+
+    /// A group row holds only the first 16 characters of the sender's
+    /// fingerprint. The saved roster has the full value, also when the sender
+    /// is offline. A sender who left the group needs a live lookup.
+    private func groupMemberFingerprint(for peerID: PeerID, in group: PeerID) -> String? {
+        let member = chatViewModel.groupStore.group(for: group)?.members.first {
+            $0.fingerprint.prefix(16) == peerID.id
+        }
+        return member?.fingerprint ?? chatViewModel.getFingerprint(for: peerID)
     }
 
     /// My geochat sender ID in the location channel on screen (nil on #mesh),

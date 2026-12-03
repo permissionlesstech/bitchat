@@ -305,6 +305,27 @@ struct ConversationUIModelTests {
     }
 
     @Test @MainActor
+    func groupSealResolvesAnOfflineMemberFromTheRoster() {
+        let (viewModel, _) = makeChatViewModel(nickname: "alice")
+        let uiModel = makeUIModel(for: viewModel)
+        let me = GroupMember(fingerprint: String(repeating: "cd", count: 32), signingKey: Data(repeating: 1, count: 32), nickname: "alice")
+        let bob = GroupMember(fingerprint: String(repeating: "ab", count: 32), signingKey: Data(repeating: 2, count: 32), nickname: "bob")
+        let group = BitchatGroup(
+            groupID: Data(repeating: 0x43, count: 16),
+            name: "crew",
+            epoch: 0,
+            members: [me, bob],
+            creatorFingerprint: me.fingerprint
+        )
+        #expect(viewModel.groupStore.upsert(group, key: Data(repeating: 3, count: 32)))
+        viewModel.peerIdentityStore.setVerified(bob.fingerprint, verified: true)
+        // After a relaunch the row has only the short ID, and bob is not in range.
+        let fromBob = row("bob", PeerID(str: String(bob.fingerprint.prefix(16))), isPrivate: true)
+
+        #expect(uiModel.showsVerifiedSeal(for: fromBob, in: PeerID(groupID: group.groupID)))
+    }
+
+    @Test @MainActor
     func groupSealNeedsAVerifiedSenderOtherThanMe() {
         let (viewModel, transport) = makeChatViewModel(nickname: "alice")
         let uiModel = makeUIModel(for: viewModel)
