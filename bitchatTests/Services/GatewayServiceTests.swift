@@ -31,6 +31,7 @@ struct GatewayServiceTests {
         var sendToGatewaySucceeds = true
 
         private(set) var published: [(event: NostrEvent, geohash: String)] = []
+        private(set) var publishedToDefaults: [NostrEvent] = []
         private(set) var broadcasts: [Data] = []
         private(set) var injected: [NostrEvent] = []
         private(set) var uplinkSends: [(payload: Data, peer: PeerID)] = []
@@ -48,6 +49,9 @@ struct GatewayServiceTests {
             service = GatewayService(defaults: defaults) { clock.now }
             service.publishToRelays = { [weak self] event, geohash in
                 self?.published.append((event, geohash))
+            }
+            service.publishToDefaultRelays = { [weak self] event in
+                self?.publishedToDefaults.append(event)
             }
             service.broadcastToMesh = { [weak self] payload in
                 self?.broadcasts.append(payload)
@@ -589,6 +593,40 @@ struct GatewayServiceTests {
 
         fixture.service.publishHeldOwnUplinks()
         #expect(fixture.published.count == 2)
+    }
+
+    @Test("publishes a held event to the default relays only when it asked to be mirrored")
+    func ownUplinkMirrorsToDefaultRelays() throws {
+        let fixture = offlineSender()
+        let publicPost = try makeFeedPost()
+        let personaPost = try makeFeedPost()
+
+        #expect(fixture.service.uplinkViaMesh(event: publicPost, geohash: Self.geohash, mirrorToDefaultRelays: true))
+        #expect(fixture.service.uplinkViaMesh(event: personaPost, geohash: Self.geohash))
+
+        // Nothing reaches the default relays before the gate opens.
+        fixture.service.publishHeldOwnUplinks()
+        #expect(fixture.publishedToDefaults.isEmpty)
+
+        fixture.networkActivationAllowed = true
+        fixture.service.publishHeldOwnUplinks()
+        #expect(fixture.published.map(\.event.id) == [publicPost.id, personaPost.id])
+        #expect(fixture.publishedToDefaults.map(\.id) == [publicPost.id])
+    }
+
+    @Test("does not rebroadcast the relay echo of a held event it published")
+    func heldOwnUplinkNotSelfEchoed() throws {
+        let fixture = offlineSender()
+        // The same device may also run Gateway Mode.
+        fixture.service.setEnabled(true)
+        let post = try makeFeedPost()
+        #expect(fixture.service.uplinkViaMesh(event: post, geohash: Self.geohash))
+
+        fixture.networkActivationAllowed = true
+        fixture.relaysConnected = true
+        fixture.service.publishHeldOwnUplinks()
+        fixture.service.rebroadcastRelayEvent(post, geohash: Self.geohash)
+        #expect(fixture.broadcasts.isEmpty)
     }
 
     @Test("does not hold live chat, a failed hand-off, or an event sent while the network gate is open")

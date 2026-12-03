@@ -91,6 +91,8 @@ final class GatewayService: ObservableObject {
 
     /// Publishes a verified event to the geo relays for a geohash.
     var publishToRelays: (@MainActor (NostrEvent, String) -> Void)?
+    /// Publishes a held own event to the default relays as well.
+    var publishToDefaultRelays: (@MainActor (NostrEvent) -> Void)?
     /// Broadcasts an encoded `fromGateway` carrier payload on the mesh.
     var broadcastToMesh: (@MainActor (Data) -> Void)?
     /// Sends an encoded `toGateway` carrier payload directed to a gateway
@@ -130,7 +132,7 @@ final class GatewayService: ObservableObject {
 
     /// This device's own feed events that only a mesh gateway took, held
     /// until the network gate opens (see `uplinkViaMesh`). Memory only.
-    private(set) var heldOwnUplinks: [(event: NostrEvent, geohash: String)] = []
+    private(set) var heldOwnUplinks: [(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool)] = []
 
     init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init) {
         self.defaults = defaults
@@ -267,7 +269,12 @@ final class GatewayService: ObservableObject {
         let held = heldOwnUplinks
         heldOwnUplinks.removeAll()
         for item in held {
-            publishToRelays?(item.event, item.geohash)
+            // `publish` also records the ID, so the relay echo of this event
+            // is not rebroadcast onto the mesh (loop rule 2).
+            publish(item.event, geohash: item.geohash)
+            if item.mirrorToDefaultRelays {
+                publishToDefaultRelays?(item.event)
+            }
         }
     }
 
@@ -362,12 +369,13 @@ final class GatewayService: ObservableObject {
     /// queued the event in `NostrRelayManager`. When the gate is closed,
     /// nothing is queued there, so a kind-1 or kind-7 event is held here
     /// until the gate opens (`publishHeldOwnUplinks`). Relays dedup the
-    /// duplicate publish by event ID.
+    /// duplicate publish by event ID. `mirrorToDefaultRelays` makes the held
+    /// copy go to the default relays too, as an online post would.
     ///
     /// Loop rule 3: call sites only pass freshly composed events (see
     /// `GeohashSubscriptionManager.sendGeohash`); received carrier events
     /// never reach this path, and the mesh-carried guard below backstops it.
-    func uplinkViaMesh(event: NostrEvent, geohash: String) -> Bool {
+    func uplinkViaMesh(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool = false) -> Bool {
         if relaysConnected?() ?? true { return false }
         guard !relayEngine.meshBroadcastEventIDs.contains(event.id),
               !relayEngine.publishedEventIDs.contains(event.id) else {
@@ -383,7 +391,7 @@ final class GatewayService: ObservableObject {
         guard sendToGatewayPeer?(payload, gateway) ?? false else { return false }
         SecureLogger.info("🌐 Gateway: uplinked event \(event.id.prefix(8))… for #\(geohash) via mesh gateway \(gateway.id.prefix(8))…", category: .courier)
         if Self.relayHeldKinds.contains(event.kind), networkActivationAllowed?() != true {
-            heldOwnUplinks.append((event, geohash))
+            heldOwnUplinks.append((event, geohash, mirrorToDefaultRelays))
             if heldOwnUplinks.count > Limits.maxHeldOwnUplinks {
                 heldOwnUplinks.removeFirst(heldOwnUplinks.count - Limits.maxHeldOwnUplinks)
             }

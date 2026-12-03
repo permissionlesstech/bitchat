@@ -112,7 +112,7 @@ struct Phase3FeedTests {
             now: { now }
         )
         deps.anyRelayConnected = { _ in false }
-        deps.uplinkViaMesh = { event, gh in
+        deps.uplinkViaMesh = { event, gh, _ in
             uplinked.append((event, gh))
             return true
         }
@@ -132,10 +132,36 @@ struct Phase3FeedTests {
         #expect(manager.reactions(forNoteID: note.id).first?.emoji == "🔥")
 
         // When neither relays nor BLE gateway are available, reaction returns false with no optimistic echo.
-        deps.uplinkViaMesh = { _, _ in false }
+        deps.uplinkViaMesh = { _, _, _ in false }
         let offlineNoGateway = LocationNotesManager(geohash: "9q8yy", dependencies: deps)
         #expect(!offlineNoGateway.toggleReaction(emoji: "🔥", on: note))
         #expect(offlineNoGateway.reactions(forNoteID: note.id).isEmpty)
+    }
+
+    @Test
+    func offlineUplinkAsksToMirrorOnlyPublicHandlePosts() throws {
+        var mirrorFlags: [Bool] = []
+        let publicIdentity = try NostrIdentity.generate()
+        var deps = LocationNotesDependencies(
+            relayLookup: { _, _ in [] },
+            subscribe: { _, _, _, _, _ in },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in try NostrIdentity.generate() },
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        )
+        deps.anyRelayConnected = { _ in false }
+        deps.publicIdentity = { publicIdentity }
+        deps.uplinkViaMesh = { _, _, mirrorToDefaultRelays in
+            mirrorFlags.append(mirrorToDefaultRelays)
+            return true
+        }
+
+        let manager = LocationNotesManager(geohash: "9q8yy", dependencies: deps)
+        #expect(manager.sendFeedPost(content: "persona post", nickname: "meshuser"))
+        #expect(manager.sendFeedPost(content: "handle post", nickname: "meshuser", identityMode: .publicHandle))
+
+        #expect(mirrorFlags == [false, true])
     }
 
     @Test
