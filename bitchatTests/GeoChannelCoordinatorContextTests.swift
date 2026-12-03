@@ -88,13 +88,11 @@ private func makeLocationManager(
 /// Polls until `condition` holds, letting main-actor tasks and main-queue
 /// Combine hops drain in between.
 @MainActor
-private func waitUntil(_ condition: () -> Bool) async -> Bool {
-    for _ in 0..<100 {
-        if condition() { return true }
-        await Task.yield()
-        try? await Task.sleep(nanoseconds: 10_000_000)
-    }
-    return condition()
+private func waitUntil(
+    timeout: TimeInterval = TestConstants.settleTimeout,
+    _ condition: @MainActor () -> Bool
+) async -> Bool {
+    await TestHelpers.waitUntil(condition, timeout: timeout)
 }
 
 // MARK: - Coordinator Tests Against Mock Context

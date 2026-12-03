@@ -7,6 +7,7 @@
 //
 
 import BitFoundation
+import Combine
 import Foundation
 import Testing
 @testable import bitchat
@@ -101,6 +102,35 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.conversations.conversationsByID[convID]?.messages.isEmpty == true)
     }
 
+    @Test("Mesh disconnect preserves the open DM's disappearing timer, selection and message authors")
+    func meshDisconnectMigratesPrivateConversation() {
+        let (vm, _, url, defaults, suiteName) = makeViewModel()
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let stable = PeerID(hexData: Data(repeating: 0x63, count: 32))
+        let short = stable.toShort()
+        vm.cacheStablePeerID(stable, for: short)
+        vm.selectedPrivateChatPeer = short
+        vm.setDisappearingTimer(.hours24, for: short)
+        let systemRow = BitchatMessage(
+            sender: "system", content: "local notice", timestamp: Date(), isRelay: false, isPrivate: true
+        )
+        vm.appendPrivateMessage(systemRow, to: short)
+        var selections: [PeerID?] = []
+        let observation = vm.conversations.$selectedPrivatePeerID.sink { selections.append($0) }
+        defer { observation.cancel() }
+
+        vm.didReceiveTransportEvent(.peerDisconnected(short))
+
+        #expect(selections == [short, stable])
+        #expect(vm.disappearingTimer(for: stable) == .hours24)
+        #expect(vm.disappearingTimer(for: short) == .off)
+        #expect(vm.privateMessages(for: stable).contains { $0.id == systemRow.id && $0.senderPeerID == nil })
+        #expect(vm.conversations.conversationsByID[.directPeer(short)] == nil)
+    }
+
     @Test("Conversation mute uses canonical key and clears legacy raw-ID mute aliases on unmute")
     func conversationMuteAndLegacyAliasCleanup() {
         let (vm, _, url, defaults, suiteName) = makeViewModel()
@@ -165,28 +195,30 @@ struct ChatViewModelEncryptedHistoryTests {
     }
 
     @Test("ingestPushDecryptedStandardNIP17Message registers interop mode, inserts DM, and marks conversation read")
-    func ingestPushDecryptedStandardNIP17Message() throws {
-        let (vm, _, url, defaults, suiteName) = makeViewModel()
-        defer {
-            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
-            defaults.removePersistentDomain(forName: suiteName)
+    func ingestPushDecryptedStandardNIP17Message() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            let sender = try NostrIdentity.generate()
+            let peerID = PeerID(nostr_: sender.publicKeyHex)
+            vm.ingestPushDecryptedStandardNIP17Message(
+                messageID: "push-nip17-1",
+                content: "hello from push",
+                senderPubkeyHex: sender.publicKeyHex.uppercased(),
+                peerID: peerID,
+                timestamp: Date()
+            )
+
+            #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: sender.publicKeyHex) == .standardNIP17Plaintext)
+            #expect(vm.nostrKeyMapping[peerID] == sender.publicKeyHex)
+            let msgs = vm.conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
+            #expect(msgs.contains { $0.id == "push-nip17-1" && $0.content == "hello from push" })
+            #expect(!vm.conversations.unreadConversations.contains(.directPeer(peerID)))
         }
-
-        let sender = try NostrIdentity.generate()
-        let peerID = PeerID(nostr_: sender.publicKeyHex)
-        vm.ingestPushDecryptedStandardNIP17Message(
-            messageID: "push-nip17-1",
-            content: "hello from push",
-            senderPubkeyHex: sender.publicKeyHex.uppercased(),
-            peerID: peerID,
-            timestamp: Date()
-        )
-
-        #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: sender.publicKeyHex) == .standardNIP17Plaintext)
-        #expect(vm.nostrKeyMapping[peerID] == sender.publicKeyHex)
-        let msgs = vm.conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
-        #expect(msgs.contains { $0.id == "push-nip17-1" && $0.content == "hello from push" })
-        #expect(!vm.conversations.unreadConversations.contains(.directPeer(peerID)))
     }
 
     @Test("Persisted history restore and clearPersistedPrivateHistory round-trip direct messages and metadata")
@@ -228,7 +260,9 @@ struct ChatViewModelEncryptedHistoryTests {
 
         // clearPersistedPrivateHistory wipes disk file and read receipts defaults.
         d2.set(["r1"], forKey: "sentReadReceipts")
-        vm2.clearPersistedPrivateHistory()
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            vm2.clearPersistedPrivateHistory()
+        }
         #expect(d2.object(forKey: "sentReadReceipts") == nil)
         #expect(!FileManager.default.fileExists(atPath: url.path))
     }

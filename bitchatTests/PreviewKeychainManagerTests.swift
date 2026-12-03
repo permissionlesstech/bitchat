@@ -144,17 +144,35 @@ struct PreviewKeychainManagerTests {
 
     @Test("Failed reinstall cleanup blocks stale data until a successful retry")
     func failedReinstallCleanupBlocksEveryNamespaceUntilSuccessfulRetry() {
-        let gate = KeychainInstallAccessGate()
-        var cleanupCanComplete = false
-        var reconciliationAttempts = 0
-        var manager: PreviewKeychainManager!
-        manager = PreviewKeychainManager(
-            installAccessGate: gate
-        ) {
-            reconciliationAttempts += 1
-            guard cleanupCanComplete else { return false }
-            return manager.deleteAllKeychainData()
+        final class ReconciliationHarness: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _cleanupCanComplete = false
+            private var _attempts = 0
+            var manager: PreviewKeychainManager?
+
+            var cleanupCanComplete: Bool {
+                get { lock.withLock { _cleanupCanComplete } }
+                set { lock.withLock { _cleanupCanComplete = newValue } }
+            }
+            var attempts: Int { lock.withLock { _attempts } }
+
+            func reconcile() -> Bool {
+                let (canComplete, mgr) = lock.withLock {
+                    _attempts += 1
+                    return (_cleanupCanComplete, manager)
+                }
+                guard canComplete, let mgr else { return false }
+                return mgr.deleteAllKeychainData()
+            }
         }
+
+        let gate = KeychainInstallAccessGate()
+        let harness = ReconciliationHarness()
+        let manager = PreviewKeychainManager(
+            installAccessGate: gate,
+            reconcileInstallAccess: { harness.reconcile() }
+        )
+        harness.manager = manager
 
         let staleIdentity = Data([1, 2, 3])
         let staleFavorite = Data([4, 5, 6])
@@ -228,14 +246,14 @@ struct PreviewKeychainManagerTests {
             Issue.record("Expected blocked identity save to fail closed")
         }
 
-        let failedAttempts = reconciliationAttempts
+        let failedAttempts = harness.attempts
         #expect(failedAttempts > 0)
-        cleanupCanComplete = true
+        harness.cleanupCanComplete = true
 
         // The first access retries cleanup synchronously. It must not return
         // any surviving value from before the reinstall.
         #expect(manager.getIdentityKey(forKey: "noiseStaticKey") == nil)
-        #expect(reconciliationAttempts == failedAttempts + 1)
+        #expect(harness.attempts == failedAttempts + 1)
         #expect(manager.load(
             key: "favorite",
             service: "chat.bitchat.favorites"

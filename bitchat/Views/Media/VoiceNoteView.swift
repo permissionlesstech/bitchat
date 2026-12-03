@@ -49,7 +49,7 @@ struct VoiceNoteView: View {
         HStack(spacing: 12) {
             Button(action: playback.togglePlayback) {
                 Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                    .foregroundColor(.white)
+                    .foregroundColor(palette.accentForeground)
                     .frame(width: 36, height: 36)
                     .background(Circle().fill(palette.accent))
             }

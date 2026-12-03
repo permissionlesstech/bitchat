@@ -216,8 +216,8 @@ let onTokenInvalidated: (@Sendable (String, String, Date) -> Void)? = cluster.ma
         }
     }
 }
-let ownedPubkeyCountProvider: (@Sendable () -> Int)? = cluster.map { coord in
-    { @Sendable in coord.ownedPubkeys(from: store.allRegisteredPubkeys).count }
+let pubkeyCountsProvider: (@Sendable () -> (registered: Int, owned: Int))? = cluster.map { coord in
+    { @Sendable in coord.pubkeyCounts() }
 }
 let onRegisterReplicated: (@Sendable (String, DeviceRegistration) -> Void)? = cluster.map { coord in
     { @Sendable pubkey, device in
@@ -244,6 +244,7 @@ let watcher = RelayWatcher(
 watcherBox.watcher = watcher
 
 let activeClusterToken: String? = cluster != nil ? clusterAuthToken : nil
+let trustFlyClientIP = PushGatewayRouter.defaultTrustFlyClientIP(environment: env)
 let publicRouter = PushGatewayRouter(
     store: store,
     apns: apns,
@@ -252,9 +253,10 @@ let publicRouter = PushGatewayRouter(
     onSubscriptionsChanged: { watcher.refreshSubscriptionsIfNeeded() },
     clusterAuthToken: internalPort == nil ? activeClusterToken : nil,
     clusterPeerCountProvider: { cluster?.peerCount ?? 1 },
-    ownedPubkeyCountProvider: ownedPubkeyCountProvider,
+    pubkeyCountsProvider: pubkeyCountsProvider,
     region: region,
     routeScope: internalPort == nil ? .all : .publicOnly,
+    trustFlyClientIP: trustFlyClientIP,
     onRegisterReplicated: onRegisterReplicated,
     onUnregisterReplicated: onUnregisterReplicated
 )
@@ -268,9 +270,10 @@ let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
         onSubscriptionsChanged: { watcher.refreshSubscriptionsIfNeeded() },
         clusterAuthToken: activeClusterToken,
         clusterPeerCountProvider: { cluster?.peerCount ?? 1 },
-        ownedPubkeyCountProvider: ownedPubkeyCountProvider,
+        pubkeyCountsProvider: pubkeyCountsProvider,
         region: region,
         routeScope: .internalOnly,
+        trustFlyClientIP: false,
         onRegisterReplicated: onRegisterReplicated,
         onUnregisterReplicated: onUnregisterReplicated
     )

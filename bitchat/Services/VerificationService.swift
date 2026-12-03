@@ -74,7 +74,7 @@ final class VerificationService: @unchecked Sendable {
             guard url.scheme == "bitchat", url.host == "verify",
                   let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
             func val(_ name: String) -> String? { items.first(where: { $0.name == name })?.value }
-            guard let vStr = val("v"), let v = Int(vStr),
+            guard let vStr = val("v"), let v = Int(vStr), v == 1,
                   let noise = val("noise"), let sign = val("sign"),
                   let nick = val("nick"), let tsStr = val("ts"), let ts = Int64(tsStr),
                   let nonce = val("nonce"), let sig = val("sig") else { return nil }

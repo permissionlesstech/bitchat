@@ -46,17 +46,24 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
         return true
     }
 
-    func removePrivateChat(_ peerID: PeerID) {
-        privateChats.removeValue(forKey: peerID)
-        unreadPrivateMessages.remove(peerID)
+    func migratePrivateChat(from source: PeerID, to destination: PeerID) {
+        for message in privateChats.removeValue(forKey: source) ?? [] {
+            appendPrivateMessage(message, to: destination)
+        }
+        if unreadPrivateMessages.remove(source) != nil {
+            unreadPrivateMessages.insert(destination)
+        }
+        if selectedPrivateChatPeer == source {
+            selectedPrivateChatPeer = destination
+        }
     }
 
-    func markPrivateChatUnread(_ peerID: PeerID) {
-        unreadPrivateMessages.insert(peerID)
-    }
-
-    func markPrivateChatRead(_ peerID: PeerID) {
-        unreadPrivateMessages.remove(peerID)
+    func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID) {
+        if let index = privateChats[peerID]?.firstIndex(where: { $0.id == message.id }) {
+            privateChats[peerID]?[index] = message
+        } else {
+            appendPrivateMessage(message, to: peerID)
+        }
     }
 
     func unmarkReadReceiptsSent(_ ids: [String]) {
@@ -415,6 +422,7 @@ struct ChatTransportEventCoordinatorContextTests {
         #expect(context.privateChats[stablePeerID]?.map(\.id) == ["m1", "mine"])
         // Recent incoming receipt IDs must be captured BEFORE migration deletes the short-ID chat.
         #expect(context.unmarkedReadReceiptBatches == [["m1"]])
+        #expect(context.readReceiptRetryAliases == [[peerID, stablePeerID]])
         // Sender IDs migrate to the stable peer ID, except our own.
         #expect(context.privateChats[stablePeerID]?.first?.senderPeerID == stablePeerID)
         #expect(context.privateChats[stablePeerID]?.last?.senderPeerID == context.myPeerID)

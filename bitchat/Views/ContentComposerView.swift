@@ -3,6 +3,60 @@ import SwiftUI
 import AppKit
 #endif
 
+/// Direction-aware horizontal slide-to-cancel math shared by the inline mic
+/// composer and the Walkie-Talkie pad so dragging toward the cancel cue
+/// (left in LTR, right in RTL) behaves symmetrically across all locales.
+enum VoiceSlideCancelGesture {
+    static let composerCancelThreshold: CGFloat = 68
+    static let walkieCancelThreshold: CGFloat = 72
+
+    /// Returns a signed horizontal translation where negative values always
+    /// point toward the cancel cue (left in LTR, right in RTL).
+    static func signedCancelTranslation(
+        translationWidth: CGFloat,
+        layoutDirection: LayoutDirection
+    ) -> CGFloat {
+        layoutDirection == .rightToLeft ? -translationWidth : translationWidth
+    }
+
+    static func shouldCancel(
+        translationWidth: CGFloat,
+        threshold: CGFloat,
+        layoutDirection: LayoutDirection
+    ) -> Bool {
+        signedCancelTranslation(
+            translationWidth: translationWidth,
+            layoutDirection: layoutDirection
+        ) <= -abs(threshold)
+    }
+
+    /// Returns a damped physical X offset that follows the finger toward the
+    /// cancel cue (negative in LTR, positive in RTL) without drifting opposite.
+    static func visualDragOffsetX(
+        translationWidth: CGFloat,
+        damping: CGFloat,
+        maxMagnitude: CGFloat,
+        layoutDirection: LayoutDirection
+    ) -> CGFloat {
+        let signed = min(
+            0,
+            signedCancelTranslation(
+                translationWidth: translationWidth,
+                layoutDirection: layoutDirection
+            )
+        )
+        let damped = max(-abs(maxMagnitude), signed * damping)
+        return layoutDirection == .rightToLeft ? -damped : damped
+    }
+
+    /// Mirrors a directional left-arrow glyph (`←`) to `→` in RTL so one-handed
+    /// slide-to-cancel prompts point in the actual drag direction.
+    static func directionalHint(_ text: String, layoutDirection: LayoutDirection) -> String {
+        guard layoutDirection == .rightToLeft else { return text }
+        return text.replacingOccurrences(of: "←", with: "→")
+    }
+}
+
 struct ContentComposerView: View {
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(ComposerAutocompleteModel.self) private var autocompleteModel
@@ -12,6 +66,7 @@ struct ContentComposerView: View {
     private let pttPreferences = PTTPreferences.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
+    @Environment(\.layoutDirection) private var layoutDirection
     @ThemedPalette private var palette
 
     @Bindable var draftModel: ComposerDraftModel
@@ -34,11 +89,7 @@ struct ContentComposerView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(autocompleteModel.autocompleteSuggestions.prefix(4).enumerated()), id: \.element) { index, suggestion in
                         Button(action: {
-                            _ = autocompleteModel.completeNickname(
-                                suggestion,
-                                in: &draftModel.messageText,
-                                ownerID: draftModel.id
-                            )
+                            autocompleteModel.completeNickname(suggestion, in: draftModel)
                         }) {
                             HStack {
                                 Text(suggestion)
@@ -64,7 +115,10 @@ struct ContentComposerView: View {
             }
 
             if draftModel.messageText.hasPrefix("/") {
-                CommandSuggestionsView(messageText: $draftModel.messageText)
+                CommandSuggestionsView(messageText: Binding(
+                    get: { draftModel.messageText },
+                    set: { draftModel.replaceText($0) }
+                ))
             }
 
             if let talker = activeTalkerInCurrentContext {
@@ -82,22 +136,10 @@ struct ContentComposerView: View {
             }
 
             HStack(alignment: .center, spacing: 4) {
-                TextField(
-                    "",
-                    text: $draftModel.messageText,
-                    prompt: Text(placeholderText)
-                        .foregroundColor(palette.secondary.opacity(0.6))
-                )
+                messageTextField
                 .textFieldStyle(.plain)
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
-                .focused(isTextFieldFocused)
-                .autocorrectionDisabled(
-                    Self.shouldDisableAutocorrection(
-                        for: draftModel.messageText,
-                        isAutocompleting: autocompleteModel.isShowingAutocomplete(for: draftModel.id)
-                    )
-                )
                 #if os(iOS)
                 .textInputAutocapitalization(.sentences)
                 #endif
@@ -108,10 +150,7 @@ struct ContentComposerView: View {
                         autocompleteModel.moveAutocompleteSelection(by: delta, ownerID: draftModel.id)
                     },
                     onAccept: {
-                        autocompleteModel.completeSelectedSuggestion(
-                            in: &draftModel.messageText,
-                            ownerID: draftModel.id
-                        )
+                        autocompleteModel.completeSelectedSuggestion(in: draftModel)
                     },
                     onDismiss: {
                         autocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
@@ -121,10 +160,7 @@ struct ContentComposerView: View {
                 // highlight instead of sending — matches command suggestions
                 // (#1504) and keeps Tab/Return/Escape on one convention.
                 .onSubmit {
-                    if autocompleteModel.completeSelectedSuggestion(
-                        in: &draftModel.messageText,
-                        ownerID: draftModel.id
-                    ) {
+                    if autocompleteModel.completeSelectedSuggestion(in: draftModel) {
                         return
                     }
                     onSendMessage()
@@ -167,12 +203,67 @@ struct ContentComposerView: View {
 }
 
 extension ContentComposerView {
-    static func shouldDisableAutocorrection(for text: String, isAutocompleting: Bool) -> Bool {
-        isAutocompleting || text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+    static func shouldDisableAutocorrection(for text: String, at insertionPoint: String.Index? = nil) -> Bool {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
+            return true
+        }
+
+        let prefix = text[..<(insertionPoint ?? text.endIndex)]
+        let reversedToken = prefix.reversed().prefix { !$0.isWhitespace }
+        let token = String(reversedToken.reversed())
+
+        if AutocompleteService.mentionPrefix(in: token, cursorPosition: token.count) != nil {
+            return true
+        }
+
+        guard let hashIndex = token.lastIndex(of: "#") else { return false }
+        let suffix = token[token.index(after: hashIndex)...]
+        if hashIndex == token.startIndex {
+            return suffix.isEmpty || Geohash.isValidGeohash(String(suffix))
+        }
+
+        // A nickname can end with a four-digit hexadecimal discriminator.
+        guard suffix.count <= 4, suffix.allSatisfy(\.isHexDigit) else { return false }
+        let nicknameEnd = token.distance(from: token.startIndex, to: hashIndex)
+        return AutocompleteService.mentionPrefix(in: token, cursorPosition: nicknameEnd)?.isEmpty == false
+    }
+}
+
+@available(iOS 18.0, macOS 15.0, *)
+private struct ComposerTextField: View {
+    @Bindable var draftModel: ComposerDraftModel
+    let prompt: Text
+    var focus: FocusState<Bool>.Binding
+
+    var body: some View {
+        let text = draftModel.messageText
+        TextField("", text: $draftModel.messageText, selection: $draftModel.textSelection, prompt: prompt)
+            .focused(focus)
+            .autocorrectionDisabled(ContentComposerView.shouldDisableAutocorrection(for: text, at: insertionPoint(in: text)))
+    }
+
+    private func insertionPoint(in text: String) -> String.Index? {
+        guard let selection = draftModel.textSelection, case let .selection(range) = selection.indices else { return nil }
+        let index = range.lowerBound
+        guard index >= text.startIndex, index <= text.endIndex else { return nil }
+        return index.samePosition(in: text)
     }
 }
 
 private extension ContentComposerView {
+    @ViewBuilder
+    var messageTextField: some View {
+        let prompt = Text(placeholderText).foregroundColor(palette.secondary.opacity(0.6))
+        if #available(iOS 18.0, macOS 15.0, *) {
+            ComposerTextField(draftModel: draftModel, prompt: prompt, focus: isTextFieldFocused)
+        } else {
+            // Older SwiftUI text fields expose the draft text without the selection.
+            TextField("", text: $draftModel.messageText, prompt: prompt)
+                .focused(isTextFieldFocused)
+                .autocorrectionDisabled(Self.shouldDisableAutocorrection(for: draftModel.messageText))
+        }
+    }
+
     /// Static localized strings hoisted out of `body` so each keystroke in the
     /// composer doesn't perform repeated bundle lookups.
     enum Strings {
@@ -440,10 +531,13 @@ private extension ContentComposerView {
             Spacer(minLength: 4)
             if !isSlideCanceling {
                 Text(
-                    String(
-                        localized: "walkie.hud.slide_to_cancel",
-                        defaultValue: "← Slide to cancel",
-                        comment: "Subtle hint inside the recording HUD showing one-handed slide-to-cancel"
+                    verbatim: VoiceSlideCancelGesture.directionalHint(
+                        String(
+                            localized: "walkie.hud.slide_to_cancel",
+                            defaultValue: "← Slide to cancel",
+                            comment: "Subtle hint inside the recording HUD showing one-handed slide-to-cancel"
+                        ),
+                        layoutDirection: layoutDirection
                     )
                 )
                 .bitchatFont(size: 11)
@@ -559,7 +653,7 @@ private extension ContentComposerView {
                 .font(.bitchatSystem(size: 24))
                 .foregroundColor(isSlideCanceling ? .orange : micColor)
                 .scaleEffect(voiceRecordingVM.state.isActive ? 1.15 : 1.0)
-                .offset(x: max(-24, micDragOffsetX * 0.35))
+                .offset(x: micDragOffsetX)
                 .animation(.easeOut(duration: 0.12), value: voiceRecordingVM.state.isActive)
                 .modifier(PulsingOpacityModifier(active: busyTalker != nil && !voiceRecordingVM.state.isActive))
                 .modifier(ComposerActionFrame())
@@ -592,9 +686,17 @@ private extension ContentComposerView {
                                 )
                             }
                             if voiceRecordingVM.state.isActive {
-                                let clampedX = min(0, value.translation.width)
-                                micDragOffsetX = clampedX
-                                let shouldCancel = clampedX <= -68
+                                micDragOffsetX = VoiceSlideCancelGesture.visualDragOffsetX(
+                                    translationWidth: value.translation.width,
+                                    damping: 0.35,
+                                    maxMagnitude: 24,
+                                    layoutDirection: layoutDirection
+                                )
+                                let shouldCancel = VoiceSlideCancelGesture.shouldCancel(
+                                    translationWidth: value.translation.width,
+                                    threshold: VoiceSlideCancelGesture.composerCancelThreshold,
+                                    layoutDirection: layoutDirection
+                                )
                                 if shouldCancel != isSlideCanceling {
                                     isSlideCanceling = shouldCancel
                                     WalkieFeedback.detent()

@@ -102,6 +102,7 @@ struct RecentChatList: View {
 
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                                    .flipsForRightToLeftLayoutDirection(true)
                                     .foregroundColor(palette.secondary.opacity(0.6))
                             }
                             .padding(.horizontal, PeopleRowMetrics.rowHorizontalPadding)

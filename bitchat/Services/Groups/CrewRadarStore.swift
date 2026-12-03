@@ -89,9 +89,24 @@ final class CrewRadarStore: ObservableObject {
     @Published private(set) var sharingGroupIDs: Set<Data> = []
 
     private let now: () -> Date
+    private let sleepForInterval: @Sendable (TimeInterval) async -> Void
+    private nonisolated(unsafe) var expiryTask: Task<Void, Never>?
+    private var scheduledDeadline: Date?
 
-    init(now: @escaping () -> Date = Date.init) {
+    init(
+        now: @escaping () -> Date = Date.init,
+        sleepForInterval: @escaping @Sendable (TimeInterval) async -> Void = { interval in
+            guard interval > 0 else { return }
+            let clamped = min(interval + 0.01, 3600.0)
+            try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+        }
+    ) {
         self.now = now
+        self.sleepForInterval = sleepForInterval
+    }
+
+    deinit {
+        expiryTask?.cancel()
     }
 
     private static let defaultCheckInTTLSeconds: TimeInterval = 1800
@@ -161,6 +176,7 @@ final class CrewRadarStore: ObservableObject {
             updatedAt: timestamp
         )
         pinsByGroupID[groupID, default: [:]][memberFingerprint] = merged
+        rescheduleExpiryTimerIfNeeded()
     }
 
     func activePins(for groupID: Data) -> [CrewMemberPin] {
@@ -190,7 +206,32 @@ final class CrewRadarStore: ObservableObject {
         return earliest
     }
 
+    /// Returns the earliest upcoming expiry timestamp across all stored groups,
+    /// or `nil` when no pins are stored.
+    func nextOverallExpiryDate() -> Date? {
+        var earliest: Date?
+        for groupPins in pinsByGroupID.values {
+            for pin in groupPins.values {
+                for candidate in [pin.locationExpiresAt, pin.checkInExpiresAt].compactMap({ $0 }) {
+                    if let currentEarliest = earliest {
+                        if candidate < currentEarliest {
+                            earliest = candidate
+                        }
+                    } else {
+                        earliest = candidate
+                    }
+                }
+            }
+        }
+        return earliest
+    }
+
     func pruneExpired() {
+        performPruneExpired()
+        rescheduleExpiryTimerIfNeeded()
+    }
+
+    private func performPruneExpired() {
         let current = now()
         for groupID in Array(pinsByGroupID.keys) {
             guard let groupPins = pinsByGroupID[groupID] else { continue }
@@ -204,6 +245,52 @@ final class CrewRadarStore: ObservableObject {
                 pinsByGroupID.removeValue(forKey: groupID)
             } else if prunedPins != groupPins {
                 pinsByGroupID[groupID] = prunedPins
+            }
+        }
+    }
+
+    private func cancelExpiryTimer() {
+        expiryTask?.cancel()
+        expiryTask = nil
+        scheduledDeadline = nil
+    }
+
+    private func rescheduleExpiryTimerIfNeeded() {
+        guard let earliest = nextOverallExpiryDate() else {
+            cancelExpiryTimer()
+            return
+        }
+        if scheduledDeadline == earliest, expiryTask != nil {
+            return
+        }
+        cancelExpiryTimer()
+        scheduledDeadline = earliest
+        let sleepFn = sleepForInterval
+        expiryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, let nextExpiry = self.nextOverallExpiryDate() else {
+                    self?.scheduledDeadline = nil
+                    self?.expiryTask = nil
+                    return
+                }
+                self.scheduledDeadline = nextExpiry
+                let beforeSleep = self.now()
+                let remaining = nextExpiry.timeIntervalSince(beforeSleep)
+                if remaining > 0 {
+                    await sleepFn(remaining)
+                    guard !Task.isCancelled else { return }
+                    self.performPruneExpired()
+                    if self.now() <= beforeSleep, self.nextOverallExpiryDate() == nextExpiry {
+                        self.expiryTask = nil
+                        return
+                    }
+                } else {
+                    self.performPruneExpired()
+                    if self.nextOverallExpiryDate() == nextExpiry {
+                        self.expiryTask = nil
+                        return
+                    }
+                }
             }
         }
     }
@@ -224,11 +311,17 @@ final class CrewRadarStore: ObservableObject {
     func removeGroup(_ groupID: Data) {
         pinsByGroupID.removeValue(forKey: groupID)
         sharingGroupIDs.remove(groupID)
+        rescheduleExpiryTimerIfNeeded()
     }
 
     func wipe() {
+        cancelExpiryTimer()
         pinsByGroupID.removeAll(keepingCapacity: false)
         sharingGroupIDs.removeAll(keepingCapacity: false)
+    }
+
+    func resetForPanic() {
+        wipe()
     }
 
     // MARK: - Offline Haversine Distance & Bearing Math

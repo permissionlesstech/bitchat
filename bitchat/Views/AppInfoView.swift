@@ -11,12 +11,17 @@ struct AppInfoView: View {
     @Environment(\.dismiss) var dismiss
     @Environment(\.appTheme) private var theme
     @Environment(\.topCornerClearance) private var cornerClearance
+    @ScaledMetric(relativeTo: .body) private var topBarHeight: CGFloat = ChromeMetrics.barHeight
     @ThemedPalette var palette
+
+    private var floatingTopInset: CGFloat { topBarHeight + 10 }
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel: PrivateConversationModel?
     @ObservedObject private var bridgeService = BridgeService.shared
+    #if os(iOS)
     @ObservedObject private var pushWakeupService = PushWakeupService.shared
+    #endif
     @ObservedObject private var cashuWallet = CashuWalletStore.shared
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
@@ -49,9 +54,11 @@ struct AppInfoView: View {
     #endif
     @State private var showCashuWalletSheet = false
     @State private var showIdentitySyncSheet = false
+    #if os(iOS)
     @State private var pushWakeupEnabled = PushWakeupSettings.isEnabled()
     #if DEBUG
     @State private var pushGatewayInput = PushWakeupSettings.effectiveGatewayURL()
+    #endif
     #endif
     @State private var privacyMode = PrivacyModeSettings.mode
     @State private var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
@@ -71,11 +78,46 @@ struct AppInfoView: View {
     @AppStorage(AppInfoView.selectedPaneStorageKey) private var selectedPane: Pane = .info
     @State private var showPanicConfirmation = false
     @State private var showDisableTorConfirmation = false
+    @State private var pendingHistoryClearAction: PendingHistoryClearAction?
     @State private var showAdvancedNetwork = false
     @AppStorage(AppLanguageSettings.overrideKey) private var languageOverride = ""
     /// The override changed this session; localization resolves at process
     /// start, so surface the restart hint.
     @State private var showLanguageRestartNote = false
+
+    enum PendingHistoryClearAction: Equatable, Identifiable {
+        case switchToStealth
+        case disableHistoryPersistence
+
+        var id: Self { self }
+    }
+
+    static func requiresHistoryClearConfirmation(
+        currentMode: PrivacyMode,
+        targetMode: PrivacyMode,
+        persistPrivateHistory: Bool
+    ) -> Bool {
+        currentMode != .stealth && targetMode == .stealth && persistPrivateHistory
+    }
+
+    static func requiresHistoryClearConfirmationForToggle(
+        currentlyPersisting: Bool,
+        newValue: Bool
+    ) -> Bool {
+        currentlyPersisting && !newValue
+    }
+
+    static func pushRegisteredStatus(host: String) -> String {
+        String(
+            format: String(
+                localized: "push.wakeup.status.registered",
+                defaultValue: "Registered on %@",
+                comment: "Status shown when background push wake-ups are registered with a gateway"
+            ),
+            locale: .current,
+            host
+        )
+    }
 
     enum Pane: String {
         case settings
@@ -162,6 +204,7 @@ struct AppInfoView: View {
             hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
             #if os(iOS)
             hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+            pushWakeupEnabled = PushWakeupSettings.isEnabled()
             #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -179,8 +222,8 @@ struct AppInfoView: View {
         let scroll = ScrollView { content() }
         if theme.usesGlassChrome {
             scroll
-                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                .contentMargins(.top, floatingTopInset, for: .scrollContent)
+                .contentMargins(.top, floatingTopInset, for: .scrollIndicators)
                 .overlay(alignment: .top) { topBar }
         } else {
             VStack(spacing: 0) {
@@ -228,8 +271,8 @@ struct AppInfoView: View {
         return Group {
             if theme.usesGlassChrome {
                 scrollBody
-                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                    .contentMargins(.top, floatingTopInset, for: .scrollContent)
+                    .contentMargins(.top, floatingTopInset, for: .scrollIndicators)
                     .overlay(alignment: .top) { topBar }
             } else {
                 VStack(spacing: 0) {
@@ -244,6 +287,7 @@ struct AppInfoView: View {
             sendReadReceipts = PrivacyModeSettings.sendReadReceipts
             #if os(iOS)
             hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+            pushWakeupEnabled = PushWakeupSettings.isEnabled()
             #endif
             hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
         }
@@ -291,6 +335,90 @@ struct AppInfoView: View {
             if let topologyProvider {
                 MeshTopologyView(provider: topologyProvider)
             }
+        }
+        .alert(
+            historyClearAlertTitle(for: pendingHistoryClearAction),
+            isPresented: Binding(
+                get: { pendingHistoryClearAction != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        pendingHistoryClearAction = nil
+                    }
+                }
+            ),
+            presenting: pendingHistoryClearAction
+        ) { action in
+            Button(role: .destructive) {
+                switch action {
+                case .switchToStealth:
+                    applyPrivacyMode(.stealth)
+                case .disableHistoryPersistence:
+                    applyPersistPrivateHistory(false)
+                }
+                pendingHistoryClearAction = nil
+            } label: {
+                Text(verbatim: historyClearAlertConfirmLabel(for: action))
+            }
+            Button(String(localized: "common.cancel"), role: .cancel) {
+                pendingHistoryClearAction = nil
+            }
+        } message: { action in
+            Text(verbatim: historyClearAlertMessage(for: action))
+        }
+    }
+
+    private func historyClearAlertTitle(for action: PendingHistoryClearAction?) -> String {
+        switch action {
+        case .switchToStealth:
+            return "Switch to Stealth Mode?"
+        case .disableHistoryPersistence, .none:
+            return "Turn Off Saved Chat History?"
+        }
+    }
+
+    private func historyClearAlertConfirmLabel(for action: PendingHistoryClearAction) -> String {
+        switch action {
+        case .switchToStealth:
+            return "Switch & Delete History"
+        case .disableHistoryPersistence:
+            return "Delete Saved History"
+        }
+    }
+
+    private func historyClearAlertMessage(for action: PendingHistoryClearAction) -> String {
+        switch action {
+        case .switchToStealth:
+            return "Switching to Stealth Mode permanently deletes saved encrypted private chat history and cached media on this device. Future chats stay in RAM only."
+        case .disableHistoryPersistence:
+            return "Turning off Save Encrypted Chat History permanently deletes saved private messages and cached media on this device."
+        }
+    }
+
+    private func applyPrivacyMode(_ newMode: PrivacyMode) {
+        privacyMode = newMode
+        PrivacyModeSettings.applyMode(
+            newMode,
+            onClearPersistedHistory: onClearPersistedHistory
+        )
+        persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
+        PushNotificationExtensionBridge.syncPersistPrivateHistory(persistPrivateHistory)
+        sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+        #if os(iOS)
+        hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+        pushWakeupEnabled = PushWakeupSettings.isEnabled()
+        #endif
+        hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
+    }
+
+    private func applyPersistPrivateHistory(_ enabled: Bool) {
+        persistPrivateHistory = enabled
+        PrivacyModeSettings.setPersistPrivateHistory(enabled)
+        #if os(iOS)
+        hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
+        #endif
+        PushNotificationExtensionBridge.syncPersistPrivateHistory(enabled)
+        if !enabled {
+            onClearPersistedHistory?()
         }
     }
 
@@ -367,18 +495,15 @@ struct AppInfoView: View {
                         selection: Binding(
                             get: { privacyMode },
                             set: { newMode in
-                                privacyMode = newMode
-                                PrivacyModeSettings.applyMode(
-                                    newMode,
-                                    onClearPersistedHistory: onClearPersistedHistory
-                                )
-                                persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
-                                PushNotificationExtensionBridge.syncPersistPrivateHistory(persistPrivateHistory)
-                                sendReadReceipts = PrivacyModeSettings.sendReadReceipts
-                                #if os(iOS)
-                                hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
-                                #endif
-                                hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
+                                if Self.requiresHistoryClearConfirmation(
+                                    currentMode: privacyMode,
+                                    targetMode: newMode,
+                                    persistPrivateHistory: persistPrivateHistory
+                                ) {
+                                    pendingHistoryClearAction = .switchToStealth
+                                } else {
+                                    applyPrivacyMode(newMode)
+                                }
                             }
                         )
                     ) {
@@ -405,14 +530,13 @@ struct AppInfoView: View {
                         isOn: Binding(
                             get: { persistPrivateHistory && privacyMode == .everyday },
                             set: { newValue in
-                                persistPrivateHistory = newValue
-                                PrivacyModeSettings.setPersistPrivateHistory(newValue)
-                                #if os(iOS)
-                                hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
-                                #endif
-                                PushNotificationExtensionBridge.syncPersistPrivateHistory(newValue)
-                                if !newValue {
-                                    onClearPersistedHistory?()
+                                if Self.requiresHistoryClearConfirmationForToggle(
+                                    currentlyPersisting: persistPrivateHistory,
+                                    newValue: newValue
+                                ) {
+                                    pendingHistoryClearAction = .disableHistoryPersistence
+                                } else {
+                                    applyPersistPrivateHistory(newValue)
                                 }
                             }
                         )
@@ -505,6 +629,7 @@ struct AppInfoView: View {
                 }
             }
 
+            #if os(iOS)
             // 3. Notifications (zero-config toggle; custom gateway URL lives in Advanced)
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeader(verbatim: String(localized: "app_info.settings.notifications.title", defaultValue: "NOTIFICATIONS", comment: "Section header for background push notifications"))
@@ -537,6 +662,7 @@ struct AppInfoView: View {
                     }
                 }
             }
+            #endif
 
             // 4. Sync, Wallet & Appearance
             VStack(alignment: .leading, spacing: 10) {
@@ -562,6 +688,7 @@ struct AppInfoView: View {
                             Spacer()
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 11, weight: .semibold))
+                                .flipsForRightToLeftLayoutDirection(true)
                                 .foregroundColor(secondaryTextColor)
                         }
                         .contentShape(Rectangle())
@@ -582,13 +709,14 @@ struct AppInfoView: View {
                                 Text(String(localized: "cashu.wallet.title", defaultValue: "Pocket Wallet", comment: "Title of the built-in offline Cashu ecash wallet sheet"))
                                     .bitchatFont(size: 13, weight: .semibold)
                                     .foregroundColor(textColor)
-                                Text(verbatim: "\(cashuWallet.spendableBalance(unit: "sat")) sat")
+                                Text(verbatim: CashuWalletSheetView.formattedSpendableSummary(for: cashuWallet))
                                     .bitchatFont(size: 11)
                                     .foregroundColor(secondaryTextColor)
                             }
                             Spacer()
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 11, weight: .semibold))
+                                .flipsForRightToLeftLayoutDirection(true)
                                 .foregroundColor(secondaryTextColor)
                         }
                         .contentShape(Rectangle())
@@ -639,7 +767,10 @@ struct AppInfoView: View {
                             Button {
                                 selectLanguage(code)
                             } label: {
-                                menuItemLabel(AppLanguageSettings.endonym(for: code), isSelected: languageOverride == code)
+                                menuItemLabel(
+                                    AppLanguageSettings.endonym(for: code),
+                                    isSelected: AppLanguageSettings.canonicalCode(languageOverride) == code
+                                )
                             }
                         }
                     } label: {
@@ -786,7 +917,7 @@ struct AppInfoView: View {
 
                     relaySettingsCard
 
-                    #if DEBUG
+                    #if DEBUG && os(iOS)
                     if privacyMode == .everyday {
                         settingsCard {
                             VStack(alignment: .leading, spacing: 6) {
@@ -901,6 +1032,7 @@ struct AppInfoView: View {
                                     Spacer()
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 11, weight: .semibold))
+                                        .flipsForRightToLeftLayoutDirection(true)
                                         .foregroundColor(secondaryTextColor)
                                 }
                                 .contentShape(Rectangle())
@@ -1049,11 +1181,12 @@ struct AppInfoView: View {
         .padding()
     }
 
+    #if os(iOS)
     @ViewBuilder
     private var pushWakeupStatusLabel: some View {
         switch pushWakeupService.state {
         case .registered(let host, _):
-            Text(String(localized: "push.wakeup.status.registered", defaultValue: "Registered on \(host)", comment: "Status shown when background push wake-ups are registered with a gateway"))
+            Text(verbatim: Self.pushRegisteredStatus(host: host))
                 .bitchatFont(size: 11)
                 .foregroundColor(palette.accent)
         case .registering:
@@ -1072,6 +1205,7 @@ struct AppInfoView: View {
             EmptyView()
         }
     }
+    #endif
 
     private func selectLanguage(_ code: String?) {
         let previous = languageOverride

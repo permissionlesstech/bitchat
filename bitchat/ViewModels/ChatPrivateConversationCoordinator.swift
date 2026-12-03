@@ -3,6 +3,23 @@ import BitLogger
 import Foundation
 
 @MainActor
+protocol ChatPrivateMediaDeliveryConfirming: AnyObject {
+    func confirmPrivateMediaDelivery(_ messageID: String)
+}
+
+extension ChatViewModel: ChatPrivateMediaDeliveryConfirming {}
+
+private extension ChatPrivateConversationContext {
+    func confirmPrivateMediaDelivery(_ messageID: String) {
+        if let confirming = self as? any ChatPrivateMediaDeliveryConfirming {
+            confirming.confirmPrivateMediaDelivery(messageID)
+        } else if let delivery = self as? any ChatDeliveryContext {
+            delivery.confirmPrivateMediaDelivery(messageID)
+        }
+    }
+}
+
+@MainActor
 final class ChatPrivateConversationCoordinator {
     private unowned let context: any ChatPrivateConversationContext
 
@@ -53,23 +70,27 @@ final class ChatPrivateConversationCoordinator {
         seenInboundGeoDMIDs.set(messageId, value: (), refreshOrder: false)
     }
 
-    /// Account DMs can arrive under the authenticated peer's full Noise key
-    /// while an existing mesh conversation is keyed by its derived short ID.
-    /// These are the only aliases we may safely join: the short ID is derived
-    /// directly from the authenticated key, rather than guessed from a
-    /// nickname or found by scanning unrelated chats.
-    private func accountConversationAliases(for peerID: PeerID) -> [PeerID] {
-        if peerID.noiseKey != nil {
-            let shortPeerID = peerID.toShort()
-            return shortPeerID == peerID ? [peerID] : [peerID, shortPeerID]
+    /// Join the routing ID and Noise key. A virtual account conversation can
+    /// join them once the full, authenticated Nostr sender is bound to this
+    /// Noise key. Conversations using a location identity stay separate.
+    private func accountConversationAliases(for peerID: PeerID, accountPubkey: String? = nil) -> [PeerID] {
+        guard peerID.prefix == .empty, peerID.isShort || peerID.isNoiseKeyHex else { return [peerID] }
+        let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
+        guard let noiseKey, noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
+            return [peerID]
         }
-        if peerID.isShort,
-           let noiseKey = context.noisePublicKey(for: peerID),
-           noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            let stablePeerID = PeerID(hexData: noiseKey)
-            return stablePeerID == peerID ? [peerID] : [peerID, stablePeerID]
+        let stablePeerID = PeerID(hexData: noiseKey)
+        var aliases = [stablePeerID, peerID.isShort ? peerID : stablePeerID.toShort()]
+        if let pubkey = accountPubkey?.lowercased() {
+            let accountPeerID = PeerID(nostr_: pubkey)
+            if context.nostrKeyMapping[accountPeerID]?.lowercased() == pubkey,
+               NostrPeerInteropStore.shared.accountDMMode(
+                   for: accountPeerID, mappedPubkey: pubkey, geohash: context.geohashForGeoDM(accountPeerID)
+               ) != nil {
+                aliases.append(accountPeerID)
+            }
         }
-        return [peerID]
+        return aliases
     }
 
     /// Keeps a connected account DM on its short routing ID and an offline DM
@@ -77,11 +98,13 @@ final class ChatPrivateConversationCoordinator {
     /// it and handing an open sheet across without closing it. The mesh caller
     /// keeps sender IDs because a short ID can resolve a fingerprint for
     /// block and verification when its Noise-key ID does not.
-    private func consolidateAccountConversationAliases(
+    @discardableResult
+    func consolidateAccountConversationAliases(
         for peerID: PeerID,
+        accountPubkey: String? = nil,
         rewritingSenderPeerIDs: Bool = true
     ) -> PeerID {
-        let aliases = accountConversationAliases(for: peerID)
+        let aliases = accountConversationAliases(for: peerID, accountPubkey: accountPubkey)
         guard aliases.count > 1 else { return peerID }
 
         let stablePeerID = aliases.first(where: { $0.noiseKey != nil }) ?? peerID
@@ -89,43 +112,51 @@ final class ChatPrivateConversationCoordinator {
         let targetPeerID = context.isPeerConnected(shortPeerID) ? shortPeerID : stablePeerID
         let sourcePeerIDs = aliases.filter { $0 != targetPeerID }
 
-        for sourcePeerID in sourcePeerIDs where !context.privateMessages(for: sourcePeerID).isEmpty {
-            context.migratePrivateChat(from: sourcePeerID, to: targetPeerID)
-            guard rewritingSenderPeerIDs else { continue }
-            // ConversationStore deliberately preserves message values during a
-            // generic migration, including its destination-wins rule for
-            // duplicate IDs. Rewrite the resulting canonical copies so later
-            // read-receipt scans compare against the new routing key without
-            // replacing a newer destination value with the source snapshot.
-            let canonicalMessages = context.privateMessages(for: targetPeerID)
-            for message in canonicalMessages where message.senderPeerID == sourcePeerID {
-                context.upsertPrivateMessage(
-                    BitchatMessage(
-                        id: message.id,
-                        sender: message.sender,
-                        content: message.content,
-                        timestamp: message.timestamp,
-                        isRelay: message.isRelay,
-                        originalSender: message.originalSender,
-                        isPrivate: message.isPrivate,
-                        recipientNickname: message.recipientNickname,
-                        senderPeerID: targetPeerID,
-                        mentions: message.mentions,
-                        deliveryStatus: message.deliveryStatus,
-                        isBridged: message.isBridged
-                    ),
-                    in: targetPeerID
-                )
-            }
+        for sourcePeerID in sourcePeerIDs {
+            context.migrateAccountConversation(
+                from: sourcePeerID,
+                to: targetPeerID,
+                rewritingSenderPeerIDs: rewritingSenderPeerIDs
+            )
         }
         context.handOffSelectedPrivateChat(from: sourcePeerIDs, to: targetPeerID)
         return targetPeerID
     }
 
-    func sendPrivateMessage(_ content: String, to peerID: PeerID) {
-        guard !content.isEmpty else { return }
+    /// Media uploads can finish after a DM has handed off to its other routing
+    /// ID, even if the user has since closed that chat. Keep the local echo and
+    /// send on the active alias conversation.
+    private func outboundConversationPeer(for requested: PeerID) -> PeerID {
+        guard requested.prefix == .empty, requested.isShort || requested.isNoiseKeyHex else { return requested }
+        if let selected = context.selectedPrivateChatPeer,
+           selected != requested,
+           selected.prefix == .empty,
+           selected.isShort != requested.isShort,
+           selected.toShort() == requested.toShort() {
+            return selected
+        }
+        if context.privateMessages(for: requested).isEmpty {
+            let shortID = requested.toShort()
+            let alias: PeerID?
+            if requested.isShort {
+                alias = PeerID(hexData: context.noisePublicKey(for: requested))
+                    ?? context.offlineStablePeerID(for: requested)
+            } else {
+                alias = shortID
+            }
+            if let alias, alias.prefix == .empty, alias != requested, alias.toShort() == shortID,
+               !context.privateMessages(for: alias).isEmpty {
+                return alias
+            }
+        }
+        return requested
+    }
 
-        if context.isPeerBlocked(peerID) {
+    func sendPrivateMessage(_ content: String, to requestedPeerID: PeerID) {
+        guard !content.isEmpty else { return }
+        let peerID = outboundConversationPeer(for: requestedPeerID)
+
+        if context.isPeerBlocked(peerID) || (peerID != requestedPeerID && context.isPeerBlocked(requestedPeerID)) {
             let nickname = context.peerNickname(for: peerID) ?? "anon"
             context.addLocalPrivateSystemMessage(
                 String(
@@ -140,9 +171,9 @@ final class ChatPrivateConversationCoordinator {
 
         if peerID.isGeoDM {
             let mappedPubkey = context.nostrKeyMapping[peerID]
-            let isStandardAccountNIP17 = context.geohashForGeoDM(peerID) == nil
-                && mappedPubkey.map { NostrPeerInteropStore.shared.mode(forPubkeyHex: $0) == .standardNIP17Plaintext } == true
-            if !isStandardAccountNIP17 {
+            if NostrPeerInteropStore.shared.accountDMMode(
+                for: peerID, mappedPubkey: mappedPubkey, geohash: context.geohashForGeoDM(peerID)
+            ) == nil {
                 sendGeohashDM(content, to: peerID)
                 return
             }
@@ -220,6 +251,133 @@ final class ChatPrivateConversationCoordinator {
         // Otherwise the message stays "sending"; router callbacks move it to
         // sent (on NIP-01 OK), carried (📦) when a courier/bridge copy ships,
         // delivered/read on acks, or failed when the outbox TTL expires.
+    }
+
+    func sendPrivateEmote(_ wireContent: String, localEcho: String, to requestedPeerID: PeerID) {
+        guard !wireContent.isEmpty else { return }
+        let peerID = outboundConversationPeer(for: requestedPeerID)
+
+        if context.isPeerBlocked(peerID) || (peerID != requestedPeerID && context.isPeerBlocked(requestedPeerID)) {
+            let nickname = context.peerNickname(for: peerID) ?? "anon"
+            context.addLocalPrivateSystemMessage(
+                String(
+                    format: String(localized: "system.dm.blocked_recipient", comment: "System message when attempting to message a blocked person"),
+                    locale: .current,
+                    nickname
+                ),
+                to: peerID
+            )
+            return
+        }
+
+        guard PrivateMessagePacket.contentFitsOnWire(wireContent) else {
+            context.addLocalPrivateSystemMessage(
+                String(
+                    localized: "content.delivery.reason.too_long",
+                    defaultValue: "message too long",
+                    comment: "Failure reason when a private message exceeds the wire size limit"
+                ),
+                to: peerID
+            )
+            return
+        }
+
+        if peerID.isGeoDM {
+            let mappedPubkey = context.nostrKeyMapping[peerID]
+            if NostrPeerInteropStore.shared.accountDMMode(
+                for: peerID, mappedPubkey: mappedPubkey, geohash: context.geohashForGeoDM(peerID)
+            ) == nil {
+                sendGeohashEmote(wireContent, localEcho: localEcho, to: peerID)
+                return
+            }
+            if let recipientHex = mappedPubkey,
+               context.isNostrBlocked(pubkeyHexLowercased: recipientHex.lowercased()) {
+                context.addLocalPrivateSystemMessage(
+                    String(localized: "system.dm.blocked_generic", comment: "System message when sending fails because the person is blocked"),
+                    to: peerID
+                )
+                return
+            }
+        }
+
+        let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
+        let favoriteStatus = noiseKey.flatMap { context.favoriteRelationship(forNoiseKey: $0) }
+            ?? context.favoriteRelationship(forPeerID: peerID)
+        let recipientNickname = context.peerNickname(for: peerID)
+            ?? favoriteStatus?.peerNickname
+            ?? context.hybridSenderNickname(for: peerID, noiseKey: noiseKey)
+            ?? "anon"
+
+        let messageID = UUID().uuidString
+        context.addLocalPrivateSystemMessage(localEcho, to: peerID)
+        context.routePrivateMessage(
+            wireContent,
+            to: peerID,
+            recipientNickname: recipientNickname,
+            messageID: messageID
+        )
+        if context.isPeerConnected(peerID) || context.isPeerReachable(peerID) {
+            maybeExchangeNostrRouteOverNoise(with: peerID)
+        }
+    }
+
+    private func sendGeohashEmote(_ wireContent: String, localEcho: String, to peerID: PeerID) {
+        let resolvedGeohash: String? = context.geohashForGeoDM(peerID) ?? {
+            if case .location(let channel) = context.activeChannel {
+                return channel.geohash
+            }
+            return nil
+        }()
+        guard let geohash = resolvedGeohash else {
+            context.addLocalPrivateSystemMessage(
+                String(localized: "system.location.not_in_channel", comment: "System message when attempting to send without being in a location channel"),
+                to: peerID
+            )
+            return
+        }
+        guard let recipientHex = context.nostrKeyMapping[peerID] else {
+            context.addLocalPrivateSystemMessage(
+                String(localized: "content.delivery.reason.unknown_recipient", comment: "Failure reason when the recipient is unknown"),
+                to: peerID
+            )
+            return
+        }
+        if context.isNostrBlocked(pubkeyHexLowercased: recipientHex) {
+            context.addLocalPrivateSystemMessage(
+                String(localized: "system.dm.blocked_generic", comment: "System message when sending fails because the person is blocked"),
+                to: peerID
+            )
+            return
+        }
+        do {
+            let identity = try context.deriveNostrIdentity(forGeohash: geohash)
+            if recipientHex.lowercased() == identity.publicKeyHex.lowercased() {
+                context.addLocalPrivateSystemMessage(
+                    String(localized: "content.delivery.reason.self", comment: "Failure reason when attempting to message yourself"),
+                    to: peerID
+                )
+                return
+            }
+            let messageID = UUID().uuidString
+            context.addLocalPrivateSystemMessage(localEcho, to: peerID)
+            pendingGeohashDMs.append(PendingGeoDM(
+                messageID: messageID,
+                peerID: peerID,
+                content: wireContent,
+                recipientHex: recipientHex,
+                geohash: geohash,
+                createdAt: Date()
+            ))
+            if pendingGeohashDMs.count > 100 {
+                _ = pendingGeohashDMs.removeFirst()
+            }
+            flushPendingGeohashDMs()
+        } catch {
+            context.addLocalPrivateSystemMessage(
+                String(localized: "content.delivery.reason.send_error", comment: "Failure reason for a generic send error"),
+                to: peerID
+            )
+        }
     }
 
     private func initialDeliveryStatus(for content: String) -> DeliveryStatus {
@@ -438,7 +596,9 @@ final class ChatPrivateConversationCoordinator {
 
         guard markInboundGeoDMSeen(messageID) else { return }
 
-        let conversationPeerID = consolidateAccountConversationAliases(for: convKey)
+        let conversationPeerID = consolidateAccountConversationAliases(
+            for: convKey, accountPubkey: isSelfCopy ? context.nostrKeyMapping[convKey] : senderPubkey
+        )
         if context.privateChatsContainMessage(withID: messageID) { return }
         if context.isDeletedPrivateMessage(
             messageID: messageID,
@@ -555,7 +715,7 @@ final class ChatPrivateConversationCoordinator {
             return
         }
 
-        let conversationPeerID = consolidateAccountConversationAliases(for: convKey)
+        let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: senderPubkey)
 
         if context.privateChatsContainMessage(withID: messageId) { return }
         if context.isDeletedPrivateMessage(
@@ -644,14 +804,15 @@ final class ChatPrivateConversationCoordinator {
         }
         guard let messageID = String(data: payload.data, encoding: .utf8) else { return }
 
-        let aliases = accountConversationAliases(for: convKey)
-        let clearedRetainedMessage = !convKey.isGeoDM
-            ? context.markMessageDelivered(messageID, for: aliases)
-            : false
+        let aliases = accountConversationAliases(for: convKey, accountPubkey: senderPubkey)
+        let isAccountDM = !convKey.isGeoDM || NostrPeerInteropStore.shared.accountDMMode(
+            for: convKey, mappedPubkey: senderPubkey, geohash: context.geohashForGeoDM(convKey)
+        ) != nil
+        let clearedRetainedMessage = isAccountDM && context.markMessageDelivered(messageID, for: aliases)
         let isOutgoingMessage = context.isOutgoingPrivateMessage(messageID, toAny: Set(aliases))
         let label = isRead ? "READ" : "DELIVERED"
         if isOutgoingMessage {
-            let conversationPeerID = consolidateAccountConversationAliases(for: convKey)
+            let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: senderPubkey)
             let displayName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
             let status: DeliveryStatus = isRead
                 ? .read(by: displayName, at: Date())
@@ -661,11 +822,13 @@ final class ChatPrivateConversationCoordinator {
                 forMessageID: messageID,
                 peerID: conversationPeerID
             )
+            context.confirmPrivateMediaDelivery(messageID)
             SecureLogger.info(
                 "GeoDM: recv \(label) for mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
                 category: .session
             )
         } else if clearedRetainedMessage {
+            context.confirmPrivateMediaDelivery(messageID)
             SecureLogger.debug(
                 "GeoDM: recv \(label) for cleared mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
                 category: .session
@@ -692,20 +855,26 @@ final class ChatPrivateConversationCoordinator {
         SecureLogger.debug("📥 handlePrivateMessage called for message from \(message.sender)", category: .session)
         // Every inbound path stamps the sender ID. A nickname is self-chosen
         // and not unique, so it never stands in for a missing ID.
-        guard var peerID = message.senderPeerID else {
+        guard let senderPeerID = message.senderPeerID else {
             SecureLogger.warning("⚠️ Could not get peer ID for sender \(message.sender)", category: .session)
             return
         }
 
         if message.content.hasPrefix("[FAVORITED]") || message.content.hasPrefix("[UNFAVORITED]") {
-            handleFavoriteNotification(message.content, from: peerID, senderNickname: message.sender)
+            handleFavoriteNotification(message.content, from: senderPeerID, senderNickname: message.sender)
             return
         }
 
         // Courier mail uses the Noise-key ID when the short ID has no mesh
         // registry entry. Both IDs identify the same peer's conversation.
         // The joined chat stays on the short ID if that peer is connected.
-        peerID = consolidateAccountConversationAliases(for: peerID, rewritingSenderPeerIDs: false)
+        let deleted = accountConversationAliases(for: senderPeerID).contains { alias in
+            context.isDeletedPrivateMessage(
+                messageID: message.id, peerID: alias, senderPubkey: nil, timestamp: message.timestamp
+            )
+        }
+        guard !deleted else { return }
+        let peerID = consolidateAccountConversationAliases(for: senderPeerID, rewritingSenderPeerIDs: false)
         migratePrivateChatsIfNeeded(for: peerID)
 
         if peerID.id.count == 16, let peerNoiseKey = context.noisePublicKey(for: peerID) {
@@ -922,7 +1091,7 @@ final class ChatPrivateConversationCoordinator {
     func mirrorToEphemeralIfNeeded(_ message: BitchatMessage, targetPeerID: PeerID, key: Data?) {
         guard let key,
               let ephemeralPeerID = context.ephemeralPeerID(forNoiseKey: key),
-              ephemeralPeerID != targetPeerID
+              ephemeralPeerID != targetPeerID, ephemeralPeerID != targetPeerID.toShort()
         else {
             return
         }

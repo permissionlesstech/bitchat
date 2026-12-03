@@ -19,7 +19,7 @@ import Foundation
 /// — every capture happens at the pre-planning tap. Protocol-level
 /// behavior (attribution, binding, dedup, TTL, relay decisions, sessions)
 /// is faithful; link-selection and backpressure behavior is not exercised.
-final class SimulatedMesh {
+final class SimulatedMesh: @unchecked Sendable {
     struct Node {
         let service: BLEService
         let scheduler: BLEEngineManualScheduler

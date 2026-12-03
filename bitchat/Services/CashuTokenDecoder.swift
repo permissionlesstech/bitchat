@@ -37,9 +37,9 @@ enum CashuTokenDecoder {
         }
     }
 
-    /// Upper bound on accepted token length in characters. Real tokens are a
-    /// few KB; anything much bigger is abuse we shouldn't spend CPU on.
-    static let maxTokenLength = 60_000
+    /// Upper bound on accepted token length in characters. Supports full 256-proof
+    /// V3/V4 tokens with 64-hex secrets and NUT-12 DLEQ metadata while bounding abuse.
+    static let maxTokenLength = 160_000
     /// Per-proof and total amount sanity caps (order of total sats in existence).
     private static let maxAmount: Int64 = 2_100_000_000_000_000
 
@@ -290,7 +290,8 @@ enum CashuTokenDecoder {
     // MARK: - Display Sanitization (values are attacker-controlled)
 
     private static func sanitizedHost(from mint: String) -> String? {
-        guard mint.count <= 512, let host = URL(string: mint)?.host, !host.isEmpty else { return nil }
+        let trimmed = mint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count <= 512, let host = URL(string: trimmed)?.host, !host.isEmpty else { return nil }
         return String(host.lowercased().prefix(48))
     }
 

@@ -1,6 +1,6 @@
 # bitchat Protocol Whitepaper
 
-**Version 2.1.1**
+**Version 2.1.2**
 
 **Date: December 2026**
 
@@ -53,9 +53,9 @@ Only `noiseEncrypted` and `noiseHandshake` packets are padded, toward a 256-byte
 Relaying is a deterministic controlled flood tuned by local connection degree:
 
 * **TTL:** packets originate with TTL 7. Relays clamp: dense graphs (≥ 6 links) cap broadcast TTL at 5; thin chains (≤ 2 links) relay at full incoming depth.
-* **Deduplication:** an LRU seen-set (1000 entries, 5-minute expiry) keyed by sender, timestamp, type, and a payload digest drops duplicates. A scheduled relay is cancelled when a duplicate arrives first from another relay.
+* **Deduplication:** an LRU seen-set (1000 entries, 5-minute expiry) keyed by sender, timestamp, type, and a payload digest drops duplicates. On a node with three or more connected peers, a scheduled broadcast relay is cancelled when another neighbour relays the same packet first. Fragments and live voice frames are never cancelled.
 * **Jitter:** relays wait a random 10–220 ms (wider when dense) so duplicate suppression wins often.
-* **Fanout subsetting:** broadcast messages are re-sent to a deterministic, message-ID-seeded subset of links (~log₂ of degree) rather than all of them; announces, fragments, and sync packets use full fanout. The ingress link is always excluded (split horizon).
+* **Fanout subsetting:** broadcast messages are re-sent to a deterministic, message-ID-seeded subset of links (~log₂ of degree) rather than all of them; announces, fragments, sync packets, and live voice frames use full fanout. Every link and peer that already delivered the packet is excluded (split horizon).
 * **Directed traffic** (handshakes, private messages, courier envelopes) relays deterministically with TTL − 1 and tight jitter, and is never subset.
 
 ### 4.3 Routing
@@ -122,7 +122,7 @@ BitChat private envelopes rest on Nostr relays; clients re-subscribe with a 24-h
 * **Media** — files and images fragment over the mesh (1 MiB cap, automatic validation before anything touches disk); couriers carry text only.
 * **Panic wipe** — clears identity keys, favorites, carried courier mail, the sealed outbox, and archived public history.
 
-> **2.1 Application Features:** Beyond the core mesh/Nostr transport protocol above, BitChat 2.1 ships encrypted Private Groups (`GroupProtocol`), opt-in Offline Crew Mode (RAM-only encrypted GPS pins and check-ins), Blossom end-to-end encrypted remote media (per-file AES-256-GCM), Push-to-Talk audio, an optional Cashu ecash wallet over Tor, passphrase-encrypted identity backups (`IdentityRecoveryKit`, 600,000 PBKDF2-HMAC-SHA256 iterations) and local QR device linking (`DeviceLinkingService`), and opt-in zero-knowledge Background Notifications (Everyday Mode only). For full operational details, retention bounds, and privacy boundaries of these 2.1 features, see [PRIVACY_POLICY.md](PRIVACY_POLICY.md) and [docs/privacy-assessment.md](docs/privacy-assessment.md).
+> **2.1 Application Features:** Beyond the core mesh/Nostr transport protocol above, BitChat 2.1 ships encrypted Private Groups (`GroupProtocol`), opt-in Offline Crew Mode (RAM-only encrypted GPS pins, check-ins, and copy/paste Crew invite links), Blossom end-to-end encrypted remote media (per-file AES-256-GCM for photos and voice notes in remote 1:1 DMs and voice notes in private groups), Push-to-Talk audio, an optional Cashu ecash wallet over Tor, passphrase-encrypted identity backups (`IdentityRecoveryKit`, 600,000 PBKDF2-HMAC-SHA256 iterations) and short-lived copy/paste encrypted device-linking codes with a 6-digit PIN (`DeviceLinkingService`), and opt-in zero-knowledge Background Notifications (Everyday Mode only). For full operational details, retention bounds, and privacy boundaries of these 2.1 features, see [PRIVACY_POLICY.md](PRIVACY_POLICY.md) and [docs/privacy-assessment.md](docs/privacy-assessment.md).
 
 ## 8. Security Considerations
 

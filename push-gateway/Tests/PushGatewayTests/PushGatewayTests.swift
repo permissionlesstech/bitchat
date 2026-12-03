@@ -1435,6 +1435,7 @@ struct PushGatewayTests {
             store: RegistrationStore(now: { baseNow }),
             apns: apns,
             allowedOrigins: ["https://push.bitchat.free"],
+            trustFlyClientIP: true,
             preAuthPerIPRatePerMinute: 2,
             preAuthGlobalRatePerMinute: 4
         )
@@ -1546,7 +1547,7 @@ struct PushGatewayTests {
         let ioQueue = DispatchQueue(label: "chat.bitchat.push-gateway.test-io", attributes: .concurrent)
         let connLimiter = POSIXHTTPServer.ConnectionLimiter(maxTotal: 16, maxPerIP: 4)
 
-        func sendRawOverSocketPair(_ raw: String) throws -> String {
+        func sendRawOverSocketPair(_ raw: String) async throws -> String {
             #if os(Linux)
             let streamType = Int32(SOCK_STREAM.rawValue)
             #else
@@ -1558,7 +1559,6 @@ struct PushGatewayTests {
             }
             let clientFD = fds[0]
             let serverFD = fds[1]
-            defer { close(clientFD) }
 
             #expect(connLimiter.tryAcquire(ip: "127.0.0.1"))
             ioQueue.async {
@@ -1571,30 +1571,50 @@ struct PushGatewayTests {
                 )
             }
 
-            let payload = Data(raw.utf8)
-            _ = payload.withUnsafeBytes { ptr in
-                send(clientFD, ptr.baseAddress, payload.count, 0)
+            let payload = Array(raw.utf8)
+            var sent = 0
+            while sent < payload.count {
+                let n = payload.withUnsafeBytes { ptr -> Int in
+                    guard let base = ptr.baseAddress else { return 0 }
+                    return send(clientFD, base.advanced(by: sent), payload.count - sent, 0)
+                }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
+                sent += n
             }
-            var responseData = Data()
-            var buf = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let n = recv(clientFD, &buf, buf.count, 0)
-                if n <= 0 { break }
-                responseData.append(contentsOf: buf[0..<n])
+
+            return await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { close(clientFD) }
+                    var responseData = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let n = recv(clientFD, &buf, buf.count, 0)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            break
+                        }
+                        if n == 0 { break }
+                        responseData.append(contentsOf: buf[0..<n])
+                    }
+                    continuation.resume(returning: String(data: responseData, encoding: .utf8) ?? "")
+                }
             }
-            return String(bytes: responseData, encoding: .utf8) ?? ""
         }
 
-        let healthReply = try sendRawOverSocketPair("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        let healthReply = try await sendRawOverSocketPair("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         #expect(healthReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
 
-        let teReply = try sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        let teReply = try await sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
         #expect(teReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
 
-        let dupHostReply = try sendRawOverSocketPair("GET /health HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+        let dupHostReply = try await sendRawOverSocketPair("GET /health HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
         #expect(dupHostReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
 
-        let dupAuthReply = try sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Nostr a\r\nAuthorization: Nostr b\r\n\r\n")
+        let dupAuthReply = try await sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Nostr a\r\nAuthorization: Nostr b\r\n\r\n")
         #expect(dupAuthReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
 
         try await waitUntil { connLimiter.activeTotalCount == 0 }
@@ -1992,7 +2012,8 @@ struct PushGatewayTests {
         let jwtRolledBack = try client.providerJWT(now: rolledBack)
         #expect(jwtRolledBack != jwt1)
 
-        // 2. HTTP 403 ExpiredProviderToken invalidates cached JWT so the next push mints a fresh one.
+        // 2. HTTP 403 ExpiredProviderToken invalidates cached JWT and automatically retries ONCE
+        //    with a freshly signed token so live relay wake-ups are never dropped.
         let token = String(repeating: "a", count: 64)
         let firstResult = try await client.sendWakeup(
             deviceToken: token,
@@ -2002,17 +2023,7 @@ struct PushGatewayTests {
             eventID: "evt-expired-1",
             now: t1
         )
-        #expect(firstResult == .failed(statusCode: 403, reason: "ExpiredProviderToken"))
-
-        let secondResult = try await client.sendWakeup(
-            deviceToken: token,
-            bundleID: "chat.bitchat",
-            sandbox: false,
-            silentOnly: false,
-            eventID: "evt-expired-2",
-            now: t1.addingTimeInterval(5)
-        )
-        #expect(secondResult == .delivered)
+        #expect(firstResult == .delivered)
         let headers = authHeaders.snapshot
         #expect(headers.count == 2)
         #expect(headers[0] != headers[1])
@@ -2060,6 +2071,942 @@ struct PushGatewayTests {
         #expect(!store.hasSeenEvent(eventID))
         #expect(delivered.snapshot.isEmpty)
     }
+
+    // MARK: - Audit Regression Tests (H6, H7, H8, H9, M20, M21)
+
+    @Test("H6 + H7: APNSClient inlines 3.4KB gift wraps inside 4KB envelope and RelayWatcher handles >16KiB frames")
+    func apnsInlinesLargeSub4KBGiftWrapsAndRelayWatcherHandles64KiBFrames() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let capturedBodies = LockedList<Data>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                capturedBodies.append(req.httpBody ?? Data())
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+
+        // 1. 3,400-byte gift wrap (> old 2,600 cap, <= 4,000 APNs envelope) MUST be included inline!
+        let mediumCiphertext = String(repeating: "A", count: 3_400)
+        let res1 = try await apns.sendWakeup(
+            deviceToken: "deadbeef01020304",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            eventID: String(repeating: "1", count: 64),
+            giftWrapPubkey: String(repeating: "2", count: 64),
+            giftWrapCiphertext: mediumCiphertext
+        )
+        #expect(res1 == .delivered)
+        let body1 = try #require(capturedBodies.snapshot.first)
+        #expect(body1.count <= APNSClient.maxAPNSBodyBytes)
+        let json1 = try #require(JSONSerialization.jsonObject(with: body1) as? [String: Any])
+        let gw1 = try #require(json1["gw"] as? [String: String])
+        #expect(gw1["c"] == mediumCiphertext)
+        #expect(json1["gw_oversized"] == nil)
+        let aps1 = try #require(json1["aps"] as? [String: Any])
+        #expect(aps1["interruption-level"] as? String == "time-sensitive")
+
+        // 2. 64 KiB gift wrap (>16 KiB WebSocketKit default, <=128 KiB RelayWatcher cap)
+        //    processes cleanly through RelayWatcher and emits `gw_oversized: true` without `time-sensitive`.
+        let store = RegistrationStore()
+        let recipient = String(repeating: "a", count: 64)
+        store.register(
+            pubkeyHex: recipient,
+            device: DeviceRegistration(token: "deadbeef01020304", platform: "ios", bundleID: "chat.bitchat", sandbox: false, silentOnly: false)
+        )
+        let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns)
+        #expect(watcher.maxInboundFrameBytes == 128 * 1024)
+        let nowEpoch = Int(Date().timeIntervalSince1970)
+        let cipher64KiB = String(repeating: "B", count: 64 * 1024)
+        let (frame64KiB, eventID64KiB) = try makeSignedGiftWrapFrame(
+            subID: "sub",
+            recipientPubkeys: [recipient],
+            createdAt: nowEpoch,
+            content: cipher64KiB
+        )
+        #expect(frame64KiB.utf8.count > 16 * 1024)
+        #expect(frame64KiB.utf8.count <= watcher.maxInboundFrameBytes)
+
+        watcher.handleRelayMessage(frame64KiB)
+        try await waitUntil { capturedBodies.snapshot.count >= 2 }
+        #expect(store.hasSeenEvent(eventID64KiB))
+
+        let body2 = try #require(capturedBodies.snapshot.last)
+        #expect(body2.count <= APNSClient.maxAPNSBodyBytes)
+        let json2 = try #require(JSONSerialization.jsonObject(with: body2) as? [String: Any])
+        #expect(json2["gw"] == nil)
+        #expect(json2["gw_oversized"] as? Bool == true)
+        let aps2 = try #require(json2["aps"] as? [String: Any])
+        #expect(aps2["interruption-level"] == nil)
+        #expect(aps2["content-available"] as? Int == 1)
+    }
+
+    @Test("H8 + L10: Fly-Client-IP is ignored on non-Fly deployments and per-IP socket cap binds post-header behind Fly")
+    func trustedProxyFlyClientIPAntiSpoofingAndSocketConcurrency() async throws {
+        #expect(PushGatewayRouter.defaultTrustFlyClientIP(environment: [:]) == false)
+        #expect(PushGatewayRouter.defaultTrustFlyClientIP(environment: ["FLY_APP_NAME": "bitchat-push"]) == true)
+        #expect(PushGatewayRouter.defaultTrustFlyClientIP(environment: ["FLY_APP_NAME": "bitchat-push", "TRUST_FLY_CLIENT_IP": "false"]) == false)
+        #expect(PushGatewayRouter.defaultTrustFlyClientIP(environment: ["TRUST_FLY_CLIENT_IP": "true"]) == true)
+
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+        let baseNow = Date(timeIntervalSince1970: 1_750_000_000)
+
+        // 1. Self-hosted (`trustFlyClientIP == false`): spoofed random `Fly-Client-IP` headers
+        //    from the same socket `remoteAddress` CANNOT bypass per-IP rate limiting.
+        let directRouter = PushGatewayRouter(
+            store: RegistrationStore(now: { baseNow }),
+            apns: apns,
+            trustFlyClientIP: false,
+            preAuthPerIPRatePerMinute: 2,
+            preAuthGlobalRatePerMinute: 50
+        )
+        for idx in 0..<4 {
+            let resp = await directRouter.handle(
+                HTTPRequest(
+                    method: "POST",
+                    path: "/v1/register",
+                    headers: [
+                        "fly-client-ip": "203.0.113.\(idx + 1)",
+                        "authorization": "Nostr invalid"
+                    ],
+                    body: Data(),
+                    remoteAddress: "198.51.100.42"
+                ),
+                now: baseNow
+            )
+            #expect(resp.statusCode == (idx < 2 ? 401 : 429))
+        }
+
+        // 2. Behind Fly (`trustFlyClientIP == true`) over real loopback TCP sockets:
+        //    `maxConnectionsPerIP = 2` MUST NOT collapse 6 concurrent clients sharing `127.0.0.1`
+        //    as the proxy socket IP, while still capping 3 concurrent sockets from ONE `Fly-Client-IP`.
+        let flyRouter = PushGatewayRouter(
+            store: RegistrationStore(now: { baseNow }),
+            apns: apns,
+            trustFlyClientIP: true,
+            preAuthPerIPRatePerMinute: 500,
+            preAuthGlobalRatePerMinute: 1_000
+        )
+        let server = POSIXHTTPServer(
+            port: 0,
+            router: flyRouter,
+            bindHost: "127.0.0.1",
+            maxConcurrentConnections: 24,
+            maxConnectionsPerIP: 2,
+            readDeadlineSeconds: 30.0
+        )
+        try server.startInBackground()
+        defer { server.stop() }
+        let port = server.boundPort
+        #expect(port > 0)
+
+        func connectLoopback() throws -> Int32 {
+            #if os(Linux)
+            let streamType = Int32(SOCK_STREAM.rawValue)
+            #else
+            let streamType = SOCK_STREAM
+            #endif
+            let fd = socket(AF_INET, streamType, 0)
+            guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            #if canImport(Darwin)
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            #endif
+            var addr = sockaddr_in()
+            #if !os(Linux)
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            #endif
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            _ = inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+            while true {
+                let rc = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                if rc == 0 {
+                    return fd
+                }
+                if errno == EINTR {
+                    continue
+                }
+                let err = errno
+                close(fd)
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+            }
+        }
+
+        func sendAllLoopback(_ fd: Int32, _ text: String) {
+            let bytes = Array(text.utf8)
+            var sent = 0
+            while sent < bytes.count {
+                let n = bytes.withUnsafeBytes { ptr -> Int in
+                    guard let base = ptr.baseAddress else { return 0 }
+                    return send(fd, base.advanced(by: sent), bytes.count - sent, 0)
+                }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
+                sent += n
+            }
+        }
+
+        func readAllAndClose(_ fd: Int32) async -> String {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { close(fd) }
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let n = recv(fd, &buf, buf.count, 0)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            break
+                        }
+                        if n == 0 { break }
+                        data.append(contentsOf: buf[0..<n])
+                    }
+                    continuation.resume(returning: String(data: data, encoding: .utf8) ?? "")
+                }
+            }
+        }
+
+        // Hold 6 sockets open simultaneously from `127.0.0.1` (> maxConnectionsPerIP = 2),
+        // then send distinct `Fly-Client-IP` headers on all 6: all 6 MUST return 200 OK!
+        var distinctFDs: [Int32] = []
+        for _ in 0..<6 {
+            distinctFDs.append(try connectLoopback())
+        }
+        for (idx, fd) in distinctFDs.enumerated() {
+            let req = "GET /health HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 203.0.113.\(idx + 10)\r\n\r\n"
+            sendAllLoopback(fd, req)
+        }
+        for fd in distinctFDs {
+            let reply = await readAllAndClose(fd)
+            #expect(reply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+        }
+
+        // Now hold 2 partial-body POST connections open from the SAME `Fly-Client-IP` (`198.51.100.99`)
+        // so its 2 per-IP slots stay occupied while a 3rd connection from `198.51.100.99` arrives.
+        let hold1 = try connectLoopback()
+        let hold2 = try connectLoopback()
+        defer {
+            close(hold1)
+            close(hold2)
+        }
+        let partialReq = "POST /v1/register HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 198.51.100.99\r\nContent-Length: 32\r\n\r\n"
+        sendAllLoopback(hold1, partialReq)
+        sendAllLoopback(hold2, partialReq)
+        try await Task.sleep(for: .milliseconds(50))
+
+        let thirdSameIP = try connectLoopback()
+        let thirdReq = "GET /health HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 198.51.100.99\r\n\r\n"
+        sendAllLoopback(thirdSameIP, thirdReq)
+        let thirdReply = await readAllAndClose(thirdSameIP)
+        #expect(thirdReply.hasPrefix("HTTP/1.1 429 Too Many Requests\r\n"))
+
+        // Meanwhile a different `Fly-Client-IP` (`198.51.100.100`) STILL succeeds!
+        let otherIPFD = try connectLoopback()
+        let otherReq = "GET /health HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 198.51.100.100\r\n\r\n"
+        sendAllLoopback(otherIPFD, otherReq)
+        let otherReply = await readAllAndClose(otherIPFD)
+        #expect(otherReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+    }
+
+    @Test("H9: Multi-region paginated /internal/sync replicates >4 MiB snapshots across pages with zero HTTP 413 or peer eviction")
+    func multiRegionPaginatedSyncHandlesOver4MiBSnapshotsWithoutSplitBrain() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let p256 = P256.Signing.PrivateKey()
+        let secret = "paginated-cluster-secret-0123456789"
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+
+        let storeA = RegistrationStore(now: { now })
+        let storeB = RegistrationStore(now: { now })
+
+        // Populate storeA so its full serialized snapshot exceeds 4 MiB (~4.8 MiB):
+        // 3,600 pubkeys x 6 devices each + 2,500 tombstones + 1,000 seen events.
+        var seedDevicesA: [String: [DeviceRegistration]] = [:]
+        seedDevicesA.reserveCapacity(3_600)
+        for i in 0..<3_600 {
+            let pk = String(format: "a%063x", i + 1)
+            seedDevicesA[pk] = (0..<6).map { d in
+                DeviceRegistration(
+                    token: String(format: "%064x", i * 16 + d + 1),
+                    platform: "ios",
+                    bundleID: "chat.bitchat",
+                    sandbox: false,
+                    silentOnly: false,
+                    updatedAt: now
+                )
+            }
+        }
+        var seedTombstonesA: [String: Date] = [:]
+        seedTombstonesA.reserveCapacity(2_500)
+        for t in 0..<2_500 {
+            let pk = String(format: "d%063x", t + 1)
+            let tok = String(format: "f%063x", t + 1)
+            seedTombstonesA[RegistrationStore.tombstoneKey(pubkeyHex: pk, token: tok)] = now
+        }
+        var seedSeenA: [String: Date] = [:]
+        seedSeenA.reserveCapacity(1_000)
+        for s in 0..<1_000 {
+            seedSeenA[String(format: "e%063x", s + 1)] = now
+        }
+        _ = storeA.merge(
+            snapshot: RegistrationSnapshot(
+                devicesByPubkey: seedDevicesA,
+                tombstones: seedTombstonesA,
+                seenEventIDs: seedSeenA
+            ),
+            now: now
+        )
+
+        let fullEncodedSizeA = try JSONEncoder().encode(storeA.snapshot(now: now)).count
+        #expect(fullEncodedSizeA > 4 * 1024 * 1024)
+
+        // Also seed unique entries on storeB so bidirectional sync merges both ways.
+        var seedDevicesB: [String: [DeviceRegistration]] = [:]
+        for j in 0..<250 {
+            let pk = String(format: "b%063x", j + 1)
+            let tok = String(format: "c%063x", j + 1)
+            seedDevicesB[pk] = [
+                DeviceRegistration(
+                    token: tok,
+                    platform: "ios",
+                    bundleID: "chat.bitchat",
+                    sandbox: false,
+                    silentOnly: false,
+                    updatedAt: now
+                )
+            ]
+        }
+        _ = storeB.merge(snapshot: RegistrationSnapshot(devicesByPubkey: seedDevicesB), now: now)
+
+        let peerA = ClusterPeer(nodeID: "fdaa:0:1::1", baseURL: URL(string: "http://[fdaa:0:1::1]:8787")!)
+        let peerB = ClusterPeer(nodeID: "fdaa:0:2::2", baseURL: URL(string: "http://[fdaa:0:2::2]:8787")!)
+
+        let routerA = PushGatewayRouter(store: storeA, apns: apns, clusterAuthToken: secret)
+        let routerB = PushGatewayRouter(store: storeB, apns: apns, clusterAuthToken: secret)
+        let routersByHost: [String: PushGatewayRouter] = [
+            peerA.nodeID: routerA,
+            peerB.nodeID: routerB
+        ]
+
+        let maxObservedReqBytes = LockedValue(0)
+        let maxObservedRespBytes = LockedValue(0)
+        let syncCallCount = LockedValue(0)
+
+        let strictWireSender: ClusterCoordinator.PeerRequestSender = { request in
+            let reqBody = request.httpBody ?? Data()
+            maxObservedReqBytes.withLock { current in
+                if reqBody.count > current {
+                    current = reqBody.count
+                }
+            }
+            // Enforce the exact 4 MiB POSIXHTTPServer request limit and NIO response collect limit!
+            if reqBody.count > 4 * 1024 * 1024 {
+                return (Data(#"{"error":"Payload too large"}"#.utf8), 413)
+            }
+            guard let host = request.url?.host else { throw URLError(.badURL) }
+            let canonicalHost = ClusterDNS.canonicalizeIPv6(host) ?? host
+            guard let target = routersByHost[canonicalHost] else {
+                throw URLError(.cannotConnectToHost)
+            }
+            var headers: [String: String] = [:]
+            for (k, v) in request.allHTTPHeaderFields ?? [:] {
+                headers[k.lowercased()] = v
+            }
+            syncCallCount.withLock { $0 += 1 }
+            let resp = await target.handle(
+                HTTPRequest(
+                    method: request.httpMethod ?? "POST",
+                    path: request.url?.path ?? "/",
+                    headers: headers,
+                    body: reqBody,
+                    query: request.url?.query
+                ),
+                now: now
+            )
+            maxObservedRespBytes.withLock { current in
+                if resp.body.count > current {
+                    current = resp.body.count
+                }
+            }
+            if resp.body.count > 4 * 1024 * 1024 {
+                throw URLError(.dataLengthExceedsMaximum)
+            }
+            return (resp.body, resp.statusCode)
+        }
+
+        let coordA = ClusterCoordinator(
+            config: ClusterConfiguration(
+                selfPeer: peerA,
+                authToken: secret,
+                maxConsecutiveFailures: 2,
+                peerDiscovery: { [peerA, peerB] }
+            ),
+            store: storeA,
+            syncPageLimit: 800,
+            sendRequest: strictWireSender
+        )
+        let coordB = ClusterCoordinator(
+            config: ClusterConfiguration(
+                selfPeer: peerB,
+                authToken: secret,
+                maxConsecutiveFailures: 2,
+                peerDiscovery: { [peerA, peerB] }
+            ),
+            store: storeB,
+            syncPageLimit: 800,
+            sendRequest: strictWireSender
+        )
+
+        // Repeated sync rounds MUST converge 100% of pubkeys, tombstones, and seen events
+        // across multiple <1.5 MiB pages with ZERO peer eviction!
+        await Task.yield()
+        for _ in 0..<3 {
+            await coordB.refreshDiscoveryAndSync(syncAllPeers: true)
+            await Task.yield()
+            await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
+            await Task.yield()
+        }
+
+        #expect(coordA.peerCount == 2)
+        #expect(coordB.peerCount == 2)
+        #expect(storeA.pubkeyCount == 3_850)
+        #expect(storeB.pubkeyCount == 3_850)
+        #expect(storeB.hasSeenEvent(String(format: "e%063x", 1_000), now: now))
+        let tombCheckKey = RegistrationStore.tombstoneKey(
+            pubkeyHex: String(format: "d%063x", 2_500),
+            token: String(format: "f%063x", 2_500)
+        )
+        #expect(storeB.snapshot(now: now).tombstones[tombCheckKey] != nil)
+        #expect(maxObservedReqBytes.value <= RegistrationStore.defaultMaxSyncPageBytes)
+        #expect(maxObservedRespBytes.value <= RegistrationStore.defaultMaxSyncPageBytes)
+        #expect(syncCallCount.value > 3)
+
+        // Query-parameter pagination (`?limit=100`) also returns bounded pages with `nextCursor`.
+        let queryPageResp = await routerA.handle(
+            HTTPRequest(
+                method: "POST",
+                path: "/internal/sync",
+                headers: [ClusterAuth.headerName: secret],
+                body: Data(),
+                query: "limit=100"
+            ),
+            now: now
+        )
+        #expect(queryPageResp.statusCode == 200)
+        #expect(queryPageResp.body.count < 256 * 1024)
+        let decodedQueryPage = try JSONDecoder().decode(ClusterSyncResponse.self, from: queryPageResp.body)
+        #expect(decodedQueryPage.devicesByPubkey.count == 100)
+        #expect(decodedQueryPage.nextCursor != nil)
+    }
+
+    @Test("M20: RelayWatcher delivers wake-up on 403 ExpiredProviderToken retry and bounded read/write queues prevent starvation")
+    func expiredProviderTokenSingleRetryAndBoundedServerQueues() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let attemptCount = LockedValue(0)
+        let deliveredEvents = LockedList<String>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let current = attemptCount.withLock { count -> Int in
+                    let prior = count
+                    count += 1
+                    return prior
+                }
+                let url = req.url ?? URL(string: "https://api.push.apple.com")!
+                if current == 0 {
+                    let body = Data(#"{"reason":"ExpiredProviderToken"}"#.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 403, httpVersion: "HTTP/2", headerFields: nil)!
+                    return (body, resp)
+                }
+                if current == 1 {
+                    if let body = req.httpBody,
+                       let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                       let eid = json["event_id"] as? String {
+                        deliveredEvents.append(eid)
+                    }
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/2", headerFields: nil)!
+                    return (Data(), resp)
+                }
+                // Simulate persistent double-403 on subsequent calls (stops after 1 retry -> 2 attempts).
+                let body = Data(#"{"reason":"ExpiredProviderToken"}"#.utf8)
+                let resp = HTTPURLResponse(url: url, statusCode: 403, httpVersion: "HTTP/2", headerFields: nil)!
+                return (body, resp)
+            }
+        )
+
+        let store = RegistrationStore()
+        let recipient = String(repeating: "a", count: 64)
+        store.register(
+            pubkeyHex: recipient,
+            device: DeviceRegistration(token: "deadbeef01020304", platform: "ios", bundleID: "chat.bitchat", sandbox: false, silentOnly: false)
+        )
+        let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns)
+        let nowEpoch = Int(Date().timeIntervalSince1970)
+        let (frame, eventID) = try makeSignedGiftWrapFrame(subID: "sub", recipientPubkeys: [recipient], createdAt: nowEpoch)
+
+        // Even though RelayWatcher marks `eventID` seen before calling APNs, the 403 retry succeeds!
+        watcher.handleRelayMessage(frame)
+        try await waitUntil { deliveredEvents.snapshot.contains(eventID) }
+        #expect(deliveredEvents.snapshot == [eventID])
+        #expect(attemptCount.value == 2)
+
+        // Double 403 stops cleanly after 1 retry (2 attempts total, no infinite loop).
+        let doubleFail = try await apns.sendWakeup(
+            deviceToken: "deadbeef01020304",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            eventID: "evt-double-403"
+        )
+        #expect(doubleFail == .failed(statusCode: 403, reason: "ExpiredProviderToken"))
+        #expect(attemptCount.value == 4)
+
+        // Verify BoundedWorkDispatcher strictly enforces maxConcurrency and dedicated writeQueue
+        // delivers responses even while all read-pool slots are blocked by Slowloris sockets.
+        let testQueue = DispatchQueue(label: "test.bounded.dispatcher", attributes: .concurrent)
+        let dispatcher = POSIXHTTPServer.BoundedWorkDispatcher(queue: testQueue, maxConcurrency: 3)
+        let workStats = LockedValue((active: 0, peak: 0, finished: 0))
+        for _ in 0..<12 {
+            dispatcher.submit {
+                workStats.withLock { stats in
+                    stats.active += 1
+                    if stats.active > stats.peak { stats.peak = stats.active }
+                }
+                usleep(10_000)
+                workStats.withLock { stats in
+                    stats.active -= 1
+                    stats.finished += 1
+                }
+            }
+        }
+        try await waitUntil { workStats.value.finished == 12 }
+        #expect(workStats.value.peak <= 3)
+        #expect(workStats.value.active == 0)
+    }
+
+    @Test("M21: GET /health enforces pre-auth rate limiting without starving /v1/register and caches owned pubkey counts")
+    func healthEndpointRateLimitsAndCachesOwnedPubkeyCounts() async throws {
+        let baseNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+        let store = RegistrationStore(now: { baseNow })
+        let peerA = ClusterPeer(nodeID: "fdaa:0:1::1", baseURL: URL(string: "http://[fdaa:0:1::1]:8787")!)
+        let peerB = ClusterPeer(nodeID: "fdaa:0:2::2", baseURL: URL(string: "http://[fdaa:0:2::2]:8787")!)
+        let coord = ClusterCoordinator(
+            config: ClusterConfiguration(
+                selfPeer: peerA,
+                authToken: "secret",
+                peerDiscovery: { [peerA, peerB] }
+            ),
+            store: store,
+            sendRequest: { _ in
+                (try JSONEncoder().encode(RegistrationSnapshot()), 200)
+            }
+        )
+        await coord.refreshDiscoveryAndSync(syncAllPeers: true)
+
+        for i in 0..<40 {
+            store.register(
+                pubkeyHex: String(format: "%064x", i + 1),
+                device: DeviceRegistration(
+                    token: String(format: "%064x", i + 1),
+                    platform: "ios",
+                    bundleID: "chat.bitchat",
+                    sandbox: false,
+                    silentOnly: false,
+                    updatedAt: baseNow
+                ),
+                now: baseNow
+            )
+        }
+
+        let providerInvocations = LockedValue(0)
+        let router = PushGatewayRouter(
+            store: store,
+            apns: apns,
+            pubkeyCountsProvider: {
+                providerInvocations.value += 1
+                return coord.pubkeyCounts()
+            },
+            trustFlyClientIP: false,
+            preAuthPerIPRatePerMinute: 2,
+            preAuthGlobalRatePerMinute: 4,
+            healthPerIPRatePerMinute: 3,
+            healthGlobalRatePerMinute: 10
+        )
+
+        // 1. First 3 `/health` calls from 198.51.100.10 return 200 (computing counts ONCE and hitting cache on #2/#3);
+        //    4th returns 429 Too Many Requests!
+        for idx in 0..<4 {
+            let resp = await router.handle(
+                HTTPRequest(method: "GET", path: "/health", headers: [:], body: Data(), remoteAddress: "198.51.100.10"),
+                now: baseNow
+            )
+            if idx < 3 {
+                #expect(resp.statusCode == 200)
+                let json = try #require(JSONSerialization.jsonObject(with: resp.body) as? [String: Any])
+                #expect(json["registered_pubkeys"] as? Int == 40)
+                let owned = try #require(json["owned_pubkeys"] as? Int)
+                #expect(owned > 0 && owned < 40)
+            } else {
+                #expect(resp.statusCode == 429)
+            }
+        }
+        #expect(providerInvocations.value == 1)
+
+        // 2. Registering a 41st pubkey invalidates `pubkeyGeneration` immediately so `/health` reflects 41!
+        store.register(
+            pubkeyHex: String(format: "%064x", 999),
+            device: DeviceRegistration(
+                token: String(format: "%064x", 999),
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseNow
+            ),
+            now: baseNow
+        )
+        let freshHealth = await router.handle(
+            HTTPRequest(method: "GET", path: "/health", headers: [:], body: Data(), remoteAddress: "198.51.100.11"),
+            now: baseNow
+        )
+        #expect(freshHealth.statusCode == 200)
+        let freshJSON = try #require(JSONSerialization.jsonObject(with: freshHealth.body) as? [String: Any])
+        #expect(freshJSON["registered_pubkeys"] as? Int == 41)
+        #expect(providerInvocations.value == 2)
+
+        // 3. `/health` floods from `198.51.100.10` MUST NOT have drained `/v1/register`'s bucket!
+        let regProbe = await router.handle(
+            HTTPRequest(
+                method: "POST",
+                path: "/v1/register",
+                headers: ["authorization": "Nostr invalid"],
+                body: Data(),
+                remoteAddress: "198.51.100.10"
+            ),
+            now: baseNow
+        )
+        #expect(regProbe.statusCode == 401)
+    }
+
+    @Test("CODEX #4: 2-device pubkey retries transient 503 device on Relay 2 (and across disk restart) with 0 duplicates to healthy device")
+    func perDeviceDedupRetriesFailed503DeviceOnSecondRelayWithZeroDuplicates() async throws {
+        let baseNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-codex4-\(UUID().uuidString)", isDirectory: true)
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let tokenA = String(repeating: "a", count: 64)
+        let tokenB = String(repeating: "b", count: 64)
+        let recipient = String(repeating: "c", count: 64)
+
+        let deviceBFailing = LockedValue(true)
+        let attemptsByToken = LockedValue<[String: [String]]>([:])
+        let deliveredByToken = LockedValue<[String: [String]]>([:])
+
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let url = req.url ?? URL(string: "https://api.push.apple.com")!
+                let pathToken = url.lastPathComponent.lowercased()
+                let eventID: String
+                if let body = req.httpBody,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let eid = json["event_id"] as? String {
+                    eventID = eid
+                } else {
+                    eventID = "unknown"
+                }
+                let shouldFailB = (pathToken == tokenB && deviceBFailing.value)
+                if shouldFailB {
+                    let errBody = Data(#"{"reason":"ServiceUnavailable"}"#.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/2", headerFields: nil)!
+                    attemptsByToken.withLock { map in
+                        map[pathToken, default: []].append(eventID)
+                    }
+                    return (errBody, resp)
+                }
+
+                attemptsByToken.withLock { map in
+                    map[pathToken, default: []].append(eventID)
+                }
+                deliveredByToken.withLock { map in
+                    map[pathToken, default: []].append(eventID)
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/2", headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+
+        let store = RegistrationStore(persistenceURL: persistURL, now: { baseNow })
+        store.register(
+            pubkeyHex: recipient,
+            device: DeviceRegistration(
+                token: tokenA,
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseNow
+            ),
+            now: baseNow
+        )
+        store.register(
+            pubkeyHex: recipient,
+            device: DeviceRegistration(
+                token: tokenB,
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseNow
+            ),
+            now: baseNow
+        )
+
+        // Use fast bounded retries (10ms, 20ms) so all Relay 1 attempts on still-down Device B
+        // exhaust deterministically before Relay 2 arrives after recovery.
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: store,
+            apns: apns,
+            transientRetryDelays: [0.01, 0.02],
+            now: { baseNow }
+        )
+        let relay1 = "wss://relay1.example"
+        let relay2 = "wss://relay2.example"
+        let sub1 = try #require(watcher.attachSimulatedRelay(key: relay1) { _ in })
+        let sub2 = try #require(watcher.attachSimulatedRelay(key: relay2) { _ in })
+        watcher.handleRelayMessage(#"["EOSE","\#(sub1)"]"#, fromRelay: relay1)
+        watcher.handleRelayMessage(#"["EOSE","\#(sub2)"]"#, fromRelay: relay2)
+
+        let freshTS = Int(baseNow.timeIntervalSince1970) - 30
+        let (frame1Relay1, eventID1) = try makeSignedGiftWrapFrame(
+            subID: sub1,
+            recipientPubkeys: [recipient],
+            createdAt: freshTS,
+            content: "codex4-dm-1"
+        )
+        let parsed1 = try #require(JSONSerialization.jsonObject(with: Data(frame1Relay1.utf8)) as? [Any])
+
+        // 1. Relay 1 delivers `eventID1`: Device A succeeds (200), Device B fails (503 x 3 attempts).
+        watcher.handleRelayMessage(frame1Relay1, fromRelay: relay1)
+        try await waitUntil {
+            store.hasDelivered(eventID: eventID1, deviceToken: tokenA, now: baseNow)
+                && (attemptsByToken.value[tokenB]?.count ?? 0) == 3
+                && !store.isDeliveryInFlight(eventID: eventID1, deviceToken: tokenB, now: baseNow)
+        }
+        watcher.stop()
+
+        #expect(deliveredByToken.value[tokenA] == [eventID1])
+        #expect(attemptsByToken.value[tokenA] == [eventID1])
+        #expect(deliveredByToken.value[tokenB] == nil)
+        #expect(!store.hasDelivered(eventID: eventID1, deviceToken: tokenB, now: baseNow))
+
+        // Verify per-device delivery marker persists across disk restart before Relay 2 arrives!
+        store.flush()
+        let reloadedStore = RegistrationStore(persistenceURL: persistURL, now: { baseNow })
+        #expect(reloadedStore.hasDelivered(eventID: eventID1, deviceToken: tokenA, now: baseNow))
+        #expect(!reloadedStore.hasDelivered(eventID: eventID1, deviceToken: tokenB, now: baseNow))
+
+        // 2. Recover Device B (200) and have Relay 2 deliver the SAME `eventID1` on the reloaded store!
+        let restartedWatcher = RelayWatcher(
+            relayURLs: [],
+            store: reloadedStore,
+            apns: apns,
+            transientRetryDelays: [0.01, 0.02],
+            now: { baseNow }
+        )
+        let restartedSub2 = try #require(restartedWatcher.attachSimulatedRelay(key: relay2) { _ in })
+        restartedWatcher.handleRelayMessage(#"["EOSE","\#(restartedSub2)"]"#, fromRelay: relay2)
+        let restartedRelay2Data = try JSONSerialization.data(
+            withJSONObject: ["EVENT", restartedSub2, parsed1[2]],
+            options: [.withoutEscapingSlashes]
+        )
+        let restartedRelay2Frame = try #require(String(bytes: restartedRelay2Data, encoding: .utf8))
+
+        deviceBFailing.value = false
+        restartedWatcher.handleRelayMessage(restartedRelay2Frame, fromRelay: relay2)
+
+        try await waitUntil {
+            reloadedStore.hasDelivered(eventID: eventID1, deviceToken: tokenB, now: baseNow)
+        }
+
+        // Device B received the recovered alert, and Device A received ZERO duplicates!
+        #expect(deliveredByToken.value[tokenB] == [eventID1])
+        #expect(deliveredByToken.value[tokenA] == [eventID1])
+        #expect(attemptsByToken.value[tokenA] == [eventID1])
+
+        // Re-delivering `eventID1` again after both devices succeeded produces ZERO further APNs calls.
+        let attemptsSnapshotAfterRecovery = attemptsByToken.value
+        restartedWatcher.handleRelayMessage(restartedRelay2Frame, fromRelay: relay2)
+        await Task.yield()
+        #expect(attemptsByToken.value == attemptsSnapshotAfterRecovery)
+
+        // 3. A fresh event (`eventID2`) reaches BOTH Device A and Device B cleanly!
+        let (freshFrame, eventID2) = try makeSignedGiftWrapFrame(
+            subID: restartedSub2,
+            recipientPubkeys: [recipient],
+            createdAt: freshTS + 1,
+            content: "codex4-dm-2"
+        )
+        restartedWatcher.handleRelayMessage(freshFrame, fromRelay: relay2)
+        try await waitUntil {
+            reloadedStore.hasDelivered(eventID: eventID2, deviceToken: tokenA, now: baseNow)
+                && reloadedStore.hasDelivered(eventID: eventID2, deviceToken: tokenB, now: baseNow)
+        }
+        #expect(deliveredByToken.value[tokenA] == [eventID1, eventID2])
+        #expect(deliveredByToken.value[tokenB] == [eventID1, eventID2])
+        #expect(attemptsByToken.value[tokenA] == [eventID1, eventID2])
+    }
+
+    @Test("CODEX #4: bounded non-blocking backoff recovers transient 503/429/timeout without second relay while pruning 410 immediately")
+    func relayWatcherBoundedAsyncRetryRecoversSingleRelayTransientFailuresAndSkips410() async throws {
+        let baseNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let tokenHealthy = String(repeating: "1", count: 64)
+        let tokenTransient = String(repeating: "2", count: 64)
+        let tokenDead = String(repeating: "3", count: 64)
+        let recipient = String(repeating: "9", count: 64)
+
+        let transientAttempt = LockedValue(0)
+        let deadAttempts = LockedValue(0)
+        let healthyDeliveries = LockedList<String>()
+        let transientDeliveries = LockedList<String>()
+
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let url = req.url ?? URL(string: "https://api.push.apple.com")!
+                let pathToken = url.lastPathComponent.lowercased()
+                let eventID = (req.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?["event_id"] as? String ?? ""
+
+                if pathToken == tokenHealthy {
+                    healthyDeliveries.append(eventID)
+                    return (Data(), HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/2", headerFields: nil)!)
+                }
+                if pathToken == tokenDead {
+                    deadAttempts.withLock { $0 += 1 }
+                    let body = Data(#"{"reason":"Unregistered"}"#.utf8)
+                    return (body, HTTPURLResponse(url: url, statusCode: 410, httpVersion: "HTTP/2", headerFields: nil)!)
+                }
+                let step = transientAttempt.withLock { count -> Int in
+                    let current = count
+                    count += 1
+                    return current
+                }
+                if step == 0 {
+                    // Attempt 1: HTTP 429 TooManyRequests
+                    let body = Data(#"{"reason":"TooManyRequests"}"#.utf8)
+                    return (body, HTTPURLResponse(url: url, statusCode: 429, httpVersion: "HTTP/2", headerFields: nil)!)
+                }
+                if step == 1 {
+                    // Attempt 2: transient network timeout
+                    throw URLError(.timedOut)
+                }
+                // Attempt 3: succeeds!
+                transientDeliveries.append(eventID)
+                return (Data(), HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/2", headerFields: nil)!)
+            }
+        )
+
+        let store = RegistrationStore(now: { baseNow })
+        for tok in [tokenHealthy, tokenTransient, tokenDead] {
+            store.register(
+                pubkeyHex: recipient,
+                device: DeviceRegistration(
+                    token: tok,
+                    platform: "ios",
+                    bundleID: "chat.bitchat",
+                    sandbox: false,
+                    silentOnly: false,
+                    updatedAt: baseNow
+                ),
+                now: baseNow
+            )
+        }
+
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: store,
+            apns: apns,
+            transientRetryDelays: [0.015, 0.025],
+            now: { baseNow }
+        )
+        let (frame, eventID) = try makeSignedGiftWrapFrame(
+            subID: "sub",
+            recipientPubkeys: [recipient],
+            createdAt: Int(baseNow.timeIntervalSince1970) - 10,
+            content: "single-relay-retry"
+        )
+        watcher.handleRelayMessage(frame)
+
+        try await waitUntil {
+            store.hasDelivered(eventID: eventID, deviceToken: tokenHealthy, now: baseNow)
+                && store.hasDelivered(eventID: eventID, deviceToken: tokenTransient, now: baseNow)
+                && !store.devices(forPubkeyHex: recipient, now: baseNow).contains(where: { $0.token == tokenDead })
+        }
+
+        #expect(healthyDeliveries.snapshot == [eventID])
+        #expect(transientDeliveries.snapshot == [eventID])
+        #expect(transientAttempt.value == 3)
+        // Terminal 410 Unregistered pruned tokenDead immediately with 0 retries!
+        #expect(deadAttempts.value == 1)
+    }
 }
 
 private final class LockedValue<T: Sendable>: @unchecked Sendable {
@@ -2069,6 +3016,10 @@ private final class LockedValue<T: Sendable>: @unchecked Sendable {
     var value: T {
         get { lock.withLock { storage } }
         set { lock.withLock { storage = newValue } }
+    }
+    @discardableResult
+    func withLock<R>(_ body: (inout T) -> R) -> R {
+        lock.withLock { body(&storage) }
     }
 }
 

@@ -403,7 +403,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                     slot.cancelOrdinaryInitiatorTimeout()
                 }
                 session.reset()
-                SecureLogger.error(.handshakeFailed(peerID: peerID.id, error: error.localizedDescription))
+                SecureLogger.error(.handshakeFailed(peerID: peerID.id, error: String(describing: error)))
                 throw error
             }
         }
@@ -451,7 +451,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                 SecureLogger.error(
                     .handshakeFailed(
                         peerID: peerID.id,
-                        error: error.localizedDescription
+                        error: String(describing: error)
                     )
                 )
                 throw error
@@ -484,7 +484,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                 SecureLogger.error(
                     .handshakeFailed(
                         peerID: peerID.id,
-                        error: error.localizedDescription
+                        error: String(describing: error)
                     )
                 )
                 throw error
@@ -581,11 +581,6 @@ final class NoiseSessionManager: @unchecked Sendable {
             let isFreshInitiation =
                 message.count == NoiseSecurityConstants.xxInitialMessageSize
                 || existingAtIngress == nil
-                || (
-                    existingAtIngress?.isEstablished() == true
-                    && message.count
-                        > NoiseSecurityConstants.xxInitialMessageSize
-                )
 
             if isFreshInitiation {
                 if let cooldownUntil = slots[peerID]?.quarantineRollbackCooldownUntil {
@@ -863,7 +858,9 @@ final class NoiseSessionManager: @unchecked Sendable {
                     )
                 }
 
-                SecureLogger.error(.handshakeFailed(peerID: peerID.id, error: error.localizedDescription))
+                // Not `localizedDescription`: its first call loads Foundation's
+                // strings, which held this barrier and the BLE engine for seconds on CI.
+                SecureLogger.error(.handshakeFailed(peerID: peerID.id, error: String(describing: error)))
                 if shouldSuppressImmediateHandlerRestart, !isIdentityMismatch {
                     throw NoiseManagedHandshakeFailure(underlying: error)
                 }

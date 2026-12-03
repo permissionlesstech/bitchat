@@ -9,6 +9,15 @@
 import BitFoundation
 
 extension BitchatMessage {
+    func withSenderPeerID(_ peerID: PeerID) -> BitchatMessage {
+        BitchatMessage(
+            id: id, sender: sender, content: content, timestamp: timestamp,
+            isRelay: isRelay, originalSender: originalSender, isPrivate: isPrivate,
+            recipientNickname: recipientNickname, senderPeerID: peerID,
+            mentions: mentions, deliveryStatus: deliveryStatus, isBridged: isBridged
+        )
+    }
+
     /// Whether this device wrote the row, judged by the sender ID it carries
     /// and never by its display name. Names collide: geochat shows everyone
     /// as `nick#<pubkey suffix>`, so a namesake reads `<my nick>#xxxx` and a

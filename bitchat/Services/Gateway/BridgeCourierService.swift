@@ -9,6 +9,7 @@
 import BitFoundation
 import BitLogger
 import Foundation
+import Tor
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -59,7 +60,50 @@ final class BridgeCourierService: ObservableObject {
         static let dedupPersistCoalesceSeconds: TimeInterval = 1.0
     }
 
+    nonisolated static let isolationContext: TorURLSession.IsolationContext = .nostrCourier
     static let shared = BridgeCourierService()
+
+    /// Wires `BridgeCourierService` to `relayManager` on the dedicated
+    /// `.nostrCourier` WebSocket pool and Tor stream-isolation context so
+    /// throwaway kind-1401 courier drops and `#x` tag subscriptions never share
+    /// sockets or Tor circuits with permanent account DMs or geohash channels.
+    func bindRelayManager(
+        _ relayManager: NostrRelayManager,
+        subscriptionID: String = "courier-drops"
+    ) {
+        relaysConnected = { [weak relayManager] in
+            relayManager?.isDMRelayConnected ?? false
+        }
+        publishEvent = { [weak relayManager] event, completion in
+            guard let relayManager else {
+                completion(false)
+                return
+            }
+            relayManager.sendEventImmediately(
+                event,
+                isolationContext: Self.isolationContext,
+                completion: completion
+            )
+        }
+        openSubscription = { [weak self, weak relayManager] tagsHex in
+            guard let relayManager else { return }
+            relayManager.unsubscribe(id: subscriptionID)
+            relayManager.subscribe(
+                filter: .courierDrops(
+                    recipientTagsHex: tagsHex,
+                    since: Date().addingTimeInterval(-CourierEnvelope.maxLifetimeSeconds)
+                ),
+                id: subscriptionID,
+                isolationContext: Self.isolationContext,
+                handler: { [weak self] event in
+                    self?.handleDropEvent(event)
+                }
+            )
+        }
+        closeSubscription = { [weak relayManager] in
+            relayManager?.unsubscribe(id: subscriptionID)
+        }
+    }
 
     // MARK: Wiring (set once by the bootstrapper; fakes in tests)
 
@@ -203,12 +247,19 @@ final class BridgeCourierService: ObservableObject {
         ))
     }
 
-    /// Panic wipe: forget queued drops and the persisted dedup record.
+    /// Panic wipe: forget queued drops, watched tags, and the persisted dedup record.
     func wipe() {
         dedupPersistTask?.cancel()
         dedupPersistTask = nil
         dedupPersistScheduled = false
         cancelActivePublishes()
+        if subscriptionOpen {
+            closeSubscription?()
+            subscriptionOpen = false
+        }
+        lastSubscribedTags = []
+        myTagsHex = []
+        watchedPeerTags = []
         rejectedDropKeys = ExpiringIDSet(
             capacity: Limits.maxTrackedIDs,
             lifetime: CourierEnvelope.maxLifetimeSeconds

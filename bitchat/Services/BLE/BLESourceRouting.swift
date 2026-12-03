@@ -157,6 +157,9 @@ struct BLERouteForwardingPolicy {
         }
 
         guard let localIndex = route.firstIndex(of: localRoutingData) else {
+            guard packet.senderID == localRoutingData else {
+                return .allowFloodRelay
+            }
             return forward(packet, toRouteData: route[0], routingPeer: routingPeer, isPeerConnected: isPeerConnected)
         }
 

@@ -84,6 +84,10 @@ final class SystemPTTChannelManager: ObservableObject {
         func name(for uuid: UUID) -> String {
             lock.withLock { namesByUUID[uuid] ?? "bitchat" }
         }
+
+        func removeAll() {
+            lock.withLock { namesByUUID.removeAll() }
+        }
     }
 
     private let channelNameCache = ChannelNameCache()
@@ -220,9 +224,11 @@ final class SystemPTTChannelManager: ObservableObject {
         #if os(iOS) && canImport(PushToTalk)
         let previousUUID = activeChannel?.channelUUID
         let wasCapturing = hasStartedSystemCapture
+        channelNameCache.removeAll()
         activeChannel = nil
         isSystemTransmitting = false
         pendingSystemTransmit = false
+        isAudioSessionExternallyActive = false
         hasStartedSystemCapture = false
         status = .idle
         if wasCapturing {
@@ -232,6 +238,7 @@ final class SystemPTTChannelManager: ObservableObject {
             manager.leaveChannel(channelUUID: uuid)
         }
         #elseif os(iOS)
+        channelNameCache.removeAll()
         activeChannel = nil
         isSystemTransmitting = false
         status = .idle

@@ -74,7 +74,7 @@ final class PrivateChatManager {
     /// - Returns: True if any unread messages were found during consolidation
     @MainActor
     func consolidateMessages(for peerID: PeerID, persistedReadReceipts: Set<String>) -> Bool {
-        guard let meshService = meshService,
+        guard meshService != nil,
               let store = conversationStore,
               !peerID.isEmpty,
               peerID.prefix == .empty,
@@ -108,58 +108,31 @@ final class PrivateChatManager {
 
         var hasUnreadMessages = false
         for sourcePeerID in sourcePeerIDs {
+            let sourceWasUnread = store.unreadConversations.contains(.directPeer(sourcePeerID))
             let aliasMessages = messages(for: sourcePeerID)
-            guard !aliasMessages.isEmpty else {
-                // Still migrate any disappearing timer (e.g. `.ephemeral` RAM-only or
-                // expired `.hours24` chat) so privacy settings are never dropped on alias switch.
-                migrateDisappearingTimer?(sourcePeerID, peerID)
-                store.markRead(.directPeer(sourcePeerID))
-                continue
+            let destination = ConversationID.directPeer(peerID)
+            let current = store.conversationsByID[destination]
+            let cutoff = Date().addingTimeInterval(-60)
+            let hasNewIncoming = aliasMessages.contains { message in
+                message.senderPeerID == sourcePeerID && message.timestamp > cutoff
+                    && !persistedReadReceipts.contains(message.id)
+                    && current?.message(withID: message.id) == nil
             }
 
-            for message in aliasMessages {
-                // Rewrite the peer's senderPeerID to the target routing key so
-                // read receipts and message grouping stay consistent across
-                // BLE ↔ Nostr transitions while keeping our own rows ours.
-                let updatedMessage = BitchatMessage(
-                    id: message.id,
-                    sender: message.sender,
-                    content: message.content,
-                    timestamp: message.timestamp,
-                    isRelay: message.isRelay,
-                    originalSender: message.originalSender,
-                    isPrivate: message.isPrivate,
-                    recipientNickname: message.recipientNickname,
-                    senderPeerID: message.senderPeerID == meshService.myPeerID ? meshService.myPeerID : peerID,
-                    mentions: message.mentions,
-                    deliveryStatus: message.deliveryStatus,
-                    isBridged: message.isBridged
-                )
-                // Store append dedups by message ID (skips ones the
-                // target chat already has).
-                guard store.append(updatedMessage, to: .directPeer(peerID)) else { continue }
-
-                // Check for recent unread messages (< 60s, not sent by us, not already read)
-                // Use persistedReadReceipts to correctly identify already-read messages after app restart
-                if message.senderPeerID != meshService.myPeerID {
-                    let messageAge = Date().timeIntervalSince(message.timestamp)
-                    if messageAge < 60 && !persistedReadReceipts.contains(message.id) {
-                        hasUnreadMessages = true
-                    }
+            // Move selection and unread state together. Rewrite only the
+            // authenticated peer's rows, preserving local/system authorship
+            // and the destination's copy when both transports delivered it.
+            store.migrateConversation(from: .directPeer(sourcePeerID), to: destination)
+            if !aliasMessages.isEmpty {
+                for message in messages(for: peerID) where message.senderPeerID == sourcePeerID {
+                    store.upsertByID(message.withSenderPeerID(peerID), in: destination)
                 }
             }
-
-            // Migrate disappearing timer AFTER appending alias messages so expiration
-            // pruning and next-sweep scheduling cover the merged timeline.
             migrateDisappearingTimer?(sourcePeerID, peerID)
-
-            if hasUnreadMessages {
-                store.markUnread(.directPeer(peerID))
-            } else {
-                store.markRead(.directPeer(sourcePeerID))
+            if hasNewIncoming || sourceWasUnread {
+                hasUnreadMessages = true
+                store.markUnread(destination)
             }
-
-            store.removeConversation(.directPeer(sourcePeerID))
         }
 
         return hasUnreadMessages

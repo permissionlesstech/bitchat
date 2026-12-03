@@ -102,6 +102,13 @@ struct PaymentChipView: View {
         return wallet.isTokenClaimed(token)
     }
 
+    private var isPendingOfflineInWallet: Bool {
+        guard let token = paymentType.cashuToken else { return false }
+        return wallet.transactions.contains {
+            $0.tokenString == token && $0.direction == .received && $0.state == .pendingOffline
+        }
+    }
+
     private var fgColor: Color { palette.primary }
     private var bgColor: Color {
         palette.secondary.opacity(colorScheme == .dark ? 0.18 : 0.12)
@@ -210,10 +217,61 @@ struct PaymentChipView: View {
         .accessibilityLabel(Text(verbatim: accessibilityText))
     }
 
+    static func buildAccessibilityText(
+        typeLabel: String,
+        primaryLabel: String,
+        memo: String?,
+        isClaiming: Bool,
+        claimStatus: String?,
+        claimError: String?,
+        isAlreadyClaimed: Bool,
+        isPendingOfflineSwap: Bool = false,
+        isClaimableCashu: Bool
+    ) -> String {
+        var parts: [String] = ["\(typeLabel): \(primaryLabel)"]
+        if let memo, !memo.isEmpty {
+            parts.append(memo)
+        }
+        if isClaiming {
+            parts.append("Claiming")
+        } else if let claimError, !claimError.isEmpty {
+            parts.append("Error: \(claimError)")
+        } else if let claimStatus, !claimStatus.isEmpty {
+            parts.append(claimStatus)
+        } else if isPendingOfflineSwap {
+            parts.append("Saved offline, pending swap")
+        } else if isAlreadyClaimed {
+            parts.append(
+                String(
+                    localized: "cashu.chip.claimed",
+                    defaultValue: "Claimed in pocket wallet",
+                    comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet"
+                )
+            )
+        } else if isClaimableCashu {
+            parts.append(
+                String(
+                    localized: "cashu.chip.claim_action",
+                    defaultValue: "Claim",
+                    comment: "Short button label on a Cashu chip to claim into the built-in pocket wallet"
+                )
+            )
+        }
+        return parts.joined(separator: ", ")
+    }
+
     private var accessibilityText: String {
-        var text = "\(paymentType.label): \(primaryLabel)"
-        if let memoLabel { text += ", \(memoLabel)" }
-        return text
+        Self.buildAccessibilityText(
+            typeLabel: paymentType.label,
+            primaryLabel: primaryLabel,
+            memo: memoLabel,
+            isClaiming: isClaiming,
+            claimStatus: claimStatusText,
+            claimError: claimErrorText,
+            isAlreadyClaimed: isAlreadyInWallet,
+            isPendingOfflineSwap: isPendingOfflineInWallet,
+            isClaimableCashu: paymentType.cashuToken != nil
+        )
     }
 
     // MARK: - Actions

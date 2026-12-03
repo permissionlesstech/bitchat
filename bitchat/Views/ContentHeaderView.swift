@@ -62,6 +62,7 @@ struct ContentHeaderView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: ChromeMetrics.backChevronSize, weight: .semibold))
+                            .flipsForRightToLeftLayoutDirection(true)
                             .frame(width: 28, height: ChromeMetrics.iconTapSize)
                         VStack(alignment: .leading, spacing: 0) {
                             Text(placeTitle ?? String(localized: "tab.places", defaultValue: "Places", comment: "Back label to Places directory"))
@@ -235,8 +236,12 @@ struct ContentHeaderView: View {
 
             if case .location = locationChannelsModel.selectedChannel {
                 Button {
-                    withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                        showSidebar.toggle()
+                    if let onPeopleTap {
+                        onPeopleTap()
+                    } else {
+                        withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                            showSidebar.toggle()
+                        }
                     }
                 } label: {
                     StablePeerCountPill(

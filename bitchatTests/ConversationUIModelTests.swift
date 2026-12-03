@@ -27,12 +27,15 @@ private func makeChatViewModel(nickname: String) -> (viewModel: ChatViewModel, t
     let suiteName = "ConversationUIModelTests.\(UUID().uuidString)"
     let storage = UserDefaults(suiteName: suiteName) ?? .standard
     storage.removePersistentDomain(forName: suiteName)
+    let ud = UserDefaults(suiteName: "ConversationUIModelTests.ud.\(UUID().uuidString)")!
     let viewModel = ChatViewModel(
         keychain: keychain,
         idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
         identityManager: MockIdentityManager(keychain),
         transport: transport,
-        locationManager: LocationChannelManager(storage: storage)
+        locationManager: LocationChannelManager(storage: storage),
+        userDefaults: ud,
+        panicMediaWipe: {}
     )
     viewModel.nickname = nickname
     return (viewModel, transport)
@@ -340,7 +343,9 @@ struct ConversationUIModelTests {
 
         // The wipe reseeds every geohash identity and returns to the mesh,
         // which takes the retired key out of the memo too.
-        viewModel.panicClearAllData()
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            viewModel.panicClearAllData()
+        }
         #expect(await TestHelpers.waitUntil({ uiModel.ownGeoChatSender == nil }, timeout: TestConstants.settleTimeout))
         Self.show(geohash: Self.geohash, in: viewModel)
         let newHex = try Self.myGeoHex(viewModel)

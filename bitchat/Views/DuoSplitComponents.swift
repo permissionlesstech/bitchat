@@ -100,6 +100,7 @@ struct NearbyCockpitPane: View {
     @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appTheme) private var theme
+    @ScaledMetric(relativeTo: .body) private var topBarHeight: CGFloat = ChromeMetrics.barHeight
 
     @Binding var mode: NearbyCockpitMode
     @Binding var showSidebar: Bool
@@ -157,7 +158,7 @@ struct NearbyCockpitPane: View {
             if theme.usesGlassChrome {
                 bodyContent
                     .safeAreaInset(edge: .top, spacing: 0) {
-                        Color.clear.frame(height: ChromeMetrics.barHeight + 10)
+                        Color.clear.frame(height: topBarHeight + 10)
                     }
                     .overlay(alignment: .top) { topBar }
             } else {
@@ -178,6 +179,7 @@ struct PlaceFeedTrailingPane: View {
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appTheme) private var theme
+    @ScaledMetric(relativeTo: .body) private var scaledTopBarHeight: CGFloat = ChromeMetrics.barHeight
     @ThemedPalette private var palette
 
     let channel: GeohashChannel
@@ -185,7 +187,11 @@ struct PlaceFeedTrailingPane: View {
 
     @State private var isSearchPresented = false
     @State private var searchQuery = ""
-    @State private var topChromeHeight: CGFloat = ChromeMetrics.barHeight + 10
+    @State private var measuredTopChromeHeight: CGFloat?
+
+    private var topChromeHeight: CGFloat {
+        measuredTopChromeHeight ?? (scaledTopBarHeight + 10)
+    }
 
     var body: some View {
         let header = VStack(spacing: 0) {
@@ -275,7 +281,7 @@ struct PlaceFeedTrailingPane: View {
                     header
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                             if abs(topChromeHeight - height) > 0.5 {
-                                topChromeHeight = height
+                                measuredTopChromeHeight = height
                             }
                         }
                 }

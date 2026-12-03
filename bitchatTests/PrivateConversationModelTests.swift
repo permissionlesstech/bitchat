@@ -32,7 +32,9 @@ struct PrivateConversationModelTests {
             transport: transport,
             conversations: conversations,
             peerIdentityStore: peerIdentityStore,
-            locationManager: locationManager
+            locationManager: locationManager,
+            userDefaults: storage,
+            panicMediaWipe: {}
         )
         let model = PrivateConversationModel(
             chatViewModel: vm,

@@ -35,7 +35,7 @@ struct PrivateMediaReconnectRetryLimits: Equatable {
 /// testable (see `ChatMediaTransferCoordinatorContextTests`) and makes its
 /// true dependencies explicit.
 @MainActor
-protocol ChatMediaTransferContext: ChatIdentityContext {
+protocol ChatMediaTransferContext: ChatIdentityContext, Sendable {
     // MARK: Composition state
     var canSendMediaInCurrentContext: Bool { get }
     var selectedPrivateChatPeer: PeerID? { get }
@@ -103,13 +103,13 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
 
     // MARK: Encrypted remote media (Blossom over Nostr for remote DMs & groups)
     func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool
-    func currentNostrIdentityForMedia() -> NostrIdentity?
+    func currentNostrIdentityForMedia(to peerID: PeerID) -> NostrIdentity?
     func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID)
 }
 
 extension ChatMediaTransferContext {
     func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool { !peerID.isGroup }
-    func currentNostrIdentityForMedia() -> NostrIdentity? { nil }
+    func currentNostrIdentityForMedia(to peerID: PeerID) -> NostrIdentity? { nil }
     func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID) {}
 }
 
@@ -118,7 +118,7 @@ extension ChatViewModel: ChatMediaTransferContext {
     // `myPeerID`, `activeChannel`, `nicknameForPeer(_:)`,
     // `currentPublicSender()`,
     // `appendPublicMessage(_:to:)`, `removeMessage(withID:cleanupFile:)`,
-    // `addSystemMessage(_:)`, `notifyUIChanged()`,
+    // `addSystemMessage(_:)`,
     // `updateMessageDeliveryStatus(_:status:)`, `normalizedContentKey(_:)`,
     // and `recordContentKey(_:timestamp:)` are shared requirements with the
     // other contexts or satisfied by existing `ChatViewModel` members. The
@@ -209,21 +209,16 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool {
         guard !peerID.isGroup else { return false }
-        if meshService.isPeerConnected(peerID) || meshService.isPeerReachable(peerID) {
-            return true
-        }
-        // Only switch to encrypted Blossom over Nostr when the network gate is
-        // active and this peer actually has a direct Nostr route; otherwise keep
-        // the local BLE Noise media path (including offline BLE-only peers).
-        guard NetworkActivationService.shared.activationAllowed,
-              hasDirectNostrRoute(for: peerID) else {
-            return true
-        }
-        return false
+        // A peer can stay in the mesh reachability cache after its link drops.
+        // An indirect path needs an established session to take precedence
+        // over an available remote media route.
+        return meshService.isPeerConnected(peerID)
+            || (meshService.isPeerReachable(peerID) && meshService.canDeliverSecurely(to: peerID))
     }
 
-    func currentNostrIdentityForMedia() -> NostrIdentity? {
-        guard NetworkActivationService.shared.activationAllowed else { return nil }
+    func currentNostrIdentityForMedia(to peerID: PeerID) -> NostrIdentity? {
+        guard NetworkActivationService.shared.activationAllowed,
+              peerID.isGroup || hasDirectNostrRoute(for: peerID) else { return nil }
         return try? idBridge.getCurrentNostrIdentity()
     }
 
