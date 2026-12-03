@@ -1653,17 +1653,22 @@ struct AppArchitectureTests {
         #expect(runtime.chatViewModel.networkActivationAllowed)
 
         // Simulate background -> brief unlock -> lock again -> unlock again
-        // before Tor finishes bootstrapping.
+        // before Tor finishes bootstrapping. Stale sessions must be rebuilt on
+        // foreground entry *before* Tor becomes ready so post-ready requests are
+        // never cancelled by a late invalidateAndCancel().
         runtime.handleScenePhaseChange(.background)
         runtime.handleScenePhaseChange(.active)
         await waitUntil { pendingContinuations.count == 1 }
+        #expect(rebuildCount == 1)
 
         runtime.handleScenePhaseChange(.background)
         runtime.handleScenePhaseChange(.active)
         await waitUntil { pendingContinuations.count == 2 }
+        #expect(rebuildCount == 2)
 
         // Even if both Tor readiness waiters resolve `true`, the first task was
-        // cancelled on backgrounding so only the active foreground task reconnects.
+        // cancelled on backgrounding so only the active foreground task reconnects,
+        // and neither task rebuilds TorURLSession after Tor becomes ready.
         let continuations = pendingContinuations
         pendingContinuations.removeAll()
         for continuation in continuations {
@@ -1673,7 +1678,7 @@ struct AppArchitectureTests {
         await waitUntil { resetCount == 1 }
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        #expect(rebuildCount == 1)
+        #expect(rebuildCount == 2)
         #expect(resetCount == 1)
     }
 
@@ -1723,6 +1728,127 @@ struct AppArchitectureTests {
         runtime.handleScenePhaseChange(.active)
 
         #expect(foregroundEvents == [false, true])
+    }
+    #endif
+
+    #if os(macOS)
+    @Test("AppRuntime macOS wake rebuilds TorURLSession before awaiting Tor readiness")
+    @MainActor
+    func appRuntimeMacSystemWakeRebuildsSessionBeforeTorReady() async {
+        let locationManager = makeArchitectureLocationManager()
+        var disconnectCount = 0
+        var rebuildCount = 0
+        var dormantCount = 0
+        var ensureForegroundCount = 0
+        var resetCount = 0
+        var pendingContinuations: [CheckedContinuation<Bool, Never>] = []
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { true },
+            torIsAutoStartAllowed: { true },
+            performMediaMaintenance: {},
+            activationAllowed: { true },
+            userTorEnabled: { true },
+            disconnectNostrRelays: { disconnectCount += 1 },
+            resetAllNostrConnections: { resetCount += 1 },
+            rebuildTorURLSession: { rebuildCount += 1 },
+            torGoDormantOnBackground: { dormantCount += 1 },
+            torEnsureRunningOnForeground: { ensureForegroundCount += 1 },
+            torAwaitReady: { _ in
+                await withCheckedContinuation { continuation in
+                    pendingContinuations.append(continuation)
+                }
+            }
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps,
+            transport: MockTransport()
+        )
+        #expect(runtime.chatViewModel.networkActivationAllowed)
+
+        runtime.handleMacSystemWake()
+        await waitUntil { pendingContinuations.count == 1 }
+
+        #expect(disconnectCount == 1)
+        #expect(rebuildCount == 1)
+        #expect(dormantCount == 1)
+        #expect(ensureForegroundCount == 1)
+        #expect(resetCount == 0)
+
+        let continuation = pendingContinuations.removeFirst()
+        continuation.resume(returning: true)
+        await waitUntil { resetCount == 1 }
+
+        // Must not rebuild again after Tor becomes ready (would cancel freshly-started requests).
+        #expect(rebuildCount == 1)
+        #expect(resetCount == 1)
+    }
+
+    @Test("AppRuntime macOS wake direct mode rebuilds TorURLSession before reconnecting relays")
+    @MainActor
+    func appRuntimeMacSystemWakeDirectModeRebuildsSessionAndReconnects() async {
+        let locationManager = makeArchitectureLocationManager()
+        var events: [String] = []
+        var dormantCount = 0
+        var ensureForegroundCount = 0
+        var awaitReadyCount = 0
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { true },
+            performMediaMaintenance: {},
+            activationAllowed: { true },
+            userTorEnabled: { false },
+            disconnectNostrRelays: { events.append("disconnect") },
+            resetAllNostrConnections: { events.append("reset") },
+            rebuildTorURLSession: { events.append("rebuild") },
+            torGoDormantOnBackground: { dormantCount += 1 },
+            torEnsureRunningOnForeground: { ensureForegroundCount += 1 },
+            torAwaitReady: { _ in
+                awaitReadyCount += 1
+                return true
+            }
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps,
+            transport: MockTransport()
+        )
+        #expect(runtime.chatViewModel.networkActivationAllowed)
+
+        runtime.handleMacSystemWake()
+
+        #expect(events == ["disconnect", "rebuild", "reset"])
+        #expect(dormantCount == 0)
+        #expect(ensureForegroundCount == 0)
+        #expect(awaitReadyCount == 0)
     }
     #endif
 

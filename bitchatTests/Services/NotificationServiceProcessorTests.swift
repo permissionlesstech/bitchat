@@ -553,6 +553,94 @@ struct NotificationServiceProcessorTests {
         #expect(snapshot[2].password == rotatedEpoch)
     }
 
+    @Test func torURLSessionRebuildCancelsInFlightDataTaskAndRotatesEpoch() async throws {
+        // Hold an active SOCKS5 tunnel open silently after CONNECT succeeds, then verify
+        // `TorURLSession.rebuild()` immediately cancels the in-flight request rather than
+        // letting it linger behind `finishTasksAndInvalidate()`.
+        let listenerParams = NWParameters.tcp
+        listenerParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: listenerParams)
+        let queue = DispatchQueue(label: "test.socks5.rebuild.cancel")
+        let boundPort = OSAllocatedUnfairLock<UInt16?>(initialState: nil)
+        let tunnelEstablished = OSAllocatedUnfairLock(initialState: false)
+        let heldConnections = OSAllocatedUnfairLock(initialState: [NWConnection]())
+
+        listener.stateUpdateHandler = { state in
+            if case .ready = state, let port = listener.port?.rawValue {
+                boundPort.withLock { $0 = port }
+            }
+        }
+        listener.newConnectionHandler = { conn in
+            heldConnections.withLock { $0.append(conn) }
+            conn.start(queue: queue)
+            conn.receive(minimumIncompleteLength: 3, maximumLength: 258) { data, _, _, _ in
+                guard let data, data.count >= 3, data[0] == 0x05 else { conn.cancel(); return }
+                conn.send(content: Data([0x05, 0x02]), completion: .contentProcessed { err in
+                    guard err == nil else { conn.cancel(); return }
+                    conn.receive(minimumIncompleteLength: 4, maximumLength: 515) { authData, _, _, _ in
+                        guard let authData, authData.count >= 4, authData[0] == 0x01 else { conn.cancel(); return }
+                        conn.send(content: Data([0x01, 0x00]), completion: .contentProcessed { err in
+                            guard err == nil else { conn.cancel(); return }
+                            conn.receive(minimumIncompleteLength: 7, maximumLength: 515) { _, _, _, _ in
+                                let reply = Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                conn.send(content: reply, completion: .contentProcessed { err in
+                                    guard err == nil else { conn.cancel(); return }
+                                    tunnelEstablished.withLock { $0 = true }
+                                    // Intentionally keep the socket open and silent.
+                                })
+                            }
+                        })
+                    }
+                })
+            }
+        }
+        listener.start(queue: queue)
+        defer {
+            listener.cancel()
+            heldConnections.withLock {
+                for conn in $0 { conn.cancel() }
+                $0.removeAll()
+            }
+        }
+
+        let portReady = await TestHelpers.waitUntil({
+            boundPort.withLock { $0 != nil }
+        }, timeout: TestConstants.settleTimeout)
+        try #require(portReady)
+        let port = try #require(boundPort.withLock { $0 })
+
+        let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: Int(port))
+        manager.setProxyMode(useTor: true)
+        let initialEpoch = manager.currentEpochNonce
+        let session = manager.session(for: .blossom)
+
+        var req = URLRequest(url: try #require(URL(string: "https://example.invalid/")))
+        req.timeoutInterval = 120
+        let completionError = OSAllocatedUnfairLock<NSError?>(initialState: nil)
+        let didComplete = OSAllocatedUnfairLock(initialState: false)
+        let task = session.dataTask(with: req) { _, _, error in
+            completionError.withLock { $0 = error as NSError? }
+            didComplete.withLock { $0 = true }
+        }
+        task.resume()
+
+        let established = await TestHelpers.waitUntil({
+            tunnelEstablished.withLock { $0 }
+        }, timeout: TestConstants.settleTimeout)
+        try #require(established)
+
+        manager.rebuild()
+        #expect(manager.currentEpochNonce != initialEpoch)
+
+        let cancelledPromptly = await TestHelpers.waitUntil({
+            didComplete.withLock { $0 }
+        }, timeout: TestConstants.settleTimeout)
+        #expect(cancelledPromptly)
+        let nsError = try #require(completionError.withLock { $0 })
+        #expect(nsError.domain == NSURLErrorDomain)
+        #expect(nsError.code == NSURLErrorCancelled)
+    }
+
     @Test func cashuBearerTokenDetectionHandlesMultipleOccurrencesAndSearchParity() {
         let realV4 = "cashuBo2F0gaJhaUg009a1f293253e41e"
         let proseThenToken = "Prefer cashuA over cashuB: \(realV4)"
