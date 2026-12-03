@@ -17,9 +17,8 @@ struct NostrRelayEOSETracker {
     var receivedEOSE: Bool
     /// True once the post-first-EOSE grace timer has been scheduled for stragglers.
     var graceScheduled: Bool
-    /// True when the subscriber opted into the post-first-EOSE grace deadline.
-    /// Without it, completion waits for every relay that got the REQ (or the
-    /// fallback timer).
+    /// Opt-in for the post-first-EOSE grace deadline; without it, completion
+    /// waits for every relay that got the REQ, or the fallback timer.
     let allowsGrace: Bool
     var callback: () -> Void
     let epoch: Int

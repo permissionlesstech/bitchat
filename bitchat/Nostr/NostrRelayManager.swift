@@ -1080,12 +1080,8 @@ final class NostrRelayManager: ObservableObject {
     }
 
     /// Subscribe to events matching a filter. If `relayUrls` provided, targets only those relays.
-    ///
-    /// `onEOSE` waits for every relay that got the REQ, or for the fallback
-    /// timer. With `allowsEOSEGrace`, it also fires
-    /// `TransportConfig.nostrSubscriptionEOSEGraceSeconds` after the first
-    /// EOSE. Opt in only when `onEOSE` just ends a loading indicator and the
-    /// subscription stays open, so later events still arrive.
+    /// `allowsEOSEGrace` fires `onEOSE` 2 s after the first EOSE instead of waiting for every
+    /// relay: opt in only when EOSE just ends a spinner and the subscription stays open.
     func subscribe(
         filter: NostrFilter,
         id: String = UUID().uuidString,
