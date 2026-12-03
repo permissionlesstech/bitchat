@@ -35,6 +35,14 @@ final class GroupStore: ObservableObject {
         let epoch: UInt32
     }
 
+    /// The key of an epoch the group has left. Kept for a limited time so a
+    /// copy sealed before a roster change can still be opened. Never used to seal.
+    private struct RetiredKey: Codable, Sendable {
+        let epoch: UInt32
+        let key: Data
+        let retiredAt: Date
+    }
+
     /// An epoch floor without a group key, roster, or conversation history.
     private struct RemovedMembership: Codable, Sendable {
         let groupID: Data
@@ -112,6 +120,8 @@ final class GroupStore: ObservableObject {
     private var lastPersistenceEnabled: Bool
     private var cachedEncryptionKey: SymmetricKey?
     private var keyCache: [Data: Data] = [:]
+    /// Retired keys per group, oldest first. An empty list caches a keychain miss.
+    private var retiredKeysByGroupID: [Data: [RetiredKey]] = [:]
     private var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:]
     private var locallyParticipatedGroupIDs: Set<Data> = []
     private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
@@ -242,6 +252,13 @@ final class GroupStore: ObservableObject {
         }
         keyCache[groupID] = fetched
         return fetched
+    }
+
+    /// The key of an older `epoch` of `groupID`, if the group left that epoch
+    /// at most `GroupOutboxStore.messageTTLSeconds` ago, the longest a queued
+    /// copy sealed before a roster change can wait. Only for opening messages.
+    func retiredKey(forGroupID groupID: Data, epoch: UInt32, at now: Date) -> Data? {
+        liveRetiredKeys(forGroupID: groupID, at: now).first { $0.epoch == epoch }?.key
     }
 
     /// Returns a member's x-only Nostr pubkey (64-hex) ONLY when that exact member
@@ -405,6 +422,13 @@ final class GroupStore: ObservableObject {
             )
             return false
         }
+        // Only a newer epoch retires the old key. A same-epoch replacement
+        // (concurrent rotations) keeps no copy of the losing key.
+        var retiringKey: RetiredKey?
+        if let existingIndex, group.epoch > groups[existingIndex].epoch,
+           let previousKey = self.key(forGroupID: group.groupID) {
+            retiringKey = RetiredKey(epoch: groups[existingIndex].epoch, key: previousKey, retiredAt: Date())
+        }
         if PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             guard keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID)) else {
                 SecureLogger.error("Failed to store group key in keychain", category: .security)
@@ -413,6 +437,9 @@ final class GroupStore: ObservableObject {
         }
         removedMemberships.removeAll { $0.groupID == group.groupID }
         keyCache[group.groupID] = key
+        if let retiringKey {
+            retire(retiringKey, groupID: group.groupID)
+        }
         var sanitized = group
         reconcileVerifiedBindings(for: &sanitized)
         reconcilePendingKeyDeliveries(for: sanitized)
@@ -575,10 +602,12 @@ final class GroupStore: ObservableObject {
         }
         groups.removeAll { $0.groupID == groupID }
         keyCache.removeValue(forKey: groupID)
+        retiredKeysByGroupID.removeValue(forKey: groupID)
         verifiedMemberBindingsByGroupID.removeValue(forKey: groupID)
         locallyParticipatedGroupIDs.remove(groupID)
         pendingKeyDeliveriesByGroupID.removeValue(forKey: groupID)
         _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: groupID))
+        _ = keychain.deleteIdentityKey(forKey: Self.retiredKeysKeychainKey(for: groupID))
         persist()
     }
 
@@ -594,11 +623,13 @@ final class GroupStore: ObservableObject {
         removedGroupIDsWhileUnavailable.removeAll()
         for group in groups {
             _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: group.groupID))
+            _ = keychain.deleteIdentityKey(forKey: Self.retiredKeysKeychainKey(for: group.groupID))
         }
         _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
         cachedEncryptionKey = nil
         groups.removeAll()
         keyCache.removeAll()
+        retiredKeysByGroupID.removeAll()
         removedMemberships.removeAll()
         verifiedMemberBindingsByGroupID.removeAll()
         locallyParticipatedGroupIDs.removeAll()
@@ -614,6 +645,59 @@ final class GroupStore: ObservableObject {
 
     private nonisolated static func keychainKey(for groupID: Data) -> String {
         "groupKey-\(groupID.hexEncodedString())"
+    }
+
+    private nonisolated static func retiredKeysKeychainKey(for groupID: Data) -> String {
+        "groupRetiredKeys-\(groupID.hexEncodedString())"
+    }
+
+    private func retire(_ retired: RetiredKey, groupID: Data) {
+        var keys = liveRetiredKeys(forGroupID: groupID, at: retired.retiredAt).filter { $0.epoch != retired.epoch }
+        keys.append(retired)
+        // Every roster change rotates the key, so one burst of invites can
+        // retire up to `maxMembers` keys. The age limit is the real bound.
+        if keys.count > BitchatGroup.maxMembers {
+            keys.removeFirst(keys.count - BitchatGroup.maxMembers)
+        }
+        storeRetiredKeys(keys, forGroupID: groupID)
+    }
+
+    private func liveRetiredKeys(forGroupID groupID: Data, at now: Date) -> [RetiredKey] {
+        let stored = loadRetiredKeys(forGroupID: groupID)
+        let live = stored.filter { abs(now.timeIntervalSince($0.retiredAt)) <= GroupOutboxStore.messageTTLSeconds }
+        if live.count != stored.count {
+            storeRetiredKeys(live, forGroupID: groupID)
+        }
+        return live
+    }
+
+    private func loadRetiredKeys(forGroupID groupID: Data) -> [RetiredKey] {
+        if let cached = retiredKeysByGroupID[groupID] {
+            return cached
+        }
+        guard PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else { return [] }
+        switch keychain.getIdentityKeyWithResult(forKey: Self.retiredKeysKeychainKey(for: groupID)) {
+        case .success(let data):
+            let decoded = (try? JSONDecoder().decode([RetiredKey].self, from: data)) ?? []
+            retiredKeysByGroupID[groupID] = decoded
+            return decoded
+        case .itemNotFound:
+            retiredKeysByGroupID[groupID] = []
+            return []
+        case .accessDenied, .deviceLocked, .authenticationFailed, .otherError:
+            return []
+        }
+    }
+
+    private func storeRetiredKeys(_ keys: [RetiredKey], forGroupID groupID: Data) {
+        retiredKeysByGroupID[groupID] = keys
+        guard PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else { return }
+        let keychainKey = Self.retiredKeysKeychainKey(for: groupID)
+        if keys.isEmpty {
+            _ = keychain.deleteIdentityKey(forKey: keychainKey)
+        } else if let data = try? JSONEncoder().encode(keys) {
+            _ = keychain.saveIdentityKey(data, forKey: keychainKey)
+        }
     }
 
     /// Structural invariants every stored group satisfies: a well-sized ID,
@@ -719,6 +803,7 @@ final class GroupStore: ObservableObject {
             _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
             for group in groups {
                 _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: group.groupID))
+                _ = keychain.deleteIdentityKey(forKey: Self.retiredKeysKeychainKey(for: group.groupID))
             }
             if let fileURL = fileStore.fileURL {
                 AppSupportFileStore.performOffMain {
@@ -730,6 +815,9 @@ final class GroupStore: ObservableObject {
             for group in groups {
                 if let key = keyCache[group.groupID] {
                     _ = keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID))
+                }
+                if let retired = retiredKeysByGroupID[group.groupID] {
+                    storeRetiredKeys(retired, forGroupID: group.groupID)
                 }
             }
             persist()

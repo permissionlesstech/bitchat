@@ -1508,4 +1508,103 @@ struct ChatGroupCoordinatorContextTests {
         coord.sendGroupMessage("hello?", to: unknownGroupPeer)
         #expect(ctx.appendedMessages.count >= messagesBefore)
     }
+
+    // MARK: Copies sealed before a rotation
+
+    /// A message from `member`, sealed at `epoch` with `key`.
+    private func memberMessage(_ content: String, epoch: UInt32, key: Data) throws -> Data {
+        try GroupCrypto.sealMessage(
+            content: content,
+            messageID: "msg-\(content)",
+            senderNickname: member.nickname,
+            senderSigningKey: member.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            groupID: groupID,
+            epoch: epoch,
+            key: key,
+            sign: member.sign
+        )
+    }
+
+    private func rotate(_ coordinator: ChatGroupCoordinator, members: [GroupMember]) throws {
+        let rotation = try creatorState(epoch: joinedEpoch + 1, members: members, key: Data(repeating: 0x5A, count: 32))
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: rotation)
+    }
+
+    @Test
+    func messageSealedBeforeARotationIsShownAfterTheRotation() throws {
+        let (context, coordinator, _) = try makeJoinedGroup()
+        try rotate(coordinator, members: [creator.member, member.member, me.member])
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 1)
+
+        // The member sealed this before it learned about the rotation.
+        let late = try memberMessage("sealed before the rotation", epoch: joinedEpoch, key: groupKey)
+        coordinator.handleGroupMessagePayload(late, timestamp: Date(), viaNostr: true)
+
+        #expect(context.appendedMessages.map(\.message.content) == ["sealed before the rotation"])
+    }
+
+    @Test
+    func messageSealedBeforeARotationByARemovedMemberIsDropped() throws {
+        let (context, coordinator, _) = try makeJoinedGroup()
+        try rotate(coordinator, members: [creator.member, me.member])
+
+        let late = try memberMessage("from a removed member", epoch: joinedEpoch, key: groupKey)
+        coordinator.handleGroupMessagePayload(late, timestamp: Date(), viaNostr: true)
+
+        #expect(context.appendedMessages.isEmpty)
+    }
+
+    @Test
+    func messageSealedBeforeIJoinedIsDropped() throws {
+        // I join at the later epoch and never held the earlier key.
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context)
+        context.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+        let invite = try creatorState(
+            epoch: joinedEpoch + 1,
+            members: [creator.member, member.member, me.member],
+            key: Data(repeating: 0x5A, count: 32)
+        )
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: invite)
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 1)
+
+        let before = try memberMessage("before I joined", epoch: joinedEpoch, key: groupKey)
+        coordinator.handleGroupMessagePayload(before, timestamp: Date(), viaNostr: true)
+
+        #expect(context.appendedMessages.isEmpty)
+    }
+
+    @Test
+    func retiredKeyOpensOldCopiesOnlyForTheOutboxLifetime() throws {
+        var clockNow = Date()
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context, now: { clockNow })
+        context.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+        let members = [creator.member, member.member, me.member]
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: try creatorState(epoch: joinedEpoch, members: members, key: groupKey))
+        try rotate(coordinator, members: members)
+        let retiredAt = Date()
+
+        clockNow = retiredAt.addingTimeInterval(GroupOutboxStore.messageTTLSeconds - 60)
+        coordinator.handleGroupMessagePayload(try memberMessage("almost a day late", epoch: joinedEpoch, key: groupKey), timestamp: Date())
+        clockNow = retiredAt.addingTimeInterval(GroupOutboxStore.messageTTLSeconds + 60)
+        coordinator.handleGroupMessagePayload(try memberMessage("over a day late", epoch: joinedEpoch, key: groupKey), timestamp: Date())
+
+        #expect(context.appendedMessages.map(\.message.content) == ["almost a day late"])
+    }
+
+    @Test
+    func oldEpochCopyThatDoesNotOpenIsDroppedNotBuffered() throws {
+        let (context, coordinator, _) = try makeJoinedGroup()
+        try rotate(coordinator, members: [creator.member, member.member, me.member])
+
+        // Right epoch number, but sealed with a key this group never had.
+        let forged = try memberMessage("wrong key", epoch: joinedEpoch, key: Data(repeating: 0xEE, count: 32))
+        let handled = coordinator.handleGroupMessagePayload(forged, timestamp: Date(), viaNostr: true)
+
+        #expect(handled) // false would mean it was buffered for a key sync
+        #expect(context.appendedMessages.isEmpty)
+        #expect(context.meshKeyUpdates.isEmpty)
+    }
 }

@@ -1036,9 +1036,17 @@ final class ChatGroupCoordinator {
             )))
             return false
         }
+        // A copy sealed before a roster change we already applied: the sender
+        // may have queued it offline, or it arrived after the key update. Open
+        // it with that epoch's retired key while one is kept. The roster check
+        // below still uses the current roster, so removed members stay out.
+        var retiredEpochKey: Data?
         if envelope.epoch < group.epoch {
-            SecureLogger.debug("Dropping stale group message with epoch \(envelope.epoch) (current \(group.epoch))", category: .encryption)
-            return true
+            retiredEpochKey = context.groupStore.retiredKey(forGroupID: group.groupID, epoch: envelope.epoch, at: currentNow)
+            guard retiredEpochKey != nil else {
+                SecureLogger.debug("Dropping stale group message with epoch \(envelope.epoch) (current \(group.epoch))", category: .encryption)
+                return true
+            }
         }
         if envelope.epoch > group.epoch {
             if !isDrainingBufferedMessages {
@@ -1057,12 +1065,15 @@ final class ChatGroupCoordinator {
             }
             return false
         }
-        guard let key = context.groupStore.key(forGroupID: group.groupID) else { return false }
+        guard let key = retiredEpochKey ?? context.groupStore.key(forGroupID: group.groupID) else { return false }
 
         let plaintext: GroupMessagePlaintext
         do {
             plaintext = try GroupCrypto.openMessage(envelope, key: key)
         } catch GroupCryptoError.decryptionFailed {
+            // A key sync only brings the current key, so an old-epoch copy
+            // that does not open is dropped, not buffered.
+            guard retiredEpochKey == nil else { return true }
             if !isDrainingBufferedMessages {
                 SecureLogger.info(
                     "Buffering undecryptable group message at epoch \(envelope.epoch); requesting key sync",
