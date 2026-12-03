@@ -125,23 +125,30 @@ final class ConversationUIModel {
     }
 
     func formatMessage(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme? = nil) -> AttributedString {
-        _ = verifiedRenderRevision
+        readFormattedRowInputs()
         return chatViewModel.formatMessageAsText(message, colorScheme: colorScheme, theme: theme)
     }
 
     func formatMessageHeader(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme? = nil) -> AttributedString {
-        _ = verifiedRenderRevision
+        readFormattedRowInputs()
         return chatViewModel.formatMessageHeader(message, colorScheme: colorScheme, theme: theme)
     }
 
     func formatMessageBody(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme? = nil) -> AttributedString {
-        _ = verifiedRenderRevision
+        readFormattedRowInputs()
         return chatViewModel.formatMessageBody(message, colorScheme: colorScheme, theme: theme)
     }
 
     func formatModernSenderName(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme? = nil) -> AttributedString {
-        _ = verifiedRenderRevision
+        readFormattedRowInputs()
         return chatViewModel.formatModernSenderName(message, colorScheme: colorScheme, theme: theme)
+    }
+
+    /// Tracked inputs of a formatted row: the verified seal, and my nickname,
+    /// which decides the mention highlight.
+    private func readFormattedRowInputs() {
+        _ = verifiedRenderRevision
+        _ = currentNickname
     }
 
     func colorForSenderName(_ senderName: String, isDark: Bool) -> Color {

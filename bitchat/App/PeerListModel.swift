@@ -410,10 +410,11 @@ final class PeerListModel {
             }
             .store(in: &cancellables)
 
+        // Mesh rows too: verified group bindings give a peer a Nostr route.
         chatViewModel.groupStore.$groups
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh([.groups, .inbox])
+                self?.setNeedsRefresh([.mesh, .groups, .inbox])
             }
             .store(in: &cancellables)
 
@@ -473,6 +474,15 @@ final class PeerListModel {
                     sections.insert(.inbox)
                 }
                 self.setNeedsRefresh(sections)
+            }
+            .store(in: &cancellables)
+
+        // Counts of sampled geohashes (Places rows) change with no roster
+        // publish; the tracker signals them only with `objectWillChange`.
+        chatViewModel.participantTracker.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.geohashParticipantRevision &+= 1
             }
             .store(in: &cancellables)
 
