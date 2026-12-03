@@ -60,6 +60,7 @@ struct BitchatApp: App {
         // first-launch defaults or initialize networking, so 1.x upgrades keep
         // their existing Tor and RAM-only posture until the user chooses a mode.
         PrivacyModeSettings.migrateLegacyInstallIfNeeded()
+        AppLanguageSettings.migrateLegacyOverrideIfNeeded()
         let initialRuntime = AppRuntime()
         #if os(iOS)
         AppDelegate.registeredRuntime = initialRuntime

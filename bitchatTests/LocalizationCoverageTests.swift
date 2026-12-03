@@ -370,8 +370,15 @@ struct LocalizationCoverageTests {
 
     private static let mainCatalogPath = "bitchat/Localizable.xcstrings"
     private static let pluralsCatalogPath = "bitchat/Resources/LocalizablePlurals.xcstrings"
+    private static let infoPlistCatalogPath = "bitchat/Resources/InfoPlist.xcstrings"
     private static let shareExtensionCatalogPath =
         "bitchatShareExtension/Localization/Localizable.xcstrings"
+    private static let nonLatinLocales: Set<String> = [
+        "am", "ar", "be", "bg", "bn", "ckb", "el", "fa", "gu", "he",
+        "hi", "ja", "ka", "kk", "km", "kn", "ko", "ml", "mr", "my",
+        "ne", "pa", "ps", "ru", "si", "sr", "ta", "te", "th", "uk",
+        "ur", "zh-HK", "zh-Hans", "zh-Hant"
+    ]
 
     /// Ensures `LocalizablePlurals.xcstrings` stays strictly in sync with all
     /// plural/substitution entries in `bitchat/Localizable.xcstrings`.
@@ -451,10 +458,6 @@ struct LocalizationCoverageTests {
     /// non-English locales just to satisfy locale coverage checks.
     @Test func noUntranslatedEnglishPlaceholdersInMainCatalog() throws {
         let mainStrings = try Self.loadStrings(Self.mainCatalogPath)
-        let nonLatinLocales: Set<String> = [
-            "ar", "bn", "fa", "he", "hi", "ja", "ko", "ne",
-            "ru", "ta", "th", "uk", "ur", "zh-Hans", "zh-Hant"
-        ]
         let allowedVerbatimKeys: Set<String> = [
             "app_info.app_name",
             "app_info.settings.relays.placeholder",
@@ -495,7 +498,7 @@ struct LocalizationCoverageTests {
                 continue
             }
 
-            let matchingNonLatin = nonLatinLocales.sorted().filter { locale in
+            let matchingNonLatin = Self.nonLatinLocales.sorted().filter { locale in
                 guard let unit = (locs[locale] as? [String: Any])?["stringUnit"] as? [String: Any],
                       let value = unit["value"] as? String
                 else { return false }
@@ -512,6 +515,78 @@ struct LocalizationCoverageTests {
             """
             Untranslated English placeholders found in non-Latin locales:
             \(offenders.joined(separator: "\n"))
+            """
+        )
+    }
+
+    @Test func infoPlistCatalogCoversAllUsageDescriptionsAndLocales() throws {
+        let plistURL = Self.repoRoot.appendingPathComponent("bitchat/Info.plist")
+        let plistData = try Data(contentsOf: plistURL)
+        let plist = try #require(
+            try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any]
+        )
+        let usageKeys = plist.keys.filter { $0.hasSuffix("UsageDescription") }.sorted()
+        #expect(!usageKeys.isEmpty)
+
+        let main = try Self.loadCatalog(Self.mainCatalogPath)
+        let infoCatalog = try Self.loadCatalog(Self.infoPlistCatalogPath)
+        let infoStrings = try Self.loadStrings(Self.infoPlistCatalogPath)
+
+        #expect(
+            infoCatalog.allLocales == main.allLocales,
+            "InfoPlist.xcstrings locales drifted from Localizable.xcstrings"
+        )
+
+        for key in usageKeys {
+            let locales = infoCatalog.coverage[key] ?? []
+            let missing = main.allLocales.subtracting(locales).sorted()
+            #expect(missing.isEmpty, "InfoPlist key \(key) missing locales: \(missing.joined(separator: ", "))")
+
+            let plistEn = try #require(plist[key] as? String)
+            let locs = try #require((infoStrings[key] as? [String: Any])?["localizations"] as? [String: Any])
+            let catalogEn = try #require(
+                ((locs["en"] as? [String: Any])?["stringUnit"] as? [String: Any])?["value"] as? String
+            )
+            #expect(catalogEn == plistEn, "InfoPlist.xcstrings 'en' value for \(key) drifted from Info.plist")
+
+            let enNormalized = plistEn.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let verbatimNonLatin = Self.nonLatinLocales.sorted().filter { locale in
+                guard let unit = (locs[locale] as? [String: Any])?["stringUnit"] as? [String: Any],
+                      let value = unit["value"] as? String
+                else { return false }
+                return value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == enNormalized
+            }
+            #expect(
+                verbatimNonLatin.isEmpty,
+                "InfoPlist key \(key) has untranslated English in: \(verbatimNonLatin.joined(separator: ", "))"
+            )
+        }
+    }
+
+    @Test func projectKnownRegionsMatchMainCatalogLocales() throws {
+        let project = try String(
+            contentsOf: Self.repoRoot.appendingPathComponent("bitchat.xcodeproj/project.pbxproj"),
+            encoding: .utf8
+        )
+        let start = try #require(project.range(of: "knownRegions = ("))
+        let end = try #require(project.range(of: ");", range: start.upperBound..<project.endIndex))
+        let regions = Set(
+            project[start.upperBound..<end.lowerBound]
+                .split(separator: ",")
+                .map {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                }
+                .filter { !$0.isEmpty && $0 != "Base" }
+        )
+
+        let main = try Self.loadCatalog(Self.mainCatalogPath)
+        #expect(
+            regions == main.allLocales,
+            """
+            project.pbxproj knownRegions drifted from Localizable.xcstrings — \
+            missing: \(main.allLocales.subtracting(regions).sorted()), \
+            extra: \(regions.subtracting(main.allLocales).sorted())
             """
         )
     }
@@ -580,10 +655,36 @@ struct LocalizationCoverageTests {
         #expect(AppLanguageSettings.endonym(for: "en") == "English")
         #expect(AppLanguageSettings.endonym(for: "de") == "Deutsch")
         #expect(AppLanguageSettings.endonym(for: "es") == "Español")
+        #expect(AppLanguageSettings.endonym(for: "es-419") == "Español (Latinoamérica)")
         #expect(AppLanguageSettings.endonym(for: "fr") == "Français")
         #expect(AppLanguageSettings.endonym(for: "pt-BR") == "Português (Brasil)")
+        #expect(AppLanguageSettings.endonym(for: "pt-PT") == "Português (Portugal)")
+        #expect(AppLanguageSettings.endonym(for: "pt") == "Português (Portugal)")
+        #expect(AppLanguageSettings.endonym(for: "ka") == "ქართული")
+        #expect(AppLanguageSettings.endonym(for: "sw") == "Kiswahili")
+        #expect(AppLanguageSettings.endonym(for: "my") == "မြန်မာ")
+        #expect(AppLanguageSettings.endonym(for: "am") == "አማርኛ")
+        #expect(AppLanguageSettings.endonym(for: "zh-HK") == "中文（香港）")
         #expect(AppLanguageSettings.endonym(for: "ru") == "Русский")
         #expect(AppLanguageSettings.endonym(for: "vi") == "Tiếng Việt")
+    }
+
+    @Test func portugueseUsesExplicitRegionalCodeAndMigratesLegacyOverride() throws {
+        let main = try Self.loadCatalog(Self.mainCatalogPath)
+        #expect(main.allLocales.contains("pt-PT"))
+        #expect(main.allLocales.contains("pt-BR"))
+        #expect(!main.allLocales.contains("pt"))
+
+        let suiteName = "chat.bitchat.tests.language-migration.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set("pt", forKey: AppLanguageSettings.overrideKey)
+        defaults.set(["pt"], forKey: "AppleLanguages")
+        AppLanguageSettings.migrateLegacyOverrideIfNeeded(defaults: defaults)
+
+        #expect(defaults.string(forKey: AppLanguageSettings.overrideKey) == "pt-PT")
+        #expect(defaults.stringArray(forKey: "AppleLanguages") == ["pt-PT"])
     }
 
     /// A literal `String(localized:)` key, with where it was written.
