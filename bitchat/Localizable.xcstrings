@@ -27764,7 +27764,7 @@
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "يمسح جميع الرسائل والمفاتيح والهوية. النقر ثلاث مرات على شعار bitchat/ يفعل الشيء نفسه."
+            "value": "يمسح جميع الرسائل والمفاتيح والهوية."
           }
         },
         "az": {
@@ -27788,7 +27788,7 @@
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "সব বার্তা, কী এবং পরিচয় মুছে ফেলে। bitchat/ লোগোতে তিনবার ট্যাপ করলেও একই কাজ হয়।"
+            "value": "সব বার্তা, কী এবং পরিচয় মুছে ফেলে।"
           }
         },
         "ckb": {
@@ -27812,7 +27812,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "löscht alle nachrichten, schlüssel und die identität. dreimaliges tippen aufs bitchat/-logo macht dasselbe."
+            "value": "löscht alle nachrichten, schlüssel und die identität."
           }
         },
         "el": {
@@ -27830,7 +27830,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "borra todos los mensajes, claves e identidad. tocar tres veces el logo de bitchat/ hace lo mismo."
+            "value": "borra todos los mensajes, claves e identidad."
           }
         },
         "es-419": {
@@ -27842,7 +27842,7 @@
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "همه پیام‌ها، کلیدها و هویت را پاک می‌کند. سه بار زدن روی لوگوی bitchat/ همین کار را می‌کند."
+            "value": "همه پیام‌ها، کلیدها و هویت را پاک می‌کند."
           }
         },
         "fi": {
@@ -27854,13 +27854,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "binubura ang lahat ng mensahe, key, at pagkakakilanlan. ganoon din ang mangyayari kapag na-tap nang tatlong beses ang bitchat/ logo."
+            "value": "binubura ang lahat ng mensahe, key, at pagkakakilanlan."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "efface tous les messages, les clés et l'identité. toucher trois fois le logo bitchat/ fait la même chose."
+            "value": "efface tous les messages, les clés et l'identité."
           }
         },
         "gu": {
@@ -27878,13 +27878,13 @@
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "מוחק את כל ההודעות, המפתחות והזהות. הקשה משולשת על הלוגו של bitchat/ עושה את אותו הדבר."
+            "value": "מוחק את כל ההודעות, המפתחות והזהות."
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "सभी संदेश, कुंजियाँ और पहचान मिटा देता है। bitchat/ लोगो पर तीन बार टैप करने से भी यही होता है।"
+            "value": "सभी संदेश, कुंजियाँ और पहचान मिटा देता है।"
           }
         },
         "hr": {
@@ -27902,19 +27902,19 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "menghapus semua pesan, kunci, dan identitas. mengetuk logo bitchat/ tiga kali melakukan hal yang sama."
+            "value": "menghapus semua pesan, kunci, dan identitas."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "cancella tutti i messaggi, le chiavi e l'identità. toccare tre volte il logo bitchat/ fa lo stesso."
+            "value": "cancella tutti i messaggi, le chiavi e l'identità."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "すべてのメッセージ・鍵・アイデンティティを消去します。bitchat/ ロゴの3回タップでも同じことができます。"
+            "value": "すべてのメッセージ・鍵・アイデンティティを消去します。"
           }
         },
         "ka": {
@@ -27944,7 +27944,7 @@
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "모든 메시지, 키, 신원을 지웁니다. bitchat/ 로고를 세 번 탭해도 동일합니다."
+            "value": "모든 메시지, 키, 신원을 지웁니다."
           }
         },
         "ml": {
@@ -27962,7 +27962,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "memadamkan semua mesej, kunci dan identiti. mengetik logo bitchat/ tiga kali melakukan perkara yang sama."
+            "value": "memadamkan semua mesej, kunci dan identiti."
           }
         },
         "my": {
@@ -27980,13 +27980,13 @@
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "सबै सन्देश, कुञ्जी र परिचय मेटाउँछ। bitchat/ लोगोमा तीन पटक ट्याप गर्दा पनि त्यही हुन्छ।"
+            "value": "सबै सन्देश, कुञ्जी र परिचय मेटाउँछ।"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "wist alle berichten, sleutels en identiteit. drie keer tikken op het bitchat/-logo doet hetzelfde."
+            "value": "wist alle berichten, sleutels en identiteit."
           }
         },
         "pa": {
@@ -27998,7 +27998,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "wymazuje wszystkie wiadomości, klucze i tożsamość. trzykrotne stuknięcie logo bitchat/ robi to samo."
+            "value": "wymazuje wszystkie wiadomości, klucze i tożsamość."
           }
         },
         "ps": {
@@ -28010,13 +28010,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "apaga todas as mensagens, chaves e identidade. tocar três vezes no logo bitchat/ faz o mesmo."
+            "value": "apaga todas as mensagens, chaves e identidade."
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "apaga todas as mensagens, chaves e identidade. tocar três vezes no logótipo bitchat/ faz o mesmo."
+            "value": "apaga todas as mensagens, chaves e identidade."
           }
         },
         "ro": {
@@ -28028,7 +28028,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "стирает все сообщения, ключи и идентичность. тройное касание логотипа bitchat/ делает то же самое."
+            "value": "стирает все сообщения, ключи и идентичность."
           }
         },
         "si": {
@@ -28046,7 +28046,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "raderar alla meddelanden, nycklar och identitet. att trippeltrycka på bitchat/-loggan gör samma sak."
+            "value": "raderar alla meddelanden, nycklar och identitet."
           }
         },
         "sw": {
@@ -28058,7 +28058,7 @@
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "எல்லா செய்திகள், விசைகள் மற்றும் அடையாளத்தை அழிக்கிறது. bitchat/ லோகோவை மூன்று முறை தட்டினாலும் இதுவே நடக்கும்."
+            "value": "எல்லா செய்திகள், விசைகள் மற்றும் அடையாளத்தை அழிக்கிறது."
           }
         },
         "te": {
@@ -28070,25 +28070,25 @@
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ลบข้อความ กุญแจ และตัวตนทั้งหมด การแตะโลโก้ bitchat/ สามครั้งให้ผลเหมือนกัน"
+            "value": "ลบข้อความ กุญแจ และตัวตนทั้งหมด"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "tüm mesajları, anahtarları ve kimliği siler. bitchat/ logosuna üç kez dokunmak da aynısını yapar."
+            "value": "tüm mesajları, anahtarları ve kimliği siler."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "стирає всі повідомлення, ключі та ідентичність. потрійне торкання логотипа bitchat/ робить те саме."
+            "value": "стирає всі повідомлення, ключі та ідентичність."
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "تمام پیغامات، کلیدیں اور شناخت مٹا دیتا ہے۔ bitchat/ لوگو پر تین بار ٹیپ کرنے سے بھی یہی ہوتا ہے۔"
+            "value": "تمام پیغامات، کلیدیں اور شناخت مٹا دیتا ہے۔"
           }
         },
         "uz": {
@@ -28100,7 +28100,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "xoá toàn bộ tin nhắn, khoá và danh tính. chạm ba lần vào logo bitchat/ cũng làm điều tương tự."
+            "value": "xoá toàn bộ tin nhắn, khoá và danh tính."
           }
         },
         "zh-HK": {
@@ -28112,13 +28112,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "清除所有消息、密钥和身份。连点三次 bitchat/ 标志效果相同。"
+            "value": "清除所有消息、密钥和身份。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "清除所有訊息、金鑰和身分。連點三次 bitchat/ 標誌效果相同。"
+            "value": "清除所有訊息、金鑰和身分。"
           }
         }
       }
