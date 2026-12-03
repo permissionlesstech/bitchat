@@ -111,4 +111,33 @@ struct BoundedCacheTests {
         #expect(cache.value(for: "future", now: now) == 1)
         #expect(cache.value(for: "old", now: now) == nil)
     }
+
+    @Test func smallBackwardStepExpiresTheEntryBehindAStillFreshHead() {
+        var cache = BoundedCache<String, Int>(capacity: 4, ttl: 10)
+        cache.set("a", value: 1, now: Date(timeIntervalSinceReferenceDate: 1005))
+        cache.set("b", value: 2, now: Date(timeIntervalSinceReferenceDate: 1000))
+
+        let atBoundary = Date(timeIntervalSinceReferenceDate: 1010)
+        cache.pruneExpired(now: atBoundary)
+        #expect(cache.value(for: "b", now: atBoundary) == 2)
+
+        let caughtUp = Date(timeIntervalSinceReferenceDate: 1011)
+        cache.pruneExpired(now: caughtUp)
+        #expect(cache.value(for: "a", now: caughtUp) == 1)
+        #expect(cache.value(for: "b", now: caughtUp) == nil)
+
+        // Boundary must not rescan: a second pass at the same instant stays put.
+        cache.pruneExpired(now: caughtUp)
+        #expect(cache.count == 1)
+    }
+
+    @Test func duplicateHitsStayCheapUntilTheOutOfOrderEntryCanExpire() {
+        var cache = BoundedCache<String, Int>(capacity: 8, ttl: 10)
+        cache.containsOrInsert("a", value: 1, nowSeconds: 1005)
+        cache.containsOrInsert("b", value: 2, nowSeconds: 1000)
+        #expect(cache.containsOrInsert("a", value: 9, nowSeconds: 1010))
+        #expect(cache.contains("b", nowSeconds: 1010))
+        #expect(!cache.contains("b", nowSeconds: 1011))
+        #expect(cache.contains("a", nowSeconds: 1011))
+    }
 }
