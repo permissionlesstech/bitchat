@@ -174,6 +174,9 @@ final class AppRuntime {
     ) {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
+            if PrivacyModeSettings.currentMode() == .stealth {
+                NotificationService.shared.clearNearbyNotificationsForStealth()
+            }
             ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
         }
         let dependencies = dependencies ?? .live()
