@@ -192,6 +192,7 @@ struct GeohashPeopleList: View, Equatable {
                 if !person.isMe {
                     Image(systemName: "chevron.right")
                         .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                        .flipsForRightToLeftLayoutDirection(true)
                         .foregroundColor(palette.secondary.opacity(0.6))
                 }
             }

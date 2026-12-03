@@ -10,8 +10,7 @@ import Foundation
 
 /// Process-level test-environment detection for singletons that must swap a
 /// real OS-backed dependency (keychain, persistent defaults, notifications)
-/// for an in-memory one under test. Mirrors the detection already used by
-/// `NotificationService` and `LocationStateManager`.
+/// for an in-memory one under test.
 enum TestEnvironment {
     /// True when running under XCTest / Swift Testing or in CI.
     /// Compiled out of Release builds so shell environment variables such as

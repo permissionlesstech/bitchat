@@ -234,42 +234,74 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
     static let shared = NotificationDelegate()
     @MainActor weak var runtime: AppRuntime?
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        let identifier = response.notification.request.identifier
-        let actionIdentifier = response.actionIdentifier
-        nonisolated(unsafe) let userInfo = response.notification.request.content.userInfo
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        handleReceivedNotification(
+            identifier: response.notification.request.identifier,
+            actionIdentifier: response.actionIdentifier,
+            userInfo: response.notification.request.content.userInfo,
+            completionHandler: completionHandler
+        )
+    }
 
-        // Complete only after the response is handled: for a background
-        // action (👋 wave) the system may suspend the app the moment the
-        // completion handler runs, which would drop the queued BLE send.
-        await MainActor.run {
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        handleWillPresentNotification(
+            identifier: notification.request.identifier,
+            userInfo: notification.request.content.userInfo,
+            completionHandler: completionHandler
+        )
+    }
+
+    func handleReceivedNotification(
+        identifier: String,
+        actionIdentifier: String,
+        userInfo: [AnyHashable: Any],
+        completionHandler: @escaping () -> Void
+    ) {
+        nonisolated(unsafe) let userInfo = userInfo
+        nonisolated(unsafe) let finish = completionHandler
+
+        // Complete on the main actor after the response is handled: UIKit's
+        // completion handler asserts main-thread execution (the nonisolated
+        // Swift `async` delegate bridge invokes it on the cooperative pool and
+        // aborts), and for a background wave action the system may suspend the
+        // app as soon as the handler runs, which would drop the queued BLE send.
+        Task { @MainActor in
             self.runtime?.handleNotificationResponse(
                 identifier: identifier,
                 actionIdentifier: actionIdentifier,
                 userInfo: userInfo
             )
-        }
-        if actionIdentifier == NotificationService.waveActionID {
-            // Give CoreBluetooth a brief window to flush the queued GATT
-            // write before returning control to the system.
-            try? await Task.sleep(for: .milliseconds(350))
+            if actionIdentifier == NotificationService.waveActionID {
+                // Give CoreBluetooth a brief window to flush the queued GATT
+                // write before returning control to the system.
+                try? await Task.sleep(for: .milliseconds(350))
+            }
+            finish()
         }
     }
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        let identifier = notification.request.identifier
-        nonisolated(unsafe) let userInfo = notification.request.content.userInfo
-        return await resolvePresentationOptions(identifier: identifier, userInfo: userInfo)
-    }
-
-    @MainActor
-    private func resolvePresentationOptions(
+    func handleWillPresentNotification(
         identifier: String,
-        userInfo: [AnyHashable: Any]
-    ) async -> UNNotificationPresentationOptions {
-        await self.runtime?.presentationOptions(
-            forNotificationIdentifier: identifier,
-            userInfo: userInfo
-        ) ?? [.banner, .sound]
+        userInfo: [AnyHashable: Any],
+        completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        nonisolated(unsafe) let userInfo = userInfo
+        nonisolated(unsafe) let finish = completionHandler
+
+        Task { @MainActor in
+            let options = await self.runtime?.presentationOptions(
+                forNotificationIdentifier: identifier,
+                userInfo: userInfo
+            ) ?? [.banner, .sound]
+            finish(options)
+        }
     }
 }

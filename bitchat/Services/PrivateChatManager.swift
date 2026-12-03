@@ -108,15 +108,21 @@ final class PrivateChatManager {
 
         var hasUnreadMessages = false
         for sourcePeerID in sourcePeerIDs {
+            let sourceWasUnread = store.unreadConversations.contains(.directPeer(sourcePeerID))
             let aliasMessages = messages(for: sourcePeerID)
             guard !aliasMessages.isEmpty else {
                 // Still migrate any disappearing timer (e.g. `.ephemeral` RAM-only or
                 // expired `.hours24` chat) so privacy settings are never dropped on alias switch.
                 migrateDisappearingTimer?(sourcePeerID, peerID)
+                if sourceWasUnread {
+                    hasUnreadMessages = true
+                    store.markUnread(.directPeer(peerID))
+                }
                 store.markRead(.directPeer(sourcePeerID))
                 continue
             }
 
+            var sourceHasUnread = sourceWasUnread
             for message in aliasMessages {
                 // Rewrite the peer's senderPeerID to the target routing key so
                 // read receipts and message grouping stay consistent across
@@ -144,16 +150,20 @@ final class PrivateChatManager {
                 if message.senderPeerID != meshService.myPeerID {
                     let messageAge = Date().timeIntervalSince(message.timestamp)
                     if messageAge < 60 && !persistedReadReceipts.contains(message.id) {
-                        hasUnreadMessages = true
+                        sourceHasUnread = true
                     }
                 }
+            }
+
+            if sourceHasUnread {
+                hasUnreadMessages = true
             }
 
             // Migrate disappearing timer AFTER appending alias messages so expiration
             // pruning and next-sweep scheduling cover the merged timeline.
             migrateDisappearingTimer?(sourcePeerID, peerID)
 
-            if hasUnreadMessages {
+            if sourceHasUnread {
                 store.markUnread(.directPeer(peerID))
             } else {
                 store.markRead(.directPeer(sourcePeerID))

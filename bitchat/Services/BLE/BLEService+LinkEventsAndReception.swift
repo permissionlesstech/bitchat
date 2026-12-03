@@ -239,20 +239,28 @@ extension BLEService {
             recipientID: packet.recipientID,
             timestamp: packet.timestamp,
             payload: packet.payload,
-            signature: nil, // Will be re-signed below
+            signature: nil,
             ttl: packet.ttl,
             version: 2,
             route: route
         )
-        // Re-sign the packet since route and version changed
-        guard let signedPacket = noiseService.signPacket(routedPacket) else {
-            SecureLogger.error("❌ Failed to re-sign packet with route", category: .security)
-            return packet // Return original packet if signing fails
+        let finalPacket: BitchatPacket
+        if packet.signature != nil {
+            // Re-sign only packets that originally carried an Ed25519 signature;
+            // unsigned frames (`noiseEncrypted`, `noiseHandshake`, `ping`, `pong`)
+            // stay unsigned to avoid wasting 64B of BLE MTU.
+            guard let signedPacket = noiseService.signPacket(routedPacket) else {
+                SecureLogger.error("❌ Failed to re-sign packet with route", category: .security)
+                return packet
+            }
+            finalPacket = signedPacket
+        } else {
+            finalPacket = routedPacket
         }
         onEngine {
             sourceRouteFailures.noteRoutedSend(to: recipient, now: now)
         }
-        return signedPacket
+        return finalPacket
     }
 
     func routingPeer(from data: Data) -> PeerID? {

@@ -193,6 +193,9 @@ enum PushNotificationExtensionBridge {
         store.set(persistPrivateHistory, forKey: persistHistoryKey)
         if !persistPrivateHistory {
             pruneContentBearingHandoffs(in: store, nostrPrivateKey: nostrPrivateKey)
+            SharedContentStore(defaults: store).setEphemeralPrivacyMode(true)
+        } else {
+            store.set(false, forKey: SharedContentStore.ephemeralPrivacyModeKey)
         }
         let hasLegacyPlaintext = store.object(forKey: peerNamesKey) != nil
             || store.object(forKey: peerIDsKey) != nil
@@ -273,6 +276,7 @@ enum PushNotificationExtensionBridge {
     static func syncPersistPrivateHistory(_ persist: Bool, in defaults: UserDefaults? = nil) {
         guard let store = defaults ?? sharedDefaults else { return }
         store.set(persist, forKey: persistHistoryKey)
+        SharedContentStore(defaults: store).setEphemeralPrivacyMode(!persist)
         if !persist {
             store.removeObject(forKey: pendingHandoffsKey)
         }
@@ -296,6 +300,7 @@ enum PushNotificationExtensionBridge {
         store.removeObject(forKey: seenEventIDsKey)
         store.removeObject(forKey: pendingHandoffsKey)
         store.removeObject(forKey: sealedMetadataKey)
+        store.removeObject(forKey: SharedContentStore.ephemeralPrivacyModeKey)
     }
 
     /// Derives the ChaCha20-Poly1305 sealing key for `pendingHandoffs` from the

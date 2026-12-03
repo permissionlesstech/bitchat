@@ -85,8 +85,8 @@ final class SystemPTTChannelManager: ObservableObject {
             lock.withLock { namesByUUID[uuid] }
         }
 
-        func clear() {
-            lock.withLock { namesByUUID.removeAll(keepingCapacity: false) }
+        func removeAll() {
+            lock.withLock { namesByUUID.removeAll() }
         }
     }
 
@@ -260,7 +260,7 @@ final class SystemPTTChannelManager: ObservableObject {
                 SecureLogger.warning("PTT: system PushToTalk unavailable: \(error.localizedDescription)", category: .voice)
                 self.activeChannel = nil
                 self.joinedChannelUUID = nil
-                self.channelNameCache.clear()
+                self.channelNameCache.removeAll()
                 self.status = .unavailable(
                     reason: String(
                         localized: "walkie.system_ptt.capability_required",
@@ -287,11 +287,12 @@ final class SystemPTTChannelManager: ObservableObject {
             pendingLeaveUUIDs.insert(currentUUID)
         }
         let wasCapturing = hasStartedSystemCapture
+        channelNameCache.removeAll()
         activeChannel = nil
         joinedChannelUUID = nil
-        channelNameCache.clear()
         isSystemTransmitting = false
         pendingSystemTransmit = false
+        isAudioSessionExternallyActive = false
         hasStartedSystemCapture = false
         status = .idle
         if wasCapturing {
@@ -307,9 +308,9 @@ final class SystemPTTChannelManager: ObservableObject {
             uuidsToLeave.insert(currentUUID)
             pendingLeaveUUIDs.insert(currentUUID)
         }
+        channelNameCache.removeAll()
         activeChannel = nil
         joinedChannelUUID = nil
-        channelNameCache.clear()
         isSystemTransmitting = false
         status = .idle
         for uuid in uuidsToLeave {
@@ -406,7 +407,7 @@ final class SystemPTTChannelManager: ObservableObject {
             let wasCapturing = hasStartedSystemCapture
             activeChannel = nil
             joinedChannelUUID = nil
-            channelNameCache.clear()
+            channelNameCache.removeAll()
             isSystemTransmitting = false
             pendingSystemTransmit = false
             hasStartedSystemCapture = false
@@ -448,7 +449,7 @@ final class SystemPTTChannelManager: ObservableObject {
         if (activeChannel?.channelUUID ?? joinedChannelUUID) == channelUUID || (activeChannel == nil && joinedChannelUUID == nil) {
             activeChannel = nil
             joinedChannelUUID = nil
-            channelNameCache.clear()
+            channelNameCache.removeAll()
             isSystemTransmitting = false
             pendingSystemTransmit = false
             hasStartedSystemCapture = false

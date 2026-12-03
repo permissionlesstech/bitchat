@@ -8,12 +8,12 @@ struct BLESubscriptionAnnounceLimiterTests {
     func repeatedSubscriptionsAreRateLimited() {
         var limiter = BLESubscriptionAnnounceLimiter()
         let centralID = "central-a"
-        let now = Date(timeIntervalSince1970: 100)
+        let now = ContinuousClock.now
 
         #expect(limiter.decision(for: centralID, now: now) == .allowed)
         #expect(limiter.trackedCentralCount == 1)
 
-        let second = limiter.decision(for: centralID, now: now.addingTimeInterval(0.1))
+        let second = limiter.decision(for: centralID, now: now + .milliseconds(100))
         #expect(second == .rateLimited(
             backoffSeconds: TransportConfig.bleSubscriptionRateLimitMinSeconds,
             attemptCount: 1,
@@ -25,7 +25,7 @@ struct BLESubscriptionAnnounceLimiterTests {
     func rapidAttemptsSuppressAnnouncesAtThreshold() {
         var limiter = BLESubscriptionAnnounceLimiter()
         let centralID = "central-a"
-        let now = Date(timeIntervalSince1970: 100)
+        let now = ContinuousClock.now
 
         #expect(limiter.decision(for: centralID, now: now) == .allowed)
 
@@ -33,7 +33,7 @@ struct BLESubscriptionAnnounceLimiterTests {
         for attempt in 2...TransportConfig.bleSubscriptionRateLimitMaxAttempts {
             decision = limiter.decision(
                 for: centralID,
-                now: now.addingTimeInterval(Double(attempt) * 0.01)
+                now: now + .milliseconds(attempt * 10)
             )
         }
 
@@ -49,12 +49,12 @@ struct BLESubscriptionAnnounceLimiterTests {
         var limiter = BLESubscriptionAnnounceLimiter()
         let staleCentralID = "central-a"
         let freshCentralID = "central-b"
-        let now = Date(timeIntervalSince1970: 100)
+        let now = ContinuousClock.now
 
         #expect(limiter.decision(for: staleCentralID, now: now) == .allowed)
         #expect(limiter.trackedCentralCount == 1)
 
-        let afterWindow = now.addingTimeInterval(TransportConfig.bleSubscriptionRateLimitWindowSeconds + 1)
+        let afterWindow = now + .seconds(TransportConfig.bleSubscriptionRateLimitWindowSeconds + 1)
         #expect(limiter.decision(for: freshCentralID, now: afterWindow) == .allowed)
         #expect(limiter.trackedCentralCount == 1)
     }
@@ -69,14 +69,14 @@ struct BLESubscriptionAnnounceLimiterTests {
         // capped backoff has passed since its last *allowed* announce.
         var limiter = BLESubscriptionAnnounceLimiter()
         let centralID = "central-flapping"
-        let start = Date(timeIntervalSince1970: 1_000)
+        let start = ContinuousClock.now
 
         #expect(limiter.decision(for: centralID, now: start) == .allowed)
 
         let maxBackoff = TransportConfig.bleSubscriptionRateLimitMaxBackoffSeconds
         var admittedAt: Double?
         for step in stride(from: 1.0, through: maxBackoff * 2, by: 1.0) {
-            if limiter.decision(for: centralID, now: start.addingTimeInterval(step)) == .allowed {
+            if limiter.decision(for: centralID, now: start + .seconds(step)) == .allowed {
                 admittedAt = step
                 break
             }
@@ -91,13 +91,13 @@ struct BLESubscriptionAnnounceLimiterTests {
         // hammering central back in before the capped backoff has elapsed.
         var limiter = BLESubscriptionAnnounceLimiter()
         let centralID = "central-flapping"
-        let start = Date(timeIntervalSince1970: 2_000)
+        let start = ContinuousClock.now
         let maxBackoff = TransportConfig.bleSubscriptionRateLimitMaxBackoffSeconds
 
         #expect(limiter.decision(for: centralID, now: start) == .allowed)
 
         for step in stride(from: 1.0, to: maxBackoff, by: 1.0) {
-            let decision = limiter.decision(for: centralID, now: start.addingTimeInterval(step))
+            let decision = limiter.decision(for: centralID, now: start + .seconds(step))
             #expect(decision != .allowed, "admitted early at +\(step)s")
         }
     }
@@ -105,13 +105,13 @@ struct BLESubscriptionAnnounceLimiterTests {
     @Test("continuous retries admit exactly once per capped backoff")
     func continuousRetriesPreserveSteadyStateRate() {
         var limiter = BLESubscriptionAnnounceLimiter()
-        let start = Date(timeIntervalSince1970: 3_000)
+        let start = ContinuousClock.now
         var admissions: [Int] = []
 
         #expect(TransportConfig.bleSubscriptionRateLimitMaxBackoffSeconds
             < TransportConfig.bleSubscriptionRateLimitWindowSeconds)
         for second in 0..<90 {
-            if limiter.decision(for: "central-flapping", now: start.addingTimeInterval(Double(second))) == .allowed {
+            if limiter.decision(for: "central-flapping", now: start + .seconds(second)) == .allowed {
                 admissions.append(second)
             }
         }

@@ -52,6 +52,9 @@ public final class RelayWatcher: @unchecked Sendable {
     public static let defaultMaxPubkeysPerSubscription = 256
     /// Maximum inbound WebSocket text frame size in UTF-8 bytes accepted before JSON parsing.
     public static let defaultMaxInboundFrameBytes = 128 * 1024
+    /// Default short asynchronous backoff delays for transient per-device APNs failures
+    /// (`5xx`, `429`, `408`, network timeout) when no sibling relay re-delivers first.
+    public static let defaultTransientRetryDelays: [TimeInterval] = [0.25, 0.75]
 
     private struct RelaySubscriptionState {
         var liveSubIDs: Set<String> = []
@@ -68,8 +71,10 @@ public final class RelayWatcher: @unchecked Sendable {
     private let clock: @Sendable () -> Date
     public let maxPubkeysPerSubscription: Int
     public let maxInboundFrameBytes: Int
+    public let transientRetryDelays: [TimeInterval]
     private let lock = NSLock()
     private var isRunning = false
+    private var isStopped = false
     private var sweepTimer: DispatchSourceTimer?
     private var lastSubscribedPubkeys: [String]?
     private let subscriptionIDPrefix = "gw-sub"
@@ -77,6 +82,7 @@ public final class RelayWatcher: @unchecked Sendable {
     private var logicalActiveSubIDs: [String] = []
     private var subStateByRelay: [String: RelaySubscriptionState] = [:]
     private var simulatedSendersByRelay: [String: @Sendable (String) -> Void] = [:]
+    private var deliveryTasks: [UUID: Task<Void, Never>] = [:]
     private static let expirySweepIntervalSeconds: TimeInterval = 3600
 
     #if os(Linux)
@@ -96,6 +102,7 @@ public final class RelayWatcher: @unchecked Sendable {
         onTokenInvalidated: (@Sendable (String, String, Date) -> Void)? = nil,
         maxPubkeysPerSubscription: Int = defaultMaxPubkeysPerSubscription,
         maxInboundFrameBytes: Int = defaultMaxInboundFrameBytes,
+        transientRetryDelays: [TimeInterval] = defaultTransientRetryDelays,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.relayURLs = relayURLs.compactMap { URL(string: $0) }
@@ -106,6 +113,7 @@ public final class RelayWatcher: @unchecked Sendable {
         self.onTokenInvalidated = onTokenInvalidated
         self.maxPubkeysPerSubscription = max(1, maxPubkeysPerSubscription)
         self.maxInboundFrameBytes = max(1024, maxInboundFrameBytes)
+        self.transientRetryDelays = transientRetryDelays.prefix(4).map { max(0, $0) }
         self.clock = now
         #if !os(Linux)
         let config = URLSessionConfiguration.ephemeral
@@ -119,6 +127,7 @@ public final class RelayWatcher: @unchecked Sendable {
     public func start() {
         lock.withLock {
             isRunning = true
+            isStopped = false
             startExpirySweepTimerLocked()
         }
         for url in relayURLs {
@@ -128,30 +137,42 @@ public final class RelayWatcher: @unchecked Sendable {
 
     public func stop() {
         #if os(Linux)
-        let (sockets, timer): ([WebSocket], DispatchSourceTimer?) = lock.withLock {
+        let (sockets, timer, tasksToCancel): ([WebSocket], DispatchSourceTimer?, [Task<Void, Never>]) = lock.withLock {
             isRunning = false
+            isStopped = true
             let t = sweepTimer
             sweepTimer = nil
             let all = Array(socketsByURL.values)
             socketsByURL.removeAll()
             subStateByRelay.removeAll()
-            return (all, t)
+            let pendingTasks = Array(deliveryTasks.values)
+            deliveryTasks.removeAll()
+            return (all, t, pendingTasks)
         }
         timer?.cancel()
+        for deliveryTask in tasksToCancel {
+            deliveryTask.cancel()
+        }
         for ws in sockets {
             _ = ws.close(code: .goingAway)
         }
         #else
-        let (tasks, timer): ([URLSessionWebSocketTask], DispatchSourceTimer?) = lock.withLock {
+        let (tasks, timer, tasksToCancel): ([URLSessionWebSocketTask], DispatchSourceTimer?, [Task<Void, Never>]) = lock.withLock {
             isRunning = false
+            isStopped = true
             let t = sweepTimer
             sweepTimer = nil
             let all = Array(tasksByURL.values)
             tasksByURL.removeAll()
             subStateByRelay.removeAll()
-            return (all, t)
+            let pendingTasks = Array(deliveryTasks.values)
+            deliveryTasks.removeAll()
+            return (all, t, pendingTasks)
         }
         timer?.cancel()
+        for deliveryTask in tasksToCancel {
+            deliveryTask.cancel()
+        }
         for task in tasks {
             task.cancel(with: .goingAway, reason: nil)
         }
@@ -411,7 +432,11 @@ public final class RelayWatcher: @unchecked Sendable {
         guard lock.withLock({ isRunning }) else { return }
         let relayKey = url.absoluteString
         #if os(Linux)
-        WebSocket.connect(to: url.absoluteString, on: eventLoopGroup) { [weak self] ws in
+        WebSocket.connect(
+            to: url.absoluteString,
+            configuration: WebSocketClient.Configuration(maxFrameSize: maxInboundFrameBytes),
+            on: eventLoopGroup
+        ) { [weak self] ws in
             guard let self else {
                 _ = ws.close()
                 return
@@ -630,6 +655,14 @@ public final class RelayWatcher: @unchecked Sendable {
         }
         guard !deliveries.isEmpty else { return }
 
+        // Fast read-only precheck: if every registered device for this recipient has ALREADY
+        // been permanently delivered `eventID`, skip redundant BIP-340 verification across
+        // sibling relays while still allowing partial retries when any device failed transiently.
+        let allAlreadyDelivered = deliveries.allSatisfy { _, devices in
+            devices.allSatisfy { store.hasDelivered(eventID: eventID, deviceToken: $0.token, now: currentNow) }
+        }
+        guard !allAlreadyDelivered else { return }
+
         // Verify canonical NIP-01 event ID and BIP-340 Schnorr signature BEFORE accepting
         // or recording in the persisted seenEventIDs cache (stops rogue relays from
         // forging APNs spam or evicting the 8,192-entry dedup table).
@@ -646,32 +679,164 @@ public final class RelayWatcher: @unchecked Sendable {
             return
         }
 
-        guard store.markEventSeenIfNew(eventID, now: currentNow) else { return }
-
+        let storeRef = self.store
         for (pubkey, devices) in deliveries {
             for device in devices {
-                Task {
-                    do {
-                        let result = try await self.apns.sendWakeup(
-                            deviceToken: device.token,
-                            bundleID: device.bundleID,
-                            sandbox: device.sandbox,
-                            silentOnly: device.silentOnly,
-                            eventID: eventID,
-                            giftWrapPubkey: ephemeralPubkey,
-                            giftWrapCiphertext: ciphertext
-                        )
-                        if case .invalidToken = result {
-                            let deletedAt = Date()
-                            self.store.unregister(pubkeyHex: pubkey, token: device.token, now: deletedAt)
-                            self.onTokenInvalidated?(pubkey, device.token, deletedAt)
-                            self.sweepExpiredAndRefreshIfNeeded()
-                        }
-                    } catch {
-                        // Transient APNs network error; never log sensitive tokens.
+                guard !lock.withLock({ isStopped }) else { return }
+                guard storeRef.tryBeginDelivery(eventID: eventID, deviceToken: device.token, now: currentNow) else {
+                    continue
+                }
+                let initialToken = device.token
+                let taskID = UUID()
+                let deliveryTask = Task { [weak self] in
+                    defer {
+                        self?.removeDeliveryTask(id: taskID)
                     }
+                    guard let self else {
+                        storeRef.clearInFlight(eventID: eventID, deviceToken: initialToken)
+                        return
+                    }
+                    await self.deliverToDeviceWithBoundedRetry(
+                        pubkey: pubkey,
+                        initialDevice: device,
+                        eventID: eventID,
+                        ephemeralPubkey: ephemeralPubkey,
+                        ciphertext: ciphertext
+                    )
+                }
+                let shouldCancelImmediately = lock.withLock { () -> Bool in
+                    if isStopped {
+                        return true
+                    }
+                    deliveryTasks[taskID] = deliveryTask
+                    return false
+                }
+                if shouldCancelImmediately {
+                    deliveryTask.cancel()
                 }
             }
+        }
+    }
+
+    private func removeDeliveryTask(id: UUID) {
+        _ = lock.withLock {
+            deliveryTasks.removeValue(forKey: id)
+        }
+    }
+
+    private func deliverToDeviceWithBoundedRetry(
+        pubkey: String,
+        initialDevice: DeviceRegistration,
+        eventID: String,
+        ephemeralPubkey: String,
+        ciphertext: String
+    ) async {
+        let totalAttempts = 1 + transientRetryDelays.count
+        for attempt in 0..<totalAttempts {
+            let activeDevice: DeviceRegistration
+            if attempt == 0 {
+                guard !Task.isCancelled, !lock.withLock({ isStopped }) else {
+                    store.clearInFlight(eventID: eventID, deviceToken: initialDevice.token)
+                    return
+                }
+                activeDevice = initialDevice
+            } else {
+                guard !Task.isCancelled, !lock.withLock({ isStopped }) else { return }
+                let retryNow = clock()
+                guard let currentReg = store.devices(forPubkeyHex: pubkey, now: retryNow).first(where: {
+                    $0.token.caseInsensitiveCompare(initialDevice.token) == .orderedSame
+                }) else {
+                    return
+                }
+                guard store.tryBeginDelivery(eventID: eventID, deviceToken: currentReg.token, now: retryNow) else {
+                    return
+                }
+                activeDevice = currentReg
+            }
+
+            let shouldRetry = await performSingleDeliveryAttempt(
+                pubkey: pubkey,
+                device: activeDevice,
+                eventID: eventID,
+                ephemeralPubkey: ephemeralPubkey,
+                ciphertext: ciphertext
+            )
+            guard shouldRetry, attempt < transientRetryDelays.count else {
+                return
+            }
+            guard !Task.isCancelled, !lock.withLock({ isStopped }) else { return }
+            let delay = transientRetryDelays[attempt]
+            if delay > 0 {
+                let ms = max(1, Int((delay * 1_000).rounded()))
+                try? await Task.sleep(for: .milliseconds(ms))
+            }
+        }
+    }
+
+    private func performSingleDeliveryAttempt(
+        pubkey: String,
+        device: DeviceRegistration,
+        eventID: String,
+        ephemeralPubkey: String,
+        ciphertext: String
+    ) async -> Bool {
+        var claimSettled = false
+        defer {
+            if !claimSettled {
+                store.clearInFlight(eventID: eventID, deviceToken: device.token)
+            }
+        }
+
+        do {
+            let sendTime = clock()
+            let result = try await apns.sendWakeup(
+                deviceToken: device.token,
+                bundleID: device.bundleID,
+                sandbox: device.sandbox,
+                silentOnly: device.silentOnly,
+                eventID: eventID,
+                giftWrapPubkey: ephemeralPubkey,
+                giftWrapCiphertext: ciphertext,
+                now: sendTime
+            )
+            switch result {
+            case .delivered:
+                store.markDelivered(eventID: eventID, deviceToken: device.token, now: clock())
+                claimSettled = true
+                return false
+            case .invalidToken:
+                let deletedAt = clock()
+                store.markDelivered(eventID: eventID, deviceToken: device.token, now: deletedAt)
+                claimSettled = true
+                store.unregister(pubkeyHex: pubkey, token: device.token, now: deletedAt)
+                onTokenInvalidated?(pubkey, device.token, deletedAt)
+                sweepExpiredAndRefreshIfNeeded()
+                return false
+            case .failed:
+                if result.isTransientFailure {
+                    store.clearInFlight(eventID: eventID, deviceToken: device.token)
+                    claimSettled = true
+                    return true
+                } else {
+                    store.markDelivered(eventID: eventID, deviceToken: device.token, now: clock())
+                    claimSettled = true
+                    return false
+                }
+            }
+        } catch APNSError.invalidDeviceToken {
+            store.markDelivered(eventID: eventID, deviceToken: device.token, now: clock())
+            claimSettled = true
+            return false
+        } catch is CancellationError {
+            store.clearInFlight(eventID: eventID, deviceToken: device.token)
+            claimSettled = true
+            return false
+        } catch {
+            // Transient APNs network error; clear in-flight so sibling relays or bounded
+            // backoff retry can re-attempt this device without logging sensitive tokens.
+            store.clearInFlight(eventID: eventID, deviceToken: device.token)
+            claimSettled = true
+            return true
         }
     }
 

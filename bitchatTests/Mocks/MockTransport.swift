@@ -17,7 +17,7 @@ import BitFoundation
 final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     MeshFileTransferring, MeshVerifying, MeshCourierTransporting,
     MeshDiagnosing, MeshPublicArchiving, MeshVoiceStreaming,
-    MeshGroupMessaging, MeshBoardBroadcasting {
+    MeshGroupMessaging, MeshBoardBroadcasting, @unchecked Sendable {
 
     // MARK: - Protocol Properties
 
@@ -78,7 +78,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     ] = []
     /// Optional synchronous hook for send-ordering tests (for example, an ack
     /// arriving before the router's send call returns).
-    var onSendPrivateMessage: (@MainActor (_ messageID: String) -> Void)?
+    var onSendPrivateMessage: (@MainActor @Sendable (_ messageID: String) -> Void)?
     private let mockKeychain = MockKeychain()
 
     // MARK: - Transport Protocol Implementation

@@ -23,7 +23,7 @@
 ///
 /// ## Architecture
 /// The ViewModel acts as:
-/// - **BitchatDelegate**: Receives messages and events from BLEService
+/// - **Transport Event Delegate**: Receives typed transport events from BLEService
 /// - **State Manager**: Maintains all UI-relevant state with @Published properties
 /// - **Command Processor**: Handles IRC-style commands (/msg, /who, etc.)
 /// - **Message Router**: Directs messages to appropriate chats (public/private)
@@ -111,7 +111,7 @@ struct PanicNetworkLifecycle: Sendable {
 
 /// Manages the application state and business logic for BitChat.
 /// Acts as the primary coordinator between UI components and backend services,
-/// implementing the BitchatDelegate protocol to handle network events.
+/// implementing `SynchronousMessageTransportEventDelegate` to handle network events.
 @MainActor
 final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDelegate, CommandContextProvider, GeohashParticipantContext, NostrInboundPipelineContext {
     // Use MessageFormattingEngine.Patterns for regex matching (shared, precompiled)
@@ -151,8 +151,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// this view serves the coordinators/commands that need "the visible
     /// timeline" plus tests. Hot enough that the array is cached and
     /// invalidated from the store's `changes` subject (filtered to the
-    /// active conversation) and on channel switches. `objectWillChange`
-    /// fires on every store change via the sink in `init`.
+    /// active conversation) and on channel switches.
     @MainActor
     var messages: [BitchatMessage] {
         if let cached = visibleMessagesCache { return cached }
@@ -379,6 +378,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         set { locationPresenceStore.setCurrentGeohash(newValue) }
     }
     var cachedGeohashIdentity: (geohash: String, identity: NostrIdentity)? = nil // Cache current geohash identity
+
+    func invalidateCachedGeohashIdentity() {
+        cachedGeohashIdentity = nil
+    }
     var geoNicknames: [String: String] {
         get { locationPresenceStore.geoNicknames }
         set { locationPresenceStore.replaceGeoNicknames(newValue) }
@@ -824,12 +827,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.readReceiptsDefaults = readReceiptsDefaults
         self.sentReadReceipts = ChatViewModelBootstrapper.loadPersistedReadReceipts(userDefaults: readReceiptsDefaults)
 
-        // Republish on every store change so SwiftUI observers of the
-        // view model refresh. This replaces the UI-update role of the old
-        // `PrivateChatManager.@Published` dictionaries and the old
-        // `@Published var messages`. Changes touching the ACTIVE public
-        // conversation also invalidate the derived `messages` cache before
-        // observers re-read it.
+        // Changes touching the ACTIVE public conversation invalidate the
+        // derived `messages` cache before readers re-read it.
         conversations.changes
             .sink { [weak self] change in
                 guard let self else { return }
@@ -866,9 +865,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             _ = panicClearAllData(restartServices: false)
         }
 
-        // Eagerly initialize coordinators before transports attach so non-main
-        // BitchatDelegate callers (e.g. test transports like MockTransport or
-        // any future off-main delegate delivery) cannot race Swift lazy var init.
+        // Eagerly initialize coordinators before transports attach so an
+        // off-main event delivery cannot race Swift lazy var init.
         _ = transportEventCoordinator
         _ = peerListCoordinator
 

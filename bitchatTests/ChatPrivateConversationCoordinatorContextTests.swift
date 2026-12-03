@@ -159,6 +159,11 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var isNostrRelayConnected: Bool { nostrRelayConnected }
     func currentNostrIdentity() -> NostrIdentity? { myNostrIdentityOverride }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { geohashesByGeoDM[peerID] }
+    func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
+        peerIDs.contains { peerID in
+            privateMessages(for: peerID).contains { $0.id == messageID && $0.senderPeerID == myPeerID }
+        }
+    }
     func mySigningPublicKey() -> Data { mySigningKeyOverride }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {
         sentNostrRouteExchanges.append((payload, peerID))
@@ -217,10 +222,6 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
         meshReadReceipts.append((receipt.originalMessageID, peerID))
         return routeReadReceiptResult
-    }
-
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {
-        meshReadReceipts.append((receipt.originalMessageID, peerID))
     }
 
     var geoDMConfirmDecision: Bool = true
@@ -681,7 +682,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
         )
         #expect(isRead(context.privateChats[convKey]?.last?.deliveryStatus, by: "alice#1234"))
 
-        // Unknown message id: no state change, no UI notification.
+        // Unknown message id: no state change.
         coordinator.handleDelivered(
             NoisePayload(type: .delivered, data: Data("missing".utf8)),
             senderPubkey: senderPubkey,

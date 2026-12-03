@@ -18,12 +18,17 @@ private func makeTestableViewModel() -> (viewModel: ChatViewModel, transport: Mo
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let transport = MockTransport()
+    let defaults = UserDefaults(suiteName: "ChatViewModelTorTests.ud.\(UUID().uuidString)")!
+    let locDefaults = UserDefaults(suiteName: "ChatViewModelTorTests.loc.\(UUID().uuidString)")!
 
     let viewModel = ChatViewModel(
         keychain: keychain,
         idBridge: idBridge,
         identityManager: identityManager,
-        transport: transport
+        transport: transport,
+        locationManager: LocationChannelManager(storage: locDefaults),
+        userDefaults: defaults,
+        panicMediaWipe: {}
     )
 
     return (viewModel, transport)
@@ -46,9 +51,10 @@ struct ChatViewModelTorTests {
         viewModel.handleTorWillStart()
 
         // Wait for Task to complete
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        let settled = await TestHelpers.waitUntil({ viewModel.torStatusAnnounced })
 
         // Assert: flag should be set (torEnforced is true in tests)
+        #expect(settled)
         #expect(viewModel.torStatusAnnounced)
     }
 
@@ -60,14 +66,15 @@ struct ChatViewModelTorTests {
         viewModel.torStatusAnnounced = true
 
         // Switch to a geohash channel so messages would be visible
-        viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: "u4pruydq")))
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        let channel = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pruydq"))
+        viewModel.switchLocationChannel(to: channel)
+        _ = await TestHelpers.waitUntil({ viewModel.activeChannel == channel })
 
         let initialMessageCount = viewModel.messages.count
 
         // Action: call handler again
         viewModel.handleTorWillStart()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        try? await Task.sleep(nanoseconds: 50_000_000)
 
         // Assert: no new message added (flag was already true)
         #expect(viewModel.messages.count == initialMessageCount)
@@ -84,9 +91,10 @@ struct ChatViewModelTorTests {
 
         // Action
         viewModel.handleTorWillRestart()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        let settled = await TestHelpers.waitUntil({ viewModel.torRestartPending })
 
         // Assert
+        #expect(settled)
         #expect(viewModel.torRestartPending)
     }
 
@@ -96,9 +104,10 @@ struct ChatViewModelTorTests {
 
         // Action: call handler (works regardless of channel)
         viewModel.handleTorWillRestart()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        let settled = await TestHelpers.waitUntil({ viewModel.torRestartPending })
 
         // Assert: flag should be set
+        #expect(settled)
         #expect(viewModel.torRestartPending)
     }
 
@@ -113,9 +122,10 @@ struct ChatViewModelTorTests {
 
         // Action
         viewModel.handleTorDidBecomeReady()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        let settled = await TestHelpers.waitUntil({ !viewModel.torRestartPending })
 
         // Assert: should clear pending flag
+        #expect(settled)
         #expect(!viewModel.torRestartPending)
     }
 
@@ -129,9 +139,10 @@ struct ChatViewModelTorTests {
 
         // Action
         viewModel.handleTorDidBecomeReady()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        let settled = await TestHelpers.waitUntil({ viewModel.torInitialReadyAnnounced })
 
         // Assert: should set flag (torEnforced is true in tests)
+        #expect(settled)
         #expect(viewModel.torInitialReadyAnnounced)
     }
 
@@ -142,14 +153,15 @@ struct ChatViewModelTorTests {
         // Setup: already announced initial ready
         viewModel.torRestartPending = false
         viewModel.torInitialReadyAnnounced = true
-        viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: "u4pruydq")))
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        let channel = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pruydq"))
+        viewModel.switchLocationChannel(to: channel)
+        _ = await TestHelpers.waitUntil({ viewModel.activeChannel == channel })
 
         let initialMessageCount = viewModel.messages.count
 
         // Action
         viewModel.handleTorDidBecomeReady()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        try? await Task.sleep(nanoseconds: 50_000_000)
 
         // Assert: no new message
         #expect(viewModel.messages.count == initialMessageCount)
@@ -169,11 +181,17 @@ struct ChatViewModelTorTests {
 
         // Action
         viewModel.handleTorPreferenceChanged()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        let settled = await TestHelpers.waitUntil({
+            !viewModel.torStatusAnnounced
+                && !viewModel.torInitialReadyAnnounced
+                && !viewModel.torRestartPending
+                && !viewModel.torBlocked
+        })
 
         // Assert: all flags reset — torBlocked drives the connectivity
         // banner; toggling tor off must not leave a stale "tor can't
         // connect" line for a network nobody is waiting on.
+        #expect(settled)
         #expect(!viewModel.torStatusAnnounced)
         #expect(!viewModel.torInitialReadyAnnounced)
         #expect(!viewModel.torRestartPending)
@@ -189,9 +207,10 @@ struct ChatViewModelTorTests {
 
         // Action
         viewModel.handleTorDidBecomeReady()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        let settled = await TestHelpers.waitUntil({ !viewModel.torBlocked })
 
         // Assert
+        #expect(settled)
         #expect(!viewModel.torBlocked)
     }
 
@@ -201,8 +220,9 @@ struct ChatViewModelTorTests {
         viewModel.torBlocked = true
 
         viewModel.handleTorWillStart()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        let settled = await TestHelpers.waitUntil({ !viewModel.torBlocked })
 
+        #expect(settled)
         #expect(!viewModel.torBlocked)
     }
 
@@ -213,8 +233,11 @@ struct ChatViewModelTorTests {
         viewModel.torStallAnnounced = true
 
         viewModel.handleTorWillRestart()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        let settled = await TestHelpers.waitUntil({
+            !viewModel.torBlocked && !viewModel.torStallAnnounced && viewModel.torRestartPending
+        })
 
+        #expect(settled)
         #expect(!viewModel.torBlocked)
         #expect(!viewModel.torStallAnnounced)
         #expect(viewModel.torRestartPending)

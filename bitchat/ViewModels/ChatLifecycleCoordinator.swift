@@ -61,13 +61,6 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     func verifyIdentityKeyExists() -> Bool
 }
 
-extension ChatLifecycleContext {
-    var isAppActive: Bool { true }
-    var sendReadReceiptsEnabled: Bool { true }
-    func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
-    var canSendGeohashReadReceipt: Bool { true }
-}
-
 extension ChatViewModel: ChatLifecycleContext {
     // `messages`, `privateMessages(for:)`, `unreadPrivateMessages`,
     // `selectedPrivateChatPeer`, `sentReadReceipts`, `nickname`, `myPeerID`,

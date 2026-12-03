@@ -109,7 +109,7 @@ struct VoiceNotePlaybackControllerTests {
     @Test func deinitReleasesSessionAndStopsPlayback() async throws {
         let session = RecordingAudioSession()
         let coordinator = AudioSessionCoordinator(session: session)
-        let url = try makeTempVoiceNote()
+        let url = try makeTempVoiceNote(seconds: 30)
         defer { try? FileManager.default.removeItem(at: url) }
 
         // Fresh exclusivity slot: a parallel test's play() must not pause
@@ -154,5 +154,86 @@ struct VoiceNotePlaybackControllerTests {
         #expect(session.activationCalls.isEmpty)
         #expect(!controller.isPlaying)
         #expect(controller.currentTime == 0)
+    }
+
+    @Test func ephemeralDataAudioPlayerAcquiresAndReleasesSessionAcrossStopInterruptionAndDeinit() async throws {
+        let session = RecordingAudioSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+        let url = try makeTempVoiceNote(seconds: 30)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let data = try Data(contentsOf: url)
+
+        var ephemeral: EphemeralDataAudioPlayer? = EphemeralDataAudioPlayer(
+            data: data,
+            sessionCoordinator: coordinator,
+            exclusivity: VoiceNotePlaybackCoordinator()
+        )
+        #expect(session.activationCalls.isEmpty)
+
+        // 1. Play acquires .playback session; stop releases it cleanly.
+        ephemeral?.play()
+        await waitUntil { session.activationCalls == [true] && ephemeral?.isPlaybackStartPending == false }
+        #expect(ephemeral?.isPlaying == true)
+
+        ephemeral?.stop()
+        await waitUntil { session.activationCalls == [true, false] }
+        #expect(ephemeral?.isPlaying == false)
+        #expect(ephemeral?.progress == 0)
+
+        // 2. Route-loss callback stops playback and deactivates the session.
+        ephemeral?.play()
+        await waitUntil { session.activationCalls == [true, false, true] && ephemeral?.isPlaybackStartPending == false }
+        await coordinator.handleRouteDeviceUnavailable()
+        await waitUntil { session.activationCalls == [true, false, true, false] }
+        #expect(ephemeral?.isPlaying == false)
+
+        // 3. System audio interruption stops playback and releases the token
+        //    (OS already deactivated session, so next play re-activates cleanly).
+        ephemeral?.play()
+        await waitUntil { session.activationCalls == [true, false, true, false, true] && ephemeral?.isPlaybackStartPending == false }
+        await coordinator.handleInterruptionBegan()
+        await coordinator.drain()
+        #expect(ephemeral?.isPlaying == false)
+
+        // 4. Deinit mid-playback stops audio and releases the session hold.
+        ephemeral?.play()
+        await waitUntil { session.activationCalls == [true, false, true, false, true, true] && ephemeral?.isPlaybackStartPending == false }
+        ephemeral = nil
+        await waitUntil { session.activationCalls == [true, false, true, false, true, true, false] }
+    }
+
+    @Test func ephemeralDataAudioPlayerHandlesActivationFailureAndCorruptDataWithoutLeakingSession() async throws {
+        // 1. Activation failure leaves playback stopped with no session hold.
+        let failingSession = RecordingAudioSession()
+        failingSession.categoryError = PlaybackSessionError()
+        let failingCoordinator = AudioSessionCoordinator(session: failingSession)
+        let url = try makeTempVoiceNote(seconds: 30)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let validData = try Data(contentsOf: url)
+
+        let failingPlayer = EphemeralDataAudioPlayer(
+            data: validData,
+            sessionCoordinator: failingCoordinator,
+            exclusivity: VoiceNotePlaybackCoordinator()
+        )
+        failingPlayer.play()
+        await waitUntil {
+            failingSession.categoryCallCount == 1 && !failingPlayer.isPlaybackStartPending
+        }
+        #expect(failingSession.activationCalls.isEmpty)
+        #expect(!failingPlayer.isPlaying)
+
+        // 2. Undecodable bytes fail cleanly without acquiring a session token.
+        let decodeSession = RecordingAudioSession()
+        let decodeCoordinator = AudioSessionCoordinator(session: decodeSession)
+        let corruptPlayer = EphemeralDataAudioPlayer(
+            data: Data("not-valid-audio".utf8),
+            sessionCoordinator: decodeCoordinator,
+            exclusivity: VoiceNotePlaybackCoordinator()
+        )
+        corruptPlayer.play()
+        await decodeCoordinator.drain()
+        #expect(decodeSession.activationCalls.isEmpty)
+        #expect(!corruptPlayer.isPlaying)
     }
 }

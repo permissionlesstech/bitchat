@@ -84,22 +84,25 @@ final class MessageRouter {
         _ completion: @escaping @MainActor (Bool) -> Void
     ) -> Void)?
 
-    /// Re-attempts bridge drops for retained messages whose recipient no
-    /// transport can promptly reach anymore. Covers sends that raced the BLE
-    /// reachability retention window: a peer stays "reachable" for a minute
-    /// after its radio disappears, so the original send trusted the mesh and
-    /// skipped the deposit — and nothing else ever retried (field-found).
-    /// Safe to call often: the drop layer dedups by message ID.
+    /// Re-attempts courier deposits (both internet bridge drops and already-connected
+    /// physical BLE couriers) for retained messages whose recipient no transport can
+    /// promptly reach anymore. Covers sends that raced the BLE reachability
+    /// retention window: a peer stays "reachable" for a minute after its radio
+    /// disappears, so the original send trusted the mesh and skipped courier
+    /// deposits — and an already-connected courier never fires a new connect event.
+    /// Safe to call often: both bridge drops and `depositedCourierKeys` dedup.
     func retryBridgeCourierDeposits() {
-        guard bridgeCourierDeposit != nil else { return }
+        let hasCourierTransports = transports.contains { $0 is MeshCourierTransporting }
+        guard bridgeCourierDeposit != nil || hasCourierTransports else { return }
+        let currentDate = now()
         for (peerID, queue) in outbox {
-            guard let recipientKey = courierDirectory.noiseKey(peerID) else { continue }
+            guard courierDirectory.noiseKey(peerID) != nil else { continue }
             let promptlyDeliverable = transports.contains {
                 $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID)
             }
             guard !promptlyDeliverable else { continue }
-            for message in queue where now().timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds {
-                requestBridgeCourierDeposit(message, for: peerID, recipientKey: recipientKey)
+            for message in queue where currentDate.timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds {
+                attemptCourierDeposit(messageID: message.messageID, for: peerID)
             }
         }
     }
@@ -125,11 +128,12 @@ final class MessageRouter {
 
     private var bridgeSweepTask: Task<Void, Never>?
     private var nostrRetryTask: Task<Void, Never>?
-    /// Per-message failover timers for PMs sent over a connected non-Nostr
-    /// transport (e.g. BLE). If the peer silently went off BLE while the OS
-    /// kept the ACL link alive (macOS↔iOS Control Center Bluetooth toggle),
-    /// no `DELIVERED` ACK arrives; once this timer fires, the router fails the
-    /// same `messageID` over to any live alternate prompt transport (Nostr).
+    /// Per-message failover timers for PMs sent over a connected or
+    /// mesh-reachable non-Nostr transport (e.g. BLE). If the peer silently went
+    /// off BLE while the OS kept the ACL link alive (macOS↔iOS Control Center
+    /// Bluetooth toggle), or left the BLE retention window, no `DELIVERED` ACK
+    /// arrives; once this timer fires, the router fails the same `messageID`
+    /// over to any live alternate prompt transport (Nostr).
     private var connectedFailoverTasks: [PeerMessageKey: Task<Void, Never>] = [:]
     private var bridgeDepositsInFlight = Set<PeerMessageKey>()
     /// Retained outbox messages whose latest Nostr send did not receive a
@@ -271,21 +275,19 @@ final class MessageRouter {
             return
         }
 
-        let promptTransports = transports.filter {
+        if let transport = transports.first(where: {
             $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID)
-        }
-        if !promptTransports.isEmpty {
-            // Reachability without a direct connection can be a freshness
-            // heuristic (e.g. the BLE retention window after a peer walked
-            // away) or a live Nostr relay. Sending across every promptly
-            // deliverable transport (e.g. BLE multi-hop + live Nostr) avoids
-            // stranding a DM in a stale 60s BLE retention window while still
-            // reaching offline multi-hop mesh peers; receivers dedup by ID.
+        }) {
+            // Reachable without a direct connection: mesh first. Send over the
+            // first prompt transport only (the mesh comes before Nostr) and arm
+            // the same unacked failover as a connected send. A live multi-hop
+            // peer acks in time; a peer that left the BLE retention window
+            // does not, and the failover moves the same message ID to live
+            // Nostr. Relays see the DM only when the mesh did not deliver it.
             enqueue(message, for: peerID)
-            for transport in promptTransports {
-                SecureLogger.info("Routing PM via \(type(of: transport)) (reachable/prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
-                transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
-            }
+            SecureLogger.info("Routing PM via \(type(of: transport)) (reachable/prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
+            transport.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
+            scheduleConnectedFailoverIfNeeded(messageID: messageID, for: peerID, excluding: transport)
             return
         }
 
@@ -888,6 +890,10 @@ final class MessageRouter {
                 recipientNickname: message.nickname,
                 messageID: message.messageID
             )
+            onMessageSent?(message.messageID, peerID)
+            if queuedMessage(message.messageID, for: peerID) != nil {
+                scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
+            }
             outboxChanged = incrementSendAttemptsIfQueued(message.messageID, for: peerID) || outboxChanged
         }
 
@@ -1012,26 +1018,26 @@ final class MessageRouter {
             return markPreHandshakeHandoffIfUnsent(message.messageID, for: peerID)
         }
 
-        let promptTargets = promptReachableTargets(for: peerID, fallbackPeerID: fallbackPeerID)
-        guard !promptTargets.isEmpty else { return false }
+        guard let (transport, sendPeerID) = promptReachableTargets(for: peerID, fallbackPeerID: fallbackPeerID).first else {
+            return false
+        }
 
-        // Reachability without a connection: send only on promptly deliverable
-        // transports (never burn attempts against an offline Nostr queue),
-        // bounded by attempt count for silent peers.
+        // Reachability without a connection: mesh first, as in `sendPrivate`.
+        // Send only on the first promptly deliverable transport (never burn
+        // attempts against an offline Nostr queue), bounded by attempt count
+        // for silent peers; the unacked failover reaches Nostr in time.
         if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: now, enforceAttemptCap: true) {
             return true
         }
-        let nonNostrDelivered = promptTargets.contains { !($0.0 is NostrTransport) }
-        for (transport, sendPeerID) in promptTargets {
-            SecureLogger.debug("Outbox -> \(type(of: transport)) (reachable/prompt) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
-            transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
-        }
+        SecureLogger.debug("Outbox -> \(type(of: transport)) (reachable/prompt) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
+        transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
         // Nostr-only sends advance `.sending` → `.sent` when NIP-01 `OK` arrives
         // via `handleNostrPrivateMessageSendResult` (or immediately if no result
         // callback is wired in lightweight tests).
-        if nonNostrDelivered || nostrTransport?.onPrivateMessageSendResult == nil {
+        if !(transport is NostrTransport) || nostrTransport?.onPrivateMessageSendResult == nil {
             onMessageSent?(message.messageID, peerID)
         }
+        scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
         return incrementSendAttemptsIfQueued(message.messageID, for: peerID)
     }
 
@@ -1094,7 +1100,7 @@ final class MessageRouter {
     }
 
     /// Schedules a bounded failover check after sending a PM over a connected
-    /// non-Nostr transport (e.g. BLE). If no delivery/read ACK clears the
+    /// or mesh-reachable non-Nostr transport (e.g. BLE). If no delivery/read ACK clears the
     /// retained entry before `connectedTransportFailoverDelaySeconds`, the same
     /// message ID fails over to any live alternate prompt transport (such as
     /// Nostr relays) instead of stalling on a half-dead BLE link.
@@ -1103,12 +1109,14 @@ final class MessageRouter {
         for peerID: PeerID,
         excluding transport: Transport
     ) {
+        // A newer send replaces an older timer, even a Nostr send that arms
+        // none; otherwise a stale mesh timer sends the same DM to Nostr again.
+        let key = PeerMessageKey(peerID: peerID, messageID: messageID)
+        connectedFailoverTasks.removeValue(forKey: key)?.cancel()
         guard !(transport is NostrTransport),
               transports.contains(where: { $0 !== transport }) else {
             return
         }
-        let key = PeerMessageKey(peerID: peerID, messageID: messageID)
-        connectedFailoverTasks.removeValue(forKey: key)?.cancel()
         let delayNs = UInt64(connectedTransportFailoverDelaySeconds * 1_000_000_000)
         connectedFailoverTasks[key] = Task { @MainActor [weak self, weak transport] in
             if delayNs > 0 {

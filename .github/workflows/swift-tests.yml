@@ -31,9 +31,9 @@ jobs:
     # A hung test must fail fast, not hold a runner for GitHub's 360-minute
     # default (observed: intermittent app-suite hangs starving the queue).
     # The long steps carry tighter individual bounds (5-minute test watchdog,
-    # 6-minute benchmark step, 10-minute floor gate that may re-run the
+    # 10-minute benchmark step, 10-minute floor gate that may re-run the
     # benchmarks up to twice on a noisy runner); this is the backstop.
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Checkout code
@@ -102,6 +102,12 @@ jobs:
           swift test --parallel --quiet --package-path localPackages/BitSecp256k1
           swift test --parallel --quiet --package-path localPackages/Arti
 
+      - name: Run Arti Rust unit tests
+        run: |
+          set -euo pipefail
+          cargo fetch --manifest-path localPackages/Arti/Cargo.toml --locked
+          cargo test --manifest-path localPackages/Arti/Cargo.toml --target-dir /tmp/arti-cargo-target --locked --offline
+
       - name: Build app tests
         # Built separately so the hang watchdog below times only test
         # execution: a cold-cache coverage build on a slow runner can
@@ -166,7 +172,7 @@ jobs:
       # uninstrumented build directory (.build-perf) so they neither measure
       # coverage instrumentation overhead nor clobber the cached .build tree.
       - name: Run performance benchmarks (serial)
-        timeout-minutes: 6
+        timeout-minutes: 10
         env:
           BITCHAT_PERF_LOG: ${{ github.workspace }}/perf-output.log
         run: swift test --build-path .build-perf --quiet --filter PerformanceBaselineTests
@@ -192,7 +198,7 @@ jobs:
   ios-build:
     name: Build Release (${{ matrix.name }})
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     strategy:
       fail-fast: false
@@ -290,6 +296,20 @@ jobs:
             -onlyUsePackageVersionsFromResolvedFile \
             build
 
+      - name: Build macOS test target (bitchatTests_macOS, no signing)
+        if: matrix.target == 'macos'
+        run: |
+          set -o pipefail
+          xcodebuild -project bitchat.xcodeproj \
+            -scheme "bitchat (macOS)" \
+            -configuration Debug \
+            -destination 'generic/platform=macOS' \
+            ARCHS='arm64' \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            -onlyUsePackageVersionsFromResolvedFile \
+            build-for-testing
+
   # The SwiftPM suite runs on macOS and already executes all cross-platform tests
   # in parallel. Select an available iPhone simulator via simctl (skipping the
   # slow xcodebuild -showdestinations fallback), disable unused iOS coverage, and
@@ -378,6 +398,7 @@ jobs:
               PrivacyScreenTests \
               ImageUtilsTests \
               ChatMediaPreparationTests \
+              ChatLiveVoiceCoordinatorTests \
               ChatMediaTransferCoordinatorContextTests \
               ChatViewModelMediaTransferTests \
               MediaRetentionTests \
@@ -391,6 +412,7 @@ jobs:
               LocationStateManagerTests \
               NotificationServiceTests \
               NotificationServiceProcessorTests \
+              PushExtensionsMediaFixTests \
               SharedContentHandoffTests \
               BLEServiceCoreTests; do
               test_filters+=("-only-testing:bitchatTests_iOS/$suite")

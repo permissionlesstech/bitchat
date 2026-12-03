@@ -19,81 +19,85 @@ struct PeerListModelTests {
     /// A refresh trigger that leaves the rows as they were must not trigger
     /// SwiftUI `@Observable` invalidations on any tracked property.
     @Test func refreshThatChangesNothingDoesNotRepublish() async {
-        let viewModel = makeViewModel()
-        let model = PeerListModel(
-            chatViewModel: viewModel,
-            conversations: viewModel.conversations,
-            locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
-        )
-        await drainMainQueue()
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let viewModel = makeViewModel()
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+            )
+            await drainMainQueue()
 
-        let changes = ObservationCounter()
-        withObservationTracking {
-            _ = model.meshRows
-            _ = model.geohashPeople
-            _ = model.groupRows
-            _ = model.recentChatRows
-            _ = model.inboxRows
-            _ = model.reachableMeshPeerCount
-            _ = model.connectedMeshPeerCount
-            _ = model.visibleGeohashPeerCount
-        } onChange: {
-            changes.increment()
-        }
-        let roster = viewModel.allPeers
-        for _ in 0..<5 {
-            NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
-            // Every mesh snapshot republishes the roster, usually unchanged.
-            viewModel.allPeers = roster
-        }
-        await drainMainQueue()
+            let changes = ObservationCounter()
+            withObservationTracking {
+                _ = model.meshRows
+                _ = model.geohashPeople
+                _ = model.groupRows
+                _ = model.recentChatRows
+                _ = model.inboxRows
+                _ = model.reachableMeshPeerCount
+                _ = model.connectedMeshPeerCount
+                _ = model.visibleGeohashPeerCount
+            } onChange: {
+                changes.increment()
+            }
+            let roster = viewModel.allPeers
+            for _ in 0..<5 {
+                NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
+                // Every mesh snapshot republishes the roster, usually unchanged.
+                viewModel.allPeers = roster
+            }
+            await drainMainQueue()
 
-        #expect(changes.value == 0)
+            #expect(changes.value == 0)
+        }
     }
 
     /// Under `@Observable`, updating direct-message inbox rows must NOT
     /// invalidate views that only observe mesh peer counts or mesh rows.
     @Test func inboxUpdateDoesNotInvalidateMeshObservation() async {
-        let viewModel = makeViewModel()
-        let model = PeerListModel(
-            chatViewModel: viewModel,
-            conversations: viewModel.conversations,
-            locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
-        )
-        await drainMainQueue()
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let viewModel = makeViewModel()
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+            )
+            await drainMainQueue()
 
-        let meshInvalidations = ObservationCounter()
-        let inboxInvalidations = ObservationCounter()
-        withObservationTracking {
-            _ = model.meshRows
-            _ = model.connectedMeshPeerCount
-            _ = model.reachableMeshPeerCount
-        } onChange: {
-            meshInvalidations.increment()
+            let meshInvalidations = ObservationCounter()
+            let inboxInvalidations = ObservationCounter()
+            withObservationTracking {
+                _ = model.meshRows
+                _ = model.connectedMeshPeerCount
+                _ = model.reachableMeshPeerCount
+            } onChange: {
+                meshInvalidations.increment()
+            }
+            withObservationTracking {
+                _ = model.inboxRows
+            } onChange: {
+                inboxInvalidations.increment()
+            }
+
+            let peerID = PeerID(str: "00000000000000f4")
+            viewModel.conversations.append(
+                BitchatMessage(
+                    id: "obs-dm-1",
+                    sender: "alice",
+                    content: "hello",
+                    timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peerID
+                ),
+                to: .directPeer(peerID)
+            )
+            await drainMainQueue()
+
+            #expect(inboxInvalidations.value == 1)
+            #expect(meshInvalidations.value == 0)
         }
-        withObservationTracking {
-            _ = model.inboxRows
-        } onChange: {
-            inboxInvalidations.increment()
-        }
-
-        let peerID = PeerID(str: "00000000000000f4")
-        viewModel.conversations.append(
-            BitchatMessage(
-                id: "obs-dm-1",
-                sender: "alice",
-                content: "hello",
-                timestamp: Date(timeIntervalSince1970: 1_700_000_000),
-                isRelay: false,
-                isPrivate: true,
-                senderPeerID: peerID
-            ),
-            to: .directPeer(peerID)
-        )
-        await drainMainQueue()
-
-        #expect(inboxInvalidations.value == 1)
-        #expect(meshInvalidations.value == 0)
     }
 
     /// `BitchatPeer.==` compares only peer IDs, so a roster in which someone
@@ -261,136 +265,148 @@ struct PeerListModelTests {
     }
 
     @Test func groupInviteCandidatesInboxRowsSearchMutePinAndDelete() async throws {
-        let transport = MockTransport()
-        let keychain = MockKeychain()
-        let viewModel = ChatViewModel(
-            keychain: keychain,
-            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
-            identityManager: SecureIdentityStateManager(keychain),
-            transport: transport,
-            locationManager: makeLocationManager()
-        )
-        let now = Date()
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let keychain = MockKeychain()
+            let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: SecureIdentityStateManager(keychain),
+                transport: transport,
+                locationManager: locationManager,
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let now = Date()
 
-        // Peer 1: mutual favorite with pinned signing key + valid Nostr key.
-        let favNoiseKey = Data(repeating: 0x31, count: 32)
-        let favSigningKey = Data(repeating: 0x32, count: 32)
-        let favNostr = try NostrIdentity.generate()
-        let favFP = favNoiseKey.sha256Fingerprint()
-        let favPeerID = PeerID(hexData: favNoiseKey)
-        viewModel.identityManager.upsertCryptographicIdentity(
-            fingerprint: favFP,
-            noisePublicKey: favNoiseKey,
-            signingPublicKey: favSigningKey,
-            claimedNickname: "FavAlice"
-        )
-        let favRel = FavoritesPersistenceService.FavoriteRelationship(
-            peerNoisePublicKey: favNoiseKey,
-            peerNostrPublicKey: favNostr.npub,
-            peerNickname: "FavAlice",
-            isFavorite: true,
-            theyFavoritedUs: true,
-            favoritedAt: now,
-            lastUpdated: now
-        )
+            // Peer 1: mutual favorite with pinned signing key + valid Nostr key.
+            let favNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let favSigningKey = TestHelpers.generateRandomData(length: 32)
+            let favNostr = try NostrIdentity.generate()
+            let favFP = favNoiseKey.sha256Fingerprint()
+            let favPeerID = PeerID(hexData: favNoiseKey)
+            viewModel.identityManager.upsertCryptographicIdentity(
+                fingerprint: favFP,
+                noisePublicKey: favNoiseKey,
+                signingPublicKey: favSigningKey,
+                claimedNickname: "FavAlice"
+            )
+            let favRel = FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: favNoiseKey,
+                peerNostrPublicKey: favNostr.npub,
+                peerNickname: "FavAlice",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: now,
+                lastUpdated: now
+            )
 
-        // Peer 2: learned Nostr route contact with pinned signing key.
-        let routeNoiseKey = Data(repeating: 0x41, count: 32)
-        let routeSigningKey = Data(repeating: 0x42, count: 32)
-        let routeNostr = try NostrIdentity.generate()
-        let routeFP = routeNoiseKey.sha256Fingerprint()
-        let routePeerID = PeerID(hexData: routeNoiseKey)
-        viewModel.identityManager.upsertCryptographicIdentity(
-            fingerprint: routeFP,
-            noisePublicKey: routeNoiseKey,
-            signingPublicKey: routeSigningKey,
-            claimedNickname: "RouteBob"
-        )
-        viewModel.nostrPeerRouteStore.upsert(
-            noisePublicKey: routeNoiseKey,
-            nostrPubkey: routeNostr.publicKeyHex,
-            nickname: "RouteBob"
-        )
+            // Peer 2: learned Nostr route contact with pinned signing key.
+            let routeNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let routeSigningKey = TestHelpers.generateRandomData(length: 32)
+            let routeNostr = try NostrIdentity.generate()
+            let routeFP = routeNoiseKey.sha256Fingerprint()
+            let routePeerID = PeerID(hexData: routeNoiseKey)
+            viewModel.identityManager.upsertCryptographicIdentity(
+                fingerprint: routeFP,
+                noisePublicKey: routeNoiseKey,
+                signingPublicKey: routeSigningKey,
+                claimedNickname: "RouteBob"
+            )
+            viewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: routeNoiseKey,
+                nostrPubkey: routeNostr.publicKeyHex,
+                nickname: "RouteBob"
+            )
 
-        // Append a direct message so filteredInboxRows exercises full message-content search.
-        _ = viewModel.conversations.append(
-            BitchatMessage(
-                id: "inbox-search-1",
-                sender: "FavAlice",
-                content: "Meet at lighthouse pier",
-                timestamp: now,
-                isRelay: false,
-                isPrivate: true,
-                senderPeerID: favPeerID
-            ),
-            to: .directPeer(favPeerID)
-        )
+            // Append a direct message so filteredInboxRows exercises full message-content search.
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "inbox-search-1",
+                    sender: "FavAlice",
+                    content: "Meet at lighthouse pier",
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: favPeerID
+                ),
+                to: .directPeer(favPeerID)
+            )
 
-        let model = PeerListModel(
-            chatViewModel: viewModel,
-            conversations: viewModel.conversations,
-            favoritesProvider: { [favNoiseKey: favRel] }
-        )
-        await drainMainQueue()
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                favoritesProvider: { [favNoiseKey: favRel] }
+            )
+            await drainMainQueue()
 
-        // 1. groupInviteCandidates returns both contacts and respects excludingFingerprints.
-        let candidates = model.groupInviteCandidates()
-        #expect(candidates.contains(where: { $0.fingerprint == favFP && $0.isNostrReachable }))
-        #expect(candidates.contains(where: { $0.fingerprint == routeFP && $0.isNostrReachable }))
-        let excluded = model.groupInviteCandidates(excludingFingerprints: [favFP])
-        #expect(!excluded.contains(where: { $0.fingerprint == favFP }))
-        #expect(excluded.contains(where: { $0.fingerprint == routeFP }))
+            // 1. groupInviteCandidates returns both contacts and respects excludingFingerprints.
+            let candidates = model.groupInviteCandidates()
+            #expect(candidates.contains(where: { $0.fingerprint == favFP && $0.isNostrReachable }))
+            #expect(candidates.contains(where: { $0.fingerprint == routeFP && $0.isNostrReachable }))
+            let excluded = model.groupInviteCandidates(excludingFingerprints: [favFP])
+            #expect(!excluded.contains(where: { $0.fingerprint == favFP }))
+            #expect(excluded.contains(where: { $0.fingerprint == routeFP }))
 
-        // 2. Inbox rows contain both mutual favorite and learned Nostr route with expected reachability.
-        let favRow = try #require(model.inboxRows.first(where: { $0.pinKey == favFP }))
-        #expect(favRow.isFavorite)
-        #expect(favRow.reachability == .nostr)
-        let routeRow = try #require(model.inboxRows.first(where: { $0.pinKey == routeFP }))
-        #expect(!routeRow.isFavorite)
-        #expect(routeRow.reachability == .nostr)
+            // 2. Inbox rows contain both mutual favorite and learned Nostr route with expected reachability.
+            let favRow = try #require(model.inboxRows.first(where: { $0.pinKey == favFP }))
+            #expect(favRow.isFavorite)
+            #expect(favRow.reachability == .nostr)
+            let routeRow = try #require(model.inboxRows.first(where: { $0.pinKey == routeFP }))
+            #expect(!routeRow.isFavorite)
+            #expect(routeRow.reachability == .nostr)
 
-        // 3. filteredInboxRows matches by message body snippet (triggers ensureDirectIndexes).
-        let searchHits = model.filteredInboxRows(matching: "lighthouse")
-        #expect(searchHits.contains(where: { $0.pinKey == favFP }))
-        #expect(!searchHits.contains(where: { $0.pinKey == routeFP }))
+            // 3. filteredInboxRows matches by message body snippet (triggers ensureDirectIndexes).
+            let searchHits = model.filteredInboxRows(matching: "lighthouse")
+            #expect(searchHits.contains(where: { $0.pinKey == favFP }))
+            #expect(!searchHits.contains(where: { $0.pinKey == routeFP }))
 
-        // 4. togglePin, toggleMute (mute + unmute), toggleUnread, and deleteInboxChat work cleanly.
-        model.togglePin(for: favRow)
-        defer { InboxPinnedChats.unpin(favRow.pinKey) }
-        #expect(InboxPinnedChats.isPinned(favRow.pinKey))
-        model.togglePin(for: favRow)
-        #expect(!InboxPinnedChats.isPinned(favRow.pinKey))
+            // 4. togglePin, toggleMute (mute + unmute), toggleUnread, and deleteInboxChat work cleanly.
+            model.togglePin(for: favRow)
+            defer { InboxPinnedChats.unpin(favRow.pinKey) }
+            #expect(InboxPinnedChats.isPinned(favRow.pinKey))
+            model.togglePin(for: favRow)
+            #expect(!InboxPinnedChats.isPinned(favRow.pinKey))
 
-        model.toggleMute(for: favRow)
-        defer { InboxMutedChats.unmute(favRow.pinKey) }
-        #expect(InboxMutedChats.isMuted(favRow.pinKey))
-        let mutedRow = try #require(model.inboxRows.first(where: { $0.pinKey == favFP }))
-        model.toggleMute(for: mutedRow)
-        #expect(!InboxMutedChats.isMuted(favRow.pinKey))
+            model.toggleMute(for: favRow)
+            defer { InboxMutedChats.unmute(favRow.pinKey) }
+            #expect(InboxMutedChats.isMuted(favRow.pinKey))
+            let mutedRow = try #require(model.inboxRows.first(where: { $0.pinKey == favFP }))
+            model.toggleMute(for: mutedRow)
+            #expect(!InboxMutedChats.isMuted(favRow.pinKey))
 
-        model.toggleUnread(for: routeRow)
-        model.deleteInboxChat(routeRow)
-        #expect(viewModel.conversations.conversationsByID[.directPeer(routePeerID)] == nil)
+            model.toggleUnread(for: routeRow)
+            model.deleteInboxChat(routeRow)
+            #expect(viewModel.conversations.conversationsByID[.directPeer(routePeerID)] == nil)
+        }
     }
 
     // MARK: - Helpers
 
     private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {
         let keychain = MockKeychain()
+        let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
         return ChatViewModel(
             keychain: keychain,
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: MockIdentityManager(keychain),
             transport: transport,
-            locationManager: makeLocationManager()
+            locationManager: locationManager,
+            userDefaults: storage,
+            panicMediaWipe: {}
         )
     }
 
-    private func makeLocationManager() -> LocationChannelManager {
+    private func makeIsolatedStorageAndLocationManager() -> (UserDefaults, LocationChannelManager) {
         let suiteName = "PeerListModelTests.\(UUID().uuidString)"
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
         storage.removePersistentDomain(forName: suiteName)
-        return LocationChannelManager(storage: storage)
+        return (storage, LocationChannelManager(storage: storage))
+    }
+
+    private func makeLocationManager() -> LocationChannelManager {
+        makeIsolatedStorageAndLocationManager().1
     }
 
     /// The model's triggers hop to the main queue and then coalesce onto one

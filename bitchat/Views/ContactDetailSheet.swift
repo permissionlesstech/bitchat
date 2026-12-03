@@ -614,6 +614,7 @@ struct ContactDetailSheet: View {
 
                             Image(systemName: "chevron.right")
                                 .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                                .flipsForRightToLeftLayoutDirection(true)
                                 .foregroundColor(palette.secondary)
                         }
                         .contentShape(Rectangle())

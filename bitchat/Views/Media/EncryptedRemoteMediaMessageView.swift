@@ -5,12 +5,17 @@
 // Downloads, SHA-256 verifies, and locally AES-256-GCM decrypts private
 // Blossom media attachments inside 1:1 DMs and hybrid encrypted groups, then
 // renders them with the existing photo reveal and voice-note waveform views.
+// In Stealth Mode or RAM-only ephemeral conversations (`duration == 0`),
+// decrypted bytes stay strictly in RAM and never touch `Library/Caches`.
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
 //
 
+import AVFoundation
 import BitFoundation
+import BitLogger
+import Combine
 import SwiftUI
 
 struct EncryptedRemoteMediaMessageView: View {
@@ -19,6 +24,7 @@ struct EncryptedRemoteMediaMessageView: View {
     @Environment(\.openImagePreview) private var openImagePreview
     @ThemedPalette private var palette
     @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel: PrivateConversationModel?
 
     let message: BitchatMessage
     let descriptor: EncryptedRemoteMediaDescriptor
@@ -27,6 +33,9 @@ struct EncryptedRemoteMediaMessageView: View {
 
     private let deliveryStatus: DeliveryStatus
     @State private var localURL: URL?
+    @State private var inMemoryData: Data?
+    @State private var inMemoryImage: ImageDownsampler.PlatformImage?
+    @State private var isInMemoryImageBlurred = true
     @State private var isLoading = false
     @State private var loadError: String?
     @State private var showDeliveryDetail = false
@@ -42,7 +51,60 @@ struct EncryptedRemoteMediaMessageView: View {
         self.privatePeer = privatePeer
         self.groupPosition = groupPosition
         self.deliveryStatus = message.deliveryStatus
-        self._localURL = State(initialValue: BlossomMediaService.cachedDecryptedFileURL(for: descriptor))
+        if PrivacyModeSettings.persistPrivateHistory {
+            self._localURL = State(initialValue: BlossomMediaService.cachedDecryptedFileURL(for: descriptor))
+            self._inMemoryData = State(initialValue: nil)
+        } else {
+            self._localURL = State(initialValue: nil)
+            let ephemeral = BlossomMediaService.cachedEphemeralPlaintext(for: descriptor)
+            self._inMemoryData = State(initialValue: ephemeral)
+        }
+    }
+
+    private var isRAMOnlyConversation: Bool {
+        if !PrivacyModeSettings.persistPrivateHistory {
+            return true
+        }
+        if let privatePeer,
+           let timer = privateConversationModel?.disappearingTimer(for: privatePeer),
+           timer.duration == 0 {
+            return true
+        }
+        return false
+    }
+
+    private func isTrustedConversationPeer() -> Bool {
+        guard let peer = privatePeer else { return false }
+        if peer.isGeoDM || peer.isGeoChat {
+            return false
+        }
+        if peer.isGroup {
+            guard let model = privateConversationModel,
+                  let group = model.group(for: peer) else {
+                return false
+            }
+            if group.creatorFingerprint == model.myNoiseFingerprint
+                || model.groupStore.isLocallyParticipated(groupID: group.groupID) {
+                return true
+            }
+            if FavoritesPersistenceService.shared.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true {
+                return true
+            }
+            return false
+        }
+        if let noiseKey = peer.noiseKey,
+           FavoritesPersistenceService.shared.isFavorite(noiseKey) {
+            return true
+        }
+        if FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peer.toShort())?.isFavorite == true {
+            return true
+        }
+        if let header = privateConversationModel?.selectedHeaderState,
+           (header.conversationPeerID == peer || header.headerPeerID == peer || header.headerPeerID == peer.toShort()),
+           header.isVerified {
+            return true
+        }
+        return false
     }
 
     var body: some View {
@@ -105,10 +167,35 @@ struct EncryptedRemoteMediaMessageView: View {
         }
         .padding(.vertical, theme.usesGlassChrome ? 0 : 4)
         .task(id: descriptor.h) {
-            guard EncryptedRemoteMedia.allowsAutomaticFetch(message: message, privatePeer: privatePeer) else {
+            if isRAMOnlyConversation, localURL != nil {
+                localURL = nil
+            }
+            if let existingMem = inMemoryData ?? BlossomMediaService.cachedEphemeralPlaintext(for: descriptor) {
+                inMemoryData = existingMem
+                if descriptor.isImage, inMemoryImage == nil {
+                    isInMemoryImageBlurred = !isFromMe
+                    inMemoryImage = await Task.detached(priority: .userInitiated) {
+                        BlossomMediaService.decodeInMemoryImage(from: existingMem)
+                    }.value
+                }
                 return
             }
-            await loadIfNeeded()
+            guard EncryptedRemoteMedia.allowsAutomaticFetch(
+                message: message,
+                privatePeer: privatePeer,
+                isSentByCurrentUser: isFromMe,
+                isTrustedPeer: isTrustedConversationPeer()
+            ) else {
+                return
+            }
+            await loadIfNeeded(isFromMe: isFromMe)
+        }
+        .onDisappear {
+            if isRAMOnlyConversation {
+                inMemoryData = nil
+                inMemoryImage = nil
+                BlossomMediaService.clearEphemeralPlaintext(for: descriptor)
+            }
         }
         .onChange(of: deliveryStatus) {
             if showDeliveryDetail {
@@ -119,7 +206,7 @@ struct EncryptedRemoteMediaMessageView: View {
 
     @ViewBuilder
     private func attachmentBody(isFromMe: Bool) -> some View {
-        if let localURL {
+        if let localURL, !isRAMOnlyConversation {
             if descriptor.isAudio {
                 VoiceNoteView(
                     url: localURL,
@@ -145,41 +232,19 @@ struct EncryptedRemoteMediaMessageView: View {
                     label: descriptor.n
                 )
             }
-        } else if let loadError {
-            Button {
-                Task { await loadIfNeeded(force: true) }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.clockwise.circle.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(palette.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(
-                            descriptor.isAudio
-                                ? String(localized: "media.encrypted.retry_voice", defaultValue: "Tap to load encrypted voice note", comment: "Retry label for encrypted remote voice note")
-                                : (descriptor.isImage
-                                    ? String(localized: "media.encrypted.retry_photo", defaultValue: "Tap to load encrypted photo", comment: "Retry label for encrypted remote photo")
-                                    : String(localized: "media.encrypted.retry_file", defaultValue: "Tap to load encrypted file", comment: "Retry label for encrypted remote file"))
-                        )
-                        .bitchatFont(size: 13, weight: .medium)
-                        .foregroundColor(palette.primary)
-                        Text(verbatim: loadError)
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.secondary)
-                            .lineLimit(2)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(palette.cardBackground)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(palette.cardBorder, lineWidth: 1)
+        } else if let inMemoryData {
+            if descriptor.isAudio {
+                EphemeralDataVoiceNoteView(data: inMemoryData)
+            } else if descriptor.isImage, let image = inMemoryImage {
+                ephemeralImageView(image: image)
+                    .frame(maxWidth: 280)
+            } else {
+                genericPlaceholder(
+                    icon: "doc.fill",
+                    label: descriptor.n
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
-            .buttonStyle(.plain)
-        } else {
+        } else if isLoading {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
@@ -202,7 +267,81 @@ struct EncryptedRemoteMediaMessageView: View {
                     .stroke(palette.cardBorder, lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        } else {
+            Button {
+                Task { await loadIfNeeded(force: true, isFromMe: isFromMe) }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: loadError == nil ? "arrow.down.circle.fill" : "arrow.clockwise.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(palette.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(
+                            descriptor.isAudio
+                                ? String(localized: "media.encrypted.retry_voice", defaultValue: "Tap to load encrypted voice note", comment: "Tap-to-load or retry label for encrypted remote voice note")
+                                : (descriptor.isImage
+                                    ? String(localized: "media.encrypted.retry_photo", defaultValue: "Tap to load encrypted photo", comment: "Tap-to-load or retry label for encrypted remote photo")
+                                    : String(localized: "media.encrypted.retry_file", defaultValue: "Tap to load encrypted file", comment: "Tap-to-load or retry label for encrypted remote file"))
+                        )
+                        .bitchatFont(size: 13, weight: .medium)
+                        .foregroundColor(palette.primary)
+                        if let loadError {
+                            Text(verbatim: loadError)
+                                .bitchatFont(size: 11)
+                                .foregroundColor(palette.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(palette.cardBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(palette.cardBorder, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
         }
+    }
+
+    @ViewBuilder
+    private func ephemeralImageView(image: ImageDownsampler.PlatformImage) -> some View {
+        let aspectRatio = max(0.25, min(4.0, image.size.height > 0 ? image.size.width / image.size.height : 1.0))
+        Button {
+            if isInMemoryImageBlurred {
+                isInMemoryImageBlurred = false
+            }
+        } label: {
+            Image(platformImage: image)
+                .resizable()
+                .aspectRatio(aspectRatio, contentMode: .fit)
+                .background(palette.cardBackground)
+                .blur(radius: isInMemoryImageBlurred ? 24 : 0, opaque: true)
+                .overlay {
+                    if isInMemoryImageBlurred {
+                        ZStack {
+                            Color.black.opacity(colorScheme == .dark ? 0.45 : 0.24)
+                            VStack(spacing: 6) {
+                                Image(systemName: "eye.slash.fill")
+                                    .font(.bitchatSystem(size: 20, weight: .semibold))
+                                Text(String(localized: "media.image.tap_to_reveal", comment: "Caption on a blurred incoming image inviting a tap to reveal it"))
+                                    .bitchatFont(size: 12, weight: .medium)
+                            }
+                            .foregroundColor(.white.opacity(0.92))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.black.opacity(colorScheme == .dark ? 0.52 : 0.42))
+                            )
+                        }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 
     private func genericPlaceholder(icon: String, label: String) -> some View {
@@ -221,17 +360,259 @@ struct EncryptedRemoteMediaMessageView: View {
     }
 
     @MainActor
-    private func loadIfNeeded(force: Bool = false) async {
-        if !force, localURL != nil { return }
+    private func loadIfNeeded(force: Bool = false, isFromMe: Bool = false) async {
+        let ramOnly = isRAMOnlyConversation
+        if !force, (localURL != nil && !ramOnly) || inMemoryData != nil { return }
         if isLoading { return }
         isLoading = true
         loadError = nil
         defer { isLoading = false }
         do {
-            let url = try await BlossomMediaService.shared.downloadAndDecryptBlob(descriptor)
-            localURL = url
+            let (plaintext, cachedURL) = try await BlossomMediaService.shared.downloadAndDecryptData(
+                descriptor,
+                allowDiskCache: !ramOnly
+            )
+            if ramOnly || cachedURL == nil {
+                localURL = nil
+                inMemoryData = plaintext
+                if descriptor.isImage {
+                    isInMemoryImageBlurred = !isFromMe
+                    inMemoryImage = await Task.detached(priority: .userInitiated) {
+                        BlossomMediaService.decodeInMemoryImage(from: plaintext)
+                    }.value
+                }
+            } else {
+                localURL = cachedURL
+            }
         } catch {
             loadError = error.localizedDescription
+        }
+    }
+}
+
+@MainActor
+final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate, ExclusivePlayback {
+    @Published private(set) var isPlaying = false
+    @Published private(set) var duration: TimeInterval = 0
+    @Published private(set) var progress: Double = 0
+
+    /// Internal lifecycle visibility for deterministic session-acquisition tests.
+    var isPlaybackStartPending: Bool { sessionAcquireInFlight }
+
+    private nonisolated(unsafe) var player: AVAudioPlayer?
+    private nonisolated(unsafe) var timer: Timer?
+    private nonisolated(unsafe) var sessionToken: AudioSessionCoordinator.Token?
+    private let sessionCoordinatorOverride: AudioSessionCoordinator?
+    private let exclusivity: VoiceNotePlaybackCoordinator
+    private var sessionAcquireInFlight = false
+    private let data: Data
+
+    init(
+        data: Data,
+        sessionCoordinator: AudioSessionCoordinator? = nil,
+        exclusivity: VoiceNotePlaybackCoordinator? = nil
+    ) {
+        self.data = data
+        self.sessionCoordinatorOverride = sessionCoordinator
+        self.exclusivity = exclusivity ?? .shared
+        super.init()
+        if let p = try? AVAudioPlayer(data: data) {
+            p.delegate = self
+            self.player = p
+            self.duration = p.duration.isFinite ? max(0, p.duration) : 0
+        }
+    }
+
+    deinit {
+        timer?.invalidate()
+        player?.stop()
+        if let token = sessionToken {
+            (sessionCoordinatorOverride ?? .shared).release(token)
+            sessionToken = nil
+        }
+    }
+
+    var formattedLabel: String {
+        guard duration.isFinite, duration > 0 else { return "--:--" }
+        let current = player?.currentTime ?? 0
+        let displaySeconds = isPlaying ? max(0, Int(ceil(duration - current))) : Int(duration.rounded())
+        return String(format: "%02d:%02d", displaySeconds / 60, displaySeconds % 60)
+    }
+
+    func toggle() {
+        isPlaying ? stop() : play()
+    }
+
+    func play() {
+        if player == nil {
+            do {
+                let decoded = try AVAudioPlayer(data: data)
+                decoded.delegate = self
+                player = decoded
+            } catch {
+                SecureLogger.error("Failed to decode ephemeral voice note: \(error)", category: .voice)
+                stop()
+                return
+            }
+        }
+        guard let player else {
+            stop()
+            return
+        }
+        duration = player.duration.isFinite ? max(0, player.duration) : 0
+        exclusivity.activate(self)
+        isPlaying = true
+        startTimer()
+        startPlayerAfterAcquiringSession()
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        player?.stop()
+        player?.currentTime = 0
+        progress = 0
+        isPlaying = false
+        releaseSession()
+        exclusivity.deactivate(self)
+    }
+
+    func pauseForExclusivity() {
+        stop()
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully _: Bool) {
+        let finishedPlayerID = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            guard let self,
+                  let currentPlayer = self.player,
+                  ObjectIdentifier(currentPlayer) == finishedPlayerID else { return }
+            self.stop()
+        }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        let failedPlayerID = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            guard let self,
+                  let currentPlayer = self.player,
+                  ObjectIdentifier(currentPlayer) == failedPlayerID else { return }
+            if let error {
+                SecureLogger.error("Ephemeral voice note decode error: \(error)", category: .voice)
+            }
+            self.stop()
+        }
+    }
+
+    /// Acquires a `.playback` session token off the main thread before starting
+    /// `AVAudioPlayer`, mirroring `VoiceNotePlaybackController.startPlayerAfterAcquiringSession()`.
+    private func startPlayerAfterAcquiringSession() {
+        if sessionToken != nil {
+            startPreparedPlayer()
+            return
+        }
+        guard !sessionAcquireInFlight else { return }
+        sessionAcquireInFlight = true
+        let coordinator = sessionCoordinatorOverride ?? AudioSessionCoordinator.shared
+        Task { @MainActor [weak self] in
+            var token: AudioSessionCoordinator.Token?
+            do {
+                token = try await coordinator.acquire(.playback) { [weak self] in
+                    self?.stop()
+                }
+            } catch {
+                SecureLogger.error("Failed to activate audio session for ephemeral voice note: \(error)", category: .voice)
+            }
+            guard let self else {
+                token.map(coordinator.release)
+                return
+            }
+            self.sessionAcquireInFlight = false
+            guard self.isPlaying else {
+                token.map(coordinator.release)
+                return
+            }
+            guard let token else {
+                self.stop()
+                return
+            }
+            self.sessionToken = token
+            self.startPreparedPlayer()
+        }
+    }
+
+    private func startPreparedPlayer() {
+        guard let player,
+              player.prepareToPlay(),
+              player.play()
+        else {
+            SecureLogger.error("Ephemeral voice note player refused to start", category: .voice)
+            stop()
+            return
+        }
+    }
+
+    private func releaseSession() {
+        sessionToken.map((sessionCoordinatorOverride ?? .shared).release)
+        sessionToken = nil
+    }
+
+    private func startTimer() {
+        if timer != nil { return }
+        let nextTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let p = self.player else { return }
+                self.progress = p.duration > 0 ? min(1, max(0, p.currentTime / p.duration)) : 0
+            }
+        }
+        nextTimer.tolerance = 0.015
+        timer = nextTimer
+        RunLoop.main.add(nextTimer, forMode: .common)
+    }
+}
+
+private struct EphemeralDataVoiceNoteView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ThemedPalette private var palette
+    @StateObject private var player: EphemeralDataAudioPlayer
+
+    init(data: Data) {
+        _player = StateObject(wrappedValue: EphemeralDataAudioPlayer(data: data))
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button(action: player.toggle) {
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(palette.accent))
+            }
+            .buttonStyle(.plain)
+
+            WaveformView(
+                samples: Array(repeating: 0.25, count: 64),
+                playbackProgress: player.progress,
+                sendProgress: nil,
+                onSeek: { _ in },
+                isInteractive: false
+            )
+
+            Text(player.formattedLabel)
+                .bitchatFont(size: 13)
+                .foregroundColor(palette.secondary)
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(palette.background.opacity(colorScheme == .dark ? 0.6 : 0.7))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(colorScheme == .dark ? palette.accent.opacity(0.3) : palette.accent.opacity(0.2), lineWidth: 1)
+        )
+        .onDisappear {
+            player.stop()
         }
     }
 }

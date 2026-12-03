@@ -209,7 +209,7 @@ struct Phase3FeedTests {
                 awaitTorReady: { false },
                 isNetworkActivationAllowed: { true },
                 performRequest: { _, _ in (Data(), 200) },
-                now: Date.init
+                now: { Date() }
             )
         )
         await #expect(throws: BlossomMediaError.torNotReady) {
@@ -260,7 +260,7 @@ struct Phase3FeedTests {
                         return (store.loadBlob(), 200)
                     }
                 },
-                now: Date.init
+                now: { Date() }
             )
         )
 
@@ -273,8 +273,10 @@ struct Phase3FeedTests {
         #expect(service.cachedImage(for: uploaded.sha256Hex) != nil)
 
         // Panic wipe evicts cached verified media
-        service.resetForPanic()
-        #expect(service.cachedImage(for: uploaded.sha256Hex) == nil)
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            service.resetForPanic()
+            #expect(service.cachedImage(for: uploaded.sha256Hex) == nil)
+        }
 
         // Tampered blob bytes fail SHA-256 verification
         let tamperedService = BlossomMediaService(
@@ -283,7 +285,7 @@ struct Phase3FeedTests {
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
                 performRequest: { _, _ in (Data("tampered".utf8), 200) },
-                now: Date.init
+                now: { Date() }
             )
         )
         await #expect(throws: BlossomMediaError.hashMismatch) {

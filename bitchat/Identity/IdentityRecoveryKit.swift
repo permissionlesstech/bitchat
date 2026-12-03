@@ -51,6 +51,10 @@ struct IdentityBackupPayload: Codable, Sendable {
     let favorites: [FavoritesPersistenceService.FavoriteRelationship]
     /// Encrypted private groups & their current-epoch symmetric keys.
     let groups: [BackedUpGroup]
+    /// Optional serialized `LocalPrekeyStore` (`prekeysV1`) state so linked
+    /// devices and restored backups share identical one-time prekeys instead of
+    /// overwriting each other's bundles on peers. Nil on older v1 backups.
+    let prekeysV1: Data?
 
     init(
         version: Int = currentVersion,
@@ -61,7 +65,8 @@ struct IdentityBackupPayload: Codable, Sendable {
         nostrPrivateKey: Data,
         nostrDeviceSeed: Data? = nil,
         favorites: [FavoritesPersistenceService.FavoriteRelationship] = [],
-        groups: [BackedUpGroup] = []
+        groups: [BackedUpGroup] = [],
+        prekeysV1: Data? = nil
     ) {
         self.version = version
         self.createdAt = createdAt
@@ -72,6 +77,7 @@ struct IdentityBackupPayload: Codable, Sendable {
         self.nostrDeviceSeed = nostrDeviceSeed
         self.favorites = favorites
         self.groups = groups
+        self.prekeysV1 = prekeysV1
     }
 }
 
@@ -238,6 +244,8 @@ enum IdentityRecoveryKit {
             return BackedUpGroup(group: group, symmetricKey: symKey)
         }
 
+        let prekeysV1 = LocalPrekeyStore(keychain: keychain).exportSerialized(mintIfNeeded: true)
+
         return IdentityBackupPayload(
             nickname: nickname,
             noiseStaticPrivateKey: noiseKey,
@@ -245,7 +253,8 @@ enum IdentityRecoveryKit {
             nostrPrivateKey: nostrIdentity.privateKey,
             nostrDeviceSeed: idBridge.exportDeviceSeedIfPresent(),
             favorites: Array(favorites.favorites.values),
-            groups: backedUpGroups
+            groups: backedUpGroups,
+            prekeysV1: prekeysV1
         )
     }
 
@@ -264,11 +273,17 @@ enum IdentityRecoveryKit {
         let nostrIdentity = try NostrIdentity(privateKeyData: payload.nostrPrivateKey)
 
         // Snapshot previous identity keys so a mid-restore keychain failure rolls back
-        // cleanly instead of leaving mixed Noise / Ed25519 / Nostr keys on next launch.
+        // cleanly instead of leaving mixed Noise / Ed25519 / Nostr / prekey keys on next launch.
         let previousNoiseKey = keychain.getIdentityKey(forKey: noiseStaticKeyAccount)
         let previousEd25519Key = keychain.getIdentityKey(forKey: ed25519SigningKeyAccount)
-        let previousNostrIdentity = try? idBridge.getCurrentNostrIdentity()
+        let hadExistingIdentity = previousNoiseKey != nil || previousEd25519Key != nil
+        let previousNostrIdentity: NostrIdentity? = hadExistingIdentity ? (try? idBridge.getCurrentNostrIdentity()) : nil
         let previousDeviceSeed = idBridge.exportDeviceSeedIfPresent()
+        let previousPrekeys = keychain.getIdentityKey(forKey: LocalPrekeyStore.keychainKey)
+        let isReplacingDifferentIdentity =
+            (previousNoiseKey != nil && previousNoiseKey != payload.noiseStaticPrivateKey)
+            || (previousEd25519Key != nil && previousEd25519Key != payload.ed25519SigningPrivateKey)
+            || (previousNostrIdentity != nil && previousNostrIdentity?.privateKey != payload.nostrPrivateKey)
 
         func rollbackIdentityKeys() {
             if let previousNoiseKey {
@@ -283,6 +298,13 @@ enum IdentityRecoveryKit {
             }
             if let previousNostrIdentity {
                 _ = try? idBridge.importNostrIdentity(previousNostrIdentity, deviceSeed: previousDeviceSeed)
+            } else {
+                idBridge.clearAllAssociations()
+            }
+            if let previousPrekeys {
+                _ = keychain.saveIdentityKey(previousPrekeys, forKey: LocalPrekeyStore.keychainKey)
+            } else {
+                _ = keychain.deleteIdentityKey(forKey: LocalPrekeyStore.keychainKey)
             }
         }
 
@@ -301,6 +323,35 @@ enum IdentityRecoveryKit {
         } catch {
             rollbackIdentityKeys()
             throw IdentityRecoveryError.persistenceFailed
+        }
+
+        let prekeyStore = LocalPrekeyStore(keychain: keychain)
+        let prekeysPersisted: Bool
+        if let prekeysData = payload.prekeysV1 {
+            prekeysPersisted = prekeyStore.importSerialized(prekeysData)
+        } else {
+            // Restoring an older v1 backup without `prekeysV1`: wipe any stale
+            // device-local prekeys from the prior identity and mint a fresh
+            // batch with a strictly monotonic `generatedAt`.
+            let backupCreatedAtMs = UInt64(max(0, payload.createdAt.timeIntervalSince1970 * 1000))
+            prekeysPersisted = prekeyStore.resetAndRegenerate(minimumGeneratedAt: backupCreatedAtMs)
+        }
+        guard prekeysPersisted else {
+            rollbackIdentityKeys()
+            throw IdentityRecoveryError.persistenceFailed
+        }
+
+        // Purge stale contacts, groups, and linked-device records belonging to a
+        // different pre-restore identity so pre-restore state cannot leak across
+        // personas. (When seeding into an empty keychain or re-importing the same
+        // identity, preserve existing records.)
+        if isReplacingDifferentIdentity {
+            favorites.clearAllFavorites()
+            groupStore?.wipe()
+            _ = keychain.deleteIdentityKey(forKey: DeviceLinkingService.linkedDevicesKey)
+            if providedFavorites == nil {
+                DeviceLinkingService.shared.resetForPanic()
+            }
         }
 
         for fav in payload.favorites {
@@ -347,6 +398,10 @@ enum IdentityRecoveryKit {
               (try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: payload.noiseStaticPrivateKey)) != nil,
               (try? Curve25519.Signing.PrivateKey(rawRepresentation: payload.ed25519SigningPrivateKey)) != nil,
               BitSecp256k1.isValidPrivateKey(payload.nostrPrivateKey) else {
+            throw IdentityRecoveryError.corruptedKeyMaterial
+        }
+        if let prekeysData = payload.prekeysV1,
+           !LocalPrekeyStore.isValidSerialized(prekeysData) {
             throw IdentityRecoveryError.corruptedKeyMaterial
         }
     }

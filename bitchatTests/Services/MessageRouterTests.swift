@@ -1452,7 +1452,7 @@ struct MessageRouterTests {
     }
 
     @Test @MainActor
-    func sendPrivate_staleBLERetentionStillDeliversOverLiveNostr() {
+    func sendPrivate_staleBLERetentionStillDeliversOverLiveNostr() async {
         let peerID = PeerID(str: "00000000000000f2")
         let ble = MockTransport()
         ble.reachablePeers.insert(peerID) // in 60s retention window, NOT connected
@@ -1460,11 +1460,71 @@ struct MessageRouterTests {
         nostr.reachablePeers.insert(peerID)
         nostr.promptDelivery = true // DM relay connected
 
-        let router = MessageRouter(transports: [ble, nostr])
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0.05
+        )
         router.sendPrivate("Crossing boundary", to: peerID, recipientNickname: "Alice", messageID: "edge-1")
 
+        // Mesh first: relays get the DM only when no delivery ack arrives in time.
         #expect(ble.sentPrivateMessages.map(\.messageID) == ["edge-1"])
-        #expect(nostr.sentPrivateMessages.map(\.messageID) == ["edge-1"])
+        #expect(nostr.sentPrivateMessages.isEmpty)
+        let failedOver = await TestHelpers.waitUntil(
+            { nostr.sentPrivateMessages.map(\.messageID) == ["edge-1"] },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(failedOver)
+        #expect(ble.sentPrivateMessages.count == 1)
+    }
+
+    @Test @MainActor
+    func sendPrivate_reachableMeshPeerAckedInTimeNeverReachesNostr() async throws {
+        let peerID = PeerID(str: "00000000000000f9")
+        let ble = MockTransport()
+        ble.reachablePeers.insert(peerID) // live multi-hop peer, NOT directly connected
+        let nostr = MockTransport()
+        nostr.reachablePeers.insert(peerID)
+        nostr.promptDelivery = true // DM relay connected
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0.05
+        )
+        router.sendPrivate("Over the mesh", to: peerID, recipientNickname: "Alice", messageID: "mesh-acked-1")
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["mesh-acked-1"])
+        #expect(nostr.sentPrivateMessages.isEmpty)
+
+        router.markDelivered("mesh-acked-1", from: [peerID])
+        try await Task.sleep(nanoseconds: 120_000_000)
+        #expect(nostr.sentPrivateMessages.isEmpty)
+    }
+
+    @Test @MainActor
+    func flushOutbox_reachableMeshPeerSendsMeshFirstThenFailsOverWithoutAck() async {
+        let peerID = PeerID(str: "00000000000000fa")
+        let ble = MockTransport()
+        let nostr = MockTransport()
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0.05
+        )
+        // Queued while no transport could reach the peer.
+        router.sendPrivate("Queued", to: peerID, recipientNickname: "Alice", messageID: "queued-mesh-1")
+        #expect(ble.sentPrivateMessages.isEmpty)
+        #expect(nostr.sentPrivateMessages.isEmpty)
+
+        ble.reachablePeers.insert(peerID)
+        nostr.reachablePeers.insert(peerID)
+        router.flushOutbox(for: peerID)
+
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["queued-mesh-1"])
+        #expect(nostr.sentPrivateMessages.isEmpty)
+        let failedOver = await TestHelpers.waitUntil(
+            { nostr.sentPrivateMessages.map(\.messageID) == ["queued-mesh-1"] },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(failedOver)
+        #expect(ble.sentPrivateMessages.count == 1)
     }
 
     @Test @MainActor
@@ -1630,6 +1690,56 @@ struct MessageRouterTests {
         router.retryUnconfirmedNostrMessages()
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(sendAttempts == 2)
+    }
+
+    @Test @MainActor
+    func flushOverNostr_cancelsEarlierMeshFailoverTimer() async throws {
+        let peerID = PeerID(hexData: Data(repeating: 0xAB, count: 32))
+        let peerIdentity = try NostrIdentity.generate()
+        let senderIdentity = try NostrIdentity.generate()
+        let relaySubject = CurrentValueSubject<Bool, Never>(false)
+
+        var sendAttempts = 0
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { senderIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    sendAttempts += 1
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        nostr.updateAdditionalNostrRoutes([peerID: peerIdentity.publicKeyHex])
+        let ble = MockTransport()
+        ble.reachablePeers.insert(peerID)
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0
+        )
+
+        // Relays down: mesh first, and the failover timer is armed.
+        router.sendPrivate("hey there", to: peerID, recipientNickname: "Bob", messageID: "mesh-then-nostr-1")
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["mesh-then-nostr-1"])
+
+        // The BLE entry expires and a relay connects before the timer fires:
+        // the flush sends over Nostr, so the old timer must not send again.
+        ble.reachablePeers.remove(peerID)
+        relaySubject.send(true)
+        router.flushOutbox(for: peerID)
+
+        #expect(await TestHelpers.waitUntil({ sendAttempts >= 1 }, timeout: TestConstants.settleTimeout))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(sendAttempts == 1)
     }
 
     @Test @MainActor
