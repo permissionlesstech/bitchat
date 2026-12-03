@@ -192,23 +192,37 @@ public struct BinaryProtocol {
         let version = packet.version
         guard version == 1 || version == 2 else { return nil }
 
-        // Try to compress payload when beneficial, keeping original size for later decoding
+        // Preserve the received wire payload encoding when re-encoding a decoded
+        // packet (for signature verification or relay) so cross-platform DEFLATE
+        // differences and differing compression decisions never alter the signed
+        // bytes. Newly constructed packets (`wirePayload == nil`) compress as usual.
         var payload = packet.payload
         var isCompressed = false
         var originalPayloadSize: Int?
-        if CompressionUtil.shouldCompress(payload) {
-            // Only compress when we can represent the original length in the outbound frame
-            // and the compressed ratio stays within the decoder's per-type deflate cap.
+        switch packet.wirePayload {
+        case .compressed(let compressedPayload):
             let maxRepresentable = version == 2 ? Int(UInt32.max) : Int(UInt16.max)
-            let maxDeflateRatio = PacketPayloadLimits.maxDeflateRatio(forType: packet.type)
-            if payload.count <= maxRepresentable,
-               let compressedPayload = CompressionUtil.compress(payload),
-               !compressedPayload.isEmpty {
-                let (maxAllowed, overflow) = compressedPayload.count.multipliedReportingOverflow(by: maxDeflateRatio)
-                if overflow || payload.count <= maxAllowed {
-                    originalPayloadSize = payload.count
-                    payload = compressedPayload
-                    isCompressed = true
+            guard !compressedPayload.isEmpty, payload.count <= maxRepresentable else { return nil }
+            originalPayloadSize = payload.count
+            payload = compressedPayload
+            isCompressed = true
+        case .uncompressed:
+            break
+        case .none:
+            if CompressionUtil.shouldCompress(payload) {
+                // Only compress when we can represent the original length in the outbound frame
+                // and the compressed ratio stays within the decoder's per-type deflate cap.
+                let maxRepresentable = version == 2 ? Int(UInt32.max) : Int(UInt16.max)
+                let maxDeflateRatio = PacketPayloadLimits.maxDeflateRatio(forType: packet.type)
+                if payload.count <= maxRepresentable,
+                   let compressedPayload = CompressionUtil.compress(payload),
+                   !compressedPayload.isEmpty {
+                    let (maxAllowed, overflow) = compressedPayload.count.multipliedReportingOverflow(by: maxDeflateRatio)
+                    if overflow || payload.count <= maxAllowed {
+                        originalPayloadSize = payload.count
+                        payload = compressedPayload
+                        isCompressed = true
+                    }
                 }
             }
         }
@@ -354,7 +368,14 @@ public struct BinaryProtocol {
                 offset = 14
             }
 
-            guard payloadLength >= 0, payloadLength <= FileTransferLimits.maxFramedFileBytes else { return nil }
+            guard payloadLength >= 0 else { return nil }
+            guard payloadLength <= FileTransferLimits.maxFramedFileBytes else {
+                SecureLogger.warning(
+                    "🚫 Framed payload length \(payloadLength) exceeds cap \(FileTransferLimits.maxFramedFileBytes)",
+                    category: .security
+                )
+                return nil
+            }
 
             guard offset &+ senderIDSize <= validCount else { return nil }
             let senderID = Data(bytes: base.advanced(by: offset), count: senderIDSize)
@@ -392,6 +413,7 @@ public struct BinaryProtocol {
             // one frame-wide cap is not enough.
             let maxPayloadSize = PacketPayloadLimits.maxPayloadBytes(forType: type)
             let payload: Data
+            let wirePayload: WirePayloadEncoding
             if isCompressed {
                 guard payloadLength >= lengthFieldBytes, offset &+ payloadLength <= validCount else { return nil }
                 let originalSize: Int
@@ -408,6 +430,10 @@ public struct BinaryProtocol {
                 }
                 let compressedSize = payloadLength &- lengthFieldBytes
                 guard compressedSize > 0 else { return nil }
+                guard compressedSize <= maxPayloadSize else {
+                    SecureLogger.warning("🚫 Compressed wire payload for type \(type) is \(compressedSize) bytes (cap \(maxPayloadSize))", category: .security)
+                    return nil
+                }
 
                 let ratioCap = PacketPayloadLimits.maxDeflateRatio(forType: type)
                 guard originalSize <= compressedSize * ratioCap else {
@@ -415,13 +441,16 @@ public struct BinaryProtocol {
                     return nil
                 }
 
+                let compressedStart = bytes.advanced(by: offset)
                 guard let decompressed = CompressionUtil.decompress(
-                    bytes.advanced(by: offset),
+                    compressedStart,
                     sourceCount: compressedSize,
                     originalSize: originalSize
                 ), decompressed.count == originalSize else { return nil }
+                let compressedBytes = Data(bytes: compressedStart, count: compressedSize)
                 offset &+= compressedSize
                 payload = decompressed
+                wirePayload = .compressed(compressedBytes)
             } else {
                 // Uncompressed payloads get the same ceiling, or a large frame
                 // could arrive as small compressed fragments and be reassembled.
@@ -432,6 +461,7 @@ public struct BinaryProtocol {
                 guard offset &+ payloadLength <= validCount else { return nil }
                 payload = Data(bytes: base.advanced(by: offset), count: payloadLength)
                 offset &+= payloadLength
+                wirePayload = .uncompressed
             }
 
             var signature: Data? = nil
@@ -441,7 +471,7 @@ public struct BinaryProtocol {
                 offset &+= signatureSize
             }
 
-            guard offset <= validCount else { return nil }
+            guard offset == validCount else { return nil }
 
             return BitchatPacket(
                 type: type,
@@ -453,7 +483,8 @@ public struct BinaryProtocol {
                 ttl: ttl,
                 version: version,
                 route: route,
-                isRSR: isRSR
+                isRSR: isRSR,
+                wirePayload: wirePayload
             )
         }
     }

@@ -34,14 +34,17 @@ struct HomeFeedDependencies {
     var isLocationNotesEnabled: () -> Bool = { LocationNotesSettings.enabled }
     var now: () -> Date
 
+    @MainActor
     static let live = HomeFeedDependencies(
         acquirePlaceManager: { LocationNotesPool.shared.acquire($0) },
         releasePlaceManager: { LocationNotesPool.shared.release($0) },
         subscribeDefaultRelays: { filter, id, handler, onEOSE in
+            // EOSE only ends the loading state and the subscription stays open.
             NostrRelayManager.shared.subscribe(
                 filter: filter,
                 id: id,
                 relayUrls: nil,
+                allowsEOSEGrace: true,
                 handler: handler,
                 onEOSE: onEOSE
             )
@@ -87,7 +90,7 @@ final class HomeFeedManager: ObservableObject {
     @Published private(set) var isSending: Bool = false
     @Published private(set) var errorMessage: String?
 
-    private let dependencies: HomeFeedDependencies
+    private nonisolated(unsafe) let dependencies: HomeFeedDependencies
     private var placeManagers: [String: LocationNotesManager] = [:]
     private var placeCancellables: [String: AnyCancellable] = [:]
     private var settingsCancellable: AnyCancellable?
@@ -99,7 +102,7 @@ final class HomeFeedManager: ObservableObject {
     private var requestedBookmarks: [String] = []
     private var subscribedBookmarks: [String] = []
     private var subscribedFollows: [String] = []
-    private var expiryPruneTimer: Timer?
+    private nonisolated(unsafe) var expiryPruneTimer: Timer?
     private var isActive = false
     private var rebuildScheduled = false
     private var requestedProfilePubkeys = Set<String>()

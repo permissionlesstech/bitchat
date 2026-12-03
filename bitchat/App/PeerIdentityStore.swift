@@ -30,6 +30,11 @@ final class PeerIdentityStore: ObservableObject {
            shortPeerIDsByStableID[previousStable] == peerID {
             shortPeerIDsByStableID.removeValue(forKey: previousStable)
         }
+        if let previousShort = shortPeerIDsByStableID[stablePeerID],
+           previousShort != peerID,
+           stablePeerIDsByShortID[previousShort] == stablePeerID {
+            stablePeerIDsByShortID.removeValue(forKey: previousShort)
+        }
         stablePeerIDsByShortID[peerID] = stablePeerID
         shortPeerIDsByStableID[stablePeerID] = peerID
         stablePeerMappingRevision &+= 1
@@ -49,22 +54,6 @@ final class PeerIdentityStore: ObservableObject {
 
     func replaceFingerprintMappings(_ mappings: [PeerID: String]) {
         peerFingerprintsByPeerID = mappings
-    }
-
-    @discardableResult
-    func migrateFingerprintMapping(
-        from oldPeerID: PeerID,
-        to newPeerID: PeerID,
-        fallback: String? = nil
-    ) -> String? {
-        let fingerprint = peerFingerprintsByPeerID.removeValue(forKey: oldPeerID) ?? fallback
-        if let fingerprint {
-            peerFingerprintsByPeerID[newPeerID] = fingerprint
-            if selectedPrivateChatFingerprint == nil {
-                selectedPrivateChatFingerprint = fingerprint
-            }
-        }
-        return fingerprint
     }
 
     func setSelectedPrivateChatFingerprint(_ fingerprint: String?) {

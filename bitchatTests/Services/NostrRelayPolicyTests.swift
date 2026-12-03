@@ -10,6 +10,7 @@ struct NostrRelayPolicyTests {
         var tracker = NostrRelayEOSETracker(
             relayURLs: ["wss://a.example", "wss://b.example"],
             epoch: 1,
+            allowsGrace: false,
             callback: {}
         )
         #expect(!tracker.isComplete)
@@ -27,6 +28,7 @@ struct NostrRelayPolicyTests {
         var tracker = NostrRelayEOSETracker(
             relayURLs: ["wss://a.example", "wss://b.example"],
             epoch: 2,
+            allowsGrace: false,
             callback: {}
         )
         tracker.dropRelay("wss://a.example")
@@ -39,6 +41,7 @@ struct NostrRelayPolicyTests {
         var tracker = NostrRelayEOSETracker(
             relayURLs: ["wss://a.example"],
             epoch: 3,
+            allowsGrace: true,
             callback: {}
         )
         tracker.recordEOSE(from: "wss://a.example")
@@ -53,6 +56,7 @@ struct NostrRelayPolicyTests {
         var tracker = NostrRelayEOSETracker(
             relayURLs: ["wss://a.example", "wss://b.example", "wss://c.example"],
             epoch: 4,
+            allowsGrace: true,
             callback: {}
         )
         tracker.markSubscribed(relayURL: "wss://a.example")
@@ -74,10 +78,30 @@ struct NostrRelayPolicyTests {
         #expect(!graceAfterSecondEOSE)
     }
 
+    @Test func eoseTrackerNeverSchedulesGraceWithoutOptIn() {
+        var tracker = NostrRelayEOSETracker(
+            relayURLs: ["wss://a.example", "wss://b.example"],
+            epoch: 7,
+            allowsGrace: false,
+            callback: {}
+        )
+        tracker.markSubscribed(relayURL: "wss://a.example")
+        tracker.markSubscribed(relayURL: "wss://b.example")
+        tracker.recordEOSE(from: "wss://a.example")
+        #expect(!tracker.isComplete)
+        let grace = tracker.consumeGraceSchedule()
+        #expect(!grace)
+        #expect(!tracker.graceScheduled)
+
+        tracker.recordEOSE(from: "wss://b.example")
+        #expect(tracker.isComplete)
+    }
+
     @Test func eoseTrackerFailedSendClearsDidSendWhileOtherTargetsConnect() {
         var tracker = NostrRelayEOSETracker(
             relayURLs: ["wss://a.example", "wss://b.example"],
             epoch: 5,
+            allowsGrace: false,
             callback: {}
         )
         tracker.markSubscribed(relayURL: "wss://a.example")
@@ -94,6 +118,7 @@ struct NostrRelayPolicyTests {
         var tracker = NostrRelayEOSETracker(
             relayURLs: ["wss://a.example"],
             epoch: 6,
+            allowsGrace: false,
             callback: {}
         )
         tracker.recordEOSE(from: "wss://rogue.example")

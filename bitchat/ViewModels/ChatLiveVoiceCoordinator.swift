@@ -1,5 +1,6 @@
 import BitFoundation
 import BitLogger
+import Combine
 import Foundation
 
 /// Remote peer currently streaming a live voice burst in a DM.
@@ -46,7 +47,6 @@ protocol ChatLiveVoiceContext: AnyObject {
     func markReadReceiptSent(_ messageID: String) -> Bool
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID)
     /// Removes a message from whichever conversation holds it.
     func removeMessage(withID messageID: String, cleanupFile: Bool)
     /// Publishes who is currently talking live in the public mesh channel
@@ -70,13 +70,6 @@ protocol ChatLiveVoiceContext: AnyObject {
 }
 
 extension ChatLiveVoiceContext {
-    var isAppActive: Bool { true }
-    var sendReadReceiptsEnabled: Bool { true }
-    @discardableResult
-    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
-        sendMeshReadReceipt(receipt, to: peerID)
-        return true
-    }
     func setActiveDirectVoiceTalker(_ talker: LiveVoiceTalker?) {}
     func resolveAuthorizedGroupPeerID(forGroupID groupID: Data, senderPeerID: PeerID) -> PeerID? { nil }
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {}
@@ -300,6 +293,9 @@ final class ChatLiveVoiceCoordinator {
     private unowned let context: any ChatLiveVoiceContext
     private let fileStore: BLEIncomingFileStore
     private let idleTimeoutSeconds: TimeInterval
+    private let pinnedSystemPTTTargetProvider: @MainActor () -> VoiceNoteTarget?
+    private let systemPTTSpeakerReporter: @MainActor (String?) -> Void
+    private var systemPTTObservationCancellables: Set<AnyCancellable> = []
     private let ioQueue = DispatchQueue(label: "chat.bitchat.ptt.live-io", qos: .utility)
     private let quotaQueue = DispatchQueue(label: "chat.bitchat.ptt.quota", qos: .utility)
     private let quotaFence = QuotaFence()
@@ -332,11 +328,41 @@ final class ChatLiveVoiceCoordinator {
         fileStore: BLEIncomingFileStore = .shared,
         sweepsOnInit: Bool = true,
         asyncStartupSweep: Bool = false,
-        idleTimeoutSeconds: TimeInterval = TransportConfig.pttBurstEndTimeoutSeconds
+        idleTimeoutSeconds: TimeInterval = TransportConfig.pttBurstEndTimeoutSeconds,
+        pinnedSystemPTTTarget: (@MainActor () -> VoiceNoteTarget?)? = nil,
+        reportSystemPTTRemoteSpeaker: (@MainActor (String?) -> Void)? = nil,
+        systemPTTTargetChanges: AnyPublisher<Void, Never>? = nil
     ) {
         self.context = context
         self.fileStore = fileStore
         self.idleTimeoutSeconds = idleTimeoutSeconds
+        self.pinnedSystemPTTTargetProvider = pinnedSystemPTTTarget ?? {
+            #if os(iOS)
+            SystemPTTChannelManager.shared.activeChannel?.target
+            #else
+            nil
+            #endif
+        }
+        self.systemPTTSpeakerReporter = reportSystemPTTRemoteSpeaker ?? { nickname in
+            SystemPTTChannelManager.shared.reportRemoteSpeaker(nickname)
+        }
+        let resolvedTargetChanges: AnyPublisher<Void, Never>?
+        if let systemPTTTargetChanges {
+            resolvedTargetChanges = systemPTTTargetChanges
+        } else {
+            #if os(iOS)
+            resolvedTargetChanges = (pinnedSystemPTTTarget == nil && reportSystemPTTRemoteSpeaker == nil)
+                ? Self.systemPTTTargetChanges(for: .shared)
+                : nil
+            #else
+            resolvedTargetChanges = nil
+            #endif
+        }
+        resolvedTargetChanges?
+            .sink { [weak self] in
+                self?.refreshSystemPTTRemoteSpeaker()
+            }
+            .store(in: &systemPTTObservationCancellables)
         // Orphaned partial captures from a previous session (live-only bursts
         // whose finalized note never arrived) are dead weight the quota can
         // never reclaim (eviction skips voice_live_* by design) — sweep them
@@ -827,7 +853,63 @@ final class ChatLiveVoiceCoordinator {
             }
         }
         context.setActiveDirectVoiceTalker(directTalker)
-        SystemPTTChannelManager.shared.reportRemoteSpeaker(directTalker?.nickname ?? publicTalker)
+        refreshSystemPTTRemoteSpeaker()
+    }
+
+    #if os(iOS)
+    /// Publishes whenever `manager` pins, switches, activates, or leaves its Lock-Screen PTT channel.
+    static func systemPTTTargetChanges(for manager: SystemPTTChannelManager) -> AnyPublisher<Void, Never> {
+        Publishers.Merge(
+            manager.$activeChannel
+                .dropFirst()
+                .removeDuplicates()
+                .map { _ in () },
+            manager.$status
+                .dropFirst()
+                .compactMap { status -> Void? in
+                    guard case .active = status else { return nil }
+                    return ()
+                }
+        )
+        // `@Published` emits in `willSet` before `activeChannel` and `requestJoinChannel`
+        // finish updating on the current turn; hop once on main so `SystemPTTChannelManager`
+        // reads the new `activeChannel.channelUUID`.
+        .receive(on: DispatchQueue.main)
+        .eraseToAnyPublisher()
+    }
+    #endif
+
+    /// Recomputes and reports the remote speaker strictly for the pinned Lock-Screen
+    /// / Dynamic Island PTT channel (`activeChannel?.target`).
+    private func refreshSystemPTTRemoteSpeaker() {
+        systemPTTSpeakerReporter(pinnedSpeakerNickname())
+    }
+
+    private func pinnedSpeakerNickname() -> String? {
+        guard let pinnedTarget = pinnedSystemPTTTargetProvider() else { return nil }
+        return assemblies.values
+            .filter { Self.matchesPinnedTarget($0, target: pinnedTarget) }
+            .min { ($0.firstPacketAt, $0.messageID) < ($1.firstPacketAt, $1.messageID) }?
+            .nickname
+    }
+
+    private static func matchesPinnedTarget(_ assembly: Assembly, target: VoiceNoteTarget) -> Bool {
+        switch (target, assembly.scope) {
+        case (.publicMesh, .publicMesh):
+            return true
+        case (.privateChat(let targetPeerID), .group(let groupPeerID)):
+            return targetPeerID == groupPeerID
+        case (.privateChat(let targetPeerID), .directMessage):
+            guard !targetPeerID.isEmpty,
+                  targetPeerID.prefix == .empty || targetPeerID.prefix == .noise else {
+                return false
+            }
+            return targetPeerID.toShort() == assembly.peerID.toShort()
+        case (.publicMesh, .directMessage),
+             (.publicMesh, .group),
+             (.privateChat, .publicMesh):
+            return false
+        }
     }
 
     private func apply(_ packet: VoiceBurstPacket, payloadByteCount: Int, to assembly: Assembly) {

@@ -20,7 +20,7 @@ import Foundation
 ///
 /// Only public key material lives here; it persists to disk so a sender can
 /// prekey-seal for recipients met long ago. Included in the panic wipe.
-final class PrekeyBundleStore {
+final class PrekeyBundleStore: @unchecked Sendable {
     struct StoredBundle: Codable {
         // noiseKey is read in loadFromDisk (dictionary keying), but the
         // Periphery indexer intermittently misses that read and flaked CI
@@ -106,19 +106,31 @@ final class PrekeyBundleStore {
             let signingKeyChanged = signingPublicKey != nil && previous?.signingPublicKey != signingPublicKey
             if let existing = previous,
                !signingKeyChanged,
+               isFreshLocked(existing),
                existing.generatedAt >= bundle.generatedAt {
                 return false
             }
-            let newIDs = Set(bundle.prekeys.map(\.id))
-            // Keep consumption state for IDs the fresh bundle still offers
-            // (a top-up keeps the owner's unconsumed keys), unless the
-            // verifying signing key itself changed; drop the rest.
+            var previousKeysByID: [UInt32: Data] = [:]
+            if let existing = previous, !signingKeyChanged {
+                previousKeysByID.reserveCapacity(existing.prekeyIDs.count)
+                for (index, id) in existing.prekeyIDs.enumerated() where index < existing.prekeyPublicKeys.count {
+                    previousKeysByID[id] = existing.prekeyPublicKeys[index]
+                }
+            }
+            let unchangedIDs = Set(bundle.prekeys.compactMap { prekey -> UInt32? in
+                guard previousKeysByID[prekey.id] == prekey.publicKey else { return nil }
+                return prekey.id
+            })
+            // Keep consumption state only for IDs the fresh bundle still offers
+            // with the identical public key (a normal top-up keeps the owner's
+            // unconsumed keys; a post-restore regeneration mints fresh keys at
+            // overlapping IDs), unless the verifying signing key itself changed.
             let carriedUsed = signingKeyChanged
                 ? Set<UInt32>()
-                : (previous?.usedIDs ?? []).intersection(newIDs)
+                : (previous?.usedIDs ?? []).intersection(unchangedIDs)
             let carriedAssignments = signingKeyChanged
                 ? [String: UInt32]()
-                : (previous?.assignments ?? [:]).filter { newIDs.contains($0.value) }
+                : (previous?.assignments ?? [:]).filter { unchangedIDs.contains($0.value) }
             bundles[bundle.noiseStaticPublicKey] = StoredBundle(
                 noiseKey: bundle.noiseStaticPublicKey,
                 generatedAt: bundle.generatedAt,

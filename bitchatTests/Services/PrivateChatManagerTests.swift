@@ -102,7 +102,10 @@ struct PrivateChatManagerTests {
                 lastSeen: Date()
             )
         ])
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        let snapshotIngested = await TestHelpers.waitUntil({
+            unifiedPeerService.peers.contains(where: { $0.peerID == peerID })
+        }, timeout: TestConstants.settleTimeout)
+        #expect(snapshotIngested)
 
         store.append(
             BitchatMessage(
@@ -159,9 +162,17 @@ struct PrivateChatManagerTests {
             )
         }
 
+        store.append(
+            BitchatMessage(id: "system-row", sender: "system", content: "notice", timestamp: Date(),
+                           isRelay: false, isPrivate: true),
+            to: .directPeer(stablePeerID)
+        )
+        manager.startChat(with: stablePeerID)
         _ = manager.consolidateMessages(for: peerID, persistedReadReceipts: [])
 
+        #expect(manager.selectedPeer == peerID)
         let joined = manager.privateChats[peerID] ?? []
+        #expect(try #require(joined.first { $0.id == "system-row" }).senderPeerID == nil)
         #expect(joined.first { $0.id == "mine" }?.senderPeerID == transport.myPeerID)
         #expect(joined.first { $0.id == "theirs" }?.senderPeerID == peerID)
     }
@@ -504,5 +515,32 @@ struct PrivateChatManagerTests {
         let hadUnread = manager.consolidateMessages(for: shortPeerID, persistedReadReceipts: [])
         #expect(!hadUnread)
         #expect(manager.privateChats[shortPeerID] == nil)
+    }
+
+    @Test @MainActor
+    func consolidateMessages_migratesDisappearingTimerEvenWhenSourceAliasIsEmptyAndIgnoresBridgePrefix() {
+        let transport = MockTransport()
+        let (manager, _) = Self.makeManager(transport: transport)
+        var migratedTimers: [(PeerID, PeerID)] = []
+        manager.migrateDisappearingTimer = { from, to in
+            migratedTimers.append((from, to))
+        }
+
+        let noiseKey = Data((0..<32).map { UInt8($0 &+ 19) })
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+
+        // Source short alias has 0 messages (e.g. `.ephemeral` RAM-only chat after restart),
+        // yet its disappearing timer must still migrate to the stable Noise-key ID.
+        _ = manager.consolidateMessages(for: stablePeerID, persistedReadReceipts: [])
+        #expect(migratedTimers.count == 1)
+        #expect(migratedTimers.first?.0 == shortPeerID)
+        #expect(migratedTimers.first?.1 == stablePeerID)
+
+        // Bridge-prefixed 16-hex peer ID must NOT trigger bare-key alias consolidation.
+        migratedTimers.removeAll()
+        let bridgePeer = PeerID(str: "bridge:\(shortPeerID.bare)")
+        _ = manager.consolidateMessages(for: bridgePeer, persistedReadReceipts: [])
+        #expect(migratedTimers.isEmpty)
     }
 }

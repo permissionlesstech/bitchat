@@ -24,16 +24,16 @@ struct GeoRelayDirectoryDependencies {
     var retryMaxSeconds: TimeInterval
     var awaitTorReady: @Sendable () async -> Bool
     var makeFetchData: @MainActor @Sendable () -> (@Sendable (URLRequest) async throws -> Data)
-    var readData: (URL) -> Data?
+    var readData: @Sendable (URL) -> Data?
     var writeData: (Data, URL) throws -> Void
-    var cacheURL: () -> URL?
-    var bundledCSVURLs: () -> [URL]
-    var currentDirectoryPath: () -> String?
+    var cacheURL: @Sendable () -> URL?
+    var bundledCSVURLs: @Sendable () -> [URL]
+    var currentDirectoryPath: @Sendable () -> String?
     var retrySleep: (TimeInterval) async -> Void
     var activeNotificationName: Notification.Name?
     var autoStart: Bool
     var validationPolicy: GeoRelayDirectoryValidationPolicy
-    var isNetworkActivationAllowed: @MainActor () -> Bool = { true }
+    var isNetworkActivationAllowed: @MainActor @Sendable () -> Bool = { true }
 }
 
 struct GeoRelayDirectoryValidationPolicy: Sendable {
@@ -167,7 +167,7 @@ final class GeoRelayDirectory {
     /// Lazily resolves the live cache directory once per process instead of
     /// calling `FileManager.createDirectory` + legacy removal on `@MainActor`
     /// every time `cacheURL()` is invoked.
-    fileprivate static let resolvedLiveCacheURL: URL? = {
+    nonisolated fileprivate static let resolvedLiveCacheURL: URL? = {
         do {
             let base = try FileManager.default.url(
                 for: .applicationSupportDirectory,
@@ -275,11 +275,15 @@ final class GeoRelayDirectory {
         }
     }
 
-    internal init(dependencies: GeoRelayDirectoryDependencies) {
+    internal init(dependencies: GeoRelayDirectoryDependencies, asyncLocalLoad: Bool = false) {
         self.dependencies = dependencies
         self.cleanupState = CleanupState(notificationCenter: dependencies.notificationCenter)
-        entries = loadLocalEntries()
-        didCompleteLocalLoad = true
+        if asyncLocalLoad {
+            startAsyncLocalLoad()
+        } else {
+            entries = loadLocalEntries()
+            didCompleteLocalLoad = true
+        }
         if dependencies.autoStart {
             registerObservers()
             startRefreshTimer()
@@ -288,26 +292,30 @@ final class GeoRelayDirectory {
     }
 
     private func startAsyncLocalLoad() {
-        let cacheURL = dependencies.cacheURL()
-        let bundleURLs = dependencies.bundledCSVURLs()
-        let cwd = dependencies.currentDirectoryPath()
+        let readData = dependencies.readData
+        let cacheURL = dependencies.cacheURL
+        let bundledCSVURLs = dependencies.bundledCSVURLs
+        let currentDirectoryPath = dependencies.currentDirectoryPath
         let policy = dependencies.validationPolicy
+        let generation = panicGeneration
 
-        cleanupState.localLoadTask = Task { [weak self] in
-            let loaded = await Task.detached(priority: .userInitiated) {
-                Self.loadLocalEntriesOffMain(
-                    cacheURL: cacheURL,
-                    bundleURLs: bundleURLs,
-                    currentDirectoryPath: cwd,
-                    policy: policy
-                )
-            }.value
-            guard !Task.isCancelled, let self else { return }
-            self.cleanupState.localLoadTask = nil
-            self.didCompleteLocalLoad = true
-            if self.entries.isEmpty && !loaded.isEmpty {
-                self.entries = loaded
-                self.dependencies.notificationCenter.post(name: .geoRelayDirectoryDidRefresh, object: nil)
+        cleanupState.localLoadTask?.cancel()
+        cleanupState.localLoadTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let loaded = Self.loadLocalEntries(
+                readData: readData,
+                cacheURL: cacheURL,
+                bundledCSVURLs: bundledCSVURLs,
+                currentDirectoryPath: currentDirectoryPath,
+                policy: policy
+            )
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled, self.panicGeneration == generation else { return }
+                self.cleanupState.localLoadTask = nil
+                self.didCompleteLocalLoad = true
+                if self.entries.isEmpty && !loaded.isEmpty {
+                    self.entries = loaded
+                    self.dependencies.notificationCenter.post(name: .geoRelayDirectoryDidRefresh, object: nil)
+                }
             }
         }
     }
@@ -324,16 +332,17 @@ final class GeoRelayDirectory {
 
     /// Returns up to `count` relay URLs (wss://) closest to the geohash center.
     func closestRelays(toGeohash geohash: String, count: Int = 5) -> [String] {
-        if entries.isEmpty && !didCompleteLocalLoad {
-            ensureLocalEntriesLoaded()
-        }
-        guard !entries.isEmpty, count > 0 else { return [] }
+        // `decodeCenter` skips bytes it does not recognise and, for an empty
+        // string, returns (0, 0). A channel name that is not a geohash would
+        // otherwise rank relays around the Gulf of Guinea.
+        guard count > 0, Geohash.isValidGeohash(geohash) else { return [] }
         let key = ClosestRelaysCacheKey(geohash: geohash, count: count)
         if let cached = closestRelaysCache[key] {
             return cached
         }
         let center = Geohash.decodeCenter(geohash)
         let result = closestRelays(toLat: center.lat, lon: center.lon, count: count)
+        guard !entries.isEmpty else { return result }
         if closestRelaysCache.count >= 64 {
             closestRelaysCache.removeAll(keepingCapacity: true)
         }
@@ -416,11 +425,8 @@ final class GeoRelayDirectory {
 
     private func fetchRemote() {
         guard !isFetching else { return }
-        // Ensure bundled/cached baseline entries are loaded before snapshotting
-        // `baselineEntries`, so cold-start remote fetches cannot bypass the
-        // `minimumRetainedFraction` anti-poisoning overlap check with an empty baseline.
-        if !didCompleteLocalLoad && entries.isEmpty {
-            ensureLocalEntriesLoaded()
+        if cleanupState.localLoadTask == nil && !didCompleteLocalLoad && entries.isEmpty {
+            startAsyncLocalLoad()
         }
         isFetching = true
         let generation = panicGeneration
@@ -430,15 +436,28 @@ final class GeoRelayDirectory {
             cachePolicy: .reloadIgnoringLocalCacheData,
             timeoutInterval: 15
         )
+        let localLoadTask = cleanupState.localLoadTask
         let awaitTorReady = dependencies.awaitTorReady
         let isNetworkActivationAllowed = dependencies.isNetworkActivationAllowed
         let makeFetchData = dependencies.makeFetchData
         let validationPolicy = dependencies.validationPolicy
-        let baselineEntries = Set(entries)
 
         cleanupState.fetchTask?.cancel()
         cleanupState.fetchTask = Task { [weak self] in
             guard let self else { return }
+            if let localLoadTask {
+                await localLoadTask.value
+                guard !Task.isCancelled, self.panicGeneration == generation else {
+                    if self.panicGeneration == generation {
+                        self.isFetching = false
+                        self.cleanupState.fetchTask = nil
+                    }
+                    return
+                }
+            }
+            // Wait for any initial off-main CSV load before snapshotting the
+            // retention baseline, otherwise cold-start fetches compare against [].
+            let baselineEntries = Set(self.entries)
 
             let outcome = await Self.fetchRemoteOutcome(
                 request: request,
@@ -476,7 +495,7 @@ final class GeoRelayDirectory {
     nonisolated private static func fetchRemoteOutcome(
         request: URLRequest,
         awaitTorReady: @escaping @Sendable () async -> Bool,
-        isNetworkActivationAllowed: @escaping @MainActor () -> Bool,
+        isNetworkActivationAllowed: @escaping @MainActor @Sendable () -> Bool,
         makeFetchData: @escaping @MainActor @Sendable () -> (@Sendable (URLRequest) async throws -> Data),
         validationPolicy: GeoRelayDirectoryValidationPolicy,
         baselineEntries: Set<Entry>
@@ -570,11 +589,13 @@ final class GeoRelayDirectory {
         let delay = min(maxDelay, max(base, calculated))
 
         cancelRetry()
+        let generation = panicGeneration
         cleanupState.retryTask = Task { [weak self] in
             guard let self else { return }
             await self.dependencies.retrySleep(delay)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self.panicGeneration == generation else { return }
             await MainActor.run {
+                guard !Task.isCancelled, self.panicGeneration == generation else { return }
                 self.prefetchIfNeeded(force: true)
             }
         }
@@ -598,50 +619,35 @@ final class GeoRelayDirectory {
     // MARK: - Loading
     private func loadLocalEntries() -> [Entry] {
         Self.loadLocalEntries(
-            cacheURL: dependencies.cacheURL(),
-            bundleURLs: dependencies.bundledCSVURLs(),
-            currentDirectoryPath: dependencies.currentDirectoryPath(),
-            policy: dependencies.validationPolicy,
-            readData: dependencies.readData
-        )
-    }
-
-    nonisolated private static func loadLocalEntriesOffMain(
-        cacheURL: URL?,
-        bundleURLs: [URL],
-        currentDirectoryPath: String?,
-        policy: GeoRelayDirectoryValidationPolicy
-    ) -> [Entry] {
-        loadLocalEntries(
-            cacheURL: cacheURL,
-            bundleURLs: bundleURLs,
-            currentDirectoryPath: currentDirectoryPath,
-            policy: policy,
-            readData: { try? Data(contentsOf: $0) }
+            readData: dependencies.readData,
+            cacheURL: dependencies.cacheURL,
+            bundledCSVURLs: dependencies.bundledCSVURLs,
+            currentDirectoryPath: dependencies.currentDirectoryPath,
+            policy: dependencies.validationPolicy
         )
     }
 
     nonisolated private static func loadLocalEntries(
-        cacheURL: URL?,
-        bundleURLs: [URL],
-        currentDirectoryPath: String?,
-        policy: GeoRelayDirectoryValidationPolicy,
-        readData: (URL) -> Data?
+        readData: @Sendable (URL) -> Data?,
+        cacheURL: @Sendable () -> URL?,
+        bundledCSVURLs: @Sendable () -> [URL],
+        currentDirectoryPath: @Sendable () -> String?,
+        policy: GeoRelayDirectoryValidationPolicy
     ) -> [Entry] {
-        if let cacheURL,
+        if let cacheURL = cacheURL(),
            let data = readData(cacheURL),
            let entries = validatedEntries(from: data, policy: policy, minimumEntries: 1) {
             return entries
         }
 
-        for url in bundleURLs {
+        for url in bundledCSVURLs() {
             if let data = readData(url),
                let entries = validatedEntries(from: data, policy: policy, minimumEntries: 1) {
                 return entries
             }
         }
 
-        if let cwd = currentDirectoryPath,
+        if let cwd = currentDirectoryPath(),
            let data = readData(URL(fileURLWithPath: cwd).appendingPathComponent("relays/online_relays_gps.csv")),
            let entries = validatedEntries(from: data, policy: policy, minimumEntries: 1) {
             return entries

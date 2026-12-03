@@ -13,23 +13,10 @@ import Foundation
 /// Give no member a default body: a missing `ChatViewModel` member must
 /// fail the build, not become a silent no-op.
 @MainActor
-protocol ChatTransportEventContext: AnyObject {
+protocol ChatTransportEventContext: ChatAccountConversationMigrationContext {
     // MARK: Connection & chat state
     var nickname: String { get }
-    var myPeerID: PeerID { get }
-    /// A single private chat's timeline (store-direct lookup on
-    /// `ChatViewModel`; no `privateChats` dictionary build).
-    func privateMessages(for peerID: PeerID) -> [BitchatMessage]
-    var unreadPrivateMessages: Set<PeerID> { get }
-    var selectedPrivateChatPeer: PeerID? { get set }
-    /// Appends a private message via the single-writer store intent;
-    /// returns `false` on duplicate message ID.
-    @discardableResult
-    func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool
-    /// Removes the peer's chat entirely, including unread state.
-    func removePrivateChat(_ peerID: PeerID)
-    func markPrivateChatUnread(_ peerID: PeerID)
-    func markPrivateChatRead(_ peerID: PeerID)
+    var selectedPrivateChatPeer: PeerID? { get }
     /// Forgets that read receipts were sent for `ids` so READ acks can be
     /// re-sent after the peer reconnects. (Single mutation path for the
     /// owner's `sentReadReceipts`; this coordinator never reads the raw set.)
@@ -102,7 +89,7 @@ extension ChatTransportEventContext {
 
 extension ChatViewModel: ChatTransportEventContext {
     // `isConnected`, `nickname`, `myPeerID`, `privateMessages(for:)`,
-    // `unreadPrivateMessages`, `selectedPrivateChatPeer`, `notifyUIChanged()`,
+    // `unreadPrivateMessages`, `selectedPrivateChatPeer`,
     // the inbound message handlers, `isPeerBlocked(_:)`,
     // `parseMentions(from:)`, `resolveNickname(for:)`,
     // `cacheStablePeerID(_:for:)`, and `cachedStablePeerID(for:)` are shared
@@ -298,14 +285,8 @@ final class ChatTransportEventCoordinator {
             .filter { $0.senderPeerID == peerID && $0.timestamp >= retryCutoff }
             .map(\.id)
 
-        if let currentPeerID = context.selectedPrivateChatPeer,
-           currentPeerID == peerID,
-           let stablePeerID {
-            migrateSelectedConversationIfNeeded(
-                from: peerID,
-                to: stablePeerID,
-                in: context
-            )
+        if context.selectedPrivateChatPeer == peerID, let stablePeerID {
+            context.migrateAccountConversation(from: peerID, to: stablePeerID)
         }
 
         if !recentReceiptIDs.isEmpty {
@@ -320,6 +301,7 @@ final class ChatTransportEventCoordinator {
             context.clearNostrRouteExchangeSent(for: peerNoiseKey)
         }
         context.failOverRouterOutboxAfterMeshDisconnect(for: aliases)
+        context.retryPendingReadReceiptsIfViewing(peerIDAliases: aliases)
     }
 }
 
@@ -371,49 +353,6 @@ private extension ChatTransportEventCoordinator {
             context.sendHapticFeedback(for: message)
         }
         return true
-    }
-
-    @MainActor
-    func migrateSelectedConversationIfNeeded(
-        from shortPeerID: PeerID,
-        to stablePeerID: PeerID,
-        in context: any ChatTransportEventContext
-    ) {
-        let hadUnread = context.unreadPrivateMessages.contains(shortPeerID)
-
-        let shortPeerMessages = context.privateMessages(for: shortPeerID)
-        if !shortPeerMessages.isEmpty {
-            for message in shortPeerMessages {
-                // Rewrite senderPeerID to the stable key so read receipts
-                // keep working; store append dedups by ID and keeps order.
-                let migrated = BitchatMessage(
-                    id: message.id,
-                    sender: message.sender,
-                    content: message.content,
-                    timestamp: message.timestamp,
-                    isRelay: message.isRelay,
-                    originalSender: message.originalSender,
-                    isPrivate: message.isPrivate,
-                    recipientNickname: message.recipientNickname,
-                    senderPeerID: message.senderPeerID == context.myPeerID
-                        ? context.myPeerID
-                        : stablePeerID,
-                    mentions: message.mentions,
-                    deliveryStatus: message.deliveryStatus,
-                    isBridged: message.isBridged
-                )
-                context.appendPrivateMessage(migrated, to: stablePeerID)
-            }
-
-            context.removePrivateChat(shortPeerID)
-        }
-
-        if hadUnread {
-            context.markPrivateChatRead(shortPeerID)
-            context.markPrivateChatUnread(stablePeerID)
-        }
-
-        context.selectedPrivateChatPeer = stablePeerID
     }
 
     @MainActor

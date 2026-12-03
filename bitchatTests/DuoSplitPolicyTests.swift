@@ -268,7 +268,8 @@ final class DuoSplitPolicyTests: XCTestCase {
         let ownerA = UUID()
         let ownerB = UUID()
         vm.start(shouldShow: true, target: .publicMesh, owner: ownerA)
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        let becameActive = await TestHelpers.waitUntil({ vm.state.isActive })
+        XCTAssertTrue(becameActive)
         XCTAssertTrue(vm.state.isActive)
         XCTAssertEqual(vm.holdOwner, AnyHashable(ownerA))
 

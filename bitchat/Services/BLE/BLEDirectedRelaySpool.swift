@@ -80,18 +80,19 @@ struct BLEDirectedRelaySpool {
         ingressPeerID: PeerID? = nil
     ) -> Bool {
         let key = Key(recipient: recipient, messageID: messageID)
-        guard packets[key] == nil, packet.payload.count <= byteBudget else {
+        let packetBytes = packet.retainedPayloadBytes
+        guard packets[key] == nil, packetBytes <= byteBudget else {
             return false
         }
 
         packets[key] = StoredPacket(packet: packet, enqueuedAt: enqueuedAt, ingressPeerID: ingressPeerID)
         order.append(key)
-        payloadBytes += packet.payload.count
+        payloadBytes += packetBytes
         while activeOrderCount > capacity || payloadBytes > byteBudget {
             let victim = order[orderHead]
             orderHead &+= 1
             if let evicted = packets.removeValue(forKey: victim) {
-                payloadBytes -= evicted.packet.payload.count
+                payloadBytes -= evicted.packet.retainedPayloadBytes
             }
         }
         if orderHead == order.count {
@@ -134,7 +135,7 @@ struct BLEDirectedRelaySpool {
                 freshOrder.append(key)
             } else {
                 packets.removeValue(forKey: key)
-                payloadBytes -= stored.packet.payload.count
+                payloadBytes -= stored.packet.retainedPayloadBytes
             }
         }
         order = freshOrder

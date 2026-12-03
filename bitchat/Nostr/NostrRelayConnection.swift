@@ -3,19 +3,19 @@ import Foundation
 import os
 import Tor
 
-protocol NostrRelayConnectionProtocol: AnyObject {
+protocol NostrRelayConnectionProtocol: AnyObject, Sendable {
     func resume()
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
-    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void)
-    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
-    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void)
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void)
+    func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void)
 }
 
 protocol NostrRelaySessionProtocol {
     func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol
 }
 
-private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol {
+private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unchecked Sendable {
     private let base: URLSessionWebSocketTask
 
     init(base: URLSessionWebSocketTask) {
@@ -30,15 +30,15 @@ private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol
         base.cancel(with: closeCode, reason: reason)
     }
 
-    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void) {
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void) {
         base.send(message, completionHandler: completionHandler)
     }
 
-    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
+    func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
         base.receive(completionHandler: completionHandler)
     }
 
-    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
         // Guard against URLSessionWebSocketTask invoking pongReceiveHandler more
         // than once (e.g. concurrent pong and socket teardown/cancellation).
         let completed = OSAllocatedUnfairLock(initialState: false)
@@ -79,7 +79,7 @@ struct NostrRelayManagerDependencies {
     var torEnforced: () -> Bool
     var torIsReady: () -> Bool
     var torIsForeground: () -> Bool
-    var awaitTorReady: (@escaping (Bool) -> Void) -> Void
+    var awaitTorReady: (@escaping @MainActor @Sendable (Bool) -> Void) -> Void
     var makeSession: () -> NostrRelaySessionProtocol
     var scheduleAfter: @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void
     var now: () -> Date
@@ -103,6 +103,19 @@ struct NostrRelayManagerDependencies {
     /// the user has no 1:1 mutual favorites and no location permission.
     var hasNostrGroups: () -> Bool = { false }
     var hasNostrGroupsPublisher: AnyPublisher<Bool, Never> = Empty().eraseToAnyPublisher()
+    /// Per-context session factory isolating `.nostrDM`, `.nostrGeo(geohash)`,
+    /// and `.nostrCourier` onto separate SOCKS5 circuits and WebSocket pools.
+    /// Falls back to `makeSession()` when nil (existing unit-test harnesses).
+    var makeSessionForContext: ((TorURLSession.IsolationContext) -> NostrRelaySessionProtocol)? = nil
+    /// Evicts a cached session when a dynamic isolation context (e.g. a departed
+    /// `.nostrGeo` channel) tears down all its sockets.
+    var evictSessionForContext: ((TorURLSession.IsolationContext) -> Void)? = nil
+    /// Marks a dynamic isolation context (e.g. `.nostrGeo`) as actively holding
+    /// live sockets so the `TorURLSession` LRU cap never invalidates an in-use session.
+    var markSessionContextActive: (@Sendable (TorURLSession.IsolationContext) -> Void)? = nil
+    /// Releases the active hold when a dynamic isolation context no longer owns
+    /// any live sockets.
+    var markSessionContextIdle: (@Sendable (TorURLSession.IsolationContext) -> Void)? = nil
 }
 
 extension NostrRelayManagerDependencies {
@@ -119,14 +132,12 @@ extension NostrRelayManagerDependencies {
             torIsReady: { TorManager.shared.isReady },
             torIsForeground: { TorManager.shared.isForeground() },
             awaitTorReady: { completion in
-                Task.detached {
+                Task { @MainActor in
                     let ready = await TorManager.shared.awaitReady()
-                    await MainActor.run {
-                        completion(ready)
-                    }
+                    completion(ready)
                 }
             },
-            makeSession: { URLSessionAdapter(base: TorURLSession.shared.session(for: .nostr)) },
+            makeSession: { URLSessionAdapter(base: TorURLSession.shared.session(for: .nostrDM)) },
             scheduleAfter: { delay, action in
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
             },
@@ -138,7 +149,19 @@ extension NostrRelayManagerDependencies {
             },
             selectedChannelPublisher: LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher(),
             hasNostrGroups: { NetworkActivationService.shared.hasNostrGroups },
-            hasNostrGroupsPublisher: NetworkActivationService.shared.$hasNostrGroups.eraseToAnyPublisher()
+            hasNostrGroupsPublisher: NetworkActivationService.shared.$hasNostrGroups.eraseToAnyPublisher(),
+            makeSessionForContext: { context in
+                URLSessionAdapter(base: TorURLSession.shared.session(for: context))
+            },
+            evictSessionForContext: { context in
+                TorURLSession.shared.evictSession(for: context)
+            },
+            markSessionContextActive: { context in
+                TorURLSession.shared.markContextActive(context)
+            },
+            markSessionContextIdle: { context in
+                TorURLSession.shared.markContextIdle(context)
+            }
         )
     }
 }

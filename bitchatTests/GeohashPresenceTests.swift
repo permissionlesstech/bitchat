@@ -152,10 +152,9 @@ struct ChatViewModelPresenceHandlingTests {
         // Handle the event
         viewModel.handleNostrEvent(signed)
 
-        // Allow async processing
-        try? await Task.sleep(nanoseconds: 50_000_000)
-
         // Participant should be recorded
+        let recorded = await TestHelpers.waitUntil({ viewModel.geohashParticipantCount(for: geohash) >= 1 })
+        #expect(recorded)
         let count = viewModel.geohashParticipantCount(for: geohash)
         #expect(count >= 1)
     }
@@ -181,7 +180,7 @@ struct ChatViewModelPresenceHandlingTests {
 
         viewModel.handleNostrEvent(signed)
 
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        _ = await TestHelpers.waitUntil({ viewModel.geohashParticipantCount(for: geohash) >= 1 })
 
         // Message count should NOT increase
         #expect(viewModel.messages.count == initialMessageCount)
@@ -206,9 +205,9 @@ struct ChatViewModelPresenceHandlingTests {
 
         viewModel.handleNostrEvent(signed)
 
-        try? await Task.sleep(nanoseconds: 50_000_000)
-
         // Chat messages should also update participant count (not just presence)
+        let recorded = await TestHelpers.waitUntil({ viewModel.geohashParticipantCount(for: geohash) >= 1 })
+        #expect(recorded)
         let count = viewModel.geohashParticipantCount(for: geohash)
         #expect(count >= 1)
     }
@@ -243,9 +242,9 @@ struct ChatViewModelPresenceHandlingTests {
         // handleNostrEvent should accept kind 20001
         viewModel.handleNostrEvent(signed)
 
-        try? await Task.sleep(nanoseconds: 50_000_000)
-
         // Should record participant
+        let recorded = await TestHelpers.waitUntil({ viewModel.geohashParticipantCount(for: geohash) >= 1 })
+        #expect(recorded)
         let count = viewModel.geohashParticipantCount(for: geohash)
         #expect(count >= 1)
     }
@@ -271,9 +270,9 @@ struct ChatViewModelPresenceHandlingTests {
         // Use subscribeNostrEvent with geohash parameter
         viewModel.subscribeNostrEvent(signed, gh: otherGeohash)
 
-        try? await Task.sleep(nanoseconds: 50_000_000)
-
         // Should record for the other geohash
+        let recorded = await TestHelpers.waitUntil({ viewModel.geohashParticipantCount(for: otherGeohash) >= 1 })
+        #expect(recorded)
         let count = viewModel.geohashParticipantCount(for: otherGeohash)
         #expect(count >= 1)
     }
@@ -340,12 +339,18 @@ struct ChatViewModelPresenceHandlingTests {
         let idBridge = NostrIdentityBridge(keychain: keychainHelper)
         let identityManager = MockIdentityManager(keychain)
         let transport = MockTransport()
+        let suiteName = "GeohashPresenceTests.\(UUID().uuidString)"
+        let storage = UserDefaults(suiteName: suiteName) ?? .standard
+        storage.removePersistentDomain(forName: suiteName)
 
         let viewModel = ChatViewModel(
             keychain: keychain,
             idBridge: idBridge,
             identityManager: identityManager,
-            transport: transport
+            transport: transport,
+            locationManager: LocationChannelManager(storage: storage),
+            userDefaults: storage,
+            panicMediaWipe: {}
         )
 
         return (viewModel, transport)

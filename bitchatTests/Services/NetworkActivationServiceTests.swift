@@ -391,6 +391,9 @@ private final class MockNetworkActivationReachability:
     var reachabilityPublisher: AnyPublisher<Bool, Never> {
         subject.removeDuplicates().dropFirst().eraseToAnyPublisher()
     }
+    var pathDidChangePublisher: AnyPublisher<Void, Never> {
+        Empty().eraseToAnyPublisher()
+    }
 
     func start() {
         startCallCount += 1
@@ -436,6 +439,13 @@ private final class MockNetworkActivationRelayController: NetworkActivationRelay
     func disconnect() {
         disconnectCallCount += 1
     }
+
+    // Like `NostrRelayManager`, a gate reopen ends in `connect()`.
+    func resetForNetworkRecovery() {
+        connect()
+    }
+
+    func recoverFailedRelays() {}
 }
 
 private final class MockNetworkActivationProxyController: NetworkActivationProxyControlling {

@@ -80,6 +80,19 @@ final class ChatViewModelBootstrapper {
         return Set(receipts)
     }
 
+    /// Earlier builds saved a salt and salted peer hashes under these keys.
+    /// Nothing reads them now, so launch and panic wipe delete them.
+    static func deleteRetiredMeshSightingsData(from userDefaults: UserDefaults) {
+        for key in [
+            "meshSightings.dayKey",
+            "meshSightings.salt",
+            "meshSightings.hashes",
+            "meshSightings.lastSeenAt"
+        ] {
+            userDefaults.removeObject(forKey: key)
+        }
+    }
+
     func configure() {
         wireServiceGraph()
         bindFeatureObjectChanges()
@@ -121,7 +134,7 @@ private extension ChatViewModelBootstrapper {
             }) {
                 return PeerID(hexData: route.peerNoisePublicKey)
             }
-            if case .resolved(let noiseKey) = viewModel.resolveKnownNoiseKey(forShortPeerID: shortPeerID) {
+            if let noiseKey = viewModel.resolveKnownNoiseKey(forShortPeerID: shortPeerID) {
                 return PeerID(hexData: noiseKey)
             }
             return nil
@@ -185,22 +198,17 @@ private extension ChatViewModelBootstrapper {
             guard let viewModel else { return }
             _ = viewModel.conversations.setDeliveryStatus(.sent, forMessageID: messageID)
         }
-        // Settle Nostr 1:1 DM sends against real NIP-01 `OK` relay acceptance
-        // so half-dead sockets or transient rejections stay `.sending` and retry.
-        viewModel.messageRouter.nostrTransport?.onPrivateMessageSendResult = { [weak viewModel] messageID, peerID, accepted in
-            viewModel?.messageRouter.handleNostrPrivateMessageSendResult(
-                messageID: messageID,
-                peerID: peerID,
-                accepted: accepted
-            )
-        }
         // Offline → online DM handoff: flush retained outbox messages, retry
         // bridge courier drops, flush queued hybrid group Nostr deliveries,
         // flush queued GeoDMs, ensure the gift-wrap inbox subscription is
         // registered, and emit any deferred read receipts for the currently
         // viewed chat the moment a DM-capable Nostr relay connects.
         viewModel.messageRouter.nostrTransport?.onRelayConnectivityChanged = { [weak viewModel] connected in
-            guard let viewModel, connected else { return }
+            guard let viewModel else { return }
+            guard connected else {
+                viewModel.groupCoordinator.didDisconnectNostrRelay()
+                return
+            }
             Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: true)
         }
         viewModel.commandProcessor.contextProvider = viewModel
@@ -237,8 +245,7 @@ private extension ChatViewModelBootstrapper {
                     if groups.contains(where: { $0.members.count > 1 }) {
                         viewModel.groupCoordinator.refreshMemberNostrRoutingFromFavorites()
                     }
-                    if viewModel.groupStore.hasCompleteRosterState,
-                       viewModel.groupOutboxStore?.entries.isEmpty == false {
+                    if viewModel.groupStore.hasCompleteRosterState {
                         viewModel.groupCoordinator.flushPendingNostrDeliveries()
                     }
                     viewModel.syncDirectNostrRoutes()
@@ -257,6 +264,7 @@ private extension ChatViewModelBootstrapper {
     }
 
     func loadPersistedViewState() {
+        Self.deleteRetiredMeshSightingsData(from: viewModel.userDefaults)
         viewModel.loadNickname()
         viewModel.loadVerifiedFingerprints()
     }
@@ -775,7 +783,7 @@ private extension ChatViewModelBootstrapper {
             viewModel.ensureNostrMessageHandlingSubscribed()
         }
         if includeRouterOutbox {
-            viewModel.messageRouter.flushAllOutbox()
+            viewModel.messageRouter.retryUnconfirmedNostrMessages(onRelayReconnect: true)
             viewModel.messageRouter.retryBridgeCourierDeposits()
         }
         viewModel.groupCoordinator.flushPendingNostrDeliveries()

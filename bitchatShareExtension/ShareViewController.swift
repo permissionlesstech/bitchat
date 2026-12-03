@@ -30,11 +30,14 @@ final class ShareViewController: UIViewController {
         static let savedForReview = String(localized: "share.status.saved_for_review", comment: "Shown after content is staged for review in the main app")
         static let failedToSave = String(localized: "share.status.failed_to_save", comment: "Shown when content cannot be staged for the main app")
     }
-    
+
     private let statusLabel: UILabel = {
         let l = UILabel()
         l.translatesAutoresizingMaskIntoConstraints = false
-        l.font = .systemFont(ofSize: 15, weight: .semibold)
+        let baseDescriptor = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .subheadline)
+        let boldDescriptor = baseDescriptor.withSymbolicTraits(.traitBold) ?? baseDescriptor
+        l.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: UIFont(descriptor: boldDescriptor, size: 0))
+        l.adjustsFontForContentSizeCategory = true
         l.textAlignment = .center
         l.numberOfLines = 0
         l.textColor = .label
@@ -62,17 +65,22 @@ final class ShareViewController: UIViewController {
             return
         }
 
-        // Try content from attributed text first (Safari often passes URL here)
-        if let url = detectURL(in: item.attributedContentText?.string ?? "") {
-            saveAndFinish(url: url, title: item.attributedTitle?.string)
+        let contentText = item.attributedContentText?.string ?? ""
+        let itemTitle = item.attributedTitle?.string
+
+        // Only treat `attributedContentText` as a URL when the ENTIRE trimmed string
+        // is a single valid http(s) URL (never discarding multi-paragraph text that
+        // happens to contain an embedded link).
+        if let standaloneURL = SharedContentPayload.standaloneWebURL(from: contentText) {
+            saveAndFinish(url: standaloneURL, title: itemTitle)
             return
         }
 
-        // Scan attachments for URL/text
         let providers = item.attachments ?? []
         if providers.isEmpty {
-            // Fallback: use attributed title as plain text
-            if let title = item.attributedTitle?.string, !title.isEmpty {
+            if !contentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                saveAndFinish(text: contentText)
+            } else if let title = itemTitle, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 saveAndFinish(text: title)
             } else {
                 finishWithMessage(Strings.noShareableContent)
@@ -80,86 +88,52 @@ final class ShareViewController: UIViewController {
             return
         }
 
-        // Load URL or text asynchronously
-        loadFirstURL(from: providers) { [weak self] url in
-            guard let self = self else { return }
-            if let url = url {
-                self.saveAndFinish(url: url, title: item.attributedTitle?.string)
-            } else {
-                self.loadFirstPlainText(from: providers) { text in
-                    if let t = text, !t.isEmpty {
-                        // Treat as URL if parseable http(s), else plain text
-                        if let u = URL(string: t), ["http", "https"].contains(u.scheme?.lowercased() ?? "") {
-                            self.saveAndFinish(url: u, title: item.attributedTitle?.string)
-                        } else {
-                            self.saveAndFinish(text: t)
-                        }
-                    } else {
-                        self.finishWithMessage(Strings.noShareableContent)
-                    }
-                }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // If `attributedContentText` holds multi-paragraph or non-URL user text,
+            // check plain-text attachment first (or preserve `contentText`) when no
+            // standalone web URL attachment exists; iterate past any `file://` items.
+            let hasMultiLineOrRichText = !contentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && contentText.contains(where: { $0.isNewline })
+            if hasMultiLineOrRichText {
+                self.saveAndFinish(text: contentText)
+                return
             }
-        }
-    }
 
-    private func detectURL(in text: String) -> URL? {
-        guard !text.isEmpty else { return nil }
-        let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
-        let range = NSRange(location: 0, length: (text as NSString).length)
-        let match = detector?.matches(in: text, options: [], range: range).first
-        return match?.url
-    }
-
-    private func loadFirstURL(from providers: [NSItemProvider], completion: @escaping (URL?) -> Void) {
-        let identifiers = [UTType.url.identifier, "public.url", "public.file-url"]
-        for provider in providers {
-            guard let identifier = identifiers.first(where: { provider.hasItemConformingToTypeIdentifier($0) }) else {
-                continue
+            if let url = await SharedContentShareExtractor.loadFirstWebURL(from: providers) {
+                self.saveAndFinish(url: url, title: itemTitle)
+                return
             }
-            provider.loadItem(forTypeIdentifier: identifier, options: nil) { item, _ in
-                let result: URL?
-                if let url = item as? URL {
-                    result = url
-                } else if let string = item as? String {
-                    result = URL(string: string)
-                } else if let data = item as? Data,
-                          let string = String(data: data, encoding: .utf8) {
-                    result = URL(string: string)
+
+            if let plainText = await SharedContentShareExtractor.loadFirstPlainText(from: providers),
+               !plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let standaloneURL = SharedContentPayload.standaloneWebURL(from: plainText) {
+                    self.saveAndFinish(url: standaloneURL, title: itemTitle)
                 } else {
-                    result = nil
+                    self.saveAndFinish(text: plainText)
                 }
-                DispatchQueue.main.async { completion(result) }
+                return
             }
-            return
-        }
-        DispatchQueue.main.async { completion(nil) }
-    }
 
-    private func loadFirstPlainText(from providers: [NSItemProvider], completion: @escaping (String?) -> Void) {
-        let identifier = UTType.plainText.identifier
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(identifier) }) else {
-            DispatchQueue.main.async { completion(nil) }
-            return
-        }
-        provider.loadItem(forTypeIdentifier: identifier, options: nil) { item, _ in
-            let result: String?
-            if let string = item as? String {
-                result = string
-            } else if let data = item as? Data {
-                result = String(data: data, encoding: .utf8)
+            if !contentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.saveAndFinish(text: contentText)
+            } else if let title = itemTitle, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.saveAndFinish(text: title)
             } else {
-                result = nil
+                self.finishWithMessage(Strings.noShareableContent)
             }
-            DispatchQueue.main.async { completion(result) }
         }
     }
 
     // MARK: - Save + Finish
     private func saveAndFinish(url: URL, title: String?) {
+        let resolvedTitle = SharedContentPayload.sanitizeTitle(title)
+            ?? SharedContentPayload.sanitizeTitle(url.host)
+            ?? SharedContentPayload.sanitizeTitle(Strings.sharedLinkTitleFallback)
         let payload = SharedContentPayload(
             kind: .url,
             content: url.absoluteString,
-            title: title ?? url.host ?? Strings.sharedLinkTitleFallback
+            title: resolvedTitle
         )
         stageAndFinish(payload)
     }
@@ -190,8 +164,12 @@ final class ShareViewController: UIViewController {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.statusLabel.text = msg
-            // Complete shortly after showing status.
-            DispatchQueue.main.asyncAfter(deadline: .now() + TransportConfig.uiShareExtensionDismissDelaySeconds) { [weak self] in
+            UIAccessibility.post(notification: .announcement, argument: msg)
+            // Give VoiceOver extra time to finish speaking before dismissing the extension.
+            let delay = UIAccessibility.isVoiceOverRunning
+                ? max(TransportConfig.uiShareExtensionDismissDelaySeconds, 4.0)
+                : TransportConfig.uiShareExtensionDismissDelaySeconds
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
             }
         }

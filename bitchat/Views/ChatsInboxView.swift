@@ -21,7 +21,10 @@ struct ChatsInboxView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @Environment(\.isSplitLayout) private var isSplitLayout
+    @ScaledMetric(relativeTo: .body) private var topBarHeight: CGFloat = ChromeMetrics.barHeight
     @ThemedPalette private var palette
+
+    private var floatingTopInset: CGFloat { topBarHeight + 10 }
 
     let navItems: [SectionNavItem<AppRootTab>]
     let onSelectTab: (AppRootTab) -> Void
@@ -33,6 +36,7 @@ struct ChatsInboxView: View {
     @State private var searchQuery = ""
     @State private var debouncedSearchQuery = ""
     @State private var searchDebounceTask: Task<Void, Never>?
+    @State private var pendingDeleteRow: InboxChatRow?
 
     private static let relativeFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
@@ -50,7 +54,7 @@ struct ChatsInboxView: View {
                     }
                     emptyInboxState
                 }
-                .padding(.top, theme.usesGlassChrome ? ChromeMetrics.barHeight + 10 : 0)
+                .padding(.top, theme.usesGlassChrome ? floatingTopInset : 0)
             } else {
                 inboxList
             }
@@ -69,6 +73,42 @@ struct ChatsInboxView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ThemedRootBackground())
+        .alert(
+            pendingDeleteRow?.isGroup == true
+                ? String(localized: "groups.leave.confirm_title", defaultValue: "Leave this group?", comment: "Confirmation dialog title before leaving a group")
+                : String(localized: "content.clear.confirm_title", defaultValue: "Clear This Chat?", comment: "Confirmation dialog title before clearing chat"),
+            isPresented: Binding(
+                get: { pendingDeleteRow != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        pendingDeleteRow = nil
+                    }
+                }
+            ),
+            presenting: pendingDeleteRow
+        ) { row in
+            Button(role: .destructive) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    peerListModel.deleteInboxChat(row)
+                }
+                pendingDeleteRow = nil
+            } label: {
+                Text(
+                    row.isGroup
+                        ? String(localized: "groups.action.leave", defaultValue: "Leave Group", comment: "Destructive button to leave a group")
+                        : String(localized: "board.action.delete", defaultValue: "Delete", comment: "Swipe action to delete a chat")
+                )
+            }
+            Button(String(localized: "common.cancel"), role: .cancel) {
+                pendingDeleteRow = nil
+            }
+        } message: { row in
+            if row.isGroup {
+                Text(verbatim: "Leave #\(row.displayName) and permanently erase its local chat history on this device?")
+            } else {
+                Text(verbatim: "Permanently delete local chat history with \(row.displayName) on this device?")
+            }
+        }
     }
 
     @ViewBuilder
@@ -171,6 +211,7 @@ struct ChatsInboxView: View {
 
                 Image(systemName: "chevron.right")
                     .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                    .flipsForRightToLeftLayoutDirection(true)
                     .foregroundColor(palette.secondary)
             }
             .padding(.horizontal, 14)
@@ -302,6 +343,16 @@ struct ChatsInboxView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(Text(verbatim: Self.accessibilityDescription(for: row)))
+                    .accessibilityHint(
+                        String(
+                            localized: "chats.accessibility.open_hint",
+                            defaultValue: "Opens this conversation",
+                            comment: "Accessibility hint on a chat row explaining activation opens the conversation"
+                        )
+                    )
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
 
                     Rectangle()
                         .fill(palette.divider)
@@ -340,14 +391,14 @@ struct ChatsInboxView: View {
                     }
                     .tint(palette.accentBlue)
                 }
-                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button(role: .destructive) {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            peerListModel.deleteInboxChat(row)
-                        }
+                        pendingDeleteRow = row
                     } label: {
                         Label(
-                            String(localized: "board.action.delete", defaultValue: "Delete", comment: "Swipe action to delete a chat"),
+                            row.isGroup
+                                ? String(localized: "groups.action.leave", defaultValue: "Leave Group", comment: "Swipe action to leave a group")
+                                : String(localized: "board.action.delete", defaultValue: "Delete", comment: "Swipe action to delete a chat"),
                             systemImage: "trash.fill"
                         )
                     }
@@ -403,10 +454,12 @@ struct ChatsInboxView: View {
                     Divider()
 
                     Button(role: .destructive) {
-                        peerListModel.deleteInboxChat(row)
+                        pendingDeleteRow = row
                     } label: {
                         Label(
-                            String(localized: "board.action.delete", defaultValue: "Delete", comment: "Context menu action to delete a chat"),
+                            row.isGroup
+                                ? String(localized: "groups.action.leave", defaultValue: "Leave Group", comment: "Context menu action to leave a group")
+                                : String(localized: "board.action.delete", defaultValue: "Delete", comment: "Context menu action to delete a chat"),
                             systemImage: "trash"
                         )
                     }
@@ -421,11 +474,60 @@ struct ChatsInboxView: View {
 
         if theme.usesGlassChrome {
             list
-                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                .contentMargins(.top, floatingTopInset, for: .scrollContent)
+                .contentMargins(.top, floatingTopInset, for: .scrollIndicators)
         } else {
             list
         }
+    }
+
+    static func accessibilityDescription(for row: InboxChatRow, relativeTo now: Date = Date()) -> String {
+        var parts: [String] = [row.displayName]
+
+        if row.isGroup {
+            parts.append(
+                String(
+                    format: String(localized: "groups.member_count %@", comment: "Member count shown next to a group name; placeholder is the count"),
+                    locale: .current,
+                    "\(row.memberCount)"
+                )
+            )
+        }
+
+        if !row.subtitle.isEmpty {
+            parts.append(row.subtitle)
+        }
+
+        switch row.reachability {
+        case .meshConnected:
+            parts.append(String(localized: "content.accessibility.connected_mesh", comment: "Accessibility label for mesh-connected peer indicator"))
+        case .meshReachable:
+            parts.append(String(localized: "content.accessibility.reachable_mesh", comment: "Accessibility label for mesh-reachable peer indicator"))
+        case .nostr:
+            parts.append(String(localized: "content.accessibility.available_nostr", comment: "Accessibility label for Nostr-available peer indicator"))
+        case .group:
+            parts.append(String(localized: "encryption.status.secured", comment: "Short encryption label for an encrypted group"))
+        case .offline:
+            parts.append(String(localized: "mesh_peers.state.offline", comment: "State label for a peer that is not currently reachable"))
+        }
+
+        if row.hasUnread {
+            parts.append(String(localized: "mesh_peers.state.unread", comment: "State label for a peer with unread private messages"))
+        }
+        if row.isPinned {
+            parts.append("Pinned")
+        }
+        if row.isMuted {
+            parts.append(String(localized: "walkie.action.muted", defaultValue: "Muted", comment: "State label for a muted conversation"))
+        }
+        if row.disappearingTimer != .off {
+            parts.append(row.disappearingTimer.displayName)
+        }
+        if let lastActivity = row.lastActivity {
+            parts.append(Self.relativeFormatter.localizedString(for: lastActivity, relativeTo: now))
+        }
+
+        return parts.joined(separator: ", ")
     }
 
     private func inboxRowView(_ row: InboxChatRow) -> some View {

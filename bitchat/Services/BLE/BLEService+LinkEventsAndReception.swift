@@ -1,6 +1,6 @@
 import BitFoundation
 import BitLogger
-import CoreBluetooth
+@preconcurrency import CoreBluetooth
 import Foundation
 #if os(iOS)
 import UIKit
@@ -21,7 +21,7 @@ enum TransportEventDeliveryOutcome: Equatable {
 extension BLEService {
     
     /// Notify UI on the MainActor to satisfy Swift concurrency isolation
-    func notifyUI(_ block: @escaping @MainActor () -> Void) {
+    func notifyUI(_ block: @escaping @MainActor @Sendable () -> Void) {
         // Capture the panic lifecycle before queueing the MainActor hop. A
         // receive callback can enqueue UI delivery immediately before panic
         // clears application state; rechecking here prevents that stale work
@@ -40,9 +40,9 @@ extension BLEService {
 
     func emitTransportEvent(
         _ event: TransportEvent,
-        shouldDeliver: (() -> Bool)? = nil,
-        completion: (() -> Void)? = nil,
-        finalization: ((TransportEventDeliveryOutcome) -> Void)? = nil
+        shouldDeliver: (@Sendable () -> Bool)? = nil,
+        completion: (@Sendable () -> Void)? = nil,
+        finalization: (@Sendable (TransportEventDeliveryOutcome) -> Void)? = nil
     ) {
         guard let generation = capturePanicLifecycleGeneration() else {
             Task { @MainActor in
@@ -124,9 +124,11 @@ extension BLEService {
         // sync wait), then log from bleQueue off the cache — bleQueue must
         // never block on main (see captureBluetoothStatus).
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            self.refreshCachedBackgroundTimeRemaining()
-            self.bleQueue.async { self.captureBluetoothStatus(context: context) }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshCachedBackgroundTimeRemaining()
+                self.bleQueue.async { self.captureBluetoothStatus(context: context) }
+            }
         }
         #else
         bleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -140,7 +142,9 @@ extension BLEService {
     /// Main thread only (reads main-actor UIApplication state).
     func refreshCachedBackgroundTimeRemaining() {
         dispatchPrecondition(condition: .onQueue(.main))
-        let seconds = UIApplication.shared.backgroundTimeRemaining
+        let seconds = MainActor.assumeIsolated {
+            UIApplication.shared.backgroundTimeRemaining
+        }
         backgroundTimeLock.lock()
         _cachedBackgroundTimeRemaining = seconds
         backgroundTimeLock.unlock()
@@ -235,20 +239,28 @@ extension BLEService {
             recipientID: packet.recipientID,
             timestamp: packet.timestamp,
             payload: packet.payload,
-            signature: nil, // Will be re-signed below
+            signature: nil,
             ttl: packet.ttl,
             version: 2,
             route: route
         )
-        // Re-sign the packet since route and version changed
-        guard let signedPacket = noiseService.signPacket(routedPacket) else {
-            SecureLogger.error("❌ Failed to re-sign packet with route", category: .security)
-            return packet // Return original packet if signing fails
+        let finalPacket: BitchatPacket
+        if packet.signature != nil {
+            // Re-sign only packets that originally carried an Ed25519 signature;
+            // unsigned frames (`noiseEncrypted`, `noiseHandshake`, `ping`, `pong`)
+            // stay unsigned to avoid wasting 64B of BLE MTU.
+            guard let signedPacket = noiseService.signPacket(routedPacket) else {
+                SecureLogger.error("❌ Failed to re-sign packet with route", category: .security)
+                return packet
+            }
+            finalPacket = signedPacket
+        } else {
+            finalPacket = routedPacket
         }
         onEngine {
             sourceRouteFailures.noteRoutedSend(to: recipient, now: now)
         }
-        return signedPacket
+        return finalPacket
     }
 
     func routingPeer(from data: Data) -> PeerID? {
@@ -498,6 +510,9 @@ extension BLEService {
             }
             return
         }
+        // Panic suspension blocks all outbound Noise encryption, handshake initiation,
+        // and session queueing while the panic wipe transaction is in progress.
+        guard !isPanicSuspended else { return }
         // Sessions and wire recipient IDs are keyed by the short 16-hex form;
         // callers may pass the full 64-hex noise key (mirrors sendFilePrivate).
         let recipientID = recipientID.toShort()
@@ -666,11 +681,12 @@ extension BLEService {
 
         // Re-queue any failed messages for retry on next handshake
         if !failedMessages.isEmpty {
+            let toRequeue = failedMessages
             messageQueue.async { [weak self] in
                 guard let self = self else { return }
                 // Prepend failed messages to maintain order
-                self.pendingNoiseSessionQueues.prependPrivateMessages(failedMessages, for: peerID)
-                SecureLogger.warning("⚠️ Re-queued \(failedMessages.count) failed messages for \(peerID.id.prefix(8))…", category: .ble)
+                self.pendingNoiseSessionQueues.prependPrivateMessages(toRequeue, for: peerID)
+                SecureLogger.warning("⚠️ Re-queued \(toRequeue.count) failed messages for \(peerID.id.prefix(8))…", category: .ble)
             }
         }
     }
@@ -774,10 +790,24 @@ extension BLEService {
         }
         retireLinks()
         let peerIDs = clearBindings()
+        var disconnectedPeers: [PeerID] = []
         for peerID in peerIDs {
-            notifyUI { [weak self] in
-                self?.notifyPeerDisconnectedDebounced(peerID)
+            guard linkBindings.links(to: peerID).isEmpty else { continue }
+            peerRegistry.mutate { $0.markDisconnected(peerID) }
+            disconnectedPeers.append(peerID)
+        }
+        if !disconnectedPeers.isEmpty {
+            refreshLocalTopology()
+        }
+        let peersToNotify = disconnectedPeers
+        notifyUI { [weak self] in
+            guard let self else { return }
+            let currentPeerIDs = self.peerRegistry.peerIDs
+            for peerID in peersToNotify {
+                self.notifyPeerDisconnectedDebounced(peerID)
             }
+            self.requestPeerDataPublish()
+            self.deliverTransportEvent(.peerListUpdated(currentPeerIDs))
         }
     }
 
@@ -822,10 +852,11 @@ extension BLEService {
         linkDescription: String
     ) {
         let claimedSenderID = PeerID(hexData: packet.senderID)
+        let linkBoundPeerID = linkBindings.boundPeer(for: link)
         let context = acceptedIngressContext(
             for: packet,
             claimedSenderID: claimedSenderID,
-            boundPeerID: linkBindings.boundPeer(for: link),
+            boundPeerID: linkBoundPeerID,
             linkDescription: linkDescription
         )
         guard let context else { return }
@@ -864,13 +895,19 @@ extension BLEService {
             return
         }
 
-        handleReceivedPacket(packet, from: context.receivedFromPeerID, precomputedMessageID: messageID)
+        handleReceivedPacket(
+            packet,
+            from: context.receivedFromPeerID,
+            precomputedMessageID: messageID,
+            boundPeerID: linkBoundPeerID
+        )
     }
 
     func handleReceivedPacket(
         _ packet: BitchatPacket,
         from peerID: PeerID,
-        precomputedMessageID: String? = nil
+        precomputedMessageID: String? = nil,
+        boundPeerID: PeerID? = nil
     ) {
         let isNoisePacket = packet.type == MessageType.noiseHandshake.rawValue
             || packet.type == MessageType.noiseEncrypted.rawValue
@@ -894,7 +931,12 @@ extension BLEService {
                 #if DEBUG
                 self._test_onReceivePacketHandoff?()
                 #endif
-                self.handleReceivedPacketOnQueue(packet, from: peerID, precomputedMessageID: precomputedMessageID)
+                self.handleReceivedPacketOnQueue(
+                    packet,
+                    from: peerID,
+                    precomputedMessageID: precomputedMessageID,
+                    boundPeerID: boundPeerID
+                )
             }
             return
         }
@@ -911,17 +953,28 @@ extension BLEService {
                       ) else {
                     return
                 }
-                self.handleReceivedPacketOnQueue(packet, from: peerID, precomputedMessageID: precomputedMessageID)
+                self.handleReceivedPacketOnQueue(
+                    packet,
+                    from: peerID,
+                    precomputedMessageID: precomputedMessageID,
+                    boundPeerID: boundPeerID
+                )
             }
         } else {
-            handleReceivedPacketOnQueue(packet, from: peerID, precomputedMessageID: precomputedMessageID)
+            handleReceivedPacketOnQueue(
+                packet,
+                from: peerID,
+                precomputedMessageID: precomputedMessageID,
+                boundPeerID: boundPeerID
+            )
         }
     }
 
     func handleReceivedPacketOnQueue(
         _ packet: BitchatPacket,
         from peerID: PeerID,
-        precomputedMessageID: String? = nil
+        precomputedMessageID: String? = nil,
+        boundPeerID: PeerID? = nil
     ) {
         let context = BLEReceivePipeline.context(
             for: packet,
@@ -999,7 +1052,7 @@ extension BLEService {
             handleNoiseEncrypted(packet, from: senderID)
             
         case .fragment:
-            guard handleFragment(packet, from: senderID, receivedFrom: peerID) else { return }
+            guard handleFragment(packet, from: senderID, boundPeerID: boundPeerID) else { return }
             
         case .fileTransfer:
             // Broadcast files that fail sender authentication must not spread

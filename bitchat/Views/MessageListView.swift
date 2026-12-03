@@ -65,6 +65,7 @@ struct PublicMessageListView: View {
         MessageListContentView(
             privatePeer: nil,
             messages: publicChatModel.messages,
+            timelineRevision: publicChatModel.timelineRevision,
             contextKey: publicChatModel.activeChannel.contextKey,
             selectedPublicChannel: locationChannelsModel.selectedChannel,
             topContentInset: topContentInset,
@@ -124,6 +125,7 @@ struct PrivateMessageListView: View {
         MessageListContentView(
             privatePeer: privatePeer,
             messages: privateInboxModel.messages(for: privatePeer),
+            timelineRevision: privateInboxModel.selectedTimelineRevision,
             contextKey: Self.contextKey(for: privatePeer),
             selectedPublicChannel: nil,
             topContentInset: 0,
@@ -157,240 +159,6 @@ struct PrivateMessageListView: View {
     }
 }
 
-/// Memoizes and incrementally updates reaction aggregation across renders.
-/// Tail appends (including steady-state cap evictions) run in O(1) for
-/// non-reaction messages instead of rescanning the entire timeline.
-final class MessageReactionSummaryCache {
-    private var lastContextKey: String?
-    private var lastCount = 0
-    private var lastFirstID: String?
-    private var lastSecondID: String?
-    private var lastTailID: String?
-    private var lastTailContentCount = 0
-
-    private var targetIDByShortID: [String: String] = [:]
-    private var shortIDsByTargetID: [String: [String]] = [:]
-    private var unresolvedTargetShortIDs: Set<String> = []
-    private var actorsByTargetAndEmoji: [String: [String: Set<String>]] = [:]
-    private var emojiOrderByTarget: [String: [String]] = [:]
-    private var reactionsByMessageID: [String: [AggregatedReaction]] = [:]
-    private var consumedControlMessageIDs: Set<String> = []
-    private var cached: MessageInteractionCodec.ReactionSummary?
-
-    func summary(
-        contextKey: String,
-        messages: [BitchatMessage],
-        isCurrentUser: (BitchatMessage) -> Bool
-    ) -> MessageInteractionCodec.ReactionSummary {
-        let count = messages.count
-        let firstID = messages.first?.id
-        let secondID = count >= 2 ? messages[1].id : nil
-        let tailID = messages.last?.id
-        let tailContentCount = messages.last?.content.utf8.count ?? 0
-
-        // Exact hit: no timeline change at all.
-        if let cached,
-           lastContextKey == contextKey,
-           lastCount == count,
-           lastFirstID == firstID,
-           lastTailID == tailID,
-           lastTailContentCount == tailContentCount {
-            return cached
-        }
-
-        // Fast incremental path 1: pure tail append(s), same head.
-        if lastContextKey == contextKey,
-           lastCount > 0,
-           count > lastCount,
-           firstID == lastFirstID,
-           messages[lastCount - 1].id == lastTailID,
-           messages[lastCount - 1].content.utf8.count == lastTailContentCount {
-            var needsRebuild = false
-            for index in lastCount..<count {
-                if applyAppendedMessage(messages[index], isCurrentUser: isCurrentUser) {
-                    needsRebuild = true
-                    break
-                }
-            }
-            if !needsRebuild {
-                return publish(
-                    contextKey: contextKey,
-                    count: count,
-                    firstID: firstID,
-                    secondID: secondID,
-                    tailID: tailID,
-                    tailContentCount: tailContentCount
-                )
-            }
-        }
-
-        // Fast incremental path 2: steady-state single eviction from front + single append at tail.
-        if lastContextKey == contextKey,
-           lastCount >= 2,
-           count == lastCount,
-           firstID == lastSecondID,
-           messages[count - 2].id == lastTailID,
-           messages[count - 2].content.utf8.count == lastTailContentCount,
-           let evictedID = lastFirstID,
-           !consumedControlMessageIDs.contains(evictedID),
-           reactionsByMessageID[evictedID] == nil {
-            if let evictedKeys = shortIDsByTargetID.removeValue(forKey: evictedID) {
-                for evictedShort in evictedKeys where targetIDByShortID[evictedShort] == evictedID {
-                    targetIDByShortID.removeValue(forKey: evictedShort)
-                }
-            }
-            if !applyAppendedMessage(messages[count - 1], isCurrentUser: isCurrentUser) {
-                return publish(
-                    contextKey: contextKey,
-                    count: count,
-                    firstID: firstID,
-                    secondID: secondID,
-                    tailID: tailID,
-                    tailContentCount: tailContentCount
-                )
-            }
-        }
-
-        // Full rebuild for context switch, cap jump, edit, or deletion.
-        rebuild(messages: messages, isCurrentUser: isCurrentUser)
-        return publish(
-            contextKey: contextKey,
-            count: count,
-            firstID: firstID,
-            secondID: secondID,
-            tailID: tailID,
-            tailContentCount: tailContentCount
-        )
-    }
-
-    private func publish(
-        contextKey: String,
-        count: Int,
-        firstID: String?,
-        secondID: String?,
-        tailID: String?,
-        tailContentCount: Int
-    ) -> MessageInteractionCodec.ReactionSummary {
-        let summary = MessageInteractionCodec.ReactionSummary(
-            reactionsByMessageID: reactionsByMessageID,
-            consumedControlMessageIDs: consumedControlMessageIDs
-        )
-        lastContextKey = contextKey
-        lastCount = count
-        lastFirstID = firstID
-        lastSecondID = secondID
-        lastTailID = tailID
-        lastTailContentCount = tailContentCount
-        cached = summary
-        return summary
-    }
-
-    private func rebuild(
-        messages: [BitchatMessage],
-        isCurrentUser: (BitchatMessage) -> Bool
-    ) {
-        targetIDByShortID.removeAll(keepingCapacity: true)
-        shortIDsByTargetID.removeAll(keepingCapacity: true)
-        unresolvedTargetShortIDs.removeAll(keepingCapacity: true)
-        actorsByTargetAndEmoji.removeAll(keepingCapacity: true)
-        emojiOrderByTarget.removeAll(keepingCapacity: true)
-        reactionsByMessageID.removeAll(keepingCapacity: true)
-        consumedControlMessageIDs.removeAll(keepingCapacity: true)
-
-        for message in messages where message.sender != "system" {
-            if MessageInteractionCodec.parseReaction(from: message.content) == nil {
-                let keys = MessageInteractionCodec.targetShortIDKeys(for: message)
-                shortIDsByTargetID[message.id] = keys
-                for key in keys {
-                    targetIDByShortID[key] = message.id
-                }
-            }
-        }
-        for message in messages where message.sender != "system" {
-            if let parsed = MessageInteractionCodec.parseReaction(from: message.content) {
-                applyReaction(parsed, from: message, isCurrentUser: isCurrentUser)
-            }
-        }
-    }
-
-    /// Returns `true` when an appended target message resolves an earlier
-    /// out-of-order reaction, signaling the caller to fall back to `rebuild`.
-    private func applyAppendedMessage(
-        _ message: BitchatMessage,
-        isCurrentUser: (BitchatMessage) -> Bool
-    ) -> Bool {
-        guard message.sender != "system" else { return false }
-        if let parsed = MessageInteractionCodec.parseReaction(from: message.content) {
-            applyReaction(parsed, from: message, isCurrentUser: isCurrentUser)
-            return false
-        } else {
-            let keys = MessageInteractionCodec.targetShortIDKeys(for: message)
-            if keys.contains(where: { unresolvedTargetShortIDs.contains($0) }) {
-                return true
-            }
-            shortIDsByTargetID[message.id] = keys
-            for key in keys {
-                targetIDByShortID[key] = message.id
-            }
-            return false
-        }
-    }
-
-    private func applyReaction(
-        _ parsed: ParsedReaction,
-        from message: BitchatMessage,
-        isCurrentUser: (BitchatMessage) -> Bool
-    ) {
-        consumedControlMessageIDs.insert(message.id)
-        let normalizedShort = parsed.targetShortID.lowercased()
-        guard let targetMessageID = targetIDByShortID[normalizedShort] else {
-            unresolvedTargetShortIDs.insert(normalizedShort)
-            return
-        }
-
-        let isMe = isCurrentUser(message)
-        let actorKey = isMe ? "__me__" : (message.senderPeerID?.id ?? "name:\(message.sender)")
-
-        var byEmoji = actorsByTargetAndEmoji[targetMessageID, default: [:]]
-        var actors = byEmoji[parsed.emoji, default: []]
-        if actors.contains(actorKey) {
-            actors.remove(actorKey)
-        } else {
-            actors.insert(actorKey)
-            var order = emojiOrderByTarget[targetMessageID, default: []]
-            if !order.contains(parsed.emoji) {
-                order.append(parsed.emoji)
-                emojiOrderByTarget[targetMessageID] = order
-            }
-        }
-        if actors.isEmpty {
-            byEmoji.removeValue(forKey: parsed.emoji)
-        } else {
-            byEmoji[parsed.emoji] = actors
-        }
-        if byEmoji.isEmpty {
-            actorsByTargetAndEmoji.removeValue(forKey: targetMessageID)
-            reactionsByMessageID.removeValue(forKey: targetMessageID)
-        } else {
-            actorsByTargetAndEmoji[targetMessageID] = byEmoji
-            let order = emojiOrderByTarget[targetMessageID] ?? Array(byEmoji.keys)
-            let items: [AggregatedReaction] = order.compactMap { emoji in
-                guard let emojiActors = byEmoji[emoji], !emojiActors.isEmpty else { return nil }
-                return AggregatedReaction(
-                    emoji: emoji,
-                    count: emojiActors.count,
-                    includesCurrentUser: emojiActors.contains("__me__")
-                )
-            }
-            if items.isEmpty {
-                reactionsByMessageID.removeValue(forKey: targetMessageID)
-            } else {
-                reactionsByMessageID[targetMessageID] = items
-            }
-        }
-    }
-}
-
 private struct MessageListContentView: View {
     private static let allowedGeohashChars = Set("0123456789bcdefghjkmnpqrstuvwxyz")
 
@@ -401,6 +169,12 @@ private struct MessageListContentView: View {
 
     let privatePeer: PeerID?
     let messages: [BitchatMessage]
+    /// Monotonic revision token from the owning timeline model. `BitchatMessage`
+    /// is a reference type whose `deliveryStatus` is mutated in place by
+    /// `ConversationStore`, so status-only changes (sending → sent → delivered
+    /// → read) leave `messages` element-by-element pointer-equal; carrying the
+    /// revision here prevents SwiftUI from skipping `body` until the next append.
+    let timelineRevision: UInt64
     let contextKey: String
     let selectedPublicChannel: ChannelID?
     let topContentInset: CGFloat
@@ -456,6 +230,7 @@ private struct MessageListContentView: View {
     @ThemedPalette private var palette
 
     var body: some View {
+        let _ = timelineRevision
         let currentWindowCount = liveWindowCount(privatePeer)
         let reactionSummary = reactionCache.summary(
             contextKey: contextKey,
@@ -640,10 +415,9 @@ private struct MessageListContentView: View {
                     showClearConfirmation = true
                 }
             }
-            .confirmationDialog(
+            .alert(
                 String(localized: "content.clear.confirm_title"),
-                isPresented: $showClearConfirmation,
-                titleVisibility: .visible
+                isPresented: $showClearConfirmation
             ) {
                 Button(String(localized: "content.clear.confirm_action"), role: .destructive) {
                     conversationUIModel.clearCurrentConversation()
@@ -653,11 +427,11 @@ private struct MessageListContentView: View {
             .onAppear {
                 // Runs before the rows' onAppear: lands the list (and sets the
                 // mark the row callbacks are checked against) before any row
-                // reports in. Expansion waits until the scroll below has
-                // brought the newest row on screen.
-                bottomRowID = nil
-                bottomSettledContextKey = nil
-                scrollToBottom(on: proxy, privatePeer: privatePeer)
+                // reports in. `.id(contextKey)` rebuilds this subtree on a
+                // channel or DM switch, so a switch lands here too. Expansion
+                // waits until the scroll below has brought the newest row on
+                // screen.
+                land(on: proxy, privatePeer: privatePeer)
             }
             .onGeometryChange(for: CGFloat.self) { geo in
                 geo.size.width
@@ -671,9 +445,9 @@ private struct MessageListContentView: View {
                     scrollToBottom(on: proxy, privatePeer: privatePeer)
                 }
             }
-            // The one change handler: a channel or DM switch changes the
-            // signature too, so landing in the new timeline happens here,
-            // ahead of that update's row callbacks.
+            // The one change handler for a shown timeline. A channel or DM
+            // switch does not reach it: the rebuilt subtree's onChange starts
+            // from the new signature.
             .onChange(of: TimelineSignature(privatePeer: privatePeer, contextKey: contextKey, messages: messages)) { _, signature in
                 onTimelineChange(signature, proxy: proxy)
             }
@@ -824,17 +598,6 @@ private struct MessageSenderProfileTarget: Identifiable {
     let fallbackDisplayName: String?
 }
 
-enum MessageListExternalURLPolicy {
-    static func isAllowed(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased() else { return false }
-        return scheme == "https"
-            || scheme == "http"
-            || scheme == "cashu"
-            || scheme == "lightning"
-            || scheme == "bitchat"
-    }
-}
-
 private extension MessageListContentView {
     /// Returns the window to its initial size once the reader is back at the
     /// bottom (the newest row has appeared): whatever it grew by while they
@@ -858,8 +621,8 @@ private extension MessageListContentView {
     }
 
     /// Whether a row belongs to the timeline the list has landed in (the
-    /// mark's context: the change handler lands a switch before the rows of
-    /// that update report in).
+    /// mark's context: on a switch, the rebuilt subtree's onAppear lands the
+    /// list before its rows report in).
     func isLandedRow(_ rowID: String) -> Bool {
         guard let landedContextKey = timelineMark?.contextKey else { return false }
         return MessageListScrollPolicy.isRow(rowID, inContext: landedContextKey)
@@ -1073,8 +836,9 @@ private extension MessageListContentView {
     }
 
     /// Handles any change to the shown timeline: an append, a late message
-    /// inserted mid-timeline, an eviction at the cap, a removal, or a
-    /// different timeline altogether (a channel or DM switch).
+    /// inserted mid-timeline, an eviction at the cap, or a removal. A channel
+    /// or DM switch does not arrive here: `.id(contextKey)` rebuilds the list,
+    /// and its onAppear lands it.
     func onTimelineChange(_ signature: TimelineSignature, proxy: ScrollViewProxy) {
         // The deprecated onChange runs the previous render's closure, so the
         // timeline comes from the new value rather than `self.privatePeer`.
@@ -1151,15 +915,16 @@ private extension MessageListContentView {
         }
         // Schedule a delayed scroll
         let scheduledContextKey = liveContextKey(privatePeer)
+        nonisolated(unsafe) let scrollProxy = proxy
         scrollThrottleTimer?.invalidate()
         scrollThrottleTimer = Timer.scheduledTimer(withTimeInterval: TransportConfig.uiScrollThrottleSeconds, repeats: false) { _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard MessageListScrollPolicy.shouldRunDeferredFollowScroll(
                     isAtBottom: isAtBottom,
                     scheduledContextKey: scheduledContextKey,
                     currentContextKey: liveContextKey(privatePeer)
                 ) else { return }
-                scrollToNewestRow(privatePeer: privatePeer, proxy: proxy, at: Date())
+                scrollToNewestRow(privatePeer: privatePeer, proxy: scrollProxy, at: Date())
             }
         }
     }

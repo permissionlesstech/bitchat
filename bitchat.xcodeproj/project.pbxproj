@@ -405,21 +405,66 @@
 			knownRegions = (
 				Base,
 				en,
-				es,
+				am,
 				ar,
+				az,
+				be,
+				bg,
+				bn,
+				ckb,
+				cs,
+				da,
 				de,
+				el,
+				es,
+				"es-419",
 				fa,
+				fi,
+				fil,
 				fr,
+				gu,
+				ha,
 				he,
+				hi,
+				hr,
+				hu,
 				id,
 				it,
 				ja,
+				ka,
+				kk,
+				km,
+				kn,
+				ko,
+				ml,
+				mr,
+				ms,
+				my,
+				nb,
 				ne,
+				nl,
+				pa,
+				pl,
+				ps,
 				"pt-BR",
+				"pt-PT",
+				ro,
 				ru,
+				si,
+				sr,
+				sv,
+				sw,
+				ta,
+				te,
+				th,
 				tr,
 				uk,
+				ur,
+				uz,
+				vi,
+				"zh-HK",
 				"zh-Hans",
+				"zh-Hant",
 			);
 			mainGroup = 18198ED912AAF495D8AF7763;
 			minimizedProjectReferenceProxies = 1;
@@ -693,6 +738,10 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-weak_framework,PushToTalk",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(PRODUCT_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = bitchat;
 				SDKROOT = iphoneos;
@@ -750,6 +799,10 @@
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-weak_framework,PushToTalk",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(PRODUCT_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = bitchat;
@@ -853,12 +906,11 @@
 				MTL_FAST_MATH = YES;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"-Wl,-mllvm,-enable-machine-outliner=always",
 					"-Wl,-mllvm,-machine-outliner-reruns=2",
 					"-Wl,-dead_strip_dylibs",
 					"-Wl,-objc_relative_method_lists",
 				);
-				OTHER_SWIFT_FLAGS = "$(inherited) -Xfrontend -internalize-at-link -Xfrontend -mergeable-traps";
+				OTHER_SWIFT_FLAGS = "$(inherited) -Xfrontend -mergeable-traps";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				STRIP_INSTALLED_PRODUCT = YES;

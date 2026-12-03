@@ -94,6 +94,9 @@ final class VoiceRecordingViewModel {
     /// Supplies the capture backend per press. `ChatViewModel` swaps in a
     /// live push-to-talk session when the current DM peer can hear it now.
     @ObservationIgnored var sessionProvider: () -> VoiceCaptureSession = { VoiceNoteCaptureSession() }
+    /// Clock for the recording start and the minimum-duration check.
+    /// Tests set it to pass `VoiceRecorder.minRecordingDuration` without a sleep.
+    @ObservationIgnored var now: () -> Date = Date.init
     @ObservationIgnored private var activeSession: VoiceCaptureSession?
     /// Conversation captured at hold-start for the active recording.
     @ObservationIgnored private var capturedTarget: VoiceNoteTarget?
@@ -168,7 +171,7 @@ final class VoiceRecordingViewModel {
                     await session.cancel()
                     return
                 }
-                state = .recording(startDate: Date())
+                state = .recording(startDate: now())
                 isLiveStreaming = session.isLive
                 WalkieFeedback.micArmed(isLive: session.isLive)
             } catch VoiceRecorder.RecorderError.recordingInProgress {
@@ -210,7 +213,7 @@ final class VoiceRecordingViewModel {
                             return
                         }
                         SecureLogger.warning("PTT: live capture failed — fell back to classic voice note", category: .voice)
-                        state = .recording(startDate: Date())
+                        state = .recording(startDate: now())
                         isLiveStreaming = false
                         WalkieFeedback.micArmed(isLive: false)
                         return
@@ -290,7 +293,7 @@ final class VoiceRecordingViewModel {
         WalkieFeedback.micReleased(isLive: wasLive)
 
         Task {
-            let finalDuration = Date().timeIntervalSince(startDate)
+            let finalDuration = now().timeIntervalSince(startDate)
             if let url = await session.finish() {
                 // Only panic wipes discard a released note; a newer press
                 // started during finalize padding lets the finished note deliver.

@@ -9,6 +9,7 @@
 import BitFoundation
 import CryptoKit
 import Foundation
+import os
 import Testing
 @testable import bitchat
 
@@ -117,7 +118,8 @@ struct IdentityRecoveryAndLinkingTests {
             sourcePlatform: "iOS"
         )
         #expect(DeviceLinkingService.normalizePairingSecret(offer.pin).count == DeviceLinkingService.pairingSecretCharacterCount)
-        #expect(primaryService.hasLinkedDevices)
+        #expect(!primaryService.hasLinkedDevices)
+        #expect(primaryService.hasPendingLinkOffer)
 
         // Wrong pairing code fails
         #expect(throws: DeviceLinkError.wrongPin) {
@@ -138,6 +140,8 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(source.name == "Jack's iPhone")
         secondaryService.addLinkedDevice(source)
         #expect(secondaryService.hasLinkedDevices)
+        #expect(primaryService.confirmLinkOffer(id: source.id))
+        #expect(primaryService.hasLinkedDevices)
 
         // Expired offer fails after 5 minutes
         clock = clock.addingTimeInterval(DeviceLinkingService.offerLifetimeSeconds + 1)
@@ -185,19 +189,124 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(baseKeychain.getIdentityKey(forKey: "ed25519SigningKey") == initial.ed25519SigningPrivateKey)
         #expect(try bridge.getCurrentNostrIdentity()?.privateKey == initial.nostrPrivateKey)
     }
+
+    @Test @MainActor func snapshotCurrentIdentityExportsKeysFavoritesAndGroupsOrThrowsWhenMissing() throws {
+        let keychain = PreviewKeychainManager()
+        let bridge = NostrIdentityBridge(keychain: keychain)
+        let groupStore = GroupStore(keychain: keychain, persistsToDisk: false)
+        let favorites = FavoritesPersistenceService(keychain: keychain)
+
+        // Empty keychain must fail with .missingLocalIdentity.
+        #expect(throws: IdentityRecoveryError.missingLocalIdentity) {
+            _ = try IdentityRecoveryKit.snapshotCurrentIdentity(
+                nickname: "jack",
+                keychain: keychain,
+                idBridge: bridge,
+                favorites: favorites,
+                groupStore: groupStore
+            )
+        }
+
+        // Seed full identity + favorites + groups, then snapshot and verify round-trip.
+        let payload = try makeTestPayload()
+        let peerNoise = Data((10..<42).map(UInt8.init))
+        let peerNostr = try NostrIdentity.generate()
+        favorites.establishMutualFavorite(
+            peerNoisePublicKey: peerNoise,
+            peerNostrPublicKey: peerNostr.npub,
+            peerNickname: "Alice"
+        )
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: keychain,
+            idBridge: bridge,
+            favorites: favorites,
+            groupStore: groupStore
+        )
+
+        let snap = try IdentityRecoveryKit.snapshotCurrentIdentity(
+            nickname: "jack",
+            keychain: keychain,
+            idBridge: bridge,
+            favorites: favorites,
+            groupStore: groupStore
+        )
+        #expect(snap.nickname == "jack")
+        #expect(snap.noiseStaticPrivateKey == payload.noiseStaticPrivateKey)
+        #expect(snap.ed25519SigningPrivateKey == payload.ed25519SigningPrivateKey)
+        #expect(snap.nostrPrivateKey == payload.nostrPrivateKey)
+        #expect(snap.nostrDeviceSeed == payload.nostrDeviceSeed)
+        #expect(snap.favorites.count == 1)
+        #expect(snap.groups.count == 1)
+    }
+
+    @Test @MainActor func failedRestoreFromEmptyKeychainDeletesPartialKeysAndValidatesKeyMaterial() throws {
+        let payload = try makeTestPayload()
+        let baseKeychain = PreviewKeychainManager()
+        let failingKeychain = SelectiveFailingKeychain(wrapped: baseKeychain)
+        let bridge = NostrIdentityBridge(keychain: failingKeychain)
+        let favorites = FavoritesPersistenceService(keychain: failingKeychain)
+
+        // Fail on the 2nd key write starting from an empty keychain -> must delete the 1st key cleanly.
+        failingKeychain.failNextSaveKey = "ed25519SigningKey"
+        #expect(throws: IdentityRecoveryError.persistenceFailed) {
+            try IdentityRecoveryKit.restore(
+                payload: payload,
+                keychain: failingKeychain,
+                idBridge: bridge,
+                favorites: favorites
+            )
+        }
+        #expect(baseKeychain.getIdentityKey(forKey: "noiseStaticKey") == nil)
+        #expect(baseKeychain.getIdentityKey(forKey: "ed25519SigningKey") == nil)
+
+        // Malformed key lengths or all-zero secp256k1 private key must throw .corruptedKeyMaterial.
+        let badPayload = IdentityBackupPayload(
+            nickname: "bad",
+            noiseStaticPrivateKey: Data(repeating: 0x01, count: 32),
+            ed25519SigningPrivateKey: Data(repeating: 0x02, count: 32),
+            nostrPrivateKey: Data(repeating: 0x00, count: 32),
+            nostrDeviceSeed: nil,
+            favorites: [],
+            groups: []
+        )
+        #expect(throws: IdentityRecoveryError.corruptedKeyMaterial) {
+            try IdentityRecoveryKit.validateKeyMaterial(badPayload)
+        }
+
+        // Invalid backup prefix / truncated payload -> .invalidBackupFormat.
+        #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
+            _ = try IdentityRecoveryKit.open(encoded: "not-a-backup", passphrase: "passphrase-long")
+        }
+        #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
+            _ = try IdentityRecoveryKit.open(encoded: "bitchat-backup-v1:AAAA", passphrase: "passphrase-long")
+        }
+    }
 }
 
 private final class SelectiveFailingKeychain: KeychainManagerProtocol {
     let wrapped: KeychainManagerProtocol
-    var failNextSaveKey: String?
+    private let failNextSaveKeyLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+    var failNextSaveKey: String? {
+        get { failNextSaveKeyLock.withLock { $0 } }
+        set { failNextSaveKeyLock.withLock { $0 = newValue } }
+    }
 
     init(wrapped: KeychainManagerProtocol) {
         self.wrapped = wrapped
     }
 
+    private func consumeFailMatch(forKey key: String) -> Bool {
+        failNextSaveKeyLock.withLock { current in
+            guard current == key else { return false }
+            current = nil
+            return true
+        }
+    }
+
     func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool {
-        if failNextSaveKey == key {
-            failNextSaveKey = nil
+        if consumeFailMatch(forKey: key) {
             return false
         }
         return wrapped.saveIdentityKey(keyData, forKey: key)
@@ -206,8 +315,7 @@ private final class SelectiveFailingKeychain: KeychainManagerProtocol {
     func getIdentityKey(forKey key: String) -> Data? { wrapped.getIdentityKey(forKey: key) }
     func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult { wrapped.getIdentityKeyWithResult(forKey: key) }
     func saveIdentityKeyWithResult(_ keyData: Data, forKey key: String) -> KeychainSaveResult {
-        if failNextSaveKey == key {
-            failNextSaveKey = nil
+        if consumeFailMatch(forKey: key) {
             return .accessDenied
         }
         return wrapped.saveIdentityKeyWithResult(keyData, forKey: key)

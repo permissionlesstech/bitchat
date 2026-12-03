@@ -39,7 +39,8 @@ struct UnifiedNoticesTests {
         content: String,
         nickname: String? = "alice",
         createdAt: Date? = nil,
-        geohash: String = "9q8yy"
+        geohash: String = "9q8yy",
+        expiresAt: Date? = nil
     ) -> LocationNotesManager.Note {
         LocationNotesManager.Note(
             id: UUID().uuidString,
@@ -47,7 +48,8 @@ struct UnifiedNoticesTests {
             content: content,
             createdAt: createdAt ?? baseDate,
             nickname: nickname,
-            geohash: geohash
+            geohash: geohash,
+            expiresAt: expiresAt
         )
     }
 
@@ -213,7 +215,7 @@ struct UnifiedNoticesTests {
         store.wipe()
         await drainMainQueueTwice()
 
-        #expect(manager.deletePost(createdPost))
+        #expect(manager.deletePost(createdPost, notesManager: nil))
         #expect(deletedEventIDs.isEmpty)
 
         // posts(forGeohash:) filters expired posts even before a store prune runs.
@@ -246,6 +248,100 @@ struct UnifiedNoticesTests {
         #expect(manager.posts(forGeohash: "9q8yy").isEmpty)
     }
 
+    @Test
+    func bridgedCopy_matchesThePostsExpiry() {
+        // Post at +0.6 s: its copy's created_at is truncated to +0 s, while a
+        // twin posted at +1.4 s gets +1 s, which is nearer in time. The
+        // expiration tag (whole seconds of the post's expiresAt) still tells
+        // them apart.
+        let lifetime: TimeInterval = 24 * 60 * 60
+        let post = makePost(content: "free couch on 5th", createdAt: baseMs + 600)
+        let copy = makeNote(
+            content: "free couch on 5th",
+            createdAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(lifetime)
+        )
+        let twin = makeNote(
+            content: "free couch on 5th",
+            createdAt: baseDate.addingTimeInterval(1),
+            expiresAt: baseDate.addingTimeInterval(lifetime + 1)
+        )
+        let other = makeNote(
+            content: "other text",
+            createdAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(lifetime)
+        )
+
+        let match = UnifiedNotices.bridgedCopy(of: post, in: [twin, other, copy])
+
+        #expect(match?.id == copy.id)
+    }
+
+    @Test
+    func bridgedCopy_ignoresSameTextNoteWithAnotherExpiry() {
+        // Both notes still merge away in the list, but neither is this
+        // post's copy, so a delete must not pick them.
+        let post = makePost(content: "free couch on 5th")
+        let plainNote = makeNote(content: "free couch on 5th", createdAt: baseDate.addingTimeInterval(30))
+        let laterTwin = makeNote(
+            content: "free couch on 5th",
+            createdAt: baseDate.addingTimeInterval(60),
+            expiresAt: baseDate.addingTimeInterval(24 * 60 * 60 + 60)
+        )
+
+        #expect(UnifiedNotices.isBridgedCopy(post: post, note: plainNote))
+        #expect(UnifiedNotices.isBridgedCopy(post: post, note: laterTwin))
+        #expect(UnifiedNotices.bridgedCopy(of: post, in: [plainNote, laterTwin]) == nil)
+    }
+
+    @Test @MainActor
+    func deletePost_withKnownEventID_deletesOnlyThatCopy() throws {
+        let fixture = try BridgeFixture(baseDate: baseDate)
+        let board = fixture.makeBoard(retractOnDelete: true)
+        // Both copies expire in the same second. B is urgent only to make its
+        // copy a different Nostr event (live bridged posts are never urgent);
+        // then only the known event id tells the copies apart.
+        let postA = try fixture.createPost(on: board, at: baseDate)
+        let postB = try fixture.createPost(on: board, at: baseDate.addingTimeInterval(0.5), urgent: true)
+        let copyA = try #require(fixture.bridgedIDs.first)
+        let copyB = try #require(fixture.bridgedIDs.last)
+        #expect(copyA != copyB)
+        #expect(postA.expiresAt / 1000 == postB.expiresAt / 1000)
+
+        #expect(board.deletePost(postA, notesManager: fixture.notes))
+
+        #expect(fixture.deletedFromNostr.map(\.eventID) == [copyA])
+        #expect(fixture.deletedFromNostr.map(\.geohash) == ["9q8yy"])
+        // The twin's copy stays: no notes search ran after the exact delete.
+        #expect(fixture.notes.notes.map(\.id) == [copyB])
+        #expect(fixture.log.sent.isEmpty)
+    }
+
+    @Test @MainActor
+    func deletePost_afterRelaunch_deletesThisPostsCopy() throws {
+        let fixture = try BridgeFixture(baseDate: baseDate)
+        let board = fixture.makeBoard(retractOnDelete: false)
+        let postA = try fixture.createPost(on: board, at: baseDate.addingTimeInterval(0.6))
+        _ = try fixture.createPost(on: board, at: baseDate.addingTimeInterval(1.4))
+        let copyA = try #require(fixture.bridgedIDs.first)
+        let copyB = try #require(fixture.bridgedIDs.last)
+        // Someone else's same-text note with the same expiry is newest in the
+        // list, but it is not ours to delete.
+        let foreign = try fixture.deliverForeignCopy(of: postA, at: baseDate.addingTimeInterval(2))
+
+        // A new BoardManager has no bridged event ids, as after a relaunch.
+        let relaunched = fixture.makeBoard(retractOnDelete: false)
+        #expect(relaunched.deletePost(postA, notesManager: fixture.notes))
+
+        #expect(fixture.deletedFromNostr.isEmpty)
+        let deletions = fixture.log.sent.filter { $0.kind == NostrProtocol.EventKind.deletion.rawValue }
+        #expect(deletions.count == 1)
+        let deletion = try #require(deletions.first)
+        #expect(deletion.tags.contains(["e", copyA]))
+        #expect(deletion.tags.contains(["g", "9q8yy"]))
+        #expect(fixture.notes.notes.map(\.id) == [foreign, copyB])
+    }
+
     @MainActor
     private func drainMainQueueTwice() async {
         for _ in 0..<2 {
@@ -255,5 +351,110 @@ struct UnifiedNoticesTests {
                 }
             }
         }
+    }
+}
+
+/// Board managers and one notes manager for "9q8yy" that share a fake relay.
+/// The fake bridge signs a real kind-1 copy with the per-place key and
+/// delivers it to the notes manager, as the relay echo does.
+@MainActor
+private final class BridgeFixture {
+    final class EventLog {
+        var handler: ((NostrEvent) -> Void)?
+        var sent: [NostrEvent] = []
+    }
+
+    struct NotAPost: Error {}
+
+    let transport = MockTransport()
+    let store: BoardStore
+    let identity: NostrIdentity
+    let log: EventLog
+    let notes: LocationNotesManager
+    var now: Date
+    private(set) var bridgedIDs: [String] = []
+    private(set) var deletedFromNostr: [(eventID: String, geohash: String)] = []
+
+    init(baseDate: Date) throws {
+        let identity = try NostrIdentity.generate()
+        let log = EventLog()
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in log.handler = handler },
+            unsubscribe: { _ in },
+            sendEvent: { event, _ in log.sent.append(event) },
+            deriveIdentity: { _ in identity },
+            now: { baseDate.addingTimeInterval(120) }
+        )
+        self.identity = identity
+        self.log = log
+        self.now = baseDate
+        self.store = BoardStore(persistsToDisk: false, now: { baseDate })
+        self.notes = LocationNotesManager(geohash: "9q8yy", dependencies: deps)
+    }
+
+    /// `retractOnDelete` mirrors the live delete, which removes the exact
+    /// copy from the pooled notes managers at once.
+    func makeBoard(retractOnDelete: Bool) -> BoardManager {
+        BoardManager(
+            transport: transport,
+            store: store,
+            now: { [unowned self] in self.now },
+            publishToNostr: { [unowned self] content, geohash, nickname, expiresAtMs, urgent in
+                self.bridge(content: content, geohash: geohash, nickname: nickname, expiresAtMs: expiresAtMs, urgent: urgent)
+            },
+            deleteFromNostr: { [unowned self] eventID, geohash in
+                self.deletedFromNostr.append((eventID: eventID, geohash: geohash))
+                if retractOnDelete {
+                    self.notes.retractLocalEvent(id: eventID)
+                }
+            }
+        )
+    }
+
+    func createPost(on board: BoardManager, at date: Date, urgent: Bool = false) throws -> BoardPostPacket {
+        now = date
+        #expect(board.createPost(
+            content: "free couch on 5th",
+            geohash: "9q8yy",
+            urgent: urgent,
+            lifetime: PostExpiry.hours24.duration!,
+            nickname: "alice"
+        ))
+        let encoded = try #require(transport.sentBoardPayloads.last)
+        guard case .post(let post) = BoardWire.decode(from: encoded) else { throw NotAPost() }
+        return post
+    }
+
+    /// Delivers a same-text note signed by another key, with the expiry of
+    /// `post`, and returns its event id.
+    func deliverForeignCopy(of post: BoardPostPacket, at date: Date) throws -> String {
+        let event = try NostrProtocol.createGeohashTextNote(
+            content: post.content,
+            geohash: post.geohash,
+            senderIdentity: try NostrIdentity.generate(),
+            nickname: post.authorNickname,
+            expiresAt: Date(timeIntervalSince1970: TimeInterval(post.expiresAt) / 1000),
+            createdAt: date
+        )
+        log.handler?(event)
+        return event.id
+    }
+
+    /// Builds the copy as `BoardManager.livePublishToNostr` does, stamped
+    /// with the board's clock.
+    private func bridge(content: String, geohash: String, nickname: String, expiresAtMs: UInt64, urgent: Bool) -> String? {
+        guard let event = try? NostrProtocol.createGeohashTextNote(
+            content: content,
+            geohash: geohash,
+            senderIdentity: identity,
+            nickname: nickname,
+            expiresAt: Date(timeIntervalSince1970: TimeInterval(expiresAtMs) / 1000),
+            urgent: urgent,
+            createdAt: now
+        ) else { return nil }
+        log.handler?(event)
+        bridgedIDs.append(event.id)
+        return event.id
     }
 }

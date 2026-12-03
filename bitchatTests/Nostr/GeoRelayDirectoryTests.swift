@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Tor
 import XCTest
 @testable import bitchat
@@ -210,6 +211,27 @@ final class GeoRelayDirectoryTests: XCTestCase {
         )
     }
 
+    func test_closestRelays_rejectsAGeohashThatDoesNotDecode() {
+        let harness = makeHarness(
+            cacheCSV: """
+            relay url,lat,lon
+            null.example,0,0
+            far.example,40,40
+            """
+        )
+        let directory = GeoRelayDirectory(dependencies: harness.dependencies)
+
+        XCTAssertEqual(directory.closestRelays(toGeohash: "", count: 5), [])
+        XCTAssertEqual(directory.closestRelays(toGeohash: "!!!", count: 5), [])
+        XCTAssertEqual(directory.closestRelays(toGeohash: "u4pr!!", count: 5), [])
+
+        let geohash = Geohash.encode(latitude: 0, longitude: 0, precision: 4)
+        XCTAssertEqual(
+            directory.closestRelays(toGeohash: geohash, count: 1),
+            ["wss://null.example"]
+        )
+    }
+
     func test_fetchSuccess_postsDirectoryRefreshNotification() async {
         let harness = makeHarness(fetchCSV: """
         relay url,lat,lon
@@ -217,18 +239,18 @@ final class GeoRelayDirectoryTests: XCTestCase {
         """)
         let directory = GeoRelayDirectory(dependencies: harness.dependencies)
 
-        var notified = 0
+        let notified = OSAllocatedUnfairLock(initialState: 0)
         let observer = harness.notificationCenter.addObserver(
             forName: .geoRelayDirectoryDidRefresh,
             object: nil,
             queue: .main
         ) { _ in
-            notified += 1
+            notified.withLock { $0 += 1 }
         }
         defer { harness.notificationCenter.removeObserver(observer) }
 
         directory.prefetchIfNeeded()
-        let refreshed = await waitUntil { notified == 1 }
+        let refreshed = await waitUntil { notified.withLock { $0 } == 1 }
         XCTAssertTrue(refreshed)
     }
 
@@ -449,18 +471,18 @@ final class GeoRelayDirectoryTests: XCTestCase {
         // swallowed by the in-flight guard. The notification is posted at the
         // end of the synchronous success handler, so once it fires the next
         // trigger is guaranteed to be accepted.
-        var refreshCount = 0
+        let refreshCount = OSAllocatedUnfairLock(initialState: 0)
         let refreshObserver = harness.notificationCenter.addObserver(
             forName: .geoRelayDirectoryDidRefresh,
             object: nil,
             queue: .main
         ) { _ in
-            refreshCount += 1
+            refreshCount.withLock { $0 += 1 }
         }
         defer { harness.notificationCenter.removeObserver(refreshObserver) }
 
         var directory: GeoRelayDirectory? = GeoRelayDirectory(dependencies: harness.dependencies)
-        let initialFetch = await waitUntil { refreshCount == 1 }
+        let initialFetch = await waitUntil { refreshCount.withLock { $0 } == 1 }
         XCTAssertTrue(initialFetch)
         var requestCount = await harness.fetcher.recordedRequestCount()
         XCTAssertEqual(requestCount, 1)
@@ -477,7 +499,7 @@ final class GeoRelayDirectoryTests: XCTestCase {
         // Once the fetch interval elapses, becoming active refreshes the directory.
         harness.clock.now = harness.clock.now.addingTimeInterval(61)
         harness.notificationCenter.post(name: activeNotification, object: nil)
-        let activeTriggered = await waitUntil { refreshCount == 2 }
+        let activeTriggered = await waitUntil { refreshCount.withLock { $0 } == 2 }
         XCTAssertTrue(activeTriggered)
         requestCount = await harness.fetcher.recordedRequestCount()
         XCTAssertEqual(requestCount, 2)
@@ -680,6 +702,110 @@ final class GeoRelayDirectoryTests: XCTestCase {
         XCTAssertFalse(directory.debugHasRetryTask, "Stale pre-panic fetch must not re-arm retryTask")
         XCTAssertNil(harness.fileStore.dataByURL[harness.cacheURL])
         XCTAssertNil(harness.dependencies.userDefaults.object(forKey: "georelay.lastFetchAt"))
+    }
+
+    func test_asyncLocalLoad_populatesBaselineBeforeColdStartFetch() async {
+        let localCache = """
+        relay url,lat,lon
+        old-one.example,1,1
+        old-two.example,2,2
+        old-three.example,3,3
+        """
+        let truncated = """
+        relay url,lat,lon
+        attacker.example,9,9
+        """
+        let recovered = """
+        relay url,lat,lon
+        old-one.example,1,1
+        old-two.example,2,2
+        new-three.example,6,6
+        """
+        let harness = makeHarness(
+            cacheCSV: localCache,
+            fetchResults: [
+                .success(Data(truncated.utf8)),
+                .success(Data(recovered.utf8))
+            ],
+            validationPolicy: GeoRelayDirectoryValidationPolicy(
+                maximumBytes: 64 * 1024,
+                maximumRows: 1_000,
+                maximumEntries: 1_000,
+                minimumRemoteEntries: 1,
+                minimumRetainedFraction: 0.5
+            )
+        )
+        let directory = GeoRelayDirectory(dependencies: harness.dependencies, asyncLocalLoad: true)
+
+        // Trigger remote prefetch immediately while async local CSV load has not populated `entries` yet.
+        directory.prefetchIfNeeded()
+
+        let refreshed = await waitUntil {
+            directory.entries.contains(where: { $0.host == "new-three.example" })
+        }
+        XCTAssertTrue(refreshed)
+        XCTAssertFalse(directory.entries.contains(where: { $0.host == "attacker.example" }))
+        let requestCount = await harness.fetcher.recordedRequestCount()
+        let retryDelays = await harness.retryRecorder.recordedDelays()
+        XCTAssertEqual(requestCount, 2)
+        XCTAssertEqual(retryDelays, [5])
+        XCTAssertEqual(harness.fileStore.dataByURL[harness.cacheURL], Data(recovered.utf8))
+    }
+
+    func test_asyncLocalLoad_resolvesPathsAndReadsOffMainThread() async {
+        let threadRecorder = ThreadFlagRecorder()
+        let harness = makeHarness(
+            cacheCSV: """
+            relay url,lat,lon
+            local.example,1,2
+            """,
+            readDataObserver: {
+                threadRecorder.record(isExecutingOnMainThread())
+            },
+            cacheURLObserver: {
+                threadRecorder.record(isExecutingOnMainThread())
+            },
+            bundleURLsObserver: {
+                threadRecorder.record(isExecutingOnMainThread())
+            }
+        )
+        let directory = GeoRelayDirectory(dependencies: harness.dependencies, asyncLocalLoad: true)
+
+        let loaded = await waitUntil {
+            directory.entries == [GeoRelayDirectory.Entry(host: "local.example", lat: 1, lon: 2)]
+        }
+        XCTAssertTrue(loaded)
+        let flags = threadRecorder.recordedFlags()
+        XCTAssertFalse(flags.isEmpty)
+        XCTAssertTrue(flags.allSatisfy { !$0 })
+    }
+
+    func test_resetForPanic_cancelsPendingRetryBeforeRetrySleepTriggersPrefetch() async {
+        let retryGate = AsyncPauseGate()
+        let harness = makeHarness(
+            fetchResults: [
+                .failure(GeoRelayTestError.network),
+                .success(Data("relay url,lat,lon\nrecovered.example,1,2\n".utf8))
+            ],
+            retrySleepObserver: {
+                await retryGate.pause()
+            }
+        )
+        let directory = GeoRelayDirectory(dependencies: harness.dependencies)
+
+        directory.prefetchIfNeeded(force: true)
+        await retryGate.awaitPause()
+
+        // Panic while retryTask is sleeping before the retry attempt runs.
+        directory.resetForPanic()
+        retryGate.release()
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        let requestCount = await harness.fetcher.recordedRequestCount()
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertFalse(directory.debugHasRetryTask)
+        XCTAssertEqual(directory.debugRetryAttempt, 0)
     }
 
     func test_boundedHTTPDataReader_readsChunkedResponseWithinLimit() async throws {
@@ -1046,9 +1172,13 @@ final class GeoRelayDirectoryTests: XCTestCase {
         awaitTorReady: @escaping @Sendable () async -> Bool = { true },
         fetchFactoryObserver: (@MainActor @Sendable () -> Void)? = nil,
         fetchObserver: (@Sendable () async -> Void)? = nil,
+        readDataObserver: (@Sendable () -> Void)? = nil,
+        cacheURLObserver: (@Sendable () -> Void)? = nil,
+        bundleURLsObserver: (@Sendable () -> Void)? = nil,
+        retrySleepObserver: (@Sendable () async -> Void)? = nil,
         autoStart: Bool = false,
         activeNotificationName: Notification.Name? = nil,
-        isNetworkActivationAllowed: @escaping @MainActor () -> Bool = { true },
+        isNetworkActivationAllowed: @escaping @MainActor @Sendable () -> Bool = { true },
         validationPolicy: GeoRelayDirectoryValidationPolicy = GeoRelayDirectoryValidationPolicy(
             maximumBytes: 64 * 1024,
             maximumRows: 1_000,
@@ -1082,6 +1212,23 @@ final class GeoRelayDirectoryTests: XCTestCase {
         let defaultFetchData = Data((fetchCSV ?? bundleCSV ?? cacheCSV ?? "relay url,lat,lon\nfallback.example,0,0\n").utf8)
         let fetcher = FetchProbe(responses: fetchResults, defaultData: defaultFetchData)
         let retryRecorder = RetryDelayRecorder()
+        let readData: @Sendable (URL) -> Data? = { url in
+            readDataObserver?()
+            return fileStore[url]
+        }
+        let cacheURLProvider: @Sendable () -> URL? = {
+            cacheURLObserver?()
+            return cacheURL
+        }
+        let bundleCandidates: [URL] = bundleCSV == nil ? [] : [bundleURL]
+        let bundledCSVURLsProvider: @Sendable () -> [URL] = {
+            bundleURLsObserver?()
+            return bundleCandidates
+        }
+        let workingDir: String? = workingDirectoryCSV == nil ? nil : cwd
+        let currentDirectoryPathProvider: @Sendable () -> String? = {
+            workingDir
+        }
 
         let dependencies = GeoRelayDirectoryDependencies(
             userDefaults: userDefaults,
@@ -1100,17 +1247,18 @@ final class GeoRelayDirectoryTests: XCTestCase {
                     return try await fetcher.fetch(request)
                 }
             },
-            readData: { url in
-                fileStore.dataByURL[url]
-            },
+            readData: readData,
             writeData: { data, url in
-                fileStore.dataByURL[url] = data
+                fileStore[url] = data
             },
-            cacheURL: { cacheURL },
-            bundledCSVURLs: bundleCSV == nil ? { [] } : { [bundleURL] },
-            currentDirectoryPath: workingDirectoryCSV == nil ? { nil } : { cwd },
+            cacheURL: cacheURLProvider,
+            bundledCSVURLs: bundledCSVURLsProvider,
+            currentDirectoryPath: currentDirectoryPathProvider,
             retrySleep: { delay in
                 await retryRecorder.record(delay)
+                if let retrySleepObserver {
+                    await retrySleepObserver()
+                }
             },
             activeNotificationName: activeNotificationName,
             autoStart: autoStart,
@@ -1176,8 +1324,35 @@ private final class MutableGeoClock {
     }
 }
 
-private final class InMemoryFileStore {
-    var dataByURL: [URL: Data] = [:]
+private final class InMemoryFileStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [URL: Data] = [:]
+
+    var dataByURL: [URL: Data] {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+        set {
+            lock.lock()
+            storage = newValue
+            lock.unlock()
+        }
+    }
+
+    subscript(url: URL) -> Data? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage[url]
+        }
+        set {
+            lock.lock()
+            storage[url] = newValue
+            lock.unlock()
+        }
+    }
 }
 
 private actor FetchProbe {
@@ -1245,6 +1420,71 @@ private final class EventOrderRecorder: @unchecked Sendable {
     }
 }
 
+private final class ThreadFlagRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flags: [Bool] = []
+
+    func record(_ isMain: Bool) {
+        lock.lock()
+        flags.append(isMain)
+        lock.unlock()
+    }
+
+    func recordedFlags() -> [Bool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return flags
+    }
+}
+
+private final class AsyncPauseGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didPause = false
+    private var released = false
+    private var pauseContinuation: CheckedContinuation<Void, Never>?
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+    func awaitPause() async {
+        await withCheckedContinuation { cont in
+            lock.lock()
+            if didPause {
+                lock.unlock()
+                cont.resume()
+            } else {
+                pauseContinuation = cont
+                lock.unlock()
+            }
+        }
+    }
+
+    func pause() async {
+        await withCheckedContinuation { cont in
+            lock.lock()
+            didPause = true
+            let pauseCont = pauseContinuation
+            pauseContinuation = nil
+            if released {
+                lock.unlock()
+                pauseCont?.resume()
+                cont.resume()
+            } else {
+                releaseContinuation = cont
+                lock.unlock()
+                pauseCont?.resume()
+            }
+        }
+    }
+
+    func release() {
+        lock.lock()
+        released = true
+        let releaseCont = releaseContinuation
+        releaseContinuation = nil
+        lock.unlock()
+        releaseCont?.resume()
+    }
+}
+
 private enum GeoRelayTestError: Error {
     case network
 }
@@ -1302,49 +1542,45 @@ private final class BoundedReaderStubURLProtocol: URLProtocol, @unchecked Sendab
         case hangUntilCancelled(started: StubSignal, stopped: StubSignal)
     }
 
-    private static let lock = NSLock()
-    private static var behaviorsByURL: [URL: StubBehavior] = [:]
-    private static var requestsByURL: [URL: Int] = [:]
-    private static var stopCountsByURL: [URL: Int] = [:]
+    private struct RegistryState: @unchecked Sendable {
+        var behaviorsByURL: [URL: StubBehavior] = [:]
+        var requestsByURL: [URL: Int] = [:]
+        var stopCountsByURL: [URL: Int] = [:]
+    }
+
+    private static let registry = OSAllocatedUnfairLock(initialState: RegistryState())
 
     private let stateLock = NSLock()
     private var stopped = false
     private var stopSignal: StubSignal?
 
     static func register(url: URL, behavior: StubBehavior) {
-        lock.lock()
-        behaviorsByURL[url] = behavior
-        requestsByURL[url] = 0
-        stopCountsByURL[url] = 0
-        lock.unlock()
+        registry.withLock {
+            $0.behaviorsByURL[url] = behavior
+            $0.requestsByURL[url] = 0
+            $0.stopCountsByURL[url] = 0
+        }
     }
 
     static func unregister(url: URL) {
-        lock.lock()
-        behaviorsByURL.removeValue(forKey: url)
-        requestsByURL.removeValue(forKey: url)
-        stopCountsByURL.removeValue(forKey: url)
-        lock.unlock()
+        registry.withLock {
+            $0.behaviorsByURL.removeValue(forKey: url)
+            $0.requestsByURL.removeValue(forKey: url)
+            $0.stopCountsByURL.removeValue(forKey: url)
+        }
     }
 
     static func requestCount(for url: URL) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return requestsByURL[url] ?? 0
+        registry.withLock { $0.requestsByURL[url] ?? 0 }
     }
 
     static func stopCount(for url: URL) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return stopCountsByURL[url] ?? 0
+        registry.withLock { $0.stopCountsByURL[url] ?? 0 }
     }
 
     override static func canInit(with request: URLRequest) -> Bool {
         guard let url = request.url else { return false }
-        lock.lock()
-        let registered = behaviorsByURL[url] != nil
-        lock.unlock()
-        return registered
+        return registry.withLock { $0.behaviorsByURL[url] != nil }
     }
 
     override static func canonicalRequest(for request: URLRequest) -> URLRequest {
@@ -1357,9 +1593,9 @@ private final class BoundedReaderStubURLProtocol: URLProtocol, @unchecked Sendab
             return
         }
 
-        let behavior: StubBehavior? = Self.lock.withLock {
-            Self.requestsByURL[url, default: 0] += 1
-            return Self.behaviorsByURL[url]
+        let behavior: StubBehavior? = Self.registry.withLock {
+            $0.requestsByURL[url, default: 0] += 1
+            return $0.behaviorsByURL[url]
         }
 
         guard let behavior else {
@@ -1426,8 +1662,8 @@ private final class BoundedReaderStubURLProtocol: URLProtocol, @unchecked Sendab
             return signal
         }
         if let url = request.url {
-            Self.lock.withLock {
-                Self.stopCountsByURL[url, default: 0] += 1
+            Self.registry.withLock {
+                $0.stopCountsByURL[url, default: 0] += 1
             }
         }
         signalToFire?.signal()

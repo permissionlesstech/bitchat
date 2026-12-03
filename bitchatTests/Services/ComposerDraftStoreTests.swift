@@ -4,16 +4,19 @@ import Testing
 import BitFoundation
 
 @Suite(.serialized)
+@MainActor
 struct ComposerDraftStoreTests {
-    /// Isolate each test from leftover in-memory drafts.
-    private func withCleanStore(_ body: () -> Void) {
-        ComposerDraftStore.replaceAllForTesting([:])
-        defer { ComposerDraftStore.replaceAllForTesting([:]) }
-        body()
+    /// Isolate each test from leftover in-memory drafts and parallel suites.
+    private func withCleanStore(_ body: @MainActor () -> Void) async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            ComposerDraftStore.replaceAllForTesting([:])
+            defer { ComposerDraftStore.replaceAllForTesting([:]) }
+            body()
+        }
     }
 
-    @Test func emptyDraftIsNotStored() {
-        withCleanStore {
+    @Test func emptyDraftIsNotStored() async {
+        await withCleanStore {
             ComposerDraftStore.save("hello", for: .mesh)
             ComposerDraftStore.save("   ", for: .mesh)
             // Whitespace-only is still a draft the user typed; empty string clears.
@@ -23,8 +26,8 @@ struct ComposerDraftStoreTests {
         }
     }
 
-    @Test func draftsAreIsolatedPerConversation() {
-        withCleanStore {
+    @Test func draftsAreIsolatedPerConversation() async {
+        await withCleanStore {
             let peer = PeerID(str: "aabbccddeeff0011")
             ComposerDraftStore.save("mesh draft", for: .mesh)
             ComposerDraftStore.save("geo draft", for: .location(geohash: "u4pruy"))
@@ -37,8 +40,8 @@ struct ComposerDraftStoreTests {
         }
     }
 
-    @Test func geohashKeysAreCaseInsensitive() {
-        withCleanStore {
+    @Test func geohashKeysAreCaseInsensitive() async {
+        await withCleanStore {
             ComposerDraftStore.save("city chat", for: .location(geohash: "U4PRUY"))
             #expect(ComposerDraftStore.load(.location(geohash: "u4pruy")) == "city chat")
         }
@@ -61,16 +64,38 @@ struct ComposerDraftStoreTests {
         #expect(withoutFP == .privateChat(stableID: peer.id))
     }
 
-    @Test func longDraftsAreTruncated() {
-        withCleanStore {
+    @Test func longDraftsAreTruncated() async {
+        await withCleanStore {
             let long = String(repeating: "a", count: ComposerDraftStore.maxDraftLength + 50)
             ComposerDraftStore.save(long, for: .mesh)
             #expect(ComposerDraftStore.load(.mesh).count == ComposerDraftStore.maxDraftLength)
         }
     }
 
-    @Test func resetClearsAllDrafts() {
-        withCleanStore {
+    @Test func privateDraftAndReplyFollowPeerAcrossBothHandoffs() {
+        let model = ComposerDraftModel()
+        let stable = PeerID(hexData: Data(repeating: 0x83, count: 32))
+        let short = stable.toShort()
+        let reply = MessageReplyTarget(messageID: "original", sender: "Pat", content: "Meet here?")
+        model.switchPrivateDraft(from: nil, to: short, fingerprint: nil, channel: .mesh)
+        model.replaceText("On my way")
+        model.setReplyTarget(reply)
+
+        model.switchPrivateDraft(from: short, to: stable, fingerprint: nil, channel: .mesh)
+        #expect(model.messageText == "On my way")
+        #expect(model.replyTarget == reply)
+        model.switchPrivateDraft(from: stable, to: short, fingerprint: nil, channel: .mesh)
+        #expect(model.messageText == "On my way")
+        #expect(model.replyTarget == reply)
+
+        let other = PeerID(hexData: Data(repeating: 0x72, count: 32))
+        model.switchPrivateDraft(from: short, to: other, fingerprint: nil, channel: .mesh)
+        #expect(model.messageText.isEmpty)
+        #expect(model.replyTarget == nil)
+    }
+
+    @Test func resetClearsAllDrafts() async {
+        await withCleanStore {
             ComposerDraftStore.save("keep quiet", for: .mesh)
             ComposerDraftStore.reset()
             #expect(ComposerDraftStore.load(.mesh).isEmpty)
@@ -78,8 +103,8 @@ struct ComposerDraftStoreTests {
         }
     }
 
-    @Test func maxDraftCountEvictsOldestKeys() {
-        withCleanStore {
+    @Test func maxDraftCountEvictsOldestKeys() async {
+        await withCleanStore {
             for index in 0..<ComposerDraftStore.maxDraftCount {
                 ComposerDraftStore.save(
                     "d\(index)",
@@ -92,8 +117,8 @@ struct ComposerDraftStoreTests {
         }
     }
 
-    @Test func clearingDraftRemovesKeySoItDoesNotResurrect() {
-        withCleanStore {
+    @Test func clearingDraftRemovesKeySoItDoesNotResurrect() async {
+        await withCleanStore {
             ComposerDraftStore.save("old text", for: .mesh)
             ComposerDraftStore.save("", for: .mesh)
             #expect(ComposerDraftStore.load(.mesh).isEmpty)

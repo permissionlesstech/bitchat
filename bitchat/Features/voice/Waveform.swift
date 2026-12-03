@@ -5,7 +5,7 @@ import BitLogger
 
 /// Generates and caches downsampled waveforms (and durations) for audio files so
 /// UI rendering is cheap and never opens an audio file twice.
-final class WaveformCache {
+final class WaveformCache: @unchecked Sendable {
     static let shared = WaveformCache()
 
     /// Hard bounds on decoded waveform work so a crafted audio header cannot
@@ -22,7 +22,7 @@ final class WaveformCache {
 
     private let queue = DispatchQueue(label: "com.bitchat.waveform-cache", attributes: .concurrent)
     private var cache: [URL: CacheEntry] = [:]
-    private var inFlightCompletions: [URL: [([Float], TimeInterval) -> Void]] = [:]
+    private var inFlightCompletions: [URL: [@MainActor @Sendable ([Float], TimeInterval) -> Void]] = [:]
     private var wipeGeneration: UInt64 = 0
     private let maxCacheSize = 256  // ~120 KB total at 120 bins/entry
 
@@ -40,7 +40,7 @@ final class WaveformCache {
         }
     }
 
-    func waveform(for url: URL, bins: Int = 120, completion: @escaping ([Float]) -> Void) {
+    func waveform(for url: URL, bins: Int = 120, completion: @escaping @MainActor @Sendable ([Float]) -> Void) {
         waveformAndDuration(for: url, bins: bins) { samples, _ in
             completion(samples)
         }
@@ -49,7 +49,7 @@ final class WaveformCache {
     func waveformAndDuration(
         for url: URL,
         bins: Int = 120,
-        completion: @escaping ([Float], TimeInterval) -> Void
+        completion: @escaping @MainActor @Sendable ([Float], TimeInterval) -> Void
     ) {
         queue.async(flags: .barrier) { [weak self] in
             guard let self = self else { return }
