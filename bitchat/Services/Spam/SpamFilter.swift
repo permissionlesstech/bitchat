@@ -63,6 +63,32 @@ final class SpamFilter: @unchecked Sendable {
         var lastActive: UInt64
     }
 
+    private struct TrigramPostings {
+        var sequences: [Int] = []
+        var head: Int = 0
+
+        var activeSequences: ArraySlice<Int> {
+            sequences[head...]
+        }
+
+        mutating func append(_ sequence: Int) {
+            sequences.append(sequence)
+        }
+
+        /// Drops the oldest sequence and returns `true` when the list is empty.
+        mutating func popFirst() -> Bool {
+            head += 1
+            if head >= sequences.count {
+                return true
+            }
+            if head >= 16 && head * 2 >= sequences.count {
+                sequences.removeFirst(head)
+                head = 0
+            }
+            return false
+        }
+    }
+
     private let lock = NSLock()
     private let clock: () -> Date
     private var _enabled = true
@@ -71,11 +97,14 @@ final class SpamFilter: @unchecked Sendable {
     private var activity: UInt64 = 0
     /// Recent texts from every sender, for the cross-user repeat check.
     private var recentTexts: [SharedEntry] = []
-    /// Sequence number of `recentTexts[0]`; entries are numbered in arrival order.
+    private var recentTextsHead = 0
+    /// Sequence number of `recentTexts[recentTextsHead]`; entries are numbered in arrival order.
     private var recentTextsStart = 0
     /// Trigram hash to the sequence numbers of the recent texts containing it,
     /// oldest first, so a message only meets the texts it shares trigrams with.
-    private var recentTrigrams: [Int: [Int]] = [:]
+    private var recentTrigrams: [Int: TrigramPostings] = [:]
+    /// Reusable per-entry shared-trigram tally buffer guarded by `lock`.
+    private var sharedScratch: [Int] = []
     private var verdicts: [String: SpamVerdict] = [:]
     private var verdictOrder: [String] = []
     private var verdictHead = 0
@@ -117,6 +146,8 @@ final class SpamFilter: @unchecked Sendable {
         )
     }
 
+    private static let meshAttachmentCategories: [MimeType.Category] = [.image, .audio, .file]
+
     /// A received image, voice note or file, which the timeline shows as
     /// `[image] <filename>`. Its filename is not text someone wrote, so only
     /// the message rate applies. Like the timeline's media detection, only
@@ -126,8 +157,8 @@ final class SpamFilter: @unchecked Sendable {
         if let peerID = message.senderPeerID, peerID.isGeoChat || peerID.isGeoDM || peerID.isBridge {
             return false
         }
-        let categories: [MimeType.Category] = [.image, .audio, .file]
-        return categories.contains { category in
+        guard message.content.utf8.first == UInt8(ascii: "[") else { return false }
+        return meshAttachmentCategories.contains { category in
             guard message.content.hasPrefix(category.messagePrefix) else { return false }
             let filename = String(message.content.dropFirst(category.messagePrefix.count))
             return BitchatMessage.isSafeMediaFilename(filename)
@@ -216,8 +247,10 @@ final class SpamFilter: @unchecked Sendable {
     private func clearLocked() {
         senders.removeAll()
         recentTexts.removeAll()
+        recentTextsHead = 0
         recentTextsStart = 0
         recentTrigrams.removeAll()
+        sharedScratch.removeAll(keepingCapacity: false)
         verdicts.removeAll()
         verdictOrder.removeAll()
         verdictHead = 0
@@ -242,39 +275,52 @@ final class SpamFilter: @unchecked Sendable {
         guard length >= config.minRepeatedMessageLength else { return false }
         // At most `historySize` comparisons, so no budget is needed.
         var budget = ComparisonBudget(comparisons: .max, alignments: .max)
-        let copies = state.history.filter { earlier in
+        var copies = 0
+        for earlier in state.history {
             let overlap = RepetitionDetector.trigramOverlap(earlier.trigrams, message.trigrams)
-            return isNearCopy(earlier, message, sharedTrigrams: overlap, config: config, budget: &budget)
-        }.count
-        return copies > config.allowedRepeats
+            guard isNearCopy(earlier, message, sharedTrigrams: overlap, config: config, budget: &budget) else { continue }
+            copies += 1
+            if copies > config.allowedRepeats { return true }
+        }
+        return false
     }
 
     /// Scans newest first, so the comparison budget falls on the oldest texts
     /// if a burst of look-alikes ever exhausts it.
     private func repeatsOtherSenders(_ senderKey: String, length: Int, message: Fingerprint, config: RepetitionConfig) -> Bool {
-        guard length >= config.crossUserMinLength else { return false }
+        let activeCount = recentTexts.count - recentTextsHead
+        guard length >= config.crossUserMinLength, activeCount > 0 else { return false }
         var copies = 0
         var budget = ComparisonBudget(
             comparisons: config.crossUserMaxComparisons,
             alignments: config.crossUserMaxAlignments
         )
-        // Shared distinct trigrams per recent text (by position), from the
-        // index: the same counts `trigramOverlap` would find, without visiting
+        // Shared distinct trigrams per recent text (by offset from `recentTextsHead`),
+        // from the index: the same counts `trigramOverlap` would find, without visiting
         // unrelated texts.
-        var shared = [Int](repeating: 0, count: recentTexts.count)
-        shared.withUnsafeMutableBufferPointer { shared in
+        if sharedScratch.count < activeCount {
+            sharedScratch = [Int](repeating: 0, count: activeCount)
+        }
+        sharedScratch.withUnsafeMutableBufferPointer { shared in
+            for i in 0..<activeCount {
+                shared[i] = 0
+            }
             for trigram in message.trigrams {
-                guard let sequences = recentTrigrams[trigram] else { continue }
-                for sequence in sequences { shared[sequence - recentTextsStart] += 1 }
+                guard let postings = recentTrigrams[trigram] else { continue }
+                for sequence in postings.activeSequences {
+                    shared[sequence - recentTextsStart] &+= 1
+                }
             }
         }
         // Newest first. A zero threshold admits texts that share nothing.
-        for index in shared.indices.reversed() where shared[index] > 0 || config.minSharedTrigrams <= 0 {
-            let entry = recentTexts[index]
+        for offset in stride(from: activeCount - 1, through: 0, by: -1) {
+            let sharedCount = sharedScratch[offset]
+            guard sharedCount > 0 || config.minSharedTrigrams <= 0 else { continue }
+            let entry = recentTexts[recentTextsHead + offset]
             guard entry.senderKey != senderKey else { continue }
             guard !budget.isSpent else { break }
             let larger = max(entry.fingerprint.trigrams.count, message.trigrams.count)
-            let overlap = larger == 0 ? 1 : Double(shared[index]) / Double(larger)
+            let overlap = larger == 0 ? 1 : Double(sharedCount) / Double(larger)
             guard isNearCopy(entry.fingerprint, message, sharedTrigrams: overlap, config: config, budget: &budget) else { continue }
             copies += 1
             if copies > config.crossUserAllowedRepeats { return true }
@@ -283,18 +329,30 @@ final class SpamFilter: @unchecked Sendable {
     }
 
     private func rememberRecentText(_ entry: SharedEntry, limit: Int) {
-        let sequence = recentTextsStart + recentTexts.count
+        let cap = max(0, limit)
+        guard cap > 0 else { return }
+        let sequence = recentTextsStart + (recentTexts.count - recentTextsHead)
         recentTexts.append(entry)
-        for trigram in entry.fingerprint.trigrams { recentTrigrams[trigram, default: []].append(sequence) }
-        while recentTexts.count > limit {
-            let oldest = recentTexts.removeFirst()
+        for trigram in entry.fingerprint.trigrams {
+            recentTrigrams[trigram, default: TrigramPostings()].append(sequence)
+        }
+        while recentTexts.count - recentTextsHead > cap {
+            let oldest = recentTexts[recentTextsHead]
+            recentTextsHead += 1
+            recentTextsStart += 1
             // The oldest text holds the smallest sequence number in each of its lists.
             for trigram in oldest.fingerprint.trigrams {
-                guard var sequences = recentTrigrams[trigram] else { continue }
-                sequences.removeFirst()
-                recentTrigrams[trigram] = sequences.isEmpty ? nil : sequences
+                if recentTrigrams[trigram]?.popFirst() == true {
+                    recentTrigrams.removeValue(forKey: trigram)
+                }
             }
-            recentTextsStart += 1
+        }
+        if recentTextsHead == recentTexts.count {
+            recentTexts.removeAll(keepingCapacity: true)
+            recentTextsHead = 0
+        } else if recentTextsHead >= cap && recentTextsHead * 2 >= recentTexts.count {
+            recentTexts.removeFirst(recentTextsHead)
+            recentTextsHead = 0
         }
     }
 
