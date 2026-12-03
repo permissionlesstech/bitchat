@@ -915,6 +915,17 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.privateChats[short]?.count == 2)
         #expect(context.privateChats[stable] == nil)
         #expect(context.routedPrivateMessages.last?.peerID == short)
+
+        // Closing the chat after a handoff must still route delayed completions
+        // into the active alias rather than splitting the history back out.
+        context.noiseKeysByPeerID[short] = Data(repeating: 0x37, count: 32)
+        context.migratePrivateChat(from: short, to: stable)
+        context.connectedPeers = []
+        context.selectedPrivateChatPeer = nil
+        coordinator.sendPrivateMessage("upload finished after closing chat", to: short)
+        #expect(context.privateChats[stable]?.count == 3)
+        #expect(context.privateChats[short] == nil)
+        #expect(context.routedPrivateMessages.last?.peerID == stable)
     }
 
     @Test @MainActor

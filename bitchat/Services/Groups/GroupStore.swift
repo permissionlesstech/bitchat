@@ -120,7 +120,7 @@ final class GroupStore: ObservableObject {
     /// durable group metadata on disk with a truncated in-memory roster.
     private var loadUnavailable = false
     private var isInitialLoadPending = false
-    private var rosterWaiters: [CheckedContinuation<Bool, Never>] = []
+    private nonisolated(unsafe) var rosterWaiters: [CheckedContinuation<Bool, Never>] = []
     private var needsPersistAfterLoad = false
     /// Group IDs explicitly removed while `loadUnavailable` or initial async
     /// load was pending so a subsequent load completion does not resurrect them.
@@ -188,6 +188,9 @@ final class GroupStore: ObservableObject {
     }
 
     deinit {
+        for waiter in rosterWaiters {
+            waiter.resume(returning: false)
+        }
         if let privacyModeObserver {
             notificationCenter.removeObserver(privacyModeObserver)
         }
@@ -208,6 +211,10 @@ final class GroupStore: ObservableObject {
         let waiters = rosterWaiters
         rosterWaiters.removeAll()
         for waiter in waiters { waiter.resume(returning: ready) }
+    }
+
+    func isRemoved(groupID: Data, throughEpoch epoch: UInt32) -> Bool {
+        removedMemberships.contains { $0.groupID == groupID && epoch <= $0.epoch }
     }
 
     func group(withID groupID: Data) -> BitchatGroup? {
@@ -375,8 +382,7 @@ final class GroupStore: ObservableObject {
             removedGroupIDsWhileUnavailable.remove(group.groupID)
             loadFromDisk()
         }
-        if let removal = removedMemberships.first(where: { $0.groupID == group.groupID }),
-           group.epoch <= removal.epoch { return false }
+        if isRemoved(groupID: group.groupID, throughEpoch: group.epoch) { return false }
         let existingIndex = groups.firstIndex(where: { $0.groupID == group.groupID })
         if let existingIndex {
             let existing = groups[existingIndex]
@@ -836,7 +842,9 @@ final class GroupStore: ObservableObject {
     }
 
     private func loadFromDisk() {
+        lifecycleGeneration &+= 1
         isInitialLoadPending = false
+        defer { finishRosterWaiters(ready: hasCompleteRosterState) }
         AppSupportFileStore.drainPendingWrites()
         guard let fileURL = fileStore.fileURL else {
             loadUnavailable = false

@@ -711,6 +711,10 @@ final class NostrInboundPipeline: @unchecked Sendable {
                 self.inFlightGiftWrapIDs.remove(giftWrap.id)
                 guard self.wipeGeneration == wipeGeneration,
                       !context.hasProcessedNostrEvent(giftWrap.id) else { return }
+                guard !context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased()) else {
+                    context.recordProcessedNostrEvent(giftWrap.id)
+                    return
+                }
                 let mode: NostrPeerWireMode = decrypted.format == .nip44v2 ? .bitchatNIP44v2 : .bitchatLegacyV2
                 self.peerInteropStore.recordMode(mode, forPubkeyHex: senderPubkey)
                 if context.handleNostrGroupMessage(groupPayload, timestamp: messageTimestamp) {

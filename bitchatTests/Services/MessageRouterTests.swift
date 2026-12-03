@@ -1804,6 +1804,94 @@ struct MessageRouterTests {
     }
 
     @Test @MainActor
+    func acceptedRelayCopyChecksResolvedAliasAndIgnoresMissingNpub() async throws {
+        let sender = try NostrIdentity.generate()
+        let firstRecipient = try NostrIdentity.generate()
+        let rotatedRecipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xB4, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = stableID.toShort()
+        let keychain = MockKeychain()
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let store = MessageOutboxStore(keychain: keychain, fileURL: fileURL)
+        var queued = MessageRouter.QueuedMessage(
+            content: "already on relay",
+            nickname: "Peer",
+            messageID: "alias-accepted-1",
+            timestamp: Date(),
+            sendAttempts: 1
+        )
+        queued.acceptedNostrRecipientNpub = firstRecipient.npub
+        store.save([shortID: [queued]])
+
+        var currentNpub: String? = firstRecipient.npub
+        let makeFavorite: @Sendable (String) -> FavoritesPersistenceService.FavoriteRelationship = { npub in
+            FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: npub,
+                peerNickname: "Peer",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: Date(),
+                lastUpdated: Date()
+            )
+        }
+        var events: [NostrEvent] = []
+        let nostr = NostrTransport(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            dependencies: .init(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [noiseKey: makeFavorite(firstRecipient.npub)] },
+                favoriteStatusForNoiseKey: { key in
+                    guard key == noiseKey, let npub = currentNpub else { return nil }
+                    return makeFavorite(npub)
+                },
+                favoriteStatusForPeerID: { id in
+                    guard id == shortID, let npub = currentNpub else { return nil }
+                    return makeFavorite(npub)
+                },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { event, completion in
+                    events.append(event)
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore()
+            )
+        )
+        nostr.senderPeerID = PeerID(str: "1122334455667788")
+        let mesh = MockTransport()
+        let router = MessageRouter(transports: [mesh, nostr], outboxStore: store)
+
+        // Matching accepted npub must not republish or burn send attempts.
+        router.flushOutbox(for: stableID)
+        router.failOverOutbox(for: [shortID, stableID], excluding: mesh)
+        router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        #expect(events.isEmpty)
+        #expect(store.load()[shortID]?.first?.sendAttempts == 1)
+
+        // When the recipient npub becomes temporarily unresolvable (`nil`),
+        // `canTransmit` must NOT treat `nil != acceptedNpub` as a route rotation.
+        currentNpub = nil
+        router.flushOutbox(for: stableID)
+        router.failOverOutbox(for: [shortID, stableID], excluding: mesh)
+        router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        #expect(events.isEmpty)
+        #expect(store.load()[shortID]?.first?.sendAttempts == 1)
+
+        // When the peer's Nostr npub actually rotates, flushing against `stableID` publishes once.
+        currentNpub = rotatedRecipient.npub
+        router.flushOutbox(for: stableID)
+        try #require(await TestHelpers.waitUntil({ events.count == 1 }, timeout: TestConstants.settleTimeout))
+        #expect(store.load()[shortID]?.first?.acceptedNostrRecipientNpub == rotatedRecipient.npub)
+    }
+
+    @Test @MainActor
     func flushOverNostr_cancelsEarlierMeshFailoverTimer() async throws {
         let peerID = PeerID(hexData: Data(repeating: 0xAB, count: 32))
         let peerIdentity = try NostrIdentity.generate()

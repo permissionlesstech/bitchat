@@ -199,6 +199,37 @@ struct NostrInboundPipelineTests {
         #expect(ctx.groupKeyUpdates.count == 1)
     }
 
+    @Test("Blocked Nostr sender's group message is marked processed without recording wire mode or buffering")
+    func blockedSenderGroupMessageIsDroppedAndMarkedProcessed() async throws {
+        let blocked = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let ctx = MockInboundPipelineContext(accountIdentity: recipient)
+        ctx.blockedPubkeys.insert(blocked.publicKeyHex.lowercased())
+        ctx.hasGroupMessageKey = false
+        let interop = NostrPeerInteropStore()
+        let pipeline = NostrInboundPipeline(
+            context: ctx,
+            presence: GeoPresenceTracker(context: ctx),
+            peerInteropStore: interop
+        )
+
+        let embedded = try #require(NostrEmbeddedBitChat.encodeGroupMessageForNostr(
+            payload: Data("blocked-group-msg".utf8),
+            recipientPeerID: PeerID(nostr_: recipient.publicKeyHex),
+            senderPeerID: PeerID(str: "0123456789abcdef")
+        ))
+        let wrap = try NostrProtocol.createPrivateMessage(
+            content: embedded,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: blocked
+        )
+
+        await pipeline.processNostrMessage(wrap)
+        #expect(ctx.processedEventIDs.contains(wrap.id))
+        #expect(ctx.groupMessages.isEmpty)
+        #expect(interop.mode(forPubkeyHex: blocked.publicKeyHex) == nil)
+    }
+
     @Test("handleNostrMessage handles missing identity and panic-wipe generation fence")
     func handleNostrMessageMissingIdentityAndWipeFence() async throws {
         let sender = try NostrIdentity.generate()

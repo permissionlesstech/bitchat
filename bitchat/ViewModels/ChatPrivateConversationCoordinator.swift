@@ -123,15 +123,25 @@ final class ChatPrivateConversationCoordinator {
         return targetPeerID
     }
 
-    /// Media uploads can finish after the selected DM has handed off to its
-    /// other routing ID. Keep the local echo and send on the open conversation.
+    /// Media uploads can finish after a DM has handed off to its other routing
+    /// ID, even if the user has since closed that chat. Keep the local echo and
+    /// send on the active alias conversation.
     private func outboundConversationPeer(for requested: PeerID) -> PeerID {
-        guard let selected = context.selectedPrivateChatPeer,
-              selected != requested,
-              selected.prefix == .empty, requested.prefix == .empty,
-              selected.isShort != requested.isShort,
-              selected.toShort() == requested.toShort() else { return requested }
-        return selected
+        guard requested.prefix == .empty, requested.isShort || requested.isNoiseKeyHex else { return requested }
+        if let selected = context.selectedPrivateChatPeer,
+           selected != requested,
+           selected.prefix == .empty,
+           selected.isShort != requested.isShort,
+           selected.toShort() == requested.toShort() {
+            return selected
+        }
+        if context.privateMessages(for: requested).isEmpty {
+            let aliases = accountConversationAliases(for: requested)
+            if let activeAlias = aliases.first(where: { $0 != requested && !context.privateMessages(for: $0).isEmpty }) {
+                return activeAlias
+            }
+        }
+        return requested
     }
 
     func sendPrivateMessage(_ content: String, to requestedPeerID: PeerID) {

@@ -561,6 +561,39 @@ struct GroupStoreTests {
         #expect(verified.groups.map(\.groupID) == [saved.groupID])
     }
 
+    @Test func synchronousLoadDuringPendingAsyncRetrySettlesWaiters() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let saved = try #require(initial.createGroup(named: "sync-settle", creator: makeMember(seed: 0x62)))
+        AppSupportFileStore.drainPendingWrites()
+
+        keychain.simulatedReadError = .deviceLocked
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter, loadSynchronously: false)
+        #expect(!(await store.waitForInboundState()))
+
+        keychain.simulatedReadError = nil
+        let waiter = Task { @MainActor in
+            await store.waitForInboundState()
+        }
+        let extra = BitchatGroup(
+            groupID: Data(repeating: 0x63, count: BitchatGroup.groupIDLength),
+            name: "added",
+            epoch: 1,
+            members: [makeMember(seed: 0x64)],
+            creatorFingerprint: makeMember(seed: 0x64).fingerprint
+        )
+        #expect(store.upsert(extra, key: Data(repeating: 0x65, count: BitchatGroup.keyLength)))
+        #expect(await waiter.value)
+        #expect(Set(store.groups.map(\.groupID)) == Set([saved.groupID, extra.groupID]))
+    }
+
     @Test func asyncLoadHandlesMissingFileAndCorruptJSON() async throws {
         let keychain = MockKeychain()
         let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()

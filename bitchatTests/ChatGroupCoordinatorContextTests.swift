@@ -358,10 +358,27 @@ struct ChatGroupCoordinatorContextTests {
         coordinator.handleGroupInvitePayload(from: creator.peerID, payload: delayedInvite)
         #expect(context.groupStore.group(withID: groupID) == nil)
 
+        let staleMessage = try GroupCrypto.sealMessage(
+            content: "stale after removal", messageID: "stale-after-removal",
+            senderNickname: creator.nickname, senderSigningKey: creator.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000), groupID: groupID,
+            epoch: joinedEpoch, key: groupKey, sign: creator.sign
+        )
+        #expect(coordinator.handleGroupMessagePayload(staleMessage, timestamp: Date(), viaNostr: true))
+
         let freshKey = Data(repeating: 0x11, count: BitchatGroup.keyLength)
+        let freshMessage = try GroupCrypto.sealMessage(
+            content: "after reinvite", messageID: "after-reinvite",
+            senderNickname: creator.nickname, senderSigningKey: creator.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000), groupID: groupID,
+            epoch: joinedEpoch + 2, key: freshKey, sign: creator.sign
+        )
+        #expect(!coordinator.handleGroupMessagePayload(freshMessage, timestamp: Date(), viaNostr: true))
+
         let freshInvite = try creatorState(epoch: joinedEpoch + 2, members: joined.members, key: freshKey)
         coordinator.handleGroupInvitePayload(from: creator.peerID, payload: freshInvite)
         #expect(context.groupStore.key(forGroupID: groupID) == freshKey)
+        #expect(context.privateMessages(for: joined.peerID).map(\.id) == ["after-reinvite"])
     }
 
     @Test

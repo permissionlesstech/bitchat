@@ -36,6 +36,7 @@ final class ChatGroupCoordinator {
     private let now: () -> Date
     private var inFlightDeliveries: Set<String> = []
     private var inFlightKeyVersions: [String: GroupKeyVersion] = [:]
+    private var stateRetryAttempts: [String: Int] = [:]
     private var retryTask: Task<Void, Never>?
     private var wipeGeneration: UInt64 = 0
     /// Bounded 60s buffer for newer-epoch or momentarily undecryptable group
@@ -65,6 +66,7 @@ final class ChatGroupCoordinator {
         retryTask = nil
         inFlightDeliveries.removeAll()
         inFlightKeyVersions.removeAll()
+        stateRetryAttempts.removeAll()
         bufferedMessagesByGroupID.removeAll()
         messagesAwaitingInvite.removeAll()
         lastKeySyncRequestAt.removeAll()
@@ -980,7 +982,11 @@ final class ChatGroupCoordinator {
 
         guard let envelope = GroupMessageEnvelope.decode(payload) else { return true }
         guard let group = context.groupStore.group(withID: envelope.groupID) else {
-            guard viaNostr, payload.count <= Self.maxBufferedPayloadBytes else { return true }
+            guard viaNostr,
+                  payload.count <= Self.maxBufferedPayloadBytes,
+                  !context.groupStore.isRemoved(groupID: envelope.groupID, throughEpoch: envelope.epoch) else {
+                return true
+            }
             guard !messagesAwaitingInvite.contains(where: { $0.message.payload == payload }) else { return false }
             if messagesAwaitingInvite.count >= Self.maxBufferedMessagesPerGroup {
                 messagesAwaitingInvite.removeFirst()
@@ -1352,6 +1358,7 @@ private extension ChatGroupCoordinator {
         let version = GroupKeyVersion(epoch: group.epoch, key: groupKey)
         guard inFlightKeyVersions[key] != version else { return }
         inFlightKeyVersions[key] = version
+        let attemptKey = "\(key):\(version.epoch):\(version.key.sha256Fingerprint())"
         let generation = wipeGeneration
         context.sendGroupStateViaNostrConfirmed(payload, kind: kind, to: member) { [weak self] accepted in
             guard let self, self.wipeGeneration == generation, self.inFlightKeyVersions[key] == version else { return }
@@ -1362,9 +1369,15 @@ private extension ChatGroupCoordinator {
                   store.group(withID: group.groupID)?.epoch == version.epoch,
                   store.key(forGroupID: group.groupID) == version.key else { return }
             if accepted {
+                self.stateRetryAttempts.removeValue(forKey: attemptKey)
                 store.clearPendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint)
             } else if self.context.isNostrDMRelayConnected() {
-                self.scheduleOutboxRetryIfNeeded()
+                let attempts = (self.stateRetryAttempts[attemptKey] ?? 0) + 1
+                self.stateRetryAttempts[attemptKey] = attempts
+                if attempts < GroupOutboxStore.maxSendAttempts {
+                    let delay = min(15.0 * Double(1 << min(attempts - 1, 5)), 300.0)
+                    self.scheduleOutboxRetryIfNeeded(delaySeconds: delay)
+                }
             }
         }
     }
@@ -1417,9 +1430,13 @@ private extension ChatGroupCoordinator {
 
     func clearBufferedGroupMessages(forGroupID groupID: Data) {
         bufferedMessagesByGroupID.removeValue(forKey: groupID)
+        messagesAwaitingInvite.removeAll { $0.groupID == groupID }
         let prefix = "\(groupID.hexEncodedString()):"
         for key in Array(lastKeySyncRequestAt.keys) where key.hasPrefix(prefix) {
             lastKeySyncRequestAt.removeValue(forKey: key)
+        }
+        for key in Array(stateRetryAttempts.keys) where key.hasPrefix(prefix) {
+            stateRetryAttempts.removeValue(forKey: key)
         }
     }
 

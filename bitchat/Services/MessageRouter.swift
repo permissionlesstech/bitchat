@@ -723,12 +723,18 @@ final class MessageRouter {
         }
     }
 
-    private func canTransmit(_ message: QueuedMessage, for peerID: PeerID, using transport: Transport) -> Bool {
+    private func canTransmit(
+        _ message: QueuedMessage,
+        for peerID: PeerID,
+        using transport: Transport,
+        to sendPeerID: PeerID
+    ) -> Bool {
         guard let nostr = transport as? NostrTransport else { return true }
         let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
         guard inFlightNostrPublishes[key] == nil else { return false }
         if let acceptedNpub = message.acceptedNostrRecipientNpub {
-            return nostr.resolveRecipientNpub(for: peerID) != acceptedNpub
+            guard let currentNpub = nostr.resolveRecipientNpub(for: sendPeerID) else { return false }
+            return currentNpub != acceptedNpub
         }
         return true
     }
@@ -739,7 +745,7 @@ final class MessageRouter {
             return
         }
         guard let retained = queuedMessage(message.messageID, for: peerID),
-              canTransmit(retained, for: peerID, using: nostr) else { return }
+              canTransmit(retained, for: peerID, using: nostr, to: sendPeerID) else { return }
         let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
         let token = UUID()
         inFlightNostrPublishes[key] = token
@@ -786,7 +792,7 @@ final class MessageRouter {
                 let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
                 guard connectedFailoverTasks[key] == nil,
                       (onRelayReconnect || unconfirmedNostrMessages.contains(key) || message.sendAttempts == 0),
-                      canTransmit(message, for: peerID, using: nostr) else { continue }
+                      canTransmit(message, for: peerID, using: nostr, to: peerID) else { continue }
                 guard queuedMessage(message.messageID, for: peerID) != nil else { continue }
                 if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: currentDate, enforceAttemptCap: true) {
                     outboxChanged = true
@@ -1048,7 +1054,7 @@ final class MessageRouter {
         }
 
         let targets = promptReachableTargets(for: peerID, fallbackPeerID: fallbackPeerID)
-        guard let (transport, sendPeerID) = targets.first(where: { canTransmit(message, for: peerID, using: $0.0) }) else {
+        guard let (transport, sendPeerID) = targets.first(where: { canTransmit(message, for: peerID, using: $0.0, to: $0.1) }) else {
             return false
         }
 
@@ -1094,7 +1100,7 @@ final class MessageRouter {
                 for: peerID,
                 fallbackAliases: peerIDAliases,
                 excluding: disconnectedTransport
-            ).filter { canTransmit(message, for: peerID, using: $0.0) }
+            ).filter { canTransmit(message, for: peerID, using: $0.0, to: $0.1) }
             guard !targets.isEmpty else { continue }
 
             if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: currentDate, enforceAttemptCap: true) {
@@ -1167,7 +1173,7 @@ final class MessageRouter {
             for: peerID,
             fallbackAliases: aliases,
             excluding: staleTransport
-        ).filter { canTransmit(message, for: peerID, using: $0.0) }
+        ).filter { canTransmit(message, for: peerID, using: $0.0, to: $0.1) }
         guard !targets.isEmpty else { return }
 
         if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: now(), enforceAttemptCap: true) {
