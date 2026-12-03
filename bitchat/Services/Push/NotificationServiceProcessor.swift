@@ -716,7 +716,7 @@ enum NotificationServiceProcessor {
 
     /// Lowercase hex without `String(format:)` per byte. Gift-wrap decrypt
     /// and event-id checks do this for every push.
-    private static func lowercaseHex(_ bytes: some Sequence<UInt8>) -> String {
+    static func lowercaseHex(_ bytes: some Sequence<UInt8>) -> String {
         let source = Array(bytes)
         if source.isEmpty { return "" }
         return String(unsafeUninitializedCapacity: source.count &* 2) { buffer in
