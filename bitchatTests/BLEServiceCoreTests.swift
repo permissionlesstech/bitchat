@@ -150,7 +150,11 @@ struct BLEServiceCoreTests {
 
     @Test
     func unsignedAndBadSignatureLeaveDoNotEvictOrRelayClaimedPeer() async throws {
-        let ble = makeService()
+        // A relay waits 10-220 ms on the engine clock, and the drain does not
+        // wait for it. The test owns that clock and moves it past the wait
+        // before each relay check.
+        let scheduler = BLEEngineManualScheduler()
+        let ble = makeService(engineScheduler: scheduler)
         let alice = makeNoiseService()
         let mallory = makeNoiseService()
         let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
@@ -165,6 +169,7 @@ struct BLEServiceCoreTests {
         )
 
         await ble._test_drainAllPipelines()
+        scheduler.advance(by: 1)
         #expect(outbound.count(ofType: .leave) == 0)
         #expect(ble.currentPeerSnapshots().contains { $0.peerID == alicePeerID })
 
@@ -178,6 +183,7 @@ struct BLEServiceCoreTests {
         )
 
         await ble._test_drainAllPipelines()
+        scheduler.advance(by: 1)
         #expect(outbound.count(ofType: .leave) == 0)
         #expect(ble.currentPeerSnapshots().contains { $0.peerID == alicePeerID })
     }
