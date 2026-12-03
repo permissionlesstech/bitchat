@@ -2533,6 +2533,45 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(counter.count, 1)
     }
 
+    func test_inboundDedup_reRecordedEventIsNotEvictedBeforeOlderKeys() {
+        let router = InboundFrameRouter()
+        let relayURL = "wss://dedup-order.example"
+        func record(_ subscriptionID: String, _ eventID: String) {
+            guard case .proceed(let epoch, let generation) = router.precheckInboundEvent(
+                subscriptionID: subscriptionID,
+                eventID: eventID,
+                relayUrl: relayURL
+            ) else {
+                return XCTFail("\(eventID) was already recorded")
+            }
+            _ = router.recordVerifiedInboundEvent(
+                subscriptionID: subscriptionID,
+                eventID: eventID,
+                expectedResetEpoch: epoch,
+                expectedGeneration: generation
+            )
+        }
+        let limit = TransportConfig.nostrInboundEventDedupCap
+        let olderCount = limit - TransportConfig.nostrInboundEventDedupTrimTarget + 100
+
+        // The same subscription ID is closed and opened again, and a relay
+        // sends the same stored event again.
+        record("courier", "replayed")
+        router.removeRecentInboundEvents(forSubscriptionID: "courier")
+        for index in 0..<olderCount { record("other", "older-\(index)") }
+        record("courier", "replayed")
+        // One key over the cap trims the oldest keys, not the newer one.
+        for index in 0..<(limit - olderCount) { record("other", "newer-\(index)") }
+
+        guard case .duplicate = router.precheckInboundEvent(
+            subscriptionID: "courier",
+            eventID: "replayed",
+            relayUrl: relayURL
+        ) else {
+            return XCTFail("The re-recorded event was evicted before older keys")
+        }
+    }
+
     private func makeEventCopy(
         from base: NostrEvent,
         content: String? = nil,
