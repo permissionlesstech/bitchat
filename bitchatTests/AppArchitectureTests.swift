@@ -6,6 +6,7 @@ import Observation
 import SwiftUI
 #endif
 import Testing
+import UserNotifications
 @testable import bitchat
 
 @MainActor
@@ -1899,5 +1900,89 @@ struct AppArchitectureTests {
         )
         returningRuntime.start()
         #expect(requestAuthCount == 1)
+    }
+
+    @Test("NotificationDelegate completes didReceive and willPresent handlers on the main thread")
+    @MainActor
+    func notificationDelegateCompletesHandlersOnMainThread() async {
+        let locationManager = makeArchitectureLocationManager()
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            registerNotificationCategories: {},
+            requestNotificationAuthorization: {},
+            shouldRequestNotificationsAtStart: { false },
+            clearDeliveredNotifications: { _ in }
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        runtime.start()
+        let delegate = NotificationDelegate()
+        delegate.runtime = runtime
+
+        #expect(delegate.responds(to: #selector(UNUserNotificationCenterDelegate.userNotificationCenter(_:didReceive:withCompletionHandler:))))
+        #expect(delegate.responds(to: #selector(UNUserNotificationCenterDelegate.userNotificationCenter(_:willPresent:withCompletionHandler:))))
+
+        let dmPeer = PeerID(hexData: Data(repeating: 0x33, count: 32))
+
+        // Invoke from a detached background task to mimic an arbitrary-thread
+        // caller and prove completionHandler still executes on the main thread.
+        let didReceiveOnMain = await withCheckedContinuation { continuation in
+            Task.detached {
+                delegate.handleReceivedNotification(
+                    identifier: "private-main-thread-check",
+                    actionIdentifier: UNNotificationDefaultActionIdentifier,
+                    userInfo: ["peerID": dmPeer.id]
+                ) {
+                    continuation.resume(returning: Thread.isMainThread)
+                }
+            }
+        }
+        #expect(didReceiveOnMain)
+        #expect(runtime.conversations.selectedPrivatePeerID == dmPeer)
+
+        // Wave action awaits before finishing and must still call completionHandler on main.
+        let waveCompletedOnMain = await withCheckedContinuation { continuation in
+            Task.detached {
+                delegate.handleReceivedNotification(
+                    identifier: "wave-main-thread-check",
+                    actionIdentifier: NotificationService.waveActionID,
+                    userInfo: ["peerID": dmPeer.id]
+                ) {
+                    continuation.resume(returning: Thread.isMainThread)
+                }
+            }
+        }
+        #expect(waveCompletedOnMain)
+
+        // willPresent awaits presentationOptions and must still deliver options on main.
+        let willPresentResult: (Bool, UNNotificationPresentationOptions) = await withCheckedContinuation { continuation in
+            Task.detached {
+                delegate.handleWillPresentNotification(
+                    identifier: "network-available-main-thread-check",
+                    userInfo: ["target": NotificationService.nearbyTargetValue]
+                ) { options in
+                    continuation.resume(returning: (Thread.isMainThread, options))
+                }
+            }
+        }
+        #expect(willPresentResult.0)
+        #expect(willPresentResult.1 == [.banner, .sound])
     }
 }

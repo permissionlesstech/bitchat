@@ -2083,6 +2083,155 @@ struct ChatMediaTransferCoordinatorContextTests {
             #expect(uploadCount.get() == 1 + BlossomMediaService.defaultEncryptedBlobServerURLStrings.count)
         }
     }
+
+    @Test @MainActor
+    func sendEncryptedRemoteMedia_doesNotRetainSelfOrTrapWhenOwnerDeallocatesMidUpload() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let senderIdentity = try NostrIdentity.generate()
+            let remotePeer = PeerID(nostr_: senderIdentity.publicKeyHex)
+            let suiteName = "blossom-coordinator-dealloc-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let uploadStarted = LockBox<Bool>(false)
+            let uploadContinuation = LockBox<CheckedContinuation<(Data, Int), Error>?>(nil)
+            let blossom = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in
+                        try await withCheckedThrowingContinuation { continuation in
+                            uploadContinuation.set(continuation)
+                            uploadStarted.set(true)
+                        }
+                    },
+                    now: { Date() }
+                )
+            )
+
+            let voiceURL = try makeCoordinatorVoiceURL(fileName: "remote_dealloc.m4a")
+            defer { try? FileManager.default.removeItem(at: voiceURL.deletingLastPathComponent()) }
+
+            weak var weakContext: MockChatMediaTransferContext?
+            weak var weakCoordinator: ChatMediaTransferCoordinator?
+
+            do {
+                let context = MockChatMediaTransferContext()
+                context.selectedPrivateChatPeer = remotePeer
+                context.bleMediaReachableOverride = false
+                context.nostrIdentityForMedia = senderIdentity
+
+                let coordinator = ChatMediaTransferCoordinator(
+                    context: context,
+                    prepareVoiceNotePacket: { url in
+                        let bytes = Data("encrypted-remote-voice-dealloc".utf8)
+                        return BitchatFilePacket(
+                            fileName: url.lastPathComponent,
+                            fileSize: UInt64(bytes.count),
+                            mimeType: "audio/mp4",
+                            content: bytes
+                        )
+                    },
+                    blossomMediaService: blossom
+                )
+                weakContext = context
+                weakCoordinator = coordinator
+
+                coordinator.sendVoiceNote(at: voiceURL)
+                #expect(await TestHelpers.waitUntil(
+                    { uploadStarted.get() },
+                    timeout: TestConstants.settleTimeout
+                ))
+            }
+
+            // Dropping the owner while the upload is awaiting must not keep
+            // `ChatMediaTransferCoordinator` alive past its `unowned context`.
+            #expect(weakContext == nil)
+            #expect(weakCoordinator == nil)
+
+            // Resuming the suspended upload after deallocation must exit
+            // cleanly without trapping on `unowned context`.
+            let json = "{\"url\":\"https://blossom.primal.net/encrypted-blob-dealloc.bin\"}"
+            uploadContinuation.get()?.resume(returning: (Data(json.utf8), 200))
+            uploadContinuation.set(nil)
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(30))
+
+            #expect(weakContext == nil)
+            #expect(weakCoordinator == nil)
+        }
+    }
+
+    @Test @MainActor
+    func sendEncryptedRemoteMedia_doesNotTrapWhenContextDeallocatesBeforeCoordinator() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let senderIdentity = try NostrIdentity.generate()
+            let remotePeer = PeerID(nostr_: senderIdentity.publicKeyHex)
+            let suiteName = "blossom-coordinator-orphan-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let uploadStarted = LockBox<Bool>(false)
+            let uploadContinuation = LockBox<CheckedContinuation<(Data, Int), Error>?>(nil)
+            let blossom = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in
+                        try await withCheckedThrowingContinuation { continuation in
+                            uploadContinuation.set(continuation)
+                            uploadStarted.set(true)
+                        }
+                    },
+                    now: { Date() }
+                )
+            )
+
+            let voiceURL = try makeCoordinatorVoiceURL(fileName: "remote_orphan.m4a")
+            defer { try? FileManager.default.removeItem(at: voiceURL.deletingLastPathComponent()) }
+
+            weak var weakContext: MockChatMediaTransferContext?
+            let coordinator: ChatMediaTransferCoordinator
+            do {
+                let context = MockChatMediaTransferContext()
+                context.selectedPrivateChatPeer = remotePeer
+                context.bleMediaReachableOverride = false
+                context.nostrIdentityForMedia = senderIdentity
+                weakContext = context
+
+                coordinator = ChatMediaTransferCoordinator(
+                    context: context,
+                    prepareVoiceNotePacket: { url in
+                        let bytes = Data("encrypted-remote-voice-orphan".utf8)
+                        return BitchatFilePacket(
+                            fileName: url.lastPathComponent,
+                            fileSize: UInt64(bytes.count),
+                            mimeType: "audio/mp4",
+                            content: bytes
+                        )
+                    },
+                    blossomMediaService: blossom
+                )
+                coordinator.sendVoiceNote(at: voiceURL)
+                #expect(await TestHelpers.waitUntil(
+                    { uploadStarted.get() },
+                    timeout: TestConstants.settleTimeout
+                ))
+            }
+
+            // Even if a caller retains `coordinator` past `context`, resuming
+            // the upload must guard on `weak context` instead of trapping.
+            #expect(weakContext == nil)
+            let json = "{\"url\":\"https://blossom.primal.net/encrypted-blob-orphan.bin\"}"
+            uploadContinuation.get()?.resume(returning: (Data(json.utf8), 200))
+            uploadContinuation.set(nil)
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(30))
+            withExtendedLifetime(coordinator) {}
+        }
+    }
 }
 
 private final class LockBox<Value>: @unchecked Sendable {
