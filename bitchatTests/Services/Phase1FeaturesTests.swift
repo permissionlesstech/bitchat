@@ -1225,6 +1225,25 @@ final class InboxPinnedChatsTests: XCTestCase {
         XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: [voice], query: "voice"), ["v1"])
     }
 
+    func test_inChatSearchMatchesReceivedFileNamesButNotStorageUUIDs() {
+        // BLEIncomingFileStore stores a received file as "<uuid>_<name>".
+        let stored = "[file] 6F9619FF-8B86-4011-B42D-00C04FC964FF_porch.pdf"
+        func message(_ id: String, _ content: String) -> BitchatMessage {
+            BitchatMessage(id: id, sender: "alice", content: content, timestamp: Date(), isRelay: false, isPrivate: true)
+        }
+        let messages = [
+            message("plain", stored),
+            message("quoted", "> @bob: see this\n" + stored),
+            message("noUUID", "[file] porch-notes.txt")
+        ]
+
+        XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: messages, query: "porch"), ["plain", "quoted", "noUUID"])
+        XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: messages, query: "PORCH.PDF"), ["plain", "quoted"])
+        XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: messages, query: "6F9619FF"), [])
+        XCTAssertEqual(MessageInteractionCodec.matchingMessageIDs(in: messages, query: "File"), ["plain", "quoted", "noUUID"])
+        XCTAssertTrue(MessageInteractionCodec.matchesFormattedPreview(content: stored, sender: "alice", trimmedQuery: "porch"))
+    }
+
     func test_matchesQuotedSnippetHandlesFormattedMediaAndLegacyRawSnippets() {
         let voiceRaw = "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a"
         let photoRaw = "[image] 9F11B2C3-1111-2222-3333-444455556666.jpg"
