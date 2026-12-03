@@ -162,6 +162,31 @@ final class PrivacyModeSettingsTests: XCTestCase {
         XCTAssertTrue(PTTSettings.publicAutoPlayEnabled(in: defaults))
     }
 
+    func test_publicAutoPlay_enableInStealthIsIgnoredAfterLeavingStealth() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: center)
+
+        // The Walkie-Talkie pill shows Off in Stealth Mode, so a tap asks for On.
+        PTTSettings.setPublicAutoPlayEnabled(true, in: defaults)
+        XCTAssertFalse(PTTSettings.publicAutoPlayEnabled(in: defaults))
+
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: center)
+        XCTAssertFalse(PTTSettings.publicAutoPlayEnabled(in: defaults))
+    }
+
+    func test_publicAutoPlay_disableInStealthIsKeptAfterLeavingStealth() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        PTTSettings.setPublicAutoPlayEnabled(true, in: defaults)
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: center)
+
+        PTTSettings.setPublicAutoPlayEnabled(false, in: defaults)
+
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: center)
+        XCTAssertFalse(PTTSettings.publicAutoPlayEnabled(in: defaults))
+    }
+
     func test_hideAppSwitcherScreen_defaultsOffInEverydayAndAlwaysOnInStealthOrRamOnly() {
         let defaults = makeDefaults()
 
