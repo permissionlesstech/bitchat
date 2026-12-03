@@ -1800,7 +1800,7 @@ private final class TransportEventCaptureDelegate: TransportEventDelegate {
     }
 }
 
-private final class ReadReceiptEvictionCaptureDelegate: TransportEventDelegate {
+private final class ReadReceiptEvictionCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var evictedMessageIDs: [String] = []
 
