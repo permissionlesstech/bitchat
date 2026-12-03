@@ -386,6 +386,75 @@ struct CommandProcessorTests {
         #expect(context.geohashBlockListChangeCount == 0)
     }
 
+    /// A mesh peer or a visible geohash participant can show the same
+    /// `anon#…` name as a feed-blocked key. `/unblock` must still reach the
+    /// key that `/block` listed, and leave the other peer as it was.
+    @MainActor
+    @Test(arguments: [true, false])
+    func unblockReachesTheListedKeyWhenAnUnblockedPeerSharesItsName(collidesOnMesh: Bool) async {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let context = MockCommandContextProvider()
+        let transport = MockTransport()
+        let feedAuthor = String(repeating: "e", count: 60) + "ab12"
+        identityManager.setNostrBlocked(feedAuthor, isBlocked: true)
+        let isOtherPeerBlocked = addPeerNamedAnonAB12(
+            onMesh: collidesOnMesh,
+            blocked: false,
+            context: context,
+            transport: transport,
+            identityManager: identityManager
+        )
+        let processor = CommandProcessor(contextProvider: context, meshService: transport, identityManager: identityManager)
+
+        let result = await withSelectedChannel(.mesh, context: context) {
+            processor.process("/unblock anon#ab12")
+        }
+        switch result {
+        case .success(let message):
+            #expect(message == "unblocked anon#ab12")
+        default:
+            Issue.record("Expected success result")
+        }
+        #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: feedAuthor))
+        #expect(!isOtherPeerBlocked())
+        #expect(context.geohashBlockListChangeCount == 1)
+    }
+
+    /// When the peer with the same name is blocked too, `/block` lists the
+    /// name twice. Each `/unblock` unblocks one of them, so two runs
+    /// unblock both.
+    @MainActor
+    @Test(arguments: [true, false])
+    func twoUnblocksReachBothBlockedPeersThatShareAnAnonName(collidesOnMesh: Bool) async {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let context = MockCommandContextProvider()
+        let transport = MockTransport()
+        let feedAuthor = String(repeating: "e", count: 60) + "ab12"
+        identityManager.setNostrBlocked(feedAuthor, isBlocked: true)
+        let isOtherPeerBlocked = addPeerNamedAnonAB12(
+            onMesh: collidesOnMesh,
+            blocked: true,
+            context: context,
+            transport: transport,
+            identityManager: identityManager
+        )
+        let processor = CommandProcessor(contextProvider: context, meshService: transport, identityManager: identityManager)
+
+        for run in 1...2 {
+            let result = await withSelectedChannel(.mesh, context: context) {
+                processor.process("/unblock anon#ab12")
+            }
+            switch result {
+            case .success(let message):
+                #expect(message?.hasPrefix("unblocked anon#ab12") == true, "run \(run): \(message ?? "nil")")
+            default:
+                Issue.record("Expected success result on run \(run)")
+            }
+        }
+        #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: feedAuthor))
+        #expect(!isOtherPeerBlocked())
+    }
+
     @MainActor
     @Test func removedFavoriteCommandsAreUnknownAndOmittedFromHelp() async {
         let identityManager = MockIdentityManager(MockKeychain())
@@ -775,6 +844,31 @@ struct CommandProcessorTests {
             timestamp: Date(timeIntervalSince1970: 1_700_000_000),
             isRelay: false
         )
+    }
+
+    /// Gives a mesh peer, or an anonymous geohash participant whose key also
+    /// ends in `ab12`, the name `anon#ab12`. `/block` lists a feed-blocked
+    /// key that ends in `ab12` under the same name. Returns a check for
+    /// whether that peer is blocked.
+    @MainActor
+    private func addPeerNamedAnonAB12(
+        onMesh: Bool,
+        blocked: Bool,
+        context: MockCommandContextProvider,
+        transport: MockTransport,
+        identityManager: MockIdentityManager
+    ) -> () -> Bool {
+        if onMesh {
+            let peerID = PeerID(str: "abcd1234abcd1234")
+            context.nicknameToPeerID["anon#ab12"] = peerID
+            transport.peerFingerprints[peerID] = "fp-anon"
+            identityManager.setBlocked("fp-anon", isBlocked: blocked)
+            return { identityManager.isBlocked(fingerprint: "fp-anon") }
+        }
+        let participant = String(repeating: "d", count: 60) + "ab12"
+        context.displayNameToNostrPubkey["anon#ab12"] = participant
+        identityManager.setNostrBlocked(participant, isBlocked: blocked)
+        return { identityManager.isNostrBlocked(pubkeyHexLowercased: participant) }
     }
 }
 
