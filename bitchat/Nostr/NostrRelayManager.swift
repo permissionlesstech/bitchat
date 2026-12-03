@@ -166,6 +166,7 @@ final class NostrRelayManager: ObservableObject {
     var eoseTrackerEpoch = 0
     struct ParkedEOSECallback {
         let epoch: Int
+        let allowsEOSEGrace: Bool
         let callback: () -> Void
     }
     var pendingEOSECallbacks: [String: ParkedEOSECallback] = [:]
@@ -1079,11 +1080,18 @@ final class NostrRelayManager: ObservableObject {
     }
 
     /// Subscribe to events matching a filter. If `relayUrls` provided, targets only those relays.
+    ///
+    /// `onEOSE` waits for every relay that got the REQ, or for the fallback
+    /// timer. With `allowsEOSEGrace`, it also fires
+    /// `TransportConfig.nostrSubscriptionEOSEGraceSeconds` after the first
+    /// EOSE. Opt in only when `onEOSE` just ends a loading indicator and the
+    /// subscription stays open, so later events still arrive.
     func subscribe(
         filter: NostrFilter,
         id: String = UUID().uuidString,
         relayUrls: [String]? = nil,
         isolationContext: TorURLSession.IsolationContext? = nil,
+        allowsEOSEGrace: Bool = false,
         handler: @escaping (NostrEvent) -> Void,
         onEOSE: (() -> Void)? = nil
     ) {
@@ -1177,9 +1185,9 @@ final class NostrRelayManager: ObservableObject {
                 if urls.isEmpty {
                     onEOSE()
                 } else if shouldWaitForTorBeforeConnecting {
-                    parkEOSECallbackUntilTorReady(id: id, callback: onEOSE)
+                    parkEOSECallbackUntilTorReady(id: id, allowsEOSEGrace: allowsEOSEGrace, callback: onEOSE)
                 } else {
-                    startEOSETracking(id: id, relayURLs: targetSet, callback: onEOSE)
+                    startEOSETracking(id: id, relayURLs: targetSet, allowsEOSEGrace: allowsEOSEGrace, callback: onEOSE)
                 }
             }
             SecureLogger.debug("📋 Queued subscription id=\(id) context=\(resolvedContext.rawValue) for \(urls.count) relay(s)", category: .nostr)

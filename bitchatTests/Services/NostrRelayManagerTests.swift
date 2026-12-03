@@ -1562,6 +1562,7 @@ final class NostrRelayManagerTests: XCTestCase {
             filter: makeFilter(),
             id: "eose-grace",
             relayUrls: [relayFast, relaySlow],
+            allowsEOSEGrace: true,
             handler: { _ in },
             onEOSE: { eoseCount += 1 }
         )
@@ -1590,6 +1591,94 @@ final class NostrRelayManagerTests: XCTestCase {
         try context.sessionFactory.latestConnection(for: relaySlow)?.emitEOSE(subscriptionID: "eose-grace")
         try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(eoseCount, 1)
+    }
+
+    func test_eose_withoutGraceOptIn_waitsForSlowerRelayAndKeepsItsEvent() async throws {
+        let relayFast = "wss://eose-nograce-fast.example"
+        let relaySlow = "wss://eose-nograce-slow.example"
+        let context = makeContext(permission: .denied)
+        let manager = context.manager
+        var eoseCount = 0
+        var receivedIDs: [String] = []
+
+        // Like `NostrProfileStore.ensureProfiles`: close the REQ as soon as EOSE fires.
+        manager.subscribe(
+            filter: makeFilter(),
+            id: "eose-nograce",
+            relayUrls: [relayFast, relaySlow],
+            handler: { receivedIDs.append($0.id) },
+            onEOSE: {
+                eoseCount += 1
+                manager.unsubscribe(id: "eose-nograce")
+            }
+        )
+
+        let subscribed = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayFast)?.sentStrings.count == 1 &&
+            context.sessionFactory.latestConnection(for: relaySlow)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(subscribed)
+
+        // The fast relay has nothing stored. Without the opt-in no grace timer
+        // starts; running one, if it existed, would close the REQ early.
+        try context.sessionFactory.latestConnection(for: relayFast)?.emitEOSE(subscriptionID: "eose-nograce")
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertFalse(context.scheduler.scheduled.contains { $0.delay == TransportConfig.nostrSubscriptionEOSEGraceSeconds })
+        context.scheduler.runFirst(matchingDelay: TransportConfig.nostrSubscriptionEOSEGraceSeconds)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(eoseCount, 0)
+
+        // The slower relay answers inside the fallback window: its event still arrives.
+        let event = try makeSignedEvent(content: "only on the slower relay")
+        try context.sessionFactory.latestConnection(for: relaySlow)?.emitEventMessage(subscriptionID: "eose-nograce", event: event)
+        let delivered = await waitUntil { receivedIDs == [event.id] }
+        XCTAssertTrue(delivered)
+
+        try context.sessionFactory.latestConnection(for: relaySlow)?.emitEOSE(subscriptionID: "eose-nograce")
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+    }
+
+    func test_torParkedEOSECallback_keepsGraceOptInAfterPromotion() async throws {
+        let relayFast = "wss://tor-grace-fast.example"
+        let relaySlow = "wss://tor-grace-slow.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false
+        )
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "tor-grace",
+            relayUrls: [relayFast, relaySlow],
+            allowsEOSEGrace: true,
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
+
+        // Tor becomes ready: the parked callback becomes a tracker that keeps the opt-in.
+        context.torWaiter.resolve(true)
+        let subscribed = await waitUntil {
+            context.manager.debugPendingEOSECallbackCount == 0 &&
+            context.sessionFactory.latestConnection(for: relayFast)?.sentStrings.count == 1 &&
+            context.sessionFactory.latestConnection(for: relaySlow)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(subscribed)
+
+        try context.sessionFactory.latestConnection(for: relayFast)?.emitEOSE(subscriptionID: "tor-grace")
+        let graceScheduled = await waitUntil {
+            context.scheduler.scheduled.contains { $0.delay == TransportConfig.nostrSubscriptionEOSEGraceSeconds }
+        }
+        XCTAssertTrue(graceScheduled)
+        XCTAssertEqual(eoseCount, 0)
+
+        context.scheduler.runFirst(matchingDelay: TransportConfig.nostrSubscriptionEOSEGraceSeconds)
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
     }
 
     func test_eose_failedReqSendDoesNotStallTracker() async throws {
