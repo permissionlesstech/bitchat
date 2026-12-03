@@ -101,13 +101,25 @@ struct NostrProtocol {
         content: String,
         recipientPubkey: String,
         senderIdentity: NostrIdentity,
+        peerWireMode: NostrPeerWireMode? = nil,
+        rumorCreatedAt: Date = Date(),
         sharedKeyCacheGeneration: UInt64? = nil
     ) throws -> NostrEvent {
-        try createPrivateMessage(
+        if peerWireMode == .bitchatNIP44v2 {
+            return try createNIP17PrivateMessage(
+                content: content,
+                recipientPubkey: recipientPubkey,
+                senderIdentity: senderIdentity,
+                rumorCreatedAt: rumorCreatedAt,
+                sharedKeyCacheGeneration: sharedKeyCacheGeneration
+            )
+        }
+        return try createPrivateMessage(
             content: content,
             recipientPubkey: recipientPubkey,
             senderIdentity: senderIdentity,
             messageTags: [],
+            rumorCreatedAt: rumorCreatedAt,
             sharedKeyCacheGeneration: sharedKeyCacheGeneration
         )
     }
@@ -117,13 +129,14 @@ struct NostrProtocol {
         recipientPubkey: String,
         senderIdentity: NostrIdentity,
         messageTags: [[String]],
+        rumorCreatedAt: Date = Date(),
         sharedKeyCacheGeneration: UInt64? = nil
     ) throws -> NostrEvent {
         let expectedCacheGeneration = sharedKeyCacheGeneration ?? sharedKeyCache.currentGeneration()
         // 1. Create the rumor (unsigned inner event)
         let rumor = NostrEvent(
             pubkey: senderIdentity.publicKeyHex,
-            createdAt: Date(),
+            createdAt: rumorCreatedAt,
             kind: .dm,
             tags: messageTags,
             content: content
@@ -203,6 +216,7 @@ struct NostrProtocol {
         senderIdentity: NostrIdentity,
         originalMessageID: String? = nil,
         peerWireMode: NostrPeerWireMode? = nil,
+        rumorCreatedAt: Date = Date(),
         sharedKeyCacheGeneration: UInt64? = nil
     ) throws -> NostrEvent {
         var extraTags: [[String]] = []
@@ -218,6 +232,7 @@ struct NostrProtocol {
             senderIdentity: senderIdentity,
             extraRumorTags: extraTags,
             wrapRecipientPubkey: senderIdentity.publicKeyHex,
+            rumorCreatedAt: rumorCreatedAt,
             sharedKeyCacheGeneration: sharedKeyCacheGeneration
         )
     }

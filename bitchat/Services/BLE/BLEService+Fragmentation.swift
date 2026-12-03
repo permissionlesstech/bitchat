@@ -304,12 +304,16 @@ extension BLEService {
         }
     }
     
-    func handleFragment(_ packet: BitchatPacket, from peerID: PeerID, receivedFrom: PeerID? = nil) -> Bool {
+    func handleFragment(
+        _ packet: BitchatPacket,
+        from peerID: PeerID,
+        boundPeerID: PeerID? = nil
+    ) -> Bool {
         if DispatchQueue.getSpecific(key: messageQueueKey) != nil {
-            return fragmentHandler.handle(packet, from: peerID, receivedFrom: receivedFrom)
+            return fragmentHandler.handle(packet, from: peerID, boundPeerID: boundPeerID)
         } else {
             return onEngine {
-                fragmentHandler.handle(packet, from: peerID, receivedFrom: receivedFrom)
+                fragmentHandler.handle(packet, from: peerID, boundPeerID: boundPeerID)
             }
         }
     }
@@ -332,8 +336,8 @@ extension BLEService {
                     self.fragmentAssemblyBuffer.append(header, maxInFlightAssemblies: self.maxInFlightAssemblies)
                 }
             },
-            isAcceptedIngressPayload: { [weak self] packet, innerSender in
-                self?.isAcceptedIngressPayload(packet, from: innerSender) ?? false
+            isAcceptedIngressPayload: { [weak self] packet, validationPeerID in
+                self?.isAcceptedIngressPayload(packet, from: validationPeerID) ?? false
             },
             processReassembledPacket: { [weak self] packet, peerID in
                 self?.handleReceivedPacket(packet, from: peerID)

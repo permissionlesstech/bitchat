@@ -211,6 +211,44 @@ struct PeerListModelTests {
         #expect(fellBackToVoice)
     }
 
+    @Test func inboxSearchFindsReceivedFileByName() async throws {
+        let viewModel = makeViewModel()
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+        )
+
+        let peerID = PeerID(str: "00000000000000a2")
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        for (index, content) in [
+            "[file] 6F9619FF-8B86-4011-B42D-00C04FC964FF_porch.pdf",
+            "sent you the plans"
+        ].enumerated() {
+            viewModel.conversations.append(
+                BitchatMessage(
+                    id: "dm-file-\(index)",
+                    sender: "Lulose",
+                    content: content,
+                    timestamp: baseDate.addingTimeInterval(Double(index)),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peerID
+                ),
+                to: .directPeer(peerID)
+            )
+        }
+        let hasTextRow = await TestHelpers.waitUntil({
+            model.inboxRows.first(where: { $0.peerID == peerID })?.subtitle == "sent you the plans"
+        }, timeout: TestConstants.settleTimeout)
+        try #require(hasTextRow)
+
+        // The row shows the matching message as "File", found by the file name.
+        let fileSearch = model.filteredInboxRows(matching: "porch")
+        #expect(fileSearch.first(where: { $0.peerID == peerID })?.subtitle == "File")
+        #expect(model.filteredInboxRows(matching: "6F9619FF").isEmpty)
+    }
+
     @Test func groupInboxPreviewFormatsSenderReactionAndMedia() async throws {
         let viewModel = makeViewModel()
         let model = PeerListModel(

@@ -72,6 +72,28 @@ struct ComposerDraftStoreTests {
         }
     }
 
+    @Test func privateDraftAndReplyFollowPeerAcrossBothHandoffs() {
+        let model = ComposerDraftModel()
+        let stable = PeerID(hexData: Data(repeating: 0x83, count: 32))
+        let short = stable.toShort()
+        let reply = MessageReplyTarget(messageID: "original", sender: "Pat", content: "Meet here?")
+        model.switchPrivateDraft(from: nil, to: short, fingerprint: nil, channel: .mesh)
+        model.replaceText("On my way")
+        model.setReplyTarget(reply)
+
+        model.switchPrivateDraft(from: short, to: stable, fingerprint: nil, channel: .mesh)
+        #expect(model.messageText == "On my way")
+        #expect(model.replyTarget == reply)
+        model.switchPrivateDraft(from: stable, to: short, fingerprint: nil, channel: .mesh)
+        #expect(model.messageText == "On my way")
+        #expect(model.replyTarget == reply)
+
+        let other = PeerID(hexData: Data(repeating: 0x72, count: 32))
+        model.switchPrivateDraft(from: short, to: other, fingerprint: nil, channel: .mesh)
+        #expect(model.messageText.isEmpty)
+        #expect(model.replyTarget == nil)
+    }
+
     @Test func resetClearsAllDrafts() async {
         await withCleanStore {
             ComposerDraftStore.save("keep quiet", for: .mesh)

@@ -272,6 +272,23 @@ struct LocalPrekeyStoreTests {
         #expect(second.privateKey(for: prekeys[0].id) != nil)
     }
 
+    @Test func futureStampDoesNotKeepAConsumedPrekeyOpen() {
+        let clock = Clock(Date(timeIntervalSince1970: 10_000))
+        let store = makeStore(clock: clock)
+        let (prekeys, _) = store.currentBundlePrekeys()
+        let id = prekeys[0].id
+        store.markConsumed(id)
+        // Clock steps behind the consumed stamp. A negative age used to
+        // keep the private key until wall time caught the stamp.
+        // Sixty seconds ahead is allowed device skew, not a dead batch.
+        clock.now = Date(timeIntervalSince1970: 9_940)
+        #expect(store.privateKey(for: id) != nil)
+        clock.now = Date(timeIntervalSince1970: 9_000)
+        #expect(store.privateKey(for: id) == nil)
+        store.replenishIfNeeded()
+        #expect(store.privateKey(for: id) == nil)
+    }
+
     @Test func wipeRemovesEverything() {
         let keychain = MockKeychain()
         let store = LocalPrekeyStore(keychain: keychain)

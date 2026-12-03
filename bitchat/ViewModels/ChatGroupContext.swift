@@ -56,8 +56,12 @@ protocol ChatGroupContext: AnyObject {
     func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID)
     func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID)
     func broadcastGroupMessagePayload(_ payload: Data)
-    func sendGroupInviteViaNostr(_ payload: Data, to peerID: PeerID)
-    func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String)
+    func sendGroupStateViaNostrConfirmed(
+        _ payload: Data,
+        kind: GroupStore.PendingKeyDelivery.Kind,
+        to member: GroupMember,
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
+    )
     func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID)
     func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String)
     func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID)
@@ -103,8 +107,12 @@ extension ChatGroupContext {
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nil }
     func isNostrDMRelayConnected() -> Bool { true }
-    func sendGroupInviteViaNostr(_ payload: Data, to peerID: PeerID) {}
-    func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {}
+    func sendGroupStateViaNostrConfirmed(
+        _ payload: Data,
+        kind: GroupStore.PendingKeyDelivery.Kind,
+        to member: GroupMember,
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
+    ) { completion(false) }
     func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {}
     func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {}
     func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) {}
@@ -285,12 +293,18 @@ extension ChatViewModel: ChatGroupContext {
         groupTransport?.broadcastGroupMessage(payload)
     }
 
-    func sendGroupInviteViaNostr(_ payload: Data, to peerID: PeerID) {
-        messageRouter.nostrTransport?.sendGroupInvite(payload, to: peerID)
-    }
-
-    func sendGroupInviteViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
-        messageRouter.nostrTransport?.sendGroupInvite(payload, toPubkeyHex: pubkeyHex)
+    func sendGroupStateViaNostrConfirmed(
+        _ payload: Data,
+        kind: GroupStore.PendingKeyDelivery.Kind,
+        to member: GroupMember,
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        guard let transport = messageRouter.nostrTransport,
+              let recipientHex = resolvedNostrPubkeyHex(for: member) else {
+            completion(false)
+            return
+        }
+        transport.sendGroupPacketConfirmed(payload, toPubkeyHex: recipientHex, stateKind: kind, completion: completion)
     }
 
     func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {
@@ -318,7 +332,7 @@ extension ChatViewModel: ChatGroupContext {
             completion(false)
             return
         }
-        nostrTransport.sendGroupMessageConfirmed(payload, toPubkeyHex: pubkeyHex, completion: completion)
+        nostrTransport.sendGroupPacketConfirmed(payload, toPubkeyHex: pubkeyHex, completion: completion)
     }
 
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {

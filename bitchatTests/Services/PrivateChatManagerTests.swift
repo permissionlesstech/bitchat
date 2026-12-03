@@ -162,9 +162,17 @@ struct PrivateChatManagerTests {
             )
         }
 
+        store.append(
+            BitchatMessage(id: "system-row", sender: "system", content: "notice", timestamp: Date(),
+                           isRelay: false, isPrivate: true),
+            to: .directPeer(stablePeerID)
+        )
+        manager.startChat(with: stablePeerID)
         _ = manager.consolidateMessages(for: peerID, persistedReadReceipts: [])
 
+        #expect(manager.selectedPeer == peerID)
         let joined = manager.privateChats[peerID] ?? []
+        #expect(try #require(joined.first { $0.id == "system-row" }).senderPeerID == nil)
         #expect(joined.first { $0.id == "mine" }?.senderPeerID == transport.myPeerID)
         #expect(joined.first { $0.id == "theirs" }?.senderPeerID == peerID)
     }

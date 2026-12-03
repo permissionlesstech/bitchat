@@ -364,11 +364,11 @@ extension ChatViewModel {
             }
         }
 
-        // 3. External NIP-17 account DM peers without a Noise identity or geohash.
+        // 3. Peers known through the account mailbox without a Noise identity.
         for (peerID, rawPubkey) in nostrKeyMapping where peerID.isGeoDM && geoDMGeohashByPeerID[peerID] == nil {
             guard let pubkeyHex = FavoritesPersistenceService.nostrPubkeyHex(from: rawPubkey),
                   !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex),
-                  NostrPeerInteropStore.shared.mode(forPubkeyHex: pubkeyHex) == .standardNIP17Plaintext else {
+                  NostrPeerInteropStore.shared.accountDMMode(for: peerID, mappedPubkey: pubkeyHex, geohash: nil) != nil else {
                 continue
             }
             if routes[peerID] == nil {
@@ -413,7 +413,11 @@ extension ChatViewModel {
     /// activation alive when authorized hybrid Nostr activity exists.
     func syncDirectNostrRoutes() {
         let routes = computedDirectNostrRoutes()
-        messageRouter.nostrTransport?.updateAdditionalNostrRoutes(routes)
+        if let addedRoutes = messageRouter.nostrTransport?.updateAdditionalNostrRoutes(routes) {
+            for peerID in addedRoutes {
+                messageRouter.flushOutbox(for: peerID)
+            }
+        }
         let hasHybridNostr = shouldActivateHybridNostr(forRoutes: routes)
         if networkActivationAllowed && !TestEnvironment.isRunningTests {
             NetworkActivationService.shared.setHasNostrGroups(hasHybridNostr)

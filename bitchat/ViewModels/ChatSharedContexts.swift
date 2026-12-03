@@ -18,6 +18,27 @@ protocol ChatDirectMessageStoreContext: AnyObject {
     func markPrivateChatRead(_ peerID: PeerID)
 }
 
+@MainActor
+protocol ChatAccountConversationMigrationContext: AnyObject {
+    func privateMessages(for peerID: PeerID) -> [BitchatMessage]
+    func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID)
+    func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID)
+}
+
+extension ChatAccountConversationMigrationContext {
+    func migrateAccountConversation(from source: PeerID, to destination: PeerID, rewritingSenderPeerIDs: Bool = true) {
+        guard source != destination else { return }
+        let hasMessages = !privateMessages(for: source).isEmpty
+        migratePrivateChat(from: source, to: destination)
+        guard hasMessages, rewritingSenderPeerIDs else { return }
+        // Work on the merged timeline. Its existing copy may have a newer
+        // receipt than a duplicate that arrived on the other transport.
+        for message in privateMessages(for: destination) where message.senderPeerID == source {
+            upsertPrivateMessage(message.withSenderPeerID(destination), in: destination)
+        }
+    }
+}
+
 /// Shared geohash/Nostr identity lookup and blocking surface.
 @MainActor
 protocol ChatGeohashIdentityContext: AnyObject {

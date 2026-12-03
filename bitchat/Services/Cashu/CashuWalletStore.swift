@@ -1046,12 +1046,13 @@ final class CashuWalletStore: ObservableObject {
                 }
             }
             if !yToEntryID.isEmpty,
-               let states = try? await mintClient.checkStates(mintURL: first.mintURL, ys: Array(yToEntryID.keys)) {
+               let rawStates = try? await mintClient.checkStates(mintURL: first.mintURL, ys: Array(yToEntryID.keys)) {
                 guard wipeGeneration == gen else { return }
+                let states = CashuMintClient.normalizeCheckStates(rawStates)
                 var spentIDs = Set<String>()
                 var pendingAtMintIDs = Set<String>()
                 for (yHex, state) in states {
-                    guard let pid = yToEntryID[yHex.lowercased()] else { continue }
+                    guard let pid = yToEntryID[yHex] else { continue }
                     if state == .spent {
                         spentIDs.insert(pid)
                     } else if state == .pending {
@@ -1111,12 +1112,13 @@ final class CashuWalletStore: ObservableObject {
             }
             guard !yToProofID.isEmpty else { continue }
             do {
-                let states = try await mintClient.checkStates(mintURL: mintURL, ys: Array(yToProofID.keys))
+                let rawStates = try await mintClient.checkStates(mintURL: mintURL, ys: Array(yToProofID.keys))
                 guard wipeGeneration == gen else { return }
+                let states = CashuMintClient.normalizeCheckStates(rawStates)
                 var changed = false
                 var touchedTxIDs = Set<String>()
                 for (yHex, state) in states where state == .spent {
-                    if let pid = yToProofID[yHex.lowercased()],
+                    if let pid = yToProofID[yHex],
                        let idx = proofs.firstIndex(where: { $0.id == pid }) {
                         proofs[idx].status = .spent
                         if let txID = proofs[idx].sentTokenID {

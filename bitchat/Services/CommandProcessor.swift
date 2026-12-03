@@ -289,12 +289,14 @@ final class CommandProcessor {
     
     private func handleMessage(_ args: String) -> CommandResult {
         let parts = args.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
-        guard !parts.isEmpty else {
-            return .error(message: String(localized: "command.msg.usage", defaultValue: "usage: /msg @nickname [message]", comment: "Usage hint for /msg"))
-        }
-        
+        // split(omittingEmptySubsequences: false) always returns at least one
+        // element, so check the nickname itself for emptiness.
         let targetName = String(parts[0])
         let nickname = targetName.hasPrefix("@") ? String(targetName.dropFirst()) : targetName
+        
+        guard !nickname.isEmpty else {
+            return .error(message: String(localized: "command.msg.usage", defaultValue: "usage: /msg @nickname [message]", comment: "Usage hint for /msg"))
+        }
         
         guard let peerID = contextProvider?.getPeerIDForNickname(nickname) else {
             return .error(message: String(format: String(localized: "command.msg.not_found", defaultValue: "'%@' not found", comment: "Error when /msg can't resolve the nickname"), locale: .current, nickname))

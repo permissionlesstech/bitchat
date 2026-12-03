@@ -4,10 +4,34 @@
     "push.fallback.new_private_message": {
       "extractionState": "manual",
       "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "አዲስ የግል መልዕክት"
+          }
+        },
         "ar": {
           "stringUnit": {
             "state": "translated",
             "value": "رسالة خاصة جديدة"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yeni şəxsi mesaj"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Новае асабістае паведамленне"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ново лично съобщение"
           }
         },
         "bn": {
@@ -16,10 +40,34 @@
             "value": "নতুন ব্যক্তিগত বার্তা"
           }
         },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پەیامی تایبەتی نوێ"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nová soukromá zpráva"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ny privat besked"
+          }
+        },
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Neue private Nachricht"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Νέο προσωπικό μήνυμα"
           }
         },
         "en": {
@@ -34,10 +82,22 @@
             "value": "Nuevo mensaje privado"
           }
         },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nuevo mensaje privado"
+          }
+        },
         "fa": {
           "stringUnit": {
             "state": "translated",
             "value": "پیام خصوصی جدید"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uusi yksityisviesti"
           }
         },
         "fil": {
@@ -52,6 +112,18 @@
             "value": "Nouveau message privé"
           }
         },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "નવો ખાનગી મેસેજ"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sabon saƙon sirri"
+          }
+        },
         "he": {
           "stringUnit": {
             "state": "translated",
@@ -62,6 +134,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "नया निजी संदेश"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nova privatna poruka"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Új privát üzenet"
           }
         },
         "id": {
@@ -82,16 +166,64 @@
             "value": "新しいプライベートメッセージ"
           }
         },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ახალი პირადი შეტყობინება"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Жаңа жеке хабарлама"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "សារឯកជនថ្មី"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಹೊಸ ಖಾಸಗಿ ಸಂದೇಶ"
+          }
+        },
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "새 비공개 메시지"
           }
         },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "പുതിയ സ്വകാര്യ സന്ദേശം"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "नवीन खाजगी संदेश"
+          }
+        },
         "ms": {
           "stringUnit": {
             "state": "translated",
             "value": "Mesej peribadi baharu"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "သီးသန့်မက်ဆေ့ချ်အသစ်"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ny privat melding"
           }
         },
         "ne": {
@@ -106,16 +238,22 @@
             "value": "Nieuw privébericht"
           }
         },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਨਵਾਂ ਨਿੱਜੀ ਸੁਨੇਹਾ"
+          }
+        },
         "pl": {
           "stringUnit": {
             "state": "translated",
             "value": "Nowa wiadomość prywatna"
           }
         },
-        "pt": {
+        "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nova mensagem privada"
+            "value": "نوی خصوصي پیغام"
           }
         },
         "pt-BR": {
@@ -124,10 +262,34 @@
             "value": "Nova mensagem privada"
           }
         },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nova mensagem privada"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesaj privat nou"
+          }
+        },
         "ru": {
           "stringUnit": {
             "state": "translated",
             "value": "Новое личное сообщение"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "නව පෞද්ගලික පණිවිඩයක්"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нова приватна порука"
           }
         },
         "sv": {
@@ -136,10 +298,22 @@
             "value": "Nytt privat meddelande"
           }
         },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ujumbe mpya wa faragha"
+          }
+        },
         "ta": {
           "stringUnit": {
             "state": "translated",
             "value": "புதிய தனிப்பட்ட செய்தி"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "కొత్త ప్రైవేట్ సందేశం"
           }
         },
         "th": {
@@ -166,10 +340,22 @@
             "value": "نیا نجی پیغام"
           }
         },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yangi shaxsiy xabar"
+          }
+        },
         "vi": {
           "stringUnit": {
             "state": "translated",
             "value": "Tin nhắn riêng tư mới"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新私人訊息"
           }
         },
         "zh-Hans": {
@@ -189,10 +375,34 @@
     "push.preview.cashu_ecash": {
       "extractionState": "manual",
       "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ኢካሽ"
+          }
+        },
         "ar": {
           "stringUnit": {
             "state": "translated",
             "value": "نقد Cashu الإلكتروني"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu e-nağd"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Электронная наяўнасць Cashu"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu е-пари"
           }
         },
         "bn": {
@@ -201,10 +411,34 @@
             "value": "Cashu ই-ক্যাশ"
           }
         },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پارەی ئەلیکترۆنیی Cashu"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ecash"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ecash"
+          }
+        },
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Cashu E-Cash"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ηλεκτρονικά μετρητά Cashu"
           }
         },
         "en": {
@@ -219,10 +453,22 @@
             "value": "Ecash de Cashu"
           }
         },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ecash Cashu"
+          }
+        },
         "fa": {
           "stringUnit": {
             "state": "translated",
             "value": "پول الکترونیکی Cashu"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu-ecash"
           }
         },
         "fil": {
@@ -237,6 +483,18 @@
             "value": "Ecash Cashu"
           }
         },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ઇ-કેશ"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ecash"
+          }
+        },
         "he": {
           "stringUnit": {
             "state": "translated",
@@ -247,6 +505,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "Cashu ई-कैश"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ecash"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ecash"
           }
         },
         "id": {
@@ -267,16 +537,64 @@
             "value": "Cashu ecash"
           }
         },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ელექტრონული ფული"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu электрондық ақшасы"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "សាច់ប្រាក់អេឡិចត្រូនិក Cashu"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ಇ-ಕ್ಯಾಶ್"
+          }
+        },
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "Cashu ecash"
           }
         },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ഇ-ക്യാഷ്"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ई-कॅश"
+          }
+        },
         "ms": {
           "stringUnit": {
             "state": "translated",
             "value": "Cashu ecash"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu အီးကက်ရှ်"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu-ecash"
           }
         },
         "ne": {
@@ -291,16 +609,22 @@
             "value": "Cashu ecash"
           }
         },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ਈਕੈਸ਼"
+          }
+        },
         "pl": {
           "stringUnit": {
             "state": "translated",
             "value": "Cashu ecash"
           }
         },
-        "pt": {
+        "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "د Cashu برېښنايي نغدې"
           }
         },
         "pt-BR": {
@@ -309,10 +633,34 @@
             "value": "Cashu ecash"
           }
         },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ecash"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ecash Cashu"
+          }
+        },
         "ru": {
           "stringUnit": {
             "state": "translated",
             "value": "Cashu ecash"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu විද්‍යුත් මුදල්"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu е-кеш"
           }
         },
         "sv": {
@@ -321,10 +669,22 @@
             "value": "Cashu ecash"
           }
         },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ecash ya Cashu"
+          }
+        },
         "ta": {
           "stringUnit": {
             "state": "translated",
             "value": "Cashu ecash"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ఈక్యాష్"
           }
         },
         "th": {
@@ -351,10 +711,22 @@
             "value": "Cashu ecash"
           }
         },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu ecash"
+          }
+        },
         "vi": {
           "stringUnit": {
             "state": "translated",
             "value": "Cashu ecash"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu 電子現金"
           }
         },
         "zh-Hans": {
@@ -374,10 +746,34 @@
     "push.preview.encrypted_media": {
       "extractionState": "manual",
       "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የተመሰጠረ ሚዲያ"
+          }
+        },
         "ar": {
           "stringUnit": {
             "state": "translated",
             "value": "وسائط مشفرة"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Şifrələnmiş media"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Зашыфраваныя медыя"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Криптирана медия"
           }
         },
         "bn": {
@@ -386,10 +782,34 @@
             "value": "এনক্রিপ্ট করা মিডিয়া"
           }
         },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "میدیای شفرەکراو"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Šifrovaná média"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Krypterede medier"
+          }
+        },
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Verschlüsselte Medien"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Κρυπτογραφημένα πολυμέσα"
           }
         },
         "en": {
@@ -404,10 +824,22 @@
             "value": "Archivo multimedia cifrado"
           }
         },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archivo multimedia cifrado"
+          }
+        },
         "fa": {
           "stringUnit": {
             "state": "translated",
             "value": "رسانه رمزنگاری‌شده"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salattu media"
           }
         },
         "fil": {
@@ -422,6 +854,18 @@
             "value": "Média chiffré"
           }
         },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "એન્ક્રિપ્ટેડ મીડિયા"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fayil mai rufaffen sirri"
+          }
+        },
         "he": {
           "stringUnit": {
             "state": "translated",
@@ -432,6 +876,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "एन्क्रिप्टेड मीडिया"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Šifrirani medij"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Titkosított média"
           }
         },
         "id": {
@@ -452,16 +908,64 @@
             "value": "暗号化されたメディア"
           }
         },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "დაშიფრული მედია"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Шифрланған медиа"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មេឌៀដែលបានអ៊ិនគ្រីប"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಎನ್‌ಕ್ರಿಪ್ಟ್ ಮಾಡಿದ ಮಾಧ್ಯಮ"
+          }
+        },
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "암호화된 미디어"
           }
         },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "എൻക്രിപ്റ്റ് ചെയ്ത മീഡിയ"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "एन्क्रिप्ट केलेला मीडिया"
+          }
+        },
         "ms": {
           "stringUnit": {
             "state": "translated",
             "value": "Media disulitkan"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ကုဒ်ဝှက်မီဒီယာ"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Krypterte medier"
           }
         },
         "ne": {
@@ -476,16 +980,22 @@
             "value": "Versleutelde media"
           }
         },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਐਨਕ੍ਰਿਪਟਡ ਮੀਡੀਆ"
+          }
+        },
         "pl": {
           "stringUnit": {
             "state": "translated",
             "value": "Zaszyfrowane multimedia"
           }
         },
-        "pt": {
+        "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mídia encriptada"
+            "value": "کوډګذاري شوې رسنۍ"
           }
         },
         "pt-BR": {
@@ -494,10 +1004,34 @@
             "value": "Mídia criptografada"
           }
         },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mídia encriptada"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Media criptată"
+          }
+        },
         "ru": {
           "stringUnit": {
             "state": "translated",
             "value": "Зашифрованный медиафайл"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "සංකේතනය කළ මාධ්‍ය"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Шифровани медији"
           }
         },
         "sv": {
@@ -506,10 +1040,22 @@
             "value": "Krypterad media"
           }
         },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Midia iliyosimbwa fiche"
+          }
+        },
         "ta": {
           "stringUnit": {
             "state": "translated",
             "value": "மறைகுறியாக்கப்பட்ட ஊடகம்"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఎన్‌క్రిప్ట్ చేసిన మీడియా"
           }
         },
         "th": {
@@ -536,10 +1082,22 @@
             "value": "خفیہ کردہ میڈیا"
           }
         },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shifrlangan media"
+          }
+        },
         "vi": {
           "stringUnit": {
             "state": "translated",
             "value": "Phương tiện được mã hóa"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加密媒體"
           }
         },
         "zh-Hans": {
@@ -559,10 +1117,34 @@
     "push.preview.file": {
       "extractionState": "manual",
       "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ፋይል"
+          }
+        },
         "ar": {
           "stringUnit": {
             "state": "translated",
             "value": "ملف"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fayl"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Файл"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Файл"
           }
         },
         "bn": {
@@ -571,10 +1153,34 @@
             "value": "ফাইল"
           }
         },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پەڕگە"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soubor"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fil"
+          }
+        },
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Datei"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Αρχείο"
           }
         },
         "en": {
@@ -589,10 +1195,22 @@
             "value": "Archivo"
           }
         },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archivo"
+          }
+        },
         "fa": {
           "stringUnit": {
             "state": "translated",
             "value": "فایل"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tiedosto"
           }
         },
         "fil": {
@@ -607,6 +1225,18 @@
             "value": "Fichier"
           }
         },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ફાઇલ"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fayil"
+          }
+        },
         "he": {
           "stringUnit": {
             "state": "translated",
@@ -617,6 +1247,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "फ़ाइल"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Datoteka"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fájl"
           }
         },
         "id": {
@@ -637,16 +1279,64 @@
             "value": "ファイル"
           }
         },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ფაილი"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Файл"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ឯកសារ"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಫೈಲ್"
+          }
+        },
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "파일"
           }
         },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ഫയൽ"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "फाइल"
+          }
+        },
         "ms": {
           "stringUnit": {
             "state": "translated",
             "value": "Fail"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ဖိုင်"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fil"
           }
         },
         "ne": {
@@ -661,16 +1351,22 @@
             "value": "Bestand"
           }
         },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਫ਼ਾਈਲ"
+          }
+        },
         "pl": {
           "stringUnit": {
             "state": "translated",
             "value": "Plik"
           }
         },
-        "pt": {
+        "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ficheiro"
+            "value": "فایل"
           }
         },
         "pt-BR": {
@@ -679,10 +1375,34 @@
             "value": "Arquivo"
           }
         },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ficheiro"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fișier"
+          }
+        },
         "ru": {
           "stringUnit": {
             "state": "translated",
             "value": "Файл"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ගොනුව"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Датотека"
           }
         },
         "sv": {
@@ -691,10 +1411,22 @@
             "value": "Fil"
           }
         },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Faili"
+          }
+        },
         "ta": {
           "stringUnit": {
             "state": "translated",
             "value": "கோப்பு"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఫైల్"
           }
         },
         "th": {
@@ -721,10 +1453,22 @@
             "value": "فائل"
           }
         },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fayl"
+          }
+        },
         "vi": {
           "stringUnit": {
             "state": "translated",
             "value": "Tệp"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "檔案"
           }
         },
         "zh-Hans": {
@@ -744,10 +1488,34 @@
     "push.preview.group_invitation": {
       "extractionState": "manual",
       "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የቡድን ግብዣ"
+          }
+        },
         "ar": {
           "stringUnit": {
             "state": "translated",
             "value": "دعوة إلى مجموعة"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Qrup dəvəti"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Запрашэнне ў групу"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Покана за група"
           }
         },
         "bn": {
@@ -756,10 +1524,34 @@
             "value": "গ্রুপ আমন্ত্রণ"
           }
         },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "بانگهێشتی گرووپ"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pozvánka do skupiny"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gruppeinvitation"
+          }
+        },
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Gruppeneinladung"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Πρόσκληση σε ομάδα"
           }
         },
         "en": {
@@ -774,10 +1566,22 @@
             "value": "Invitación de grupo"
           }
         },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invitación a un grupo"
+          }
+        },
         "fa": {
           "stringUnit": {
             "state": "translated",
             "value": "دعوت به گروه"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ryhmäkutsu"
           }
         },
         "fil": {
@@ -792,6 +1596,18 @@
             "value": "Invitation à un groupe"
           }
         },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ગ્રુપ આમંત્રણ"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gayyatar ƙungiya"
+          }
+        },
         "he": {
           "stringUnit": {
             "state": "translated",
@@ -802,6 +1618,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "समूह आमंत्रण"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pozivnica u grupu"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Csoportmeghívó"
           }
         },
         "id": {
@@ -822,16 +1650,64 @@
             "value": "グループへの招待"
           }
         },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ჯგუფის მოწვევა"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Топ шақыруы"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ការអញ្ជើញចូលក្រុម"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಗುಂಪು ಆಹ್ವಾನ"
+          }
+        },
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "그룹 초대"
           }
         },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ഗ്രൂപ്പ് ക്ഷണം"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ग्रुप निमंत्रण"
+          }
+        },
         "ms": {
           "stringUnit": {
             "state": "translated",
             "value": "Jemputan kumpulan"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အုပ်စုဖိတ်ခေါ်မှု"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gruppeinvitasjon"
           }
         },
         "ne": {
@@ -846,16 +1722,22 @@
             "value": "Groepsuitnodiging"
           }
         },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਗਰੁੱਪ ਸੱਦਾ"
+          }
+        },
         "pl": {
           "stringUnit": {
             "state": "translated",
             "value": "Zaproszenie do grupy"
           }
         },
-        "pt": {
+        "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "Convite de grupo"
+            "value": "د ډلې بلنه"
           }
         },
         "pt-BR": {
@@ -864,10 +1746,34 @@
             "value": "Convite de grupo"
           }
         },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Convite de grupo"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invitație în grup"
+          }
+        },
         "ru": {
           "stringUnit": {
             "state": "translated",
             "value": "Приглашение в группу"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "කණ්ඩායම් ආරාධනාව"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Позив у групу"
           }
         },
         "sv": {
@@ -876,10 +1782,22 @@
             "value": "Gruppinbjudan"
           }
         },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mwaliko wa kikundi"
+          }
+        },
         "ta": {
           "stringUnit": {
             "state": "translated",
             "value": "குழு அழைப்பு"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "గ్రూప్ ఆహ్వానం"
           }
         },
         "th": {
@@ -906,10 +1824,22 @@
             "value": "گروپ کی دعوت"
           }
         },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guruhga taklif"
+          }
+        },
         "vi": {
           "stringUnit": {
             "state": "translated",
             "value": "Lời mời vào nhóm"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "群組邀請"
           }
         },
         "zh-Hans": {
@@ -929,10 +1859,34 @@
     "push.preview.new_group_message": {
       "extractionState": "manual",
       "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "አዲስ የቡድን መልዕክት"
+          }
+        },
         "ar": {
           "stringUnit": {
             "state": "translated",
             "value": "رسالة جماعية جديدة"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yeni qrup mesajı"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Новае паведамленне ў групе"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ново групово съобщение"
           }
         },
         "bn": {
@@ -941,10 +1895,34 @@
             "value": "নতুন গ্রুপ বার্তা"
           }
         },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پەیامی گرووپی نوێ"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nová skupinová zpráva"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ny gruppebesked"
+          }
+        },
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Neue Gruppennachricht"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Νέο ομαδικό μήνυμα"
           }
         },
         "en": {
@@ -959,10 +1937,22 @@
             "value": "Nuevo mensaje de grupo"
           }
         },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nuevo mensaje grupal"
+          }
+        },
         "fa": {
           "stringUnit": {
             "state": "translated",
             "value": "پیام گروهی جدید"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uusi ryhmäviesti"
           }
         },
         "fil": {
@@ -977,6 +1967,18 @@
             "value": "Nouveau message de groupe"
           }
         },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "નવો ગ્રુપ મેસેજ"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sabon saƙon ƙungiya"
+          }
+        },
         "he": {
           "stringUnit": {
             "state": "translated",
@@ -987,6 +1989,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "नया समूह संदेश"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nova grupna poruka"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Új csoportos üzenet"
           }
         },
         "id": {
@@ -1007,16 +2021,64 @@
             "value": "新しいグループメッセージ"
           }
         },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ახალი ჯგუფური შეტყობინება"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Жаңа топтық хабарлама"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "សារក្រុមថ្មី"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಹೊಸ ಗುಂಪು ಸಂದೇಶ"
+          }
+        },
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "새 그룹 메시지"
           }
         },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "പുതിയ ഗ്രൂപ്പ് സന്ദേശം"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "नवीन ग्रुप संदेश"
+          }
+        },
         "ms": {
           "stringUnit": {
             "state": "translated",
             "value": "Mesej kumpulan baharu"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အုပ်စုမက်ဆေ့ချ်အသစ်"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ny gruppemelding"
           }
         },
         "ne": {
@@ -1031,16 +2093,22 @@
             "value": "Nieuw groepsbericht"
           }
         },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਨਵਾਂ ਗਰੁੱਪ ਸੁਨੇਹਾ"
+          }
+        },
         "pl": {
           "stringUnit": {
             "state": "translated",
             "value": "Nowa wiadomość grupowa"
           }
         },
-        "pt": {
+        "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nova mensagem de grupo"
+            "value": "نوی ډله‌ییز پیغام"
           }
         },
         "pt-BR": {
@@ -1049,10 +2117,34 @@
             "value": "Nova mensagem de grupo"
           }
         },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nova mensagem de grupo"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesaj nou de grup"
+          }
+        },
         "ru": {
           "stringUnit": {
             "state": "translated",
             "value": "Новое сообщение в группе"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "නව කණ්ඩායම් පණිවිඩයක්"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нова групна порука"
           }
         },
         "sv": {
@@ -1061,10 +2153,22 @@
             "value": "Nytt gruppmeddelande"
           }
         },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ujumbe mpya wa kikundi"
+          }
+        },
         "ta": {
           "stringUnit": {
             "state": "translated",
             "value": "புதிய குழு செய்தி"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "కొత్త గ్రూప్ సందేశం"
           }
         },
         "th": {
@@ -1091,10 +2195,22 @@
             "value": "نیا گروپ پیغام"
           }
         },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yangi guruh xabari"
+          }
+        },
         "vi": {
           "stringUnit": {
             "state": "translated",
             "value": "Tin nhắn nhóm mới"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新群組訊息"
           }
         },
         "zh-Hans": {
@@ -1114,10 +2230,34 @@
     "push.preview.new_media_message": {
       "extractionState": "manual",
       "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "አዲስ የሚዲያ መልዕክት"
+          }
+        },
         "ar": {
           "stringUnit": {
             "state": "translated",
             "value": "رسالة وسائط جديدة"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yeni media mesajı"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Новае медыяпаведамленне"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ново медийно съобщение"
           }
         },
         "bn": {
@@ -1126,10 +2266,34 @@
             "value": "নতুন মিডিয়া বার্তা"
           }
         },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پەیامی نوێی میدیا"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nová zpráva s médii"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ny mediebesked"
+          }
+        },
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Neue Mediennachricht"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Νέο μήνυμα πολυμέσων"
           }
         },
         "en": {
@@ -1144,10 +2308,22 @@
             "value": "Nuevo mensaje multimedia"
           }
         },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nuevo mensaje multimedia"
+          }
+        },
         "fa": {
           "stringUnit": {
             "state": "translated",
             "value": "پیام رسانه‌ای جدید"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uusi mediaviesti"
           }
         },
         "fil": {
@@ -1162,6 +2338,18 @@
             "value": "Nouveau message multimédia"
           }
         },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "નવો મીડિયા મેસેજ"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sabon saƙon hoto ko sauti"
+          }
+        },
         "he": {
           "stringUnit": {
             "state": "translated",
@@ -1172,6 +2360,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "नया मीडिया संदेश"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nova medijska poruka"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Új médiaüzenet"
           }
         },
         "id": {
@@ -1192,16 +2392,64 @@
             "value": "新しいメディアメッセージ"
           }
         },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ახალი მედია შეტყობინება"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Жаңа медиа хабарлама"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "សារមេឌៀថ្មី"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಹೊಸ ಮಾಧ್ಯಮ ಸಂದೇಶ"
+          }
+        },
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "새 미디어 메시지"
           }
         },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "പുതിയ മീഡിയ സന്ദേശം"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "नवीन मीडिया संदेश"
+          }
+        },
         "ms": {
           "stringUnit": {
             "state": "translated",
             "value": "Mesej media baharu"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "မီဒီယာမက်ဆေ့ချ်အသစ်"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ny mediemelding"
           }
         },
         "ne": {
@@ -1216,16 +2464,22 @@
             "value": "Nieuw mediabericht"
           }
         },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਨਵਾਂ ਮੀਡੀਆ ਸੁਨੇਹਾ"
+          }
+        },
         "pl": {
           "stringUnit": {
             "state": "translated",
             "value": "Nowa wiadomość multimedialna"
           }
         },
-        "pt": {
+        "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nova mensagem multimédia"
+            "value": "نوی رسنیز پیغام"
           }
         },
         "pt-BR": {
@@ -1234,10 +2488,34 @@
             "value": "Nova mensagem de mídia"
           }
         },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nova mensagem multimédia"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesaj media nou"
+          }
+        },
         "ru": {
           "stringUnit": {
             "state": "translated",
             "value": "Новое медиасообщение"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "නව මාධ්‍ය පණිවිඩයක්"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нова медијска порука"
           }
         },
         "sv": {
@@ -1246,10 +2524,22 @@
             "value": "Nytt mediameddelande"
           }
         },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ujumbe mpya wa midia"
+          }
+        },
         "ta": {
           "stringUnit": {
             "state": "translated",
             "value": "புதிய ஊடகச் செய்தி"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "కొత్త మీడియా సందేశం"
           }
         },
         "th": {
@@ -1276,10 +2566,22 @@
             "value": "نیا میڈیا پیغام"
           }
         },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yangi media xabar"
+          }
+        },
         "vi": {
           "stringUnit": {
             "state": "translated",
             "value": "Tin nhắn phương tiện mới"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新媒體訊息"
           }
         },
         "zh-Hans": {
@@ -1299,10 +2601,34 @@
     "push.preview.photo": {
       "extractionState": "manual",
       "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ፎቶ"
+          }
+        },
         "ar": {
           "stringUnit": {
             "state": "translated",
             "value": "صورة"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Foto"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Фота"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Снимка"
           }
         },
         "bn": {
@@ -1311,10 +2637,34 @@
             "value": "ছবি"
           }
         },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "وێنە"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fotka"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Foto"
+          }
+        },
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Foto"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Φωτογραφία"
           }
         },
         "en": {
@@ -1329,10 +2679,22 @@
             "value": "Foto"
           }
         },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Foto"
+          }
+        },
         "fa": {
           "stringUnit": {
             "state": "translated",
             "value": "عکس"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kuva"
           }
         },
         "fil": {
@@ -1347,6 +2709,18 @@
             "value": "Photo"
           }
         },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ફોટો"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hoto"
+          }
+        },
         "he": {
           "stringUnit": {
             "state": "translated",
@@ -1357,6 +2731,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "फ़ोटो"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fotografija"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fénykép"
           }
         },
         "id": {
@@ -1377,16 +2763,64 @@
             "value": "写真"
           }
         },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ფოტო"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Фото"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "រូបភាព"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಫೋಟೋ"
+          }
+        },
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "사진"
           }
         },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ഫോട്ടോ"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "फोटो"
+          }
+        },
         "ms": {
           "stringUnit": {
             "state": "translated",
             "value": "Foto"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ဓာတ်ပုံ"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bilde"
           }
         },
         "ne": {
@@ -1401,16 +2835,22 @@
             "value": "Foto"
           }
         },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਫ਼ੋਟੋ"
+          }
+        },
         "pl": {
           "stringUnit": {
             "state": "translated",
             "value": "Zdjęcie"
           }
         },
-        "pt": {
+        "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "Foto"
+            "value": "انځور"
           }
         },
         "pt-BR": {
@@ -1419,10 +2859,34 @@
             "value": "Foto"
           }
         },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Foto"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fotografie"
+          }
+        },
         "ru": {
           "stringUnit": {
             "state": "translated",
             "value": "Фото"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ඡායාරූපය"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Фотографија"
           }
         },
         "sv": {
@@ -1431,10 +2895,22 @@
             "value": "Foto"
           }
         },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Picha"
+          }
+        },
         "ta": {
           "stringUnit": {
             "state": "translated",
             "value": "புகைப்படம்"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఫోటో"
           }
         },
         "th": {
@@ -1461,10 +2937,22 @@
             "value": "تصویر"
           }
         },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rasm"
+          }
+        },
         "vi": {
           "stringUnit": {
             "state": "translated",
             "value": "Ảnh"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相片"
           }
         },
         "zh-Hans": {
@@ -1484,10 +2972,34 @@
     "push.preview.voice_message": {
       "extractionState": "manual",
       "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የድምፅ መልዕክት"
+          }
+        },
         "ar": {
           "stringUnit": {
             "state": "translated",
             "value": "رسالة صوتية"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Səsli mesaj"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Галасавое паведамленне"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Гласово съобщение"
           }
         },
         "bn": {
@@ -1496,10 +3008,34 @@
             "value": "ভয়েস বার্তা"
           }
         },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پەیامی دەنگی"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hlasová zpráva"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Talebesked"
+          }
+        },
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Sprachnachricht"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Φωνητικό μήνυμα"
           }
         },
         "en": {
@@ -1514,10 +3050,22 @@
             "value": "Mensaje de voz"
           }
         },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mensaje de voz"
+          }
+        },
         "fa": {
           "stringUnit": {
             "state": "translated",
             "value": "پیام صوتی"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ääniviesti"
           }
         },
         "fil": {
@@ -1532,6 +3080,18 @@
             "value": "Message vocal"
           }
         },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "વૉઇસ મેસેજ"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saƙon murya"
+          }
+        },
         "he": {
           "stringUnit": {
             "state": "translated",
@@ -1542,6 +3102,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "वॉइस संदेश"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Glasovna poruka"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hangüzenet"
           }
         },
         "id": {
@@ -1562,16 +3134,64 @@
             "value": "ボイスメッセージ"
           }
         },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ხმოვანი შეტყობინება"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Дауыстық хабарлама"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "សារសំឡេង"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಧ್ವನಿ ಸಂದೇಶ"
+          }
+        },
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "음성 메시지"
           }
         },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ശബ്ദ സന്ദേശം"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "व्हॉइस संदेश"
+          }
+        },
         "ms": {
           "stringUnit": {
             "state": "translated",
             "value": "Mesej suara"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အသံမက်ဆေ့ချ်"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Talemelding"
           }
         },
         "ne": {
@@ -1586,16 +3206,22 @@
             "value": "Spraakbericht"
           }
         },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਵੌਇਸ ਸੁਨੇਹਾ"
+          }
+        },
         "pl": {
           "stringUnit": {
             "state": "translated",
             "value": "Wiadomość głosowa"
           }
         },
-        "pt": {
+        "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mensagem de voz"
+            "value": "غږیز پیغام"
           }
         },
         "pt-BR": {
@@ -1604,10 +3230,34 @@
             "value": "Mensagem de voz"
           }
         },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mensagem de voz"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesaj vocal"
+          }
+        },
         "ru": {
           "stringUnit": {
             "state": "translated",
             "value": "Голосовое сообщение"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "හඬ පණිවිඩය"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Гласовна порука"
           }
         },
         "sv": {
@@ -1616,10 +3266,22 @@
             "value": "Röstmeddelande"
           }
         },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ujumbe wa sauti"
+          }
+        },
         "ta": {
           "stringUnit": {
             "state": "translated",
             "value": "குரல் செய்தி"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "వాయిస్ సందేశం"
           }
         },
         "th": {
@@ -1646,10 +3308,22 @@
             "value": "صوتی پیغام"
           }
         },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ovozli xabar"
+          }
+        },
         "vi": {
           "stringUnit": {
             "state": "translated",
             "value": "Tin nhắn thoại"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "語音訊息"
           }
         },
         "zh-Hans": {

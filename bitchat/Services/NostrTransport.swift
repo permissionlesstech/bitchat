@@ -414,7 +414,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// key exchanges and shared encrypted private groups. Values may be `npub1...`
     /// or 64-char hex and are normalized before storage.
     @MainActor
-    func updateAdditionalNostrRoutes(_ routes: [PeerID: String]) {
+    @discardableResult
+    func updateAdditionalNostrRoutes(_ routes: [PeerID: String]) -> Set<PeerID> {
         var normalized: [PeerID: String] = [:]
         normalized.reserveCapacity(routes.count * 2)
         for (peerID, rawKey) in routes {
@@ -425,8 +426,12 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 normalized[short] = npub
             }
         }
-        queue.sync(flags: .barrier) {
+        return queue.sync(flags: .barrier) {
+            let changed = normalized.compactMap { peerID, npub in
+                self.additionalReachableNpubs[peerID] == npub ? nil : peerID.toShort()
+            }
             self.additionalReachableNpubs = normalized
+            return Set(changed)
         }
     }
 
@@ -486,17 +491,31 @@ final class NostrTransport: Transport, @unchecked Sendable {
     // defaults defined in `extension Transport`.
 
     func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String) {
+        sendPrivateMessageConfirmed(content, to: peerID, messageID: messageID, timestamp: nil) { [weak self] accepted, _ in
+            self?.onPrivateMessageSendResult?(messageID, peerID, accepted)
+        }
+    }
+
+    /// Returns the relay result and the recipient npub when the wire format
+    /// supports a subsequent BitChat delivery receipt.
+    func sendPrivateMessageConfirmed(
+        _ content: String,
+        to peerID: PeerID,
+        messageID: String,
+        timestamp: Date?,
+        completion: @escaping @MainActor @Sendable (_ accepted: Bool, _ receiptNpub: String?) -> Void
+    ) {
         let generation = dependencies.ackPacer.currentGeneration()
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else {
-                onPrivateMessageSendResult?(messageID, peerID, false)
+                completion(false, nil)
                 return
             }
             guard let recipientNpub = resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
                   let senderIdentity = try? dependencies.currentIdentity() else {
-                onPrivateMessageSendResult?(messageID, peerID, false)
+                completion(false, nil)
                 return
             }
             SecureLogger.debug("NostrTransport: preparing PM to \(recipientNpub.prefix(16))… id=\(messageID.prefix(8))…", category: .nostr)
@@ -505,26 +524,35 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 sendNIP17PlaintextConfirmed(
                     content: content,
                     messageID: messageID,
+                    timestamp: timestamp,
                     recipientHex: recipientHex,
                     senderIdentity: senderIdentity,
                     expectedGeneration: generation
-                ) { [weak self] accepted in
-                    self?.onPrivateMessageSendResult?(messageID, peerID, accepted)
+                ) { accepted in
+                    completion(accepted, nil)
                 }
                 return
             }
-            guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: content, messageID: messageID, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
+            let createdAt = timestamp ?? Date()
+            guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(
+                content: content,
+                messageID: messageID,
+                recipientPeerID: peerID,
+                senderPeerID: senderPeerID,
+                timestamp: createdAt
+            ) else {
                 SecureLogger.error("NostrTransport: failed to embed PM packet", category: .nostr)
-                onPrivateMessageSendResult?(messageID, peerID, false)
+                completion(false, nil)
                 return
             }
             sendWrappedMessageConfirmed(
                 content: embedded,
                 recipientHex: recipientHex,
                 senderIdentity: senderIdentity,
+                rumorCreatedAt: createdAt,
                 expectedGeneration: generation
             ) { [weak self] accepted in
-                self?.onPrivateMessageSendResult?(messageID, peerID, accepted)
+                completion(accepted, recipientNpub)
                 if accepted {
                     self?.sendMultiDeviceSelfCopyIfLinked(
                         content: content,
@@ -532,6 +560,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                         peerRecipientHex: recipientHex,
                         senderIdentity: senderIdentity,
                         peerWireMode: wireMode ?? .bitchatLegacyV2,
+                        rumorCreatedAt: createdAt,
                         expectedGeneration: generation
                     )
                 }
@@ -647,9 +676,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// only after at least one relay explicitly accepts the gift wrap via
     /// NIP-01 `OK`. Used by `ChatGroupCoordinator`'s durable group outbox so
     /// offline/disconnected sends stay queued until confirmed.
-    func sendGroupMessageConfirmed(
+    func sendGroupPacketConfirmed(
         _ payload: Data,
         toPubkeyHex recipientHex: String,
+        stateKind: GroupStore.PendingKeyDelivery.Kind? = nil,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let generation = dependencies.ackPacer.currentGeneration()
@@ -670,12 +700,23 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 return
             }
             let recipientPeerID = PeerID(nostr_: normalized)
-            guard let embedded = NostrEmbeddedBitChat.encodeGroupMessageForNostr(
-                payload: payload,
-                recipientPeerID: recipientPeerID,
-                senderPeerID: senderPeerID
-            ) else {
-                SecureLogger.error("NostrTransport: failed to embed confirmed group message packet", category: .nostr)
+            let encoded: String?
+            if let stateKind {
+                encoded = NostrEmbeddedBitChat.encodeGroupStateForNostr(
+                    type: stateKind == .invite ? .groupInvite : .groupKeyUpdate,
+                    payload: payload,
+                    recipientPeerID: recipientPeerID,
+                    senderPeerID: senderPeerID
+                )
+            } else {
+                encoded = NostrEmbeddedBitChat.encodeGroupMessageForNostr(
+                    payload: payload,
+                    recipientPeerID: recipientPeerID,
+                    senderPeerID: senderPeerID
+                )
+            }
+            guard let embedded = encoded else {
+                SecureLogger.error("NostrTransport: failed to embed confirmed group packet", category: .nostr)
                 completion(false)
                 return
             }
@@ -871,6 +912,7 @@ extension NostrTransport {
         content: String,
         recipientHex: String,
         senderIdentity: NostrIdentity,
+        rumorCreatedAt: Date = Date(),
         registerPending: Bool = false,
         isolationContext: TorURLSession.IsolationContext = .nostrDM,
         expectedGeneration: UInt64? = nil,
@@ -884,6 +926,8 @@ extension NostrTransport {
                 content: content,
                 recipientPubkey: recipientHex,
                 senderIdentity: senderIdentity,
+                peerWireMode: dependencies.peerInteropStore.mode(forPubkeyHex: recipientHex),
+                rumorCreatedAt: rumorCreatedAt,
                 sharedKeyCacheGeneration: keyCacheGeneration
             ) else {
                 SecureLogger.error("NostrTransport: failed to build \(confirmedCompletion != nil ? "confirmed " : "")Nostr event", category: .nostr)
@@ -916,13 +960,14 @@ extension NostrTransport {
     private func sendNIP17PlaintextConfirmed(
         content: String,
         messageID: String,
+        timestamp: Date?,
         recipientHex: String,
         senderIdentity: NostrIdentity,
         expectedGeneration: UInt64,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let rumorKey = "\(senderIdentity.publicKeyHex):\(recipientHex.lowercased()):\(messageID)"
-        let rumorCreatedAt = resolveNIP17RumorCreatedAt(for: rumorKey, expectedGeneration: expectedGeneration)
+        let rumorCreatedAt = timestamp ?? resolveNIP17RumorCreatedAt(for: rumorKey, expectedGeneration: expectedGeneration)
 
         let dependencies = self.dependencies
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
@@ -931,6 +976,7 @@ extension NostrTransport {
                 content: content,
                 recipientPubkey: recipientHex,
                 senderIdentity: senderIdentity,
+                extraRumorTags: [["bitchat-mid", messageID]],
                 rumorCreatedAt: rumorCreatedAt,
                 sharedKeyCacheGeneration: keyCacheGeneration
             ) else {
@@ -955,6 +1001,7 @@ extension NostrTransport {
                             peerRecipientHex: recipientHex,
                             senderIdentity: senderIdentity,
                             peerWireMode: .standardNIP17Plaintext,
+                            rumorCreatedAt: rumorCreatedAt,
                             expectedGeneration: expectedGeneration
                         )
                     }
@@ -970,6 +1017,7 @@ extension NostrTransport {
         peerRecipientHex: String,
         senderIdentity: NostrIdentity,
         peerWireMode: NostrPeerWireMode,
+        rumorCreatedAt: Date,
         expectedGeneration: UInt64
     ) {
         guard shouldPublishMultiDeviceSelfCopies?() == true else { return }
@@ -982,6 +1030,7 @@ extension NostrTransport {
                 senderIdentity: senderIdentity,
                 originalMessageID: messageID,
                 peerWireMode: peerWireMode,
+                rumorCreatedAt: rumorCreatedAt,
                 sharedKeyCacheGeneration: keyCacheGeneration
             ) else { return }
             await MainActor.run {
@@ -997,6 +1046,7 @@ extension NostrTransport {
         content: String,
         recipientHex: String,
         senderIdentity: NostrIdentity,
+        rumorCreatedAt: Date = Date(),
         registerPending: Bool = false,
         isolationContext: TorURLSession.IsolationContext = .nostrDM,
         expectedGeneration: UInt64,
@@ -1006,6 +1056,7 @@ extension NostrTransport {
             content: content,
             recipientHex: recipientHex,
             senderIdentity: senderIdentity,
+            rumorCreatedAt: rumorCreatedAt,
             registerPending: registerPending,
             isolationContext: isolationContext,
             expectedGeneration: expectedGeneration,
@@ -1061,20 +1112,17 @@ extension NostrTransport {
     }
 
     @MainActor
-    private func resolveRecipientNpub(for peerID: PeerID) -> String? {
-        if let noiseKey = peerID.noiseKey,
-           let fav = dependencies.favoriteStatusForNoiseKey(noiseKey),
-           let npub = FavoritesPersistenceService.normalizeNostrNpub(fav.peerNostrPublicKey) {
-            return npub
-        }
-        if peerID.id.count == 16,
-           let fav = dependencies.favoriteStatusForPeerID(peerID),
-           let npub = FavoritesPersistenceService.normalizeNostrNpub(fav.peerNostrPublicKey) {
-            return npub
-        }
+    func resolveRecipientNpub(for peerID: PeerID) -> String? {
+        let favorite = peerID.noiseKey.flatMap(dependencies.favoriteStatusForNoiseKey)
+            ?? (peerID.prefix == .empty && peerID.isShort ? dependencies.favoriteStatusForPeerID(peerID) : nil)
+        let favoriteNpub = FavoritesPersistenceService.normalizeNostrNpub(favorite?.peerNostrPublicKey)
+        if favorite?.isMutual == true, let favoriteNpub { return favoriteNpub }
         let short = peerID.toShort()
-        return queue.sync {
+        let additionalNpub = queue.sync {
             additionalReachableNpubs[peerID] ?? additionalReachableNpubs[short]
         }
+        // A one-sided favorite can receive relationship controls, but it
+        // cannot redirect an authorized DM away from its signed route.
+        return additionalNpub ?? favoriteNpub
     }
 }

@@ -852,10 +852,11 @@ extension BLEService {
         linkDescription: String
     ) {
         let claimedSenderID = PeerID(hexData: packet.senderID)
+        let linkBoundPeerID = linkBindings.boundPeer(for: link)
         let context = acceptedIngressContext(
             for: packet,
             claimedSenderID: claimedSenderID,
-            boundPeerID: linkBindings.boundPeer(for: link),
+            boundPeerID: linkBoundPeerID,
             linkDescription: linkDescription
         )
         guard let context else { return }
@@ -892,13 +893,19 @@ extension BLEService {
             return
         }
 
-        handleReceivedPacket(packet, from: context.receivedFromPeerID, precomputedMessageID: messageID)
+        handleReceivedPacket(
+            packet,
+            from: context.receivedFromPeerID,
+            precomputedMessageID: messageID,
+            boundPeerID: linkBoundPeerID
+        )
     }
 
     func handleReceivedPacket(
         _ packet: BitchatPacket,
         from peerID: PeerID,
-        precomputedMessageID: String? = nil
+        precomputedMessageID: String? = nil,
+        boundPeerID: PeerID? = nil
     ) {
         let isNoisePacket = packet.type == MessageType.noiseHandshake.rawValue
             || packet.type == MessageType.noiseEncrypted.rawValue
@@ -922,7 +929,12 @@ extension BLEService {
                 #if DEBUG
                 self._test_onReceivePacketHandoff?()
                 #endif
-                self.handleReceivedPacketOnQueue(packet, from: peerID, precomputedMessageID: precomputedMessageID)
+                self.handleReceivedPacketOnQueue(
+                    packet,
+                    from: peerID,
+                    precomputedMessageID: precomputedMessageID,
+                    boundPeerID: boundPeerID
+                )
             }
             return
         }
@@ -939,17 +951,28 @@ extension BLEService {
                       ) else {
                     return
                 }
-                self.handleReceivedPacketOnQueue(packet, from: peerID, precomputedMessageID: precomputedMessageID)
+                self.handleReceivedPacketOnQueue(
+                    packet,
+                    from: peerID,
+                    precomputedMessageID: precomputedMessageID,
+                    boundPeerID: boundPeerID
+                )
             }
         } else {
-            handleReceivedPacketOnQueue(packet, from: peerID, precomputedMessageID: precomputedMessageID)
+            handleReceivedPacketOnQueue(
+                packet,
+                from: peerID,
+                precomputedMessageID: precomputedMessageID,
+                boundPeerID: boundPeerID
+            )
         }
     }
 
     func handleReceivedPacketOnQueue(
         _ packet: BitchatPacket,
         from peerID: PeerID,
-        precomputedMessageID: String? = nil
+        precomputedMessageID: String? = nil,
+        boundPeerID: PeerID? = nil
     ) {
         let context = BLEReceivePipeline.context(
             for: packet,
@@ -1027,7 +1050,7 @@ extension BLEService {
             handleNoiseEncrypted(packet, from: senderID)
             
         case .fragment:
-            guard handleFragment(packet, from: senderID, receivedFrom: peerID) else { return }
+            guard handleFragment(packet, from: senderID, boundPeerID: boundPeerID) else { return }
             
         case .fileTransfer:
             // Broadcast files that fail sender authentication must not spread

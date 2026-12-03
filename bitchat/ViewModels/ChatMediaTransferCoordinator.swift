@@ -419,15 +419,7 @@ final class ChatMediaTransferCoordinator {
         // Groups and remote (non-BLE-reachable) 1:1 DMs upload AES-256-GCM
         // encrypted blobs to Blossom and transmit the key+hash descriptor
         // inside the E2EE Nostr / GroupCrypto message envelope.
-        if (peerID.isGroup || !context.isPeerBLEMediaReachable(peerID)),
-           let senderIdentity = context.currentNostrIdentityForMedia() {
-            sendEncryptedRemoteMedia(
-                packet,
-                to: peerID,
-                transferId: transferId,
-                placeholderMessageID: messageID,
-                senderIdentity: senderIdentity
-            )
+        if startRemoteMediaIfRoutable(packet, to: peerID, transferId: transferId, messageID: messageID) {
             return
         }
 
@@ -464,6 +456,18 @@ final class ChatMediaTransferCoordinator {
             messageID: messageID,
             policy: context.privateMediaSendPolicy(to: peerID)
         )
+    }
+
+    private func startRemoteMediaIfRoutable(
+        _ packet: BitchatFilePacket, to peerID: PeerID, transferId: String, messageID: String
+    ) -> Bool {
+        guard peerID.isGroup || !context.isPeerBLEMediaReachable(peerID),
+              let identity = context.currentNostrIdentityForMedia(to: peerID) else { return false }
+        sendEncryptedRemoteMedia(
+            packet, to: peerID, transferId: transferId,
+            placeholderMessageID: messageID, senderIdentity: identity
+        )
+        return true
     }
 
     private func sendEncryptedRemoteMedia(
@@ -534,6 +538,17 @@ final class ChatMediaTransferCoordinator {
                       self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
                     return
                 }
+                // No descriptor has left this device. If this same DM now has
+                // an encrypted mesh path, the original placeholder can finish
+                // there without publishing a second chat message.
+                if peerID.prefix == .empty, context.isPeerBLEMediaReachable(peerID),
+                   context.privateMediaSendPolicy(to: peerID) == .encrypted {
+                    self.continuePrivateMediaSend(
+                        packet, to: peerID, transferId: transferId,
+                        messageID: placeholderMessageID, policy: .encrypted
+                    )
+                    return
+                }
                 let streamedLive = ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: fileName) != nil
                 if peerID.isGroup, mimeType.lowercased().hasPrefix("audio/"), streamedLive {
                     // Live mesh voice burst already streamed to nearby group members; keep replayable.
@@ -576,6 +591,11 @@ final class ChatMediaTransferCoordinator {
                 guard let self,
                       context != nil,
                       self.isRegisteredTransfer(transferId, messageID: messageID) else {
+                    return
+                }
+                // The link can drop while capability negotiation is pending.
+                // No file bytes have been handed to BLE at this point.
+                if self.startRemoteMediaIfRoutable(packet, to: peerID, transferId: transferId, messageID: messageID) {
                     return
                 }
                 guard resolvedPolicy != .awaitingCapabilityProof else {

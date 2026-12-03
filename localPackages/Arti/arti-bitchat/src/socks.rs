@@ -3,6 +3,7 @@
 //! Implements a minimal SOCKS5 server that forwards connections through Tor.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -11,6 +12,7 @@ use std::time::Duration;
 use arti_client::{IntoTorAddr, IsolationToken, StreamPrefs, TorAddr, TorClient};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tor_rtcompat::PreferredRuntime;
 
 // SOCKS5 constants
@@ -63,54 +65,105 @@ struct ParsedSocksRequest {
     isolation_key: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// Handle a single SOCKS5 connection
+/// Handle a single SOCKS5 connection, cancelling promptly when `shutdown` signals.
 pub async fn handle_socks_connection(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     client: Arc<TorClient<PreferredRuntime>>,
     isolation: Arc<IsolationRegistry>,
+    shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     // Disable Nagle on the local loopback socket to avoid delayed-ACK stalls on
     // small SOCKS5 handshake replies and WebSocket control/event frames.
     let _ = stream.set_nodelay(true);
 
+    run_socks_session(
+        &mut stream,
+        peer_addr,
+        &isolation,
+        shutdown,
+        move |tor_addr, token| async move {
+            if let Some(token) = token {
+                let mut prefs = StreamPrefs::new();
+                prefs.set_isolation(token);
+                client
+                    .connect_with_prefs(tor_addr, &prefs)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                client.connect(tor_addr).await.map_err(|e| e.to_string())
+            }
+        },
+    )
+    .await
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|shutting_down| *shutting_down).await;
+}
+
+async fn run_socks_session<S, C, Fut, T>(
+    stream: &mut S,
+    peer_addr: SocketAddr,
+    isolation: &IsolationRegistry,
+    mut shutdown: watch::Receiver<bool>,
+    connect_fn: C,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+    C: FnOnce(TorAddr, Option<IsolationToken>) -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown) => {
+            tracing::debug!("SOCKS connection from {} cancelled by shutdown", peer_addr);
+            Ok(())
+        }
+        res = run_socks_session_inner(stream, peer_addr, isolation, connect_fn) => res,
+    }
+}
+
+async fn run_socks_session_inner<S, C, Fut, T>(
+    stream: &mut S,
+    peer_addr: SocketAddr,
+    isolation: &IsolationRegistry,
+    connect_fn: C,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+    C: FnOnce(TorAddr, Option<IsolationToken>) -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
     // Bound the local SOCKS5 greeting + request handshake so a stalled client
     // cannot leak tasks or file descriptors indefinitely.
     let parsed = tokio::time::timeout(
         SOCKS5_HANDSHAKE_TIMEOUT,
-        read_socks5_request(&mut stream, peer_addr),
+        read_socks5_request(stream, peer_addr),
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out"))??;
 
-    let connect_result = if let Some(key) = parsed.isolation_key {
-        let mut prefs = StreamPrefs::new();
-        prefs.set_isolation(isolation.token_for(key));
-        client.connect_with_prefs(parsed.tor_addr, &prefs).await
-    } else {
-        client.connect(parsed.tor_addr).await
-    };
-
-    let mut tor_stream = match connect_result {
+    let token = parsed.isolation_key.map(|key| isolation.token_for(key));
+    let mut tor_stream = match connect_fn(parsed.tor_addr, token).await {
         Ok(s) => s,
         Err(e) => {
             tracing::debug!("Tor connect failed: {}", e);
-            send_reply(&mut stream, SOCKS5_REP_CONN_REFUSED).await?;
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                e.to_string(),
-            ));
+            send_reply(stream, SOCKS5_REP_CONN_REFUSED).await?;
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, e));
         }
     };
 
     // Send success reply
     // Reply: VER | REP | RSV | ATYP | BND.ADDR | BND.PORT
     // We use 0.0.0.0:0 as the bound address since we're proxying
-    send_reply(&mut stream, SOCKS5_REP_SUCCESS).await?;
+    send_reply(stream, SOCKS5_REP_SUCCESS).await?;
 
     // Full-duplex bidirectional copy that preserves TCP half-close semantics
     // (client EOF propagates shutdown to Tor without truncating the response).
-    if let Err(e) = proxy_bidirectional(&mut stream, &mut tor_stream).await {
+    if let Err(e) = proxy_bidirectional(stream, &mut tor_stream).await {
         tracing::debug!("SOCKS bidirectional copy error for {}: {}", peer_addr, e);
     }
 
@@ -424,5 +477,150 @@ mod tests {
         let t3 = registry.token_for((b"dm".to_vec(), b"s1".to_vec()));
         assert_eq!(t1, t2);
         assert_ne!(t1, t3);
+    }
+
+    async fn perform_noauth_connect(client_end: &mut tokio::io::DuplexStream) {
+        client_end
+            .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
+            .await
+            .unwrap();
+        let mut method_reply = [0u8; 2];
+        client_end.read_exact(&mut method_reply).await.unwrap();
+        assert_eq!(method_reply, [SOCKS5_VERSION, SOCKS5_AUTH_NONE]);
+
+        let host = b"relay.damus.io";
+        let mut req = vec![
+            SOCKS5_VERSION,
+            SOCKS5_CMD_CONNECT,
+            0,
+            SOCKS5_ATYP_DOMAIN,
+            host.len() as u8,
+        ];
+        req.extend_from_slice(host);
+        req.extend_from_slice(&443u16.to_be_bytes());
+        client_end.write_all(&req).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks_session_cancels_during_handshake_on_shutdown() {
+        let (_client_end, mut server_end) = tokio::io::duplex(256);
+        let peer: SocketAddr = "127.0.0.1:50002".parse().unwrap();
+        let isolation = IsolationRegistry::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let task = tokio::spawn(async move {
+            run_socks_session(&mut server_end, peer, &isolation, shutdown_rx, |_, _| async {
+                Ok::<tokio::io::DuplexStream, String>(tokio::io::duplex(64).0)
+            })
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        shutdown_tx.send(true).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("shutdown must cancel parked handshake immediately")
+            .unwrap();
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn socks_session_cancels_during_connect_and_drops_captured_resource() {
+        let (mut client_end, mut server_end) = tokio::io::duplex(256);
+        let peer: SocketAddr = "127.0.0.1:50003".parse().unwrap();
+        let isolation = IsolationRegistry::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let resource = Arc::new(());
+        let weak_resource = Arc::downgrade(&resource);
+        let connect_entered = Arc::new(tokio::sync::Notify::new());
+        let connect_entered_task = connect_entered.clone();
+
+        let task = tokio::spawn(async move {
+            run_socks_session(
+                &mut server_end,
+                peer,
+                &isolation,
+                shutdown_rx,
+                move |_, _| async move {
+                    let _held = resource;
+                    connect_entered_task.notify_one();
+                    std::future::pending::<Result<tokio::io::DuplexStream, String>>().await
+                },
+            )
+            .await
+        });
+
+        perform_noauth_connect(&mut client_end).await;
+        connect_entered.notified().await;
+        assert!(weak_resource.upgrade().is_some());
+
+        shutdown_tx.send(true).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("shutdown must cancel parked connect immediately")
+            .unwrap();
+        assert!(res.is_ok());
+        assert!(weak_resource.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn socks_session_cancels_during_proxy_bidirectional_and_closes_stream() {
+        let (mut client_end, mut server_end) = tokio::io::duplex(256);
+        let peer: SocketAddr = "127.0.0.1:50004".parse().unwrap();
+        let isolation = IsolationRegistry::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let (proxy_remote, _remote_end) = tokio::io::duplex(256);
+        let mut opt_remote = Some(proxy_remote);
+
+        let task = tokio::spawn(async move {
+            run_socks_session(&mut server_end, peer, &isolation, shutdown_rx, move |_, _| {
+                let remote = opt_remote.take().unwrap();
+                async move { Ok::<_, String>(remote) }
+            })
+            .await
+        });
+
+        perform_noauth_connect(&mut client_end).await;
+        let mut reply = [0u8; 10];
+        client_end.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], SOCKS5_REP_SUCCESS);
+
+        shutdown_tx.send(true).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("shutdown must cancel parked copy_bidirectional immediately")
+            .unwrap();
+        assert!(res.is_ok());
+
+        // Dropping server_end closes the loopback side so the client observes EOF.
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_secs(1), client_end.read(&mut buf))
+            .await
+            .expect("client must observe EOF after shutdown")
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn socks_session_exits_immediately_when_shutdown_already_signalled() {
+        let (_client_end, mut server_end) = tokio::io::duplex(256);
+        let peer: SocketAddr = "127.0.0.1:50005".parse().unwrap();
+        let isolation = IsolationRegistry::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        shutdown_tx.send(true).unwrap();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_socks_session(&mut server_end, peer, &isolation, shutdown_rx, |_, _| async {
+                panic!("connect_fn must not run when already shutting down");
+                #[allow(unreachable_code)]
+                Ok::<tokio::io::DuplexStream, String>(tokio::io::duplex(64).0)
+            }),
+        )
+        .await
+        .expect("already-signalled shutdown must return immediately");
+        assert!(res.is_ok());
     }
 }

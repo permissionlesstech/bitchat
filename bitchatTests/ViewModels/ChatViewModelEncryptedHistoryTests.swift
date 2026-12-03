@@ -7,6 +7,7 @@
 //
 
 import BitFoundation
+import Combine
 import Foundation
 import Testing
 @testable import bitchat
@@ -99,6 +100,35 @@ struct ChatViewModelEncryptedHistoryTests {
         // Advancing time past 24 hours prunes fresh-1 during full sweep.
         vm.pruneAllExpiredPrivateMessages(now: now.addingTimeInterval(25 * 3_600))
         #expect(vm.conversations.conversationsByID[convID]?.messages.isEmpty == true)
+    }
+
+    @Test("Mesh disconnect preserves the open DM's disappearing timer, selection and message authors")
+    func meshDisconnectMigratesPrivateConversation() {
+        let (vm, _, url, defaults, suiteName) = makeViewModel()
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let stable = PeerID(hexData: Data(repeating: 0x63, count: 32))
+        let short = stable.toShort()
+        vm.cacheStablePeerID(stable, for: short)
+        vm.selectedPrivateChatPeer = short
+        vm.setDisappearingTimer(.hours24, for: short)
+        let systemRow = BitchatMessage(
+            sender: "system", content: "local notice", timestamp: Date(), isRelay: false, isPrivate: true
+        )
+        vm.appendPrivateMessage(systemRow, to: short)
+        var selections: [PeerID?] = []
+        let observation = vm.conversations.$selectedPrivatePeerID.sink { selections.append($0) }
+        defer { observation.cancel() }
+
+        vm.didReceiveTransportEvent(.peerDisconnected(short))
+
+        #expect(selections == [short, stable])
+        #expect(vm.disappearingTimer(for: stable) == .hours24)
+        #expect(vm.disappearingTimer(for: short) == .off)
+        #expect(vm.privateMessages(for: stable).contains { $0.id == systemRow.id && $0.senderPeerID == nil })
+        #expect(vm.conversations.conversationsByID[.directPeer(short)] == nil)
     }
 
     @Test("Conversation mute uses canonical key and clears legacy raw-ID mute aliases on unmute")

@@ -767,7 +767,10 @@ struct AppInfoView: View {
                             Button {
                                 selectLanguage(code)
                             } label: {
-                                menuItemLabel(AppLanguageSettings.endonym(for: code), isSelected: languageOverride == code)
+                                menuItemLabel(
+                                    AppLanguageSettings.endonym(for: code),
+                                    isSelected: AppLanguageSettings.canonicalCode(languageOverride) == code
+                                )
                             }
                         }
                     } label: {

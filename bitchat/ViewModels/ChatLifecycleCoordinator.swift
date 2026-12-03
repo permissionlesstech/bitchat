@@ -200,7 +200,11 @@ final class ChatLifecycleCoordinator {
         // receipt matching can't silently start leaking receipts into groups.
         guard !peerID.isGroup else { return }
 
-        if peerID.isGeoDM {
+        let accountMode = NostrPeerInteropStore.shared.accountDMMode(
+            for: peerID, mappedPubkey: context.nostrKeyMapping[peerID], geohash: context.geohashForGeoDM(peerID)
+        )
+        if accountMode?.expectsPlaintextRumor == true { return }
+        if peerID.isGeoDM && accountMode == nil {
             // GeoDMs are always handled exclusively on the Nostr path — never
             // fall through into BLE/favorite routing even when the active
             // channel is `.mesh` or read receipts are disabled.

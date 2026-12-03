@@ -30,8 +30,8 @@ final class BoardManager: ObservableObject {
     /// Requests NIP-09 deletion of a previously bridged note.
     private let deleteFromNostr: (_ eventID: String, _ geohash: String) -> Void
     /// Bridged Nostr event ids by postID, for merged deletes. In-memory only:
-    /// after a relaunch a delete still tombstones the board copy, but the
-    /// Nostr copy is left to expire with relay retention.
+    /// after a relaunch `deletePost` looks for the Nostr copy among the
+    /// loaded notes instead.
     private var bridgedEventIDs: [Data: String] = [:]
     private var cancellable: AnyCancellable?
     private var wipeCancellable: AnyCancellable?
@@ -164,9 +164,12 @@ final class BoardManager: ObservableObject {
         return true
     }
 
-    /// Signs and broadcasts a tombstone for one of our own posts.
+    /// Signs and broadcasts a tombstone for one of our own posts, and asks to
+    /// delete its bridged Nostr copy. When the copy's event id is not known
+    /// (after a relaunch), the copy is looked up among our own notes in
+    /// `notesManager`, the notes manager for the post's geohash.
     @discardableResult
-    func deletePost(_ post: BoardPostPacket) -> Bool {
+    func deletePost(_ post: BoardPostPacket, notesManager: LocationNotesManager?) -> Bool {
         guard isOwnPost(post) else { return false }
         let deletedAt = UInt64(max(0, now().timeIntervalSince1970) * 1000)
         let signingBytes = BoardTombstonePacket.signingBytes(postID: post.postID, deletedAt: deletedAt)
@@ -182,10 +185,18 @@ final class BoardManager: ObservableObject {
         )
         boardTransport?.sendBoardPayload(BoardWire.tombstone(tombstone).encode())
 
-        // Merged delete: also retract the bridged Nostr copy when we still
-        // know its event id.
-        if !post.geohash.isEmpty, let eventID = bridgedEventIDs.removeValue(forKey: post.postID) {
+        // Merged delete: also retract the bridged Nostr copy. Search the
+        // notes only when the exact event id is not known: after an exact
+        // retraction, a search can only find another post's copy.
+        guard !post.geohash.isEmpty else { return true }
+        if let eventID = bridgedEventIDs.removeValue(forKey: post.postID) {
             deleteFromNostr(eventID, post.geohash)
+        } else if let notesManager,
+                  let copy = UnifiedNotices.bridgedCopy(
+                      of: post,
+                      in: notesManager.notes.filter { notesManager.isOwnNote($0) }
+                  ) {
+            notesManager.delete(note: copy)
         }
         return true
     }
