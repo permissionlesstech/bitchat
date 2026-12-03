@@ -26,17 +26,21 @@ struct MessageRateLimiterTests {
     @Test func backwardClockStepDoesNotFreezeTheBucket() {
         var limiter = makeLimiter(senderCapacity: 1)
         let sent = Date(timeIntervalSince1970: 10_000)
-        #expect(limiter.allow(senderKey: "s", contentKey: "c1", now: sent))
-        #expect(!limiter.allow(senderKey: "s", contentKey: "c2", now: sent))
+        let first = limiter.allow(senderKey: "s", contentKey: "c1", now: sent)
+        let blocked = limiter.allow(senderKey: "s", contentKey: "c2", now: sent)
         // The refill stamp is ahead of this clock. A negative dt used to
         // skip every refill, so the sender stayed blocked.
         let stepped = Date(timeIntervalSince1970: 9_000)
-        #expect(!limiter.allow(senderKey: "s", contentKey: "c3", now: stepped))
+        let duringStep = limiter.allow(senderKey: "s", contentKey: "c3", now: stepped)
         // 10_000s later the rebased bucket has refilled. The original
         // stamp at 10_000 has only added 0.9 of a token, so this still fails
         // without the reset.
         let later = Date(timeIntervalSince1970: 19_000)
-        #expect(limiter.allow(senderKey: "s", contentKey: "c4", now: later))
+        let recovered = limiter.allow(senderKey: "s", contentKey: "c4", now: later)
+        #expect(first)
+        #expect(!blocked)
+        #expect(!duringStep)
+        #expect(recovered)
     }
 
     @Test func senderBucketBlocksAfterCapacity() {
