@@ -575,13 +575,27 @@ struct GroupStoreTests {
         AppSupportFileStore.drainPendingWrites()
 
         keychain.simulatedReadError = .deviceLocked
-        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter, loadSynchronously: false)
-        #expect(!(await store.waitForInboundState()))
+        var pendingRead: GroupStore.RosterReadCompletion?
+        let store = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            readRosterAsync: { pendingRead = $0 }
+        )
+        defer { store.wipe() }
+        try #require(!store.hasCompleteRosterState)
 
         keychain.simulatedReadError = nil
-        let waiter = Task { @MainActor in
-            await store.waitForInboundState()
+        var waiterResult: Bool?
+        Task { @MainActor in
+            waiterResult = await store.waitForInboundState()
         }
+        // The waiter requests the retry and registers its continuation in the
+        // same main-actor turn. Hold its disk callback until after the assertion.
+        let retryStarted = await TestHelpers.waitUntil { pendingRead != nil }
+        try #require(retryStarted)
+        try #require(waiterResult == nil)
         let extra = BitchatGroup(
             groupID: Data(repeating: 0x63, count: BitchatGroup.groupIDLength),
             name: "added",
@@ -589,8 +603,10 @@ struct GroupStoreTests {
             members: [makeMember(seed: 0x64)],
             creatorFingerprint: makeMember(seed: 0x64).fingerprint
         )
-        #expect(store.upsert(extra, key: Data(repeating: 0x65, count: BitchatGroup.keyLength)))
-        #expect(await waiter.value)
+        try #require(store.upsert(extra, key: Data(repeating: 0x65, count: BitchatGroup.keyLength)))
+        let resumed = await TestHelpers.waitUntil { waiterResult != nil }
+        try #require(resumed, "The synchronous roster reload must resume the suspended inbound waiter")
+        #expect(waiterResult == true)
         #expect(Set(store.groups.map(\.groupID)) == Set([saved.groupID, extra.groupID]))
     }
 

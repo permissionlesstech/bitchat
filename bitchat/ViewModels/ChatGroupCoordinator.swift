@@ -27,16 +27,36 @@ final class ChatGroupCoordinator {
         let observedEpoch: UInt32
     }
 
+    private struct GroupRecipient: Hashable {
+        let groupID: Data
+        let fingerprint: String
+    }
+
     private struct GroupKeyVersion: Equatable {
         let epoch: UInt32
         let key: Data
+        let kind: GroupStore.PendingKeyDelivery.Kind
+        let destination: String
     }
+
+    private struct KeyRetry {
+        let version: GroupKeyVersion
+        let attempts: Int
+        /// An exhausted delivery waits for a fresh relay connection or key version.
+        let nextAttempt: Date?
+    }
+
+    typealias RetryScheduler = (TimeInterval, @escaping @MainActor @Sendable () -> Void) -> Task<Void, Never>
 
     private unowned let context: any ChatGroupContext
     private let now: () -> Date
     private var inFlightDeliveries: Set<String> = []
-    private var inFlightKeyVersions: [String: GroupKeyVersion] = [:]
-    private var stateRetryAttempts: [String: Int] = [:]
+    private var inFlightKeyVersions: [GroupRecipient: GroupKeyVersion] = [:]
+    private var keyRetries: [GroupRecipient: KeyRetry] = [:]
+    private var relayGeneration: UInt64 = 0
+    private let scheduleRetry: RetryScheduler
+    private var keyRetryTask: Task<Void, Never>?
+    private var keyRetryDeadline: Date?
     private var retryTask: Task<Void, Never>?
     private var wipeGeneration: UInt64 = 0
     /// Bounded 60s buffer for newer-epoch or momentarily undecryptable group
@@ -51,13 +71,34 @@ final class ChatGroupCoordinator {
     /// signing key and Nostr identity, regenerated whenever either key changes.
     private var cachedSignedNostrBinding: (signingKey: Data, nostrPubkeyHex: String, binding: GroupCrypto.SignedNostrBinding)?
 
-    init(context: any ChatGroupContext, now: @escaping () -> Date = Date.init) {
+    init(
+        context: any ChatGroupContext,
+        now: @escaping () -> Date = Date.init,
+        scheduleRetry: @escaping RetryScheduler = { delay, action in
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                action()
+            }
+        }
+    ) {
         self.context = context
         self.now = now
+        self.scheduleRetry = scheduleRetry
     }
 
     deinit {
         retryTask?.cancel()
+        keyRetryTask?.cancel()
+    }
+
+    func didDisconnectNostrRelay() {
+        relayGeneration &+= 1
+        inFlightKeyVersions.removeAll()
+        keyRetries.removeAll()
+        keyRetryTask?.cancel()
+        keyRetryTask = nil
+        keyRetryDeadline = nil
     }
 
     func resetForPanic() {
@@ -65,8 +106,7 @@ final class ChatGroupCoordinator {
         retryTask?.cancel()
         retryTask = nil
         inFlightDeliveries.removeAll()
-        inFlightKeyVersions.removeAll()
-        stateRetryAttempts.removeAll()
+        didDisconnectNostrRelay()
         bufferedMessagesByGroupID.removeAll()
         messagesAwaitingInvite.removeAll()
         lastKeySyncRequestAt.removeAll()
@@ -395,12 +435,11 @@ final class ChatGroupCoordinator {
         }
     }
 
-    private func scheduleOutboxRetryIfNeeded(delaySeconds: TimeInterval = 15) {
+    private func scheduleOutboxRetryIfNeeded() {
         guard retryTask == nil else { return }
         let generation = wipeGeneration
-        retryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
-            guard let self, !Task.isCancelled, self.wipeGeneration == generation else { return }
+        retryTask = scheduleRetry(15) { [weak self] in
+            guard let self, self.wipeGeneration == generation else { return }
             self.retryTask = nil
             self.flushPendingNostrDeliveries()
         }
@@ -928,7 +967,7 @@ final class ChatGroupCoordinator {
         for (groupID, delivery) in pending {
             guard let group = context.groupStore.group(withID: groupID),
                   group.isMember(fingerprint: fingerprint) else {
-                context.groupStore.clearPendingKeyDelivery(groupID: groupID, memberFingerprint: fingerprint)
+                clearPendingKeyDelivery(groupID: groupID, fingerprint: fingerprint)
                 continue
             }
             guard group.isAdmin(fingerprint: myFingerprint),
@@ -942,7 +981,7 @@ final class ChatGroupCoordinator {
             case .keyUpdate:
                 context.sendGroupKeyUpdatePayload(payload, to: peerID)
             }
-            context.groupStore.clearPendingKeyDelivery(groupID: groupID, memberFingerprint: fingerprint)
+            clearPendingKeyDelivery(groupID: groupID, fingerprint: fingerprint)
         }
 
         // Pull side: if this authenticated peer is an admin of a group where we
@@ -1287,20 +1326,32 @@ private extension ChatGroupCoordinator {
     }
 
     func flushPendingNostrKeyDeliveries() {
+        let store = context.groupStore
         let myFingerprint = context.myNoiseFingerprint()
-        for group in context.groupStore.groups where group.isAdmin(fingerprint: myFingerprint) {
+        keyRetries = keyRetries.filter { recipient, retry in
+            guard let group = store.group(withID: recipient.groupID), group.isAdmin(fingerprint: myFingerprint),
+                  let pending = store.pendingKeyDelivery(groupID: recipient.groupID, memberFingerprint: recipient.fingerprint) else { return false }
+            return group.epoch == retry.version.epoch && pending.kind == retry.version.kind
+                && store.key(forGroupID: group.groupID) == retry.version.key
+        }
+        for group in store.groups where group.isAdmin(fingerprint: myFingerprint) {
             let pendingMap = context.groupStore.pendingKeyDeliveries(forGroupID: group.groupID)
-            guard !pendingMap.isEmpty,
-                  let key = context.groupStore.key(forGroupID: group.groupID),
-                  let payload = signedStatePayload(for: group, key: key) else {
-                continue
-            }
+            guard !pendingMap.isEmpty, let key = store.key(forGroupID: group.groupID) else { continue }
+            var signedPayload: Data?
             for (memberFP, delivery) in pendingMap {
                 guard let member = group.members.first(where: { $0.fingerprint == memberFP }) else {
-                    context.groupStore.clearPendingKeyDelivery(groupID: group.groupID, memberFingerprint: memberFP)
+                    clearPendingKeyDelivery(groupID: group.groupID, fingerprint: memberFP)
                     continue
                 }
-                sendStateOverNostr(payload, group: group, to: member, kind: delivery.kind)
+                let recipient = GroupRecipient(groupID: group.groupID, fingerprint: memberFP)
+                guard let destination = stateDestination(for: member) else { continue }
+                let version = GroupKeyVersion(epoch: group.epoch, key: key, kind: delivery.kind, destination: destination)
+                guard canSendState(to: recipient, version: version) else { continue }
+                if signedPayload == nil {
+                    signedPayload = signedStatePayload(for: group, key: key)
+                }
+                guard let signedPayload else { break }
+                publishState(signedPayload, to: member, recipient: recipient, version: version)
             }
         }
     }
@@ -1336,48 +1387,87 @@ private extension ChatGroupCoordinator {
             case .keyUpdate: context.sendGroupKeyUpdatePayload(payload, to: meshPeerID)
             }
             if isAuthenticatedMeshSessionReady(for: meshPeerID, expectedFingerprint: member.fingerprint) {
-                store.clearPendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint)
+                clearPendingKeyDelivery(groupID: group.groupID, fingerprint: member.fingerprint)
             }
         }
-        if context.isNostrDMRelayConnected() {
-            sendStateOverNostr(payload, group: group, to: member, kind: pending.kind)
+        if context.isNostrDMRelayConnected(), let key = store.key(forGroupID: group.groupID),
+           let destination = stateDestination(for: member) {
+            let recipient = GroupRecipient(groupID: group.groupID, fingerprint: member.fingerprint)
+            let version = GroupKeyVersion(epoch: group.epoch, key: key, kind: pending.kind, destination: destination)
+            if canSendState(to: recipient, version: version) {
+                publishState(payload, to: member, recipient: recipient, version: version)
+            }
         }
     }
 
-    func sendStateOverNostr(
-        _ payload: Data,
-        group: BitchatGroup,
-        to member: GroupMember,
-        kind: GroupStore.PendingKeyDelivery.Kind
-    ) {
-        guard resolvedNostrPubkeyHex(for: member) != nil || context.nostrReachablePeerID(forFingerprint: member.fingerprint) != nil else { return }
-        let key = "\(group.groupID.hexEncodedString()):\(member.fingerprint):\(kind.rawValue)"
-        // A retry regenerates the signed state. Identify the logical rotation
-        // independently of the encoded signatures and optional routing hints.
-        guard let groupKey = context.groupStore.key(forGroupID: group.groupID) else { return }
-        let version = GroupKeyVersion(epoch: group.epoch, key: groupKey)
-        guard inFlightKeyVersions[key] != version else { return }
-        inFlightKeyVersions[key] = version
-        let attemptKey = "\(key):\(version.epoch):\(version.key.sha256Fingerprint())"
-        let generation = wipeGeneration
-        context.sendGroupStateViaNostrConfirmed(payload, kind: kind, to: member) { [weak self] accepted in
-            guard let self, self.wipeGeneration == generation, self.inFlightKeyVersions[key] == version else { return }
-            self.inFlightKeyVersions.removeValue(forKey: key)
+    func clearPendingKeyDelivery(groupID: Data, fingerprint: String) {
+        keyRetries.removeValue(forKey: GroupRecipient(groupID: groupID, fingerprint: fingerprint))
+        context.groupStore.clearPendingKeyDelivery(groupID: groupID, memberFingerprint: fingerprint)
+    }
+
+    func stateDestination(for member: GroupMember) -> String? {
+        resolvedNostrPubkeyHex(for: member) ?? context.nostrReachablePeerID(forFingerprint: member.fingerprint)?.id
+    }
+
+    private func canSendState(to recipient: GroupRecipient, version: GroupKeyVersion) -> Bool {
+        guard inFlightKeyVersions[recipient] != version else { return false }
+        guard let retry = keyRetries[recipient] else { return true }
+        if retry.version != version {
+            keyRetries.removeValue(forKey: recipient)
+            return true
+        }
+        guard let deadline = retry.nextAttempt else { return false }
+        if deadline <= now() { return true }
+        scheduleKeyRetry(at: deadline)
+        return false
+    }
+
+    /// Key deliveries have independent deadlines. A new earlier deadline must
+    /// wake the coordinator first, while ordinary group chat keeps its own timer.
+    func scheduleKeyRetry(at deadline: Date) {
+        if let keyRetryDeadline, keyRetryDeadline <= deadline { return }
+        keyRetryTask?.cancel()
+        keyRetryDeadline = deadline
+        let generation = relayGeneration
+        keyRetryTask = scheduleRetry(max(0, deadline.timeIntervalSince(now()))) { [weak self] in
+            guard let self, self.relayGeneration == generation, self.keyRetryDeadline == deadline else { return }
+            self.keyRetryTask = nil
+            self.keyRetryDeadline = nil
+            if self.context.isNostrDMRelayConnected() {
+                self.flushPendingNostrKeyDeliveries()
+            }
+        }
+    }
+
+    private func publishState(_ payload: Data, to member: GroupMember, recipient: GroupRecipient, version: GroupKeyVersion) {
+        inFlightKeyVersions[recipient] = version
+        let generation = relayGeneration
+        context.sendGroupStateViaNostrConfirmed(payload, kind: version.kind, to: member) { [weak self] accepted in
+            guard let self, self.relayGeneration == generation, self.inFlightKeyVersions[recipient] == version else { return }
+            self.inFlightKeyVersions.removeValue(forKey: recipient)
             let store = self.context.groupStore
-            guard let pending = store.pendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint),
-                  pending.kind == kind, pending.epoch <= version.epoch,
-                  store.group(withID: group.groupID)?.epoch == version.epoch,
-                  store.key(forGroupID: group.groupID) == version.key else { return }
+            guard let pending = store.pendingKeyDelivery(groupID: recipient.groupID, memberFingerprint: recipient.fingerprint),
+                  pending.kind == version.kind, pending.epoch <= version.epoch,
+                  let current = store.group(withID: recipient.groupID), current.epoch == version.epoch,
+                  let currentMember = current.members.first(where: { $0.fingerprint == recipient.fingerprint }),
+                  self.stateDestination(for: currentMember) == version.destination,
+                  store.key(forGroupID: recipient.groupID) == version.key else {
+                self.keyRetries.removeValue(forKey: recipient)
+                return
+            }
             if accepted {
-                self.stateRetryAttempts.removeValue(forKey: attemptKey)
-                store.clearPendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint)
+                self.clearPendingKeyDelivery(groupID: recipient.groupID, fingerprint: recipient.fingerprint)
             } else if self.context.isNostrDMRelayConnected() {
-                let attempts = (self.stateRetryAttempts[attemptKey] ?? 0) + 1
-                self.stateRetryAttempts[attemptKey] = attempts
+                let attempts = (self.keyRetries[recipient]?.attempts ?? 0) + 1
+                var deadline: Date?
                 if attempts < GroupOutboxStore.maxSendAttempts {
                     let delay = min(15.0 * Double(1 << min(attempts - 1, 5)), 300.0)
-                    self.scheduleOutboxRetryIfNeeded(delaySeconds: delay)
+                    deadline = self.now().addingTimeInterval(delay)
                 }
+                self.keyRetries[recipient] = KeyRetry(version: version, attempts: attempts, nextAttempt: deadline)
+                if let deadline { self.scheduleKeyRetry(at: deadline) }
+            } else {
+                self.keyRetries.removeValue(forKey: recipient)
             }
         }
     }
@@ -1435,9 +1525,8 @@ private extension ChatGroupCoordinator {
         for key in Array(lastKeySyncRequestAt.keys) where key.hasPrefix(prefix) {
             lastKeySyncRequestAt.removeValue(forKey: key)
         }
-        for key in Array(stateRetryAttempts.keys) where key.hasPrefix(prefix) {
-            stateRetryAttempts.removeValue(forKey: key)
-        }
+        keyRetries = keyRetries.filter { $0.key.groupID != groupID }
+        inFlightKeyVersions = inFlightKeyVersions.filter { $0.key.groupID != groupID }
     }
 
     func drainBufferedGroupMessages(forGroupID groupID: Data) {
@@ -1755,7 +1844,7 @@ private extension ChatGroupCoordinator {
         if !sanitizedGroup.isAdmin(fingerprint: myFingerprint) {
             context.groupStore.clearAllPendingKeyDeliveries(forGroupID: state.groupID)
         } else {
-            context.groupStore.clearPendingKeyDelivery(groupID: state.groupID, memberFingerprint: senderFingerprint)
+            clearPendingKeyDelivery(groupID: state.groupID, fingerprint: senderFingerprint)
         }
         let cooldownPrefix = "\(state.groupID.hexEncodedString()):"
         for key in Array(lastKeySyncRequestAt.keys) where key.hasPrefix(cooldownPrefix) {

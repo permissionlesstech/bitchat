@@ -104,6 +104,8 @@ final class GroupStore: ObservableObject {
 
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
+    typealias RosterReadCompletion = @Sendable (Result<Data?, Error>) -> Void
+    private let readRosterAsync: (@escaping RosterReadCompletion) -> Void
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
     private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
@@ -147,19 +149,22 @@ final class GroupStore: ObservableObject {
         fileURL: URL? = nil,
         defaults: UserDefaults = .standard,
         notificationCenter: NotificationCenter = .default,
-        loadSynchronously: Bool = true
+        loadSynchronously: Bool = true,
+        readRosterAsync: ((@escaping RosterReadCompletion) -> Void)? = nil
     ) {
         self.keychain = keychain
         self.defaults = defaults
         self.notificationCenter = notificationCenter
         self.lastPersistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
-        self.fileStore = AppSupportFileStore(
+        let fileStore = AppSupportFileStore(
             persistsToDisk: persistsToDisk,
             fileURL: fileURL,
             subdirectory: "groups",
             fileName: "groups.json",
             protection: .untilFirstUserAuthentication
         )
+        self.fileStore = fileStore
+        self.readRosterAsync = readRosterAsync ?? fileStore.readRawAsync
         if persistsToDisk {
             privacyModeObserver = notificationCenter.addObserver(
                 forName: PrivacyModeSettings.didChangeNotification,
@@ -932,7 +937,7 @@ final class GroupStore: ObservableObject {
         let generation = lifecycleGeneration
         isInitialLoadPending = true
         let keychainRef = keychain
-        fileStore.readRawAsync { [weak self] result in
+        readRosterAsync { [weak self] result in
             enum PreloadedResult {
                 case loaded(
                     pairs: [(BitchatGroup, Data)],

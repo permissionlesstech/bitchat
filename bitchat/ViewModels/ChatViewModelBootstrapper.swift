@@ -204,7 +204,11 @@ private extension ChatViewModelBootstrapper {
         // registered, and emit any deferred read receipts for the currently
         // viewed chat the moment a DM-capable Nostr relay connects.
         viewModel.messageRouter.nostrTransport?.onRelayConnectivityChanged = { [weak viewModel] connected in
-            guard let viewModel, connected else { return }
+            guard let viewModel else { return }
+            guard connected else {
+                viewModel.groupCoordinator.didDisconnectNostrRelay()
+                return
+            }
             Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: true)
         }
         viewModel.commandProcessor.contextProvider = viewModel

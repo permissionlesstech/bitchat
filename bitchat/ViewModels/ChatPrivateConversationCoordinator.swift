@@ -136,9 +136,17 @@ final class ChatPrivateConversationCoordinator {
             return selected
         }
         if context.privateMessages(for: requested).isEmpty {
-            let aliases = accountConversationAliases(for: requested)
-            if let activeAlias = aliases.first(where: { $0 != requested && !context.privateMessages(for: $0).isEmpty }) {
-                return activeAlias
+            let shortID = requested.toShort()
+            let alias: PeerID?
+            if requested.isShort {
+                alias = PeerID(hexData: context.noisePublicKey(for: requested))
+                    ?? context.offlineStablePeerID(for: requested)
+            } else {
+                alias = shortID
+            }
+            if let alias, alias.prefix == .empty, alias != requested, alias.toShort() == shortID,
+               !context.privateMessages(for: alias).isEmpty {
+                return alias
             }
         }
         return requested
@@ -148,7 +156,7 @@ final class ChatPrivateConversationCoordinator {
         guard !content.isEmpty else { return }
         let peerID = outboundConversationPeer(for: requestedPeerID)
 
-        if context.isPeerBlocked(peerID) {
+        if context.isPeerBlocked(peerID) || (peerID != requestedPeerID && context.isPeerBlocked(requestedPeerID)) {
             let nickname = context.peerNickname(for: peerID) ?? "anon"
             context.addLocalPrivateSystemMessage(
                 String(
@@ -249,7 +257,7 @@ final class ChatPrivateConversationCoordinator {
         guard !wireContent.isEmpty else { return }
         let peerID = outboundConversationPeer(for: requestedPeerID)
 
-        if context.isPeerBlocked(peerID) {
+        if context.isPeerBlocked(peerID) || (peerID != requestedPeerID && context.isPeerBlocked(requestedPeerID)) {
             let nickname = context.peerNickname(for: peerID) ?? "anon"
             context.addLocalPrivateSystemMessage(
                 String(

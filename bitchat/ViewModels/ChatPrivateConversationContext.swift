@@ -69,6 +69,8 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func isPeerReachable(_ peerID: PeerID) -> Bool
     func isPeerBlocked(_ peerID: PeerID) -> Bool
     func noisePublicKey(for peerID: PeerID) -> Data?
+    /// Resolves a short conversation ID when its live mesh identity is gone.
+    func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID?
     /// Resolves the ephemeral (short) peer ID for a known Noise public key, if connected.
     func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID?
     func getFingerprint(for peerID: PeerID) -> String?
@@ -148,6 +150,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
 }
 
 extension ChatPrivateConversationContext {
+    func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? { nil }
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool { false }
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
         notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
@@ -217,6 +220,10 @@ extension ChatViewModel: ChatPrivateConversationContext {
         unifiedPeerService.peers.first(where: {
             $0.noisePublicKey == noiseKey && $0.peerID.isShort && ($0.isConnected || $0.isReachable)
         })?.peerID
+    }
+
+    func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? {
+        privateChatManager.resolveStablePeerID?(shortPeerID)
     }
 
     func myNoisePublicKey() -> Data {

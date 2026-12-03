@@ -133,6 +133,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var reachablePeers: Set<PeerID> = []
     var blockedPeers: Set<PeerID> = []
     var noiseKeysByPeerID: [PeerID: Data] = [:]
+    var offlineStablePeerIDs: [PeerID: PeerID] = [:]
     var ephemeralPeerIDsByNoiseKey: [Data: PeerID] = [:]
     var fingerprintsByPeerID: [PeerID: String] = [:]
     private(set) var clearedFingerprints: [PeerID] = []
@@ -142,6 +143,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     func isPeerReachable(_ peerID: PeerID) -> Bool { reachablePeers.contains(peerID) }
     func isPeerBlocked(_ peerID: PeerID) -> Bool { blockedPeers.contains(peerID) }
     func noisePublicKey(for peerID: PeerID) -> Data? { noiseKeysByPeerID[peerID] }
+    func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? { offlineStablePeerIDs[shortPeerID] }
     func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID? { ephemeralPeerIDsByNoiseKey[noiseKey] }
     func getFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
     func storedFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
@@ -916,16 +918,52 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.privateChats[stable] == nil)
         #expect(context.routedPrivateMessages.last?.peerID == short)
 
-        // Closing the chat after a handoff must still route delayed completions
-        // into the active alias rather than splitting the history back out.
-        context.noiseKeysByPeerID[short] = Data(repeating: 0x37, count: 32)
+        // Disconnect removes the live Noise key and short-keyed chat. Only
+        // the identity retained from the mesh session can resolve the upload.
+        context.offlineStablePeerIDs[short] = stable
         context.migratePrivateChat(from: short, to: stable)
         context.connectedPeers = []
         context.selectedPrivateChatPeer = nil
+        #expect(context.noisePublicKey(for: short) == nil)
+        #expect(context.privateChats[short] == nil)
         coordinator.sendPrivateMessage("upload finished after closing chat", to: short)
         #expect(context.privateChats[stable]?.count == 3)
         #expect(context.privateChats[short] == nil)
         #expect(context.routedPrivateMessages.last?.peerID == stable)
+    }
+
+    @Test @MainActor
+    func delayedPrivateSendRejectsAnUnrelatedOfflineIdentity() {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let requested = PeerID(hexData: Data(repeating: 0x37, count: 32)).toShort()
+        let other = PeerID(hexData: Data(repeating: 0x38, count: 32))
+        coordinator.sendPrivateMessage("other conversation", to: other)
+        context.offlineStablePeerIDs[requested] = other
+
+        coordinator.sendPrivateMessage("upload complete", to: requested)
+
+        #expect(context.routedPrivateMessages.last?.peerID == requested)
+        #expect(context.privateChats[requested]?.map(\.content) == ["upload complete"])
+        #expect(context.privateChats[other]?.map(\.content) == ["other conversation"])
+    }
+
+    @Test @MainActor
+    func delayedPrivateSendsHonorTheOriginalRecipientsBlockAfterHandoff() {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let stable = PeerID(hexData: Data(repeating: 0x37, count: 32))
+        let short = stable.toShort()
+        coordinator.sendPrivateMessage("before block", to: stable)
+        context.offlineStablePeerIDs[short] = stable
+        context.blockedPeers = [short]
+
+        coordinator.sendPrivateMessage("upload complete", to: short)
+        coordinator.sendPrivateEmote("waves", localEcho: "wave", to: short)
+
+        #expect(context.routedPrivateMessages.count == 1)
+        #expect(context.privateChats[stable]?.map(\.content) == ["before block"])
+        #expect(context.privateSystemMessages.map(\.peerID) == [stable, stable])
     }
 
     @Test @MainActor
