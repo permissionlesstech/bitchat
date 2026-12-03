@@ -218,7 +218,6 @@ extension BLEService {
     }
 
     func applyRouteIfAvailable(_ packet: BitchatPacket, to recipient: PeerID) -> BitchatPacket {
-        let now = Date()
         let route = BLESourceRouteOriginationPolicy.route(
             for: packet,
             to: recipient,
@@ -226,7 +225,7 @@ extension BLEService {
             isRecipientConnected: { self.isPeerConnected($0) },
             shouldAttemptRoute: { peer in
                 onEngine {
-                    self.sourceRouteFailures.shouldAttemptRoute(to: peer, now: now)
+                    self.sourceRouteFailures.shouldAttemptRoute(to: peer)
                 }
             },
             computeRoute: { self.computeRoute(to: $0) }
@@ -258,7 +257,7 @@ extension BLEService {
             finalPacket = routedPacket
         }
         onEngine {
-            sourceRouteFailures.noteRoutedSend(to: recipient, now: now)
+            sourceRouteFailures.noteRoutedSend(to: recipient)
         }
         return finalPacket
     }
