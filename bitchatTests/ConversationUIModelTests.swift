@@ -292,6 +292,63 @@ struct ConversationUIModelTests {
     }
 
     @Test @MainActor
+    func verifiedSealShowsOnGroupRowsOnly() {
+        let (viewModel, transport) = makeChatViewModel(nickname: "alice")
+        let uiModel = makeUIModel(for: viewModel)
+        let group = PeerID(groupID: Data(repeating: 0x42, count: 16))
+        transport.peerFingerprints[Self.peerID] = "member-fingerprint"
+        viewModel.peerIdentityStore.setVerified("member-fingerprint", verified: true)
+        let fromMember = row("bob", Self.peerID, isPrivate: true)
+
+        // A group holds many senders, so the row says who is verified.
+        #expect(uiModel.showsVerifiedSeal(for: fromMember, in: group))
+        // A 1:1 chat shows it in the header; a public row gets the inline ✓.
+        #expect(!uiModel.showsVerifiedSeal(for: fromMember, in: Self.peerID))
+        #expect(!uiModel.showsVerifiedSeal(for: row("bob", Self.peerID), in: nil))
+    }
+
+    @Test @MainActor
+    func groupSealResolvesAnOfflineMemberFromTheRoster() {
+        let (viewModel, _) = makeChatViewModel(nickname: "alice")
+        let uiModel = makeUIModel(for: viewModel)
+        let me = GroupMember(fingerprint: String(repeating: "cd", count: 32), signingKey: Data(repeating: 1, count: 32), nickname: "alice")
+        let bob = GroupMember(fingerprint: String(repeating: "ab", count: 32), signingKey: Data(repeating: 2, count: 32), nickname: "bob")
+        let group = BitchatGroup(
+            groupID: Data(repeating: 0x43, count: 16),
+            name: "crew",
+            epoch: 0,
+            members: [me, bob],
+            creatorFingerprint: me.fingerprint
+        )
+        #expect(viewModel.groupStore.upsert(group, key: Data(repeating: 3, count: 32)))
+        viewModel.peerIdentityStore.setVerified(bob.fingerprint, verified: true)
+        // After a relaunch the row has only the short ID, and bob is not in range.
+        let fromBob = row("bob", PeerID(str: String(bob.fingerprint.prefix(16))), isPrivate: true)
+
+        #expect(uiModel.showsVerifiedSeal(for: fromBob, in: PeerID(groupID: group.groupID)))
+    }
+
+    @Test @MainActor
+    func groupSealNeedsAVerifiedSenderOtherThanMe() {
+        let (viewModel, transport) = makeChatViewModel(nickname: "alice")
+        let uiModel = makeUIModel(for: viewModel)
+        let group = PeerID(groupID: Data(repeating: 0x42, count: 16))
+        transport.peerFingerprints[Self.peerID] = "member-fingerprint"
+        transport.peerFingerprints[Self.myPeerID] = "member-fingerprint"
+        let fromMember = row("bob", Self.peerID, isPrivate: true)
+
+        #expect(!uiModel.showsVerifiedSeal(for: fromMember, in: group))
+        viewModel.peerIdentityStore.setVerified("member-fingerprint", verified: true)
+        #expect(uiModel.showsVerifiedSeal(for: fromMember, in: group))
+
+        // Each row below would resolve to the verified fingerprint, or has no
+        // fingerprint at all; none of them gets the seal.
+        #expect(!uiModel.showsVerifiedSeal(for: row("alice", Self.myPeerID, isPrivate: true), in: group))
+        #expect(!uiModel.showsVerifiedSeal(for: row("system", Self.peerID, isPrivate: true), in: group))
+        #expect(!uiModel.showsVerifiedSeal(for: row("carol", PeerID(str: "1122334455667788"), isPrivate: true), in: group))
+    }
+
+    @Test @MainActor
     func geochatOwnershipFollowsTheChannelOnScreen() throws {
         let (viewModel, _) = makeChatViewModel(nickname: "alice")
         let uiModel = makeUIModel(for: viewModel)
