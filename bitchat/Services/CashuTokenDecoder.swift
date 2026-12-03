@@ -239,10 +239,12 @@ enum CashuTokenDecoder {
                 sawAmount = true
             }
         }
+        let parsedUnit = parseJSONUnit(obj["unit"])
+        if strict, parsedUnit.isInvalid { return nil }
         return TokenInfo(
             version: "A",
-            amount: sawAmount ? Int(total) : nil,
-            unit: sanitizedUnit(obj["unit"] as? String),
+            amount: (sawAmount && !parsedUnit.isInvalid) ? Int(total) : nil,
+            unit: parsedUnit.value,
             mintHost: mintHost,
             memo: sanitizedMemo(obj["memo"] as? String)
         )
@@ -256,7 +258,7 @@ enum CashuTokenDecoder {
         var reader = CashuCBORReader(data: payload, mode: .chat)
         guard case .map(let pairs)? = reader.readCompleteValue() else { return nil }
         var mintHost: String?
-        var unit: String?
+        var parsedUnit: ParsedUnit = .omitted
         var memo: String?
         var total: Int64 = 0
         var sawAmount = false
@@ -266,7 +268,9 @@ enum CashuTokenDecoder {
             case ("m", .text(let mint, _)):
                 mintHost = sanitizedHost(from: mint)
             case ("u", .text(let u, _)):
-                unit = sanitizedUnit(u)
+                parsedUnit = parseUnitText(u)
+            case ("u", _):
+                parsedUnit = .invalid
             case ("d", .text(let d, _)):
                 memo = sanitizedMemo(d)
             case ("t", .array(let groups)):
@@ -292,10 +296,11 @@ enum CashuTokenDecoder {
                 break
             }
         }
+        if strict, parsedUnit.isInvalid { return nil }
         return TokenInfo(
             version: "B",
-            amount: sawAmount ? Int(total) : nil,
-            unit: unit,
+            amount: (sawAmount && !parsedUnit.isInvalid) ? Int(total) : nil,
+            unit: parsedUnit.value,
             mintHost: mintHost,
             memo: memo
         )
@@ -310,18 +315,42 @@ enum CashuTokenDecoder {
 
     // MARK: - Display Sanitization (values are attacker-controlled)
 
+    private enum ParsedUnit {
+        case omitted
+        case valid(String)
+        case invalid
+
+        var value: String? {
+            if case .valid(let unit) = self { return unit }
+            return nil
+        }
+
+        var isInvalid: Bool {
+            if case .invalid = self { return true }
+            return false
+        }
+    }
+
+    private static func parseJSONUnit(_ raw: Any?) -> ParsedUnit {
+        guard let raw, !(raw is NSNull) else { return .omitted }
+        guard let string = raw as? String else { return .invalid }
+        return parseUnitText(string)
+    }
+
+    private static func parseUnitText(_ raw: String) -> ParsedUnit {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .omitted }
+        guard trimmed.count <= 12,
+              trimmed.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }) else {
+            return .invalid
+        }
+        return .valid(trimmed)
+    }
+
     private static func sanitizedHost(from mint: String) -> String? {
         let trimmed = mint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count <= 512, let host = URL(string: trimmed)?.host, !host.isEmpty else { return nil }
         return String(host.lowercased().prefix(48))
-    }
-
-    private static func sanitizedUnit(_ unit: String?) -> String? {
-        guard let unit, !unit.isEmpty, unit.count <= 12,
-              unit.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }) else {
-            return nil
-        }
-        return unit
     }
 
     private static func sanitizedMemo(_ memo: String?) -> String? {

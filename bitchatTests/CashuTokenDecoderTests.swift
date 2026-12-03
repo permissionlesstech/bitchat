@@ -157,6 +157,47 @@ struct CashuTokenDecoderTests {
         #expect(info?.displayAmount == "5 sat")
     }
 
+    @Test func explicitInvalidUnitNeverFallsBackToSat() {
+        let validC = "02" + String(repeating: "ab", count: 32)
+        // V3: non-alphanumeric, oversized, and non-string explicit units must never display as "sat".
+        for unitJSON in [#""usd-cents""#, #""very_long_currency_unit""#, "123", "true"] {
+            let json = #"{"token":[{"mint":"https://mint.example.com","proofs":[{"id":"009a1f293253e41e","amount":500,"secret":"s1","C":"\#(validC)"}]}],"unit":\#(unitJSON)}"#
+            let token = "cashuA" + base64URL(Data(json.utf8))
+            let display = CashuTokenDecoder.decode(token)
+            #expect(display?.amount == nil, "V3 display fell back to sat for unit \(unitJSON)")
+            #expect(display?.displayAmount == nil, "V3 displayAmount spoofed sat for unit \(unitJSON)")
+            #expect(CashuTokenDecoder.decode(token, strict: true) == nil, "V3 strict accepted unit \(unitJSON)")
+        }
+
+        // V4: non-alphanumeric, oversized, and non-text explicit units must never display as "sat".
+        let v4Proof = CBOREncode.map([
+            ("a", CBOREncode.uint(500)),
+            ("s", CBOREncode.text("s1")),
+            ("c", CBOREncode.bytes([0x02] + Array(repeating: 0xAB, count: 32)))
+        ])
+        let v4Group = CBOREncode.map([
+            ("i", CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8C])),
+            ("p", CBOREncode.array([v4Proof]))
+        ])
+        for unitCBOR in [
+            CBOREncode.text("usd-cents"),
+            CBOREncode.text("very_long_currency_unit"),
+            CBOREncode.uint(123),
+            [0xF5] // CBOR true
+        ] {
+            let payload = CBOREncode.map([
+                ("m", CBOREncode.text("https://mint.example.com")),
+                ("u", unitCBOR),
+                ("t", CBOREncode.array([v4Group]))
+            ])
+            let token = "cashuB" + base64URL(Data(payload))
+            let display = CashuTokenDecoder.decode(token)
+            #expect(display?.amount == nil)
+            #expect(display?.displayAmount == nil)
+            #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+        }
+    }
+
     @Test func v3RejectsNonsenseAmounts() throws {
         // Negative and absurd amounts must not poison the sum
         let json: [String: Any] = [
