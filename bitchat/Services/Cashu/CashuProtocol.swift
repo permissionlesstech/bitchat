@@ -380,7 +380,7 @@ enum CashuProtocol {
             throw CashuProtocolError.invalidToken
         }
         let body = String(bare.dropFirst(6))
-        guard let data = decodeBase64URL(body) else {
+        guard let data = CashuTokenDecoder.decodeBase64URL(body) else {
             throw CashuProtocolError.invalidToken
         }
         if bare.hasPrefix("cashuA") {
@@ -692,16 +692,6 @@ enum CashuProtocol {
             throw CashuProtocolError.invalidToken
         }
         return CashuToken(mintURL: mintURL, unit: unit, memo: memo, proofs: proofs)
-    }
-
-    private static func decodeBase64URL(_ input: String) -> Data? {
-        var b64 = input
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let rem = b64.count % 4
-        if rem == 1 { return nil }
-        if rem > 0 { b64.append(String(repeating: "=", count: 4 - rem)) }
-        return Data(base64Encoded: b64)
     }
 
     private static func generateValidScalar() throws -> Data {

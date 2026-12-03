@@ -404,6 +404,51 @@ struct CashuTokenDecoderTests {
         #expect(try CashuProtocol.decodeTokens(from: token).first?.totalAmount == 5)
     }
 
+    @Test func base64URLPaddingIsValidatedConsistentlyAcrossChatAndWallet() throws {
+        let validC = "02" + String(repeating: "ab", count: 32)
+        // Choose secret lengths so payload.count % 3 hits 1 (unpadded mod 4 == 2, needs "==")
+        // and 0 (unpadded mod 4 == 0, needs no padding).
+        func v3Payload(secret: String) -> Data {
+            Data(#"{"token":[{"mint":"https://mint.example.com","proofs":[{"id":"009a1f293253e41e","amount":7,"secret":"\#(secret)","C":"\#(validC)"}]}],"unit":"sat"}"#.utf8)
+        }
+        let mod2Secret = try #require(["s", "ss", "sss"].first { v3Payload(secret: $0).count % 3 == 1 })
+        let mod0Secret = try #require(["s", "ss", "sss"].first { v3Payload(secret: $0).count % 3 == 0 })
+
+        let unpaddedMod2 = base64URL(v3Payload(secret: mod2Secret))
+        #expect(unpaddedMod2.count % 4 == 2)
+        let unpaddedMod0 = base64URL(v3Payload(secret: mod0Secret))
+        #expect(unpaddedMod0.count % 4 == 0)
+
+        // Valid forms: unpadded and canonical RFC 4648 padded.
+        for validBody in [unpaddedMod2, unpaddedMod2 + "==", unpaddedMod0] {
+            let token = "cashuA" + validBody
+            #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+            #expect(CashuTokenDecoder.decode(token, strict: true)?.amount == 7)
+            #expect(try CashuProtocol.decodeTokens(from: token).first?.totalAmount == 7)
+        }
+
+        // Invalid forms: incomplete padding, excess padding, and embedded '='.
+        let embeddedIdx = unpaddedMod0.index(unpaddedMod0.startIndex, offsetBy: 4)
+        var embeddedBody = unpaddedMod0
+        embeddedBody.insert("=", at: embeddedIdx)
+        for invalidBody in [
+            unpaddedMod2 + "=",
+            unpaddedMod2 + "===",
+            unpaddedMod2 + "====",
+            unpaddedMod0 + "=",
+            unpaddedMod0 + "==",
+            unpaddedMod0 + "====",
+            embeddedBody
+        ] {
+            let token = "cashuA" + invalidBody
+            #expect(CashuTokenDecoder.decode(token) == nil, "chat display accepted \(invalidBody)")
+            #expect(CashuTokenDecoder.decode(token, strict: true) == nil, "chat strict accepted \(invalidBody)")
+            #expect(throws: CashuProtocolError.invalidToken, "wallet accepted \(invalidBody)") {
+                _ = try CashuProtocol.decodeTokens(from: token)
+            }
+        }
+    }
+
     @Test func v4RejectsDuplicateKeysAtEveryDepth() {
         let proof = CBOREncode.map([("a", CBOREncode.uint(1)), ("a", CBOREncode.uint(2))])
         let group = CBOREncode.map([("p", CBOREncode.array([proof]))])

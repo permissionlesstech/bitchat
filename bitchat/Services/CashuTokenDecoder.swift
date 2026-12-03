@@ -137,7 +137,7 @@ enum CashuTokenDecoder {
     private static func decodeUncached(_ raw: String, strict: Bool) -> TokenInfo? {
         guard let token = bareToken(from: raw) else { return nil }
         let version = String(token[token.index(token.startIndex, offsetBy: 5)])
-        guard let payload = base64URLDecode(String(token.dropFirst(6))), !payload.isEmpty else {
+        guard let payload = decodeBase64URL(String(token.dropFirst(6))) else {
             return nil
         }
         let info: TokenInfo?
@@ -166,16 +166,28 @@ enum CashuTokenDecoder {
 
     // MARK: - Base64url
 
-    private static func base64URLDecode(_ input: String) -> Data? {
-        var s = input
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        // Normalize padding (wallets emit both padded and unpadded forms)
-        s = s.replacingOccurrences(of: "=", with: "")
-        let remainder = s.count % 4
-        if remainder == 1 { return nil }
-        if remainder > 0 { s += String(repeating: "=", count: 4 - remainder) }
-        return Data(base64Encoded: s)
+    /// Decodes an unpadded or canonically padded (RFC 4648) base64/base64url token payload,
+    /// rejecting empty payloads, embedded `=`, incomplete padding, and excess trailing `=`.
+    static func decodeBase64URL(_ input: String) -> Data? {
+        let utf8 = input.utf8
+        var trailingPadding = 0
+        for byte in utf8.reversed() {
+            if byte == UInt8(ascii: "=") {
+                trailingPadding += 1
+            } else {
+                break
+            }
+        }
+        if trailingPadding > 0 {
+            guard trailingPadding <= 2, utf8.count % 4 == 0 else { return nil }
+        }
+        let unpaddedCount = utf8.count - trailingPadding
+        guard unpaddedCount > 0 else { return nil }
+        let unpadded = String(decoding: utf8.prefix(unpaddedCount), as: UTF8.self)
+        guard let data = Base64URLCoding.decode(unpadded), !data.isEmpty else {
+            return nil
+        }
+        return data
     }
 
     // MARK: - V3 (JSON)
