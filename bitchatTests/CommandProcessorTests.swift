@@ -322,6 +322,70 @@ struct CommandProcessorTests {
         #expect(context.geohashBlockListChangeCount == 2)
     }
 
+    /// Place Feed, Home Feed and threads block a key that has no geohash
+    /// presence. `/block` lists it as `anon#` plus its last 4 hex digits, and
+    /// `/unblock` must accept that name.
+    @MainActor
+    @Test(arguments: ["anon#ab12", "@anon#ab12", "ANON#AB12"])
+    func unblockAcceptsTheAnonNameThatBlockListsForAFeedBlockedKey(target: String) async {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let context = MockCommandContextProvider()
+        let feedAuthor = String(repeating: "e", count: 60) + "ab12"
+        identityManager.setNostrBlocked(feedAuthor, isBlocked: true)
+        let processor = CommandProcessor(contextProvider: context, meshService: MockTransport(), identityManager: identityManager)
+
+        let listResult = await withSelectedChannel(.mesh, context: context) {
+            processor.process("/block")
+        }
+        switch listResult {
+        case .success(let message):
+            #expect(message == "blocked peers: none | geohash blocks: anon#ab12")
+        default:
+            Issue.record("Expected success result")
+        }
+
+        let unblockResult = await withSelectedChannel(.mesh, context: context) {
+            processor.process("/unblock \(target)")
+        }
+        let shownName = target.hasPrefix("@") ? String(target.dropFirst()) : target
+        switch unblockResult {
+        case .success(let message):
+            #expect(message == "unblocked \(shownName)")
+        default:
+            Issue.record("Expected success result")
+        }
+        #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: feedAuthor))
+        #expect(context.geohashBlockListChangeCount == 1)
+    }
+
+    /// Two blocked keys can share the last 4 hex digits. The name is then
+    /// ambiguous, so `/unblock` changes nothing.
+    @MainActor
+    @Test func unblockRefusesAnAnonNameThatTwoBlockedKeysShareAndOneThatMatchesNone() async {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let context = MockCommandContextProvider()
+        let first = String(repeating: "e", count: 60) + "ab12"
+        let second = String(repeating: "f", count: 60) + "ab12"
+        identityManager.setNostrBlocked(first, isBlocked: true)
+        identityManager.setNostrBlocked(second, isBlocked: true)
+        let processor = CommandProcessor(contextProvider: context, meshService: MockTransport(), identityManager: identityManager)
+
+        for name in ["anon#ab12", "anon#ffff"] {
+            let result = await withSelectedChannel(.mesh, context: context) {
+                processor.process("/unblock \(name)")
+            }
+            switch result {
+            case .error(let message):
+                #expect(message == "cannot unblock \(name): not found")
+            default:
+                Issue.record("Expected error result for \(name)")
+            }
+        }
+        #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: first))
+        #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: second))
+        #expect(context.geohashBlockListChangeCount == 0)
+    }
+
     @MainActor
     @Test func removedFavoriteCommandsAreUnknownAndOmittedFromHelp() async {
         let identityManager = MockIdentityManager(MockKeychain())
