@@ -189,10 +189,9 @@ final class BLEFragmentHandler {
             logStartedIfNeeded(header: header, started: started)
             SecureLogger.debug("📦 Fragment \(header.index + 1)/\(header.total) (len=\(header.fragmentData.count)) for id=\(header.idLogString)", category: .ble)
 
-        case let .oversized(header, projectedSize, limit, started):
-            logStartedIfNeeded(header: header, started: started)
+        case let .oversized(header, projectedSize, limit):
             SecureLogger.warning(
-                "🚫 Fragment assembly exceeds size limit (\(projectedSize) bytes > \(limit)), evicting. Type=\(header.originalType) Index=\(header.index)/\(header.total)",
+                "🚫 Dropping oversized fragment for id=\(header.idLogString) (\(projectedSize) bytes > \(limit)). Type=\(header.originalType) Index=\(header.index)/\(header.total)",
                 category: .security
             )
 
