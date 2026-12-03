@@ -180,7 +180,9 @@ extension BLEService {
                 }
             }
 
-            self.sourceRouteFailures.prune(now: now)
+            // Sample here. `now` was taken on bleQueue, and a suppression
+            // started on this queue in between is newer than that snapshot.
+            self.sourceRouteFailures.prune(now: Date())
             self.scheduledRelays.removeAllIfOverCapacity(512)
 
             if !self.ingressLinks.isEmpty {

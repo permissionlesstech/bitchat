@@ -102,10 +102,7 @@ struct BLESourceRouteFailureCache {
     mutating func prune(now: Date = Date()) {
         let pendingRetention = config.confirmationWindowSeconds + config.suppressionSeconds
         states = states.filter { _, state in
-            if let until = state.suppressedUntil, now < until,
-               until.timeIntervalSince(now) <= config.suppressionSeconds {
-                return true
-            }
+            if let until = state.suppressedUntil, now < until { return true }
             // A snapshot from before this send was recorded is older than
             // the pending stamp. That send is still inside its window.
             if let pending = state.pendingSince, pending > now { return true }
