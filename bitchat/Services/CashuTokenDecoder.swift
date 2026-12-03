@@ -180,6 +180,20 @@ enum CashuTokenDecoder {
 
     // MARK: - V3 (JSON)
 
+    /// Extracts a positive integer-typed JSON number, rejecting JSON booleans,
+    /// floating-point or exponent spellings (which Foundation may have rounded
+    /// before reaching `NSNumber`), and values outside `Int64`.
+    static func parseJSONIntegerAmount(_ raw: Any?) -> Int64? {
+        guard let number = raw as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(number),
+              let value = Int64(exactly: number),
+              value > 0 else {
+            return nil
+        }
+        return value
+    }
+
     private static func decodeV3(_ payload: Data, strict: Bool) -> TokenInfo? {
         guard let obj = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
               let entries = obj["token"] as? [[String: Any]],
@@ -198,18 +212,8 @@ enum CashuTokenDecoder {
                 continue
             }
             for proof in proofs {
-                guard let number = proof["amount"] as? NSNumber,
-                      CFGetTypeID(number) != CFBooleanGetTypeID(),
-                      !CFNumberIsFloatType(number) else {
-                    if strict { return nil }
-                    continue
-                }
-                // Require integer-typed JSON amounts, even for integral float spellings:
-                // floating-point values may already have rounded before reaching NSNumber.
-                // The comparison below also guards int64Value overflow.
-                let value = number.int64Value
-                guard value > 0, value <= maxAmount,
-                      number.compare(NSNumber(value: value)) == .orderedSame else {
+                guard let value = parseJSONIntegerAmount(proof["amount"]),
+                      value <= maxAmount else {
                     if strict { return nil }
                     continue
                 }

@@ -553,7 +553,8 @@ enum CashuProtocol {
                     throw CashuProtocolError.invalidToken
                 }
                 guard let id = raw["id"] as? String, !id.isEmpty,
-                      let amount = raw["amount"] as? Int, amount > 0,
+                      let parsedAmount = CashuTokenDecoder.parseJSONIntegerAmount(raw["amount"]),
+                      let amount = Int(exactly: parsedAmount),
                       let secret = raw["secret"] as? String, !secret.isEmpty,
                       let cHex = raw["C"] as? String, Data(hexString: cHex)?.count == 33 else {
                     throw CashuProtocolError.invalidProofData
